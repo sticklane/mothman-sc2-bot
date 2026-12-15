@@ -13,6 +13,7 @@ from scorecard import (
     ladder,
     new_references,
     order_panel,
+    scorecard,
     summarize,
 )
 from worker_drills import replay_loss
@@ -162,6 +163,61 @@ class ReviewTest(unittest.TestCase):
             (1, 1, 1),
         )
         self.assertFalse(summarize(root, "other"))
+
+    def test_random_openings_are_distinct_from_comparable_outcomes(self):
+        root = self.root
+        (root / "events.jsonl").write_text(
+            json.dumps(
+                {
+                    "event": "completed",
+                    "revision": "abc",
+                    "lane": "screen",
+                    "path": str(root),
+                }
+            )
+        )
+        row = {
+            "bot1": "X",
+            "bot1_race": "R",
+            "bot2": "B",
+            "map": "Arena",
+            "p1_start_xy": [1, 2],
+            "raw_result": "Tie",
+            "our_telemetry": {"actual_race_played": "Terran"},
+        }
+        for arm in ("baseline", "candidate"):
+            (root / arm).mkdir()
+            rows = [dict(row, random_seed=i) for i in (1, 2)]
+            if arm == "candidate":
+                for game in rows:
+                    game.update(
+                        paired_start=[1, 2, "Terran"],
+                        lobby_wait_sec=7.5,
+                        rejected_lobbies=[[3, 4, "Zerg"]],
+                    )
+                rows[1].update(
+                    lobby_limit="draws", our_telemetry={"actual_race_played": "Zerg"}
+                )
+            (root / arm / "summary.json").write_text(json.dumps({"matches": rows}))
+        (root / "comparison.json").write_text(
+            json.dumps(
+                {
+                    "expected": 2,
+                    "valid": 0,
+                    "gained": 0,
+                    "lost": 0,
+                    "pairs": [],
+                    "missing_or_invalid": [
+                        [["X", "B", "Arena", i], "invalid"] for i in (1, 2)
+                    ],
+                }
+            )
+        )
+        page = scorecard(root, "abc", {"screen": "Screen"})
+        self.assertIn("Among Random entries, 1 of 2 matched", page)
+        self.assertIn("15 seconds", page)
+        self.assertIn("retry limit", page)
+        self.assertIn("0 counted", page)
 
     def test_latest_standings_exclude_inactive_bots(self):
         folder = self.root / "ratings"

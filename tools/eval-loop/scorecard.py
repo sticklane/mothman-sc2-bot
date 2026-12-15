@@ -46,6 +46,19 @@ def result(folder, stamp):
                     if row.get("paired_start"):
                         counts["checked"] += 1
                         counts["redrawn"] += len(row.get("rejected_lobbies", []))
+                        xy = row.get("p1_start_xy")
+                        race = (row.get("our_telemetry") or {}).get(
+                            "actual_race_played"
+                        )
+                        random = row.get("bot1_race") == "R"
+                        counts["random"] += random
+                        if xy and race and [*xy, race] == row["paired_start"]:
+                            counts["aligned"] += 1
+                            counts["random_aligned"] += random
+                        if "lobby_wait_sec" in row:
+                            counts["timed"] += 1
+                            counts["wait"] += row["lobby_wait_sec"]
+                            counts["limited"] += bool(row.get("lobby_limit"))
             for pair in cmp["pairs"]:
                 row = games[tuple(pair["fixture"])]
                 counts[arm + row["raw_result"]] += 1
@@ -256,7 +269,22 @@ def scorecard(root, revision, names):
         )
     checks = ""
     if c["checked"]:
-        checks = f"<p>Across {c['checked']} scheduled games with a reference start, the runner discarded {c['redrawn']} lobbies before play because the side or race differed.</p>"
+        random = (
+            f" Among Random entries, {c['random_aligned']} of {c['random']} matched."
+            if c["random"]
+            else ""
+        )
+        timing = (
+            f" Discarded lobbies took {c['wait']:.0f} seconds. "
+            f"The runner reached the retry limit in {c['limited']} of {c['checked']} games."
+            if c["timed"] == c["checked"]
+            else ""
+        )
+        checks = (
+            f"<p>Our starting position and race matched the reference in "
+            f"{c['aligned']} of {c['checked']} checked games.{random} "
+            f"The runner discarded {c['redrawn']} lobbies before play.{timing}</p>"
+        )
     return f"""<section class="series"><small>Local results · {escape(revision[:8])}</small><h2>{headline}</h2>
     <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. These games do not establish a ladder rating.</p>
     {checks}

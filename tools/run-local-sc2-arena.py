@@ -1513,17 +1513,29 @@ def play_paired_start(task: MatchTask, reference: dict, launch) -> dict[str, Any
     expected = reference.get(key)
     if not expected:
         return launch(None, 0)
-    # Random must roll the same race as well. The last lobby always plays,
-    # even when mismatched. Normal post-game eligibility checks still apply.
-    retries = 8 if task.bot1.race == "R" else 3
+    # Two spawns, with three possible races for Random. Under independent
+    # uniform rolls, 7 or 26 draws would leave <1% unmatched. Also bound
+    # the time spent on discarded lobbies in case launches are slow.
+    draws = 26 if task.bot1.race == "R" else 7
     rejected = []
-    for attempt in range(retries + 1):
-        row = launch(expected if attempt < retries else None, attempt)
+    started = time.monotonic()
+    discarded_sec = 0.0
+    for attempt in range(draws):
+        # Always play the last draw. Keep the original fixture seed, never
+        # retry a played game, and let post-game verification decide eligibility.
+        limit = ("time" if discarded_sec >= 180 else
+                 "draws" if attempt == draws - 1 else None)
+        row = launch(None if limit else expected, attempt)
         if "rejected_lobby" not in row:
             row["paired_start"] = expected
             row["rejected_lobbies"] = rejected
+            row["lobby_wait_sec"] = round(discarded_sec, 2)
+            row["lobby_limit"] = limit
             return row
+        if limit or set(row) != {"rejected_lobby"}:
+            raise RuntimeError("Ambiguous lobby rejection")
         rejected.append(row["rejected_lobby"])
+        discarded_sec = time.monotonic() - started
     raise RuntimeError("Unexpected lobby rejection without an active start filter")
 
 

@@ -273,12 +273,44 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
             return {"game_steps": 9000, "attempt": attempt}
 
         key = ("bot", "rival", "map", 1)
-        for race, limit in (("P", 3), ("R", 8)):
+        for race, limit in (("P", 6), ("R", 25)):
             task = argparse.Namespace(bot1=argparse.Namespace(name="bot", race=race),
                                       bot2=argparse.Namespace(name="rival"), map_name="map", random_seed=1)
             row = self.rla.play_paired_start(task, {key: [33.5, 12.5, "Protoss"]}, launch)
             self.assertEqual((row["attempt"], row["game_steps"]), (limit, 9000))
             self.assertEqual(len(row["rejected_lobbies"]), limit)
+            self.assertEqual(row["lobby_limit"], "draws")
+
+    def test_slow_lobby_plays_next_draw_without_more_filtering(self) -> None:
+        task = argparse.Namespace(bot1=argparse.Namespace(name="X", race="R"),
+                                  bot2=argparse.Namespace(name="rival"), map_name="map", random_seed=1)
+        expected = [12.5, 33.5, "Zerg"]
+        ref = {("X", "rival", "map", 1): expected}
+        launch = mock.Mock(side_effect=[{"rejected_lobby": [12.5, 33.5, "Terran"]},
+                                        {"raw_result": "Player2Win"}])
+        with mock.patch.object(self.rla.time, "monotonic", side_effect=[4, 185]):
+            row = self.rla.play_paired_start(task, ref, launch)
+        self.assertEqual(launch.call_args_list, [mock.call(expected, 0), mock.call(None, 1)])
+        self.assertEqual(row["lobby_limit"], "time")
+        self.assertEqual(row["lobby_wait_sec"], 181)
+        self.assertEqual(row["raw_result"], "Player2Win")
+
+    def test_match_after_old_limit_keeps_random_and_first_played_outcome(self) -> None:
+        task = argparse.Namespace(bot1=argparse.Namespace(name="XC", race="R"),
+                                  bot2=argparse.Namespace(name="rival"), map_name="map", random_seed=1)
+        expected = [12.5, 33.5, "Terran"]
+        ref = {("XC", "rival", "map", 1): expected}
+        rejected = {"rejected_lobby": [12.5, 33.5, "Zerg"]}
+        launch = mock.Mock(side_effect=[rejected] * 9 + [{"raw_result": "Player1Crash"}])
+        row = self.rla.play_paired_start(task, ref, launch)
+        self.assertEqual(launch.call_args_list, [mock.call(expected, i) for i in range(10)])
+        self.assertIsNone(row["lobby_limit"])
+        self.assertEqual(row["raw_result"], "Player1Crash")
+        self.assertEqual((task.random_seed, task.bot1.race), (1, "R"))
+        mixed = mock.Mock(return_value={**rejected, "raw_result": "Player2Win"})
+        with self.assertRaises(RuntimeError):
+            self.rla.play_paired_start(task, ref, mixed)
+        self.assertEqual(mixed.call_count, 1)
 
     def test_syntax_and_proxy_seed_contract(self) -> None:
         py_compile.compile(str(RUNNER_PATH), doraise=True)
