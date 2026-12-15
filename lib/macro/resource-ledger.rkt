@@ -1618,6 +1618,22 @@
         max-gas-slots
         (min max-gas-slots 24))) ; pro-data: 24-worker (8-geyser) late-game Vespene saturation ceiling
   (define max-allowed-g (min pro-gas-slot-cap (max 0 (- w-alive w-min-backbone))))
+  ;; Idle production capacity can make even tapered demand exceed every
+  ;; geyser's combined yield. Credit surplus gas against reachable income
+  ;; in proportion to the facility cycles our minerals cannot fund.
+  (define funded-share
+    (if (positive? m-fac-sec)
+        (min 1.0 (/ (+ (resource-ledger-m-rate-sec ledger)
+                       (/ m0 MACRO-FLOW-HORIZON-SEC))
+                    m-fac-sec))
+        1.0))
+  ;; The buffer can fund pending orders. Protect the larger amount and
+  ;; exclude purchases already made this step.
+  (define surplus-gas (max 0.0 (- avail-g-post (max eff-gas-taper-floor res-gas-tot))))
+  (define harvest-gas-sec
+    (min r-g-tapered
+         (max 0.0 (- (* max-allowed-g y-g)
+                     (/ (* surplus-gas (- 1.0 funded-share)) MACRO-FLOW-HORIZON-SEC)))))
   (define g-floor
     (if (> std-active-floor-workers 0)
         (min max-allowed-g
@@ -1628,9 +1644,9 @@
       [(<= max-allowed-g 0) 0]
       [(and bo-saturate-geysers? (<= g0 taper-floor))
        max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas or > 550G surplus
-      [(<= r-g-tapered 1e-6) g-floor]
+      [(<= harvest-gas-sec 1e-6) g-floor]
       [else
-       (define raw-gw (inexact->exact (round (/ r-g-tapered (max 0.10 y-g)))))
+       (define raw-gw (inexact->exact (round (/ harvest-gas-sec (max 0.10 y-g)))))
        (max g-floor (min max-allowed-g raw-gw))]))
 
   (define g-star-target

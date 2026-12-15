@@ -1550,6 +1550,8 @@
   (check-true (positive? (hash-ref (hms-state-units calm) 'warp-prism 0)))
   (check-not-false (memq 'charge (hms-state-researched-upgrades calm)))
   (check-equal? (count-equivalent-structures (hms-state-ready-buildings calm) 'gateway) 8)
+  (check-true (>= (hash-ref (hms-state-units calm) 'zealot 0) 6)
+              "Return excess gas workers to minerals in time for the sixth Zealot")
   (define-values (_rush early response) (play 'early-ling-flood-2m15 135.0))
   (check-true (and early (<= early 135.0)))
   (check-equal? response 'PvZ-ANTI-EARLY-POOL))
@@ -2813,6 +2815,31 @@
               "w25-p2-c5: At >= 200G with only 2 Larvae, zerg-larva-flush spends gas into Hydralisk/Roach")
   (check-equal? (orders-count-for-sym flush-ords 'zergling) 0
                 "w25-p2-c6: 2-Larva gas flush builds Hydralisk/Roach before mineral-only Zerglings"))
+
+;; A mineral-limited army cannot keep every producer busy. Gas for the
+;; next upgrade already fits inside the buffer while the army builds.
+(let ()
+  (define rdy (hasheq 'nexus 2 'assimilator 2 'warp-gate 8 'cybernetics-core 1
+                      'robotics-facility 1 'twilight-council 1))
+  (define (target minerals gas #:reserve? [reserve? #f] #:rich [rich 0])
+    (define in
+      (mk-step-input #:frame (SC2-SECONDS->FRAMES 285.0) #:race 'Protoss #:enemy-race 'Zerg
+                     #:minerals minerals #:gas gas #:supply-used 50 #:supply-cap 70
+                     #:mineral-harvesters 22 #:gas-harvesters 6 #:ready-bldgs rdy))
+    (define led (make-resource-ledger in))
+    (when reserve?
+      (check-not-false
+       (ledger-reserve! led (ledger-request 'blink 'bo 'T1-core 'research 150 150 0
+                                            'twilight-council 0.0 1 #f 'upgrade))))
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry led in #:comp-mix (hasheq 'stalker 1.0) #:rich-geysers rich)))
+  (check-equal? (target 45 400) 6)
+  (check-equal? (target 45 520) 5)
+  (check-equal? (target 45 600) 4)
+  (check-equal? (target 45 650) 3)
+  (check-equal? (target 900 520) 6 "Fully funded production keeps both geysers active")
+  (check-equal? (target 45 600 #:reserve? #t) 4)
+  (check-equal? (target 45 520 #:rich 2) 5))
 
 ;; =============================================================================
 ;; Suite 11: Wave 26 Unified Macro & Playbook Laws (Laws A, B, C, D & E)
