@@ -3,11 +3,24 @@
 (require "frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide worker-route-exposed? make-worker-route-check melee-blocks-repair?)
+(provide worker-route-exposed? make-worker-route-check melee-blocks-repair?
+         armed-cannon? cannon-worker-range)
 
 ;; A clear destination can still put a whole mineral line under fire.
 ;; Check each segment against the threats visible on this frame.
 (define worker-radius (hash-ref (sc2-unit-combat-stats 'drone) 'radius))
+
+(define cannon-worker-range
+  (+ worker-radius (unit-collision-radius 'photon-cannon)
+     (hash-ref (sc2-unit-combat-stats 'photon-cannon) 'ground-range)))
+
+;; Caller has identified a Photon Cannon. Use the same power and
+;; completion checks when fleeing, repairing and resuming mining.
+(define (armed-cannon? b)
+  (and (hash-ref b 'powered? (hash-ref b 'is-powered #t))
+       (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+       (not (or (hash-ref b 'is-hallucination #f) (hash-ref b 'hallucination? #f)
+                (hash-ref b 'hallucination #f)))))
 
 ;; Follow the match-start distance field toward home. Keep only corners,
 ;; stopping when the worker reaches the main resource area. The grid uses
@@ -126,8 +139,9 @@
                (not (fp-entry-true-worker? entry))
                (if (fp-entry-bldg? entry)
                    (let ([b (fp-entry-unit entry)])
-                     (and (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                          (or (not (eq? sym 'photon-cannon)) (hash-ref b 'is-powered #t))))
+                     (if (eq? sym 'photon-cannon)
+                         (armed-cannon? b)
+                         (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
                    (fp-entry-combat? entry))
                ;; Unknown structures must not inherit default Marine stats.
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)

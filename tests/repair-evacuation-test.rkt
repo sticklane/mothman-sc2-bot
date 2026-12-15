@@ -10,7 +10,7 @@
   (hasheq 'id id 'tag id 'type sym 'x x 'y y 'hp hp 'max-hp max-hp 'build-progress 1.0))
 
 (define (orders #:flee [flee '()] #:hp [hp 85.0] #:threats [enemies '()] #:old [old #f]
-                #:bunker [bx #f])
+                #:bunker [bx #f] #:static [buildings '()])
   (define engine (make-tactics-engine-state))
   (define frame 13000)
   (define miners
@@ -22,7 +22,7 @@
   (define fp
     (build-frame-perception frame (cons tank miners)
                             (if bx (list base (unit 45 'bunker bx 52.0 301.0 400.0)) (list base))
-                            enemies '() #:race 'Terran))
+                            enemies buildings #:race 'Terran))
   (define budget
     (make-default-fairplay-tactical-budget #:frame frame #:cam-x 75.0 #:cam-y 51.0
                                            #:focused-squad-id 'main-army #:max-onscreen-batches 8))
@@ -62,6 +62,16 @@
   (define safe (tags (orders #:threats mirrored #:hp 154.0)))
   (check-equal? (length safe) 2)
   (for ([id (in-list safe)]) (check-not-false (member id west))))
+
+(test-case "An active Cannon blocks field repairs but preserves Bunker defense"
+  (define cannon (unit 60 'photon-cannon 76.0 60.0 150.0 150.0))
+  (for ([hp '(85.0 154.0)])
+    (check-equal? (orders #:hp hp #:static (list cannon)) '())
+    (for ([safe (list (hash-set cannon 'powered? #f)
+                      (hash-set cannon 'build-progress 0.6)
+                      (hash-set cannon 'y 65.0))])
+      (check-equal? (tags (orders #:hp hp #:static (list safe))) (tags (orders #:hp hp)))))
+  (check-true (pair? (orders #:hp 175.0 #:static (list cannon) #:bunker 77.0))))
 
 ;; Simulate consecutive observations with a newly damaged tank four
 ;; frames after a mineral-line breach. Inspect the actual wire commands.

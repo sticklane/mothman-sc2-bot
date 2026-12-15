@@ -6833,6 +6833,7 @@
               'hallucination is-halluc?
               'is-proxy? is-proxy?
               'vespene-contents (sc2-unit-vespene-contents eb)
+              'powered? (or (not (sc2-structure-requires-pylon-power? btype)) (sc2-unit-is-powered eb))
               'active? (sc2-unit-is-active eb)
               'add-on-tag (sc2-unit-add-on-tag eb)
               'buffs (let ([rb (sc2-unit-buff-ids eb)])

@@ -5319,6 +5319,7 @@
        obs
        (hash-set obs 'ally-buildings non-tumor-ally-bldgs)))
   (define enemy-units (hash-ref obs 'enemy-units '()))
+  (define cannon-hazards (mld:home-cannon-hazards step-fp))
   (define enemy-bldgs (hash-ref obs 'enemy-buildings '()))
   (define researched-upgs (hash-ref obs 'researched-upgrades '()))
   (define pending-upgs (hash-ref obs 'pending-upgrades '()))
@@ -8745,7 +8746,7 @@
                  (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y wx wy)
                  (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y tx ty 22.0 15.0))
         (define pre-zoned-circles
-          (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '())))
+          (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '()) cannon-hazards))
         (define pre-q-ht
           (hash-ref (rt-l2-scratch rt) 'v2-mine-quarantine-ht #f))
         (define co-mps
@@ -13022,22 +13023,8 @@
                                        (exact->inexact (hash-ref a 'y -9999.0)))
                           3.0))) ; physics: <=3.0t worker melee/probe attack contact
                (append workers non-tumor-ally-bldgs))))
-  ;; W58-P0-1B: Track already-completed enemy Photon Cannons (`build-progress >= 1.0`, `7.5t` range)
-  ;; so workers NEVER pull into an armed Cannon's kill zone.
-  (define completed-enemy-cannons
-    (filter (lambda (eb)
-              (and (hash? eb)
-                   (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'photon-cannon)
-                   (>= (exact->inexact (hash-ref eb 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)))
-            enemy-bldgs))
   (define (in-completed-cannon-zone? px py)
-    (and (pair? completed-enemy-cannons)
-         (ormap (lambda (cb)
-                  (<= (fast-dist2d px py
-                                   (exact->inexact (hash-ref cb 'x 9999.0))
-                                   (exact->inexact (hash-ref cb 'y 9999.0)))
-                      7.5)) ; sc2-constant: 7.0t Photon Cannon weapon range + 0.5t safety buffer
-                completed-enemy-cannons)))
+    (mld:in-cannon-zone? px py cannon-hazards))
   (define (in-base-enemy-pred? e)
     (and (hash? e)
          (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
@@ -13225,7 +13212,7 @@
                 in-base-enemies)
         in-base-enemies))
   ;; W58-P0-1B: Classify early (<4:00 / 5376f) in-base (<=18.0t) proxy Cannon/Pylon rush targets
-  ;; strictly excluding completed Photon Cannons and any target inside a completed Cannon's 7.5t kill zone.
+  ;; strictly excluding completed Photon Cannons and any target inside a completed Cannon's firing range.
   (define in-base-warping-cannons
     (if (< frame 5376) ; pro-data: <4:00 (5376f) early Cannon rush window
         (filter (lambda (e)
@@ -13653,6 +13640,7 @@
                                            (or active-worker-rush-hold? zerg-prepool-all-evac?))))
        (define (available-defender? w allow-low-hp?)
          (and (def-worker-base-eligible? w #:allow-low-hp? allow-low-hp? #:min-hp def-worker-min-hp-now)
+              (not (in-completed-cannon-zone? (hash-ref w 'x base-x) (hash-ref w 'y base-y)))
               (or active-worker-rush-hold? early-proxy-cannon-pull? zerg-prepool-all-evac?
                   (not (mld:rotating-defender? step-fp w frame ally-dmg-frame-ht (rt-l2-scratch rt))))))
        (define elig-ws
@@ -14054,6 +14042,7 @@
      #:base-y base-y
      #:perception step-fp
      #:effects (hash-ref obs 'effects '())
+     #:cannon-hazards cannon-hazards
      #:l2s raid-evac-l2s
      #:cold-init-or-rewind? cold-init-or-rewind?
      #:synth-snapshot-jump? synth-snapshot-jump?
@@ -14150,6 +14139,8 @@
       (define main-mps0
         (filter (lambda (mp)
                   (and (> (hash-ref mp 'id 0) 0)
+                       (not (mld:mineral-patch-in-hostile-effect-zone?
+                             (hash-ref mp 'x base-x) (hash-ref mp 'y base-y) zoned-keepout-circles))
                        (<= (fast-dist2d base-x base-y
                                         (exact->inexact (hash-ref mp 'x 9999.0))
                                         (exact->inexact (hash-ref mp 'y 9999.0)))
@@ -14546,7 +14537,8 @@
         ;; when gas < 400G so a brief poke never freezes gas harvesting at 0 workers.
         (define gas-thr-val
           (cond
-            [gas-nuke-thr? 9000.0] ; physics: >=5000.0 lethal Nuke keep-out blocks gas refill and zero-gas rescue
+            [(or gas-nuke-thr? (mld:in-cannon-zone? bx by cannon-hazards))
+             9000.0] ; physics: lethal zone blocks gas refill and zero-gas rescue
             [(and near-th
                   (wsat:sat-base-info-enemy-threat-near? near-th)
                   (<= (fast-dist2d bx by (wsat:sat-base-info-x near-th) (wsat:sat-base-info-y near-th)) 14.5)) ; physics: <=14.5t threatened base geyser

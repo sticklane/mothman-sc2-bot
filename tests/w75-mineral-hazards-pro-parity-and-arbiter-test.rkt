@@ -240,6 +240,78 @@
      (check-eq? (fairplay-unit-cmd-target-kind split) 'unit)
      (check-equal? (fairplay-unit-cmd-target-unit-tag split) 88400))
 
+   (test-case "Workers leave a completed Cannon together and mine the safe side of the base"
+     ;; Replay geometry. The first Cannon is behind three Pylons beside the
+     ;; mineral arc. A new Pylon on the other side competes for defenders.
+     (define patches
+       (for/list ([p '((37 27) (30 33) (31 30) (35 28) (32 29) (31 32) (38 28) (31 34))]
+                  [id (in-naturals 1000)])
+         (hash 'id id 'type 'mineral-field 'x (car p) 'y (cadr p) 'mineral-contents 1500)))
+     (define wall
+       (for/list ([x '(25 26 25 49)] [y '(32 34 36 34)] [tag (in-naturals 4001)])
+         (hash 'id tag 'type 'pylon 'x x 'y y 'hp 200 'shield 200 'build-progress 1.0)))
+     (for ([race '(Terran Protoss Zerg)] [worker '(scv probe drone)]
+           [hall '(command-center nexus hatchery)] [gas '(refinery assimilator extractor)])
+       (define rt (make-live-bot-runtime #:race race))
+       (define at-risk
+         (append (make-workers worker 26.7 33.0 8 2000 23)
+                 (make-workers worker 31.0 34.5 4 2010)))
+       (define exposed (for/seteqv ([w (in-list at-risk)]) (hash-ref w 'id)))
+       (define idle (make-workers worker 36.0 36.0 5 2020 0))
+       (define obs
+         (hash 'frame 2600 'race race 'enemy-race 'Protoss
+               'minerals 30 'gas 0 'supply-used 17 'supply-cap 23
+               'base-x 37.0 'base-y 34.0 'natural-x 55.0 'natural-y 34.0 'enemy-x 150.0 'enemy-y 150.0
+               'expansion-pads '((37.0 . 34.0) (55.0 . 34.0) (150.0 . 150.0))
+               'mineral-patches patches 'ally-units (append at-risk idle) 'enemy-units '()
+               'ally-buildings
+               (list (hash 'id 3000 'type hall 'x 37.0 'y 34.0 'hp 1400 'build-progress 1.0)
+                     (hash 'id 3001 'type gas 'x 30.0 'y 31.0 'hp 400 'build-progress 1.0 'vespene-contents 1600))))
+       (define fought? #f)
+       ;; Probe pressure also activates the worker-rush controller.
+       (define attackers (make-workers 'probe 40.0 33.0 3 5000 23))
+       (define escaped (mutable-seteqv))
+       (define mined? #f)
+       (define reopened? #f)
+       (void (step-live-bot-runtime! rt obs))
+       (for ([f (in-range 2604 3072 4)])
+         (define powered? (< f 2940))
+         (define cannon
+           (hash 'id 4000 'type 'photon-cannon 'x 24.0 'y 36.0 'hp 150 'shield 150
+                 'powered? powered? 'build-progress (min 1.0 (+ 1.0 (/ (- f 2828) 640.0)))))
+         (define miners
+           (if (< f 2892) at-risk
+               (for/list ([w (in-list at-risk)])
+                 (hash-set* w 'x 36.5 'y 30.0 'order-ability-id 0))))
+         (define out
+           (step-live-bot-runtime!
+            rt (hash-set* obs 'frame f 'enemy-buildings (cons cannon wall)
+                          'enemy-units (if (and (not (eq? race 'Terran)) (<= 2828 f 2860)) attackers '())
+                          'ally-units (append miners idle))))
+         (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))])
+           (define tags (fairplay-unit-cmd-unit-tags cmd))
+           (define target (fairplay-unit-cmd-target-unit-tag cmd))
+           (define ability (fairplay-unit-cmd-ability-id cmd))
+           (cond
+             [(< f 2828)
+              (when (and (= ability 23) (= target 4000)) (set! fought? #t))]
+             [(and powered? (= ability 16) (<= f 2840))
+              (for ([tag tags] #:when (set-member? exposed tag))
+                (check-true (> (dist2 24 36 (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)) 8.375))
+                (set-add! escaped tag))]
+             [(and powered? (memv ability '(316 3685))) (check-not-equal? target 3001)]
+             [(memv ability '(295 298 1183 3666))
+              (cond
+                [powered?
+                 (check-false (memv target '(1001 1002 1005 1007 3001)))
+                 (when (memv target '(1000 1003 1004 1006)) (set! mined? #t))]
+                [(memv target '(1001 1005 1007)) (set! reopened? #t)])])))
+       (with-check-info (['race race])
+         (check-true fought?)
+         (check-equal? (set-count escaped) (set-count exposed))
+         (check-true mined?)
+         (check-true reopened?))))
+
    ;; -------------------------------------------------------------------------
    ;; 3. `sc2-def-rd21` 1-Base Liberator Zone Dodge & #5197582 Pre-Breach Wall Evac
    ;; -------------------------------------------------------------------------

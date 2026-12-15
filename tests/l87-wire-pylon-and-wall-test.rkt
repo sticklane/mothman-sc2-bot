@@ -1381,6 +1381,19 @@
                      (<= (pt-d (car ramp-cp) (cdr ramp-cp) 106.0 126.0) 13.5))
                 (format "best=~a allSafe=~a rampBest=~a" best all-safe? ramp-best))))
 
+;; A newly unpowered enemy Cannon must stop denying mineral patches.
+(let ()
+  (define gi (mk-gi 108.0 100.0 'Protoss))
+  (define units (list (mk-unit 8111 59 1 30.0 32.0)
+                      (mk-unit 8112 66 4 24.0 36.0 #:powered? #t)
+                      (mk-unit 8113 66 4 28.0 36.0 #:powered? #f)))
+  (reset-wire-state! gi units)
+  (define obs (sc2-observation->runtime-obs-hash (mk-obs 2828 17 23 units) #:game-info gi))
+  (define power
+    (for/hasheqv ([b (in-list (hash-ref obs 'enemy-buildings))])
+      (values (hash-ref b 'id) (hash-ref b 'powered?))))
+  (check-true "Enemy Cannon power reaches the runtime" (equal? power (hasheqv 8112 #t 8113 #f))))
+
 (printf "\n====================================================\n")
 (printf "Loop 87 Wire Pylon & Wall Test Results: ~a/~a passed (~a failed)\n" passed total failed)
 (printf "====================================================\n")

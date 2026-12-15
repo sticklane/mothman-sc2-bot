@@ -42,6 +42,8 @@
          (struct-out mineral-line-defense-result)
          (struct-out worker-rush-surround-result)
          reset-mineral-line-defense-scratch!
+         home-cannon-hazards
+         in-cannon-zone?
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
@@ -243,9 +245,37 @@
              [else (values haz scans)])]
           [else (values haz scans)]))))
 
-(define (extract-hostile-keepout-circles raw-effects)
+(define (home-cannon-hazards fp)
+  ;; The detector index only admits completed structures. In-progress
+  ;; Cannons remain valid worker targets until they can fire.
+  (cond
+    [(or (not (frame-perception? fp)) (zero? (fp-enemy-count fp 'photon-cannon))) '()]
+    [else
+     (define reach cannon-worker-range)
+     (for/list ([b (in-list (frame-perception-enemy-detectors fp))]
+                #:when (and (eq? (canon-struct-sym b) 'photon-cannon)
+                            (armed-cannon? b)
+                            (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f)))
+                #:when (fp-grid-ormap-within
+                        (frame-perception-ally-all-grid fp)
+                        (hash-ref b 'x) (hash-ref b 'y) 38.0 ; physics: home perimeter
+                        (lambda (e _d2)
+                          (and (fp-entry-bldg? e)
+                               (memq (fp-entry-sym e) SC2-TOWNHALL-STRUCTURE-SYMS)))))
+       (vector (hash-ref b 'x) (hash-ref b 'y) reach
+               (+ reach (unit-collision-radius 'scv))
+               (+ reach 1.0)))])) ; physics: a worker can mine a patch from its near edge
+
+(define (in-cannon-zone? x y hazards)
+  (for/or ([c (in-list hazards)])
+    (<= (dist2d x y (vector-ref c 0) (vector-ref c 1)) (vector-ref c 3))))
+
+(define (extract-hostile-keepout-circles raw-effects [cannon-hazards '()])
   (define-values (haz _scans) (extract-mineral-effect-circles raw-effects))
-  (for/list ([hv (in-list haz)])
+  (patch-keepouts (append haz cannon-hazards)))
+
+(define (patch-keepouts hazards)
+  (for/list ([hv (in-list hazards)])
     (vector (vector-ref hv 0) (vector-ref hv 1) (vector-ref hv 4))))
 
 (define (mineral-patch-in-hostile-effect-zone? mx my zoned-keepout-circles)
@@ -575,6 +605,7 @@
          #:base-y base-y
          #:perception step-fp
          #:effects [raw-effects '()]
+         #:cannon-hazards [cannon-hazards (home-cannon-hazards step-fp)]
          #:l2s raid-evac-l2s
          #:cold-init-or-rewind? cold-init-or-rewind?
          #:synth-snapshot-jump? synth-snapshot-jump?
@@ -625,11 +656,9 @@
     (hash-clear! dropship-near-th-ht))
   (hash-set! raid-evac-l2s 'v2-raid-evac-last-frame frame)
 
-  (define-values (hostile-effect-circles friendly-scan-circles)
-    (extract-mineral-effect-circles raw-effects))
-  (define zoned-keepout-circles
-    (for/list ([hv (in-list hostile-effect-circles)])
-      (vector (vector-ref hv 0) (vector-ref hv 1) (vector-ref hv 4))))
+  (define-values (effects friendly-scan-circles) (extract-mineral-effect-circles raw-effects))
+  (define hostile-effect-circles (append effects cannon-hazards))
+  (define zoned-keepout-circles (patch-keepouts hostile-effect-circles))
 
   ;; Track recent allied worker deaths (48f / ~2.14s TTL) for immediate first-death evac & mine splash signature
   (define prev-worker-pos-ht
@@ -730,12 +759,13 @@
          (not zero-econ-last-stand?)
          (pair? workers)))
 
-  (cond
-    [(not allow-raid-evac?)
+  (unless allow-raid-evac?
      (hash-clear! raid-evac-state-ht)
      (hash-clear! raid-evac-worker-ht)
-     (hash-clear! effect-dodge-ht)]
-    [else
+     (when (null? cannon-hazards) (hash-clear! effect-dodge-ht)))
+  ;; A separate worker rush must not strand miners under a Cannon.
+  ;; Keep the base evacuation disabled and move only unassigned workers.
+  (when (or allow-raid-evac? (pair? cannon-hazards))
      (define ready-gnd-ths
        (filter (lambda (th)
                  (and (hash? th)
@@ -764,7 +794,7 @@
                       (safe-fl (hash-ref th 'y 0.0) 0.0)
                       28.0 ; physics: >=28.0t exceeds all mineral-line raid/siege/dropship prepull horizons
                       (lambda (_ee _d2) #t)))))))
-     (unless peaceful-mineral-lines?
+     (when (and allow-raid-evac? (not peaceful-mineral-lines?))
      (define grounded-th-cnt (length ready-gnd-ths))
      (define worker-retry-sec 1.07) ; governor-param: time between individual move attempts
      (define single-line? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
@@ -1953,7 +1983,7 @@
                              #:unit-tags wtags #:ability-id 16 #:target-kind 'point
                              #:target-x dx-tgt #:target-y dy-tgt)
                             out-intents))))]
-           [else (release-raid-base-workers! tid)])))
+           [else (release-raid-base-workers! tid)]))))
 
      ;; Active Hostile `obs 'effects` Circle Lateral Patch-Dodge (1-Base & Multi-Base, `sc2-def-rd21`):
      ;; Keeps `v2-raid-evac-state-ht` & `v2-raid-evac-worker-ht` untouched on 1 base (`W58-P0-1D` contract)
@@ -2098,7 +2128,7 @@
                        (not (set-member? raid-evac-active-wset wid))
                        (not (set-member? claimed-builders wid))
                        (not (set-member? leased-def-set wid)))
-              (hash-set! rel-def-ht wid frame))))]))])
+              (hash-set! rel-def-ht wid frame))))]))
 
   (mineral-line-defense-result
    raid-evac-active-wset

@@ -976,16 +976,19 @@
         16.0 ; physics: Carrier leash plus collision radii
         (lambda (e d2)
           (define es (fp-entry-sym e))
-          (and (fp-entry-air? e)
-               (not (fp-entry-hallucination? e))
-               (not (fp-entry-bldg? e))
-               (not (eq? es 'liberator)) ; physics: only Defender Mode fires at ground units
-               (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
-               (sc2-unit-can-attack-ground? es)
-               (let ([er (unit-collision-radius es)])
-                 (and (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats es) 'ground-range)
-                                     er (unit-collision-radius 'scv))))
-                      (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e) er))))))))
+          (or (and (eq? es 'photon-cannon)
+                   (<= d2 (sqr cannon-worker-range))
+                   (armed-cannon? (fp-entry-unit e)))
+              (and (fp-entry-air? e)
+                   (not (fp-entry-hallucination? e))
+                   (not (fp-entry-bldg? e))
+                   (not (eq? es 'liberator)) ; physics: only Defender Mode fires at ground units
+                   (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
+                   (sc2-unit-can-attack-ground? es)
+                   (let ([er (unit-collision-radius es)])
+                     (and (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats es) 'ground-range)
+                                         er (unit-collision-radius 'scv))))
+                          (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e) er)))))))))
 
 (define (depot-ground-combat-threat-near? fp bx by)
   (define near-gnd
