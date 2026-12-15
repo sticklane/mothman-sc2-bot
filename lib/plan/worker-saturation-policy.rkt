@@ -1826,23 +1826,32 @@
         (define idle-cd (if (> cur-loop 4032) 32 24)) ; governor-param: 32f post-3:00 vs 24f early idle retry cd
         (define idle-by-dst (make-hasheqv))
         (define dst-cand-mins-ht (make-hasheqv))
+        ;; After an evacuation a worker may be idle while still carrying
+        ;; cargo. A gather order resumes mining. Never interrupt a return
+        ;; already in progress (idle-workers contains only empty orders).
+        (define vacancies (make-hasheqv))
+        (for ([th (in-list under-townhalls)])
+          (hash-set! vacancies (sat-base-info-tag th) (- (th-effective-ideal th) (th-effective-assigned th))))
         (for ([w (in-list idle-workers)]
               #:when (let ([wtag (sat-worker-info-tag w)])
                        (and (not (set-member? commanded-this-frame wtag))
-                            (not (worker-carrying-cargo? w))
-                            (not (worker-returning-cargo? w))
                             (>= (- cur-loop (hash-ref idle-last-ht wtag -1000)) idle-cd)))) ; governor-param: -1000 never-issued sentinel
+          ;; Fill the nearest safe line with space before crossing the map.
+          ;; Count this frame's assignments without committing withheld orders.
+          (define available
+            (filter (lambda (th)
+                      (positive? (hash-ref vacancies (sat-base-info-tag th))))
+                    under-townhalls))
+          (define choices (if (pair? available) available safe-online-townhalls))
+          (define wx (fl-num (sat-worker-info-x w)))
+          (define wy (fl-num (sat-worker-info-y w)))
           (define dst-th
-            (cond
-              [(pair? under-townhalls) (first under-townhalls)]
-              [(pair? safe-online-townhalls)
-               (define wx (fl-num (sat-worker-info-x w)))
-               (define wy (fl-num (sat-worker-info-y w)))
-               (argmin (lambda (th)
-                         (fl-dist wx wy (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))
-                       safe-online-townhalls)]
-              [else #f]))
+            (and (pair? choices)
+                 (argmin (lambda (th)
+                           (fl-dist wx wy (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))
+                         choices)))
           (define dkey (if dst-th (sat-base-info-tag dst-th) 0)) ; physics: 0 fallback destination key
+          (when (pair? available) (hash-update! vacancies dkey sub1))
           (unless (hash-has-key? dst-cand-mins-ht dkey)
             (hash-set! dst-cand-mins-ht dkey
                        (if (and dst-th (pair? (minerals-near-th dst-th)))

@@ -1229,7 +1229,9 @@
              (cond
                [is-unbound-sync-glance?
                 (set-camera-scheduler-last-unbound-sync-frame! sched frame)]
-               [is-macro-glance?
+               ;; A perimeter check never visited a mineral line. Charging
+               ;; it against the economy cooldown can starve idle workers.
+               [(and is-macro-glance? (not (eq? best-reg 'perimeter-watch)))
                 (set-camera-scheduler-last-macro-glance-frame! sched frame)])
              (when (and (not routine-dwell-done?)
                         crisis-override-ok?

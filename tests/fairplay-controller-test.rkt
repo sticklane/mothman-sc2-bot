@@ -1297,6 +1297,40 @@
     (check-equal? (hash-ref (hash-ref ov-audit 'metrics) 'dup_spam_pct) 0.0)
     (check-true (hash-ref (hash-ref ov-audit 'gates) 'FP6_HUMAN_EPM_AND_SPAM_RATIO)))
 
+  (test-case "Perimeter checks cannot indefinitely postpone mining while the camera follows a battle"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 128.0 #:initial-cam-y 120.0))
+    (define bases '((72.0 . 171.0) (93.0 . 143.0) (98.0 . 173.0)))
+    (define (unit id type pt)
+      (hasheq 'id id 'type type 'x (car pt) 'y (cdr pt) 'hp 100 'max-hp 100 'build-progress 1.0))
+    (define fp
+      (build-frame-perception
+       11000
+       (for/list ([i (in-range 48)]) (unit (+ 500 i) 'probe (list-ref bases (quotient i 16))))
+       (for/list ([pt (in-list bases)] [id (in-naturals 10)]) (unit id 'nexus pt))
+       '() '() #:race 'Protoss))
+    (define army (make-camera-bid #:region-id 'main-army #:focus-x 128.0 #:focus-y 120.0
+                                  #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24))
+    (define pending
+      (for*/list ([i (in-range 3)] [j (in-range 0 16 3)])
+        (define pt (list-ref bases i))
+        (define start (+ 500 (* 16 i)))
+        (define tags (range (+ start j) (+ start (min 16 (+ j 3)))))
+        (define dir (sat-directive 'harvest-gather tags (+ 800 (* 16 i) j) #t 'idle-worker-recovery))
+        (sat-cmd->intent-cmd dir (+ (car pt) (/ j 3.0)) (+ (cdr pt) 6.0)
+                             #:base-id (list-ref '(base-1 base-2 base-3) i))))
+    (define sent (mutable-seteqv))
+    (for ([frame (in-range 11000 (+ 11000 FAIRPLAY-LOOPS-PER-MIN) 4)] #:break (null? pending))
+      (define res (step-human-attention-controller! ctrl fp frame pending (list army)))
+      (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands res))]
+             #:when (= (fairplay-unit-cmd-ability-id cmd) 3666)
+             [tag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+        (set-add! sent tag))
+      (set! pending (filter (lambda (it)
+                              (not (andmap (lambda (tag) (set-member? sent tag)) (intent-cmd-unit-tags it))))
+                            pending)))
+    (check-equal? (set-count sent) 48))
+
   (test-case "Wave 2.4 Pass 2 (2): FP-7 perimeter-watch maintains mean_spm >= 7.0 on long 1-surviving-base siege"
     (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                   #:initial-cam-x 32.0

@@ -180,6 +180,33 @@
                (not (memv 312 all-cmd-tags)))
           (format "L66-WS(4): Sec 0b urgent coalesced evac + Sec 1 idle rescue skips excluded/leased (gds=~a)" gds)))
 
+;; A raid can leave miners idle at several bases, some still holding cargo.
+(let ()
+  (define bases (list (mk-b 1 32.0 30.0 #:asgn 12 #:patches '(501))
+                      (mk-b 2 72.0 30.0 #:asgn 14 #:patches '(502))))
+  (define patches (list (mk-m 501 32.0 36.0 #:owner 1) (mk-m 502 72.0 36.0 #:owner 2)))
+  (define ws (list (mk-w 301 72.0 34.0 #:min? #t)
+                   (mk-w 302 32.0 34.0 #:gas? #t)
+                   (mk-w 303 72.0 35.0)
+                   (mk-w 304 72.0 35.0)
+                   (mk-w 305 72.0 35.0 #:min? #t #:ab 299 #:tgt 2)
+                   (mk-w 306 72.0 35.0 #:gas? #t #:lease? #t)
+                   (mk-w 307 72.0 35.0 #:min? #t #:excl? #t)))
+  (define (orders bs)
+    (define ds
+      (evaluate-worker-saturation-policy!
+       (make-worker-sat-state) #:loop 11000 #:race 'Protoss #:minerals 85 #:gas 45
+       #:workers ws #:bases bs #:gas-buildings '() #:minerals-fields patches #:closed-loop? #t))
+    (for*/list ([d (in-list (gather-dirs ds))] [id (in-list (sat-directive-unit-tags d))])
+      (cons id (sat-directive-target-tag d))))
+  (for ([bs (in-list (list bases (reverse bases)))])
+    (check! (equal? (sort (orders bs) < #:key car)
+                    '((301 . 502) (302 . 501) (303 . 502) (304 . 501)))
+            "Resume idle carriers locally, reserve vacancies and leave active returns and leases alone"))
+  (define danger (orders (list (car bases) (struct-copy sat-base-info (cadr bases) [enemy-threat-near? 'lethal]))))
+  (check! (and (pair? danger) (andmap (lambda (r) (= (cdr r) 501)) danger))
+          "Keep idle workers away from the overrun line"))
+
 ;; =============================================================================
 ;; 4. Sec 0a/2/4: Gas Fill, Float Hysteresis, Worker-Crisis Evac & Zero-Gas Rescue
 ;; =============================================================================
