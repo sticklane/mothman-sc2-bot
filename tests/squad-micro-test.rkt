@@ -76,6 +76,58 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "A Tank standoff keeps mobile support clear and leaves deployed weapons available"
+     (define lurkers
+       (for/list ([i (in-range 5)])
+         (mk-unit (+ 100 i) 'lurker-burrowed 76 (+ 86 i))))
+     (define hydras
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 200 i) 'hydralisk 73 (+ 85 i))))
+     (define tanks
+       (list (mk-unit 301 'siege-tank-sieged 86 88)
+             (mk-unit 302 'siege-tank-sieged 85 86)
+             (mk-unit 303 'siege-tank-sieged 85 89)
+             (mk-unit 304 'siege-tank-sieged 88 88)))
+     (define enemies
+       (append tanks (for/list ([i (in-range 12)])
+                       (mk-unit (+ 400 i) 'marine 84 (+ 85 (* i 0.5))))))
+     (define (orders state cam army)
+       (define reg (make-squad-registry))
+       (define tags (map (lambda (u) (hash-ref u 'tag)) army))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq state)
+       (set-squad-record-state-entered-frame! sq 8990)
+       (set-squad-record-objective-x! sq 86.0)
+       (set-squad-record-objective-y! sq 88.0)
+       (define fp (build-frame-perception 9000 army '() enemies '() #:race 'Zerg))
+       (define view (squad-view 'main-army state tags #f 74.0 88.0 31.0 #f))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 9000 #:cam-x cam #:cam-y 88.0
+          #:focused-squad-id (if (= cam 32.0) 'home-defense 'main-army)))
+       (step-squad-micro! reg (make-squad-ability-state) fp (list view) budget (make-order-ledger)))
+     (define (moves bs)
+       (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs))
+     (define mixed (append lurkers hydras))
+     (for* ([state '(stage commit)] [cam '(32.0 78.0 84.0)])
+       (define bs (orders state cam mixed))
+       (check-equal? (length (moves bs)) 1)
+       (define move (car (moves bs)))
+       (check-equal? (sort (tactical-command-batch-unit-tags move) <)
+                     (map (lambda (u) (hash-ref u 'tag)) hydras))
+       (define x (tactical-command-batch-target-x move))
+       (define y (tactical-command-batch-target-y move))
+       (for ([tank tanks])
+         (check-true (>= (d2 x y (hash-ref tank 'x) (hash-ref tank 'y)) 13.5)))
+       (when (= cam 78.0)
+         (check-true (for/or ([b bs])
+                       (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                            (equal? (sort (tactical-command-batch-unit-tags b) <)
+                                    '(100 101 102 103 104)))))))
+     (check-equal? (moves (orders 'retreat 32.0 lurkers)) '())
+     (check-equal? (length (tactical-command-batch-unit-tags (car (moves (orders 'retreat 32.0 mixed))))) 8))
+
    (test-case "W63-P1-3 (#5188634): 43-unit Terran Bio+Tank at f=54000 vs 0 mobile army + 2 OCs + 3 Turrets bypasses bio-tank-sync-vec with 0 back-moves"
      ;; 43-unit ground army: 6 Sieged Tanks @(86, 65) + 25 Marines + 12 Marauders @(94, 70) -> 67 supply >= 60.0
      (define tanks-6

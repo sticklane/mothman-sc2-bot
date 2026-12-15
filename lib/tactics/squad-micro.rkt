@@ -1712,6 +1712,12 @@
                   (or (eq? (hash-ref u 'burrowed #f) #t)
                       (eq? (hash-ref u 'is-burrowed #f) #t)))))))
 
+;; A move cannot relocate deployed artillery. Keep it eligible for attack
+;; orders and let the mode controller decide when to pack up.
+(define (mobile-point-tags fp tags)
+  (filter (lambda (t) (not (immobile-rooted-siege-unit? (and fp (fp-ally-unit-by-tag fp t)))))
+          tags))
+
 (define (high-templar-suppress-psi-blast? u pool enemy-entries [ally-upgrades '()])
   (and (hash? u)
        (eq? (uh-sym u) 'high-templar)
@@ -2795,7 +2801,7 @@
     [else 0.0]))
 
 (define (compute-tank-siege-line-standoff-pt/eval
-         fp sid scx scy home-x home-y ag eg non-siege-gnd-u other-u near-tanks)
+         fp sid scx scy home-x home-y ag eg non-siege-gnd-u other-u near-tanks point-visible?)
   (define tn (exact->inexact (length near-tanks)))
   (define-values (tsx tsy ntk _ntd)
     (for/fold ([sx 0.0] [sy 0.0] [bt (car near-tanks)] [bd 999.0]) ([te (in-list near-tanks)])
@@ -2854,19 +2860,28 @@
                      [ady (if (fl>= d0 0.5) dy0 (fl- home-y tcy))]
                      [ad (flmax 1.0 (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))]
                      [ux (fl/ adx ad)] [uy (fl/ ady ad)])
-                (let loop ([r 14.0]) ; physics: 14.0t nominal standoff inside 13.5..14.5t safe band outside 13.0t Tank splash
+                ;; A minimap click can round toward the Tank line. Check the
+                ;; actual grid point, including when the camera clips the target.
+                (let loop ([r 14.0]) ; physics: 14.0t nominal standoff outside 13.0t Tank range
                   (define sx (clamp-playable (fl+ ntx (fl* r ux))))
                   (define sy (clamp-playable (fl+ nty (fl* r uy))))
-                  (if (or (fl>= r TANK-SIEGE-LINE-STANDOFF-MAX-TILES)
+                  (define visible? (point-visible? sx sy))
+                  (define tx (if visible? sx (quantize-minimap sx)))
+                  (define ty (if visible? sy (quantize-minimap sy)))
+                  (define limit
+                    (if visible? TANK-SIEGE-LINE-STANDOFF-MAX-TILES
+                        (fl+ TANK-SIEGE-LINE-STANDOFF-MAX-TILES OFFSCREEN-MINIMAP-GRID-TILES)))
+                  (if (or (fl>= r limit)
                           (for/and ([te (in-list near-tanks)])
-                            (fl>= (dist2d sx sy (fp-entry-x te) (fp-entry-y te)) TANK-SIEGE-LINE-STANDOFF-MIN-TILES)))
+                            (fl>= (dist2d tx ty (fp-entry-x te) (fp-entry-y te)) TANK-SIEGE-LINE-STANDOFF-MIN-TILES)))
                       (vector non-siege-gnd-u other-u sx sy)
                       (loop (fl+ r 0.25))))))))) ; physics: 0.25t standoff clearance step
 
 ;; W59-P1-5B: Tank Siege-Line 13.5..14.5t Approach Standoff
 ;; Holds ground non-siege squads (Bio, Roach/Hydra, Gateway) outside overlapping 13t Tank splash
 ;; when facing >=4 enemy siege-tank-sieged within 15.0t WITHOUT active siege cover AND local parity < 1.8x.
-(define (compute-tank-siege-line-standoff-pt fp sid st scx scy rem-units enemy-entries home-x home-y)
+(define (compute-tank-siege-line-standoff-pt fp sid st scx scy rem-units enemy-entries home-x home-y
+                                            #:point-visible? [point-visible? (lambda (x y) #t)])
   (and (frame-perception? fp)
        (memq st '(commit stage))
        (pair? rem-units)
@@ -2906,7 +2921,7 @@
                         acc)])
                 (and (>= (length near-tanks) 4) ; pro-data: >=4 overlapping enemy Sieged Tanks form lethal splash wall
                      (compute-tank-siege-line-standoff-pt/eval
-                      fp sid scx scy home-x home-y ag eg non-siege-gnd-u other-u near-tanks)))))))
+                      fp sid scx scy home-x home-y ag eg non-siege-gnd-u other-u near-tanks point-visible?)))))))
 
 ;; W60-P1-4B (#5188742/#5189592): Dense Static-Defense Fortress 8.5..9.5t Siege Standoff
 (define (compute-static-defense-fortress-standoff-pt/eval
@@ -3967,12 +3982,15 @@
      (define next-is-atk? (and (vector? next-item) (eq? (vector-ref next-item 2) 'batch-attack-pos)))
      (define qwx (quantize-minimap (if (vector? next-item) (vector-ref next-item 0) (car next-item))))
      (define qwy (quantize-minimap (if (vector? next-item) (vector-ref next-item 1) (cdr next-item))))
-     (define qb (tactical-command-batch sid 'control-group #f
-                                        (if next-is-atk? 'batch-attack-pos 'batch-move)
-                                        (if next-is-atk? 'attack 'move)
-                                        tags 0 qwx qwy #t)) ; pro-data: queue? = #t shift-queued waypoint
-     (set-squad-record-last-offscreen-frame! sq frame)
-     (list qb)]
+     (define waypoint-tags (if next-is-atk? tags (mobile-point-tags fp tags)))
+     (cond
+       [(null? waypoint-tags) '()]
+       [else
+        (set-squad-record-last-offscreen-frame! sq frame)
+        (list (tactical-command-batch sid 'control-group #f
+                                     (if next-is-atk? 'batch-attack-pos 'batch-move)
+                                     (if next-is-atk? 'attack 'move)
+                                     waypoint-tags 0 qwx qwy #t))])]
     [else
      (define harass-flank-wp
        (and (eq? sid 'harass-prong-a)
@@ -4000,7 +4018,7 @@
               (and (pair? off-us)
                    (or (compute-tank-siege-line-standoff-pt
                         fp sid st (squad-view-centroid-x sv) (squad-view-centroid-y sv)
-                        off-us '() home-x home-y)
+                        off-us '() home-x home-y #:point-visible? (lambda (x y) #f))
                        (compute-static-defense-fortress-standoff-pt
                         fp sid st (squad-view-centroid-x sv) (squad-view-centroid-y sv)
                         off-us '() home-x home-y #:nav-meta nav-meta #:offscreen-minimap? #t))))))
@@ -4317,9 +4335,12 @@
                   caster-off-tags
                   tags)))
         (define eff-tags
-          (if (and (eq? kind 'batch-move) (not cohort-retreat-off?))
-              (filter (lambda (t) (not (offscreen-viper-125e-cast-hold? t))) eff-tags0)
-              eff-tags0))
+          (cond
+            [(eq? kind 'batch-move)
+             (define movers (mobile-point-tags fp eff-tags0))
+             (if cohort-retreat-off? movers
+                 (filter (lambda (t) (not (offscreen-viper-125e-cast-hold? t))) movers))]
+            [else eff-tags0]))
         (define ab-sym
           (cond
             [(eq? kind 'batch-attack-pos) 'attack]
@@ -5392,7 +5413,7 @@
              'batch-move
              raw-kind))
        (define ab-sym (if (eq? kind 'batch-attack-pos) 'attack (if (eq? raw-kind 'batch-attack-pos) 'move raw-ab-sym)))
-       (define tags (if (eq? kind 'batch-attack-pos) non-unarmed-tags base-tags))
+       (define tags (if (eq? kind 'batch-attack-pos) non-unarmed-tags (mobile-point-tags fp base-tags)))
        (define-values (eff-tx eff-ty)
          (if (memq ab-sym '(move urgent-retreat))
              (clamp-colossus-artillery-safe-move-xy fp tags tx ty scx scy)
@@ -5417,6 +5438,7 @@
                           (and (not (hash-has-key? acted-tags t))
                                (not (hash-has-key? local-acted t))
                                (not (mobile-move-excluded-unit? u0))
+                               (not (and (eq? kind 'batch-move) (immobile-rooted-siege-unit? u0)))
                                (not (and (eq? kind 'batch-move)
                                          (hash? u0)
                                          (eq? (uh-sym u0) 'viper)
@@ -8556,7 +8578,8 @@
           (define tank-standoff-c
             (and (not ramp-hold-pt)
                  (not uphill-hold-pt-c)
-                 (or (compute-tank-siege-line-standoff-pt fp sid eff-st scx scy rem-units enemy-entries home-x home-y)
+                 (or (compute-tank-siege-line-standoff-pt fp sid eff-st scx scy rem-units enemy-entries home-x home-y
+                                                          #:point-visible? point-in-safe-viewport?)
                      (compute-static-defense-fortress-standoff-pt
                       fp sid eff-st scx scy rem-units enemy-entries home-x home-y #:nav-meta nav-meta))))
           (cond
@@ -8801,7 +8824,8 @@
           (define stage-ab   (if stage-safe-move? 'move 'attack))
           (define tank-standoff-s
             (and (not uphill-hold-pt-s)
-                 (or (compute-tank-siege-line-standoff-pt fp sid eff-st scx scy rem-units enemy-entries home-x home-y)
+                 (or (compute-tank-siege-line-standoff-pt fp sid eff-st scx scy rem-units enemy-entries home-x home-y
+                                                          #:point-visible? point-in-safe-viewport?)
                      (compute-static-defense-fortress-standoff-pt
                       fp sid eff-st scx scy rem-units enemy-entries home-x home-y #:nav-meta nav-meta))))
           (define (unloaded-escort-prism? u)
