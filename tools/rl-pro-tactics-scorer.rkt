@@ -90,6 +90,7 @@
          score-pro-deep-5-axes
          evaluate-pro-deep-neural-alignment
          evaluate-situational-curve-neural-alignment
+         parse-replay-rl-trajectories
          extract-pro-curve-rl-windows
          extract-mothman-arena-rl-windows
          fit-linear-value-baseline
@@ -1622,58 +1623,13 @@
       (string-contains? upg "ArmorsLevel")
       (string-contains? upg "ShieldsLevel")))
 
-(define (owm-combat-upg-str? upg)
-  (and (not (string=? upg ""))
-       (not (string-prefix? upg "Spray"))
-       (not (string-prefix? upg "RewardDance"))
-       (not (string-prefix? upg "GameHeart"))
-       (not (string-prefix? upg "GhostAlternate"))
-       (not (string-contains? upg "Observer"))
-       (or (combat-upg-str? upg)
-           (string-contains? upg "PlatingLevel")
-           (string-contains? upg "Stimpack")
-           (string-contains? upg "ShieldWall")
-           (string-contains? upg "CombatShield")
-           (string-contains? upg "PunisherGrenades")
-           (string-contains? upg "Concussive")
-           (string-contains? upg "HighCapacityBarrels")
-           (string-contains? upg "Infernal")
-           (string-contains? upg "Drill")
-           (string-contains? upg "SmartServos")
-           (string-contains? upg "Banshee")
-           (string-contains? upg "PersonalCloaking")
-           (string-contains? upg "Battlecruiser")
-           (string-contains? upg "Cyclone")
-           (string-contains? upg "HiSecAutoTracking")
-           (string-contains? upg "zerglingmovementspeed")
-           (string-contains? upg "zerglingattackspeed")
-           (string-contains? upg "GlialReconstitution")
-           (string-contains? upg "TunnelingClaws")
-           (string-contains? upg "CentrifugalHooks")
-           (string-contains? upg "GroovedSpines")
-           (string-contains? upg "MuscularAugments")
-           (string-contains? upg "DiggingClaws")
-           (string-contains? upg "AdaptiveTalons")
-           (string-contains? upg "LurkerRange")
-           (string-contains? upg "ChitinousPlating")
-           (string-contains? upg "AnabolicSynthesis")
-           (string-contains? upg "NeuralParasite")
-           (string-contains? upg "Charge")
-           (string-contains? upg "Blink")
-           (string-contains? upg "AdeptPiercingAttack")
-           (string-contains? upg "ResonatingGlaives")
-           (string-contains? upg "PsiStorm")
-           (string-contains? upg "ExtendedThermalLance")
-           (string-contains? upg "GraviticDrive")
-           (string-contains? upg "AnionPulseCrystals")
-           (string-contains? upg "FluxVanes"))))
-
 (define (spike-upg-str? upg)
   (or (combat-upg-str? upg)
       (string-contains? upg "Stimpack")
       (string-contains? upg "ShieldWall")
       (string-contains? upg "zerglingmovementspeed")
       (string-contains? upg "GlialReconstitution")
+      (string=? upg "CentrificalHooks")
       (string-contains? upg "CentrifugalHooks")
       (string-contains? upg "Charge")
       (string-contains? upg "Blink")
@@ -1756,7 +1712,8 @@
 
 ;; Parses a single LotV replay into morph-clean causal-vision + `owm-state-net` RL trajectory windows.
 (define (parse-replay-rl-trajectories rep-path rep-id source-sym specs-ht
-                                      #:target-bot-name [target-bot-name #f])
+                                      #:target-bot-name [target-bot-name #f]
+                                      #:decode-events [decode-events decode-tracker-stream])
   (with-handlers ([exn:fail? (lambda (_) #f)])
     (define mpq (read-mpq-files rep-path #:filenames '("replay.details" "replay.tracker.events")))
     (and mpq
@@ -1765,7 +1722,7 @@
          (let ()
            (define-values (details _) (decode-versioned (hash-ref mpq "replay.details") 0))
            (define plist (if (hash? details) (hash-ref details 0 '()) '()))
-           (define evs (decode-tracker-stream (hash-ref mpq "replay.tracker.events")))
+           (define evs (decode-events (hash-ref mpq "replay.tracker.events")))
            (define start-xy (make-hasheqv))
            (define start-th-tag (make-hasheqv))
            (define rolled-race (make-hasheqv))
@@ -2112,14 +2069,14 @@
                          (set! combat-deaths (reverse combat-deaths))
 
                          ;; Pass 2: Chronological simulation with strictly CAUSAL enemy vision memory
-                         ;; and `evaluate-owm-state-net` opponent-state predictions (ZERO oracle leakage!)
+                         ;; and opponent estimates reconstructed from tracker sightings.
                          (define live-units (make-hasheqv))
                          (define idx->tag (make-hasheqv))
                          (define latest-stats (make-hasheqv))
                          (define last-sample-sec (make-hasheqv (list (cons pA -999.0) (cons pB -999.0))))
                          (define comp-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
-                         (define seen-enemy-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
-                         (define owm-true-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
+                         ;; A tracker sighting or death cannot reveal the opponent's research
+                         ;; history. Keep only evidence from visible forms such as Warp Gates.
                          (define owm-seen-enemy-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
                          (define last-spike-sec (make-hasheqv (list (cons pA -999.0) (cons pB -999.0))))
                          (define last-contact-by-pid (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
@@ -2231,8 +2188,6 @@
                                            (vector eut (vector-ref sp 7) (vector-ref sp 8) is-wk? cur-sec)))
                               (when is-cmb?
                                 (hash-set! last-contact-by-pid vw cur-sec)
-                                (hash-set! seen-enemy-upgs vw (hash-ref comp-upgs qp 0))
-                                (hash-set! owm-seen-enemy-upgs vw (hash-ref owm-true-upgs qp 0))
                                 (define our-main (hash-ref start-xy vw))
                                 (when (and (<= cur-sec 190.0)
                                            (<= (dist-xy ex ey (car our-main) (cdr our-main)) 38.0))
@@ -2343,13 +2298,9 @@
                                       (when (> w-v 0.0)
                                         (hash-update! own-res-lost-w-by-pid dead-cp (lambda (s) (+ s w-v)) 0.0))
                                       (when conf?
-                                        (hash-set! last-contact-by-pid opp-cp sec)
-                                        (hash-set! seen-enemy-upgs opp-cp (hash-ref comp-upgs dead-cp 0))
-                                        (hash-set! owm-seen-enemy-upgs opp-cp (hash-ref owm-true-upgs dead-cp 0)))
+                                        (hash-set! last-contact-by-pid opp-cp sec))
                                       (when (equal? kpid opp-cp)
-                                        (hash-set! last-contact-by-pid dead-cp sec)
-                                        (hash-set! seen-enemy-upgs dead-cp (hash-ref comp-upgs opp-cp 0))
-                                        (hash-set! owm-seen-enemy-upgs dead-cp (hash-ref owm-true-upgs opp-cp 0)))
+                                        (hash-set! last-contact-by-pid dead-cp sec))
                                       (cond
                                         [wk?
                                          (hash-update! own-wk-lost-by-pid dead-cp (lambda (s) (+ s 1.0)) 0.0)
@@ -2375,8 +2326,6 @@
                                 (when (memv cp active-pids)
                                   (when (combat-upg-str? upg)
                                     (hash-update! comp-upgs cp add1 0))
-                                  (when (owm-combat-upg-str? upg)
-                                    (hash-update! owm-true-upgs cp add1 0))
                                   (when (spike-upg-str? upg)
                                     (hash-set! last-spike-sec cp sec)))]
                                [(8)
@@ -3041,11 +2990,12 @@
                                                    (and (<= sec 210.0) (<= workers 21.0) (>= ally-val 350.0))))
                                           (flclamp (/ (- 270.0 sec) 270.0) 0.0 1.0)
                                           0.0))
+                                    ;; Numeric unit upgrade levels are absent from tracker
+                                    ;; sightings. Match the live one-tier floor for an observed tech.
+                                    (define enemy-upg-adv
+                                      (fl- (flmin 1.0 owm-seen-u-cnt) (to-fl (hash-ref comp-upgs cp))))
                                     (define upg-diff-norm
-                                      (flclamp (fltanh-s (/ (to-fl (- (hash-ref comp-upgs cp)
-                                                                      (hash-ref seen-enemy-upgs cp)))
-                                                            2.0))
-                                               -1.0 1.0))
+                                      (flclamp (fltanh-s (fl/ (fl- 0.0 enemy-upg-adv) 2.0)) -1.0 1.0))
                                     (define clade-prior-w
                                       (if (< retained-enemy-val 600.0)
                                           (flclamp (/ (- 600.0 retained-enemy-val) 600.0) 0.0 1.0)
@@ -3291,8 +3241,6 @@
                                            (> sec 180.0)
                                            (or (hash-ref has-early-proxy cp #f)
                                                (and (<= our-bases 1) (>= sec 210.0)))))
-                                    (define enemy-upg-adv
-                                      (to-fl (- (hash-ref seen-enemy-upgs cp 0) (hash-ref comp-upgs cp 0))))
                                     (define sit-weights
                                       (infer-pro-situation-posterior
                                        r-sym er-sym cur-frame
@@ -5122,6 +5070,38 @@
          (round-n (- (hash-ref flow-trained 'gas_starved_combat_power)
                      (hash-ref flow-prior 'gas_starved_combat_power))
                   1))))
+
+(module+ test
+  (require rackunit racket/runtime-path)
+  (define-runtime-path replay "../replays/Mothman-Z-full.SC2Replay")
+  (define-values (specs _meta _live?) (load-pro-deep-specs))
+  ;; Keep all movement, deaths and sightings identical. The Terran player
+  ;; completes Stim, Combat Shield, Concussive Shells and infantry weapons.
+  (define (windows without-player)
+    (define (decode raw)
+      (for/list ([event (in-list (decode-tracker-stream raw))]
+                 #:unless (and (= 5 (cadr event))
+                               (equal? without-player (hash-ref (caddr event) 0 0))))
+        event))
+    (define result
+      (parse-replay-rl-trajectories replay 1 'mothman-arena specs #:decode-events decode))
+    (check-true (pair? result))
+    result)
+  (define original (windows #f))
+  (for ([player '(1 2)] [owner '(Zerg Terran)])
+    (define hidden (windows player))
+    (for ([race '(Zerg Terran)])
+      (define (perspective entries)
+        (filter (lambda (w) (eq? race (rl-trajectory-window-race-sym w))) entries))
+      (define before (perspective original))
+      (define after (perspective hidden))
+      (check-true (pair? before))
+      (check-equal? (length before) (length after))
+      (if (eq? race owner)
+          (check-not-equal? (map rl-trajectory-window-x before) (map rl-trajectory-window-x after)
+                            "The player who completed the research should know about it")
+          (check-true (equal? before after)
+                      "Hidden enemy research must not alter observations, actions or rewards")))))
 
 (module+ main
   (define json-out-path #f)

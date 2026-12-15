@@ -140,6 +140,16 @@ From the source tree, run `python3 -B tools/eval-loop/owm_dataset.py ~/sc2-local
 
 New logs record the exact opponent model inputs and decoder bounds at each belief report. For older recordings the trainer uses confirmed bases and gas, ignores inferred upgrades and reconstructs vision from the tracker. Check the recorded and reconstructed groups separately. The trainer adjusts only the upgrade output. The other outputs and hidden layers stay frozen.
 
+Use `racket tools/train-local-owm.rkt --recorded-only MANIFEST OUTPUT` to train and score on the recorded inputs alone. Use a different output directory for each fit. Compare that result with the recorded subset of the mixed fit, including the per-opponent cross-validation scores. Check how many games and opponents each covers. A large improvement on reconstructed inputs can hide a regression on recorded inputs.
+
+Reports marked `tracker-research-v2` include research such as Warp Gate, Burrow and Baneling speed that the older replay labels missed. Compare both models against the same labels. In tactical training, a sighting or a casualty no longer discloses the opponent's upgrade count. A visible Warp Gate still provides evidence of its own research. Tracker sightings lack the numeric weapon and armor levels a live bot can inspect.
+
+Use `--pro-corpus DIR` on `tools/train-goal-cortex.rkt` to fit a selected replay directory. Keep validation games out of that directory. Set `--weights-out` to an experiment file outside the repository. The trainer rebuilds old v1 datasets and replaces their caches after successful extraction. Use a fresh `--dataset-cache` path when changing files within a directory or refreshing the bot replay archive.
+
+In the policy report, `val_bce.pre_retrain` is the current bot and `val_bce.trained_w71` is the selected blend. The optimizer's raw fit and the fixed prior are separate references. If no blend passes the selection checks the trainer stops before writing any weights.
+
+After the fit, run `racket tools/check-policy-replays.rkt WEIGHTS TRAINING_DIR EVALUATION_DIR` with the locally generated weights module and the two pro replay directories. Score each patch separately. The checker rejects shared files by content and scores the recorded behavior of both players without fitting a critic. It averages within each game before averaging across games. The JSON groups decisions by matchup, situation, race and replay. Lower cross-entropy means closer agreement with the replay labels. Validate wins and losses separately in SC2.
+
 Check metrics by matchup, bot, opponent and visibility. A missing matchup means there is no evidence for it in the final holdout. The separate cross-validation report leaves each training opponent out in turn. Never count those games as extra final validation games. Check performance on recent pro builds separately and run paired games before promoting a candidate. Training writes only to the experiment directory.
 
 The macro ledger decides whether a unit, building or upgrade can be funded. Placement owns buildable terrain, power and construction constraints. Tactical code executes movement, evacuation and repair orders. Keep these constraints out of learned labels. Historical tracker forecasts can use information hidden by fog of war, so they cannot directly provide live control inputs.

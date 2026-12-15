@@ -1312,9 +1312,17 @@
                                   #:max-replays max-pro-replays
                                   #:phi-model init-phi))
   (define eff-prod-dirs (or prod-replays-dir prod-replays-dirs))
-  (define staged-mm-root (stage-deduplicated-mothman-replays! eff-prod-dirs pro-corpus-dir))
+  ;; Concurrent fits must never remove each other's staged replay links.
+  (define stage (make-temporary-file "mothman-training-~a" 'directory))
   (define-values (mm-all0 mm-tr0 mm-va0 n-mm-reps mm-w mm-l mm-d _mm-iql0)
-    (extract-mothman-arena-rl-windows staged-mm-root specs-ht #:phi-model init-phi))
+    (dynamic-wind
+      void
+      (lambda ()
+        (define root
+          (stage-deduplicated-mothman-replays! eff-prod-dirs pro-corpus-dir
+                                               (build-path stage "replays")))
+        (extract-mothman-arena-rl-windows root specs-ht #:phi-model init-phi))
+      (lambda () (delete-directory/files stage))))
 
   ;; Stage A: Fit IQ-Learn Neural State Potential `Phi_theta(z)` across all GM + Mothman training windows
   (define combined-raw-tr (append pro-tr0 mm-tr0))
@@ -2370,7 +2378,12 @@
         [else x])
       x))
 
-(define (save-dataset-cache-fasl! cache-path train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
+;; v1 exposed the full upgrade history of an opponent after a sighting or
+;; death. Rebuild its examples, including the learned critics and rewards.
+(define (dataset-key corpus limit)
+  (list 'goal-dataset-v2 (path->string (simplify-path (path->complete-path corpus))) limit))
+
+(define (save-dataset-cache-fasl! cache-path key train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
   (make-parent-directory* cache-path)
   (define stripped-meta
     (for/hash ([(k v) (in-hash ds-meta)]
@@ -2383,7 +2396,7 @@
                  (map encode-fasl-item v)]
                 [else v]))))
   (define payload
-    (vector 'w71-goal-dataset-v1
+    (vector key
             (map encode-fasl-item train-set)
             (map encode-fasl-item val-set)
             (map encode-fasl-item pg-tr)
@@ -2391,16 +2404,20 @@
             (map encode-fasl-item all-pg)
             (map encode-fasl-item mm-all)
             stripped-meta))
-  (call-with-output-file cache-path
-    (lambda (out) (s-exp->fasl payload out))
-    #:exists 'truncate/replace))
+  (call-with-atomic-output-file cache-path
+    (lambda (out _tmp) (s-exp->fasl payload out))))
 
-(define (load-dataset-cache-fasl cache-path pro-deep-path)
-  (define payload (call-with-input-file cache-path fasl->s-exp))
-  (unless (and (vector? payload)
-               (= (vector-length payload) 8)
-               (eq? (vector-ref payload 0) 'w71-goal-dataset-v1))
-    (error 'load-dataset-cache-fasl "Invalid dataset cache payload in ~a" cache-path))
+(define (read-dataset-cache path key)
+  (and path (file-exists? path)
+       (let ([payload (call-with-input-file path fasl->s-exp)])
+         (unless (and (vector? payload) (= (vector-length payload) 8)
+                      (or (eq? (vector-ref payload 0) 'w71-goal-dataset-v1)
+                          (and (pair? (vector-ref payload 0))
+                               (eq? (car (vector-ref payload 0)) 'goal-dataset-v2))))
+           (error 'read-dataset-cache "Invalid dataset cache in ~a" path))
+         (and (equal? (vector-ref payload 0) key) payload))))
+
+(define (decode-dataset-cache payload pro-deep-path)
   (define-values (specs-ht pd-meta _live?) (load-pro-deep-specs pro-deep-path))
   (define raw-meta (vector-ref payload 7))
   (define decoded-meta
@@ -2425,6 +2442,25 @@
 ;; 6. CLI Entrypoint
 ;; -----------------------------------------------------------------------------
 
+(module+ test
+  (require rackunit)
+  (define file (make-temporary-file "test-goal-~a.fasl"))
+  (define key (dataset-key "." 100))
+  (dynamic-wind
+    void
+    (lambda ()
+      (call-with-output-file file
+        (lambda (out) (s-exp->fasl (make-vector 8 'w71-goal-dataset-v1) out))
+        #:exists 'truncate/replace)
+      (check-false (read-dataset-cache file key))
+      (save-dataset-cache-fasl! file key '() '() '() '() '() '() (hash 'pro_replays 12))
+      (check-false (read-dataset-cache file (dataset-key "." 99)))
+      (check-false (read-dataset-cache file (dataset-key ".." 100)))
+      (define-values (_a _b _c _d _e _f metadata)
+        (decode-dataset-cache (read-dataset-cache file key) #f))
+      (check-equal? (hash-ref metadata 'pro_replays) 12))
+    (lambda () (delete-file file))))
+
 (module+ main
   (define max-replays 500)
   (define epochs 26)
@@ -2444,6 +2480,7 @@
   (command-line
    #:program "train-goal-cortex"
    #:once-each
+   [("--pro-corpus") p "Directory with selected pro replays" (set! corpus-dir p)]
    [("--max-replays") n "Max clean LotV Pro replays to parse" (set! max-replays (string->number n))]
    [("--epochs") e "Training epochs" (set! epochs (string->number e))]
    [("--lr") l "Base Adam learning rate" (set! lr (string->number l))]
@@ -2462,20 +2499,21 @@
   (define pre-retrain-phi (make-live-potential-model))
 
   (define t0 (current-inexact-monotonic-milliseconds))
+  (define key (dataset-key corpus-dir max-replays))
+  (define cached (read-dataset-cache dataset-cache-path key))
   (define-values (train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
-    (if (and dataset-cache-path (file-exists? dataset-cache-path))
+    (if cached
         (begin
           (printf "[RL-CACHE] Loading cached dataset from ~a\n" dataset-cache-path)
-          (load-dataset-cache-fasl dataset-cache-path #f))
+          (decode-dataset-cache cached #f))
         (let-values ([(ts vs pt pv ap ma dm)
                       (build-multi-source-rl-dataset #:pro-corpus-dir corpus-dir #:max-pro-replays max-replays)])
           (when dataset-cache-path
-            (save-dataset-cache-fasl! dataset-cache-path ts vs pt pv ap ma dm)
+            (save-dataset-cache-fasl! dataset-cache-path key ts vs pt pv ap ma dm)
             (printf "[RL-CACHE] Saved dataset cache to ~a\n" dataset-cache-path))
           (values ts vs pt pv ap ma dm))))
   (define dt-extract (/ (- (current-inexact-monotonic-milliseconds) t0) 1000.0))
   (define rc (hash-ref ds-meta 'race_counts))
-  (define trained-phi (hash-ref ds-meta 'phi_model))
   (define joint-iql   (hash-ref ds-meta 'iql_critics))
   (define mm-ope-iql  (hash-ref ds-meta 'mm_ope_iql joint-iql))
   (define q-states    (hash-ref ds-meta 'q_ascent_states '()))
@@ -2510,7 +2548,7 @@
                                  (rl-cortex-model-b3 pre-retrain-mdl)
                                  pre-dh1 pre-dh2))
 
-  (define-values (raw-best-cw prior-val-loss best-val-loss)
+  (define-values (raw-best-cw prior-val-loss unblended-loss)
     (train-goal-cortex-weights train-set val-set
                                #:iql-critics joint-iql
                                #:aux-iql-critics mm-ope-iql
@@ -2629,8 +2667,7 @@
         (let ()
           (define best-c -1.0)
           (define best-raw -1.0)
-          (define win-cw (blend-cw 0.02))
-          (set! chosen-alpha 0.02)
+          (define win-cw #f)
           (define f1 (min 63.85 (- (list-ref pre-5p 1) 0.05)))
           (define f2 (min 86.89 (- (list-ref pre-5p 2) 0.05)))
           (define f3 (min 73.39 (- (list-ref pre-5p 3) 0.05)))
@@ -2691,7 +2728,8 @@
               (set! best-raw (list-ref p5 8))
               (set! chosen-alpha a)
               (set! win-cw cand-cw)))
-          win-cw)
+          (or win-cw
+              (error 'train-goal-cortex "No policy passed the existing blend checks. No weights written.")))
         raw-best-cw))
 
   (define prior-mdl (make-prior-only-rl-model))
@@ -2707,15 +2745,22 @@
   (define ope-t (evaluate-mothman-offline-rl-metrics trained-mdl mm-all #:iql mm-ope-iql))
   (define sit-pre (evaluate-situational-curve-neural-alignment pre-retrain-mdl))
   (define sit-t (evaluate-situational-curve-neural-alignment trained-mdl))
-  (define flow-p (evaluate-closed-loop-flow-metrics prior-mdl flow-scens #:phi-model trained-phi))
+  ;; Score the selected policy using the potential that is actually exported.
+  ;; The optimizer's best unblended weights and the hand-coded prior are
+  ;; separate references. Neither represents a change from the current bot.
+  (define flow-p (evaluate-closed-loop-flow-metrics prior-mdl flow-scens #:phi-model pre-retrain-phi))
   (define flow-pre (evaluate-closed-loop-flow-metrics pre-retrain-mdl flow-scens #:phi-model pre-retrain-phi))
-  (define flow-t (evaluate-closed-loop-flow-metrics trained-mdl flow-scens #:phi-model trained-phi))
-  (define rel-imp (* 100.0 (/ (- prior-val-loss best-val-loss) (max 1e-9 prior-val-loss))))
+  (define flow-t (evaluate-closed-loop-flow-metrics trained-mdl flow-scens #:phi-model pre-retrain-phi))
+  (define live-cw
+    (cortex-weights GOAL-W-PRIOR GOAL-B-PRIOR GOAL-W1 GOAL-B1 GOAL-W2 GOAL-B2 GOAL-W3 GOAL-B3))
+  (define live-val-loss (dataset-bce-loss live-cw val-set))
+  (define best-val-loss (dataset-bce-loss best-cw val-set))
+  (define rel-imp (* 100.0 (/ (- live-val-loss best-val-loss) (max 1e-9 live-val-loss))))
   (define active-w1-rows (count-active-rows (cortex-weights-w1 best-cw) H1-DIM FEAT-DIM 0.08))
   (define active-w2-rows (count-active-rows (cortex-weights-w2 best-cw) H2-DIM H1-DIM 0.02))
 
-  (printf "[RESULT] Held-out IQL/GRPO BCE: ~a -> ~a (-~a%)\n"
-          (~r prior-val-loss #:precision '(= 5))
+  (printf "[RESULT] Validation loss, current -> selected: ~a -> ~a (improvement ~a%)\n"
+          (~r live-val-loss #:precision '(= 5))
           (~r best-val-loss #:precision '(= 5))
           (~r rel-imp #:precision '(= 2)))
   (printf "[RESULT] Active Residual Rows: GOAL-W1 (>=0.08) = ~a/32 | GOAL-W2 (>=0.02) = ~a/32\n"
@@ -2725,22 +2770,22 @@
           (hash-ref sit-t 'situations_passed)
           (hash-ref sit-t 'situations_total))
   (printf "[RESULT] Tactical-115 E[R]: ~a -> ~a | L_PG: ~a -> ~a | Top-1: ~a% -> ~a%\n"
-          (hash-ref tac-p 'expected_return)
+          (hash-ref tac-pre 'expected_return)
           (hash-ref tac-t 'expected_return)
-          (hash-ref tac-p 'pg_loss)
+          (hash-ref tac-pre 'pg_loss)
           (hash-ref tac-t 'pg_loss)
-          (hash-ref tac-p 'top1_optimal_action_pct)
+          (hash-ref tac-pre 'top1_optimal_action_pct)
           (hash-ref tac-t 'top1_optimal_action_pct))
-  (printf "[RESULT] Mothman Twin-Critic IQL (~a reps): J_IQL ~a -> ~a (Delta_J_IQL_vs_prior=~a, Delta_J_IQL_vs_beh=~a)\n"
+  (printf "[RESULT] Mothman Twin-Critic IQL (~a reps): J_IQL ~a -> ~a (Delta_J_IQL_vs_current=~a, Delta_J_IQL_vs_beh=~a)\n"
           (hash-ref ds-meta 'mothman_replays)
-          (hash-ref ope-p 'j_iql_policy)
+          (hash-ref ope-pre 'j_iql_policy)
           (hash-ref ope-t 'j_iql_policy)
-          (~r (- (hash-ref ope-t 'j_iql_policy) (hash-ref ope-p 'j_iql_policy)) #:precision '(= 5))
+          (~r (- (hash-ref ope-t 'j_iql_policy) (hash-ref ope-pre 'j_iql_policy)) #:precision '(= 5))
           (hash-ref ope-t 'delta_j_iql_vs_behavior))
   (printf "[RESULT] Closed-Loop 60s Flow Rollouts: E[R_flow] ~a -> ~a (gas-starved combat ~a -> ~a)\n"
-          (hash-ref flow-p 'mean_rollout_return)
+          (hash-ref flow-pre 'mean_rollout_return)
           (hash-ref flow-t 'mean_rollout_return)
-          (hash-ref flow-p 'gas_starved_combat_power)
+          (hash-ref flow-pre 'gas_starved_combat_power)
           (hash-ref flow-t 'gas_starved_combat_power))
 
   (unless eval-only?
@@ -2752,9 +2797,9 @@
               (~r chosen-alpha #:precision '(= 3))
               active-w1-rows
               active-w2-rows
-              (~r prior-val-loss #:precision '(= 5))
+              (~r live-val-loss #:precision '(= 5))
               (~r best-val-loss #:precision '(= 5))
-              (hash-ref tac-p 'expected_return)
+              (hash-ref tac-pre 'expected_return)
               (hash-ref tac-t 'expected_return)))
     (write-goal-cortex-weights-file! weights-out best-cw summary
                                      #:phi-model pre-retrain-phi
@@ -2789,6 +2834,10 @@
                   'v_expectile_loss (iql-twin-critic-system-v-loss joint-iql))
             'val_bce
             (hash 'prior prior-val-loss
+                  'pre_retrain live-val-loss
+                  'unblended unblended-loss
+                  'selected_alpha chosen-alpha
+                  'relative_to "pre_retrain"
                   'trained_w71 best-val-loss
                   'relative_improvement_pct rel-imp)
             'tactical_115

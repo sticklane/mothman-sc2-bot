@@ -41,9 +41,16 @@
 (define heads '(6)) ; upgrade count only
 
 (module+ main
-  (define args (current-command-line-arguments))
-  (define records (call-with-input-file (vector-ref args 0) read-json))
-  (define destination (vector-ref args 1))
+  (require racket/cmdline)
+  (define recorded-only? #f)
+  (define-values (manifest destination)
+    (command-line
+     #:once-each
+     [("--recorded-only") "Train and score only on inputs recorded by the running bot"
+                          (set! recorded-only? #t)]
+     #:args (manifest destination)
+     (values manifest destination)))
+  (define records (call-with-input-file manifest read-json))
   (define seen (mutable-set))
   (define groups (make-hash))
   (define games (make-hash))
@@ -63,13 +70,15 @@
     (set-add! seen key)
     (define bot (hash-ref r 'bot))
     (define id (string-append "local:" key))
-    (hash-set! bots id bot)
-    (hash-set! opponents id opponent)
     (define frames (load-observations path bot (hash-ref r 'log_sha)))
-    (hash-set! sources id (if (owm-training-frame? (car (hash-values frames))) "recorded" "reconstructed"))
-    (define samples (local-owm-samples path id bot opponent frames))
-    (unless (pair? samples) (error 'train-local-owm "Cannot parse ~a" path))
-    (hash-update! games held? (lambda (v) (cons samples v)) '()))
+    (define recorded? (owm-training-frame? (car (hash-values frames))))
+    (when (or recorded? (not recorded-only?))
+      (define samples (local-owm-samples path id bot opponent frames))
+      (unless (pair? samples) (error 'train-local-owm "Cannot parse ~a" path))
+      (hash-set! bots id bot)
+      (hash-set! opponents id opponent)
+      (hash-set! sources id (if recorded? "recorded" "reconstructed"))
+      (hash-update! games held? (lambda (v) (cons samples v)) '())))
   (unless (and (hash-has-key? games #t) (hash-has-key? games #f))
     (error 'train-local-owm "Need separate training and validation opponents"))
   (define train (append* (hash-ref games #f)))
@@ -109,14 +118,19 @@
                (values target (predict (fit subset)))))
            (define (held-pred s) ((hash-ref predictors (opponent-of s)) s))
            (hasheq 'overall (compare train held-pred)
+                   'by_input_source (breakdown (group-label sources) train held-pred)
                    'by_matchup (breakdown matchup train held-pred)
                    'by_opponent (breakdown opponent-of train held-pred)))))
   (define metrics
     (hasheq 'train_games (length (hash-ref games #f))
             'held_out_games (length (hash-ref games #t))
-            'held_out_opponents (sort (for/list ([(o test?) (in-hash groups)] #:when test?) o) string<?)
+            'held_out_opponents (sort (remove-duplicates (map (compose symbol->string opponent-of)
+                                                              validation)) string<?)
+            'recorded_only recorded-only?
+            'excluded_games (- (length records) (hash-count sources))
             'validation (compare validation)
             'leave_one_training_opponent_out cross-validation
+            'upgrade_labels "tracker-research-v2"
             'tuned_outputs '("upgrades")
             'perspective "local bot at logged observation frames"
             'by_input_source (breakdown (group-label sources))
@@ -174,6 +188,16 @@
   (check-equal? (list->set (map owm-replay-sample-our-race generic)) (set 'Terran 'Zerg))
   (check-true (ormap positive? (map owm-replay-sample-true-upgs generic)))
   (check-true (andmap zero? (map owm-replay-sample-seen-upgs generic)))
+
+  ;; In this PvP the bot finishes Warp Gate at 4953 and its opponent
+  ;; at 5185. Neither completion grants sight of the opponent's research.
+  (define-runtime-path pvp "../replays/Mothman-P-full.SC2Replay")
+  (define pvp-rows
+    (local-owm-samples pvp "pvp" "Mothman-P" "protoss_stalker_immortal"
+                       (for/hasheqv ([f '(4954 5184 5185 7314)])
+                         (values f (logged-scouting 1 1)))))
+  (check-equal? (map owm-replay-sample-true-upgs pvp-rows) '(0.0 0.0 1.0 2.0))
+  (check-true (andmap zero? (map owm-replay-sample-seen-upgs (take pvp-rows 2))))
 
   (define tuned (train-owm-state-weights generic #:epochs 1 #:init-weights initial #:output-heads heads))
   (for ([field (list owm-net-weights-w1 owm-net-weights-w2 owm-net-weights-b1 owm-net-weights-b2)])

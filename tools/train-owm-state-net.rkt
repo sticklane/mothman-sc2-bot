@@ -387,53 +387,43 @@
         (hash-set! UNIT-COST-CACHE u-str rec)
         rec)))
 
+;; Count completed research for the opponent model, including upgrades the
+;; bot can infer directly from a Warp Gate, burrowing or Overlord speed.
+;; Tracker identifiers can differ from ability names across balance patches.
 (define (combat-upgrade-event-str? upg)
-  (and (not (string=? upg ""))
-       (not (string-prefix? upg "Spray"))
-       (not (string-prefix? upg "RewardDance"))
-       (not (string-prefix? upg "GameHeart"))
-       (not (string-prefix? upg "GhostAlternate"))
-       (not (string-contains? upg "Observer"))
-       (or (string-contains? upg "WeaponsLevel")
-           (string-contains? upg "ArmorsLevel")
-           (string-contains? upg "ShieldsLevel")
-           (string-contains? upg "PlatingLevel")
-           (string-contains? upg "Stimpack")
-           (string-contains? upg "ShieldWall")
-           (string-contains? upg "CombatShield")
-           (string-contains? upg "PunisherGrenades")
-           (string-contains? upg "Concussive")
-           (string-contains? upg "HighCapacityBarrels")
-           (string-contains? upg "Infernal")
-           (string-contains? upg "Drill")
-           (string-contains? upg "SmartServos")
-           (string-contains? upg "Banshee")
-           (string-contains? upg "PersonalCloaking")
-           (string-contains? upg "Battlecruiser")
-           (string-contains? upg "Cyclone")
-           (string-contains? upg "HiSecAutoTracking")
-           (string-contains? upg "zerglingmovementspeed")
-           (string-contains? upg "zerglingattackspeed")
-           (string-contains? upg "GlialReconstitution")
-           (string-contains? upg "TunnelingClaws")
-           (string-contains? upg "CentrifugalHooks")
-           (string-contains? upg "GroovedSpines")
-           (string-contains? upg "MuscularAugments")
-           (string-contains? upg "DiggingClaws")
-           (string-contains? upg "AdaptiveTalons")
-           (string-contains? upg "LurkerRange")
-           (string-contains? upg "ChitinousPlating")
-           (string-contains? upg "AnabolicSynthesis")
-           (string-contains? upg "NeuralParasite")
-           (string-contains? upg "Charge")
-           (string-contains? upg "Blink")
-           (string-contains? upg "AdeptPiercingAttack")
-           (string-contains? upg "ResonatingGlaives")
-           (string-contains? upg "PsiStorm")
-           (string-contains? upg "ExtendedThermalLance")
-           (string-contains? upg "GraviticDrive")
-           (string-contains? upg "AnionPulseCrystals")
-           (string-contains? upg "FluxVanes"))))
+  (or (regexp-match? #px"^(?:Protoss|Terran|Zerg)[A-Za-z]*(?:Weapons|Armors|Shields|Plating)Level[1-3]$" upg)
+      (case upg
+        [("Stimpack" "ShieldWall" "CombatShield" "PunisherGrenades" "ConcussiveShells"
+          "HighCapacityBarrels" "InfernalPreIgniter" "DrillClaws" "DrillingClaws"
+          "SmartServos" "BansheeCloak" "BansheeSpeed" "PersonalCloaking"
+          "BattlecruiserEnableSpecializations" "CycloneLockOnDamageUpgrade"
+          "HiSecAutoTracking" "TerranBuildingArmor" "LiberatorAGRangeUpgrade"
+          "InterferenceMatrix" "MedivacCaduceusReactor" "MedivacIncreaseSpeedBoost"
+          "HurricaneThrusters" "RavenCorvidReactor"
+          "zerglingmovementspeed" "zerglingattackspeed" "overlordspeed" "Burrow"
+          "GlialReconstitution" "TunnelingClaws" "CentrificalHooks" "CentrifugalHooks"
+          "EvolveGroovedSpines" "GroovedSpines" "EvolveMuscularAugments" "MuscularAugments"
+          "DiggingClaws" "AdaptiveTalons" "LurkerRange" "ChitinousPlating"
+          "AnabolicSynthesis" "NeuralParasite" "Frenzy" "MicrobialShroud" "AmorphousArmorCloud"
+          "WarpGateResearch" "Charge" "BlinkTech" "Blink" "DarkTemplarBlinkUpgrade"
+          "AdeptPiercingAttack" "ResonatingGlaives" "PsiStormTech" "PsiStorm"
+          "ExtendedThermalLance" "GraviticDrive" "AnionPulseCrystals" "PhoenixRangeUpgrade"
+          "FluxVanes" "VoidRaySpeedUpgrade" "TempestGroundAttackUpgrade") #t]
+        [else #f])))
+
+(module+ test
+  (require rackunit)
+  (for ([name '("WarpGateResearch" "Burrow" "overlordspeed" "CentrificalHooks"
+                "CentrifugalHooks" "InterferenceMatrix" "TerranBuildingArmor"
+                "LiberatorAGRangeUpgrade" "HurricaneThrusters" "VoidRaySpeedUpgrade"
+                "PhoenixRangeUpgrade" "MedivacCaduceusReactor" "TempestGroundAttackUpgrade"
+                "Frenzy" "ProtossShieldsLevel1" "TerranVehicleAndShipArmorsLevel3"
+                "ZergFlyerWeaponsLevel2" "EvolveGroovedSpines" "Stimpack")])
+    (check-true (combat-upgrade-event-str? name) name))
+  (for ([name '("" "SprayZerg" "RewardDance" "GameHeart" "GhostAlternate"
+                "ObserverGraviticBooster" "SprayBattlecruiser" "BansheeSkin"
+                "ProtossShieldsLevel0" "TerranInfantryWeaponsLevel1Reward")])
+    (check-false (combat-upgrade-event-str? name) name)))
 
 (define (optimal-nat-and-third-sec enemy-race our-race)
   (case enemy-race
