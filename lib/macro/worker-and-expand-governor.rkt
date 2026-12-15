@@ -4042,7 +4042,10 @@
          (= pend-bases 0)
          (not active-base-perim-rush-threat?)))
   (define (try-commit-or-reserve-expansion!)
-    (when (and want-expand-now?
+    ;; Both stages select the next site from the same observed base count.
+    ;; Honor an expansion the build order already funded or reserved. Once
+    ;; construction is observed, the next site can be funded as usual.
+    (when (and want-expand-now? (zero? same-step-exp-cnt)
                (or (= urgent-combat-spike-min-headroom 0)
                    mined-out-emergency-expand?
                    patch-halving-due?

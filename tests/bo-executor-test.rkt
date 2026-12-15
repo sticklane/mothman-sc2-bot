@@ -74,6 +74,23 @@
    rdy tot units #f '() '() oslots (hasheq) (hasheq) (hasheq)
    fp owm ovr anchors))
 
+(define (check-single-natural input sym)
+  ;; The recovery build and expansion governor see the same one-base snapshot.
+  ;; At most one of them can own the next town hall on this step.
+  (for ([bank '(180 399 400 650 800 1800)])
+    (define out
+      (step-macro-engine! (make-macro-engine-state)
+                          (struct-copy macro-step-input input [minerals bank])))
+    (define orders
+      (filter (lambda (o) (eq? (macro-order-sym o) sym)) (macro-step-output-orders out)))
+    (define reserved
+      (for/sum ([rv (in-list (macro-step-output-reservations out))]
+                #:when (eq? (ledger-request-id (ledger-reservation-req rv)) sym))
+        (ledger-request-min-cost (ledger-reservation-req rv))))
+    (with-check-info (['structure sym] ['minerals bank])
+      (check-equal? reserved (if (< bank 400) 400 0))
+      (check-equal? (length orders) (if (< bank 400) 0 1)))))
+
 (define w63-p0-1-tests
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
@@ -1864,6 +1881,7 @@
      (hasheq 'worker 18 'townhall-any 1 'barracks-reactor 2 'factory-techlab 1)
      (hasheq) (hasheq) #f fp-cyc-1b owm-2b-stab cyc-pb
      (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (check-single-natural inp-cyc-bail 'command-center)
   (define out-cyc-bail (step-macro-engine! st-cyc inp-cyc-bail))
   (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-cyc-bail)))
                 'TvP-REAPER-FE-3RAX-STIM
@@ -1940,10 +1958,30 @@
                               'enemy (cons 124.0 159.0)))))
   (define (cannons out)
     (filter (lambda (o) (eq? (macro-order-sym o) 'photon-cannon)) (macro-step-output-orders out)))
-  (define (fallback bank)
-    (define st (make-macro-engine-state))
+  (define (fallback bank [st (make-macro-engine-state)])
     (void (opening bank 0 #:frame 1716 #:playbook pb #:state st))
     (opening bank 4 #:state st))
+  ;; Once the first wave clears and Warp Gate is underway, recovery and
+  ;; the economy planner must share the same 400 minerals for the natural.
+  (define recovery (make-macro-engine-state))
+  (void (fallback 150 recovery))
+  (define held
+    (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1 'cybernetics-core 1
+            'forge 1 'photon-cannon 1))
+  (define recovering
+    (step-macro-engine!
+     recovery
+     (struct-copy macro-step-input
+       (mk-bo-step-input
+        #:frame 4928 #:enemy-race 'Zerg #:minerals 325 #:gas 70 #:supply-used 22 #:supply-cap 31
+        #:mineral-harvesters 19 #:gas-harvesters 3 #:ready-bldgs held #:total-bldgs held
+        #:open-slots (hasheq 'worker 16 'gateway 1 'townhall-any 1)
+        #:units (hasheq 'probe 22) #:anchors-xy (hasheq 'main main 'natural (cons 105.0 62.0)))
+       [pending-upgrades '(warp-gate-research)])))
+  (check-equal? (for/list ([rv (in-list (macro-step-output-reservations recovering))]
+                           #:when (eq? (ledger-request-id (ledger-reservation-req rv)) 'nexus))
+                  (ledger-request-min-cost (ledger-reservation-req rv)))
+                '(400))
   (define tight (fallback 149))
   (check-equal? (cannons tight) '())
   (check-equal? (ledger-request-id (ledger-reservation-req (car (macro-step-output-reservations tight))))
@@ -2077,6 +2115,7 @@
      (hasheq 'worker 16 'townhall-any 1 'gateway 0 'robotics-facility 0)
      (hasheq) (hasheq) #f fp-probo-1b owm-pvp-2b robo-pb
      (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (check-single-natural inp-probo-bail 'nexus)
   (define out-probo-bail (step-macro-engine! st-probo inp-probo-bail))
   (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-probo-bail)))
                 'PvP-2GATE-EXPAND-BLINK-IMMORTAL
