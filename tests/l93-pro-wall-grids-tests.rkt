@@ -687,6 +687,52 @@
               'placement-ref (lambda (x y) (if (and (>= x 8) (< x (- W 8)) (>= y 8) (< y (- H 8))) 1 0))
               'height-ref (lambda (_x _y) 104.0)))
     (if with-creep? (hash-set base-g 'creep-ref (lambda (_x _y) 1)) base-g))
+  ;; A replay mineral arc with two distant end patches. Several legal sites
+  ;; cover the centroid but leave half the patches outside weapon range.
+  (let ()
+    (define (node sym offset)
+      (hasheq 'type sym 'x (+ 64.0 (car offset)) 'y (+ 64.0 (cadr offset)) 'build-progress 1.0))
+    (define patches
+      (for/list ([xy '((6 -5) (6 5) (7 -4) (7 -1) (7 1) (7 4) (8 -2) (8 2))])
+        (node 'mineral-field xy)))
+    (define gases (for/list ([xy '((2 -7) (2 7))]) (node 'vespene-geyser xy)))
+    (for* ([outer? '(#t #f)]
+           [spec '((Zerg hatchery spore-crawler) (Terran command-center missile-turret)
+                   (Protoss nexus photon-cannon))])
+      (match-define (list race hall tower) spec)
+      (define buildings (cons (node hall '(0.5 0.5))
+                              (if (eq? race 'Protoss) (list (node 'pylon '(11 0))) '())))
+      (define-values (x y)
+        (solve-pro-simcity-layout-placement
+         tower race 64.5 64.5 82.5 82.5 #:enemy-x 131.5 #:enemy-y 128.5
+         #:ally-bldgs buildings #:mineral-patches patches #:geysers gases
+         #:map-grids (mk-outer-grids (eq? race 'Zerg)) #:enemy-race 'Terran
+         #:placement-dir 'auto #:allow-choke-wall? (not outer?)))
+      (define covered
+        (count (lambda (m) (<= (dist2d x y (hash-ref m 'x) (hash-ref m 'y))
+                               (hash-ref (sc2-unit-combat-stats tower) 'air-range)))
+               patches))
+      (check-true (format "~a covers the mineral arc (outer ~a)" tower outer?)
+                  (>= covered (if (eq? race 'Protoss) 6 8))
+                  (format "site (~a, ~a) covers ~a patches" x y covered))))
+  (let ()
+    (define (nodes sym offsets)
+      (for/list ([p offsets])
+        (hasheq 'type sym 'x (+ 64.0 (car p)) 'y (+ 64.0 (cadr p)) 'build-progress 1.0)))
+    (define patches (nodes 'mineral-field '((-7 1) (-6 0) (-6 2) (-6 4) (-5 5) (-4 6) (-2 7) (-1 6))))
+    (define gas '((-7 -3) (2 7)))
+    (define extractors (nodes 'extractor gas))
+    (for ([outer? '(#t #f)])
+      (define-values (x y)
+        (solve-pro-simcity-layout-placement
+         'spore-crawler 'Zerg 64.5 64.5 82.5 82.5 #:enemy-x 131.5 #:enemy-y 128.5
+         #:ally-bldgs (append (nodes 'hatchery '((0.5 0.5))) extractors)
+         #:mineral-patches patches #:geysers (nodes 'vespene-geyser gas)
+         #:map-grids (mk-outer-grids #t) #:enemy-race 'Terran #:allow-choke-wall? (not outer?)))
+      (define (covers? points r)
+        (for/and ([m points]) (<= (dist2d x y (hash-ref m 'x) (hash-ref m 'y)) r)))
+      (check-true "Spore keeps gas detection while covering all eight patches"
+                  (and (covers? extractors 10.5) (covers? patches 7.0)))))
   ;; Main=(32.5,32.5), Natural=(56.5,32.5), Outer 3rd=(84.5,64.5), Enemy=(148.5,132.5)
   ;; Outer 3rd mineral arc lies on the West/map-edge side around (77.5, 64.5), so behind-mineral
   ;; outward direction is (-1, 0) (West, toward drop airspace at x ~ 72..74), while the front

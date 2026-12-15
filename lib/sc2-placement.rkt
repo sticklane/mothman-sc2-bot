@@ -6009,6 +6009,29 @@
       (cons (+ mcx (* r (cos ang))) (+ mcy (* r (sin ang))))))
   (append rear-cands th-ring locus-ring))
 
+;; Prefer sites that reach more of the individual patches. Use the snapped
+;; tile and weapon reach. Keep the solver's original order for equal coverage.
+(define (rank-mineral-aa-sites canon cands min-pts tx ty [extractors '()])
+  (define minerals
+    (filter (lambda (m) (<= (dist2d tx ty (car m) (cdr m)) 13.0)) min-pts)) ; physics: same local patch radius as compute-base-mineral-geometry
+  (cond
+    [(or (null? minerals) (not (memq canon '(photon-cannon missile-turret spore-crawler)))) cands]
+    [else
+     (define reach2 (sqr (hash-ref (sc2-unit-combat-stats canon) 'air-range)))
+     (define (covered pt)
+       (define x (snap-2x2-coord (car pt)))
+       (define y (snap-2x2-coord (cdr pt)))
+       (define (within? m r2) (<= (+ (sqr (- x (car m))) (sqr (- y (cdr m)))) r2))
+       ;; With Extractors, only promote sites that cover the whole line
+       ;; and detect both gas approaches. Leave tradeoffs to the joint score.
+       (cond
+         [(null? extractors)
+          (for/sum ([m (in-list minerals)]) (if (within? m reach2) 1 0))]
+         [(and (for/and ([g (in-list extractors)]) (within? g (sqr 10.5))) ; physics: conservative Spore detection radius
+               (for/and ([m (in-list minerals)]) (within? m reach2))) 1]
+         [else 0]))
+     (sort cands > #:key covered #:cache-keys? #t)]))
+
 ;; Generates defense candidates around critical infrastructure anchors within `9.5` tiles.
 (define (simcity-anchor-def-cands ax ay)
   (for*/list ([r (in-list '(3.5 4.5 6.0 7.5))]
@@ -6674,7 +6697,8 @@
              (define tx0 (list-ref locus 5))
              (define ty0 (list-ref locus 6))
              (and (not (simcity-locus-covered? mcx0 mcy0 turret-pts 9.0))
-                  (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
+                  (let ([mc (rank-mineral-aa-sites canon
+                              (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0) min-pts tx0 ty0)])
                     (or (first-valid mc th-h (list matrix-aabb))
                         (first-valid mc #f (list matrix-aabb) #f)))))
            (for/or ([anc (in-list anchors)])
@@ -7464,7 +7488,9 @@
            (define tx0 (list-ref locus 5))
            (define ty0 (list-ref locus 6))
            (and (not (simcity-locus-covered? mcx0 mcy0 def-pts 9.0)) ; physics: 9.0t mineral-line defense radius
-                (let ([cands (only-powered (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))])
+                (let ([cands (rank-mineral-aa-sites canon
+                               (only-powered (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
+                               min-pts tx0 ty0)])
                   (or (first-def-valid cands th-h)
                       (first-def-valid cands #f grids-ok?))))))
        (define (pick-infra)
@@ -8113,13 +8139,16 @@
                                                         (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
                                                         (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
                                                         (if (> max-de 10.5) 20.0 0.0))))]) ; physics: >10.5t extractor blind-spot penalty
-                             (or (first-valid jc th-h)
-                                 (first-valid jc #f grids-ok?)
+                             (define ranked (rank-mineral-aa-sites canon jc min-pts tx0 ty0 base-exts))
+                             (or (first-valid ranked th-h)
+                                 (first-valid ranked #f grids-ok?)
                                  (let ([ic (innate-hatch-creep-ring-cands tx0 ty0 jcx0 jcy0 base-exts mcx0 mcy0)])
                                    (or (first-valid ic th-h)
                                        (first-valid ic #f grids-ok?)))))))
                     (and (not (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0))
-                         (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
+                         (let ([mc (rank-mineral-aa-sites canon
+                                     (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)
+                                     min-pts tx0 ty0)])
                            (or (first-valid mc th-h)
                                (first-valid mc #f grids-ok?)
                                (let ([ic (innate-hatch-creep-ring-cands tx0 ty0 mcx0 mcy0 '() mcx0 mcy0)])
@@ -8605,9 +8634,8 @@
        (append restore-band far-band)]
       [outer-anti-drop-pocket?
        (define pocket-first
-         (if (and (eq? canon 'spore-crawler) (pair? outer-exts))
-             min-cands
-             drop-pocket-cands))
+         (rank-mineral-aa-sites canon (if (pair? outer-exts) min-cands drop-pocket-cands)
+                                min-pts tx0 ty0 outer-exts))
        (define fallback-rest
          (let ([raw-rest
                 (if (memq canon '(shield-battery spine-crawler))

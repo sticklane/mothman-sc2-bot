@@ -8,6 +8,7 @@
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
+                #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
                 #:runtime? [runtime? #f] #:hit? [hit? #t] #:leased? [leased? #f] #:frame [now 2688])
@@ -16,9 +17,10 @@
       [(probe) (values 'Protoss 'nexus 20 20)]
       [(scv) (values 'Terran 'command-center 45 0)]
       [(drone) (values 'Zerg 'hatchery 40 0)]))
-  (define bases
+  (define halls
     (for/list ([i (in-range (if second? 2 1))])
       (hash 'id (+ 200 i) 'type base 'x (+ 40.0 (* 28.0 i)) 'y 40.0 'build-progress 1.0)))
+  (define bases (append halls defenses))
   (define workers
     (for/list ([i (in-range 12)])
       (define loss (if (zero? i) damage 0))
@@ -30,9 +32,10 @@
     (for/list ([i (in-range count)])
       (define enemy-hp (if (eq? enemy 'reaper) 60 35))
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
-            'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
-  (when runtime? (check-wire workers bases enemies now race (eq? enemy 'reaper)))
-  (define fp (build-frame-perception now workers bases enemies '() #:race race))
+            'cloak cloak 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
+  (define allies (append workers army))
+  (when runtime? (check-wire workers bases enemies now race enemy))
+  (define fp (build-frame-perception now allies bases enemies '() #:race race))
   (define scratch (make-hasheq))
   (define result
     (step-mineral-line-defense!
@@ -40,7 +43,7 @@
      #:perception fp #:l2s scratch #:cold-init-or-rewind? #f #:synth-snapshot-jump? #f
      #:dead-tags (seteqv) #:ally-dmg-frame-ht (if hit? (hasheqv 100 (- now age)) (hasheqv))
      #:workers workers #:workers-by-id (frame-perception-ally-by-tag fp)
-     #:non-tumor-ally-bldgs bases #:ally-units workers #:enemy-units enemies #:enemy-bldgs '()
+     #:non-tumor-ally-bldgs bases #:ally-units allies #:enemy-units enemies #:enemy-bldgs '()
      #:step-mps (list (hash 'id 400 'x 34.0 'y 40.0 'minerals 1500))
      #:claimed-builders (seteqv) #:leased-def-set (if leased? (seteqv 100) (seteqv))
      #:proxy-wset-all (seteqv) #:ret-wht (make-hasheqv) #:rel-def-ht (make-hasheqv)
@@ -49,7 +52,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker)))))
   result)
 
 (define (moved r)
@@ -60,10 +63,12 @@
 
 ;; Exercise the actual attention scheduler and emitted action, including the
 ;; health delta between consecutive observations. No simulated worker deaths.
-(define (check-wire workers bases enemies now race reaper?)
+(define (check-wire workers bases enemies now race enemy)
   (define rt (make-live-bot-runtime #:race race))
+  (define reaper? (eq? enemy 'reaper))
+  (define air? (eq? enemy 'banshee))
   (define army
-    (for/list ([t (if reaper? '() '(stalker stalker adept))] [i (in-naturals)])
+    (for/list ([t (if (or reaper? air?) '() '(stalker stalker adept))] [i (in-naturals)])
       (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
             'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
   (define minerals
@@ -76,9 +81,9 @@
   (define sent? #f)
   (for ([f (in-range (- now 48) (+ now 20) 4)])
     (define obs
-      (hash 'frame f 'race race 'enemy-race (if reaper? 'Terran 'Zerg)
+      (hash 'frame f 'race race 'enemy-race (if (or reaper? air?) 'Terran 'Zerg)
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
-            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if reaper? 12 18) 'supply-cap 23
+            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if (null? army) 12 18) 'supply-cap 23
             'mineral-patches minerals 'ally-buildings bases
             'ally-units (append (if (< f now) healthy workers) army)
             'enemy-units (if (< f now) '() enemies)))
@@ -92,8 +97,13 @@
           #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                       (memv 100 (fairplay-unit-cmd-unit-tags cmd))))
       (check-true (>= f now))
-      (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
-      (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))
+      (cond
+        [air?
+         (check-true (>= (length (fairplay-unit-cmd-unit-tags cmd)) 4))
+         (check-true (> (fairplay-unit-cmd-target-x cmd) 40.0))]
+        [else
+         (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
+         (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))])
       (set! sent? #t)))
   (check-true sent? (format "~a needs an emitted move before the next volley" race)))
 
@@ -188,6 +198,31 @@
      (check-false (skip? (list (hash-set reaper 'type 'scv))))
      (check-false (skip? (list reaper) '(main natural)))
      (check-false (skip? (list reaper) '(main) #t)))
+   (test-case "Only defenses that can hit the aircraft protect the workers"
+     (for ([w '(probe scv drone)] [tower '(photon-cannon missile-turret spore-crawler)])
+       (define (line x [powered? #t] [visible? #t] #:runtime? [runtime? #f])
+         (breach #:worker w #:frame 12000 #:enemy 'banshee #:count 1 #:distance -5.0
+                 #:damage 0 #:hit? #f #:second? #t #:visible? visible? #:runtime? runtime?
+                 #:defenses (list (hash 'id 600 'type tower 'x x 'y 40.0
+                                        'build-progress 1.0 'powered? powered?))))
+       (check-equal? (length (moved (line 44.0 #:runtime? #t))) 12)
+       (check-equal? (moved (line 32.0)) '())
+       (when (eq? w 'probe)
+         (check-equal? (length (moved (line 32.0 #f))) 12))
+       (define offscreen (line 44.0 #t #f))
+       (check-equal? (moved offscreen) '())
+       (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids offscreen)))))
+   (test-case "Stalkers cannot protect miners from an undetected Banshee"
+     (define (line cloak x)
+       (moved
+        (breach #:frame 12000 #:enemy 'banshee #:count 1 #:distance -5.0 #:cloak cloak
+                #:damage 0 #:hit? #f #:second? #t
+                #:army (for/list ([i (in-range 3)])
+                         (hash 'id (+ 600 i) 'type 'stalker 'x x 'y (+ 40.0 i) 'hp 80)))))
+     (check-equal? (length (line 1 32.0)) 12)
+     (check-equal? (line 2 32.0) '())
+     (check-equal? (line 3 32.0) '())
+     (check-equal? (length (line 3 44.0)) 12))
    (test-case "An offscreen miner requests attention before moving"
      (define r (breach #:visible? #f #:enemy 'reaper #:count 1 #:distance 5.0 #:damage 8))
      (check-equal? (moved r) '())
