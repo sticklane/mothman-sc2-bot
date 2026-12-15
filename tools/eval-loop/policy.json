@@ -9,7 +9,7 @@
     "tactics|combat|squad": ["flank-surround","burrow-micro","capital-endgame","stalker-blink"],
     "bot-runtime|neural|engine/": ["ability-mastery","detection-snipe","runby-offense","spellcasters"]
   },
-  "slots": ["P","T","Z","PC","TC","ZC","X","XC","P","T","Z","PC"],
+  "slots": ["P","T","Z","PC","TC","ZC","X","XC","P2","T2","Z2","X2"],
   "map_replacements": {
     "Mulebot": {"AcropolisAIE": "PylonAIE_v4"}
   },

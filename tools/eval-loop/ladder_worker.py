@@ -50,6 +50,14 @@ def _runner(snapshot):
     module = module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    # deploy-aiarena.yml repackages each standard build under a distinct
+    # v2 name. Resolve it from this arm's own snapshot, including older
+    # runners. A native v2 definition always takes precedence.
+    variants = module.MOTHMAN_VARIANTS
+    for race in "PTZX":
+        base = f"Mothman-{race}"
+        if base in variants:
+            variants.setdefault(base + "2", {**variants[base], "base_zip": base})
     return module
 
 

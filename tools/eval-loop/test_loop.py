@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ladder_worker import _runner
 from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
@@ -73,7 +74,41 @@ class LoopTests(unittest.TestCase):
             {r["opponent"] for r in a["screen"]["matches"]}
             & {r["opponent"] for r in a["confirm"]["matches"]}
         )
-        self.assertEqual(len(a["confirm"]["matches"]), 24)
+        entries = {f"Mothman-{race}{v}" for race in "PTZX" for v in ("", "2", "C")}
+        self.assertCountEqual((r["bot"] for r in a["screen"]["matches"]), entries)
+        self.assertCountEqual(
+            ((r["bot"], r["opponent"]) for r in a["confirm"]["matches"]),
+            [
+                (b, o)
+                for b in entries
+                for o in read(HOME / "policy.json")["confirmation_opponents"]
+            ],
+        )
+
+    def test_v2_uses_own_standard_entrypoint_and_preserves_native_definitions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            variants = {
+                "Mothman-" + slot: {
+                    "race": race,
+                    "bot_path": race + ".rkt",
+                    "cheese_mode": False,
+                }
+                for slot, race in zip("PTZX", "PTZR", strict=True)
+            }
+            variants["Mothman-P2"] = {"bot_path": "special.rkt"}
+            (root / "tools/run-local-sc2-arena.py").write_text(
+                f"MOTHMAN_VARIANTS = {variants!r}"
+            )
+            resolved = _runner(root).MOTHMAN_VARIANTS
+            self.assertEqual(resolved["Mothman-P2"], variants["Mothman-P2"])
+            for slot in "TZX":
+                name = "Mothman-" + slot
+                self.assertEqual(
+                    resolved[name + "2"], {**variants[name], "base_zip": name}
+                )
+                self.assertEqual(resolved[name], variants[name])
 
     def test_compare(self):
         def arm(seed=3, **kwargs):

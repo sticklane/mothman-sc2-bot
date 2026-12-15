@@ -33,7 +33,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.choose("cpu", state, 100), "macro")
 
     def test_sweep(self):
-        for total, size in [(184, 4), (18, 3), (24, 4)]:
+        for total, size in [(184, 4), (276, 4), (18, 3), (24, 4), (36, 4)]:
             rows = list(range(total))
             self.assertEqual(
                 functools.reduce(
