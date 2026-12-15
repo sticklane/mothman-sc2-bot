@@ -8,11 +8,13 @@ import replay_archive
 from decision_pairs import References, compare, distance, grade
 from decision_review import (
     CATALOG,
+    attribution,
     coverage,
     drill_ids,
     expansion_delays,
     practice,
     pressure_groups,
+    supports_defense,
     ungraded_losses,
 )
 from decision_risk import FEATURES, examples, features, predict
@@ -62,6 +64,45 @@ def records(g):
 
 
 class Decisions(unittest.TestCase):
+    def test_follow_up_kills_are_local_directional_and_outcome_only(self):
+        g = game()
+        before, _ = records(g)[1200]
+        g["kills"].extend(
+            [
+                [1240, 1, "Probe", 22, 20, "SiegeTankSieged", False],
+                [1250, 2, "Drone", 22, 20, "Zealot", False],
+                [1260, 1, "Probe", 22, 20, "", False],
+                [1270, 1, "Zealot", 22, 20, "Marine", False],
+                [1200 + WINDOW, 1, "Probe", 22, 20, "Marine", False],
+            ]
+        )
+        cases = [r for r in mining.extract(g) if r[1] == 1200]
+        self.assertEqual(cases[0][4], before)
+        hits = [
+            [[40, "SiegeTankSieged"], [60, "Unknown"], [250, "Zergling"]],
+            [[50, "Zealot"]],
+        ]
+        self.assertEqual(cases[0][5]["workerHits"], hits)
+        self.assertEqual(cases[1][5]["workerHits"], hits[::-1])
+        self.assertEqual(cases[0][5]["worker"], [3, 1])
+        self.assertEqual(records(g)[1250][1]["workerHits"], [[[100, "Zergling"]], []])
+
+    def test_specific_drill_requires_a_majority_above_the_pro_median(self):
+        y = {
+            "worker": [3, 0],
+            "workerHits": [
+                [[1, "SiegeTankSieged"], [2, "SiegeTank"], [3, "Unknown"]],
+                [],
+            ],
+        }
+        self.assertTrue(supports_defense(y, "SiegeTank", 1.5))
+        self.assertFalse(supports_defense(y, "SiegeTank", 2))
+        self.assertFalse(supports_defense(y, "Marine", 0))
+        self.assertFalse(supports_defense({"worker": [1, 0]}, "Marine", 0))
+        y["worker"][0] = 4
+        y["workerHits"][0].append([4, "Marine"])
+        self.assertFalse(supports_defense(y, "SiegeTank", 0))
+
     def test_recent_sample_is_local_deduplicated_and_never_looks_ahead(self):
         g = game()
         # A death between position updates must retain the previous force.
@@ -161,7 +202,10 @@ class Decisions(unittest.TestCase):
                             name != "e",
                             ctx,
                             encode(
-                                {"worker": [damage, 4 - damage if damage <= 4 else 0]}
+                                {
+                                    "worker": [damage, max(0, 4 - damage)],
+                                    "workerHits": [[[10, "Zergling"]] * damage, []],
+                                }
                             ),
                         ),
                     )
@@ -182,6 +226,23 @@ class Decisions(unittest.TestCase):
             self.assertEqual(issue["evidence"], {"games": 3, "recent": 1})
             self.assertEqual(issue["examples"][0]["decision"], ["2", 1, 1])
             self.assertEqual(issue["refs"], [refs[0], refs[2], refs[3]])
+            db.execute("savepoint change_source")
+            db.execute(
+                "update pairs set gap=2,refs=? where sha in ('1','2','3')",
+                (encode(issue["refs"]),),
+            )
+            self.assertTrue(practice(db, folder, CATALOG))
+            db.execute("""update cases set outcome=replace(outcome,'Zergling','Roach')
+                where sha='2'""")
+            self.assertFalse(practice(db, folder, CATALOG))
+            self.assertFalse(json.loads((folder / "practice.json").read_text()))
+            self.assertFalse(pressure_groups(db, {}))
+            summary = attribution(db)["train"]
+            self.assertEqual((summary["total"], summary["none"]), (6, 2))
+            self.assertEqual(
+                summary["withheld"][0], ["2", 1, 1, "Zergling", 0, 3, True]
+            )
+            db.execute("rollback to change_source")
             db.execute("update cases set role='raid',threat='Marauder'")
             raid = pressure_groups(db, {})[0]["examples"][0]
             self.assertEqual((raid["actual"], raid["median"]), (1, 3))

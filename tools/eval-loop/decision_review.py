@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from statistics import median
 
-from decision_mining import connect, ingest
+from decision_mining import connect, contact_type, ingest
 from decision_pairs import attackers, compare, grade
 from decision_risk import train
 from play_library import DRILLS, OFFENSE
@@ -126,6 +126,54 @@ def drill_ids(templates, match, role, threat, phase):
         yield name
 
 
+def credited_losses(outcome, threat):
+    """Count confirmed worker kills by the initial threat, across unit modes."""
+    return sum(
+        contact_type(killer) == threat and killer != "Unknown"
+        for _, killer in outcome.get("workerHits", [[], []])[0]
+    )
+
+
+def supports_defense(outcome, threat, typical):
+    # This filters votes for a unit-specific drill only. Keep all attack
+    # outcomes for scoring, including losses to follow-up units. Compare
+    # confirmed kills to the full pro median, even when some kills are unknown.
+    credited = credited_losses(outcome, threat)
+    return credited * 2 > outcome["worker"][0] and credited > typical
+
+
+def attribution(db):
+    """Audit broad defense shortfalls in the evaluation loop, before deduplication."""
+    report = {}
+    rows = db.execute("""select split,sha,side,seq,threat,outcome,gap,context
+        from games join sides using(sha) join cases using(sha,side)
+        join pairs using(sha,side,seq)
+        where source='loop' and split in ('train','validation') and bot and complete
+        and role='defend' and gap>0
+        and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
+        order by gap desc,sha,side,seq""")
+    for split, sha, side, seq, threat, outcome, gap, context in rows:
+        totals = report.setdefault(split, {"total": 0, "withheld": [], "none": 0})
+        totals["total"] += 1
+        y = json.loads(outcome)
+        lost = y["worker"][0]
+        if not supports_defense(y, threat, lost - gap):
+            credited = credited_losses(y, threat)
+            totals["none"] += credited == 0
+            totals["withheld"].append(
+                [
+                    sha,
+                    side,
+                    seq,
+                    threat,
+                    credited,
+                    lost,
+                    any(json.loads(context)["parallel"]),
+                ]
+            )
+    return report
+
+
 def pressure_groups(db, templates):
     """Regrade complete loop attacks against peers with the same other contacts."""
     years = reference_years(db)
@@ -172,12 +220,13 @@ def pressure_groups(db, templates):
         if len(peers) < 3:
             continue
         typical = median(y for _, y in peers.values())
-        actual = json.loads(outcome)["worker"][index]
+        y = json.loads(outcome)
+        actual = y["worker"][index]
         gap = (typical - actual) if index else (actual - typical)
         phase = "opening" if t < 240 * FPS else "later"
         group = match, role, threat, phase, other
         eligible[group].add(sha)
-        if gap <= 0:
+        if gap <= 0 or (role == "defend" and not supports_defense(y, threat, typical)):
             continue
         groups[group].setdefault(
             sha,
@@ -187,6 +236,7 @@ def pressure_groups(db, templates):
                 "win": result == 1,
                 "actual": actual,
                 "median": typical,
+                "credited": credited_losses(y, threat) if role == "defend" else None,
                 "refs": [p for p, _ in peers.values()],
             },
         )
@@ -230,14 +280,18 @@ def pressure_groups(db, templates):
 
 def practice(db, folder, catalog):
     # One vote per game. Holdouts, self-play and incomplete windows cannot vote.
-    rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,gap,refs
+    rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,gap,refs,outcome
        from pairs join cases using(sha,side,seq) join sides using(sha,side)
-       join games using(sha) where gap>0 and split='train' and bot
+       join games using(sha) where gap>0 and split='train' and bot and complete
        and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
        and (role in ('defend','raid') or role='field' and gap>=3 or role='economy' and gap>=2)
        order by modified desc,seq""")
     groups = defaultdict(dict)
-    for sha, side, seq, t, match, role, threat, result, gap, refs in rows:
+    for sha, side, seq, t, match, role, threat, result, gap, refs, outcome in rows:
+        if role == "defend":
+            y = json.loads(outcome)
+            if not supports_defense(y, threat, y["worker"][0] - gap):
+                continue
         phase = "opening" if t < 240 * FPS else "later"
         groups[match, role, threat, phase].setdefault(
             sha, (sha, side, t, seq, result, gap, refs)
@@ -419,6 +473,7 @@ def report(db):
     )
     stats["scored"] = db.execute("select count(gap) from pairs").fetchone()[0]
     stats["coverage"] = coverage(db)
+    stats["attribution"] = attribution(db)
     stats["ungraded"] = list(ungraded_losses(db))
     stats["simultaneous"] = (
         db.execute("""select count(distinct sha) from cases where role='defend'

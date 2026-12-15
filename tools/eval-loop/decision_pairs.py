@@ -10,7 +10,7 @@ from statistics import median
 from play_review import FPS, encode, peer_limit, peer_priority, save
 from situations import SCOUTS
 
-VERSION = 6
+VERSION = 7
 
 
 def attackers(c):

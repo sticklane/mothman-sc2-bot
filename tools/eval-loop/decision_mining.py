@@ -11,7 +11,7 @@ from play_review import BASE, FPS, encode, standard_start
 from replay_archive import load
 from situations import RADIUS, SCOUTS, STATIC, WINDOW, encounters, unit
 
-VERSION = 6
+VERSION = 7
 # Tracker position batches in these replays are normally 240 loops apart.
 # Keep a single interval and never look ahead to the next batch.
 POSITION_INTERVAL = 240
@@ -51,6 +51,7 @@ def contacts(game, scene, positions=None):
     seen = {1: {}, 2: {}}
     types = {1: set(), 2: set()}
     damage = Counter()
+    worker_hits = {1: [], 2: []}
     hit = Counter()
     for event in scene["events"]:
         tick, p, name, _, _, src = event[:6]
@@ -67,6 +68,10 @@ def contacts(game, scene, positions=None):
             damage[
                 p, "worker" if name in WORKERS else "building" if event[6] else "unit"
             ] += 1
+            if name in WORKERS:
+                # Keep the observed unit mode and time of each kill. Only
+                # the outcome may use events after the decision tick.
+                worker_hits[p].append([tick - t, src or "Unknown"])
     # Friendly samples preceding the first hostile sample on this tick may
     # have been skipped by encounters. Include them without counting deaths as tags.
     if positions is None:
@@ -144,6 +149,8 @@ def contacts(game, scene, positions=None):
             key: [damage[us, key], damage[them, key]]
             for key in ("worker", "unit", "building")
         }
+        if worker_hits[us] or worker_hits[them]:
+            outcome["workerHits"] = [worker_hits[us], worker_hits[them]]
         yield us, t, x, y, ctx, outcome
 
 

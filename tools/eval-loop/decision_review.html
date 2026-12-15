@@ -21,6 +21,10 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <nav><a href="../../dashboard.html#games">← Game summaries</a> · <a href="../index.html">Replay library</a></nav>
 <h1>What else was happening?</h1>
 <p id="coverage"></p>
+<details id="causes" hidden><summary id="cause-count"></summary>
+<p>These defense windows fell below the pro median against outside opponents. We keep the grade for the whole fight. A drill for the opening threat needs that unit type to account for more than half the worker deaths and more than the pro median for all causes. Unknown kills stay in the total.</p>
+<p>These counts use the broad comparison before grouping games. The overlapping comparison checks the same rule against its own median. Held-out games never vote for practice.</p>
+<div id="cause-groups"></div></details>
 <details id="sources" hidden><summary id="source-summary"></summary>
 <p>These counts cover scored bot decisions in evaluation runs. A single replay can inform many decisions. A decision can draw on several years.</p>
 <div class="scroll"><table><thead><tr><th>Year played</th><th>Eligible games</th><th>Distinct games used</th><th>Decisions informed</th></tr></thead><tbody id="years"></tbody></table></div>
@@ -42,7 +46,7 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <details id="delays"><summary>Expansion plans and construction</summary><div id="orders"></div></details>
 <details id="pressure" hidden open><summary id="pressure-count"></summary>
 <p>These problems recurred in at least three training games against other bots. Each example fell short of the median for at least three distinct pro games with the same mix of other contacts in the preceding 30 seconds. Contacts can belong to the same fight. We compare the types of contact, regardless of how many occurred.</p>
-<p>Open a game to compare worker losses on defense or kills on raids. Each game contributes its first shortfall per row. The listed drills isolate one local fight. They do not test simultaneous control.</p>
+<p>Open a game to compare worker losses on defense or kills on raids. Each game contributes its first qualifying shortfall per row. Defense drills require a majority of worker losses credited to the named threat, above the pro median. The listed drills isolate one local fight. They do not test simultaneous control.</p>
 <div class="scroll"><table><thead><tr><th>Situation</th><th>Other contacts</th><th>Games flagged / eligible</th><th>Flags in wins</th><th>Pro games for flags</th><th>Workers · bot / pro median</th><th>Available drills</th></tr></thead><tbody id="pressure-rows"></tbody></table></div></details>
 <details open><summary>Recurring issues in training games</summary>
 <p>Each bot game counts once per issue, including wins. Pro games count once across the selected decisions, even when reused. Tests use existing arena fixtures.</p>
@@ -91,6 +95,30 @@ function evidence(e){
  return e?esc(e.games)+'<small>'+(e.recent?esc(e.recent)+' from 2025 or 2026':'2024 only')+'</small>':'Unavailable'
 }
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+const withheld=new Set()
+if(stats.attribution?.train){
+ const train=stats.attribution.train
+ $('causes').hidden=false
+ $('cause-count').textContent='Why '+train.withheld.length+' of '+train.total+' training shortfalls need a closer look'
+ $('cause-groups').innerHTML=Object.entries(stats.attribution).map(([split,g])=>{
+  const rows=g.withheld.map(([k,p,i,threat,credited,lost,overlap])=>{
+   withheld.add([k,p,i].join(':'))
+   const r=games.get(k+':'+p)
+   return '<tr><td>'+link(k,p,i,(r?r[2]+' vs '+r[3]:k.slice(0,7))+' · '+i)+'</td><td>'+esc(threat)+'</td><td>'+credited+' / '+lost+'</td><td>'+(overlap?'Yes':'No')+'</td></tr>'
+  })
+  return '<details><summary>'+(split==='train'?'Training':'Held out')+' · '+rows.length+' of '+g.total+' below median need review</summary><p>In '+g.none+' windows, the opening threat had no confirmed worker kills.</p><div class="scroll"><table><thead><tr><th>Game and decision</th><th>Opening threat</th><th>Credited / lost</th><th>Overlap</th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div></details>'
+ }).join('')
+}
+function workerTimeline(hits){
+ return (hits||[]).map((group,j)=>{
+  if(!group.length)return ''
+  const totals=new Map()
+  for(const [dt,name] of group)totals.set(name,(totals.get(name)||0)+1)
+  const summary=Array.from(totals,([name,n])=>esc(name)+' × '+n).join(', ')
+  const times=group.map(([dt,name])=>'+'+(dt/22.4).toFixed(1)+'s · '+esc(name)).join('<br>')
+  return '<details><summary>'+(j?'Enemy workers killed by ':'Our workers lost to ')+summary+'</summary><small>Time since contact · Recorded killer</small>'+times+'</details>'
+ }).join('')
+}
 const pressureCases=new Map(), parallel=REVIEW.parallel||[]
 if(parallel.length){
  $('pressure').hidden=false
@@ -187,7 +215,8 @@ function draw(){
  const predictions=risk.scores?.[key(current)+':'+i]
  const pressure=pressureCases.get(key(current)+':'+i)
  const changed=['added','removed'].find(group=>stats.coverage?.[group]?.some(r=>r.join(':')===key(current)+':'+i))
- const issue=m.gap>0&&queue.find(q=>q.match===current[4]&&q.role===c.role&&q.threat===c.threat&&q.phase===(t<5376?'opening':'later'))
+ const needsReview=withheld.has(key(current)+':'+i)
+ const issue=!needsReview&&m.gap>0&&queue.find(q=>q.match===current[4]&&q.role===c.role&&q.threat===c.threat&&q.phase===(t<5376?'opening':'later'))
  const recent=c.parallel.map((count,j)=>count?count+' '+['home','away','field'][j]:null).filter(Boolean)
  const forces=c.sample?.map(side=>Object.entries(side).map(([name,n])=>n+' '+esc(name)).join(', ')||'No sample')
  const missing=forces&&!c.scout&&['defend','raid'].includes(c.role)&&!c.sample[+(c.role==='defend')][c.threat]
@@ -197,6 +226,8 @@ function draw(){
  const outcome=econ?'Started '+(a.starts.map(([n,x,y,t])=>tm(t)+' '+esc(n)+' at '+x+', '+y).join(' · ')||'no buildings')+'.':
  'Workers lost / killed '+a.worker.join(' / ')+' · Other units '+a.unit.join(' / ')+' · Buildings '+a.building.join(' / ')
  $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.crossBuild?' · Different builds, for review only':'')+(m.recent===0?' · All examples from 2024':m.recent?' · '+m.recent+' of '+m.n+' examples from 2025 or 2026':'')+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
+ workerTimeline(a.workerHits)+
+ (needsReview?'<p>The opening threat alone does not meet the drill criteria for the broad comparison.</p>':'')+
  (pressure?'<p><strong>Same mix of other contacts</strong> · '+metric+' '+pressure.actual+' · Pro median '+pressure.median+' across '+pressure.refs.length+' games</p>'+pressure.refs.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
  (changed?'<p><strong>Using only 2025 and 2026, this result '+(changed==='added'?'falls below':'meets or beats')+' the pro median.</strong></p>':'')+
  (m.starts?.length?'<p>Pro starts in this window · '+m.starts.map(([name,count])=>esc(name)+' in '+count+' of '+m.n).join(' · ')+'</p>':'')+
