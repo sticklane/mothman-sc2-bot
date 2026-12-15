@@ -5,7 +5,7 @@
 (define-build zvt-26d-roach-ravager-bust
   #:matchup ZvT
   #:archetype roach-ravager-timing
-  #:summary "16 Hatch, 17 Pool, 17 Gas, 22 2nd Gas, 26-Drone cutoff into 12 Roaches, 4 Ravagers, and Speedling bunker bust"
+  #:summary "16 Hatch, 17 Pool, 17 Gas, 22 2nd Gas, 26-Drone cutoff into a Roach and Speedling bust with two early Ravagers and four total"
 
   #:steps
   ([13  overlord]
@@ -20,12 +20,19 @@
    [24  roach-warren]
    [26  overlord]
    [30  overlord]
+   ;; pro-data: early ZvT attacks morph from the opening Roaches.
+   ;; Keep producing Roaches while the first morph waits for its parent.
+   [@roach-warren roach 3]
+   [@roach-warren ravager 1]
    [@roach-warren roach 6]
+   [@roach-warren ravager #:total 2]
+   ;; Seven Roaches, two Ravagers and four Lings give the required 22 supply.
+   [@roach-warren roach 9]
    [36  overlord]
    [40  overlord]
    [@time>=3:50 expand]
    [@roach-warren roach 12]
-   [44  ravager 4]
+   [44  ravager #:total 4]
    [48  overlord]
    [48  zergling 24])
 

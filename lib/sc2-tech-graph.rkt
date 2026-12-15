@@ -143,6 +143,10 @@
          #t)
    #'make-sc2-tech-node))
 
+;; physics: 577 same-tag RavagerCocoon -> Ravager transitions across 88
+;; arena replays took 271 game loops each. Live unit data still takes priority.
+(define RAVAGER-MORPH-FRAMES 271)
+
 (define SC2-TECH-NODES-LIST
   (list
    (sc2-tech-node 'gravitic-drive 'Protoss 'research 'tech-upgrade 100 100 0 0 1280 'robotics-bay '(robotics-bay) #t) ; physics: LotV tech cost/frames
@@ -162,7 +166,7 @@
    (sc2-tech-node 'baneling-nest          'Zerg 'build    'production-scaling 100  50 0 0  960 'worker            '(spawning-pool)                    #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'evolution-chamber      'Zerg 'build    'production-scaling  75   0 0 0  560 'worker            '(hatchery)                         #f) ; physics: multi-instance upgrade bay
    (sc2-tech-node 'roach                  'Zerg 'train    'combat-unit         75  25 2 0  430 'larva             '(roach-warren)                     #f) ; physics: LotV tech cost/frames
-   (sc2-tech-node 'ravager                'Zerg 'morph    'combat-unit         25  75 1 0  190 'roach             '(roach-warren)                     #f) ; physics: LotV tech cost/frames
+   (sc2-tech-node 'ravager                'Zerg 'morph    'combat-unit         25  75 1 0  RAVAGER-MORPH-FRAMES 'roach             '(roach-warren)                     #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'baneling               'Zerg 'morph    'combat-unit         25  25 0 0  320 'zergling          '(baneling-nest)                    #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'lair                   'Zerg 'morph    'tech-upgrade       150 100 0 0 1280 'townhall          '(spawning-pool)                    #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'overseer               'Zerg 'morph    'counter-tech        50  50 0 0  270 'overlord          '(lair)                             #f) ; physics: LotV tech cost/frames
@@ -735,7 +739,7 @@
    ;; --------------------------------------------------------------------------
    (sc2-transition-edge 'baneling-cocoon           'Zerg 'cocoon     '((zergling . 1))                  25  25 320 #f                        #f) ; physics: Zergling(25/0) + 25/25 = 50M/25G
    (sc2-transition-edge 'baneling                  'Zerg 'morph-unit '((baneling-cocoon . 1))            0   0   0 'baneling-group           #f) ; physics: hatches from BanelingCocoon (cum 50M/25G)
-   (sc2-transition-edge 'ravager-cocoon            'Zerg 'cocoon     '((roach . 1))                     25  75 190 #f                        #f) ; physics: Roach(75/25) + 25/75 = 100M/100G
+   (sc2-transition-edge 'ravager-cocoon            'Zerg 'cocoon     '((roach . 1))                     25  75 RAVAGER-MORPH-FRAMES #f                        #f) ; physics: Roach(75/25) + 25/75 = 100M/100G
    (sc2-transition-edge 'ravager                   'Zerg 'morph-unit '((ravager-cocoon . 1))             0   0   0 'ravager-group            #f) ; physics: hatches from RavagerCocoon (cum 100M/100G)
    (sc2-transition-edge 'lurker-mp-egg             'Zerg 'cocoon     '((hydralisk . 1))                 50 100 403 #f                        #f) ; physics: Hydralisk(100/50) + 50/100 = 150M/150G
    (sc2-transition-edge 'lurker                    'Zerg 'morph-unit '((lurker-mp-egg . 1))              0   0   0 'lurker-group             #f) ; physics: hatches from LurkerMPEgg (cum 150M/150G)

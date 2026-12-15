@@ -1678,6 +1678,33 @@
   (check-true (< (bust 'spawning-pool) 75.0))
   (check-true (< (bust 'queen) 120.0))
   (check-true (< (bust 'roach) 180.0))
+  ;; The hit trigger checks completed combat units. Queens and units still
+  ;; morphing count toward the simulator's army supply, but cannot launch this bust.
+  (define pb (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+  (define hit (bo-cheese-meta-hit-trigger (bo-playbook-cheese-meta pb)))
+  (define deadline (SC2-SECONDS->FRAMES (hash-ref hit 'min-sec)))
+  (check-equal? (sc2-tech-node-build-frames (lookup-sc2-tech-node 'ravager)) 271)
+  (check-equal? (sc2-transition-edge-build-frames (lookup-sc2-transition-edge 'ravager-cocoon)) 271)
+  (define (wave-ready-by? end-frame drain)
+    (define ready? #f)
+    (run-headless-macro-trajectory
+     'Zerg 'peaceful-macro-cross #:playbook pb #:horizon-frames end-frame #:dt-frames 16
+     #:fault-injector
+     (lambda (st _out frame)
+       (define (live unit) (hash-ref (hms-state-units st) unit 0))
+       (when (< (SC2-SECONDS->FRAMES 95) frame (SC2-SECONDS->FRAMES 240))
+         (set-hms-state-minerals! st (max 0 (- (hms-state-minerals st) drain))))
+       (when (and (<= deadline frame end-frame)
+                  (positive? (live (hash-ref hit 'key-unit-req)))
+                  (>= (+ (* 2 (live 'roach)) (* 3 (live 'ravager)) (* 1/2 (live 'zergling)))
+                      (hash-ref hit 'min-combat-supply)))
+         (set! ready? #t))))
+    ready?)
+  (check-true (wave-ready-by? deadline 0) "Have the full wave ready at the hit trigger")
+  ;; Lose two minerals per tick during the opening. The wave must still be
+  ;; ready before the build can graduate to macro 40 seconds after the trigger.
+  (check-true (wave-ready-by? (+ deadline (SC2-SECONDS->FRAMES 40)) 2)
+              "Keep the first attack viable on reduced income")
   (define proxy (opening-times 'zvt-26d-roach-ravager-bust 'proxy-rax-bunker-2m00 125.0))
   (check-true (< (proxy 'queen) 120.0))
   (check-true (< (proxy 'zergling) 120.0))
@@ -10099,14 +10126,16 @@
   (define pb-zvt26 (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
   (define zvt26-steps (bo-playbook-steps pb-zvt26))
   (define zvt26-exp3 (findf (lambda (s) (and (eq? (bo-step-kind s) 'expand) (= (bo-step-target-count s) 3))) zvt26-steps))
-  (define zvt26-rav  (findf (lambda (s) (eq? (bo-step-target-sym s) 'ravager)) zvt26-steps))
+  (define zvt26-ravs (filter (lambda (s) (eq? (bo-step-target-sym s) 'ravager)) zvt26-steps))
   (define zvt26-ling24 (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'zergling) (>= (bo-step-target-count s) 20))) zvt26-steps))
   (define zvt26-ov-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'overlord)) zvt26-steps))
-  (check-true (and zvt26-exp3 zvt26-rav zvt26-ling24
-                   (< (bo-step-index zvt26-exp3) (bo-step-index zvt26-rav))
+  (check-true (and zvt26-exp3 zvt26-ling24
+                   (equal? (map bo-step-target-count zvt26-ravs) '(1 2 4))
+                   (< (bo-step-index (second zvt26-ravs)) (bo-step-index zvt26-exp3)
+                      (bo-step-index (third zvt26-ravs)))
                    (< (bo-step-index zvt26-exp3) (bo-step-index zvt26-ling24))
                    (>= (length zvt26-ov-steps) 7))
-              "w64-l3-1c: zvt-26d-roach-ravager-bust orders 3rd Hatchery ahead of Ravagers/Lings with >= 7 Overlord steps")
+              "w64-l3-1c: zvt-26d-roach-ravager-bust orders two Ravagers before the third Hatchery, then the remaining morphs and Lings")
 
   ;; ZvZ early Roach Warren & Lair acceleration at >= 200G (even with Baneling Nest built)
   (define rdy-zvz-200g (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'baneling-nest 1))
