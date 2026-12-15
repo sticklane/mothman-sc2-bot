@@ -54,6 +54,8 @@
            (equal? (hash-ref u1 'x #f) (hash-ref u2 'x #f))
            (equal? (hash-ref u1 'y #f) (hash-ref u2 'y #f))
            (equal? (hash-ref u1 'hp #f) (hash-ref u2 'hp #f))
+           (equal? (hash-ref u1 'cloak #f) (hash-ref u2 'cloak #f))
+           (equal? (hash-ref u1 'detected? #f) (hash-ref u2 'detected? #f))
            (equal? (hash-ref u1 'shield #f) (hash-ref u2 'shield #f))
            (equal? (hash-ref u1 'energy #f) (hash-ref u2 'energy #f))
            (equal? (hash-ref u1 'order-ability-id #f) (hash-ref u2 'order-ability-id #f))
@@ -139,6 +141,10 @@
                                    (frame-perception-ally-in-prog-bldgs fp2))
              (unit-list-identical? (frame-perception-enemy-combat-units fp1)
                                    (frame-perception-enemy-combat-units fp2))
+             ;; Weaponless Overseers and Observers can move without any
+             ;; change to the combat list or to total unit count.
+             (unit-list-identical? (frame-perception-enemy-detectors fp1)
+                                   (frame-perception-enemy-detectors fp2))
              (unit-list-identical? (frame-perception-enemy-workers fp1)
                                    (frame-perception-enemy-workers fp2))
              (unit-list-identical? (frame-perception-enemy-ths fp1)
@@ -402,6 +408,10 @@
                [(vector? raw) (list raw)]
                [else '()])))
      (define door (confirmed-natural-door fp natural-wall))
+     (define (worker-raids)
+       (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq))
+                 'harass-worker-priority-sids '()))
+     (define prior-raids (worker-raids))
      (define hit-reg-memo
        (findf (lambda (rec)
                 (and (vector? rec)
@@ -431,7 +441,11 @@
                                                #:goal-directive eff-goal-dir)])
              (if (not hb?)
                  (let* ([fresh-rec (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir door)]
-                        [kept (for/list ([r (in-list cached-reg-recs)]
+                        ;; A memo contains squad views but does not restore
+                        ;; the mutable priority map. Drop the other view when
+                        ;; entering or leaving a worker raid.
+                        [compatible (if (equal? prior-raids (worker-raids)) cached-reg-recs '())]
+                        [kept (for/list ([r (in-list compatible)]
                                          #:when (and (vector? r)
                                                      (<= 0 (- frame (vector-ref r 0)) 32))) ; governor-param: <=32f recent exact-state LRU window
                                 r)])

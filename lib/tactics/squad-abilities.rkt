@@ -3145,6 +3145,7 @@
               [else (void)])))))))
 
 (define (step-squad-abilities! st fp squad-view budget oledger
+                               #:main-worker-raid? [main-worker-raid? #f]
                                #:support-tags [support-tags '()]
                                #:owner-lookup [owner-lookup #f]
                                #:main-squad-view [main-squad-view #f]
@@ -6128,9 +6129,13 @@
          (define dedicated-excl-tags
            (append (hash-keys acted-tags)
                    (for/fold ([acc '()]) ([u (in-list onscreen-units)])
-                     (if (memq (uh-sym u)
-                               '(swarm-host swarm-host-mp disruptor disruptor-phased cyclone
-                                 lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
+                     ;; The structure attack planner must not reclaim a
+                     ;; committed worker raid, including in the support pass.
+                     (if (or (memq (uh-sym u)
+                                   '(swarm-host swarm-host-mp disruptor disruptor-phased cyclone
+                                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
+                             (and main-worker-raid? (eq? (uh-sym u) 'dark-templar)
+                                  (eq? (owner-sid-for (uh-tag u)) 'main-army)))
                          (cons (uh-tag u) acc)
                          acc))))
          (when (pair? (fp-grid-query-radius (frame-perception-ally-all-grid fp)

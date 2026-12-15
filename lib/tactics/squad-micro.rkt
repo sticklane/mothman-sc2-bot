@@ -6386,7 +6386,7 @@
              ;; A worker just outside the viewport cannot be targeted yet.
              ;; Approach it instead of stopping to fight the nearest guard.
              [(and raid-priority? (eq? st 'commit) fe (fp-entry-true-worker? fe)
-                   (andmap (lambda (u) (memq (uh-sym u) '(hellion adept reaper))) core-u))
+                   (andmap (lambda (u) (memq (uh-sym u) '(hellion adept reaper dark-templar))) core-u))
               (try-emit-point! 'batch-move 'move (map uh-tag core-u)
                                (fp-entry-x fe) (fp-entry-y fe))]
              [else
@@ -9349,6 +9349,11 @@
   (define main-sv
     (for/or ([sv (in-list squad-views)])
       (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (define main-worker-raid?
+    (and main-sv (eq? (squad-view-state main-sv) 'commit)
+         (hash? nav-meta)
+         (memq 'main-army (hash-ref nav-meta 'harass-worker-priority-sids '()))
+         #t))
   (define det-tags
     (if det-view (squad-view-unit-tags det-view) '()))
   (define total-combat-cnt
@@ -10142,6 +10147,7 @@
               (for ([(t v) (in-hash p0-haz-acted)] #:when v) (hash-set! cp t #t))
               (values '() cp))
             (step-squad-abilities! ability-st fp sv budget oledger
+                                   #:main-worker-raid? main-worker-raid?
                                    #:evacuating-workers evacuating-workers
                                    #:ally-upgrades ally-upgrades
                                    #:effects effects
@@ -10259,6 +10265,7 @@
           0))
     (define-values (det-ab-batches det-acted)
       (step-squad-abilities! ability-st fp fallback-sv budget oledger
+                             #:main-worker-raid? main-worker-raid?
                              #:evacuating-workers evacuating-workers
                              #:ally-upgrades ally-upgrades
                              #:effects effects

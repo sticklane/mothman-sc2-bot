@@ -8486,16 +8486,40 @@
        ;; are together at a populated enemy base. Keep normal squad ownership.
        (define prior-raid
          (and (memq sid prior-raids) (eq? (squad-record-state sq) 'commit) sq))
+       ;; A small cloaked group can bypass the defenders to reach miners.
+       ;; Require the whole group to be hidden. Check both the approach and
+       ;; the intended mineral line for detection before committing.
+       (define (hidden-templars?)
+         (for/and ([ee (in-list ents)])
+           (define u (fp-entry-unit ee))
+           (and (eq? (fp-entry-sym ee) 'dark-templar)
+                (memv (hash-ref u 'cloak #f) '(1 4)) ; sc2-constant: Cloaked or CloakedAllied
+                (not (eqv? (hash-ref u 'order-ability-id #f) 2700)) ; physics: Shadow Stride in flight
+                (not (hash-ref u 'detected? #f)))))
        (define raid-base
          (and (eq? sid 'main-army)
               (not home-breach?)
               (fl<= sup MIDGAME-RUNBY-MAX-COHORT-SUP)
               (fl<= sp80 cohere-r)
               (or (null? base-pts) (fl> (min-dist-to-own-bases cx cy) 38.0)) ; physics: home defense perimeter
-              (for/and ([ee (in-list ents)])
-                (memq (fp-entry-sym ee) '(hellion adept reaper)))
-              (for/or ([th (in-list (frame-perception-enemy-ths fp))])
-                (opening-raid-site fp owm th ents cx cy home-xy prior-raid))))
+              (let ()
+                (define mobile?
+                  (for/and ([ee (in-list ents)])
+                    (memq (fp-entry-sym ee) '(hellion adept reaper))))
+                (define detectors
+                  (and (not mobile?) (hidden-templars?)
+                       (for/hasheqv ([d (in-list (frame-perception-enemy-detectors fp))])
+                         (values (hash-ref d 'id 0) #t))))
+                (define (clear? x y)
+                  (or mobile?
+                      (and detectors
+                           (not (fp-grid-ormap-within
+                                 (frame-perception-enemy-all-grid fp) x y HARASS-RETREAT-ENTER-DIST
+                                 (lambda (e _) (hash-ref detectors (fp-entry-tag e) #f)))))))
+                (and (clear? cx cy)
+                     (for/or ([th (in-list (frame-perception-enemy-ths fp))])
+                       (and (clear? (rec-x th) (rec-y th))
+                            (opening-raid-site fp owm th ents cx cy home-xy prior-raid)))))))
        (define is-harass-prong?
          (or (pair? raid-base)
              (and (not is-caster-excursion-squad?)

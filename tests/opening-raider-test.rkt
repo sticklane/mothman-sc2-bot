@@ -14,7 +14,7 @@
 (define (raid #:home [home 'far] #:type [type 'hellion] #:size [size 4]
               #:workers [workers 16] #:guard [guard 'queen] #:hp [hp 90]
               #:progress [progress 1.0] #:snapshot? [snapshot? #f] #:fog? [fog? #f] #:static? [static? #f])
-  (define race (if (eq? type 'adept) 'Protoss 'Terran))
+  (define race (if (memq type '(adept dark-templar)) 'Protoss 'Terran))
   (define rt (make-live-bot-runtime #:race race))
   (define hx (if (eq? home 'near) 124.0 39.0))
   (define hy (if (eq? home 'near) 48.0 135.0))
@@ -29,7 +29,8 @@
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
-  (lambda (frame close? guards [seen workers] #:damage [damage 0] #:miners [miners #f])
+  (lambda (frame close? guards [seen workers] #:damage [damage 0] #:miners [miners #f]
+          #:detector [detector #f] #:revealed? [revealed? #f])
     (define units
       (for/list ([i (in-range size)])
         (define u (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
@@ -38,9 +39,14 @@
             (let ([remaining (if (zero? i) (- 140 damage) 140)])
               (hash-set* u 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
                          'shield (max 0 (- remaining 70))))
-            (hash-set u 'hp hp))))
+            (if (eq? type 'dark-templar)
+                (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))
+                (hash-set u 'hp hp)))))
     (define enemies
-      (append (for/list ([i (in-range guards)])
+      (append (if detector
+                  (list (hash-set (entity 560 'overseer (car detector) (cdr detector) 200) 'flying? #t))
+                  '())
+              (for/list ([i (in-range guards)])
                 (entity (+ 600 i) guard (+ 140.0 i) 35.0 175))
               (for/list ([i (in-range seen)])
                 (define wx (if miners (car miners) 139.0))
@@ -202,3 +208,52 @@
     (define-values (_st2 focus? _cmds2)
       (step 208 #t 2 4 #:damage 52 #:miners (cons 142.5 (- 31.0 gap))))
     (check-equal? (and focus? #t) expected?)))
+
+;; Three Dark Templars and two Queens. The failed raid alternated between
+;; the Hatchery and a Queen, even after Drones were visible.
+(for ([home '(far #f)])
+  (test-case (format "An undetected Dark Templar raid reaches the miners (home ~a)" home)
+    (define step (raid #:type 'dark-templar #:size 3 #:home home))
+    (define-values (st active? _orders) (step 76 #f 2 0))
+    (check-not-false active?)
+    (check-eq? st 'commit)
+    (define attacks
+      (for*/list ([f (in-range 80 224 4)]
+                  [cmd (in-list
+                        (let-values ([(s prio? cs)
+                                      (step f (>= f 140) 2 16 #:detector '(90.0 . 50.0))])
+                          (check-not-false prio?)
+                          cs))]
+                  #:when (= 23 (fairplay-unit-cmd-ability-id cmd)))
+        (fairplay-unit-cmd-target-unit-tag cmd)))
+    (check-true (for/or ([t attacks]) (<= 700 t 715)))
+    (check-false (memv 55 attacks))
+    ;; Allow the squad planner to refresh. The ability pass can target
+    ;; the Hatchery again once an Overseer reaches the line.
+    (define resumed
+      (for/list ([f (in-range 224 276 4)])
+        (define-values (_state still-active? cmds)
+          (step f #t 2 16 #:detector '(145.0 . 28.0)))
+        (check-false still-active?)
+        (check-false (shoots-worker? cmds))
+        (for/or ([cmd (in-list cmds)]) (= 55 (fairplay-unit-cmd-target-unit-tag cmd)))))
+    (check-not-false (memq #t resumed))))
+
+(test-case "Cloak does not justify raiding under detection or inside the home perimeter"
+  (for ([step (list (raid #:type 'dark-templar #:size 3 #:home 'near)
+                    (raid #:type 'dark-templar #:size 3 #:static? #t))])
+    (define-values (_s active? _orders) (step 76 #f 2))
+    (check-false active?))
+  (for ([revealed? '(#f #t)])
+    (define step (raid #:type 'dark-templar #:size 3))
+    (define-values (_s active? _orders)
+      (step 76 #f 2 16 #:detector (and (not revealed?) '(148.0 . 31.0)) #:revealed? revealed?))
+    (check-false active?)))
+
+
+(test-case "The same Overseer crossing the mineral line invalidates a cached raid"
+  (define step (raid #:type 'dark-templar #:size 3))
+  (for ([f '(76 80 84 88)] [covered? '(#f #t #f #t)])
+    (define-values (_s active? _cmds)
+      (step f #t 2 16 #:detector (if covered? '(145.0 . 28.0) '(90.0 . 50.0))))
+    (check-equal? (and active? #t) (not covered?))))
