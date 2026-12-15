@@ -967,28 +967,62 @@
        (let ([oab (hash-ref u 'order-ability-id 0)])
          (not (not (memv oab '(395 396 397 913 914 915 1408 1409 1410 3669 3670)))))))
 
-;; Workers travel to the repair site even when their mineral line is safe.
-;; Preserve emergency fortification repairs while screening field repairs.
+;; Match the simulator's edge-to-edge siege dead zone in both directions.
+(define (ground-weapon-reaches? attacker target d2)
+  (define radii (+ (unit-collision-radius attacker) (unit-collision-radius target)))
+  (and (or (not (eq? attacker 'siege-tank-sieged))
+           (>= d2 (sqr (+ radii 2.0)))) ; physics: deployed Tank minimum range
+       (<= d2 (sqr (+ radii (hash-ref (sc2-unit-combat-stats attacker) 'ground-range))))))
+
+(define (siege-in-return-range? fp tank)
+  (fp-grid-ormap-within
+   (frame-perception-ally-all-grid fp) (fp-entry-x tank) (fp-entry-y tank)
+   16.0 ; physics: counter-siege range plus both Tank radii
+   (lambda (a d2)
+     (define sym (fp-entry-sym a))
+     (define u (fp-entry-unit a))
+     (and (not (fp-entry-true-worker? a))
+          (not (fp-entry-hallucination? a))
+          (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+          (sc2-unit-can-attack-ground? sym)
+          (not (eq? sym 'liberator)) ; only Defender Mode fires at ground units
+          (>= (uh-progress u) SC2-BUILD-COMPLETE-PROGRESS)
+          (or (not (eq? sym 'photon-cannon)) (armed-cannon? u))
+          (or (not (eq? sym 'bunker))
+              (for/or ([p (in-list (or (hash-ref u 'passengers #f) '()))])
+                (define ps (and (hash? p) (hash-ref p 'type #f)))
+                (and (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE ps)
+                     (sc2-unit-can-attack-ground? ps))))
+          (ground-weapon-reaches? sym 'siege-tank-sieged d2)))))
+
+;; Fortifications still get emergency repairs against air and cannon pressure.
+;; An uncontested siege can keep killing replacement crews at the same site.
 (define (exposed-repair-site? fp target x y)
-  (and (not (memq (uh-sym target) '(bunker planetary-fortress missile-turret)))
-       (fp-grid-ormap-within
-        (frame-perception-enemy-all-grid fp) x y
-        16.0 ; physics: Carrier leash plus collision radii
-        (lambda (e d2)
-          (define es (fp-entry-sym e))
-          (or (and (eq? es 'photon-cannon)
-                   (<= d2 (sqr cannon-worker-range))
-                   (armed-cannon? (fp-entry-unit e)))
-              (and (fp-entry-air? e)
-                   (not (fp-entry-hallucination? e))
-                   (not (fp-entry-bldg? e))
-                   (not (eq? es 'liberator)) ; physics: only Defender Mode fires at ground units
-                   (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
-                   (sc2-unit-can-attack-ground? es)
-                   (let ([er (unit-collision-radius es)])
-                     (and (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats es) 'ground-range)
-                                         er (unit-collision-radius 'scv))))
-                          (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e) er)))))))))
+  (define fort? (memq (uh-sym target) '(bunker planetary-fortress missile-turret)))
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y
+   16.0 ; physics: Carrier leash or deployed Tank range plus collision radii
+   (lambda (e d2)
+     (define es (fp-entry-sym e))
+     (cond
+       [(eq? es 'siege-tank-sieged)
+        (and (not (fp-entry-hallucination? e))
+             (enemy-hash-live-visible? (fp-entry-unit e))
+             (ground-weapon-reaches? es 'scv d2)
+             (not (siege-in-return-range? fp e)))]
+       [fort? #f]
+       [(eq? es 'photon-cannon)
+        (and (<= d2 (sqr cannon-worker-range)) (armed-cannon? (fp-entry-unit e)))]
+       [else
+        (and (fp-entry-air? e)
+             (not (fp-entry-hallucination? e))
+             (not (fp-entry-bldg? e))
+             (not (eq? es 'liberator)) ; only Defender Mode fires at ground units
+             (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
+             (sc2-unit-can-attack-ground? es)
+             (ground-weapon-reaches? es 'scv d2)
+             (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e)
+                                   (unit-collision-radius es)))]))))
 
 (define (depot-ground-combat-threat-near? fp bx by)
   (define near-gnd
@@ -4086,6 +4120,10 @@
                      (or (<= 318 aid 333) (memv aid '(168 316 3685)))))))
        ;; Pass A0b-2: Proactive (<=15.0t Bunker threat) & Reactive SCV auto-repair (20.0t pull radius, 4..5 SCVs)
        (when (> rem-batches 0)
+         ;; The same target can come up for group repair, staging and single casts.
+         (define exposure (make-hasheqv))
+         (define (safe-site? u x y)
+           (not (hash-ref! exposure (uh-tag u) (lambda () (exposed-repair-site? fp u x y)))))
          (define repair-cands
            (append
             (for/fold ([acc '()]) ([b (in-list ally-bldgs)] #:when (hash? b))
@@ -4103,15 +4141,16 @@
                  acc]
                 [(eq? bsym 'bunker)
                  (define-values (ec15 _ev15) (enemy-combat-val-within bx by 15.0)) ; physics: 15.0t proactive Bunker repair trigger
-                 (if (or (fl< hpf 0.999) (> ec15 0))
+                 (if (and (or (fl< hpf 0.999) (> ec15 0)) (safe-site? b bx by))
                      (cons (cons (if (> ec15 0) (fl- hpf 1.0) hpf) b) acc)
                      acc)]
                 [(eq? bsym 'planetary-fortress)
                  (define-values (ec15 _ev15) (enemy-combat-val-within bx by 15.0))
-                 (if (or (fl< hpf 0.95) (and (fl< hpf 0.999) (> ec15 0)))
+                 (if (and (or (fl< hpf 0.95) (and (fl< hpf 0.999) (> ec15 0)))
+                          (safe-site? b bx by))
                      (cons (cons (if (> ec15 0) (fl- hpf 0.5) hpf) b) acc)
                      acc)]
-                [(and (eq? bsym 'missile-turret) (fl< hpf 0.999)) ; physics: repair any damaged Missile Turret immediately
+                [(and (eq? bsym 'missile-turret) (fl< hpf 0.999) (safe-site? b bx by)) ; physics: damaged Turret
                  (cons (cons hpf b) acc)]
                 [else acc]))
             (for/fold ([acc '()]) ([u (in-list onscreen-units)])
@@ -4122,7 +4161,7 @@
                        (or (not (eq? usym 'battlecruiser)) (null? enemy-units))
                        (not (point-near-active-nuke? ux0 uy0 12.0)) ; physics: 12.0t Nuke keep-out blocks SCV mech repair
                        (fl< hpf 0.85) ; physics: <85% HP damaged ground mech
-                       (not (exposed-repair-site? fp u ux0 uy0)))
+                       (safe-site? u ux0 uy0))
                   (cons (cons hpf u) acc)
                   acc))))
          (define repair-target
@@ -4181,7 +4220,7 @@
                         (not (point-near-active-nuke? bx by 12.0)) ; physics: 12.0t Nuke keep-out blocks SCV pre-stage
                         (fl<= (dist2d cam-x cam-y bx by) 34.0)) ; physics: 34.0t Main-to-Natural SCV pull span
                (define-values (ec18 ev18) (enemy-combat-val-within bx by 15.0)) ; physics: 15.0t Bunker proactive SCV pull
-               (when (or (fl< (uh-hp-frac b) 0.999) (> ec18 0))
+               (when (and (or (fl< (uh-hp-frac b) 0.999) (> ec18 0)) (safe-site? b bx by))
                  (define req-rep (if (fl>= ev18 125.0) 5 4)) ; pro-data: pull 5 SCVs against Armored/multi-unit pressure
                  (define btag (uh-tag b))
                  (define scv34 (fp-grid-query-radius ally-all-g bx by 34.0))
@@ -4232,7 +4271,7 @@
                         (let-values ([(tx0 ty0) (uh-xy te-u cam-x cam-y)])
                           (and (not (point-near-active-nuke? tx0 ty0 12.0)) ; physics: 12.0t Nuke keep-out
                                (point-in-budget-viewport? budget tx0 ty0)
-                               (not (exposed-repair-site? fp te-u tx0 ty0)))))
+                               (safe-site? te-u tx0 ty0))))
                (when (emit-batch!
                       (tactical-command-batch (owner-sid-for cid) 'single-caster #t
                                               'cast-unit 'repair

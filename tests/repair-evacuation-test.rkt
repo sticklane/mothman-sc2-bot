@@ -10,7 +10,7 @@
   (hasheq 'id id 'tag id 'type sym 'x x 'y y 'hp hp 'max-hp max-hp 'build-progress 1.0))
 
 (define (orders #:flee [flee '()] #:hp [hp 85.0] #:threats [enemies '()] #:old [old #f]
-                #:bunker [bx #f] #:static [buildings '()])
+                #:mech [mech 'siege-tank-sieged] #:bunker [bx #f] #:static [buildings '()])
   (define engine (make-tactics-engine-state))
   (define frame 13000)
   (define miners
@@ -18,7 +18,7 @@
       (define u (unit tag 'scv (if (< tag 24) 71.0 82.0) (+ 51.0 (modulo i 3)) 45.0 45.0))
       (if (equal? old tag) (hash-set* u 'order-ability-id 316 'order-target-id 11) u)))
   (define base (unit 42 'command-center 68.0 42.0 1500.0 1500.0))
-  (define tank (unit 11 'siege-tank-sieged 76.0 52.0 hp 175.0))
+  (define tank (unit 11 mech 76.0 52.0 hp 175.0))
   (define fp
     (build-frame-perception frame (cons tank miners)
                             (if bx (list base (unit 45 'bunker bx 52.0 301.0 400.0)) (list base))
@@ -72,6 +72,29 @@
                       (hash-set cannon 'y 65.0))])
       (check-equal? (tags (orders #:hp hp #:static (list safe))) (tags (orders #:hp hp)))))
   (check-true (pair? (orders #:hp 175.0 #:static (list cannon) #:bunker 77.0))))
+
+(test-case "Avoid sending fresh SCVs into uncontested siege fire"
+  (define (siege x) (unit 333 'siege-tank-sieged x 52.0 175.0 175.0))
+  (define (fort enemy [bx 80.0])
+    (orders #:hp 175.0 #:bunker bx #:threats (list enemy)))
+  ;; The allied Tank at x=76 can reach the first attacker but not the second.
+  (check-true (ormap (lambda (o) (eq? (cadr o) 'repair)) (fort (siege 89.0))))
+  (check-equal? (fort (siege 92.0)) '())
+  (check-equal? (fort (siege 104.0) 92.0) '()) ; off-screen staging
+  (check-true (pair? (fort (siege 110.0) 92.0)))
+  (for ([safe (list (siege 95.0) ; outside range
+                    (siege 78.0) ; inside minimum range
+                    (hash-set (siege 92.0) 'type 'siege-tank)
+                    (hash-set (siege 92.0) 'display-type 2)
+                    (hash-set (siege 92.0) 'hallucination? #t))])
+    (check-true (ormap (lambda (o) (eq? (cadr o) 'repair)) (fort safe))))
+  ;; A damaged mobile Tank cannot answer at this distance. Exercise both the
+  ;; grouped repair pass and the individual directives for lighter damage.
+  (for ([hp '(85.0 154.0)])
+    (define (field x)
+      (orders #:hp hp #:mech 'siege-tank #:threats (list (siege x))))
+    (check-true (pair? (field 95.0)))
+    (check-equal? (field 88.0) '())))
 
 ;; Simulate consecutive observations with a newly damaged tank four
 ;; frames after a mineral-line breach. Inspect the actual wire commands.
