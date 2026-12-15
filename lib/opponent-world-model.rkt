@@ -1870,13 +1870,29 @@
     (or (sc2-same-identity-family? ct1 ct2)
         (and (hash-has-key? GEYSER-BLDG-SYM-SET ct1)
              (hash-has-key? GEYSER-BLDG-SYM-SET ct2))))
+  ;; Tumors occupy one tile. A neighbor one tile away is a different
+  ;; structure. A snapshot, a new spawn and the burrowed form can all
+  ;; report the same tile with different tags. Index remembered positions
+  ;; only on frames where a previously unknown tumor tag arrives.
+  (define (tumor? sym)
+    (memq sym '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))
+  (define tumor-by-tile #f)
+  (define (tumor-tile x y) (cons (exact-floor x) (exact-floor y)))
+  (define (previous-tumor tile)
+    (unless tumor-by-tile
+      (set! tumor-by-tile (make-hash))
+      (for ([(id rec) (in-hash known-bldgs)]
+            #:when (tumor? (tracked-enemy-bldg-type rec)))
+        (hash-set! tumor-by-tile
+                   (tumor-tile (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec)) id)))
+    (hash-ref tumor-by-tile tile #f))
   (define (bldg-dedup-r2 ct)
     (cond
       [(or (hash-has-key? TOWNHALL-SYM-SET ct)
            (hash-has-key? GEYSER-BLDG-SYM-SET ct))
        16.0] ; 4.0t (distinct TownHalls >= 5.0t, distinct Geysers >= 5.0t)
       [(memq ct '(pylon supply-depot photon-cannon shield-battery missile-turret
-                  spine-crawler spore-crawler sensor-tower dark-shrine creep-tumor))
+                  spine-crawler spore-crawler sensor-tower dark-shrine))
        2.25] ; 1.5t (distinct adjacent 2x2 buildings are >= 2.0t apart -> dist2 >= 4.0)
       [else
        6.25])) ; 2.5t (distinct adjacent 3x3+ buildings are >= 3.0t apart -> dist2 >= 9.0)
@@ -1912,8 +1928,16 @@
           (eq? (hash-ref b 'hallucination #f) #t)
           (eq? (hash-ref b 'hallucination? #f) #t)
           (eq? btype 'hallucination)))
+    (define fresh-tile
+      (and (tumor? btype) (exact-positive-integer? tag)
+           (not b-halluc?) (not (set-member? dead-tags-this-step tag))
+           (not (hash-has-key? known-bldgs tag))
+           (tumor-tile bx0 by0)))
+    (define tile-owner (and fresh-tile (previous-tumor fresh-tile)))
     (cond
       [decayed-ghost-snap? (void)]
+      [(and b-snapshot? tile-owner (set-member? live-seen-bldg-tags-now tile-owner))
+       (void)]
       [(or b-halluc? (free-summon-unit-sym? btype))
        (set! active-summon-cnt (add1 active-summon-cnt))
        (unless b-halluc?
@@ -1967,17 +1991,21 @@
            (set-add! implied-set p))
          ;; Spatial dedup ONLY runs on genuinely new/Snapshot tags (`not prev-direct`)!
          (define replaced-recs
-           (if prev-direct
-               '()
-               (let ([dedup-r2 (bldg-dedup-r2 ctype)])
-                 (for/list ([(old-tag old-rec) (in-hash known-bldgs)]
-                            #:when (and (not (= old-tag tag))
-                                        (same-bldg-family? (tracked-enemy-bldg-canon-type old-rec) ctype)
-                                        (let ([d2 (dist2 bx by (tracked-enemy-bldg-x old-rec) (tracked-enemy-bldg-y old-rec))])
-                                          (if (set-member? seen-bldg-tags-now old-tag)
-                                              (<= d2 1.0)
-                                              (<= d2 dedup-r2)))))
-                   (cons old-tag old-rec)))))
+           (cond
+             [prev-direct '()]
+             [fresh-tile
+              (hash-set! tumor-by-tile fresh-tile tag)
+              (if tile-owner (list (cons tile-owner (hash-ref known-bldgs tile-owner))) '())]
+             [else
+              (define dedup-r2 (bldg-dedup-r2 ctype))
+              (for/list ([(old-tag old-rec) (in-hash known-bldgs)]
+                         #:when (and (not (= old-tag tag))
+                                     (same-bldg-family? (tracked-enemy-bldg-canon-type old-rec) ctype)
+                                     (let ([d2 (dist2 bx by (tracked-enemy-bldg-x old-rec) (tracked-enemy-bldg-y old-rec))])
+                                       (if (set-member? seen-bldg-tags-now old-tag)
+                                           (<= d2 1.0)
+                                           (<= d2 dedup-r2)))))
+                (cons old-tag old-rec))]))
          (for ([pair (in-list replaced-recs)])
            (hash-remove! known-bldgs (car pair)))
          (define prior-recs
@@ -2066,18 +2094,20 @@
                                         command-center-flying orbital-command-flying
                                         spine-crawler-uprooted spore-crawler-uprooted)))
                            (ally-can-sight-clear-bldg? rec)
-                           (let* ([ct (tracked-enemy-bldg-canon-type rec)]
-                                  [r2 (bldg-dedup-r2 ct)]
-                                  [rx (tracked-enemy-bldg-x rec)]
-                                  [ry (tracked-enemy-bldg-y rec)])
-                             (not (for/or ([stag (in-set seen-bldg-tags-now)])
-                                    (define srec (hash-ref known-bldgs stag #f))
-                                    (and srec
-                                         (same-bldg-family? (tracked-enemy-bldg-canon-type srec) ct)
-                                         (<= (dist2 rx ry
-                                                    (tracked-enemy-bldg-x srec)
-                                                    (tracked-enemy-bldg-y srec))
-                                             r2)))))))
+                           ;; The tile lookup already removed replaced tumor tags.
+                           (or (tumor? (tracked-enemy-bldg-type rec))
+                               (let* ([ct (tracked-enemy-bldg-canon-type rec)]
+                                      [r2 (bldg-dedup-r2 ct)]
+                                      [rx (tracked-enemy-bldg-x rec)]
+                                      [ry (tracked-enemy-bldg-y rec)])
+                                 (not (for/or ([stag (in-set seen-bldg-tags-now)])
+                                        (define srec (hash-ref known-bldgs stag #f))
+                                        (and srec
+                                             (same-bldg-family? (tracked-enemy-bldg-canon-type srec) ct)
+                                             (<= (dist2 rx ry
+                                                        (tracked-enemy-bldg-x srec)
+                                                        (tracked-enemy-bldg-y srec))
+                                                 r2))))))))
       (cons tag rec)))
   (for ([kv (in-list tags-to-sight-clear)])
     (define tag (car kv))
