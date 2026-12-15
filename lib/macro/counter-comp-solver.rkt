@@ -14193,7 +14193,16 @@
                                (> (count-equivalent-structures rdy 'robotics-bay) 0)
                                (> (ledger-open-slot-count ledger 'robotics-facility) 0)
                                (> (ht-fl comp-mix 'colossus 0.0) 0.08)
-                               (< avail-g-now (+ ug-cost 200))) ; physics: 200G Colossus #1 reserve
+                               (let ([col (lookup-sc2-tech-node 'colossus)])
+                                 ;; physics: Preserve the first Colossus gas reserve. With spare gas,
+                                 ;; Lance can still displace an immediately affordable Colossus on minerals.
+                                 (or (< avail-g-now (+ ug-cost (sc2-tech-node-gas-cost col)))
+                                     (and ready-rbay-thermal-lance-this-upg?
+                                          (not (memq 'colossus suppressed-units))
+                                          (>= (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost col))
+                                          (<= (sc2-tech-node-min-cost col) (resource-ledger-avail-min ledger))
+                                          (< (resource-ledger-avail-min ledger)
+                                             (+ (sc2-tech-node-min-cost col) (sc2-tech-node-min-cost unode)))))))
                           (and (= (+ (count-equivalent-units units 'high-templar)
                                      (count-equivalent-units units 'archon))
                                   0)

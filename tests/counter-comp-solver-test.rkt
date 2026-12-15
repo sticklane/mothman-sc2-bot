@@ -8151,13 +8151,15 @@
               "w70-p0-3-eb2: Dual-EBay Terran Bio at 350M/295G starts +2 Weapons and reserves +2 Armor on EBay #2")
 
   ;; (2) Protoss Immediate Extended Thermal Lance across PvT, PvZ, and PvP at 220M/180G (< 450M & < 350G)!
-  (define (run-w70-etl-matchup enemy-race-sym known-units-ht #:live-col [live-col 1] #:col-eta [col-eta 0.0])
+  (define (run-w70-etl-matchup enemy-race-sym known-units-ht
+                               #:minerals [minerals 220] #:gas [gas 180]
+                               #:live-col [live-col 1] #:col-eta [col-eta 0.0])
     (define st-etl (make-macro-engine-state))
     (set-macro-engine-state-bo-handoff-active?! st-etl #t)
     (step-macro-engine!
      st-etl
      (mk-step-input #:frame 9184 #:race 'Protoss #:enemy-race enemy-race-sym
-                    #:minerals 220 #:gas 180 #:supply-used 94 #:supply-cap 130
+                    #:minerals minerals #:gas gas #:supply-used 94 #:supply-cap 130
                     #:mineral-harvesters 34 #:gas-harvesters 10
                     #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'gateway 5 'warp-gate 5 'cybernetics-core 1
                                           'robotics-facility 1 'robotics-bay 1 'twilight-council 1 'forge 1 'assimilator 4)
@@ -8177,6 +8179,28 @@
                    (orders-have-sym? (macro-step-output-orders out-w70-etl-pvz) 'extended-thermal-lance)
                    (orders-have-sym? (macro-step-output-orders out-w70-etl-pvp) 'extended-thermal-lance))
               "w70-p0-3-etl1: Ready RoboticsBay immediately starts extended-thermal-lance across PvT, PvZ, and PvP (even while Colossus #1 is training at 220M/180G)")
+
+  ;; Same bio pressure, same open Robo. Only the bank or the first Colossus changes.
+  (define (bio-orders minerals gas #:eta [eta 0.0])
+    (macro-step-output-orders
+     (run-w70-etl-matchup 'Terran (hasheq 'marine 23 'marauder 6 'medivac 2)
+                          #:minerals minerals #:gas gas #:live-col 0 #:col-eta eta)))
+  (for ([bank '((300 200) (410 350) (449 350) (450 349))])
+    (define orders (apply bio-orders bank))
+    (check-true (orders-have-sym? orders 'colossus) (format "First Colossus funded at ~a" bank))
+    (check-false (orders-have-sym? orders 'extended-thermal-lance) (format "Defer range at ~a" bank)))
+  (define both-orders (bio-orders 450 350))
+  (check-true (orders-have-sym? both-orders 'colossus))
+  (check-true (orders-have-sym? both-orders 'extended-thermal-lance))
+  (check-true (orders-have-sym? (bio-orders 350 350 #:eta 18.0) 'extended-thermal-lance)
+              "Queued first Colossus releases the mineral reserve for range")
+  (define expanding-with-colossus
+    (run-w70-etl-matchup 'Terran (hasheq 'marine 23 'marauder 6 'medivac 2)
+                         #:minerals 410 #:gas 350 #:live-col 0 #:col-eta 18.0))
+  (check-true (orders-have-sym? (macro-step-output-orders expanding-with-colossus) 'nexus))
+  (check-true (reservations-have-sym? (macro-step-output-reservations expanding-with-colossus)
+                                     'extended-thermal-lance)
+              "Once the first Colossus is training, expansion can proceed with range reserved")
 
   ;; Prompt Blink on ready TwilightCouncil once Charge is done (at 38w, < 44w static scaling floor)
   (define st-w70-blk (make-macro-engine-state))
