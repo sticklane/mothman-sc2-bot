@@ -579,6 +579,18 @@ class SchedulerTests(unittest.TestCase):
             render(state, s.LANES, Path(tmp))
             self.assertNotIn("<script>unsafe", (Path(tmp) / "index.html").read_text())
 
+    def test_latest_opening_review_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            render(self.state, s.LANES, root)
+            self.assertNotIn("Opening review", (root / "index.html").read_text())
+            for day in ("15", "12"):
+                (root / f"opening-review-2026-12-{day}.html").touch()
+            render(self.state, s.LANES, root)
+            page = (root / "index.html").read_text()
+            self.assertIn('href="opening-review-2026-12-15.html"', page)
+            self.assertNotIn("opening-review-2026-12-12.html", page)
+
     def test_macro_failure_is_data(self):
         row = {
             "selection": {},

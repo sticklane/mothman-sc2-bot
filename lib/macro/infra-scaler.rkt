@@ -592,7 +592,15 @@
              (en-b-cnt 'fleet-beacon) (en-b-cnt 'greater-spire) (en-b-cnt 'fusion-core))
           0)))
 
-(define (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)
+;; A PvZ wall may be more than 32 tiles from the main before the
+;; natural Nexus starts. Its Gateway still contributes to home defense.
+(define PVZ-WALL-RADIUS 14.0) ; pro-data: PvZ opening wall zone
+(define (at-natural-wall? natural x y)
+  (and (pair? natural) (real? (car natural)) (real? (cdr natural))
+       (<= (+ (sqr (- x (car natural))) (sqr (- y (cdr natural))))
+           (sqr PVZ-WALL-RADIUS))))
+
+(define (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw natural)
   (define spatial-gws
     (filter (lambda (b)
               (and (hash? b)
@@ -611,7 +619,7 @@
            (for/or ([np (in-list nexus-pts)])
              (<= (+ (sqr (- bx (car np))) (sqr (- by (cdr np)))) 1024.0))) ; physics: <= 32.0t^2 home Gateway radius
          (cond
-           [near-home? (values (add1 hm) up)]
+           [(or near-home? (at-natural-wall? natural bx by)) (values (add1 hm) up)]
            [else
             (define esc-val 0.0)
             (fp-grid-for-each-within agrid bx by 14.0 ; physics: 14.0t escort radius around forward proxy Gateway
@@ -650,7 +658,9 @@
                                   (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))
                            '(main base natural))
                '())))
-     (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)]))
+     (define natural (and (eq? (macro-step-input-enemy-race input) 'Zerg)
+                          (hash? anch) (hash-ref anch 'natural #f)))
+     (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw natural)]))
 
 (define (count-fp-terran-attached-parents-inf fp pfac)
   (if (not (frame-perception? fp))
@@ -2205,6 +2215,31 @@
             (unless (ledger-try-commit! ledger areq)
               (ledger-reserve! ledger areq))))))))
 
+;; Both fast Pool defenses that opened Zealot started the second Gateway
+;; while the first was building. Leave enough for that Zealot at completion.
+;; Do not count future income during a breach.
+(define (can-add-wall-gateway? ledger input fp)
+  (define anchors (macro-step-input-anchors-xy input))
+  (define natural (and (hash? anchors) (hash-ref anchors 'natural #f)))
+  (define etas (macro-step-input-in-progress-etas-sec input))
+  (define eta (and (hash? etas) (hash-ref etas 'gateway #f)))
+  (and (frame-perception? fp) (pair? natural) (real? (car natural)) (real? (cdr natural))
+       (real? eta) (< 0.0 eta +inf.0)
+       (fp-grid-ormap-within
+        (frame-perception-ally-all-grid fp) (car natural) (cdr natural)
+        PVZ-WALL-RADIUS
+        (lambda (e _d2)
+          (and (eq? (fp-entry-sym e) 'gateway)
+               (let ([b (fp-entry-unit e)])
+                 (and (not (hash-ref b 'in-transit? #f))
+                      (< 0.0 (hash-ref b 'build-progress 0.0) SC2-BUILD-COMPLETE-PROGRESS)))))
+        #:include-bldgs? #t)
+       (>= (+ (resource-ledger-avail-min ledger)
+              (if (fp-enemy-near-th-26? fp) 0.0
+                  (* eta (resource-ledger-m-rate-sec ledger))))
+           (+ INFRA-RUSH-DEFENSE-2ND-MIN
+              (sc2-tech-node-min-cost (lookup-sc2-tech-node 'zealot))))))
+
 (define (run-infra-scaler! ledger input bo-front we-plan comp-mix
                            #:reserve-air-hunter-supply? [reserve-air-hunter-supply? #f]
                            #:allow-backbone-reserve? [allow-backbone-reserve? #t])
@@ -2452,8 +2487,21 @@
            (ledger-request-count r))))
     (define pend-prim
       (max 0 (- cur-prim (max 0 (- (count-equivalent-structures rdy prim-sym) prim-disc)))))
+    (define wall-gateway?
+      (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+           (= t-bases 1) (= cur-prim 1) (= pend-prim 1)
+           (zero? (count-equivalent-structures tot 'cybernetics-core))
+           (not handoff-active?)
+           (bo-playbook? (bo-front-result-active-playbook bo-front))
+           (eq? (bo-playbook-id (bo-front-result-active-playbook bo-front)) 'PvZ-ANTI-EARLY-POOL)
+           (frame-perception? fp)
+           (>= (max (fp-enemy-count fp 'zergling)
+                    (ht-int en-known-u 'zergling 0))
+               4) ; pro-data: early Pool scout threshold
+           (can-add-wall-gateway? ledger input fp)))
     (define protoss-cyber-started-or-emergency?
-      (or (not (eq? race 'Protoss))
+      (or wall-gateway?
+          (not (eq? race 'Protoss))
           (> (count-equivalent-structures tot 'cybernetics-core) 0)
           (and (eq? posture 'defend-rush) (< cur-prim 2) (>= (resource-ledger-avail-min ledger) 300)))) ; physics: 150M CyberCore + 150M Gate #2
     (define req-min
@@ -2489,7 +2537,7 @@
                         0.0
                         1
                         (and (eq? prim-sym 'gateway) home-gw-hint-xy)
-                        'rush-defense-2nd-prod))
+                        (if wall-gateway? 'early-pool-wall-gateway 'rush-defense-2nd-prod)))
       (cond
         [(>= (resource-ledger-avail-min ledger) req-min)
          (ledger-try-commit! ledger preq)]

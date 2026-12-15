@@ -416,6 +416,11 @@ nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;o
         if (root / "play/decisions/index.html").is_file()
         else ""
     )
+    opening_review = ""
+    reviews = root.glob("opening-review-????-??-??.html")
+    latest = max((p for p in reviews if p.is_file()), default=None)
+    if latest:
+        opening_review = f'<a href="{escape(latest.name)}">Opening review</a>'
     release_status = ""
     release_path = root / "release/status.json"
     if release_path.is_file():
@@ -427,7 +432,7 @@ nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;o
     page += f"""<div class="mast"><small>Mothman / Local test · {escape(state.get("revision", "pending")[:8])}</small>
 <div><b id="mode">{escape(state["status"].upper())}</b> &nbsp; <time>{escape(state["heartbeat"])}</time></div></div>
 <h1>Road to 1,700</h1>
-<nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
+<nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}{opening_review}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
 {alerts}
 {release_status}
 {stages}

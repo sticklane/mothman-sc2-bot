@@ -100,6 +100,7 @@
     ;; Keep the solver centered on the attacked mineral line. Auto placement
     ;; can re-center a natural's hint on the main or choose a different base.
     (cond [(eq? (ledger-request-reason req) 'first-raid-detector) 'mineral-line]
+          [(eq? (ledger-request-reason req) 'early-pool-wall-gateway) 'natural-wall]
           [dirs (bo-step-directives-placement dirs)]
           [else 'auto]))
   (define chrono?
