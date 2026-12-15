@@ -9476,10 +9476,14 @@
         (define non-crisis-tech-starves-core-slot?
           (and bldg-action?
                (not reactor-lock-pfac?)
-               (memq reason '(overdue-core-t2 handoff-tech-chain counter-unit-tech
-                              upgrade-tier-enabler anti-storm-lurker-tech anti-stalker-lurker-tech
-                              anti-storm-hive-tech anti-storm-ultra-tech))
-               (not req-aa?)
+               (or (and (not req-aa?)
+                        (memq reason '(overdue-core-t2 handoff-tech-chain counter-unit-tech
+                                       upgrade-tier-enabler anti-storm-lurker-tech anti-stalker-lurker-tech
+                                       anti-storm-hive-tech anti-storm-ultra-tech)))
+                   ;; A Robotics Bay cannot answer an air threat. Keep an idle
+                   ;; Robotics Facility funded while rebuilding the army.
+                   (and (eq? act-sym 'robotics-bay)
+                        (worker-expand-plan-holding-third? we-plan)))
                (not (and capital-or-heavy-air-active? (>= r-bases 3))) ; pro-data: >= 3 bases vs capital air unlocks 2nd Armory
                (or hive-anchor-starved-by-bldg?
                    (let ([hm (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix

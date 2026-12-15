@@ -292,6 +292,53 @@
               reservations)
        #t))
 
+;; After a proxy fails, two unscouted expansions can look like a three-base
+;; opponent. The army we saw at 6:45 already outnumbers our defenders.
+(let ()
+  (define (third-step bank #:bases [bases 2] #:known [known 13] #:stalkers [stalkers 4])
+    (define frame (SC2-SECONDS->FRAMES 405))
+    (define model (make-opponent-world-model 'Terran))
+    (define owm
+      (step-opponent-world-model! model
+       (hasheq 'frame frame 'enemy-race 'Terran 'our-race 'Protoss
+               'base-x 32.0 'base-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'expansion-pads (list (cons 146.0 160.0) (cons 132.0 160.0) (cons 118.0 160.0))
+               'enemy-buildings
+               (for/list ([u '(command-center barracks barracks barracks factory starport)] [i (in-naturals)])
+                 (hasheq 'id (+ 100 i) 'type u 'x 160.0 'y (- 160.0 (* 5 i)) 'build-progress 1.0 'hp 1000))
+               'enemy-units
+               (for/list ([i (in-range known)])
+                 (hasheq 'id (+ 200 i) 'type 'marauder 'x (+ 95.0 i) 'y 95.0 'hp 125)))))
+    (check-equal? (owm-estimated-enemy-bases owm) 3)
+    (check-equal? (opponent-world-summary-confirmed-bases owm) 1)
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame frame #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals bank #:gas 547 #:supply-used (+ 54 (* 2 stalkers)) #:supply-cap 86
+                    #:mineral-harvesters 33 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'nexus bases 'warp-gate 4 'pylon 8 'assimilator 3
+                                          'cybernetics-core 1 'robotics-facility 1 'shield-battery 1)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:units (hasheq 'probe 42 'stalker stalkers 'immortal 1 'sentry 1 'observer 1 'oracle 1)
+                    #:open-slots (hasheq 'worker 42 'townhall-any bases 'warp-gate 4 'robotics-facility 1)
+                    #:override-playbook (lookup-playbook-by-id 'pvt-proxy-4gate-zealot-stalker)
+                    #:owm owm)))
+  (define (ordered? out sym) (orders-have-sym? (macro-step-output-orders out) sym))
+  (define tight (third-step 445))
+  (define funded (third-step 800))
+  (for ([out (list (third-step 295) tight funded)])
+    (check-equal? (macro-step-output-target-bases out) 2)
+    (check-false (ordered? out 'nexus))
+    (check-false (reservations-have-sym? (macro-step-output-reservations out) 'nexus)))
+  (check-true (ordered? tight 'immortal))
+  (check-false (ordered? tight 'robotics-bay))
+  (check-true (ordered? funded 'immortal))
+  (check-true (ordered? funded 'robotics-bay))
+  (for ([out (list (third-step 445 #:bases 1) (third-step 800 #:known 0)
+                   (third-step 800 #:stalkers 10) (third-step 1200))])
+    (check-true (ordered? out 'nexus)
+                "Allow natural recovery, unseen forces, restored parity and surplus funds")))
+
 (let ()
   (define opening (lookup-playbook-by-id 'zvp-12pool-ling-flood))
   (define (pool-step lings bank #:blocked? [blocked? #f] #:bases [bases 1])

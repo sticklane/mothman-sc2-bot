@@ -53,6 +53,7 @@
          worker-expand-plan-confirm-scout-due?
          worker-expand-plan-confirm-scout-priority
          worker-expand-plan-early-survival-deficit?
+         worker-expand-plan-holding-third?
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
@@ -441,6 +442,10 @@
 (define (worker-expand-plan-early-survival-deficit? plan)
   (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
   (and (vector? v) (vector-ref v 2)))
+
+(define (worker-expand-plan-holding-third? plan)
+  (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
+  (and (vector? v) (vector-ref v 3)))
 
 ;; Pure 2:30..6:30 (150..390s) All-In Survival Floor:
 ;; Computes dynamic standing-army floor proportional to confirmed/OWM enemy army + production count
@@ -2594,6 +2599,21 @@
                    (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 650))) ; governor-param: >= 650M safe bank
          (not (and (not enemy-stopped-exp?)
                    (>= ally-army-sup (max 28.0 (* 1.5 bel-enemy-sup))))))) ; pro-data: >= 28 supply & >= 1.5x parity vs unscouted 1-base
+  ;; After early pressure, the opponent's projected third can make us rush
+  ;; our own. If only their main is confirmed, check the army already seen
+  ;; before spending the recovery bank. Leave natural rebuilds alone.
+  (define hold-unconfirmed-catchup?
+    (and post-pressure-catchup? sum
+         (= r-bases 2) (= t-bases 2)
+         (< enemy-conf-bases-we r-bases)
+         (> enemy-est-bases r-bases)
+         (not cap-air-turtle-regime?)
+         (not mined-out-emergency-expand?)
+         (not critical-depletion-horizon-due?)
+         (not patch-halving-due?)
+         (not bank-surge-due?)
+         (>= (opponent-world-summary-known-army-value sum) WE-DEFICIT-SURGE-MIN-ARMY-VAL)
+         (< ally-army-sup (* WE-ACTIVE-ARMY-WEIGHT (opponent-world-summary-known-army-supply sum)))))
   (define hold-3rd-vs-2base-timing?
     (and (= t-bases 2)
          (not unbreached-terran-3rd-cc-due?)
@@ -2604,6 +2624,7 @@
   ;; Hold greedy 3rd base vs 1-base opponent or uncovered 2-base timing (and 4th+ base while uncovered)
   (define desired-bases-unclamped
     (cond
+      [hold-unconfirmed-catchup? t-bases]
       [(and early-survival-deficit?
             (or (and under-attack? (>= home-val-18 150.0)) ; physics: >= 150 inner-18t combat value confirms real home breach (not distant outer poke)
                 confirmed-early-proxy-or-rush?
@@ -4169,6 +4190,7 @@
   ;; when active defend-rush faces >= 1.30x enemy army OR when `neural-defer-expand?` inhibits
   ;; greedy expansion on >= 2 bases during an active neural army/tech spike!
   (when (or defend-rush-exp-escrow-suppressed?
+            hold-unconfirmed-catchup?
             (and neural-defer-expand?
                  (>= t-bases 2)
                  (or (< g-expand-raw 0.25) outnumbered-ahead-expand-spike?))) ; governor-param: < 0.25 expand inhibition or outnumbered <11% simplex clears >=3rd TH escrow
@@ -4777,7 +4799,8 @@
      goals))
   (hash-set! *we-plan-meta-table*
              final-plan
-             (vector confirm-scout-due? confirm-scout-priority early-survival-deficit?))
+             (vector confirm-scout-due? confirm-scout-priority early-survival-deficit?
+                     hold-unconfirmed-catchup?))
   final-plan)
 
 ;; Commits batched worker training up to `worker-target` subject to safety, Larva quota, & ledger slack.
