@@ -100,6 +100,8 @@
 
 (define SQUAD-TENURE-MIN-FRAMES 68)        ; governor-param: 3.0s anti-thrash squad assignment lockout
 (define HOME-CLEAR-MERGE-FRAMES 64)        ; governor-param: 2.86s clear dwell before merging HomeDefense
+(define WAVE-CONTACT-SPAN (SC2-SECONDS->FRAMES 15.0)) ; governor-param: require pressure across multiple short skirmishes
+(define WAVE-CLEAR-LIMIT (SC2-SECONDS->FRAMES 45.0)) ; governor-param: allow a production cycle and reinforcement travel
 (define SQUAD-STAGE-DWELL-FRAMES 18)       ; governor-param: 0.80s minimum dwell in Stage before Commit
 (define SQUAD-COMMIT-DWELL-FRAMES 45)      ; governor-param: 2.01s minimum dwell in Commit before Retreat
 (define SQUAD-RETREAT-DWELL-FRAMES 56)     ; governor-param: 2.50s minimum dwell in Retreat before Regroup
@@ -3236,6 +3238,29 @@
    worker-prio)
   #:transparent)
 
+;; A pause between waves at the last mining base is a poor time to send
+;; the last few defenders across the map. Only close ground groups refresh
+;; the timer. Scouts and air units still use the normal clear delay.
+(struct ground-pressure (base first last) #:transparent)
+(define (near-guard-base? base entry)
+  (and base (not (fp-entry-air? entry))
+       (fl<= (dist2d (fp-entry-x entry) (fp-entry-y entry) (car base) (cdr base))
+             20.0))) ; physics: same radius as the home breach cluster
+
+(define (update-ground-pressure! memory frame base count)
+  (define prev (hash-ref memory 'ground-pressure #f))
+  (define recent
+    (and base prev (equal? base (ground-pressure-base prev))
+         (<= 0 (- frame (ground-pressure-last prev)) WAVE-CLEAR-LIMIT)
+         prev))
+  (define next
+    (if (and base (>= count 4)) ; governor-param: four ground attackers at the base
+        (ground-pressure base (if recent (ground-pressure-first recent) frame) frame)
+        recent))
+  (unless (eq? prev next)
+    (if next (hash-set! memory 'ground-pressure next) (hash-remove! memory 'ground-pressure)))
+  (and next (>= (- (ground-pressure-last next) (ground-pressure-first next)) WAVE-CONTACT-SPAN)))
+
 (define (home-enemy-threat-val he)
   (define es (rec-sym he))
   (define uh (rec-hash he))
@@ -3772,10 +3797,15 @@
                (not (hash-has-key? leased-set (fp-entry-tag ee))))
           (fl+ ms (flmax 0.5 (fp-entry-sup ee)))
           ms)))
-  (define-values (local-enemy-siege-sup local-heavy-anchor-cnt)
+  (define guard-base
+    (and (= grounded-th-cnt 1)
+         (fl< (fp-ally-army-supply fp) 12.0) ; governor-param: release once a small army has formed
+         (pair? (frame-perception-ally-workers fp))
+         (car live-th-pts)))
+  (define-values (local-enemy-siege-sup local-heavy-anchor-cnt close-ground-count)
     (if (not (pair? siege-locus-xy))
-        (values 0.0 0)
-        (for/fold ([es 0.0] [hc 0])
+        (values 0.0 0 0)
+        (for/fold ([es 0.0] [hc 0] [ground 0])
                   ([se (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                       (car siege-locus-xy) (cdr siege-locus-xy) 34.0))]) ; physics: 34.0t outer siege horizon
           (define esym (fp-entry-sym se))
@@ -3789,7 +3819,7 @@
                  (hash-ref SQUAD-EXCLUDED-SYMS esym #f)
                  (entry-is-hallucination? se)
                  (memq esym '(scv probe drone drone-burrowed)))
-             (values es hc)]
+             (values es hc ground)]
             [(fp-entry-bldg? se)
              (values (fl+ es (case esym
                                [(planetary-fortress) 8.0] ; physics: PF combat supply equivalent
@@ -3797,9 +3827,11 @@
                                [(photon-cannon spine-crawler pylon-overcharged) 2.5] ; physics: static fort supply equivalent
                                [(shield-battery) 1.5]     ; physics: Battery sustain supply equivalent
                                [else 0.0]))
-                     (+ hc hinc))]
+                     (+ hc hinc) ground)]
             [else
-             (values (fl+ es (flmax 0.5 (fp-entry-sup se))) (+ hc hinc))])))) ; physics: >=0.5 minimum unit supply quantum
+             (values (fl+ es (flmax 0.5 (fp-entry-sup se))) (+ hc hinc) ; physics: minimum half-supply unit
+                     (if (and (near-guard-base? guard-base se) (fp-entry-combat? se))
+                         (add1 ground) ground))]))))
   (define pooled-def-val-pre
     (for/fold ([av 0.0]) ([ee (in-list eligible-entries)])
       (define s (fp-entry-sym ee))
@@ -5673,6 +5705,15 @@
            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]))
 
   (define prev-door-tag (hash-ref v-sweep-ht 'choke-door-tag #f))
+  (define guard-between-waves?
+    (update-ground-pressure! v-sweep-ht frame guard-base close-ground-count))
+  (define (local-guard? ee)
+    (and guard-between-waves?
+         (near-guard-base? guard-base ee)
+         (ally-entry-has-gnd-dps? ee)))
+  (when (and guard-between-waves? (not home-breach?))
+    (for ([ee (in-list (entries-for 'main-army))] #:when (local-guard? ee))
+      (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
   (when (and (not home-breach?) (not home-recently-threatened?))
     (hash-clear! peeled-main-ht)
     (hash-remove! v-sweep-ht 'home-peel-lock-until)
@@ -5680,6 +5721,7 @@
     (for ([ee (in-list (entries-for 'home-defense))])
       (define t (fp-entry-tag ee))
       (when (and (not (hash-has-key? leased-set t))
+                 (not (local-guard? ee))
                  (not (hash-has-key? outer-base-obs-map t))
                  (not (hash-has-key? outer-runby-garrison-set t))
                  (not (equal? t prev-door-tag))

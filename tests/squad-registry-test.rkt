@@ -18,6 +18,9 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/tactics-engine.rkt"
+                  make-tactics-engine-state reset-tactics-engine-state!
+                  tactics-engine-state-registry step-tactics-engine!)
          (only-in "../lib/neural/goal-cortex.rkt"
                   goal-activations
                   goal-directive)
@@ -97,6 +100,63 @@
 (define w63-squad-registry-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
+
+   (test-case "A small ground army covers the gap between repeated attacks on its last base"
+     (define state (make-tactics-engine-state))
+     (define reg (tactics-engine-state-registry state))
+     (define home (list (mk-bldg 'nexus 32 32) (mk-bldg 'photon-cannon 37 36) (mk-bldg 'gateway 38 34)))
+     (define guards (mk-many 'zealot 3 37 36 1.0))
+     (define tags (map (lambda (u) (hash-ref u 'tag)) guards))
+     (define oracle (mk-unit 'oracle 37 39 #:flying? #t))
+     (define army (append guards (list oracle) (mk-many 'probe 18 31 28 3.0)))
+     (define intent (make-default-macro-tactical-intent #:timing-attack-ready? #t
+                                                        #:primary-objective-xy '(140.0 . 120.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0))))
+     (define scout (mk-unit 'zergling 69 51))
+     (define (step f n #:extra [extra '()] #:homes [homes home] #:enemy [enemy 'zergling]
+                   #:scout? [scout? #f])
+       (define fp
+         (build-frame-perception f (append army extra) homes
+                                 (if scout? (list scout) (mk-many enemy n 40 35 1.5)) '()
+                                 #:supply-used 32 #:supply-cap 50 #:race 'Protoss))
+       (step-tactics-engine! state fp (mk-owm-summary f 'Zerg (* n 0.5) (* n 25)) intent))
+     (define (guarding?)
+       (andmap (lambda (tag) (eq? 'home-defense (squad-registry-owner-of reg tag))) tags))
+     (define (waves)
+       (step 8150 12)
+       (step 8220 0)
+       (check-false (guarding?) "An isolated attack still clears normally")
+       (step 8670 10)
+       (step 8682 0)
+       (check-true (guarding?) "Keep nearby ground troops home immediately after the second wave"))
+     (waves)
+     (define orders
+       (for*/list ([f (in-range 8732 8900 4)]
+                   [b (in-list (tactics-step-result-command-batches (step f 0 #:scout? #t)))]
+                   #:when (ormap (lambda (t) (memv t tags)) (tactical-command-batch-unit-tags b)))
+         b))
+     (check-true (guarding?))
+     (check-not-eq? (squad-registry-owner-of reg (hash-ref oracle 'tag)) 'home-defense)
+     (check-true (pair? orders))
+     (for ([b (in-list orders)])
+       (check-true (< (d2 (tactical-command-batch-target-x b) (tactical-command-batch-target-y b) 32.0 32.0)
+                      12.0) "Orders keep the defenders near the base"))
+     (step 9340 1)
+     (step 9680 0)
+     (check-false (guarding?) "A lone scout cannot renew the guard")
+     (reset-tactics-engine-state! state)
+     (waves)
+     (step 8900 0 #:extra (mk-many 'zealot 5 35 35 1.0))
+     (check-false (guarding?) "A replenished army can leave")
+     (reset-tactics-engine-state! state)
+     (waves)
+     (step 8900 0 #:homes (cons (mk-bldg 'nexus 54 32) home))
+     (check-false (guarding?) "The last-base guard ends once the natural finishes")
+     (reset-tactics-engine-state! state)
+     (step 8150 8 #:enemy 'drone)
+     (step 8670 10)
+     (step 8890 0)
+     (check-false (guarding?) "Workers do not count as an earlier combat wave"))
 
    (test-case "A sweep checks a remembered base through fog before leaving for another pad"
      (define target '(142.5 . 33.5))
