@@ -113,6 +113,68 @@ class ParallelArenaTests(unittest.TestCase):
                 verdict({"raw_result": "Tie", "game_steps": 1}, 100), "Checking draw"
             )
 
+    def test_commands_require_both_players_and_ignore_camera_and_observers(self):
+        from clips import missing_commands, ReplayCueError
+
+        setup = [
+            dict(_event="tracker.SPlayerSetupEvent", _gameloop=0, m_userId=u, m_playerId=p)
+            for u, p in [(4, 2), (5, 1)]
+        ]
+
+        def action(uid, kind="SCmdEvent"):
+            return dict(_event="game." + kind, _userid={"m_userId": uid})
+
+        events = [action(5), action(4, "SCameraUpdateEvent"), action(0)]
+        self.assertEqual(missing_commands(setup, events), [2])
+        self.assertEqual(missing_commands(setup, events + [action(4)]), [])
+        self.assertEqual(missing_commands(setup, []), [1, 2])
+        with self.assertRaises(ReplayCueError):
+            missing_commands(setup[:1], events)
+
+    def test_walkover_cannot_turn_a_loss_into_a_gain(self):
+        from games import verdict
+        from ladder_worker import _sha, check_participation
+
+        row = dict(
+            bot1="A", bot2="B", map="m", random_seed=7, slug="game",
+            game_steps=50, exit_code=0, replay_path="game.SC2Replay",
+            p1_start_xy=[1, 1], p2_start_xy=[2, 2], bot2_race="T",
+            our_telemetry={"actual_race_played": "Protoss"},
+        )
+        baseline = dict(
+            image="a", max_game_time=100, max_frame_time=50, timeout_sec=1,
+            mothman_mode="source", concurrency=1,
+            matches=[dict(row, raw_result="Player2Win")],
+        )
+        candidate = dict(baseline, matches=[dict(row, raw_result="Player1Win")])
+        prior = compare(baseline, candidate)
+        self.assertEqual(prior["gained"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for arm, doc in (("baseline", baseline), ("candidate", candidate)):
+                (root / arm).mkdir()
+                save(root / arm / "summary.json", doc)
+            path = root / "candidate"
+            audit = dict(summary_sha256=_sha(path / "summary.json"),
+                         issues={"game": "No opponent commands"})
+            save(path / "command-checks.json", audit)
+            reviewed = reviewed_pairs(root, prior)
+            self.assertEqual((reviewed["valid"], reviewed["gained"]), (0, 0))
+            self.assertIsNone(reviewed["delta"])
+            self.assertEqual(prior["valid"], 1)
+            save(path / "summary.json", dict(candidate, changed=True))
+            self.assertEqual(reviewed_pairs(root, prior)["valid"], 1)
+        for missing, expected in [([2], "No opponent commands"), ([1], "No bot commands"),
+                                  ([1, 2], "No player commands")]:
+            with patch("clips.check_commands", return_value=missing):
+                check_participation(candidate)
+            self.assertEqual(compare(baseline, candidate)["valid"], 0)
+            self.assertEqual(verdict(candidate["matches"][0], 100), expected)
+        with patch("clips.check_commands", side_effect=ValueError("bad replay")):
+            check_participation(candidate)
+        self.assertEqual(compare(baseline, candidate)["valid"], 0)
+        self.assertEqual(verdict(candidate["matches"][0], 100), "Unverified commands")
+
     def test_capacity_is_shared_by_both_arms(self):
         import pair
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -152,7 +153,8 @@ def _protocol(path: Path):
     return module
 
 
-def _decode(path: Path) -> tuple[int, int, list[_Death]]:
+@contextmanager
+def _streams(path: Path):
     if PYLIBS.is_dir() and str(PYLIBS) not in sys.path:
         sys.path.append(str(PYLIBS))
     import mpyq
@@ -169,12 +171,50 @@ def _decode(path: Path) -> tuple[int, int, list[_Death]]:
         protocol_path = versions / f"protocol{build:05d}.py"
         if not protocol_path.is_file():
             raise ReplayCueError(f"No tracker protocol for replay base build {build}")
+        yield archive, header, _protocol(protocol_path)
+
+
+def _decode(path: Path) -> tuple[int, int, list[_Death]]:
+    with _streams(path) as (archive, header, protocol):
         tracker = archive.read_file("replay.tracker.events")
         if not tracker:
             raise ReplayCueError("Replay has no tracker events")
         total = header["m_elapsedGameLoops"]
-        events = _protocol(protocol_path).decode_replay_tracker_events(tracker)
-        return build, total, _deaths(events, total)
+        events = protocol.decode_replay_tracker_events(tracker)
+        return header["m_version"]["m_baseBuild"], total, _deaths(events, total)
+
+
+def missing_commands(setup, events):
+    """Match replay users to competitors before looking for actual orders."""
+    players = {}
+    for event in setup:
+        if event["_gameloop"] > 0:
+            break
+        if event["_event"].endswith(".SPlayerSetupEvent"):
+            uid, pid = event.get("m_userId"), event.get("m_playerId")
+            if type(uid) is int and pid in (1, 2):
+                players[uid] = pid
+    if len(players) != 2 or set(players.values()) != {1, 2}:
+        raise ReplayCueError("Could not map both players to replay users")
+    missing = {1, 2}
+    for event in events:
+        if event["_event"].endswith(".SCmdEvent"):
+            missing.discard(players.get(event["_userid"]["m_userId"]))
+            if not missing:
+                break
+    return sorted(missing)
+
+
+def check_commands(path):
+    with _streams(path) as (archive, _, protocol):
+        tracker = archive.read_file("replay.tracker.events")
+        game = archive.read_file("replay.game.events")
+        if not tracker or not game:
+            raise ReplayCueError("Missing command or tracker stream")
+        return missing_commands(
+            protocol.decode_replay_tracker_events(tracker),
+            protocol.decode_replay_game_events(game),
+        )
 
 
 def _deaths(events, total: int) -> list[_Death]:

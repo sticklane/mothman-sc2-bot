@@ -274,6 +274,10 @@ def compare(a, b, expected=None):
         ):
             bad.append([k, "fault or censored"])
             continue
+        issue = u.get("command_issue") or v.get("command_issue")
+        if issue:
+            bad.append([k, issue])
+            continue
         pairs.append(
             {
                 "fixture": k,

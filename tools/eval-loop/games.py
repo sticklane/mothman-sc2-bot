@@ -227,7 +227,7 @@ def verdict(row, limit):
         return "Time limit"
     if raw == "Tie" and "exit_code" not in row:
         return "Checking draw"
-    return RESULTS[raw]
+    return row.get("command_issue") or RESULTS[raw]
 
 
 def fixture(f):

@@ -1721,6 +1721,72 @@
   (check-false (orders-have-sym? (macro-step-output-orders out-3rax-2gw) 'observer)
                "W67-P0-1: keeps Observer suppressed while scaling to Gateway #3"))
 
+(test-case "A scouted gasless Terran main with extra SCVs needs the second Gateway before the natural"
+  (define (scout gas? rax? [workers 14])
+    (define model (make-opponent-world-model 'Terran))
+    (define (obs f scout?)
+      (step-opponent-world-model!
+       model (hasheq 'frame f 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0
+                     'natural-x 53.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                     'enemy-exp-x 142.0 'enemy-exp-y 150.0
+                     'ally-units (if scout? (list (mk-fp-unit 9 'probe 158.0 158.0)) '())
+                     'enemy-units (if scout? (for/list ([i (in-range workers)]) (mk-fp-unit (+ 100 i) 'scv 165.0 159.0)) '())
+                     'enemy-buildings
+                     (if scout?
+                         (append (list (mk-fp-unit 200 'command-center 160.0 160.0)
+                                       (mk-fp-unit 201 'supply-depot 153.0 157.0))
+                                 (if gas? (list (mk-fp-unit 202 'refinery 159.0 167.0)) '())
+                                 (if rax? (list (mk-fp-unit 203 'barracks 156.0 155.0)) '()))
+                         '()))))
+    (void (obs 1836 #t))
+    (obs 2688 #f))
+  (define (opening belief bank [gates 1] [stalkers 0] [core? #f])
+    (define used (+ 23 (* 2 stalkers)))
+    (define fp
+      (build-frame-perception
+       2688 (append (for/list ([i (in-range 21)]) (mk-fp-unit (+ 10 i) 'probe 31.0 31.0))
+                    (list (mk-fp-unit 33 'zealot 34.0 33.0))
+                    (for/list ([i (in-range stalkers)]) (mk-fp-unit (+ 40 i) 'stalker 36.0 34.0)))
+       (append (list (mk-fp-unit 1 'nexus 32.0 32.0) (mk-fp-unit 2 'pylon 36.0 34.0)
+                     (mk-fp-unit 3 'gateway 37.0 35.0) (mk-fp-unit 4 'pylon 55.0 32.0)
+                     (mk-fp-unit 5 'cybernetics-core 37.0 38.0 #:bp (if core? 1.0 0.8))
+                     (mk-fp-unit 6 'assimilator 32.0 39.0) (mk-fp-unit 7 'assimilator 25.0 32.0))
+               (if (> gates 1) (list (mk-fp-unit 8 'gateway 36.0 38.0 #:bp 0.2)) '()))
+       '() '() #:race 'Protoss #:minerals bank #:vespene 120 #:supply-used used #:supply-cap 31))
+    (define ready (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core (if core? 1 0)))
+    (define st (make-macro-engine-state))
+    (define out
+      (step-macro-engine!
+       st (mk-bo-step-input
+           #:frame 2688 #:enemy-race 'Terran #:minerals bank #:gas 120 #:supply-used used #:supply-cap 31
+           #:mineral-harvesters 15 #:gas-harvesters 6 #:ready-bldgs ready
+           #:total-bldgs (hash-set* ready 'gateway gates 'cybernetics-core 1)
+           #:open-slots (hasheq 'worker 15 'gateway 1 'townhall-any 1)
+           #:units (hasheq 'probe 21 'zealot 1 'stalker stalkers) #:perception fp #:owm belief
+           #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 53.0 32.0)))))
+    out)
+  (define (reserved? out symbol)
+    (for/or ([rv (macro-step-output-reservations out)])
+      (eq? (ledger-request-id (ledger-reservation-req rv)) symbol)))
+  (define empty (scout #f #f))
+  (define tight (opening empty 90))
+  (check-true (reserved? tight 'gateway))
+  (check-false (reserved? tight 'nexus))
+  (for ([bank '(190 385 520)])
+    (define out (opening empty bank))
+    (define orders (macro-step-output-orders out))
+    (check-equal? (for/list ([o orders] #:when (eq? (macro-order-sym o) 'gateway))
+                    (macro-order-placement-directive o))
+                  '(main))
+    (check-false (orders-have-sym? orders 'nexus))
+    (check-false (reserved? out 'nexus)))
+  (check-true (orders-have-sym? (macro-step-output-orders (opening empty 190 1 1 #t)) 'stalker))
+  (define underway (opening empty 520 2))
+  (check-true (orders-have-sym? (macro-step-output-orders underway) 'nexus))
+  (check-false (orders-have-sym? (macro-step-output-orders underway) 'gateway))
+  (for ([belief (list (scout #t #f) (scout #f #t) (scout #f #f 12) #f)])
+    (check-true (orders-have-sym? (macro-step-output-orders (opening belief 520)) 'nexus))))
+
 (test-case "W67-P0-1: Non-proxy 2-Rax in enemy main unlocks PvT-ANTI-1BASE-PROXY Natural promptly while active breach still holds"
   (define anti-pb (lookup-playbook-by-id 'PvT-ANTI-1BASE-PROXY))
   ;; Non-proxy 2-Rax scouted inside enemy main: natural is safe, no proxy, no home breach, floating 520M at 3:00 (f=4032)

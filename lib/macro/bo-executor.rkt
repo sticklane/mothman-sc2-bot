@@ -2680,6 +2680,32 @@
          (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
          (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
          (= (bo-eval-world-total-bases world) 1)))
+  ;; The anti-proxy build calls for two Gateways before the natural. An
+  ;; empty main alone also occurs against idle opponents. Require evidence
+  ;; of SCV production, no observed gas, and a current missing-production
+  ;; warning. A normal Barracks or expansion scout releases the hold.
+  (define missing-rax-defense?
+    (and (eq? race 'Protoss) (eq? enemy-race 'Terran)
+         (bo-playbook? next-pb)
+         (eq? (bo-playbook-id next-pb) 'PvT-ANTI-1BASE-PROXY)
+         (= (bo-eval-world-total-bases world) 1)
+         (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+         (owm-scouted-enemy-main? owm)
+         (zero? (owm-control-signals-home-prod-count sig))
+         (zero? (owm-control-signals-confirmed-geysers sig))
+         (>= (owm-control-signals-inferred-proxy-rush-floor sig) BO-PROXY-FLOOR-THRESH)
+         sum (> (ht-int (opponent-world-summary-known-unit-counts sum) 'scv)
+                SC2-STARTING-WORKERS)))
+  (define defense-gateway
+    (and missing-rax-defense?
+         (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'gateway)
+                                 (> (bo-step-target-count s) 1)))
+                (bo-playbook-steps next-pb))))
+  (define needs-defense-gateway?
+    (and defense-gateway (not eff-handoff?)
+         (not (bo-step-satisfied? defense-gateway world))
+         (bo-step-trigger-ready? defense-gateway world)
+         (bo-step-prereqs-ready? defense-gateway world)))
   ;; Between Zergling waves the main can look safe while the natural is
   ;; exposed. Both the recovery build and the expansion governor can request
   ;; a Nexus. Decline both orders and savings on this step only.
@@ -2692,7 +2718,7 @@
          (positive? e-ling-grad)
          (frame-perception? fp)
          (< (fp-inner-home-ally-combat-count fp anchors-bo) 2))) ; governor-param: one guard for the wall and one for the builder
-  (when hold-exposed-natural?
+  (when (or hold-exposed-natural? needs-defense-gateway?)
     (ledger-add-step-refusal! ledger 'nexus))
   (define pending-steps (bo-front-result-frontier-steps raw-front))
   (define eff-frontier-steps
@@ -2706,6 +2732,15 @@
                             #:enemy-confirmed-air? enemy-confirmed-air-bo?
                             #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?))))
                (bo-front-result-frontier-steps raw-front))]
+      ;; While the Core is building, a Probe can start the next Gateway.
+      ;; Once the Core finishes, prioritize the first Stalker.
+      [(and needs-defense-gateway?
+            (not (memq defense-gateway pending-steps))
+            (positive? (count-equivalent-structures (bo-eval-world-total-buildings world)
+                                                   'cybernetics-core))
+            (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world)
+                                               'cybernetics-core)))
+       (cons defense-gateway pending-steps)]
       ;; Both observed sub-20s Pool defenses had a first Zealot by 1:46.
       ;; With both steps due, fund the guard before the Core. The ledger
       ;; can still issue both orders together when the bank covers them.
@@ -4093,7 +4128,8 @@
                 (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot-step next-pb))
               (define eff-dirs
                 (cond
-                  [(or proxy-rax-capped-home? proxy-rax-stalled-home?)
+                  [(or proxy-rax-capped-home? proxy-rax-stalled-home?
+                       (and needs-defense-gateway? (eq? step defense-gateway) (eq? eff-sym 'gateway)))
                    (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? proxy-pow-status 'fallback-home)
                    (struct-copy bo-directives dirs [placement 'auto])]

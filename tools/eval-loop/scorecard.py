@@ -71,6 +71,8 @@ def result(folder, stamp):
             left, right = [by_arm[a].get(tuple(fixture), {}) for a in arms]
             if any(r.get("timed_out") for r in (left, right)):
                 counts["timeouts"] += 1
+            elif any(r.get("command_issue") for r in (left, right)):
+                counts["commands"] += 1
             elif any(
                 docs[a].get("max_game_time")
                 and r.get("game_steps", 0) >= docs[a]["max_game_time"]
@@ -289,7 +291,7 @@ def scorecard(root, revision, names):
             f"The runner discarded {c['redrawn']} lobbies before play.{timing}</p>"
         )
     return f"""<section class="series"><small>Local results · {escape(revision[:8])}</small><h2>{headline}</h2>
-    <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. {c["capped"]} reached the game limit and {c["timeouts"]} timed out. These games do not establish a ladder rating.</p>
+    <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. {c["capped"]} reached the game limit and {c["timeouts"]} timed out. In {c["commands"]} pairs, orders from both players could not be verified. These games do not establish a ladder rating.</p>
     {checks}
     <table><thead><tr><th>Games</th><th>Comparable</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
     <p><b>Drills</b> · {c["better"]} better, {c["worse"]} worse, {c["both lost"]} lost by both versions. {c["invalid"]} could not be compared.</p>{panel(defenses)}</section>"""

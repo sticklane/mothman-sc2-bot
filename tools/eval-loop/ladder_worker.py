@@ -46,6 +46,36 @@ def mark_timeouts(folder, summary):
             )
 
 
+def check_participation(summary):
+    from clips import check_commands
+
+    for row in summary["matches"]:
+        try:
+            missing = check_commands(Path(row["replay_path"]))
+        except Exception as error:  # A bad replay should only exclude its own game.
+            row["command_issue"] = "Unverified commands"
+            row["command_error"] = str(error)[:240]
+        else:
+            if missing:
+                row["command_issue"] = {
+                    (1,): "No bot commands",
+                    (2,): "No opponent commands",
+                    (1, 2): "No player commands",
+                }[tuple(missing)]
+
+
+def archived_commands(folder, summary):
+    """Apply an offline audit only to the exact arm that was reviewed."""
+    evidence = folder / "command-checks.json"
+    if evidence.is_file():
+        audit = _read(evidence)
+        if audit["summary_sha256"] == _sha(folder / "summary.json"):
+            for row in summary["matches"]:
+                issue = audit["issues"].get(row["slug"])
+                if issue:
+                    row["command_issue"] = issue
+
+
 def reviewed_pairs(folder, comparison, docs=None):
     """Filter archived scores in memory. Never add a previously rejected game."""
     if not isinstance(comparison, dict) or "pairs" not in comparison:
@@ -55,16 +85,18 @@ def reviewed_pairs(folder, comparison, docs=None):
             arm: _read(folder / arm / "summary.json")
             for arm in ("baseline", "candidate")
         }
-    excluded = set()
+    excluded = {}
     for arm, summary in docs.items():
         mark_timeouts(folder / arm, summary)
+        archived_commands(folder / arm, summary)
         for row in summary.get("matches", []):
-            if row.get("timed_out"):
-                excluded.add(
-                    tuple(row[k] for k in ("bot1", "bot2", "map", "random_seed"))
-                )
+            issue = "Timeout" if row.get("timed_out") else row.get("command_issue")
+            if issue:
+                key = tuple(row[k] for k in ("bot1", "bot2", "map", "random_seed"))
+                excluded[key] = issue
     removed = [
-        p["fixture"] for p in comparison["pairs"] if tuple(p["fixture"]) in excluded
+        [p["fixture"], excluded[tuple(p["fixture"])]]
+        for p in comparison["pairs"] if tuple(p["fixture"]) in excluded
     ]
     if not removed:
         return comparison
@@ -76,8 +108,7 @@ def reviewed_pairs(folder, comparison, docs=None):
         gained=sum(p["delta"] > 0 for p in kept),
         lost=sum(p["delta"] < 0 for p in kept),
         delta=sum(p["delta"] for p in kept) / len(kept) if kept else None,
-        missing_or_invalid=comparison["missing_or_invalid"]
-        + [[k, "Timeout"] for k in removed],
+        missing_or_invalid=comparison["missing_or_invalid"] + removed,
     )
 
 
@@ -330,6 +361,7 @@ def run(
     if (summary["max_game_time"], summary["timeout_sec"]) != (loops, timeout):
         raise RuntimeError("Native ladder did not honor the paired game limits")
     mark_timeouts(outdir, summary)
+    check_participation(summary)
     expected = Counter(
         (r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in rows
     )
