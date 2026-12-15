@@ -1116,6 +1116,21 @@
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
 
+(define (main-only-gateway? fp anchors)
+  ;; After a Forge opening the Gateway may already be at home. A lone
+  ;; Pylon at the natural cannot power that defense.
+  (define (near? key radius types)
+    (define pt (hash-ref anchors key))
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) (car pt) (cdr pt) radius
+     (lambda (entry _d2)
+       (and (fp-entry-bldg? entry) (memq (fp-entry-sym entry) types)))))
+  (and (frame-perception? fp) (hash? anchors)
+       (pair? (hash-ref anchors 'main #f)) (pair? (hash-ref anchors 'natural #f))
+       (near? 'main 18.0 '(gateway warp-gate)) ; physics: main placement radius
+       (not (near? 'natural 14.0 ; pro-data: PvZ opening wall zone
+                   '(nexus gateway warp-gate forge pylon cybernetics-core)))))
+
 (define (opening-directives race enemy-race pb step)
   ;; The two-base timing is shared with PvT. Resolve the same wall for
   ;; both the builder's walk and the funded order, before a Pool is seen.
@@ -2658,6 +2673,14 @@
                (not (memq raw-br '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))))
           'cheese-fallback-followup
           raw-br)))
+  (define defending-early-lings?
+    (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+         (eq? eff-forced-posture 'defend-rush)
+         (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+         (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
+         (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
+         (= (bo-eval-world-total-bases world) 1)))
+  (define pending-steps (bo-front-result-frontier-steps raw-front))
   (define eff-frontier-steps
     (cond
       [eff-handoff? '()]
@@ -2669,7 +2692,16 @@
                             #:enemy-confirmed-air? enemy-confirmed-air-bo?
                             #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?))))
                (bo-front-result-frontier-steps raw-front))]
-      [else (bo-front-result-frontier-steps raw-front)]))
+      ;; Both observed sub-20s Pool defenses had a first Zealot by 1:46.
+      ;; With both steps due, fund the guard before the Core. The ledger
+      ;; can still issue both orders together when the bank covers them.
+      [(and defending-early-lings?
+            (pair? pending-steps) (pair? (cdr pending-steps))
+            (eq? (bo-step-target-sym (car pending-steps)) 'cybernetics-core)
+            (eq? (bo-step-target-sym (cadr pending-steps)) 'zealot)
+            (positive? (ht-int (resource-ledger-open-slots ledger) 'gateway 0)))
+       (list* (cadr pending-steps) (car pending-steps) (cddr pending-steps))]
+      [else pending-steps]))
   (define front
     (bo-front-result
      (if (and cross-reactive-deescalated-ho? eff-handoff?) std-macro-pb next-pb)
@@ -2682,6 +2714,13 @@
      eff-handoff-spec))
 
   (define directives-ht (make-hasheq))
+  (define hold-home-power?
+    (and defending-early-lings?
+         (positive? (count-equivalent-structures (bo-eval-world-total-buildings world) 'pylon))
+         (main-only-gateway? fp anchors-bo)))
+  ;; The supply governor can fund the Pylon before the build order does.
+  (when (and hold-home-power? (positive? (ledger-committed-unit-count ledger 'pylon)))
+    (hash-set! directives-ht 'pylon (bo-directives #f 0 #f 'main #f #t)))
   (define swap-orders-rev '())
   (define repaired-rev '())
 
@@ -2776,13 +2815,7 @@
         (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))))
   ;; A Forge opener can finish a Cannon before a new Gateway produces its
   ;; first Zealot. Only use the Forge after switching to home defense.
-  (when (and (eq? race 'Protoss)
-             (eq? enemy-race 'Zerg)
-             (eq? eff-forced-posture 'defend-rush)
-             (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
-             (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
-             (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
-             (= (bo-eval-world-total-bases world) 1)
+  (when (and defending-early-lings?
              (positive? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'forge))
              (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway))
              (frame-perception? fp))
@@ -3561,7 +3594,14 @@
                           (count-equivalent-structures tot 'baneling-nest)
                           (count-equivalent-structures tot 'lair))
                        0)))))
-    (when (and (or cheese-followup-active? core-prereq-destroyed-mid-bo?) (not core-prereqs-ok?))
+    ;; The active defense already schedules its own Core. Generic recovery
+    ;; would spend ahead of the guard and discard the wall placement.
+    (define defense-owns-core?
+      (and defending-early-lings?
+           (for/or ([step (in-list eff-frontier-steps)])
+             (eq? (bo-step-target-sym step) 'cybernetics-core))))
+    (when (and (or cheese-followup-active? core-prereq-destroyed-mid-bo?)
+               (not core-prereqs-ok?) (not defense-owns-core?))
       (define core-seq
         (case race
           [(Protoss) '(gateway cybernetics-core assimilator warp-gate-research)]
@@ -4042,6 +4082,9 @@
                    (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? proxy-pow-status 'fallback-home)
                    (struct-copy bo-directives dirs [placement 'auto])]
+                  [(and hold-home-power? (eq? eff-sym 'pylon)
+                        (eq? raw-placement 'natural-wall))
+                   (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? eff-sym raw-sym) (opening-directives race enemy-race next-pb step)]
                   [else dirs]))
               (hash-set! directives-ht eff-sym eff-dirs)

@@ -1859,6 +1859,49 @@
                    (opening 300 4 #:playbook pb))])
     (check-equal? (cannons out) '())))
 
+(test-case "A confirmed early Pool prioritizes a free Gateway and keeps backup power near the defense"
+  (define (opening cash #:home? [home? #f] #:core? [core? #f] #:supply [supply 19]
+                   #:lings [lings 6] #:busy? [busy? #f] #:expanding? [expanding? #f])
+    (define buildings
+      (append (list (mk-fp-unit 1 'nexus 124.5 48.5)
+                    (mk-fp-unit 2 'pylon (if home? 121.0 91.0) 55.0)
+                    (mk-fp-unit 3 'gateway (if home? 116.5 88.5) 58.5)
+                    (mk-fp-unit 4 'assimilator 131.5 51.5))
+              (if core? (list (mk-fp-unit 5 'cybernetics-core (if home? 116.5 85.5) 54.5 #:bp 0.3)) '())
+              (if expanding? (list (mk-fp-unit 6 'nexus 95.5 51.5 #:bp 0.2)) '())))
+    (define fp
+      (build-frame-perception
+       2300 (for/list ([i (in-range supply)]) (mk-fp-unit (+ 10 i) 'probe 124.0 44.0))
+       buildings (for/list ([i (in-range lings)]) (mk-fp-unit (+ 100 i) 'zergling 124.0 155.0))
+       (list (mk-fp-unit 200 'hatchery 124.0 159.0) (mk-fp-unit 201 'spawning-pool 123.0 165.0))
+       #:race 'Protoss #:minerals cash #:vespene 70 #:supply-used supply #:supply-cap 23))
+    (define ready (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-bo-step-input
+      #:frame 2300 #:enemy-race 'Zerg #:minerals cash #:gas 70 #:supply-used supply
+      #:mineral-harvesters (- supply 3) #:gas-harvesters 3 #:ready-bldgs ready
+      #:total-bldgs (hash-set* ready 'nexus (if expanding? 2 1) 'cybernetics-core (if core? 1 0))
+      #:open-slots (hasheq 'worker 16 'gateway (if busy? 0 1))
+      #:units (hasheq 'probe supply) #:perception fp
+      #:anchors-xy (hasheq 'main (cons 124.5 48.5) 'natural (cons 95.5 51.5)
+                           'wall (cons 90.5 58.5) 'enemy (cons 124.5 159.5)))))
+  (define (placement out sym)
+    (for/first ([o (in-list (macro-step-output-orders out))] #:when (eq? sym (macro-order-sym o)))
+      (macro-order-placement-directive o)))
+  (for ([bank '(100 150)])
+    (define out (opening bank))
+    (check-true (orders-have-sym? (macro-step-output-orders out) 'zealot))
+    (check-false (placement out 'cybernetics-core))
+    (check-equal? (ledger-request-id (ledger-reservation-req (car (macro-step-output-reservations out))))
+                  'cybernetics-core))
+  (for ([out (list (opening 150 #:lings 2) (opening 150 #:busy? #t) (opening 250))])
+    (check-equal? (placement out 'cybernetics-core) 'natural-wall))
+  (for ([supply '(19 20)])
+    (check-equal? (placement (opening 250 #:core? #t #:home? #t #:supply supply) 'pylon) 'main))
+  (check-equal? (placement (opening 250 #:core? #t) 'pylon) 'natural-wall)
+  (check-equal? (placement (opening 250 #:core? #t #:home? #t #:expanding? #t) 'pylon) 'natural-wall))
+
 (test-case "The first home Cannon order is powered and covers the Nexus with or without terrain data"
   (define flat (hash 'width 200 'height 200 'pathing-ref (lambda (x y) 1)
                      'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125)))
