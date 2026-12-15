@@ -4681,6 +4681,8 @@
   (define known-bldg-counts-mut (make-hasheq))
   (for ([rec (in-hash-values known-bldgs)])
     (hash-update! known-bldg-counts-mut (tracked-enemy-bldg-canon-type rec) add1 0))
+  ;; Seeing a Reaper implies a Barracks even if its production line is hidden.
+  (define observed-barracks (hash-ref known-bldg-counts-mut 'barracks 0))
   (for ([isym (in-set implied-set)]
         #:when (and (not (set-member? destroyed-tech isym))
                     (= (hash-ref known-bldg-counts-mut isym 0) 0)))
@@ -5657,6 +5659,8 @@
                                  final-estimated-enemy-bases
                                  believed-army-val-unweighted
                                  early-worker-rush-active?
+                                 #:our-race eff-our-race-net
+                                 #:observed-barracks observed-barracks
                                  #:off-pad-hatcheries off-pad-hatcheries
                                  #:unaccounted-gas unaccounted-gas))
 
@@ -6166,6 +6170,8 @@
 
 (define (compute-owm-projected-units raw-units-ht recent-comp-ht erace frame est-bases
                                      believed-army-val-unweighted early-worker-rush?
+                                     #:our-race [our-race #f]
+                                     #:observed-barracks [observed-barracks 0]
                                      #:off-pad-hatcheries [off-pad-hatcheries 0]
                                      #:unaccounted-gas [unaccounted-gas 0])
   (define out (make-hasheq))
@@ -6246,6 +6252,12 @@
         (define raw-add (exact-floor (/ share (exact->inexact u-cost))))
         (define cap-add
           (cond
+            ;; With one Barracks and one Reaper at 2:30, the median
+            ;; number produced by 4:00 was one in PvT and ZvT, two
+            ;; in TvT. Keep the rest of the army budget untyped.
+            [(and (eq? ut 'reaper) (= observed-barracks 1)
+                  (< (recent-or-cur-unit-cnt ut raw-units-ht recent-comp-ht frame) 2))
+             (if (eq? our-race 'Terran) 1 0)] ; pro-data: allow one follow-up Reaper in TvT
             [(and mass-queen-active? (eq? ut 'queen))
              (max 8 (min 42 (exact-round (* 2.5 eff-wt))))] ; pro-data: Transfuse-scaled mass-Queen projection ceiling
             [(<= u-sup 1)

@@ -3054,6 +3054,18 @@
                         (and sum (= conf-eb-grad 1)
                              (>= (opponent-world-summary-confirmed-geysers sum) 2))))))) ; physics: both main gases
     (define w (world-with-ledger-commits world ledger))
+    (define queen (lookup-sc2-tech-node 'queen))
+    ;; In 94 pro ZvTs with one Reaper by 3:00, the median third Queen
+    ;; finished at 3:15. Keep that normal build step ahead of Lair tech.
+    (define third-queen-due?
+      (and (= reapers 1)
+           (eq? enemy-race 'Terran)
+           (not (bo-cheese-meta? prelim-cm))
+           (not (bo-scout-signals-enemy-worker-rush? scouts))
+           (>= (bo-eval-world-ready-bases w) 2)
+           (= (ht-int (bo-eval-world-produced-units w) 'queen) 2)
+           (<= (- (SC2-SECONDS->FRAMES 195.0) (sc2-tech-node-build-frames queen))
+               frame BO-EARLY-RUSH-UNIT-MAX-FR)))
     (define needed
       (cond
         [reaper-defense?
@@ -3061,13 +3073,13 @@
          ;; finished by 2:45. The same number had three by 3:35.
          (- (if (>= reapers 3) 3 2) ; pro-data: two-base defense and reinforcement
             (ht-int (bo-eval-world-live-units w) 'queen))]
+        [third-queen-due? 1]
         ;; A safe direct handoff can skip the followup build's first inject Queen.
         [(and cheese-followup-active? eff-handoff?
               (not real-home-threat?)
               (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
               (zero? (ht-int (bo-eval-world-produced-units w) 'queen))) 1]
         [else 0]))
-    (define queen (lookup-sc2-tech-node 'queen))
     (for/and ([i (in-range needed)]
               #:break (or (zero? (ledger-open-slot-count ledger 'townhall-any))
                           (< (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost queen))))
@@ -3076,7 +3088,9 @@
                         (sc2-tech-node-min-cost queen) (sc2-tech-node-gas-cost queen)
                         (sc2-tech-node-supply-cost queen) 'townhall-any
                         (tech-node-slot-duration-sec queen) 1 #f
-                        (if reaper-defense? 'reaper-defense-queen 'post-bailout-inject)))
+                        (cond [reaper-defense? 'reaper-defense-queen]
+                              [third-queen-due? 'third-queen]
+                              [else 'post-bailout-inject])))
       ;; Reserve only the next affordable Queen, then reconsider on the next frame.
       (or (ledger-try-commit! ledger req)
           (begin (ledger-reserve! ledger req) #f))))

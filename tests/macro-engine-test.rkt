@@ -1680,6 +1680,66 @@
     (check-true wave? "Only finished units count toward the first attack")
     (check-true prism? "The second Immortal must leave time to finish the Prism")))
 
+(test-case "PvT with one Reaper and two Refineries keeps building Probes and covers a follow-up"
+  (for ([script '(reaper-poke reaper-followup)])
+    (define emergency #f)
+    (define first-adept #f)
+    (define first-stalker #f)
+    (define first-observer #f)
+    (define probes #f)
+    (define defenders #f)
+    (run-headless-macro-trajectory
+     'Protoss script #:playbook (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS)
+     #:dt-frames 16 #:horizon-frames (SC2-SECONDS->FRAMES 260)
+     #:fault-injector
+     (lambda (st out frame)
+       (define (live u) (hash-ref (hms-state-units st) u 0))
+       (when (and (not first-adept) (positive? (live 'adept))) (set! first-adept frame))
+       (when (and (not first-stalker) (positive? (live 'stalker))) (set! first-stalker frame))
+       (when (and (not first-observer) (positive? (live 'observer))) (set! first-observer frame))
+       (when (and (not probes) (>= frame (SC2-SECONDS->FRAMES 210)))
+         (set! probes (live 'probe)))
+       (when (and (not defenders) (>= frame (SC2-SECONDS->FRAMES 230)))
+         (set! defenders (+ (live 'adept) (live 'stalker))))
+       (for ([o (in-list (macro-step-output-orders out))]
+             #:when (and (not emergency)
+                         (memq (macro-order-reason o)
+                               '(reaper-rush-main-battery anti-reaper-stalker reaper-rush-accel-gateway))))
+         (set! emergency frame))))
+    (with-check-info (['script script])
+      (check-true (and first-adept (<= first-adept (SC2-SECONDS->FRAMES 170))))
+      (check-true (and first-stalker (<= first-stalker (SC2-SECONDS->FRAMES 200))))
+      (check-true (>= defenders 3))
+      (case script
+        [(reaper-poke)
+         (check-false emergency)
+         (check-true (>= probes 29))
+         (check-true (and first-observer (<= first-observer (SC2-SECONDS->FRAMES 245))))]
+        [else
+         (check-true (and emergency (>= emergency (SC2-SECONDS->FRAMES 178))))]))))
+
+(test-case "ZvT keeps the third Queen on schedule without calling a lone scout a rush"
+  (for ([script '(reaper-poke reaper-followup)])
+    (define third #f)
+    (define priority-orders 0)
+    (define live #f)
+    (run-headless-macro-trajectory
+     'Zerg script #:playbook (lookup-playbook-by-id 'ZvT-16-HATCH-MACRO)
+     #:dt-frames 16 #:horizon-frames (SC2-SECONDS->FRAMES 300)
+     #:fault-injector
+     (lambda (st out frame)
+       (set! live (hms-state-units st))
+       (when (and (not third) (>= (hash-ref live 'queen 0) 3)) (set! third frame))
+       (for ([o (in-list (macro-step-output-orders out))])
+         (case (macro-order-reason o)
+           [(third-queen) (set! priority-orders (+ priority-orders (macro-order-count o)))]
+           [(reaper-defense-queen)
+            (when (eq? script 'reaper-poke) (fail "A lone Reaper triggered emergency production"))]))))
+    (with-check-info (['script script])
+      (check-equal? priority-orders 1)
+      (check-true (and third (<= third (SC2-SECONDS->FRAMES 210))))
+      (check-true (>= (hash-ref live 'drone 0) 26)))))
+
 (test-case "ZvT distinguishes one scout at an expansion from a supported Reaper wave"
   (define (known bases n)
     (mk-owm-summary #:enemy-race 'Terran #:confirmed-bases bases #:known-units (hasheq 'reaper n)))

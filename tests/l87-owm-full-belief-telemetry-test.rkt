@@ -1414,6 +1414,36 @@
                       (owm-or-fp-enemy-count owm-p-st fp-empty 'dark-shrine)
                       (owm-or-fp-enemy-count owm-p-st fp-empty 'warp-prism))))
 
+;; Check how a scout affects the projected army composition.
+(let ()
+  (define (project race n-rax n-reapers)
+    (define owm (make-opponent-world-model 'Terran))
+    (define buildings
+      (append
+       (list (hasheq 'id 101 'type 'command-center 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+             (hasheq 'id 103 'type 'refinery 'x 164.0 'y 160.0 'hp 500 'build-progress 1.0)
+             (hasheq 'id 102 'type 'refinery 'x 164.0 'y 164.0 'hp 500 'build-progress 1.0))
+       (for/list ([i (in-range n-rax)])
+         (hasheq 'id (+ 200 i) 'type 'barracks 'x 154.0 'y (- 160.0 (* 5 i))
+                 'hp 1000 'build-progress 1.0))))
+    (define units
+      (for/list ([i (in-range n-reapers)])
+        (hasheq 'id (+ 300 i) 'type 'reaper 'x (+ 35.0 i) 'y 36.0 'hp 60 'max-hp 60)))
+    (for ([t (in-range 0 221 5)])
+      (step-opponent-world-model!
+       owm (hash-set (mk-obs (* 112 (quotient t 5)) 'Terran '()
+                             (if (>= t 80) buildings '())
+                             (if (>= t 150) units '()))
+                     'race race)))
+    (hash-ref (owm-calibrated-unit-counts owm) 'reaper 0))
+  (check-equal "PvT scout stays a single known Reaper" (project 'Protoss 1 1) 1)
+  (check-equal "ZvT scout stays a single known Reaper" (project 'Zerg 1 1) 1)
+  (check-equal "TvT allows one unconfirmed follow-up" (project 'Terran 1 1) 2)
+  (check-true "Hidden production still allows a Reaper wave" (> (project 'Zerg 0 1) 1))
+  (check-true "Additional Barracks support a larger wave" (> (project 'Protoss 2 1) 1))
+  (check-true "Multiple Reapers still support a larger wave" (> (project 'Protoss 1 2) 2))
+  (check-true "Keep every observed Reaper" (>= (project 'Protoss 1 5) 5)))
+
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)
