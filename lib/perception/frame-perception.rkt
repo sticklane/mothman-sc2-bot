@@ -1507,7 +1507,9 @@
                      (or (fx> (fxand fl FLAG-CLOAK-THREAT-SYM) 0)
                          (fx>= clk-lvl 2)))
             (set! ts-cloak-unit-cnt (fx+ ts-cloak-unit-cnt 1)))
-          (when (fx= (fxand fl FLAG-NON-COMBAT) 0)
+          ;; Keep known illusions in the raw grid for vision and targeting,
+          ;; but do not count their value or mark the base as under attack.
+          (when (and (not hall?) (fx= (fxand fl FLAG-NON-COMBAT) 0))
             (set! enemy-combat-rev (cons u enemy-combat-rev))
             (if air?
                 (set! enemy-air-combat-rev (cons u enemy-air-combat-rev))

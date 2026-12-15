@@ -1667,7 +1667,15 @@
       (let ([pull (flmin (clamp-fl (fl* 0.45 d) 3.0 4.0) (flmax 0.0 (fl- d 1.0)))]) ; physics: 3.0..4.0t inward snap off 3x3 geyser
         (cons (fl+ gx (fl* pull (fl/ dx d))) (fl+ gy (fl* pull (fl/ dy d)))))))
 
+;; A sighting can win both strategic scoring and the squad's local override.
+;; Match this frame's unit record so other Phoenix remain valid targets.
+(define (skip-objective? e home-scout)
+  (or (entry-is-hallucination? e)
+      (and home-scout (eq? home-scout (fp-entry-unit e)))
+      (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym e) #f)))
+
 (define (nearest-real-enemy-entry fp cx cy radius
+                                  #:home-scout [home-scout #f]
                                   #:building-hunt-only? [bldg-hunt? #f]
                                   #:ally-has-aa? [ally-has-aa? #t]
                                   #:ground-squad? [ground-squad? #f]
@@ -1682,7 +1690,7 @@
     (define ey (fp-entry-y ee))
     (define raw-d (dist2d cx cy ex ey))
     (cond
-      [(hash-ref ENDGAME-NOISE-SYMS sym #f) (values best bd)]
+      [(skip-objective? ee home-scout) (values best bd)]
       [(and (enemy-rec-flying? ee)
             (or (not ally-has-aa?)
                 (and ground-squad?
@@ -2047,6 +2055,7 @@
 ;;   (3) Known uncleared OWM enemy bases & structures
 ;;   (4) All map expansion pads + dynamic 9-point interior grid scored by (staleness_sec - 0.30 * dist_from_squad)
 (define (resolve-primary-objective reg fp intent owm owm-ctx base-pts stage-pt army-ref-x army-ref-y frame
+                                   #:home-scout [home-scout #f]
                                    #:winning-sweep-active? [winning-sweep-active? #f]
                                    #:proportional-home-peel? [proportional-home-peel? #f])
   (void stage-pt)
@@ -2097,7 +2106,7 @@
   (define-values (cur-ebldg-cnt cur-vis-ecnt cur-total-ecnt cur-ehp-sum)
     (for/fold ([bc 0] [vc 0] [tc 0] [hs 0.0]) ([i (in-range enemy-n)])
       (define ee (vector-ref enemy-v i))
-      (if (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)
+      (if (skip-objective? ee home-scout)
           (values bc vc tc hs)
           (let* ([uh (fp-entry-unit ee)]
                  [hp0 (if (hash? uh) (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health 0.0)) 0.0) 0.0)]
@@ -2515,6 +2524,7 @@
       (define ee (vector-ref enemy-v i))
       (define esym (fp-entry-sym ee))
       (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+              (entry-is-hallucination? ee)
               (memq esym '(scv probe drone drone-burrowed))
               (and (entry-is-real-enemy-bldg? ee)
                    (not (memq esym '(planetary-fortress bunker photon-cannon shield-battery
@@ -2683,6 +2693,7 @@
       (define ej (vector-ref enemy-v j))
       (define jsym (fp-entry-sym ej))
       (if (or (hash-ref ENDGAME-NOISE-SYMS jsym #f)
+              (entry-is-hallucination? ej)
               (entry-is-real-enemy-bldg? ej)
               (entry-is-flying-enemy-bldg? ej))
           es
@@ -2704,8 +2715,7 @@
         (pair? confirmed-owm-cands)
         (for/or ([j (in-range enemy-n)])
           (define ej (vector-ref enemy-v j))
-          (define jsym (fp-entry-sym ej))
-          (and (not (hash-ref ENDGAME-NOISE-SYMS jsym #f))
+          (and (not (skip-objective? ej home-scout))
                (or (entry-is-real-enemy-bldg? ej)
                    (entry-is-flying-enemy-bldg? ej)
                    (fl<= (dist2d army-ref-x army-ref-y (fp-entry-x ej) (fp-entry-y ej)) 26.0) ; physics: <=26.0t near main-army
@@ -2713,7 +2723,7 @@
   (for ([i (in-range enemy-n)])
     (define ee (vector-ref enemy-v i))
     (define sym (fp-entry-sym ee))
-    (unless (hash-ref ENDGAME-NOISE-SYMS sym #f)
+    (unless (skip-objective? ee home-scout)
       (define ex (fp-entry-x ee))
       (define ey (fp-entry-y ee))
       (define air-reachable-for-main?
@@ -3561,6 +3571,7 @@
                       [ee (in-list (fp-grid-query-radius eg (car bp) (cdr bp) 26.0))]) ; physics: 26.0t owned-base + mineral-line intercept radius
             (define et (fp-entry-tag ee))
             (if (or (hash-has-key? seen-he et)
+                    (fp-entry-hallucination? ee)
                     (not (reachable-home-enemy? ee)))
                 acc
                 (begin
@@ -3592,17 +3603,36 @@
     (sort (append raw-home-enemies (reverse extra-base-raiders))
           fl<
           #:key home-threat-sort-key))
+  ;; A single Phoenix cannot shoot ground units or fire while lifting one.
+  ;; Keep an attack moving unless another raider can help or a friendly
+  ;; flyer is within reach. Nearby units can still target the scout.
+  (define home-scout
+    (and (pair? unfiltered-home-enemies) (null? (cdr unfiltered-home-enemies))
+         (eq? (rec-sym (car unfiltered-home-enemies)) 'phoenix)
+         (or (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
+             (macro-tactical-intent-timing-attack-ready? intent))
+         (let ([scout (car unfiltered-home-enemies)])
+           (and (not (fp-grid-ormap-within
+                      (frame-perception-ally-all-grid fp)
+                      (rec-x scout SC2-DEFAULT-HOME-BASE-X) (rec-y scout SC2-DEFAULT-HOME-BASE-Y)
+                      14.0 ; physics: inner base perimeter around the flyer
+                      (lambda (e _d2) (and (fp-entry-air? e) (not (fp-entry-hallucination? e))))))
+                (if (fp-entry? scout) (fp-entry-unit scout) scout)))))
   (define home-enemies
-    (if th-18t-leash-reg?
+    (cond
+      [home-scout '()]
+      [th-18t-leash-reg?
         (filter (lambda (he)
                   (define hx0 (rec-x he SC2-DEFAULT-HOME-BASE-X))
                   (define hy0 (rec-y he SC2-DEFAULT-HOME-BASE-Y))
                   (for/or ([p (in-list own-bldg-pts-reg)])
                     (fl<= (dist2d hx0 hy0 (car p) (cdr p)) 18.0))) ; physics: <=18.0t threatened-TownHall structure leash
-                unfiltered-home-enemies)
-        unfiltered-home-enemies))
+                unfiltered-home-enemies)]
+      [else unfiltered-home-enemies]))
+  (define use-perimeter?
+    (and (not home-scout) (not th-18t-leash-reg?) ally-has-any-mobile-aa?))
   (define home-raider-within-26?
-    (or (and (not th-18t-leash-reg?) ally-has-any-mobile-aa? (fp-enemy-near-th-26? fp))
+    (or (and use-perimeter? (fp-enemy-near-th-26? fp))
         (for/or ([he (in-list home-enemies)])
           (define s (rec-sym he))
           (and (not (hash-ref ENDGAME-NOISE-SYMS s #f))
@@ -3611,7 +3641,7 @@
                                             (rec-y he SC2-DEFAULT-HOME-BASE-Y))
                      26.0))))) ; physics: 26.0t owned-base + mineral-line intercept perimeter
   (define home-breach?
-    (or (and (not th-18t-leash-reg?) ally-has-any-mobile-aa? (fp-enemy-near-th-38? fp))
+    (or (and use-perimeter? (fp-enemy-near-th-38? fp))
         home-raider-within-26?
         (pair? home-enemies)
         (and ally-has-any-mobile-aa?
@@ -5824,6 +5854,7 @@
     (entries-centroid-and-supply non-recon-eligible (car stage-anchor0) (cdr stage-anchor0)))
   (define obj-xy
     (resolve-primary-objective reg fp intent owm owm-ctx base-pts stage-anchor0 all-cx0 all-cy0 frame
+                               #:home-scout home-scout
                                #:winning-sweep-active? (or winning-endgame-sweep-active? late-zero-mobile-closeout?)
                                #:proportional-home-peel? proportional-home-peel-active?))
   (define stage-anchor
@@ -8582,8 +8613,10 @@
          (or bldg-hunt-mode?
              (and squad-home-raider-26?
                   (memq sid '(home-defense main-army)))))
+       (define ignored-scout (and (eq? sid 'main-army) home-scout))
        (define raw-near-e
          (nearest-real-enemy-entry fp cx cy SIM-ENGAGE-HORIZON-TILES
+                                   #:home-scout ignored-scout
                                    #:building-hunt-only? skip-worker-distraction?
                                    #:ally-has-aa? squad-has-aa?
                                    #:visited-ht v-sweep-ht
@@ -8604,8 +8637,7 @@
                (define tsym (fp-entry-sym te))
                (define td (dist2d cx cy (fp-entry-x te) (fp-entry-y te)))
                (if (and (fl< td bd)
-                        (not (hash-ref ENDGAME-NOISE-SYMS tsym #f))
-                        (not (entry-is-hallucination? te))
+                        (not (skip-objective? te ignored-scout))
                         (not (entry-unloaded-weaponless-transport-or-detector? te))
                         (not (and skip-worker-distraction? (memq tsym '(scv probe drone drone-burrowed))))
                         (not (handled-distant-home-poke-enemy? te))
@@ -8677,7 +8709,7 @@
                          (pair? (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) bx0 by0 10.0))) ; physics: 10t ground-reachable cluster check
                      (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) bx0 by0 8.5 ; physics: 8.5t cluster kernel excludes stall-rotated bldgs
                                            (lambda (ce _d2)
-                                             (and (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ce) #f))
+                                             (and (not (skip-objective? ce ignored-scout))
                                                   (not (live-obj-stall-deprioritized? v-sweep-ht (fp-entry-x ce) (fp-entry-y ce) frame))
                                                   (or (not (or (fp-entry-air? ce) (entry-is-flying-enemy-bldg? ce)))
                                                       (and squad-has-aa?

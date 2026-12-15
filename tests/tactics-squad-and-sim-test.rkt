@@ -602,6 +602,62 @@
   (check-equal? (simulate-squad-engagement (append front trailers) hydras)
                 (simulate-squad-engagement (append-map list front trailers) hydras)))
 
+(test-case "Committed ground squads keep advancing past a lone Phoenix scout but defend against raids"
+  ;; Proxy Robo loss: the Immortal is forward while most reinforcements
+  ;; may still be at the Nexus. Check issued movement as well as posture.
+  (define buildings (list (mk-bldg 1 'nexus 37 144) (mk-bldg 2 'pylon 38 66)
+                          (mk-bldg 3 'robotics-facility 39 70)))
+  (define scout (hash-set (mk-unit 400 'phoenix 43 141) 'flying? #t))
+  (define illusion (hash-set scout 'hallucination? #t))
+  (define prism (hash-set (mk-unit 600 'warp-prism 41 140) 'flying? #t))
+  (define (check-orders split? posture enemies defend? #:air [air '()] #:visible? [visible? #f])
+    (define army
+      (for/list ([kind '(immortal zealot zealot stalker stalker stalker stalker adept)]
+                 [tag (in-naturals 100)])
+        (mk-unit tag kind (+ 40 (modulo tag 3)) (if (and split? (> tag 100)) 139 72))))
+    (define eng (make-tactics-engine-state))
+    (define reg (tactics-engine-state-registry eng))
+    (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+    (define intent
+      (make-default-macro-tactical-intent
+       #:posture posture #:timing-attack-ready? (eq? posture 'counter-timing)
+       #:defend-bases-xy '((37.0 . 144.0)) #:primary-objective-xy '(37.0 . 34.0)))
+    (for ([u (in-list army)])
+      (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army)
+      (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 4900))
+    (set-squad-record-state! sq 'commit)
+    (set-squad-record-state-entered-frame! sq 5100)
+    (define fp
+      (build-frame-perception 5400 (append air army) buildings enemies
+                              (if visible? (list (mk-bldg 903 'nexus 37 34)) '())
+                              #:race 'Protoss #:supply-used 40.0 #:supply-cap 54.0))
+    (when (equal? enemies (list illusion))
+      (check-equal? (fp-enemy-visible-army-val fp) 0.0)
+      (check-false (fp-enemy-near-th-38? fp))
+      (check-equal? (spatial-grid-count (frame-perception-enemy-all-grid fp)) (if visible? 2 1)))
+    (define result
+      (step-tactics-engine!
+       eng fp #f intent
+       (make-default-fairplay-tactical-budget #:frame 5400 #:cam-x 41.0 #:cam-y 72.0
+                                             #:focused-squad-id 'main-army)
+       (make-order-ledger)))
+    (define order
+      (for/first ([batch (in-list (tactics-step-result-command-batches result))]
+                  #:when (member 100 (tactical-command-batch-unit-tags batch)))
+        batch))
+    (check-equal? (tactics-step-result-home-under-breach? result) defend?)
+    (check-not-false order)
+    (check-not-false (memq (tactical-command-batch-kind order) '(batch-attack-pos batch-move)))
+    (check-true ((if defend? > <) (tactical-command-batch-target-y order) 72.0)))
+  (for* ([split? '(#t #f)] [posture '(cheese-commit counter-timing)] [visible? '(#t #f)])
+    (check-orders split? posture (list scout) #f #:visible? visible?)
+    (check-orders split? posture (list illusion) #f #:visible? visible?))
+  (check-orders #t 'cheese-commit (list scout) #t #:air (list prism))
+  (check-orders #t 'cheese-commit (list scout (mk-unit 401 'stalker 44 141)) #t)
+  (check-orders #t 'cheese-commit (list scout (hash-set (mk-unit 401 'phoenix 44 141) 'flying? #t)) #t)
+  (for ([kind '(banshee oracle warp-prism)])
+    (check-orders #t 'cheese-commit (list (hash-set (mk-unit 402 kind 43 141) 'flying? #t)) #t)))
+
 (test-case "Mixed-owner on-screen support-tags partition cleanly by squad-registry owner without crash"
   ;; Reproduces Canary #4 / #16: co-located Adepts, Blink Stalkers, and dry High Templars owned across
   ;; 'main-army, 'harass-prong-a, and 'home-defense inside the active viewport must partition batches
