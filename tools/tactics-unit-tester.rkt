@@ -20,7 +20,7 @@
 ;;   racket tools/tactics-unit-tester.rkt [--all] [--tier T] [--race R]
 ;;                                        [--scenario ID] [--list]
 ;;                                        [--json] [--out PATH] [--rev REV]
-;;                                        [--strict]
+;;                                        [--strict] [--trace-steps N]
 ;; =============================================================================
 
 (require racket/cmdline
@@ -571,6 +571,29 @@
           [else (void)]))))
   violations)
 
+(define trace-steps (make-parameter 0))
+(define capture-tick (make-parameter #f))
+
+;; Replay the last observation only after scoring. The controller and its
+;; camera advance. Positions, orders and cooldowns stay frozen, so these
+;; are command decisions, not a prediction of combat outcomes.
+(define (trace-response rt gi obs race enemy-base overlay initial rejected)
+  (define origin (sc2-observation-game-loop obs))
+  (define (sample frame cmds rejects)
+    (hasheq 'loop frame 'offset (- frame origin) 'wire_rejects rejects
+            'commands (map wire-cmd->summary (filter sc2-raw-unit-command? cmds))))
+  (cons (sample origin initial rejected)
+        (for/list ([i (in-range 1 (add1 (trace-steps)))])
+          (define frame (+ origin (* 4 i)))
+          (define fb (attention-controller-feedback (rt-attention-controller rt)))
+          (define next
+            (struct-copy sc2-observation obs
+                         [game-loop frame]
+                         [camera (sc2-point3d (attention-feedback-cam-x fb)
+                                              (attention-feedback-cam-y fb) 8.0)]))
+          (define-values (_ out) (execute-single-live-tick! rt gi next race enemy-base overlay))
+          (sample frame (step-outcome-wire-cmds out) (step-outcome-wire-rejects out)))))
+
 (define (execute-single-live-tick! rt gi obs our-race enemy-base obs-overlay)
   (define base-hash
     (sc2-observation->runtime-obs-hash obs
@@ -612,6 +635,9 @@
           #:reserved-aabbs (hash-ref step-res 'wall-reserved-aabbs '())
           #:game-info gi))
        (values raw-wcmds (length (get-last-bot-action-rejects)))]))
+  (when (capture-tick)
+    (set-box! (capture-tick)
+              (lambda () (trace-response rt gi obs our-race enemy-base obs-overlay wire-cmds wire-rejects))))
   (define mm (live-bot-runtime-mirror-mind rt))
   (define mm-tech (and mm (mirror-mind-state-last-tech-observation mm)))
   (values fp-res
@@ -10710,25 +10736,35 @@
                              'wire_rejects 0
                              'checks (list (mk-check "no-runtime-exception" #f (exn-message e)))
                              'observed (hasheq 'error (exn-message e))))])
-    (define-values (out checks) ((tactical-scenario-run-fn scen)))
+    (define follow (and (positive? (trace-steps)) (box #f)))
+    (define-values (out checks)
+      (parameterize ([capture-tick follow]) ((tactical-scenario-run-fn scen))))
     (define dt (- (current-inexact-monotonic-milliseconds) t0))
     (define all-ok? (and (pair? checks) (andmap (lambda (c) (hash-ref c 'passed #f)) checks)))
     (define wcmds (step-outcome-wire-cmds out))
     (define ucmds (filter sc2-raw-unit-command? wcmds))
-    (hasheq 'id (tactical-scenario-id scen)
-            'tier (tactical-scenario-tier scen)
-            'race (tactical-scenario-race scen)
-            'enemy_race (tactical-scenario-enemy-race scen)
-            'category (tactical-scenario-category scen)
-            'description (tactical-scenario-description scen)
-            'passed all-ok?
-            'elapsed_ms (inexact->exact (round dt))
-            'wire_rejects (step-outcome-wire-rejects out)
-            'checks checks
-            'observed (hasheq 'posture (symbol->string (step-outcome-posture out))
-                              'bot_action_count (length (step-outcome-bot-actions out))
-                              'wire_cmd_count (length ucmds)
-                              'sample_wire_cmds (map wire-cmd->summary (take ucmds (min 8 (length ucmds))))))))
+    (define result
+      (hasheq 'id (tactical-scenario-id scen)
+              'tier (tactical-scenario-tier scen)
+              'race (tactical-scenario-race scen)
+              'enemy_race (tactical-scenario-enemy-race scen)
+              'category (tactical-scenario-category scen)
+              'description (tactical-scenario-description scen)
+              'passed all-ok?
+              'elapsed_ms (inexact->exact (round dt))
+              'wire_rejects (step-outcome-wire-rejects out)
+              'checks checks
+              'observed (hasheq 'posture (symbol->string (step-outcome-posture out))
+                                'bot_action_count (length (step-outcome-bot-actions out))
+                                'wire_cmd_count (length ucmds)
+                                'sample_wire_cmds (map wire-cmd->summary (take ucmds (min 8 (length ucmds)))))))
+    (cond
+      [(not follow) result]
+      [else
+       (define runner (unbox follow))
+       (hash-set result 'fixed_observation_trace
+                 (with-handlers ([exn:fail? (lambda (e) (hasheq 'error (exn-message e)))])
+                   (if runner (runner) '())))])))
 
 (define (group-counts results key-sym)
   (define buckets (make-hash))
@@ -10832,6 +10868,11 @@
    [("--race") r "Filter by race: Protoss | Terran | Zerg" (set! race-filter r)]
    [("--scenario") id "Run one scenario by exact ID" (set! scenario-filter id)]
    [("--list") "List all scenarios" (set! list-only? #t)]
+   [("--trace-steps") n "Record N extra decisions at four-loop intervals with the final observation frozen"
+    (define steps (string->number n))
+    (unless (exact-nonnegative-integer? steps)
+      (raise-user-error 'tactics-unit-tester "--trace-steps requires a non-negative integer"))
+    (trace-steps steps)]
    [("--json") "Print JSON report to stdout" (set! emit-json? #t)]
    [("--out") path "Write JSON report to file path" (set! out-path path)]
    [("--rev") rev "Override revision label in report" (set! rev-override rev)]
