@@ -129,6 +129,63 @@
     (check-true (gate? out)))
   (check-true (orders-have-sym? (recover 150 #:cap 39) 'pylon)))
 
+(test-case "A remembered Barracks and two refineries warn without cancelling the TvT opening"
+  (define home
+    (list (mk-fp-unit 1 'command-center 32.0 32.0)
+          (mk-fp-unit 2 'supply-depot 36.0 33.0)
+          (mk-fp-unit 3 'supply-depot 36.0 35.0)
+          (mk-fp-unit 4 'refinery 37.0 39.0)
+          (mk-fp-unit 5 'refinery 26.0 33.0)
+          (mk-fp-unit 6 'barracks 42.0 36.0)
+          (mk-fp-unit 7 'factory 42.0 41.0 #:bp 0.4)))
+  (define enemy (list (mk-fp-unit 50 'command-center 160.0 160.0)
+                     (mk-fp-unit 51 'barracks 154.0 156.0)
+                     (mk-fp-unit 52 'refinery 164.0 158.0)
+                     (mk-fp-unit 53 'refinery 158.0 166.0)))
+  (define (exercise requested signal)
+    (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-1base-111-tank-bunker))
+    ;; The live adapter supplies only the requested race. Scout once, then lose vision.
+    (define (tick f)
+      (define new? (>= f 3248))
+      (define workers
+          (cons (cond [(and new? (eq? signal 'checked)) (mk-fp-unit 8 'scv 142.0 150.0)]
+                      [(= f 1792) (mk-fp-unit 8 'scv 158.0 158.0)]
+                      [else (mk-fp-unit 8 'scv 38.0 36.0)])
+                (for/list ([j (in-range 18)]) (mk-fp-unit (+ 9 j) 'scv (+ 30.0 (* 0.25 j)) 36.0))))
+      (define h
+        (hasheq 'enable-opponent-world-model #t 'frame f 'race 'Terran 'opponent-requested-race requested
+                   'minerals 124 'gas 110
+                   'supply-used 21 'supply-cap 31 'mineral-harvesters 15 'gas-harvesters 3
+                   'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 42.0
+                   'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 142.0 'enemy-exp-y 150.0
+                   'ally-buildings home 'ally-units (cons (mk-fp-unit 28 'marine 34.0 31.0) workers)
+                   'enemy-buildings (cond [(= f 1792) enemy]
+                                           [(and new? (eq? signal 'proxy)) (list (mk-fp-unit 70 'barracks 43.0 43.0))]
+                                           [(and new? (eq? signal 'expand)) (list (mk-fp-unit 70 'command-center 142.0 150.0))]
+                                           [else '()])
+                   'enemy-units (if (and new? (eq? signal 'rush))
+                          (list (mk-fp-unit 90 'reaper 37.0 30.0) (mk-fp-unit 91 'reaper 37.0 34.0))
+                          '())))
+      (hash-ref (hash-ref (step-live-bot-runtime! rt h) 'telemetry) 'rush-posterior))
+    (for ([f '(1792 2688 2692 3244)])
+      (check-true (< (tick f) 0.55))
+      (check-eq? (rt-cheese-phase rt) 'build))
+    (define rush (tick 3248))
+    (void (tick 3252))
+    (case signal
+      [(checked proxy rush)
+       (check-true (>= rush 0.88))
+       (check-eq? (rt-cheese-phase rt) 'fallback)]
+      [(expand)
+       (check-true (< rush 0.55))
+       (check-eq? (rt-cheese-phase rt) 'build)]
+      [else
+       (check-true (<= 0.55 rush 0.87))
+       (check-true (<= 0.55 (tick 4400) 0.87))
+       (check-eq? (rt-cheese-phase rt) 'build)]))
+  (exercise 'Random 'fog)
+  (for ([signal '(fog checked proxy rush expand)]) (exercise 'Terran signal)))
+
 (test-case "Double gas in a scouted main warns the Cyclone opening until a scout checks the natural"
   (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvp-1base-2gas-cyclone))
   (define home

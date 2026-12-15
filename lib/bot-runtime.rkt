@@ -3281,14 +3281,8 @@
                  (and live-obs-owm-l1?
                       (or (<= frame 128) ; physics: <=128 opening frames (~5.7s) initialize live OWM
                           (>= (opponent-world-model-last-frame owm-inst-l1) 0))))) ; physics: >=0 active OWM session
-    (define prev-tel-l1 (live-bot-runtime-last-telemetry rt))
-    (define raw-er-l1 (hash-ref obs 'enemy-race 'Unknown))
     (define eff-er-l1
-      (if (memq raw-er-l1 '(Protoss Terran Zerg))
-          raw-er-l1
-          (if (hash? prev-tel-l1)
-              (hash-ref prev-tel-l1 'effective-enemy-race raw-er-l1)
-              raw-er-l1)))
+      (hash-ref obs 'enemy-race (hash-ref obs 'opponent-requested-race 'Unknown)))
     (define enemy-exp-x-l1
       (hash-ref obs 'enemy-expand-x
                 (lambda ()
@@ -17862,7 +17856,13 @@
       (if (hash? t) t (hash))))
   (define step-wall-aabbs (unbox (rt-wall-aabbs-box rt)))
   (define b-obs-frame (safe-nonneg-int (hash-ref obs 'frame 0) 0))
-  (define b-enemy-race (hash-ref last-tel-ht 'effective-enemy-race (hash-ref obs 'enemy-race 'Unknown)))
+  ;; The live adapter supplies the requested race. Macro resolves Random
+  ;; from observed units. Use that same race for both inference and logging.
+  (define b-enemy-race
+    (let ([resolved (unbox (rt-enemy-race-box rt))])
+      (if (memq resolved '(Zerg Terran Protoss))
+          resolved
+          (hash-ref obs 'enemy-race (hash-ref obs 'opponent-requested-race 'Random)))))
   (define b-base-x (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X))
   (define b-base-y (hash-ref obs 'base-y SC2-DEFAULT-HOME-BASE-Y))
   (define b-nat-x (hash-ref obs 'natural-x (hash-ref obs 'expand-x (+ b-base-x 16.0))))
@@ -18199,14 +18199,7 @@
     (cond
       [(or emit-state-log? (not (hash? prev-state-log)))
        (define step-our-race (live-bot-runtime-actual-race rt))
-       (define step-enemy-race
-         (let ([tel-er (hash-ref telemetry0 'effective-enemy-race #f)]
-               [box-er (unbox (rt-enemy-race-box rt))])
-           (cond
-             [(memq tel-er '(Zerg Terran Protoss)) tel-er]
-             [(memq box-er '(Zerg Terran Protoss)) box-er]
-             [else (hash-ref obs 'enemy-race (hash-ref obs 'opponent-requested-race 'Random))])))
-       (define step-matchup (resolve-matchup-symbol step-our-race step-enemy-race))
+       (define step-matchup (resolve-matchup-symbol step-our-race b-enemy-race))
        (define mmact (mirror-mind-state-last-action-reading mmstate))
        (define enemy-units-obs (hash-ref obs 'enemy-units '()))
        (define enemy-bldgs-obs (hash-ref obs 'enemy-buildings '()))
@@ -18442,7 +18435,7 @@
          (extract-bot-step-log-record
           (hash 'frame step-frame
                 'race step-our-race
-                'enemy-race step-enemy-race
+                'enemy-race b-enemy-race
                 'matchup step-matchup
                 'posture cur-mind-posture
                 'personality (hash-ref telemetry0 'personality 'default)
@@ -18505,7 +18498,7 @@
                     [cphase-log (or (rt-cheese-phase rt) 'build)]
                     [cstage-log (symbol->string cphase-log)]
                     [fplan-log (and (eq? cphase-log 'follow-up) cspec-log
-                                    (cheese-followup-plan (cheese-build-spec-id cspec-log) step-enemy-race))]
+                                    (cheese-followup-plan (cheese-build-spec-id cspec-log) b-enemy-race))]
                     [cwcap-log (cond
                                  [(hash? fplan-log) (hash-ref fplan-log 'worker-cap (cheese-build-spec-worker-cap cspec-log))]
                                  [cspec-log (cheese-build-spec-worker-cap cspec-log)]

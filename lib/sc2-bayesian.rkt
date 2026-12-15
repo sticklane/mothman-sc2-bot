@@ -640,8 +640,12 @@
   ;; a second Nexus started by 2:00. Without a fresh look at the natural,
   ;; count the gas and missing tech together once, using the stronger cue.
   (define gas-only?
-    (and enemy-is-protoss? one-base-double-gas? scouted?
-         (<= 1 home-prod 2) ; pro-data: normal one- or two-Gate opening
+    (and one-base-double-gas? scouted?
+         ;; pro-data: 98/99 matched 2024 TvT training sides with one home
+         ;; Barracks, two gas and no expansion at 2:00 started a CC by 4:00.
+         ;; A remembered Barracks alone cannot confirm a missing Factory.
+         (or (and enemy-is-protoss? (<= 1 home-prod 2))
+             (and enemy-is-terran? (= home-prod 1) has-home-tech? (= home-tech 0)))
          (not nat-empty?) (not proxy-spotted?) (not worker-deficit?)
          (< early-combat 2))) ; pro-data: same early combat threshold as below
   (define missing-tech? (and scouted? one-base-double-gas? has-home-tech? (= home-tech 0)))

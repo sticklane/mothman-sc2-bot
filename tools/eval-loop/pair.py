@@ -90,6 +90,34 @@ def sims(lane, snaps, out):
     save(out / "comparison.json", delta(lane, *results))
 
 
+def attack_recheck(path, prior, identity, remaining):
+    """Retry one regression only if the same game is still in the active pool."""
+    if not prior or not any(
+        k.startswith(("lib/", "builds/", "bots/", "data/", "compiler/"))
+        and prior.get(k) != identity.get(k)
+        for k in prior.keys() | identity.keys()
+    ):
+        return None
+    # compare() omits missing, invalid and mismatched games. Prefer the
+    # largest drop and require the full fixture, including the build, to match.
+    from ladder_worker import reviewed_pairs
+
+    if not all(
+        (path / arm / "summary.json").is_file() for arm in ("baseline", "candidate")
+    ):
+        return None
+    pairs = reviewed_pairs(path, read(path / "comparison.json")).get("pairs", [])
+    fixtures = read(path / "fixtures.json")["matches"]
+    for pair in sorted(pairs, key=lambda p: p["delta"]):
+        if pair["delta"] >= 0:
+            break
+        for row in remaining:
+            key = [row[k] for k in ("bot", "opponent", "map", "random_seed")]
+            if key == pair["fixture"] and row in fixtures:
+                return {"run": path.name, "match": row}
+    return None
+
+
 def attack_rotation(rows, identity, runs, snapshots):
     """Fit changed openings into the next sweep without dropping other games."""
     profiles = [r["cheese_profile"] for r in rows]
@@ -99,6 +127,7 @@ def attack_rotation(rows, identity, runs, snapshots):
     last = {}
     changed = {}
     number = 0
+    latest = None
     for path in sorted(runs.glob("*-attack"), reverse=True):
         if not missing:
             break
@@ -108,16 +137,21 @@ def attack_rotation(rows, identity, runs, snapshots):
             continue
         job = read(path / "job.json")
         number = max(number, job["number"] + 1)
-        prior = None
-        for row in read(path / "fixtures.json")["matches"]:
+        source = snapshots / job["candidate"] / "identity.json"
+        prior = read(source) if source.is_file() else {}
+        if latest is None:
+            latest = (path, prior)
+        # Bonus games must never push a scheduled opening back.
+        fixtures = read(path / "fixtures.json")
+        matches = fixtures["matches"]
+        if fixtures.get("recheck"):
+            matches = matches[:ATTACK_BATCH]
+        for row in matches:
             profile = row.get("cheese_profile")
             if profile not in missing:
                 continue
             missing.remove(profile)
             last[profile] = job["number"]
-            if prior is None:
-                source = snapshots / job["candidate"] / "identity.json"
-                prior = read(source) if source.is_file() else {}
             key = f"builds/cheese/{profile}.rkt"
             if key in prior and key in identity and prior[key] != identity[key]:
                 changed[profile] = path.name
@@ -140,10 +174,12 @@ def attack_rotation(rows, identity, runs, snapshots):
 
     # chunk() uses a persistent job number, even across new candidate plans.
     offset = number * ATTACK_BATCH % len(rows)
-    return ordered[-offset:] + ordered[:-offset], {
-        "next_batch": number,
-        "changed_since": changed,
-    }
+    rotation = {"next_batch": number, "changed_since": changed}
+    if latest:
+        retry = attack_recheck(*latest, identity, ordered[ATTACK_BATCH:])
+        if retry:
+            rotation["recheck"] = retry
+    return ordered[-offset:] + ordered[:-offset], rotation
 
 
 def make_plan(base, candidate, out, n):
@@ -188,10 +224,16 @@ def chunk(rows, n, size=4):
 
 def ladder_manifest(lane, plan, n, candidate):
     """Resolve map compatibility once, before either arm plays a game."""
-    rows = read(plan / (lane + ".json"))["matches"]
+    doc = read(plan / (lane + ".json"))
+    rows = doc["matches"]
     if lane != "screen":
         rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": 3}.get(lane, 4))
     manifest = {"matches": rows}
+    rotation = doc.get("rotation", {})
+    if lane == "attack" and n == rotation.get("next_batch") and "recheck" in rotation:
+        retry = rotation["recheck"]
+        rows.append(retry["match"])
+        manifest["recheck"] = retry["run"]
     if lane not in ("screen", "attack", "external"):
         return manifest
 

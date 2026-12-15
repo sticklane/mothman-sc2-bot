@@ -224,6 +224,85 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(chunk(upcoming, 8, 3), rows[5:8])
             self.assertEqual(chunk(ordered, 7, 3), sweep[:3])
 
+    def test_attack_retry_is_a_bonus_game_once_after_a_gameplay_edit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("pair.HOME", Path(tmp)):
+            root = Path(tmp)
+            run = root / "100-attack"
+            run.mkdir()
+            rows = [
+                {
+                    "cheese_profile": str(i),
+                    "bot": "TC",
+                    "opponent": "opp",
+                    "map": "m",
+                    "random_seed": i,
+                }
+                for i in range(1, 10)
+            ]
+            for arm in ("baseline", "candidate"):
+                (run / arm).mkdir()
+                save(run / arm / "summary.json", {"matches": []})
+            old = {"lib/model.rkt": "a"}
+            new = {"lib/model.rkt": "b"}
+            save(root / "identity.json", old)
+            save(run / "job.json", {"number": 0, "candidate": "."})
+            save(run / "fixtures.json", {"matches": rows[:3]})
+            save(
+                run / "comparison.json",
+                {
+                    "missing_or_invalid": [],
+                    "pairs": [
+                        {"fixture": ["TC", "opp", "m", 1], "delta": 0},
+                        {"fixture": ["TC", "opp", "m", 2], "delta": -1},
+                    ],
+                },
+            )
+            for pool, revision in [
+                (rows, dict(old, **{"tools/report.py": "b"})),
+                ([rows[0], dict(rows[1], opponent="other"), *rows[2:]], new),
+                ([rows[0], dict(rows[1], cheese_profile="other"), *rows[2:]], new),
+            ]:
+                self.assertNotIn(
+                    "recheck", attack_rotation(pool, revision, root, root)[1]
+                )
+            ordered, info = attack_rotation(rows, new, root, root)
+            save(root / "attack.json", {"matches": ordered, "rotation": info})
+            save(root / "policy.json", {})
+            save(root / "details.json", {"policy": digest({})})
+            first = ladder_manifest("attack", root, 1, root)
+            self.assertEqual(first["recheck"], run.name)
+            self.assertEqual(first["matches"], rows[3:6] + [rows[1]])
+            for n in (2, 3, 4):
+                self.assertEqual(
+                    ladder_manifest("attack", root, n, root)["matches"],
+                    chunk(rows, n, 3),
+                )
+            save(
+                run / "candidate/summary.json",
+                {
+                    "matches": [
+                        {
+                            "bot1": "TC",
+                            "bot2": "opp",
+                            "map": "m",
+                            "random_seed": 2,
+                            "raw_result": "Tie",
+                            "wall_timeout_tie": True,
+                        }
+                    ]
+                },
+            )
+            self.assertNotIn("recheck", attack_rotation(rows, new, root, root)[1])
+            # Even when planning anew, a bonus game cannot delay the next sweep.
+            second = root / "101-attack"
+            second.mkdir()
+            save(second / "job.json", {"number": 1, "candidate": "."})
+            save(second / "fixtures.json", first)
+            save(second / "comparison.json", {"pairs": []})
+            following, meta = attack_rotation(rows, new, root, root)
+            self.assertNotIn("recheck", meta)
+            self.assertEqual(chunk(following, 3, 3), rows[:3])
+
     def test_attack_rotation_retains_old_games_when_snapshots_expire(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
