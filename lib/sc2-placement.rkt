@@ -4707,6 +4707,7 @@
          #:map-grids [map-grids #f]
          #:variant-idx [variant-idx 0]
          #:expansion-pads [expansion-pads '()]
+         #:site-ok? [site-ok? #f]
          #:proxy-profile [proxy-profile 'default]
          #:require-east-addon? [require-east-addon? #f])
   (define omx (exact->inexact our-main-x))
@@ -4798,6 +4799,7 @@
        (define key (cons (exact-round cx) (exact-round cy)))
        (when (and (not (set-member? seen-keys key))
                   (in-map-bounds? cx cy)
+                  (or (not site-ok?) (site-ok? cx cy))
                   (pad-clear? cx cy 6.0)
                   (buildable-6x6? cx cy))
          (set-add! seen-keys key)
@@ -4827,6 +4829,7 @@
      (cond
        [(not (null? scored))
         (map (lambda (entry) (cons (car entry) (cadr entry))) scored)]
+       [site-ok? '()]
        [else
         (define fb-f (if (eq? proxy-profile 'close-air) 24.0 30.0))
         (define fb-p (if (eq? proxy-profile 'close-air) 21.0 27.0))
@@ -4850,6 +4853,7 @@
        (define key (cons (exact-round cx) (exact-round cy)))
        (when (and (not (set-member? seen-keys key))
                   (in-map-bounds? cx cy)
+                  (or (not site-ok?) (site-ok? cx cy))
                   (pad-clear? cx cy 9.0)
                   (buildable-6x6? cx cy))
          (set-add! seen-keys key)
@@ -4872,6 +4876,7 @@
      (cond
        [(not (null? scored))
         (map (lambda (entry) (cons (car entry) (cadr entry))) scored)]
+       [site-ok? '()]
        [else
         ;; Playable fallback off-axis point clamped to bounds
         (define fb-x (max min-x (min max-x (snap-3x3-coord (+ emx (* 0.40 vx) (* 26.0 px-pos))))))
@@ -9944,6 +9949,7 @@
 (define (solve-hidden-proxy-site
          placement-grid pathing-grid height-grid
          enemy-main enemy-nat our-main
+         #:site-ok? [site-ok? #f]
          #:proxy-profile [proxy-profile 'hidden-prod]
          #:all-expansions [all-expansions '()]
          #:require-east-addon? [require-east-addon? #f])
@@ -10083,6 +10089,7 @@
            (define p3 (point-to-segment-dist cx cy emx emy omx omy))
            (define perp-d (min p1 p2 p3))
            (when (and (>= perp-d 16.0)
+                      (or (not site-ok?) (site-ok? cx cy))
                       (pad-clear-ok? cx cy)
                       (cluster-ok? cx cy))
              (define rim (dead-air-rim-score cx cy))

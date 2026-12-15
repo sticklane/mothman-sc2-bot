@@ -38,7 +38,7 @@
          "../lib/macro/supply-governor.rkt"
          "../lib/macro/bo-executor.rkt"
          "../lib/macro/worker-and-expand-governor.rkt"
-         (only-in "../lib/macro/proxy-dispatch.rkt" cancel-unplaced-proxies!)
+         (only-in "../lib/macro/proxy-dispatch.rkt" cancel-unplaced-proxies! prepare-proxy-staging!)
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
@@ -48,7 +48,8 @@
                   goal-directive?
                   goal-directive-shadow-prices
                   goal-directive-flow-simplex)
-         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement select-uncamped-expansion-pad)
+         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement select-uncamped-expansion-pad
+                  placement-ground-bfs-dist-grid sc2-ground-bfs-dist-at)
          "../lib/headless-macro-sim.rkt")
 
 ;; Strict RackUnit pass/fail tracker so any failed check exits non-zero.
@@ -67,6 +68,37 @@
                       (raise e))])
      (chk)
      (set! *macro-test-passed* (add1 *macro-test-passed*)))))
+
+;; The obvious off-path sites are flat, but separated by cliffs. A
+;; northern shelf connects to the main through the central corridor.
+(let ()
+  (define home '(80.5 . 30.5))
+  (define (terrain shelf?)
+    (define (open x y)
+      (if (or (<= 76 x 84)
+              (and (<= 95 y 130) (or (<= 36 x 61) (<= 99 x 124)))
+              (and shelf? (<= 32 x 80) (<= 146 y 162)))
+          1 0))
+    (define grids (hasheq 'width 160 'height 200 'pathing-ref open 'placement-ref open
+                          'height-ref (lambda (_x _y) 128)))
+    (hasheq 'map-grids grids 'our-ground-bfs (placement-ground-bfs-dist-grid grids home)))
+  (define (stage! state obs buildings)
+    (prepare-proxy-staging! state 'off-path-mid buildings obs home
+                            '(80.5 . 50.5) '(80.5 . 170.5) '(80.5 . 150.5)))
+  (define open-obs (terrain #t))
+  (define closed-obs (terrain #f))
+  (for ([buildings '((pylon robotics-facility) (barracks factory))])
+    (define state (make-hasheq))
+    (define bfs (hash-ref open-obs 'our-ground-bfs))
+    (stage! state open-obs buildings)
+    (define pt (hash-ref state 'proxy-xy #f))
+    (check-true (and (pair? pt) (<= 146 (cdr pt) 162) (< (car pt) 60)))
+    (check-not-false (and pt (sc2-ground-bfs-dist-at bfs (car pt) (cdr pt))))
+    (check-false (hash-ref state 'proxy-in-base-redirect? #f))
+    (define blocked (make-hasheq))
+    (stage! blocked closed-obs buildings)
+    (check-true (hash-ref blocked 'proxy-in-base-redirect? #f))
+    (check-false (hash-ref blocked 'proxy-xy #f))))
 
 (let ()
   (define walk #(walking-to-reveal nexus expand 17 0 94.5 143.5 400 0 100 16 #f))

@@ -1,7 +1,8 @@
 #lang racket/base
 
 (require "../../builds/schema.rkt"
-         (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates sc2-ground-bfs-dist-at
+         (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates solve-hidden-proxy-site
+                  sc2-ground-bfs-dist-at
                   solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
 (provide prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
@@ -61,14 +62,29 @@
          (hash-set! state 'cannon-wall-spots walls)
          (and (pair? walls) (car (hash-ref (car walls) 'pylon-pts)))]
         [else
-         (for/first ([pt (in-list
-                          (compute-off-path-proxy-candidates
-                           (car home) (cdr home) (car natural) (cdr natural)
-                           (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
-                           #:map-grids grids #:expansion-pads (if (list? pads) pads '())
-                           #:require-east-addon? (and (memq 'barracks buildings) #t)))]
-                     #:when (sc2-ground-bfs-dist-at bfs (car pt) (cdr pt)))
-           pt)]))
+         ;; Check reachability before ranking. A buildable island can
+         ;; otherwise displace every reachable site in the relaxed set.
+         (define (reachable? x y) (sc2-ground-bfs-dist-at bfs x y))
+         (define addon? (and (memq 'barracks buildings) #t))
+         (define expansions (if (list? pads) pads '()))
+         (define candidates
+           (compute-off-path-proxy-candidates
+            (car home) (cdr home) (car natural) (cdr natural)
+            (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
+            #:map-grids grids #:expansion-pads expansions
+            #:require-east-addon? addon? #:site-ok? reachable?))
+         ;; If the sampled offsets miss, search the full production
+         ;; footprint before sending the builder across the map.
+         (or (and (pair? candidates) (car candidates))
+             (let ([site (solve-hidden-proxy-site
+                          grids grids grids enemy enemy-natural home
+                          #:all-expansions expansions #:require-east-addon? addon?
+                          #:site-ok? reachable?)])
+               (and site (hash-ref site 'proxy-pt))))]))
+    (when (and (eq? kind 'off-path-mid) (not pt))
+      ;; No legal forward site. Use the existing home build and release
+      ;; the worker instead of walking toward an unverified midpoint.
+      (hash-set! state 'proxy-in-base-redirect? #t))
     (hash-set! state 'proxy-xy-used-bfs? #t)
     ;; Newly revealed creep can invalidate a wall before the first Pylon.
     ;; Keep the movement target stable for Probes already on their way.
