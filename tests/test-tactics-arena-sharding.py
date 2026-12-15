@@ -55,12 +55,30 @@ class TestTacticsArenaShardingAndStreaming(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         launch = mock.Mock(side_effect=[rejected] * 3 + [played])
         self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
+        self.assertIn("--expected-start", launch.call_args.args[0])
+        launch = mock.Mock(side_effect=[rejected] * 6 + [played])
+        self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
         self.assertEqual(launch.call_args_list[0].args[0][-3:], ["--expected-start", "33.5", "138.5"])
         self.assertEqual(launch.call_args.args[0], ["duel"])
         with self.assertRaises(ValueError):
             self.arena.launch_paired_duel([], [33.5, 138.5], lambda _: {**rejected, **played})
         with self.assertRaises(ValueError):
             self.arena.launch_paired_duel([], None, lambda _: rejected)
+
+    def test_slow_lobbies_and_final_loss_are_never_retried(self):
+        played = {"scenarios": [{"winner": "MicroDummy"}]}
+        reject = {"rejected_start": [142.5, 33.5]}
+        launch = mock.Mock(side_effect=[reject, played])
+        with mock.patch.object(self.arena.time, "monotonic", side_effect=[0, 1, 180]):
+            result = self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(launch.call_args.args[0], ["duel"])
+        self.assertEqual(result["scenarios"][0]["winner"], "MicroDummy")
+        self.assertEqual(result["scenarios"][0]["rejected_starts"], [reject["rejected_start"]])
+        launch = mock.Mock(return_value={**reject, "scenarios": []})
+        with self.assertRaises(ValueError):
+            self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
+        launch.assert_called_once()
 
     def test_shard_completeness_disjointness_and_balance_core_and_all(self) -> None:
         for suite_name, full_specs, shard_counts in (

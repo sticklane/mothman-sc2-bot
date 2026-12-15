@@ -2258,16 +2258,19 @@ def partition_duel_batches(
 def launch_paired_duel(command, expected, launch):
     """Reject only unopened lobbies. The last attempt always plays."""
     rejected = []
-    attempts = 4 if expected is not None else 1
+    # Match the two-spawn ladder budget. Stop filtering slow launches after
+    # three minutes and always play the final draw, even on the wrong side.
+    attempts = 7 if expected is not None else 1
+    deadline = time.monotonic() + 180
     for attempt in range(attempts):
-        checking = attempt + 1 < attempts
+        checking = attempt + 1 < attempts and time.monotonic() < deadline
         extra = ["--expected-start", *map(str, expected)] if checking else []
         report = launch(command + extra)
         if "rejected_start" not in report:
             for row in report.get("scenarios", []):
                 row["rejected_starts"] = rejected
             return report
-        if not checking or report.get("scenarios"):
+        if not checking or set(report) != {"rejected_start"}:
             raise ValueError("A played or unfiltered lobby cannot be discarded")
         rejected.append(report["rejected_start"])
     raise RuntimeError("No final duel")
