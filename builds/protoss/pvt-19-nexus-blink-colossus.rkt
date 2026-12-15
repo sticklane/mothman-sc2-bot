@@ -32,7 +32,7 @@
    [52  forge])
 
   #:energy
-  (#:chrono-targets (blink probe warp-gate-research colossus charge protoss-ground-weapons-1)
+  (#:chrono-targets (blink adept stalker probe warp-gate-research colossus charge protoss-ground-weapons-1)
    #:recall-reserve-under-attack? #t)
 
   #:branches

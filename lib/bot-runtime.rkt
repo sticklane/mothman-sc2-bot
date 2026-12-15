@@ -11607,22 +11607,19 @@
             (define rdy-nx
               (or (findf (lambda (b) (and (bldg-admissible-now? b) (chrono-nexus-ok? b))) ally-bldgs)
                   (findf chrono-nexus-ok? ally-bldgs)))
-            (define hint-syms (hash-ref ab-decs 'chrono-hint-targets '()))
+            (define (chrono-order-symbol b)
+              (define aid (hash-ref b 'order-ability-id #f))
+              (or (hash-ref V2-TRAIN-SYM-BY-ABILITY aid #f)
+                  (hash-ref V2-RESEARCH-SYM-BY-ABILITY aid #f)
+                  (hash-ref b 'order-ability-sym #f)))
             (define chrono-tgt
               (and rdy-nx
-                   (or (findf (lambda (b)
-                                (define bs (hash-ref b 'buffs '()))
-                                (and (bldg-ready? b)
-                                     (> (bldg-order-cnt b) 0) ; physics: >0 active production/research order
-                                     (memq (fast-canonical-structure-sym (unit-type-sym b)) hint-syms)
-                                     (not (and (list? bs) (or (memv 281 bs) (memq 'chrono-boost bs)))))) ; physics: buff 281 Chrono Boost
-                              ally-bldgs)
-                       (findf (lambda (b)
-                                (define bs (hash-ref b 'buffs '()))
-                                (and (bldg-ready? b)
-                                     (> (bldg-order-cnt b) 0) ; physics: >0 active production/research order
-                                     (not (and (list? bs) (or (memv 281 bs) (memq 'chrono-boost bs)))))) ; physics: buff 281 Chrono Boost
-                              ally-bldgs))))
+                   (select-playbook-chrono-target
+                    ally-bldgs (hash-ref ab-decs 'chrono-hint-targets '())
+                    step-fp frame enemy-race (hash-ref rdy-nx 'energy 0.0)
+                    bldg-ready? bldg-order-cnt
+                    (lambda (b) (fast-canonical-structure-sym (unit-type-sym b)))
+                    chrono-order-symbol)))
             (when (and rdy-nx chrono-tgt)
               (define ctx (exact->inexact (hash-ref chrono-tgt 'x base-x)))
               (define cty (exact->inexact (hash-ref chrono-tgt 'y base-y)))

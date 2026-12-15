@@ -66,6 +66,7 @@
          score-protoss-caster-recharge-priority
          evaluate-protoss-nexus-recharge-policy
          select-early-probe-chrono-pairs
+         select-playbook-chrono-target
          score-protoss-chrono-target-policy
          select-protoss-chrono-target-policy
          SC2-LOTV-MAX-LARVA-PER-HATCHERY
@@ -2192,6 +2193,41 @@
             (set-add! claimed-tgts ttag)
             (set! pairs (cons (cons ctag ttag) pairs))))
         (reverse pairs)])]))
+
+;; Build orders name products (Stalker, Blink), while Chrono targets the
+;; structure producing them. Only the front order benefits immediately.
+(define (select-playbook-chrono-target buildings hints fp frame enemy-race energy
+                                       ready? order-count structure-symbol order-symbol)
+  (define-values (best best-rank ranged-boosted?)
+    (for/fold ([best #f] [rank +inf.0] [boosted? #f])
+              ([b (in-list buildings)]
+               #:when (and (ready? b) (positive? (order-count b))))
+      (define product (order-symbol b))
+      (define buffs (hash-ref b 'buffs '()))
+      (cond
+        [(and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))) ; physics: active Chrono Boost
+         (values best rank (or boosted? (memq product '(adept stalker))))]
+        [else
+         (define priority
+           (or (and product (index-of hints product eq?))
+               (index-of hints (structure-symbol b) eq?)
+               +inf.0))
+         (if (or (not best) (< priority rank))
+             (values b priority boosted?)
+             (values best rank boosted?))])))
+  ;; Keep one cast for the first ranged defender while the Core finishes.
+  ;; Stop waiting after one boost duration beyond the last observed opener.
+  (define hold-probe?
+    (and best (eq? (order-symbol best) 'probe)
+         (eq? enemy-race 'Terran) (memq 'adept hints) (memq 'stalker hints)
+         (not ranged-boosted?)
+         (< energy (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY))
+         (<= (SC2-SECONDS->FRAMES 100.0) frame ; pro-data: first Gateway cast in 143 PvT openers, 100.0 to 132.2s
+             (SC2-SECONDS->FRAMES (+ 132.2 20.0))) ; physics: 20s boost duration
+         (positive? (fp-ally-count fp 'gateway))
+         (positive? (fp-ally-total-count fp 'cybernetics-core))
+         (zero? (+ (fp-ally-count fp 'stalker) (fp-ally-count fp 'adept)))))
+  (and (not hold-probe?) best))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Loop 64 A5 (`#1755`, Graph 20): Dynamic Phase & Situation Protoss Chrono Boost Policy
