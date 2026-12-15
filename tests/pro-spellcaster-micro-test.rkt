@@ -854,6 +854,31 @@
                    '(guardian-shield)
                    "Sentry must pop pre-impact GuardianShield at 13.0t (<=13.5t) against long-range Tempest"))
 
+   (test-case "Score only targets within Storm after selecting the cast point"
+     (define ht (mk-unit 'high-templar 60.0 60.0 #:id 89101 #:energy 80.0))
+     (define (coverage offsets use-grid?)
+       (define enemies
+         (for/list ([dy (in-list offsets)] [id (in-naturals 89201)])
+           (mk-unit 'viking-fighter 66.0 (+ 60.0 dy) #:id id #:flying? #t)))
+       (define allies (list ht))
+       (define fp (and use-grid? (build-frame-perception 12000 allies '() enemies '() #:race 'Protoss)))
+       (for/list ([d (in-list (plan-protoss-spellcaster-micro
+                               allies enemies #:perception fp
+                               #:psi-storm-researched? #t #:current-frame 12000))]
+                  #:when (eq? (spell-directive-ability d) 'psi-storm))
+         (for/sum ([dy (in-list offsets)])
+           (if (<= (+ (sqr (- 66.0 (spell-directive-target-x d)))
+                      (sqr (- (+ 60.0 dy) (spell-directive-target-y d))))
+                   (sqr 1.5))
+               1 0))))
+     (for ([grid? '(#f #t)])
+       (check-equal? (coverage '(-1.95 0.0 1.95 4.0 5.0) grid?) '(2))
+       ;; The broader search alone covers two here. Keep the tighter center.
+       (check-equal? (coverage '(-3.0 -1.75 0.0 0.75 3.0) grid?) '(3))
+       (check-equal? (coverage '(-1.4 0.0 1.4) grid?) '(3))
+       (check-equal? (coverage '(-1.2 1.2) grid?) '(2))
+       (check-equal? (coverage '(-1.8 1.8) grid?) '())))
+
    ;; --------------------------------------------------------------------------
    ;; 14. Wave 51 Lane 4 (W51-P1-3): Sentry 75e GS Reserve & <=14t On/Off-Screen
    ;;     GS Cast + High Templar <=10.5t PsiStorm Priority Before Feedback/Retreat

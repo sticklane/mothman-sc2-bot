@@ -6165,7 +6165,12 @@
            (set! ni-cnt (add1 ni-cnt))
            (set! eval-sum (+ eval-sum (storm-unit-resource-value esym)))
            (define pack (aoe-radius-packing-multiplier (unit-collision-radius esym) storm-rad))
-           (set! raw-sc (+ raw-sc (* 35.0 pack) (* 0.08 (protoss-cached-hp e))))])))
+           (define priority
+             (if (memq esym '(marine marauder ghost hydralisk lurker lurker-mp
+                              lurker-burrowed lurker-mp-burrowed baneling zergling))
+                 15.0 ; governor-param: prioritize Bio/Hydra/Lurker opening Storm cluster
+                 0.0))
+           (set! raw-sc (+ raw-sc (* 35.0 pack) priority (* 0.08 (protoss-cached-hp e))))])))
     (cond
       [fp-grid
        (dyn-fp-for-each-within
@@ -6548,110 +6553,96 @@
                                [shift-best-x : Float 0.0]
                                [shift-best-y : Float 0.0]
                                [shift-best-s : Float 0.0])
-                           (let-values ([(ok? sx sy raw-s)
-                                         (best-enemy-cluster
-                                          ux uy storm-scan-rng enemy-units storm-claim-r 0.25
-                                          (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                            (define-values (non-int int-cnt e-val)
-                                              (for/fold ([ni : (Listof Any) '()] [ic : Integer 0] [ev : Float 0.0])
-                                                        ([e (in-list cl)])
-                                                (define esym (uh-type e))
-                                                (if (eq? esym 'interceptor)
-                                                    (values ni (add1 ic) ev)
-                                                    (values (cons e ni) ic (+ ev (storm-unit-resource-value esym))))))
-                                            (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4)))
-                                            (cond
-                                              [(not (or (>= (length non-int) 2) burn-int-ok?))
-                                               0.0]
-                                              [else
-                                               (define-values (acnt aval ahv? asx asy)
-                                                 (storm-ally-ff-stats cx cy ff-rad))
-                                               (define eff-ev (+ e-val (if burn-int-ok? (* 25.0 (->float int-cnt)) 0.0)))
-                                               (define direct-ff-ok?
-                                                 (and (not ahv?)
-                                                      (or (and (<= acnt 1)
-                                                               (<= aval (* 0.50 eff-ev)))
-                                                          (and (>= (length non-int) 3) ; pro-data: >=3 enemy ground cluster overrides <=2 cheap ally FF
-                                                               (<= acnt 2)
-                                                               (<= aval (* 0.35 eff-ev))))))
-                                               (define direct-unclaimed?
-                                                 (and (not (spell-point-claimed? claims 'psi-storm cx cy eff-storm-claim-r current-frame))
-                                                      (not (any-effect-within? effects 'psi-storm cx cy eff-storm-claim-r
-                                                                               (lambda ([_ef : Any]) #t)))))
-                                               (cond
-                                                 [(and direct-ff-ok? direct-unclaimed?)
-                                                  (+ (sum-units-fl
-                                                      non-int
-                                                      (lambda ([e : Any])
-                                                        (define esym (uh-type e))
-                                                        (define pack
-                                                          (aoe-radius-packing-multiplier
-                                                           (unit-collision-radius esym) storm-rad))
-                                                        (define bio-hydra-bonus
-                                                          (if (memq esym '(marine marauder ghost hydralisk
-                                                                           lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                                                           baneling zergling))
-                                                              15.0 ; governor-param: prioritize Bio/Hydra/Lurker opening Storm cluster
-                                                              0.0))
-                                                        (+ (* 35.0 pack)
-                                                           bio-hydra-bonus
-                                                           (* 0.08 (protoss-cached-hp e)))))
-                                                     (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))]
-                                                 [(> acnt 0)
-                                                  ;; Friendly melee/Archons sit inside 1.75t -> try shifting Storm 1.55..2.25t
-                                                  ;; away from friendly centroid onto backline enemy ranged units!
-                                                  (define acx (/ asx (exact->inexact acnt)))
-                                                  (define acy (/ asy (exact->inexact acnt)))
-                                                  (define sdx0 (- cx acx))
-                                                  (define sdy0 (- cy acy))
-                                                  (define sdn0 (flsqrt (+ (* sdx0 sdx0) (* sdy0 sdy0))))
-                                                  (define fdx0 (- cx ux))
-                                                  (define fdy0 (- cy uy))
-                                                  (define fdn0 (max 0.1 (flsqrt (+ (* fdx0 fdx0) (* fdy0 fdy0)))))
-                                                  (define fux0 (/ fdx0 fdn0))
-                                                  (define fuy0 (/ fdy0 fdn0))
-                                                  (define-values (sux suy)
-                                                    (if (> sdn0 0.1)
-                                                        (values (/ sdx0 sdn0) (/ sdy0 sdn0))
-                                                        (values fux0 fuy0)))
-                                                  (for* ([dir : (Pairof Float Float)
-                                                              (list (cons sux suy) (cons fux0 fuy0))]
-                                                         [off : Float (in-list '(1.55 1.85 2.25))]) ; physics: 1.55..2.25t backline Storm shift clears 1.75t melee edge
-                                                    (define sx2 (clamp-coord (+ cx (* off (car dir)))))
-                                                    (define sy2 (clamp-coord (+ cy (* off (cdr dir)))))
-                                                    (when (and (<= (dist2 ux uy sx2 sy2) storm-scan-rng)
-                                                               (not (spell-point-claimed? claims 'psi-storm sx2 sy2 eff-storm-claim-r current-frame))
-                                                               (not (any-effect-within? effects 'psi-storm sx2 sy2 eff-storm-claim-r
-                                                                                        (lambda ([_ef : Any]) #t))))
-                                                      (define-values (ni2 ic2 ev2 sc2)
-                                                        (storm-enemy-point-score sx2 sy2 storm-rad))
-                                                      (define burn2? (and interceptor-burn-mode? (>= ic2 4)))
-                                                      (when (or (>= ni2 2) burn2?)
-                                                        (define-values (ac2 av2 ahv2? _asx2 _asy2)
-                                                          (storm-ally-ff-stats sx2 sy2 ff-rad))
-                                                        (define eff-ev2 (+ ev2 (if burn2? (* 25.0 (->float ic2)) 0.0)))
-                                                        (when (and (not ahv2?)
-                                                                   (or (and (<= ac2 1)
-                                                                            (<= av2 (* 0.50 eff-ev2)))
-                                                                       (and (>= ni2 3)
-                                                                            (<= ac2 2)
-                                                                            (<= av2 (* 0.35 eff-ev2)))))
-                                                          (define tot-sc2 (+ sc2 (if burn2? (* 28.0 (->float ic2)) 0.0)))
-                                                          (when (> tot-sc2 shift-best-s)
-                                                            (set! shift-best-ok? #t)
-                                                            (set! shift-best-x sx2)
-                                                            (set! shift-best-y sy2)
-                                                            (set! shift-best-s tot-sc2))))))
-                                                  0.0]
-                                                 [else 0.0])])))])
-                             (define-values (pick-ok? pick-x pick-y)
-                               (cond
-                                 [(and ok? (or (not shift-best-ok?) (>= raw-s shift-best-s)))
-                                  (values #t sx sy)]
-                                 [shift-best-ok?
-                                  (values #t shift-best-x shift-best-y)]
-                                 [else
-                                  (values #f 0.0 0.0)]))
+                           ;; Search seeds suggest a center. Count targets again after
+                           ;; centering and leading, using the actual damage radius.
+                           (: score-storm (-> Float Float (Listof Any) Float))
+                           (define (score-storm cx cy _seeds)
+                             (define-values (non-int int-cnt e-val direct-score)
+                               (storm-enemy-point-score cx cy storm-rad))
+                             (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4)))
+                             (cond
+                               [(not (or (>= non-int 2) burn-int-ok?))
+                                0.0]
+                               [else
+                                (define-values (acnt aval ahv? asx asy)
+                                  (storm-ally-ff-stats cx cy ff-rad))
+                                (define eff-ev (+ e-val (if burn-int-ok? (* 25.0 (->float int-cnt)) 0.0)))
+                                (define direct-ff-ok?
+                                  (and (not ahv?)
+                                       (or (and (<= acnt 1)
+                                                (<= aval (* 0.50 eff-ev)))
+                                           (and (>= non-int 3) ; pro-data: >=3 enemy ground cluster overrides <=2 cheap ally FF
+                                                (<= acnt 2)
+                                                (<= aval (* 0.35 eff-ev))))))
+                                (define direct-unclaimed?
+                                  (and (not (spell-point-claimed? claims 'psi-storm cx cy eff-storm-claim-r current-frame))
+                                       (not (any-effect-within? effects 'psi-storm cx cy eff-storm-claim-r
+                                                                (lambda ([_ef : Any]) #t)))))
+                                (cond
+                                  [(and direct-ff-ok? direct-unclaimed?)
+                                   (+ direct-score
+                                      (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))]
+                                  [(> acnt 0)
+                                   ;; Friendly melee/Archons sit inside 1.75t -> try shifting Storm 1.55..2.25t
+                                   ;; away from friendly centroid onto backline enemy ranged units!
+                                   (define acx (/ asx (exact->inexact acnt)))
+                                   (define acy (/ asy (exact->inexact acnt)))
+                                   (define sdx0 (- cx acx))
+                                   (define sdy0 (- cy acy))
+                                   (define sdn0 (flsqrt (+ (* sdx0 sdx0) (* sdy0 sdy0))))
+                                   (define fdx0 (- cx ux))
+                                   (define fdy0 (- cy uy))
+                                   (define fdn0 (max 0.1 (flsqrt (+ (* fdx0 fdx0) (* fdy0 fdy0)))))
+                                   (define fux0 (/ fdx0 fdn0))
+                                   (define fuy0 (/ fdy0 fdn0))
+                                   (define-values (sux suy)
+                                     (if (> sdn0 0.1)
+                                         (values (/ sdx0 sdn0) (/ sdy0 sdn0))
+                                         (values fux0 fuy0)))
+                                   (for* ([dir : (Pairof Float Float)
+                                               (list (cons sux suy) (cons fux0 fuy0))]
+                                          [off : Float (in-list '(1.55 1.85 2.25))]) ; physics: 1.55..2.25t backline Storm shift clears 1.75t melee edge
+                                     (define sx2 (clamp-coord (+ cx (* off (car dir)))))
+                                     (define sy2 (clamp-coord (+ cy (* off (cdr dir)))))
+                                     (when (and (<= (dist2 ux uy sx2 sy2) storm-scan-rng)
+                                                (not (spell-point-claimed? claims 'psi-storm sx2 sy2 eff-storm-claim-r current-frame))
+                                                (not (any-effect-within? effects 'psi-storm sx2 sy2 eff-storm-claim-r
+                                                                         (lambda ([_ef : Any]) #t))))
+                                       (define-values (ni2 ic2 ev2 sc2)
+                                         (storm-enemy-point-score sx2 sy2 storm-rad))
+                                       (define burn2? (and interceptor-burn-mode? (>= ic2 4)))
+                                       (when (or (>= ni2 2) burn2?)
+                                         (define-values (ac2 av2 ahv2? _asx2 _asy2)
+                                           (storm-ally-ff-stats sx2 sy2 ff-rad))
+                                         (define eff-ev2 (+ ev2 (if burn2? (* 25.0 (->float ic2)) 0.0)))
+                                         (when (and (not ahv2?)
+                                                    (or (and (<= ac2 1)
+                                                             (<= av2 (* 0.50 eff-ev2)))
+                                                        (and (>= ni2 3)
+                                                             (<= ac2 2)
+                                                             (<= av2 (* 0.35 eff-ev2)))))
+                                           (define tot-sc2 (+ sc2 (if burn2? (* 28.0 (->float ic2)) 0.0)))
+                                           (when (> tot-sc2 shift-best-s)
+                                             (set! shift-best-ok? #t)
+                                             (set! shift-best-x sx2)
+                                             (set! shift-best-y sy2)
+                                             (set! shift-best-s tot-sc2))))))
+                                   0.0]
+                                  [else 0.0])]))
+                           ;; Keep centers from the original search neighborhood and
+                           ;; consider pairs up to one full diameter apart as well.
+                           (define-values (tight? tx ty tight-score)
+                             (best-enemy-cluster ux uy storm-scan-rng enemy-units
+                                                 storm-claim-r 0.25 score-storm))
+                           (define-values (wide? wx wy wide-score)
+                             (best-enemy-cluster ux uy storm-scan-rng enemy-units
+                                                 (* 2.0 storm-rad) 0.25 score-storm))
+                           (let-values ([(pick-ok? pick-x pick-y)
+                                         (cond
+                                           [(and shift-best-ok? (> shift-best-s (max tight-score wide-score)))
+                                            (values #t shift-best-x shift-best-y)]
+                                           [(and wide? (> wide-score tight-score)) (values #t wx wy)]
+                                           [else (values tight? tx ty)])])
                              (and pick-ok?
                                   (spell-claim-point?! claims 'psi-storm pick-x pick-y eff-storm-claim-r current-frame PSI-STORM-CLAIM-TTL)
                                   (begin
