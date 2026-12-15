@@ -8,6 +8,7 @@
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
+                #:other-front? [other-front? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
@@ -29,20 +30,30 @@
             'hp (- hp (max 0 (- loss shield))) 'max-hp hp
             'shield (max 0 (- shield loss)) 'max-shield shield
             'order-ability-id 3666)))
-  (define enemies
+  (define pack
     (for/list ([i (in-range count)])
-      (define enemy-hp (if (eq? enemy 'reaper) 60 35))
+      (define enemy-hp (case enemy [(reaper) 60] [(zealot) 100] [else 35]))
+      (define enemy-shield (if (eq? enemy 'zealot) 50 0))
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
+            'shield enemy-shield 'max-shield enemy-shield
             'cloak cloak 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
-  (define allies (append workers army))
-  (when runtime? (check-wire workers bases enemies now race enemy army))
+  ;; Mirror the mineral line at the far base. Only the first base is on camera.
+  (define (mirror u)
+    (hash-set* u 'id (+ 1000 (hash-ref u 'id)) 'x (- 108.0 (hash-ref u 'x))))
+  (define enemies (if other-front? (append pack (map mirror pack)) pack))
+  (define miners (if other-front? (append workers (map mirror workers)) workers))
+  (define allies (append miners army))
+  (when runtime? (check-wire miners bases enemies now race enemy army other-front?))
   (define fp (build-frame-perception now allies bases enemies '() #:race race))
   (define result
     (step-mineral-line-defense!
      #:frame now #:race race #:enemy-race 'Unknown #:base-x 40.0 #:base-y 40.0
      #:perception fp #:l2s scratch #:cold-init-or-rewind? #f #:synth-snapshot-jump? #f
-     #:dead-tags (seteqv) #:ally-dmg-frame-ht (if hit? (hasheqv 100 (- now age)) (hasheqv))
-     #:workers workers #:workers-by-id (frame-perception-ally-by-tag fp)
+     #:dead-tags (seteqv) #:ally-dmg-frame-ht
+     (cond [(not hit?) (hasheqv)]
+           [other-front? (hasheqv 100 (- now age) 1100 (- now age))]
+           [else (hasheqv 100 (- now age))])
+     #:workers miners #:workers-by-id (frame-perception-ally-by-tag fp)
      #:non-tumor-ally-bldgs bases #:ally-units allies #:enemy-units enemies #:enemy-bldgs '()
      #:step-mps (list (hash 'id 400 'x 34.0 'y 40.0 'minerals 1500))
      #:claimed-builders (seteqv) #:leased-def-set (if leased? (seteqv 100) (seteqv))
@@ -63,33 +74,56 @@
 
 ;; Exercise the actual attention scheduler and emitted action, including the
 ;; health delta between consecutive observations. No simulated worker deaths.
-(define (check-wire workers bases enemies now race enemy support)
+(define (check-wire workers bases enemies now race enemy support other-front?)
   (define rt (make-live-bot-runtime #:race race))
   (define reaper? (eq? enemy 'reaper))
   (define air? (eq? enemy 'banshee))
+  (define guards
+    (cond [(or reaper? air? (eq? enemy 'marine)) '()]
+          [(and other-front? (eq? race 'Terran)) '(marauder marauder marauder)]
+          [(and other-front? (eq? race 'Zerg)) '(roach roach roach)]
+          [else '(stalker stalker adept)]))
   (define army
     (if (pair? support)
         support
-        (for/list ([t (if (or reaper? air? (eq? enemy 'marine)) '() '(stalker stalker adept))] [i (in-naturals)])
+        (for/list ([t (in-list guards)] [i (in-naturals)])
+          (define hp (case t [(marauder) 125] [(roach) 145] [(adept) 70] [else 80]))
+          (define shield (case t [(stalker) 80] [(adept) 70] [else 0]))
           (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
-                'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
+                'hp hp 'max-hp hp 'shield shield 'max-shield shield))))
   (define minerals
     (for/list ([i (in-range 8)])
       (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
             'minerals 1500 'mineral-contents 1500)))
   (define healthy
-    (cons (hash-set* (car workers) 'hp (hash-ref (car workers) 'max-hp)
-                     'shield (hash-ref (car workers) 'max-shield)) (cdr workers)))
+    (for/list ([w workers])
+      (hash-set* w 'hp (hash-ref w 'max-hp) 'shield (hash-ref w 'max-shield))))
+  (define patches
+    (if other-front?
+        (append minerals (for/list ([m minerals]) (hash-set* m 'id (+ 1000 (hash-ref m 'id)) 'x 74.0)))
+        minerals))
   (define sent? #f)
+  (define sent-far? #f)
   (for ([f (in-range (- now 48) (+ now 20) 4)])
     (define obs
-      (hash 'frame f 'race race 'enemy-race (if (or reaper? air? (eq? enemy 'marine)) 'Terran 'Zerg)
+      (hash 'frame f 'race race 'enemy-race (cond [(or reaper? air? (eq? enemy 'marine)) 'Terran]
+                                                 [(eq? enemy 'zealot) 'Protoss] [else 'Zerg])
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
-            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if (null? army) 12 18) 'supply-cap 23
-            'mineral-patches minerals 'ally-buildings bases
+            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
+            'supply-used (cond [other-front? 30] [(null? army) 12] [else 18]) 'supply-cap (if other-front? 40 23)
+            'mineral-patches patches 'ally-buildings bases
             'ally-units (append (if (< f now) healthy workers) army)
             'enemy-units (if (< f (if (pair? support) (- now 4) now)) '() enemies)))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+    (when other-front?
+      (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+             #:when (and (>= f now) (= (fairplay-unit-cmd-ability-id cmd) 16))
+             [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+             #:when (or (<= 100 tag 111) (<= 1100 tag 1111)))
+        (check-not-false (memv tag '(100 1100)) "Healthy miners must stay on both lines")
+        (when (= tag 1100)
+          (check-true (> (fairplay-unit-cmd-target-x cmd) 73.0))
+          (set! sent-far? #t))))
     (when (and (memq enemy '(reaper marine roach)) (>= f (- now 4)))
       (when (and reaper? (pair? support) (= f (- now 4)))
         (check-not-false
@@ -117,7 +151,8 @@
          (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
          (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))])
       (set! sent? #t)))
-  (check-true sent? (format "~a needs an emitted move before the next volley" race)))
+  (check-true sent? (format "~a needs an emitted move before the next volley" race))
+  (when other-front? (check-true sent-far? "The camera must reach the second mineral line")))
 
 ;; Mirror the same incoming wave across the Nexus. Inspect what survives
 ;; the camera, order ledger and action budget, including the initial pull.
@@ -325,9 +360,26 @@
    (test-case "Early contact uses the same evacuation test as a late runby"
      (define late (moved (breach #:second? #t #:frame 8000)))
      (check-equal? (length late) 12)
-     (check-equal? (moved (breach #:second? #t)) late)
-     (for ([n '(1 3 5)])
-       (check-equal? (moved (breach #:second? #t #:count n)) '())))
+     (check-equal? (moved (breach #:second? #t)) late))
+   (test-case "A small melee raid moves only the injured miner in reach"
+     (for* ([n '(1 3 5)] [worker '(probe drone scv)])
+       (check-equal? (moved (breach #:second? #t #:worker worker #:damage 5 #:count n)) '(100)))
+     (check-equal? (moved (breach #:second? #t #:count 1 #:distance 1.4)) '(100))
+     (for ([r (list (breach #:second? #t #:count 1 #:damage 0)
+                    (breach #:second? #t #:count 1 #:hit-age 60)
+                    (breach #:second? #t #:count 1 #:distance 2.0)
+                    (breach #:second? #t #:count 1 #:leased? #t)
+                    (breach #:second? #t #:count 1 #:illusion? #t))])
+       (check-equal? (moved r) '())))
+   (test-case "When neither base is safe, protect wounded miners at both"
+     (for* ([worker '(probe drone scv)] [now '(2688 8000)] [enemy '(zergling zealot)])
+       (define r (breach #:worker worker #:enemy enemy #:frame now #:second? #t #:other-front? #t
+                         #:runtime? (= now 8000)))
+       (check-equal? (moved r) '(100))
+       (check-equal? (sort (set->list (mineral-line-defense-result-active-evac-wset r)) <) '(100 1100))
+       (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids r)))
+       (define order (car (mineral-line-defense-result-intents r)))
+       (check-true (< (mld-intent-spec-target-x order) 35.0))))
    (test-case "No breach on a feint, a distant pack, an illusion or a leased fighter"
      (for ([r (in-list (list (breach #:hit? #f) (breach #:distance 6.0)
                              (breach #:illusion? #t) (breach #:leased? #t)

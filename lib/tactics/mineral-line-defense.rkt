@@ -812,6 +812,7 @@
                     widow-mine widow-mine-burrowed
                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
      (define (melee-raider? sym) (memq sym '(zergling zealot)))
+     (define melee-contact-radius 1.5) ; physics: touching radii plus melee reach and movement between observations
      (define (univ-hostile-raider? e esym)
        (and (hash? e)
             (not (rec-hallucination? e))
@@ -925,10 +926,10 @@
        (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
            (SC2-SECONDS->FRAMES 2.14))) ; physics: existing damage history spans 48 loops
 
-     ;; A single Reaper volley leaves 32/40 Probe or Drone HP and 37/45 SCV HP.
-     ;; A recent hit plus a real ranged attacker in reach allows an individual
-     ;; pull while the ground raid window is still closed.
-     (define (ranged-threat-to w)
+     ;; When there is no safe second line, a miner can still take a
+     ;; local step away from a melee attacker in contact. Keep the
+     ;; single-base melee surround and its wound threshold intact.
+     (define (threat-in-reach w)
        (define wx (hash-ref w 'x))
        (define wy (hash-ref w 'y))
        (define wr (unit-collision-radius (canon-unit-sym w)))
@@ -945,15 +946,17 @@
                (sc2-unit-can-attack-ground? sym)
                (let* ([stats (sc2-unit-combat-stats sym)]
                       [reach (hash-ref stats 'ground-range 0.0)])
-                 (and (> reach 1.0) ; physics: exclude melee contact
-                      (> (hash-ref stats 'ground-dps 0.0) 0.0)
-                      (<= (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))
-                          (+ reach wr (unit-collision-radius sym)))))))))
+                 (and (> (hash-ref stats 'ground-dps 0.0) 0.0)
+                      (let ([d (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))])
+                        (if (> reach 1.0) ; physics: ranged fire
+                            (<= d (+ reach wr (unit-collision-radius sym)))
+                            (and (not one-base-wounded-only-evac?) (melee-raider? sym)
+                                 (<= d melee-contact-radius))))))))))
 
      (define (exposed-miners miners)
        (for/hasheqv ([w (in-list miners)]
                      #:when (and (recently-hit? w) (< (rec-total-hp-sh w) (rec-max-hp-sh w)))
-                     #:do [(define attacker (ranged-threat-to w))]
+                     #:do [(define attacker (threat-in-reach w))]
                      #:when attacker)
          (values (hash-ref w 'id) (fp-entry-unit attacker))))
 
@@ -1224,7 +1227,7 @@
                 (for/or ([w (in-list local-ws)] #:when (recently-hit? w))
                   (fp-grid-ormap-within
                    raid-enemy-grid (hash-ref w 'x) (hash-ref w 'y)
-                   1.5 ; physics: touching unit radii plus melee reach and movement between observations
+                   melee-contact-radius
                    (lambda (ee _d2)
                      (define e (fp-entry-unit ee))
                      (define sym (canon-unit-sym e))
@@ -1551,8 +1554,8 @@
             (when (and (not one-base-wounded-only-evac?)
                        (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])
-         ;; A favorable local army comparison does not protect a miner
-         ;; already taking ranged fire. Leave the rest of the line working.
+         ;; A favorable army comparison or a second raid can rule out
+         ;; full evacuation even when a miner is already taking damage.
          (when (and local-worker-dmg-48f? (not nuke-near-th?)
                     (not one-base-wounded-only-evac?)
                     (not (hash-has-key? raid-evac-state-ht tid))
