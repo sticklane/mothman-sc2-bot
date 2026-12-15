@@ -1399,8 +1399,8 @@
     (max (owm-inferred-proxy-rush-floor owm)
          (owm-control-signals-inferred-proxy-rush-floor sig)
          (if sum (opponent-world-summary-rush-posterior-floor sum) 0.0)))
-  (define e-rax-we (+ (enemy-bldg-cnt-we 'barracks) (enemy-bldg-cnt-we 'barracks-flying)))
-  (define e-rax-tl-we (+ (enemy-bldg-cnt-we 'barracks-techlab) (enemy-bldg-cnt-we 'barracks-tech-lab)))
+  (define e-rax-we (owm-or-fp-enemy-count owm fp 'barracks))
+  (define e-rax-tl-we (owm-or-fp-enemy-count owm fp 'barracks-techlab))
   (define e-rax-rx-we (enemy-bldg-cnt-we 'barracks-reactor))
   (define e-reaper-we (enemy-unit-cnt 'reaper))
   (define e-marauder-we (enemy-unit-cnt 'marauder))
@@ -1467,8 +1467,7 @@
              (let ([ts (frame-perception-threat-summary fp)])
                (and ts (threat-summary-worker-rush? ts))))))
   (define early-enemy-prim-prod-obs
-    (+ (enemy-bldg-cnt-we 'barracks)
-       (enemy-bldg-cnt-we 'barracks-flying)
+    (+ e-rax-we
        (enemy-bldg-cnt-we 'gateway)
        (enemy-bldg-cnt-we 'warp-gate)))
   (define confirmed-1base-high-prod?
@@ -1626,8 +1625,7 @@
              (>= enemy-upg-score 2) ; pro-data: >= +2 enemy combat upgrades marks midgame power spike
              (>= enemy-t23-splash-val WE-TIMING-SPLASH-MIN-VAL))))
   (define enemy-explicit-prim-prod
-    (+ (enemy-bldg-cnt-we 'barracks)
-       (enemy-bldg-cnt-we 'barracks-flying)
+    (+ e-rax-we
        (enemy-bldg-cnt-we 'gateway)
        (enemy-bldg-cnt-we 'warp-gate)))
   (define enemy-owm-prod-cnt

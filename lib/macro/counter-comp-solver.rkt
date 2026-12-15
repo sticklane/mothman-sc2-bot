@@ -3959,7 +3959,8 @@
              (> (count-equivalent-structures eff-bldgs-sc 'infestation-pit) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'lair) 0))) ; physics: W59-P0-2C higher anti-Tank tech unlocked (preserves Hatch-tech early Roach defense)
        (define e-rax-cnt-sc
-         (+ (eb-cnt-sc 'barracks) (eb-cnt-sc 'barracks-flying)))
+         (max (owm-or-fp-enemy-count owm-sc-all fp-sc-all 'barracks)
+              (eb-cnt-sc 'barracks) (eb-cnt-sc 'barracks-flying)))
        (define zvt-multi-rax-bio-sc?
          (zvt-multi-rax-bio-pressure? race enemy-race-sc e-rax-cnt-sc
                                       e-marine-cnt-sc (ht-fl enemy-dist 'marauder 0.0)
@@ -6749,8 +6750,8 @@
             (protoss-early-reaper-rush-active?
              race (macro-step-input-frame input) units
              (max (det-ecnt 'reaper) (owm-recent-unit-peak-count owm-det 'reaper))
-             (+ (det-ebcnt 'barracks) (det-ebcnt 'barracks-flying))
-             (+ (det-ebcnt 'barracks-techlab) (det-ebcnt 'barracks-tech-lab))
+             (owm-or-fp-enemy-count owm-det fp 'barracks)
+             (owm-or-fp-enemy-count owm-det fp 'barracks-techlab)
              (det-ebcnt 'barracks-reactor)
              (det-ecnt 'marauder))))
      (define ally-combat-sup-det (max 0.0 (- sup-used (exact->inexact workers-det))))
@@ -7888,13 +7889,7 @@
     (if (eq? race 'Protoss)
         (* 2.0 (exact->inexact (count-equivalent-units units 'phoenix))) ; sc2-constant: 2.0 supply per Phoenix
         0.0))
-  (define e-rax-cnt-pre
-    (let ([eb-pre (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
-          [fp-pre (if (and (frame-perception? fp) (hash? (frame-perception-enemy-counts fp)))
-                      (frame-perception-enemy-counts fp)
-                      (hasheq))])
-      (+ (max (ht-int eb-pre 'barracks 0) (ht-int fp-pre 'barracks 0))
-         (max (ht-int eb-pre 'barracks-flying 0) (ht-int fp-pre 'barracks-flying 0)))))
+  (define e-rax-cnt-pre (owm-or-fp-enemy-count owm fp 'barracks))
   (define ally-army-sup-pre
     (max 0.0 (- (exact->inexact (macro-step-input-supply-used input))
                 (exact->inexact workers)

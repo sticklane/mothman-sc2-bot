@@ -800,16 +800,8 @@
             (values (if arm-gnd? (+ agv uval) agv) (+ tcv uval))))))
   (define enemy-armored-gnd-share
     (if (> en-tot-combat-val 0.0) (/ en-armored-gnd-val en-tot-combat-val) 0.0))
-  (define en-rax-cnt
-    (+ (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks 0) 0)
-            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks) 0))
-       (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks-flying 0) 0)
-            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks-flying) 0))))
-  (define en-rax-tl-cnt
-    (+ (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks-techlab 0) 0)
-            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks-techlab) 0))
-       (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks-tech-lab 0) 0)
-            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks-tech-lab) 0))))
+  (define en-rax-cnt (owm-or-fp-enemy-count owm-in fp-in 'barracks))
+  (define en-rax-tl-cnt (owm-or-fp-enemy-count owm-in fp-in 'barracks-techlab))
   (define en-rax-rx-cnt
     (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks-reactor 0) 0)
          (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks-reactor) 0)))
@@ -1763,14 +1755,11 @@
      (define urgent-hydra? enemy-air-threat?)
      (define en-cal-zp (owm-calibrated-unit-counts owm))
      (define en-kn-u-zp (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
-     (define en-kn-b-zp (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
      (define (en-u-zp s)
        (max (ht-fl en-cal-zp s 0.0)
             (exact->inexact (ht-int en-kn-u-zp s 0))
             (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
-     (define en-rax-zp
-       (+ (max (ht-int en-kn-b-zp 'barracks 0) (if (frame-perception? fp) (fp-enemy-count fp 'barracks) 0))
-          (max (ht-int en-kn-b-zp 'barracks-flying 0) (if (frame-perception? fp) (fp-enemy-count fp 'barracks-flying) 0))))
+     (define en-rax-zp (owm-or-fp-enemy-count owm fp 'barracks))
      (define zvt-bio-lurker-exempt?
        (zvt-multi-rax-bio-pressure?
         race (macro-step-input-enemy-race input)
@@ -2318,8 +2307,8 @@
     (max (en-u-inf-cnt 'reaper)
          (owm-recent-unit-peak-count owm 'reaper)))
   (define en-marauder-cnt-inf (en-u-inf-cnt 'marauder))
-  (define en-rax-cnt-inf (+ (en-b-inf-cnt 'barracks) (en-b-inf-cnt 'barracks-flying)))
-  (define en-rax-tl-cnt-inf (+ (en-b-inf-cnt 'barracks-techlab) (en-b-inf-cnt 'barracks-tech-lab)))
+  (define en-rax-cnt-inf (owm-or-fp-enemy-count owm fp 'barracks))
+  (define en-rax-tl-cnt-inf (owm-or-fp-enemy-count owm fp 'barracks-techlab))
   (define en-rax-rx-cnt-inf (en-b-inf-cnt 'barracks-reactor))
   (define terran-reaper-rush-inf?
     (and (not (eq? posture 'cheese-commit))

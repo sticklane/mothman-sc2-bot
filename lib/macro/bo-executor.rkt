@@ -2258,8 +2258,8 @@
     (max (bo-ecnt 'reaper)
          (owm-recent-unit-peak-count owm 'reaper)))
   (define e-marauder-bo (bo-ecnt 'marauder))
-  (define e-rax-bo (+ (bo-ebcnt 'barracks) (bo-ebcnt 'barracks-flying)))
-  (define e-rax-tl-bo (+ (bo-ebcnt 'barracks-techlab) (bo-ebcnt 'barracks-tech-lab)))
+  (define e-rax-bo (owm-or-fp-enemy-count owm fp 'barracks))
+  (define e-rax-tl-bo (owm-or-fp-enemy-count owm fp 'barracks-techlab))
   (define e-rax-rx-bo (bo-ebcnt 'barracks-reactor))
   (define enemy-confirmed-air-bo?
     (or (> (+ (bo-ecnt 'banshee) (bo-ecnt 'oracle) (bo-ecnt 'void-ray) (bo-ecnt 'phoenix)
@@ -3002,26 +3002,48 @@
                           (tech-node-slot-duration-sec dnode-hb) 1 main-xy-hb 'home-ramp-wall-depot))
         (unless (ledger-try-commit! ledger dreq-hb)
           (ledger-reserve! ledger dreq-hb)))))
-  ;; A direct handoff skips the followup build's inject Queen. Once the
-  ;; natural is started, save for her before discretionary tech and Drones.
-  ;; Leave replacements and subsequent Queens to normal macro scaling.
+  ;; Multi-Reaper openings call for a Queen on each mineral line, then
+  ;; a third when the wave is confirmed. A single scout is insufficient.
   (when (and (eq? race 'Zerg)
-             cheese-followup-active? eff-handoff?
-             (not real-home-threat?)
-             (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
              (>= (bo-eval-world-total-bases world) 2) ; physics: natural started
              (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'spawning-pool) 0)
-             (> (ledger-open-slot-count ledger 'townhall-any) 0)
-             (zero? (ht-int (bo-eval-world-produced-units (world-with-ledger-commits world ledger)) 'queen)))
+             (> (ledger-open-slot-count ledger 'townhall-any) 0))
+    (define reaper-defense?
+      (and (<= frame BO-EARLY-RUSH-UNIT-MAX-FR)
+           (not (bo-scout-signals-enemy-worker-rush? scouts))
+           (or (>= e-reaper-bo 2) ; pro-data: multi-Reaper rush
+               (and (>= e-rax-bo 2) ; pro-data: second Barracks supports continued Reaper production
+                    (zero? (+ e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
+                    (or (positive? e-reaper-bo)
+                        (and sum (= conf-eb-grad 1)
+                             (>= (opponent-world-summary-confirmed-geysers sum) 2))))))) ; physics: both main gases
+    (define w (world-with-ledger-commits world ledger))
+    (define needed
+      (cond
+        [reaper-defense?
+         ;; In 32 of 36 pro ZvT openings facing 3+ early Reapers, two Queens
+         ;; finished by 2:45. The same number had three by 3:35.
+         (- (if (>= e-reaper-bo 3) 3 2) ; pro-data: two-base defense and reinforcement
+            (ht-int (bo-eval-world-live-units w) 'queen))]
+        ;; A safe direct handoff can skip the followup build's first inject Queen.
+        [(and cheese-followup-active? eff-handoff?
+              (not real-home-threat?)
+              (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
+              (zero? (ht-int (bo-eval-world-produced-units w) 'queen))) 1]
+        [else 0]))
     (define queen (lookup-sc2-tech-node 'queen))
-    (when (>= (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost queen))
+    (for/and ([i (in-range needed)]
+              #:break (or (zero? (ledger-open-slot-count ledger 'townhall-any))
+                          (< (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost queen))))
       (define req
-        (ledger-request 'queen 'bo 'T1-core 'train
+        (ledger-request 'queen 'bo (if reaper-defense? 'T0-survival 'T1-core) 'train
                         (sc2-tech-node-min-cost queen) (sc2-tech-node-gas-cost queen)
                         (sc2-tech-node-supply-cost queen) 'townhall-any
-                        (tech-node-slot-duration-sec queen) 1 #f 'post-bailout-inject))
-      (unless (ledger-try-commit! ledger req)
-        (ledger-reserve! ledger req))))
+                        (tech-node-slot-duration-sec queen) 1 #f
+                        (if reaper-defense? 'reaper-defense-queen 'post-bailout-inject)))
+      ;; Reserve only the next affordable Queen, then reconsider on the next frame.
+      (or (ledger-try-commit! ledger req)
+          (begin (ledger-reserve! ledger req) #f))))
   ;; W62-P0-1B (#5187913/#5187911): Post-bailout Terran 1-1-1 Factory recovery (<=3:10):
   ;; once Natural CC is started (`total-bases >= 2`) after cheese bailout, prioritize 1st Refinery
   ;; then 1st Factory at `'main` so Factory never stalls to 3:52..3:59 behind extra Barracks/Depots.

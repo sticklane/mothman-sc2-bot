@@ -26,6 +26,7 @@
          "../builds/schema.rkt"
          "../builds/registry.rkt"
          (only-in "../builds/evaluator.rkt" bo-step-satisfied?)
+         (only-in "../lib/sc2-game-constants.rkt" SC2-SECONDS->FRAMES)
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/engine.rkt"
@@ -35,6 +36,7 @@
          "../lib/macro/bo-executor.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/tactics-engine.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/bot-runtime.rkt")
 
@@ -126,6 +128,91 @@
                    (recover 150 #:bases 2 #:stalkers 6))])
     (check-true (gate? out)))
   (check-true (orders-have-sym? (recover 150 #:cap 39) 'pylon)))
+
+(test-case "Both Hatcheries receive Queen orders against a Reaper wave"
+  (define rt (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t
+                                    #:cheese-profile 'zvt-26d-roach-ravager-bust))
+  (define trained '())
+  (define cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
+  (for ([f (in-range 3584 3720 4)])
+    (define buildings
+      (list* (mk-fp-unit 3 'spawning-pool 32.0 38.0)
+             (mk-fp-unit 4 'extractor 37.0 32.0)
+             (for/list ([id '(1 2)] [x '(32.0 58.0)])
+               (define hatch (mk-fp-unit id 'hatchery x 32.0))
+               (if (member id trained)
+                   (hash-set* hatch 'order-count 1 'order-ability-id 1632)
+                   hatch))))
+    (define result
+      (step-live-bot-runtime!
+       rt (hasheq 'frame f 'race 'Zerg 'enemy-race 'Terran
+                  'minerals (* cost (- 2 (length trained))) 'gas 112
+                  'supply-used (+ 21 (* 2 (length trained))) 'supply-cap 36
+                  'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+                  'enemy-x 120.0 'enemy-y 120.0
+                  'ally-buildings buildings
+                  'ally-units (for/list ([i (in-range 19)]) (mk-fp-unit (+ 10 i) 'drone 32.0 35.0))
+                  'enemy-buildings '()
+                  'enemy-units (for/list ([i (in-range 3)]) (mk-fp-unit (+ 100 i) 'reaper 34.0 37.0)))))
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))]
+          #:when (= 1632 (fairplay-unit-cmd-ability-id cmd)))
+      (set! trained (append (fairplay-unit-cmd-unit-tags cmd) trained))))
+  (check-equal? (sort trained <) '(1 2))
+  (check-equal? (hash-ref (macro-engine-state-prev-unit-counts (rt-macro-engine-state rt)) 'queen 0) 2))
+
+(test-case "Zerg covers both mineral lines against early Reapers"
+  (define (defend bank #:seconds [seconds 162] #:reapers [reapers 3] #:rax [rax 2]
+                  #:queens [queens 1] #:slots [slots 1] #:cap [cap 36] #:pool [pool 1]
+                  #:bases [bases 2] #:cheese? [cheese? #t])
+    (define f (SC2-SECONDS->FRAMES seconds))
+    (define ready (hasheq 'hatchery bases 'spawning-pool pool 'extractor 1))
+    (define fp
+      (build-frame-perception
+       f (for/list ([i (in-range 19)]) (mk-fp-unit (+ 10 i) 'drone 32.0 35.0))
+       (for/list ([i (in-range bases)]) (mk-fp-unit (+ i 1) 'hatchery (+ 32.0 (* i 26.0)) 32.0))
+       (for/list ([i (in-range reapers)]) (mk-fp-unit (+ 100 i) 'reaper 34.0 37.0))
+       (for/list ([i (in-range rax)]) (mk-fp-unit (+ 200 i) 'barracks 120.0 120.0))
+       #:race 'Zerg #:minerals bank #:vespene 120 #:supply-used 25 #:supply-cap cap))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-bo-step-input
+      #:frame f #:race 'Zerg #:enemy-race 'Terran #:minerals bank #:gas 120
+      #:supply-used 25 #:supply-cap cap #:larva 3 #:mineral-harvesters 16
+      #:ready-bldgs ready #:total-bldgs ready
+      #:open-slots (hasheq 'worker 16 'townhall-any slots 'townhall-hatch slots 'larva 3)
+      #:units (hasheq 'drone 19 'queen queens 'zergling 8)
+      #:override-playbook (and cheese? (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+      #:perception fp #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0)))))
+  (define cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
+  (define (trained out)
+    (for/sum ([order (in-list (macro-step-output-orders out))]
+              #:when (eq? (macro-order-sym order) 'queen))
+      (macro-order-count order)))
+  (define (saving? out)
+    (for/or ([reservation (in-list (macro-step-output-reservations out))])
+      (eq? 'queen (ledger-request-id (ledger-reservation-req reservation)))))
+  (check-equal? (trained (defend (* 2 cost) #:queens 0 #:slots 2)) 2)
+  (check-equal? (trained (defend cost #:seconds 126 #:reapers 1)) 1)
+  (check-equal? (trained (defend cost #:rax 0 #:reapers 2 #:cheese? #f)) 1)
+  (check-equal? (trained (defend cost #:queens 2)) 1)
+  (define unfunded (defend (sub1 cost) #:queens 0 #:slots 2))
+  (check-equal? (for/sum ([r (in-list (macro-step-output-reservations unfunded))]
+                          #:when (eq? 'queen (ledger-request-id (ledger-reservation-req r)))) 1)
+                1 "A single Queen reservation protects the next spend")
+  (define short (defend (sub1 cost)))
+  (check-true (saving? short))
+  (check-false (orders-have-sym? (macro-step-output-orders short) 'metabolic-boost))
+  (define partial (defend cost #:queens 0 #:slots 2))
+  (check-equal? (trained partial) 1)
+  (check-true (saving? partial))
+  (for ([out (list (defend cost #:reapers 1 #:rax 1) (defend cost #:pool 0)
+                   (defend cost #:slots 0) (defend cost #:cap 26)
+                   (defend cost #:queens 3) (defend cost #:seconds 240))])
+    (check-false
+     (or (for/or ([o (in-list (macro-step-output-orders out))])
+           (eq? 'reaper-defense-queen (macro-order-reason o)))
+         (for/or ([r (in-list (macro-step-output-reservations out))])
+           (eq? 'reaper-defense-queen (ledger-request-reason (ledger-reservation-req r))))))))
 
 (test-case "Zerg handoff saves for the first inject after starting a safe natural"
   (define (recover bank #:bases [bases 2] #:pool [pool 1] #:slots [slots 1]
