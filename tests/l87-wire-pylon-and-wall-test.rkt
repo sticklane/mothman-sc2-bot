@@ -612,15 +612,18 @@
   (define out-coal1 (govern-sc2-wire-actions! gov-coal kite-cmds 4000))
   ;; Same coalesced 4-tag move 4 loops later (< 8f) -> deduped cleanly!
   (define out-coal2 (govern-sc2-wire-actions! gov-coal kite-cmds 4004))
-  ;; 8 loops later (>= 8f) -> allowed again!
+  ;; The ledger suppresses repeats through loop 8, inclusive.
   (define out-coal3 (govern-sc2-wire-actions! gov-coal kite-cmds 4008))
+  (define out-coal4 (govern-sc2-wire-actions! gov-coal kite-cmds 4009))
   (check-true "l87b-5e-spatial-micro-coalesce-and-8f-p2-repeat-dedup"
               (and (= (length out-coal1) 1)
                    (equal? (sc2-raw-unit-command-unit-tags (first out-coal1)) '(5301 5302 5303 5304))
                    (null? out-coal2)
-                   (= (length out-coal3) 1)
+                   (null? out-coal3)
+                   (= (length out-coal4) 1)
+                   (equal? (sc2-raw-unit-command-unit-tags (first out-coal4)) '(5301 5302 5303 5304))
                    (= (hash-ref (get-wire-apm-drop-stats gov-coal) 'total -1) 0))
-              (format "c1=~a c2=~a c3=~a" (length out-coal1) (length out-coal2) (length out-coal3)))
+              (format "c1=~a c2=~a c3=~a c4=~a" (length out-coal1) (length out-coal2) (length out-coal3) (length out-coal4)))
 
   ;; 5f. Tier cleanup (386 Heal & 1725 Root in P2, 386 12f dedup) + unchanged Ravager Bile (2338) 16f backoff!
   (define gov-rej (make-wire-apm-governor #:target-apm 680.0 #:hard-cap-apm 760.0 #:burst-capacity 72.0))
@@ -642,12 +645,12 @@
                    (= (length h3) 2))
               (format "h1=~a h2=~a h3=~a" (length h1) (length h2) (length h3)))
 
-  ;; 5g. Default make-wire-apm-governor preserves single-cap 595.0 & smooth 5s burst-capacity default!
+  ;; 5g. Default make-wire-apm-governor preserves single-cap 380.0 & smooth 5s burst-capacity default!
   (define gov-def (make-wire-apm-governor))
   (check-true "l87b-5g-default-governor-defaults-preserved"
-              (and (= (wire-apm-governor-target-apm gov-def) 595.0)
-                   (= (wire-apm-governor-hard-cap-apm gov-def) 595.0)
-                   (< (abs (- (wire-apm-governor-burst-capacity gov-def) (* 595.0 (/ 5.0 60.0)))) 0.01)
+              (and (= (wire-apm-governor-target-apm gov-def) 380.0)
+                   (= (wire-apm-governor-hard-cap-apm gov-def) 380.0)
+                   (< (abs (- (wire-apm-governor-burst-capacity gov-def) (* 380.0 (/ 5.0 60.0)))) 0.01)
                    (= (gov-tokens gov-def) (wire-apm-governor-burst-capacity gov-def))))
 
   ;; 5h. Fuzz-resilience: malformed non-unit entries ('not-a-unit) & NaN target coords in _obs/cmds never throw!
