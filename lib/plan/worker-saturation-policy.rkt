@@ -48,6 +48,7 @@
                   safe-real))
 
 (provide
+ worker-defense-miner-reserve
  (struct-out worker-sat-state)
  make-worker-sat-state
  reset-worker-sat-state!
@@ -68,6 +69,25 @@
  SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST
  SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST
  mineral-legal-for-gather?)
+
+;; The economic floor may reclaim idle capacity as a rush thins. Do not
+;; dissolve an existing defense just because the eighth attacker died.
+(define (worker-defense-miner-reserve available rushers previous
+                                      #:funding-floor funding-floor
+                                      #:cannon? cannon?
+                                      #:evacuating? evacuating?
+                                      #:worker-melee? worker-melee?)
+  (define floor (min available funding-floor))
+  (cond
+    [cannon? (min 4 available)] ; governor-param: keep four miners during a cannon pull
+    [(or evacuating? (>= rushers 8)) floor] ; governor-param: full evacuation or mass all-in
+    [else
+     (define retain
+       (if (and worker-melee? (>= rushers 3)) ; governor-param: same worker rush threshold as the hold
+           (min previous (+ rushers 2)) ; governor-param: existing rushers plus two defense budget
+           0)) ; physics: no retained cohort outside an active melee
+     (max floor (min 6 (- available retain)))])) ; governor-param: restore up to six miners
+
 
 ;; =============================================================================
 ;; 1. Frozen Descriptor Structs & Per-Match Mutable State (`worker-sat-state`)

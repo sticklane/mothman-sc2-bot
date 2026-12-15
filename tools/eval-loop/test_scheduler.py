@@ -466,6 +466,55 @@ class SchedulerTests(unittest.TestCase):
             save(run / "job.json", {"number": 0})
             self.assertEqual(plan(), {})
 
+    def test_external_regressions_get_one_reviewed_rematch(self):
+        from pair import external_rotation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [
+                {"bot": "T", "opponent": str(i), "map": "m", "random_seed": i}
+                for i in range(8)
+            ]
+            policy = {"confirmation_maps": [], "confirmation_opponents": []}
+            old, new = {"lib/x": "a"}, {"lib/x": "b"}
+            save(root / "identity.json", old)
+
+            def plan(identity=new):
+                return external_rotation(rows, identity, root, root, ["m"], policy)
+
+            run = root / "100-external"
+            run.mkdir()
+            save(run / "job.json", {"number": 0, "candidate": "."})
+            fixtures = [dict(r, random_seed=10 + r["random_seed"]) for r in rows[:5]]
+            save(run / "fixtures.json", {"matches": fixtures})
+            pairs = [
+                {"fixture": ["T", str(i), "m", 10 + i], "delta": -1}
+                for i in (0, 1, 4)
+            ]
+            save(run / "comparison.json", {"pairs": pairs, "missing_or_invalid": []})
+            for arm in ("baseline", "candidate"):
+                (run / arm).mkdir()
+                save(run / arm / "summary.json", {"matches": [
+                    {"bot1": "T", "bot2": "0", "map": "m", "random_seed": 10,
+                     "command_issue": "No opponent commands"}
+                ]})
+            self.assertEqual(plan(old), {})
+            self.assertEqual(plan(), {"next_batch": 1, "recheck": {
+                "run": run.name, "match": fixtures[1]
+            }})
+            policy["confirmation_opponents"] = ["1"]
+            self.assertEqual(plan(), {})
+            policy["confirmation_opponents"] = []
+            later = root / "101-external"
+            later.mkdir()
+            save(later / "job.json", {"number": 2})
+            save(later / "fixtures.json", {"matches": [], "recheck": run.name})
+            self.assertEqual(plan(), {})
+            # With no regular regressions, a bonus loss alone is ineligible.
+            save(later / "fixtures.json", {"matches": []})
+            save(run / "comparison.json", {"pairs": pairs[-1:], "missing_or_invalid": []})
+            self.assertEqual(plan(), {})
+
     def test_attack_rotation_retains_old_games_when_snapshots_expire(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

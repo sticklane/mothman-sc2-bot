@@ -69,7 +69,7 @@ else
     python3 tools/audit-generality-layering.py --diff-file "$state/game.diff" --require-all-owm-dims --strict-pro-constants --require-perception
     zo=$(mktemp -d /tmp/lane_release_XXXXXXXX_zo)
     export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${head:0:12}"
-    tests=(tests/{counter-comp-solver,macro-engine,bo-executor,resource-ledger,worker-saturation-policy,evac-arrival,goal-cortex,terran-addon,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,squad-registry,pro-spellcaster-micro,squad-abilities,squad-micro,squad-tactics,tactics-squad-and-sim,w77-pro-fairplay-scheduler}-test.rkt)
+    tests=(tests/{counter-comp-solver,macro-engine,bo-executor,resource-ledger,worker-saturation-policy,worker-defense-rotation,evac-arrival,goal-cortex,terran-addon,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,squad-registry,pro-spellcaster-micro,squad-abilities,squad-micro,squad-tactics,tactics-squad-and-sim,w77-pro-fairplay-scheduler}-test.rkt)
     raco make -j 3 ladder/build-aiarena-zip.rkt tests/{patch-valuation,chrono-priorities,first-wall-pylon}-test.rkt "${tests[@]}"
     raco test tests/{patch-valuation,chrono-priorities,first-wall-pylon}-test.rkt
     for f in "${tests[@]}"; do

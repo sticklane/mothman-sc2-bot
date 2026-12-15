@@ -1,5 +1,6 @@
 [
  {"id":"worker-rush-zerg","scenario":"sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Drones chased one retreating worker during a mass rush","status":"active"},
+ {"id":"drone-stack-retention","scenario":"sc2-nc-06-drone-drill-stack-counter-vs-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Four Drones returned to mining with six enemy Probes still fighting","status":"active"},
  {"id":"worker-rush-terran","scenario":"sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush","origin":"All 16 SCVs lost against 15 kiting Probes","status":"active"},
  {"id":"worker-rush-protoss","scenario":"sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush","origin":"All 16 defending Probes lost in three kiting drills","status":"active"},
  {"id":"ling-runby","scenario":"sc2-econ-e04-6ling-runby-mineral-defense","control":"sc2-econ-e01-probe-harass-mineral-defense","origin":"historical dummy loss","status":"active"},

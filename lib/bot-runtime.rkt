@@ -13616,11 +13616,6 @@
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
        (define zerg-min-keep (min n-avail zerg-min-keep-target))
-       (define keep-miners
-         (cond
-           [early-proxy-cannon-pull? (min 4 n-avail)] ; pro-data: keep >=4 miners while pulling workers onto warping Cannon/Pylon
-           [else (max zerg-min-keep (if (or zerg-prepool-all-evac? (>= n-rushers 8)) 0 (min 6 n-avail)))])) ; physics: 0 miners on all-evac or >=8-unit all-in
-       (define max-pull-avail (max 0 (- n-avail keep-miners))) ; physics: >=0 pullable workers preserving keep-miners
        (define healthy-prev-cnt
          (if (or active-worker-rush-hold? zerg-prepool-all-evac?)
              (count (lambda (pwid)
@@ -13629,6 +13624,16 @@
                            (within-def-worker-leash? pw)))
                     prev-sticky-def-tags)
              0)) ; physics: 0 retained floor outside active worker rush
+       (define keep-miners
+         (wsat:worker-defense-miner-reserve
+          n-avail n-rushers healthy-prev-cnt
+          #:funding-floor zerg-min-keep
+          #:cannon? early-proxy-cannon-pull?
+          #:evacuating? zerg-prepool-all-evac?
+          #:worker-melee? (and pre-combat-worker-rush?
+                               prepool-pure-wr-no-armed-combat?
+                               (not zerg-prepool-kite-preserve?))))
+       (define max-pull-avail (- n-avail keep-miners))
        (define (min-rusher-dist-worker w)
          (define wx0 (exact->inexact (hash-ref w 'x base-x)))
          (define wy0 (exact->inexact (hash-ref w 'y base-y)))

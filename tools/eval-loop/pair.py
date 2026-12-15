@@ -208,7 +208,7 @@ def attack_rotation(rows, identity, runs, snapshots):
 
 
 def external_rotation(rows, identity, runs, snapshots, maps, policy):
-    """Replay at most one reviewed screen failure after a gameplay change."""
+    """Keep the four regular matches and add at most one diagnostic replay."""
     screen = next(
         (
             p
@@ -219,41 +219,57 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
         ),
         None,
     )
-    if not screen:
-        return {}
-    source = snapshots / read(screen / "job.json")["candidate"] / "identity.json"
-    if not source.is_file():
-        return {}
-
     number = 0
-    for path in sorted(runs.glob("*-external"), reverse=True):
+    history = []
+    repeated = set()
+    for path in sorted(runs.glob("*-external")):
         if not (path / "job.json").is_file():
             continue
-        if not number:
-            number = read(path / "job.json")["number"] + 1
-        if path.name < screen.name:
-            break
-        fixtures = path / "fixtures.json"
-        if fixtures.is_file() and read(fixtures).get("recheck") == screen.name:
-            return {}
+        number = max(number, read(path / "job.json")["number"] + 1)
+        if (path / "fixtures.json").is_file():
+            repeated.add(read(path / "fixtures.json").get("recheck"))
+            if (path / "comparison.json").is_file():
+                history.append(path)
 
     def matchup(row):
         return row["bot"], row["opponent"], row.get("cheese_profile", "")
 
     pool = {matchup(r) for r in rows}
     scheduled = {matchup(r) for r in chunk(rows, number)}
-    fixtures = read(screen / "fixtures.json")["matches"]
-    eligible = [
-        r
-        for r in fixtures
-        if matchup(r) in pool
-        and matchup(r) not in scheduled
-        and r["map"] in maps
-        and r["map"] not in policy["confirmation_maps"]
-        and r["opponent"] not in policy["confirmation_opponents"]
-        and r["map"] not in policy.get("map_replacements", {}).get(r["opponent"], {})
-    ]
-    retry = paired_recheck(screen, read(source), identity, eligible, len(fixtures))
+
+    def review(path, regular_only=False):
+        if path is None or path.name in repeated:
+            return None
+        fixtures = read(path / "fixtures.json")["matches"]
+        if regular_only:
+            # A failed bonus match must never queue itself again.
+            fixtures = fixtures[:4]
+        eligible = [
+            r
+            for r in fixtures
+            if matchup(r) in pool
+            and matchup(r) not in scheduled
+            and r["map"] in maps
+            and r["map"] not in policy["confirmation_maps"]
+            and r["opponent"] not in policy["confirmation_opponents"]
+            and r["map"] not in policy.get("map_replacements", {}).get(r["opponent"], {})
+        ]
+        if not eligible:
+            return None
+        source = snapshots / read(path / "job.json")["candidate"] / "identity.json"
+        if source.is_file():
+            return paired_recheck(path, read(source), identity, eligible, len(fixtures))
+        return None
+
+    retry = review(screen)
+    if not retry or retry.get("reason") == "shared-loss":
+        for path in history:
+            if not any(p["delta"] < 0 for p in read(path / "comparison.json").get("pairs", [])):
+                continue
+            drop = review(path, regular_only=True)
+            if drop and not drop.get("reason"):
+                retry = drop
+                break
     return {"next_batch": number, "recheck": retry} if retry else {}
 
 
