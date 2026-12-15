@@ -11,6 +11,7 @@
                 #:other-front? [other-front? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
+                #:cooldown [cd 0.0] #:energy [energy 50]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
                 #:runtime? [runtime? #f] #:hit? [hit? #t] #:leased? [leased? #f] #:frame [now 2688])
@@ -36,7 +37,7 @@
       (define enemy-shield (if (eq? enemy 'zealot) 50 0))
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
             'shield enemy-shield 'max-shield enemy-shield
-            'cloak cloak 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
+            'cloak cloak 'energy energy 'weapon-cooldown cd 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
   ;; Mirror the mineral line at the far base. Only the first base is on camera.
   (define (mirror u)
     (hash-set* u 'id (+ 1000 (hash-ref u 'id)) 'x (- 108.0 (hash-ref u 'x))))
@@ -63,7 +64,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker queen marauder roach hydralisk)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee oracle phoenix stalker queen marauder roach hydralisk)))))
   result)
 
 (define (moved r)
@@ -303,22 +304,59 @@
      (define hidden (after-loss 'scv 8 4.0 #:visible? #f))
      (check-equal? (moved hidden) '())
      (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
+   (test-case "At the last mineral line rotate only workers in reach of lethal air fire"
+     (define (after-loss worker enemy n distance #:loss? [loss? #t] #:cd [cd 0.0] #:energy [energy 50]
+                         #:illusion? [illusion? #f] #:visible? [visible? #t])
+       (define state (make-hasheq))
+       (when loss? (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 40.0 9800))))
+       (define r
+         (breach #:worker worker #:enemy enemy #:count n #:distance distance #:cooldown cd #:energy energy
+                 #:damage 0 #:hit? #f #:frame 9800 #:scratch state
+                 #:illusion? illusion? #:visible? visible?))
+       (check-true (hash-empty? (hash-ref state 'v2-raid-evac-state-ht)))
+       r)
+     (for* ([worker '(probe drone scv)] [d '(-4.5 4.5)])
+       (define r (after-loss worker 'oracle 2 d))
+       (check-not-false (memv 100 (moved r)))
+       (check-false (memv 111 (moved r)))
+       (for ([i (in-list (mineral-line-defense-result-intents r))])
+         (check-true (< (* d (- (mld-intent-spec-target-x i) 35.0)) 0.0))))
+     (check-not-false (memv 100 (moved (after-loss 'scv 'banshee 2 5.5))))
+     ;; A single Oracle can hit a light worker twice before the next move retry.
+     (for ([worker '(probe drone)])
+       (check-not-false (memv 100 (moved (after-loss worker 'oracle 1 4.0)))))
+     (check-not-false (memv 100 (moved (after-loss 'scv 'banshee 1 5.5))))
+     (for ([r (list (after-loss 'scv 'oracle 1 4.0)
+                    (after-loss 'probe 'oracle 1 4.0 #:cd 0.6)
+                    (after-loss 'scv 'banshee 1 5.5 #:cd 0.7)
+                    (after-loss 'probe 'oracle 2 4.0 #:loss? #f)
+                    (after-loss 'probe 'oracle 2 4.0 #:illusion? #t)
+                    (after-loss 'probe 'oracle 2 4.0 #:energy 0.0)
+                    (after-loss 'probe 'oracle 2 5.25)
+                    (after-loss 'probe 'phoenix 3 4.0))])
+       (check-equal? (moved r) '()))
+     (define hidden (after-loss 'drone 'oracle 2 4.0 #:visible? #f))
+     (check-equal? (moved hidden) '())
+     (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
    (test-case "The wire moves exposed miners after a death and releases them once safe"
-     (for ([race '(Zerg Protoss Terran)] [worker '(drone probe scv)]
-           [hall '(hatchery nexus command-center)] [hp '(40 20 45)] [shield '(0 20 0)])
+     (for* ([air? '(#f #t)]
+            [(race worker hall hp shield)
+             (in-parallel '(Zerg Protoss Terran) '(drone probe scv)
+                          '(hatchery nexus command-center) '(40 20 45) '(0 20 0))])
        (define rt (make-live-bot-runtime #:race race))
        (define miners
          (for/list ([i (in-range 13)])
            (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 36.0 (* i 0.7))
                  'hp hp 'max-hp hp 'shield shield 'max-shield shield 'order-ability-id 3666)))
        (define pack
-         (for/list ([i (in-range 8)])
-           (hash 'id (+ 300 i) 'type 'marine 'x (+ 39.5 (quotient i 4))
-                 'y (+ 36.0 (modulo i 4)) 'hp 45 'max-hp 45)))
+         (for/list ([i (in-range (cond [(not air?) 8] [(eq? race 'Terran) 2] [else 1]))])
+           (hash 'id (+ 300 i) 'type (if air? 'oracle 'marine) 'flying? air?
+                 'x (+ 39.5 (quotient i 4)) 'y (+ 36.0 (modulo i 4))
+                 'hp 45 'max-hp 45 'energy 50)))
        (define sent? #f)
        (for ([f (in-range 9752 9880 4)])
          (define obs
-           (hash 'frame f 'race race 'enemy-race 'Terran
+           (hash 'frame f 'race race 'enemy-race (if air? 'Protoss 'Terran)
                  'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
                  'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
                  'supply-used (if (< f 9800) 13 12) 'supply-cap 23

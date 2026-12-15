@@ -1006,18 +1006,38 @@
                             (and (not single-line?) (melee-raider? sym)
                                  (<= d melee-contact-radius))))))))))
 
-     ;; At the last base a worker can die before its next move retry.
-     ;; After a local casualty, step back only from overlapping fire that
-     ;; can kill this miner in that interval. Keep the rest mining.
-     (define (under-concentrated-fire? w)
+     ;; Count shots that can land before the next move retry. A single
+     ;; aircraft can kill a light worker in two shots even when its average
+     ;; damage against an untyped target looks harmless.
+     (define (air-damage-before-retry e sym stats w)
+       (define spec (sc2-ground-weapon sym))
+       (define remaining
+         (- worker-retry-sec (max 0.0 (safe-fl (hash-ref e 'weapon-cooldown 0.0) 0.0))
+            (hash-ref stats 'damage-point 0.0)))
+       (cond
+         [(or (negative? remaining) (not spec) (not (positive? (sc2-weapon-spec-period spec)))
+              (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0.0]
+         [else
+          (define shots (add1 (floor (/ remaining (sc2-weapon-spec-period spec)))))
+          (* shots
+             (compute-exact-hit-damage-vs-target
+              sym (canon-unit-sym w)
+              #:attacker-upgrades (hash-ref e 'attack-upgrade-level 0)
+              #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
+              #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
+              #:target-shields (hash-ref w 'shield 0)))]))
+
+     ;; A nearby casualty at the last base permits an individual rotation.
+     ;; Keep the ground crossfire rule and include lethal aircraft in reach.
+     (define (under-lethal-fire? w)
        (define wr (unit-collision-radius (canon-unit-sym w)))
        (define hp (rec-total-hp-sh w))
        (define damage 0.0)
        (define shooters 0)
        (fp-grid-ormap-within
-        (frame-perception-enemy-ground-grid step-fp)
+        raid-enemy-grid
         (hash-ref w 'x) (hash-ref w 'y)
-        9.5 ; physics: mobile ground raiders within the mineral line
+        9.5 ; physics: mobile raiders within the mineral line
         (lambda (ee d2)
           (define e (fp-entry-unit ee))
           (define sym (canon-unit-sym e))
@@ -1027,10 +1047,14 @@
                (> (hash-ref stats 'ground-range) 1.0) ; physics: no melee surround
                (positive? (hash-ref stats 'ground-dps))
                (<= d2 (sqr (+ wr (unit-collision-radius sym) (hash-ref stats 'ground-range))))
-               (begin
-                 (set! shooters (add1 shooters))
-                 (set! damage (+ damage (* worker-retry-sec (hash-ref stats 'ground-dps))))
-                 (and (> shooters 1) (>= damage hp)))))
+               (let ([amount (if (fp-entry-air? ee)
+                                 (air-damage-before-retry e sym stats w)
+                                 (* worker-retry-sec (hash-ref stats 'ground-dps)))])
+                 (when (positive? amount)
+                   (set! shooters (add1 shooters))
+                   (set! damage (+ damage amount)))
+                 (or (and (> shooters 1) (>= damage hp))
+                     (and (fp-entry-air? ee) (>= amount hp))))))
         #:include-bldgs? #f))
 
      (define (exposed-miners miners)
@@ -1946,7 +1970,7 @@
                         (define wid (hash-ref w 'id 0))
                         (define cur-hp (rec-total-hp-sh w))
                         (or (hash-has-key? exposed wid)
-                            (and last-line-loss? (under-concentrated-fire? w))
+                            (and last-line-loss? (under-lethal-fire? w))
                             (and (not hit-only)
                                  (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
                                      (and (recently-hit? w) (wounded? w))))))

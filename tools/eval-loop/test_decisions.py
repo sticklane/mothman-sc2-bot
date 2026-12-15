@@ -268,6 +268,16 @@ class Decisions(unittest.TestCase):
             ["sc2-runby-ro27-tvz-marauder-drone-raid"],
         )
 
+    def test_lone_oracle_replays_route_to_unguarded_probe_defense(self):
+        catalog = {s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]}
+        name, = drill_ids(catalog, "PvP", "defend", "Oracle", "later")
+        drill = catalog[name]
+        self.assertEqual(drill["scoring_mode"], "mineral-defense")
+        self.assertEqual([u[:2] for u in drill["p1_units"]], [["probe", 16]])
+        self.assertEqual([u[:2] for u in drill["p2_units"]], [["oracle", 1]])
+        self.assertNotIn(name, drill_ids(catalog, "PvP", "raid", "Oracle", "later"))
+        self.assertNotIn(name, drill_ids(catalog, "ZvP", "defend", "Oracle", "later"))
+
     def test_dead_attacker_is_not_an_active_raid_or_a_scout_label(self):
         g = game()
         g["positions"] = [[1201, 1, "Zealot", 21, 20, 1]]

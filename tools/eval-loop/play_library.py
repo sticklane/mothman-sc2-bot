@@ -45,6 +45,7 @@ DRILLS = {
     ],
     ("ZvT", "Reaper"): ["sc2-econ-e02-reaper-harass-mineral-defense"],
     ("PvT", "Reaper"): ["sc2-def-rd14-pvt-reaper-harass-defense"],
+    ("PvP", "Oracle"): ["sc2-def-rd29-pvp-oracle-probe-recovery"],
     ("TvP", "Oracle"): ["sc2-def-rd07-tvp-oracle-harass-defense"],
     ("ZvP", "Oracle"): ["sc2-def-rd08-zvp-oracle-harass-defense"],
 }

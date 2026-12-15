@@ -17595,6 +17595,25 @@
       ],
       "p2_units": [["lurker-mp-burrowed", 2, 4.5, 0]],
       "max_loops": 672
+    },
+    {
+      "id": "sc2-def-rd29-pvp-oracle-probe-recovery",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Protect Probes from a single Oracle at a mineral line without anti-air cover. Keep safe workers mining.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "53c79d542a05be6373de807258475249c10de4824727eba5a10cd3e4a6da0c30",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "oracle-defense"],
+      "p1_units": [["probe", 16, -3.2, 0]],
+      "p2_units": [["oracle", 1, 9.5, 0]],
+      "max_loops": 960
     }
   ]
 }
