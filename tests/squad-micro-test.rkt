@@ -72,6 +72,38 @@
 (define (d2 x1 y1 x2 y2)
   (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
 
+(define (retreat-orders cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
+                        #:center [c '(76.0 . 88.0)] #:type [sym 'roach])
+  (define state 'retreat)
+  (define army
+    (for/list ([i (in-range 12)])
+      (mk-unit (+ i 68101) sym (+ (car c) (- (modulo i 4) 1.5)) (+ (cdr c) (- (quotient i 4) 1)) #:cd 15.0)))
+  (define tags (map (lambda (u) (hash-ref u 'id)) army))
+  (define reg (make-squad-registry))
+  (hash-set! (squad-registry-tether-map reg) 0
+             (hasheq 'base-x (car a) 'base-y (cdr a) 'nat-x (car a) 'nat-y (cdr a)
+                     'cohort-retreat-latched? latch?))
+  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+  (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (set-squad-record-state! sq state)
+  (set-squad-record-state-entered-frame! sq 14000)
+  (set-squad-record-anchor-x! sq (car a))
+  (set-squad-record-anchor-y! sq (cdr a))
+  (set-squad-record-objective-x! sq 83.0)
+  (set-squad-record-objective-y! sq 88.0)
+  (define fp (build-frame-perception 14000 army '() enemies '() #:race 'Zerg))
+  (step-squad-micro!
+   reg (make-squad-ability-state) fp
+   (list (squad-view 'main-army state tags #f (car c) (cdr c) 24.0 #f))
+   (make-default-fairplay-tactical-budget
+    #:frame 14000 #:cam-x (if cam (car c) 32.0) #:cam-y (if cam (cdr c) 32.0)
+    #:camera-fixated? #t #:focused-squad-id (if cam 'main-army 'home-defense)
+    #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+   (make-order-ledger)))
+(define (retreat-blockers [x 83.0] [y 88.0] [type 'roach])
+  (for/list ([i (in-range 12)])
+    (mk-unit (+ 70000 i) type (+ x (- (modulo i 4) 1.5)) (+ y (- (quotient i 4) 1)))))
+
 (define w63-squad-micro-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
@@ -437,6 +469,44 @@
    ;; --------------------------------------------------------------------------
    ;; 5. W68-P0-2: Clean Group Retreat Engine (On-Screen & Off-Screen Unified Move)
    ;; --------------------------------------------------------------------------
+   (test-case "Main army sidesteps a blocked retreat with one move, including off camera"
+     (define (move cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
+                   #:center [c '(76.0 . 88.0)] #:type [sym 'roach])
+       (define bs (retreat-orders cam enemies #:anchor a #:latch latch? #:center c #:type sym))
+       (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+       (define b (car bs))
+       (check-equal? (length (tactical-command-batch-unit-tags b)) 12)
+       (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+     ;; Off camera a rounded sidestep can still leave the enemy in the
+     ;; path of the next long minimap move. Finish going around first.
+     (define (north c)
+       (move #f (retreat-blockers 86.5 89.1) #:anchor '(86.5 . 137.1) #:center c))
+     (define p1 (north '(86.5 . 82.1)))
+     (define p2 (north p1))
+     (check-true (> (cdr p2) (cdr p1)))
+     (check-true (> (abs (- (car p2) 86.5)) 7.0))
+     (check-true (> (cdr (north p2)) 130.0))
+     (define blockers (retreat-blockers))
+     (for* ([cam '(#t #f)] [latched? '(#f #t)] [sym '(roach stalker marine)])
+       ;; A Roach group at (83,88) sits between the squad and its base.
+       ;; The old waypoint reduced the distance on both diagonal and straight routes.
+       (for ([home '((142.5 . 33.5) (142.5 . 88.0))])
+         (define p (move cam blockers #:anchor home #:latch latched? #:type sym))
+         (check-true (<= (car p) 76.0))
+         (check-true (> (abs (- (cdr p) 88.0)) 1.0))))
+     (for ([cam '(#t #f)])
+       (define west '(32.0 . 88.0))
+       (define clear (move cam (take blockers 1) #:anchor west))
+       (check-equal? (move cam blockers #:anchor west) clear)
+       (define straight (move cam (take blockers 1)))
+       (check-true (> (car straight) 76.0))
+       (check-equal? (move cam (retreat-blockers 83.0 88.0 'overseer)) (move cam '()))
+       (check-equal? (move cam (map (lambda (e) (hash-set e 'display-type 2)) blockers)) straight)
+       (check-equal? (move cam blockers #:type 'mutalisk) (move cam (take blockers 1) #:type 'mutalisk))
+       (define first-step (move cam blockers))
+       (define resume (move cam blockers #:center first-step))
+       (check-true (> (car resume) (car first-step)))))
+
    (test-case "W68-P0-2: On-screen & off-screen cohort retreat emits unified batch-move (0 stop-and-turn attacks, 0 peels) clamped outside Tank 15.5t & Lurker 12.5t fire rings"
      (define ally-ths
        (list (mk-bldg 68000 'orbital-command 32.0 32.0)

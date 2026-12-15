@@ -39,6 +39,7 @@
                   classify-enemy-wall-state
                   plan-own-wall-integrity-defense
                   plan-counter-expansion-and-gas-blocks)
+         "retreat-route.rkt"
          "order-ledger.rkt"
          "concave-positioning.rkt")
 
@@ -3853,6 +3854,15 @@
                            (cons (fp-entry-x ee) (fp-entry-y ee)))))])
          (and cloak-air-xy (cons spore-pts cloak-air-xy)))))
 
+(define (ground-retreat-step fp sv tx ty snap)
+  (and fp (eq? (squad-view-id sv) 'main-army)
+       (eq? (squad-view-state sv) 'retreat)
+       (for/or ([t (in-list (squad-view-unit-tags sv))])
+         (define u (fp-ally-unit-by-tag fp t))
+         (and u (not (uh-flying? u)) (not (mobile-move-excluded-unit? u))))
+       (retreat-waypoint fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
+                         tx ty VIEWPORT-EDGE-STEP-TILES snap)))
+
 ;; Clamp any cohort retreat/muster destination strictly outside Tempest 14t (16.5t), Tank 13t (15.5t) & Lurker/Liberator 10t (12.5t) fire rings!
 (define (clamp-retreat-outside-siege-rings fp raw-tx raw-ty home-x home-y)
   (if (not (frame-perception? fp))
@@ -4152,8 +4162,9 @@
           (clamp-target-to-structure-pts raw-tx raw-ty own-bldg-pts-off 15.8)] ; physics: 15.8t + <=2.12t grid snap <= 18.0t own structures
          [else
           (values raw-tx raw-ty)]))
-     (define qx0 (quantize-minimap clamped-tx))
-     (define qy0 (quantize-minimap clamped-ty))
+     (define detour (ground-retreat-step fp sv clamped-tx clamped-ty quantize-minimap))
+     (define qx0 (if detour (car detour) (quantize-minimap clamped-tx)))
+     (define qy0 (if detour (cdr detour) (quantize-minimap clamped-ty)))
      (define-values (qx qy)
        (if (and home-def-worker-rush-clamp?
                 (fl> (dist2d qx0 qy0 home-x home-y) 10.5)) ; physics: <=10.5t hard post-quantization TownHall leash
@@ -8079,8 +8090,11 @@
 
          [(retreat)
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally
-          (define raw-tx (clamp-playable (squad-record-anchor-x sq)))
-          (define raw-ty (clamp-playable (squad-record-anchor-y sq)))
+          (define anchor-x (clamp-playable (squad-record-anchor-x sq)))
+          (define anchor-y (clamp-playable (squad-record-anchor-y sq)))
+          (define detour (ground-retreat-step fp sv anchor-x anchor-y clamp-playable))
+          (define raw-tx (if detour (car detour) anchor-x))
+          (define raw-ty (if detour (cdr detour) anchor-y))
           (define bio-melee-retreat?
             (melee-swarm-closing-on-bio? rem-units enemy-entries scx scy))
           (define anchored-siege-pts
