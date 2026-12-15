@@ -13,6 +13,62 @@ from pair import attack_rotation, chunk, delta, ladder_manifest, save
 
 
 class ParallelArenaTests(unittest.TestCase):
+    def test_legacy_plan_restores_rechecks_in_job_only(self):
+        from pair import review_legacy_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan"
+            plan.mkdir()
+            pins = {
+                key: 1
+                for key in (
+                    "policy",
+                    "incidents",
+                    "catalog",
+                    "roster",
+                    "maps",
+                    "changes",
+                    "block",
+                )
+            }
+
+            def write(folder, details, ids):
+                folder.mkdir(parents=True, exist_ok=True)
+                save(folder / "details.json", details)
+                save(folder / "drills.json", {"scenario_ids": ids})
+                save(folder / "shards.json", {"seed": 4})
+                for name in ("attack", "external", "screen", "defense", "confirm"):
+                    save(folder / (name + ".json"), {"matches": [{"bot": "A"}]})
+
+            write(plan, pins, ["control"])
+            (plan / "ready").touch()
+            fresh = dict(pins, replay_evidence={})
+
+            def rerun(lane, name, details, ids):
+                with patch(
+                    "pair.make_plan",
+                    side_effect=lambda _a, _b, d, _n: write(d, details, ids),
+                ):
+                    return review_legacy_plan(lane, None, None, plan, Path(tmp) / name)
+
+            job = rerun("target", "first", fresh, ["control", "lost"])
+            self.assertEqual(
+                read(job / "drills.json")["scenario_ids"], ["control", "lost"]
+            )
+            self.assertEqual(read(plan / "drills.json")["scenario_ids"], ["control"])
+            self.assertEqual(rerun("target", "first", fresh, []), job)
+            self.assertEqual(rerun("confirm", "check", fresh, []), plan)
+            with self.assertRaisesRegex(ValueError, "input drift"):
+                rerun("attack", "changed", dict(fresh, policy=2), ["control"])
+            with self.assertRaisesRegex(ValueError, "lost planned drill"):
+                rerun("external", "omitted", fresh, ["lost"])
+            write(plan, fresh, ["control"])
+            with patch("pair.make_plan") as make:
+                self.assertEqual(
+                    review_legacy_plan("target", None, None, plan, Path(tmp)), plan
+                )
+                make.assert_not_called()
+
     def test_shared_game_and_process_limits(self):
         import pair
 

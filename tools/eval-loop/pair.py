@@ -392,9 +392,52 @@ def arena_workers(drill):
     return max(1, min(8 if drill else 6, cpus // 4))
 
 
+def review_legacy_plan(lane, base, candidate, plan, out):
+    """Keep old schedulers from losing replay evidence on a block rollover."""
+    if lane not in ("attack", "external", "target") or not (plan / "ready").is_file():
+        return plan
+    old = read(plan / "details.json")
+    if "replay_evidence" in old:
+        return plan
+    # A worker owns this directory. Never rewrite a plan another job may use.
+    derived = out / "reviewed-plan"
+    if (derived / "ready").is_file():
+        return derived
+    make_plan(base, candidate, derived, old["block"])
+    new = read(derived / "details.json")
+    for name in (
+        "policy",
+        "incidents",
+        "catalog",
+        "roster",
+        "maps",
+        "changes",
+        "block",
+    ):
+        require(old[name] == new[name], "replanned input drift: " + name)
+    original = set(read(plan / "drills.json")["scenario_ids"])
+    require(
+        original <= set(read(derived / "drills.json")["scenario_ids"]),
+        "lost planned drill",
+    )
+    require(
+        read(plan / "shards.json") == read(derived / "shards.json"),
+        "changed drill shards",
+    )
+    for name in ("attack", "external", "screen", "defense", "confirm"):
+        left, right = [read(d / (name + ".json"))["matches"] for d in (plan, derived)]
+        if name == "attack":
+            left, right = [sorted(rows, key=digest) for rows in (left, right)]
+        require(left == right, "changed fixtures: " + name)
+    (derived / "ready").touch()
+    print("Restored replay evidence from", plan, "in", derived, flush=True)
+    return derived
+
+
 def arena_pair(lane, snaps, out, n, plan, dry=False):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
+    plan = review_legacy_plan(lane, base, cand, plan, out)
     if not dry:
         from compile_snapshot import compile_snapshot
 
