@@ -539,6 +539,69 @@
   (define v-locust (simulate-squad-engagement marines locusts))
   (check-equal? (sim-verdict-recommended-action v-locust) 'retreat))
 
+(test-case "A visible Swarm Host cannot erase its landed Locusts from the fight"
+  ;; Replay formation with the mobile units in front of the Hosts.
+  (define (group id sym x count)
+    (for/list ([i (in-range count)])
+      (mk-unit (+ id i) sym (+ x (modulo i 2)) (+ 85.0 (quotient i 2)))))
+  (define allies (append (group 1 'immortal 75 4) (group 10 'stalker 72 10)))
+  (define hosts (group 20 'swarm-host 87 6))
+  (define guard (append (group 30 'roach 82 8) (group 40 'hydralisk 85 4)))
+  (define wave (group 50 'locust 86 12))
+  (define (evaluate attackers)
+    (simulate-squad-engagement allies (append guard attackers)))
+  (define with-wave (evaluate (append hosts wave)))
+  (define without-wave (evaluate hosts))
+  (check-equal? (sim-verdict-recommended-action without-wave) 'commit)
+  (check-equal? (sim-verdict-recommended-action with-wave) 'retreat)
+  (check-true (< (sim-verdict-surviving-value-frac with-wave)
+                 (sim-verdict-surviving-value-frac without-wave)))
+  (check-equal? (sim-verdict-recommended-action (evaluate wave)) 'retreat)
+  (check-equal? (evaluate (append hosts (group 50 'locust-mp 86 12))) with-wave)
+  (check-equal? (evaluate (append hosts (map (lambda (u) (hash-set u 'hallucination? #t)) wave)))
+                without-wave)
+  (check-equal? (sim-unit-profile-gnd-hits (lookup-sim-unit-profile 'locust-flying)) 0)
+  (check-true (sim-unit-profile-flying? (lookup-sim-unit-profile 'locust-mp-flying)))
+  ;; Exercise the live perception and state transition path on the same army.
+  (define reg (make-squad-registry))
+  (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (define intent
+    (make-default-macro-tactical-intent #:posture 'counter-timing #:timing-attack-ready? #t
+                                        #:primary-objective-xy '(88.0 . 88.0) #:defend-bases-xy '()))
+  (for ([u (in-list allies)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 0))
+  (set-squad-record-state! sq 'commit)
+  (set-squad-record-state-entered-frame! sq 0)
+  (define (step frame summons)
+    (define fp (build-frame-perception frame allies '() (append hosts guard summons) '()
+                                       #:race 'Protoss #:supply-used 36.0 #:supply-cap 45.0))
+    (step-squad-registry! reg fp #f intent #:ally-upgrades '(blink))
+    (squad-record-state sq))
+  (check-equal? (step 180 wave) 'retreat)
+  (check-equal? (step 412 '()) 'commit))
+
+(test-case "Adjacent groups still split by stealth, elevation and distance from the front"
+  ;; Interleaving the units forces the slower hash lookup for every group.
+  (define (unit id kind x z cloak)
+    (mk-unit id kind x 82.0 #:z z #:cloak cloak))
+  (define marines (for/list ([i (in-range 10)]) (mk-unit (+ 800 i) 'marine 81 82)))
+  (define banshees (list (unit 20 'banshee 86 8 1) (unit 21 'banshee 86 8 0)
+                         (unit 22 'banshee 86 14 0) (unit 23 'banshee 86 8 0)))
+  (define hydras (for/list ([i (in-range 4)]) (mk-unit (+ 50 i) 'hydralisk 86 82)))
+  (define clustered (append banshees hydras))
+  (define interleaved (append-map list banshees hydras))
+  (for ([force (list marines (cons (mk-unit 99 'raven 83 82) marines))])
+    (define verdict (simulate-squad-engagement force clustered))
+    (check-equal? verdict (simulate-squad-engagement force interleaved))
+    (check-equal? (sim-verdict-blocked-by-stealth? verdict) (eq? force marines)))
+  (define trailers
+    (for/list ([i (in-range 4)])
+      (mk-unit (+ 900 i) 'marine (if (even? i) 81 67) 82)))
+  (define front (for/list ([i (in-range 4)]) (mk-unit (+ 950 i) 'marauder 81 82)))
+  (check-equal? (simulate-squad-engagement (append front trailers) hydras)
+                (simulate-squad-engagement (append-map list front trailers) hydras)))
+
 (test-case "Mixed-owner on-screen support-tags partition cleanly by squad-registry owner without crash"
   ;; Reproduces Canary #4 / #16: co-located Adepts, Blink Stalkers, and dry High Templars owned across
   ;; 'main-army, 'harass-prong-a, and 'home-defense inside the active viewport must partition batches

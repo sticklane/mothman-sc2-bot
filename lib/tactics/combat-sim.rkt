@@ -17,7 +17,8 @@
 ;; using preallocated flonum vectors and cached unit profiles.
 ;; =============================================================================
 
-(require racket/fixnum
+(require racket/promise
+         racket/fixnum
          racket/flonum
          racket/list
          racket/math
@@ -100,7 +101,7 @@
 (define SIM-TIMED-SUMMON-VALUE 2.0)     ; physics: timed summons expire automatically with near-zero permanent kill value
 
 (define TIMED-SUMMON-SYMS
-  (hasheq 'locust #t 'locust-mp #t 'locust-mp-flying #t
+  (hasheq 'locust #t 'locust-mp #t 'locust-flying #t 'locust-mp-flying #t
           'broodling #t 'auto-turret #t 'infested-terran #t))
 
 ;; Keep placement BFS/territory helpers referenced cleanly.
@@ -145,6 +146,8 @@
    'infestor-burrowed 'infestor-burrowed
    'swarm-host-burrowed 'swarm-host-burrowed
    'swarm-host-mp 'swarm-host
+   'locust-mp 'locust
+   'locust-mp-flying 'locust-flying
    'voidray 'void-ray
    'broodlord 'brood-lord
    'observer-siege-mode 'observer-siege-mode
@@ -229,11 +232,11 @@
   (define empty-bunker? (eq? sym 'bunker-empty))
   (define lookup-sym
     (cond
-      [(eq? sym 'locust) 'locust-mp]
+      [(eq? sym 'locust-mp) 'locust]
+      [(eq? sym 'locust-mp-flying) 'locust-flying]
       [empty-bunker? 'bunker]
       [else sym]))
   (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE lookup-sym (lambda () #f)))
-  (define locust-fb? (and (not stats) (memq sym '(locust locust-mp))))
   (define nydus-fb? (memq sym '(nydus-worm nydus-canal)))
   (define overcharged-pylon? (eq? sym 'pylon-overcharged))
   (define max-hp
@@ -251,8 +254,7 @@
       [stats (to-fl (hash-ref stats 'armor 0.0) 0.0)]
       [nydus-fb? 1.0] ; physics: LotV Nydus Worm 1 base armor
       [else 0.0]))
-  (define speed  (if stats (flmax 0.0 (to-fl (hash-ref stats 'speed 0.0) 0.0))
-                     (if locust-fb? 2.62 0.0))) ; physics: LotV Locust ground speed 2.62 tps
+  (define speed (if stats (flmax 0.0 (to-fl (hash-ref stats 'speed 0.0) 0.0)) 0.0))
   (define radius
     (hash-ref SC2-UNIT-COLLISION-RADIUS-TABLE lookup-sym
               (lambda () (if stats (flmax 0.25 (to-fl (hash-ref stats 'radius 0.5) 0.5)) 0.5))))
@@ -279,7 +281,6 @@
        (flmax 12.5 (if stats (to-fl (hash-ref stats 'ground-range 12.5) 12.5) 12.5))] ; physics: 12.5t LotV Carrier Interceptor leash
       [stats (flmax 0.0 (to-fl (hash-ref stats 'ground-range 0.0) 0.0))]
       [overcharged-pylon? 7.0] ; physics: Photon Overcharge 7.0t weapon range
-      [locust-fb? 3.0] ; physics: LotV Locust acid spit range 3.0t
       [else 0.0]))
   (define a-rng0
     (cond
@@ -317,8 +318,6 @@
                (flmax 0.10 (sc2-weapon-spec-period gw))
                (flmax 0.10 g-rng0)
                (sc2-weapon-spec-ranged? gw))]
-      [locust-fb?
-       (values 2 10.0 1.0 0 0.0 0.0 0.86 3.0 #t)] ; physics: LotV Locust 2x10 dmg / 0.86s period
       [else
        (values 0 0.0 0.0 0 0.0 0.0 1.0 0.0 #f)]))
   (define-values (ah ab aub abm abo aubo ap ar arng?)
@@ -463,14 +462,14 @@
          (let* ([h (fp-entry-unit u)]
                 [raw (if (hash? h) (or (hash-ref h 'type #f) (hash-ref h 'unit-type #f) fs) fs)]
                 [s1 (normalize-mode-sym raw #f)])
-           (if (and (hash? h) (memq s1 '(lurker widow-mine roach infestor swarm-host)))
-               (normalize-mode-sym s1 (u-burrowed? h))
+           (if (and (memq s1 '(lurker widow-mine roach infestor swarm-host)) (u-burrowed? h))
+               (normalize-mode-sym s1 #t)
                s1)))]
     [(hash? u)
      (define raw (or (hash-ref u 'type #f) (hash-ref u 'unit-type 'unknown)))
      (define s1 (normalize-mode-sym raw #f))
-     (if (memq s1 '(lurker widow-mine roach infestor swarm-host))
-         (normalize-mode-sym s1 (u-burrowed? u))
+     (if (and (memq s1 '(lurker widow-mine roach infestor swarm-host)) (u-burrowed? u))
+         (normalize-mode-sym s1 #t)
          s1)]
     [else 'unknown]))
 
@@ -486,7 +485,7 @@
         (values (flmax 1.0 hp) (flmax 0.0 sh)))
       (values def-hp def-sh)))
 
-(define (u-energy u)
+(define (u-energy u sym)
   (define h (u-raw-hash u))
   (cond
     [(not (hash? h)) 0.0]
@@ -494,7 +493,7 @@
      (define ev (hash-ref h 'energy U-ENERGY-MISSING-SENTINEL))
      (cond
        [(not (eq? ev U-ENERGY-MISSING-SENTINEL)) (flmax 0.0 (to-fl ev 0.0))]
-       [(eq? (u-sym u) 'shield-battery)
+       [(eq? sym 'shield-battery)
         50.0] ; physics: LotV Shield Battery 50.0 starting energy when energy field is omitted
        [else 0.0])]))
 
@@ -519,87 +518,20 @@
         (eq? (sim-unit-profile-sym prof) 'widow-mine-burrowed)
         (eq? (sim-unit-profile-sym prof) 'roach-burrowed)
         (eq? (sim-unit-profile-sym prof) 'infestor-burrowed)
-        (and (u-burrowed? u) (sim-unit-profile-innate-cloak? prof))))
+        (and (sim-unit-profile-innate-cloak? prof) (u-burrowed? u))))
   (cond
     [explicit-detected? #f]
-    [opp-has-detection? #f]
-    [(or explicitly-undetected? innate-or-burrowed-stealth?) #t]
+    [(or explicitly-undetected? innate-or-burrowed-stealth?) (not (force opp-has-detection?))]
     [else #f]))
 
 (define (has-upgrade-sym? upgs sym)
   (and (pair? upgs) (not (not (memq sym upgs)))))
 
-(define (infer-weapon-armor-levels upgs)
-  (define w-lvl
-    (cond
-      [(or (has-upgrade-sym? upgs 'terran-infantry-weapons-3)
-           (has-upgrade-sym? upgs 'terran-vehicle-weapons-3)
-           (has-upgrade-sym? upgs 'terran-ship-weapons-3)
-           (has-upgrade-sym? upgs 'protoss-ground-weapons-3)
-           (has-upgrade-sym? upgs 'protoss-air-weapons-3)
-           (has-upgrade-sym? upgs 'zerg-melee-weapons-3)
-           (has-upgrade-sym? upgs 'zerg-missile-weapons-3)
-           (has-upgrade-sym? upgs 'zerg-flyer-weapons-3)) 3.0]
-      [(or (has-upgrade-sym? upgs 'terran-infantry-weapons-2)
-           (has-upgrade-sym? upgs 'terran-vehicle-weapons-2)
-           (has-upgrade-sym? upgs 'terran-ship-weapons-2)
-           (has-upgrade-sym? upgs 'protoss-ground-weapons-2)
-           (has-upgrade-sym? upgs 'protoss-air-weapons-2)
-           (has-upgrade-sym? upgs 'zerg-melee-weapons-2)
-           (has-upgrade-sym? upgs 'zerg-missile-weapons-2)
-           (has-upgrade-sym? upgs 'zerg-flyer-weapons-2)) 2.0]
-      [(or (has-upgrade-sym? upgs 'terran-infantry-weapons-1)
-           (has-upgrade-sym? upgs 'infantry-weapons-1)
-           (has-upgrade-sym? upgs 'terran-vehicle-weapons-1)
-           (has-upgrade-sym? upgs 'vehicle-weapons-1)
-           (has-upgrade-sym? upgs 'terran-ship-weapons-1)
-           (has-upgrade-sym? upgs 'protoss-ground-weapons-1)
-           (has-upgrade-sym? upgs 'ground-weapons-1)
-           (has-upgrade-sym? upgs 'protoss-air-weapons-1)
-           (has-upgrade-sym? upgs 'zerg-melee-weapons-1)
-           (has-upgrade-sym? upgs 'zerg-missile-weapons-1)
-           (has-upgrade-sym? upgs 'zerg-flyer-weapons-1)) 1.0]
-      [else 0.0]))
-  (define a-lvl
-    (cond
-      [(or (has-upgrade-sym? upgs 'terran-infantry-armor-3)
-           (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-3)
-           (has-upgrade-sym? upgs 'terran-vehicle-plating-3)
-           (has-upgrade-sym? upgs 'protoss-ground-armor-3)
-           (has-upgrade-sym? upgs 'protoss-air-armor-3)
-           (has-upgrade-sym? upgs 'zerg-ground-carapace-3)
-           (has-upgrade-sym? upgs 'zerg-ground-armor-3)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-3)
-           (has-upgrade-sym? upgs 'zerg-flyer-armor-3)) 3.0]
-      [(or (has-upgrade-sym? upgs 'terran-infantry-armor-2)
-           (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-2)
-           (has-upgrade-sym? upgs 'terran-vehicle-plating-2)
-           (has-upgrade-sym? upgs 'protoss-ground-armor-2)
-           (has-upgrade-sym? upgs 'protoss-air-armor-2)
-           (has-upgrade-sym? upgs 'zerg-ground-carapace-2)
-           (has-upgrade-sym? upgs 'zerg-ground-armor-2)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-2)
-           (has-upgrade-sym? upgs 'zerg-flyer-armor-2)) 2.0]
-      [(or (has-upgrade-sym? upgs 'terran-infantry-armor-1)
-           (has-upgrade-sym? upgs 'infantry-armor-1)
-           (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-1)
-           (has-upgrade-sym? upgs 'terran-vehicle-plating-1)
-           (has-upgrade-sym? upgs 'protoss-ground-armor-1)
-           (has-upgrade-sym? upgs 'ground-armor-1)
-           (has-upgrade-sym? upgs 'protoss-air-armor-1)
-           (has-upgrade-sym? upgs 'zerg-ground-carapace-1)
-           (has-upgrade-sym? upgs 'zerg-ground-armor-1)
-           (has-upgrade-sym? upgs 'ground-carapace-1)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-1)
-           (has-upgrade-sym? upgs 'zerg-flyer-armor-1)) 1.0]
-      [else 0.0]))
-  (values w-lvl a-lvl))
-
 (define (max-upg-tier upgs s1 s2 s3)
   (cond
-    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s3) 3.0] ; physics: +3 upgrade tier
-    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s2) 2.0] ; physics: +2 upgrade tier
-    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s1) 1.0] ; physics: +1 upgrade tier
+    [(for/or ([s (in-list s3)]) (memq s upgs)) 3.0] ; physics: +3 upgrade tier
+    [(for/or ([s (in-list s2)]) (memq s upgs)) 2.0] ; physics: +2 upgrade tier
+    [(for/or ([s (in-list s1)]) (memq s upgs)) 1.0] ; physics: +1 upgrade tier
     [else 0.0]))
 
 (define (unit-record-explicit-upgrades rec prof)
@@ -694,7 +626,7 @@
               (define s (u-sym u))
               (define p (lookup-sim-unit-profile s))
               (and (or (sim-unit-profile-detector? p)
-                       (and (eq? s 'oracle) (fl>= (u-energy u) 25.0))) ; physics: Oracle Revelation 25 energy
+                       (and (eq? s 'oracle) (fl>= (u-energy u s) 25.0))) ; physics: Oracle Revelation 25 energy
                    (let-values ([(ux uy) (u-xy u ref-x ref-y)])
                      (define dx (fl- ux ref-x))
                      (define dy (fl- uy ref-y))
@@ -725,6 +657,11 @@
                             #:ref-enemy-xy [ref-enemy-xy #f]
                             #:side-upgrades [side-upgs '()])
   (define acc-ht (make-hash))
+  ;; Groups often arrive together. Reuse the last accumulator for an exact
+  ;; match, preserving the hash iteration order for ties between groups.
+  (define last-group #f)
+  (define last-height #f)
+  (define last-trailing? #f)
   (define r2-max (fl* horizon-tiles horizon-tiles))
   (define ref-ex (if (pair? ref-enemy-xy) (car ref-enemy-xy) 0.0))
   (define ref-ey (if (pair? ref-enemy-xy) (cdr ref-enemy-xy) 0.0))
@@ -738,14 +675,11 @@
     (define dx (fl- ux locus-x))
     (define dy (fl- uy locus-y))
     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2-max))
+  ;; Only check parent damage for Broodlings. Share one result per side.
   (define has-brood-lord?
-    (for/or ([u (in-list units)])
-      (and (not (u-hallucination? u)) (eq? (u-sym u) 'brood-lord) (in-horizon? u))))
-  (define has-swarm-host?
-    (for/or ([u (in-list units)])
-      (and (not (u-hallucination? u))
-           (memq (u-sym u) '(swarm-host swarm-host-mp swarm-host-burrowed))
-           (in-horizon? u))))
+    (delay
+      (for/or ([u (in-list units)])
+        (and (not (u-hallucination? u)) (eq? (u-sym u) 'brood-lord) (in-horizon? u)))))
   (define has-bio-unit?
     (for/or ([u (in-list units)])
       (and (not (u-hallucination? u))
@@ -798,12 +732,11 @@
             'bunker-empty
             raw-sym))
       (define is-tumor? (hash-ref CREEP-TUMOR-SYMS sym #f))
-      (define dup-parent-summon?
-        (or (and has-brood-lord? (eq? sym 'broodling))
-            (and has-swarm-host? (memq sym '(locust locust-mp locust-flying locust-mp-flying)))))
+      ;; Brood Lords already model their attack. Swarm Hosts have no direct
+      ;; attack in the simulator, so landed Locusts supply all wave damage.
       (unless (or (eq? sym 'unknown)
                   (hash-ref NON-COMBAT-SKIP-SYMS sym #f)
-                  dup-parent-summon?
+                  (and (eq? sym 'broodling) (force has-brood-lord?))
                   (and is-tumor? has-armed-non-tumor?)
                   (and (not include-workers?) (memq sym '(scv probe drone)))
                   (and is-bldg?
@@ -842,13 +775,18 @@
                                      nydus-worm nydus-canal pylon-overcharged))))
             (define z (u-z rec))
             (define z-band (exact-round (fl* 0.5 z)))
-            (define key (list sym (sim-unit-profile-flying? prof) undet? z-band trailing-band?))
             (define-values (hp sh) (u-hp-sh rec prof))
             (define u-max-ehp (flmax 10.0 (fl+ (sim-unit-profile-max-hp prof) (sim-unit-profile-max-shield prof))))
             (define u-ehp-frac (clamp-fl (fl/ (flmax 1.0 (fl+ hp sh)) u-max-ehp) 0.01 1.0))
-            (define en (u-energy rec))
+            (define en (u-energy rec sym))
             (define tag (u-tag rec))
-            (define cur (hash-ref acc-ht key #f))
+            (define same-group?
+              (and last-group (eq? (vector-ref last-group 0) prof)
+                   (eq? (vector-ref last-group 9) undet?)
+                   (= last-height z-band) (eq? last-trailing? trailing-band?)))
+            (define key (and (not same-group?)
+                             (list sym (sim-unit-profile-flying? prof) undet? z-band trailing-band?)))
+            (define cur (if same-group? last-group (hash-ref acc-ht key #f)))
             (if cur
                 (begin
                   (vector-set! cur 1 (+ (vector-ref cur 1) 1))
@@ -862,8 +800,13 @@
                   (when (and (> tag 0) (fl< u-ehp-frac (vector-ref cur 11)))
                     (vector-set! cur 10 tag)
                     (vector-set! cur 11 u-ehp-frac)))
-                (hash-set! acc-ht key
-                           (vector prof 1 hp sh ux uy z en (list (cons ux uy)) undet? tag u-ehp-frac))))))))
+                (let ([fresh (vector prof 1 hp sh ux uy z en (list (cons ux uy)) undet? tag u-ehp-frac)])
+                  (hash-set! acc-ht key fresh)
+                  (set! last-group fresh)))
+            (unless same-group?
+              (when cur (set! last-group cur))
+              (set! last-height z-band)
+              (set! last-trailing? trailing-band?)))))))
   (for ([u (in-list units)]) (ingest! u #f))
   (for ([b (in-list bldgs)]) (ingest! b #t))
   (define raw-buckets
@@ -1130,7 +1073,6 @@
 
 (define (precompute-engagement-tables a-buckets e-buckets
                                        a-upgs e-upgs
-                                       a-wlvl a-alvl e-wlvl e-alvl
                                        choke-width
                                        ally-uphill-vision?
                                        on-creep?
@@ -1138,7 +1080,6 @@
                                        #:ally-buildings [ally-bldgs '()]
                                        #:enemy-units [enemy-units '()]
                                        #:enemy-buildings [enemy-bldgs '()])
-  (void a-wlvl a-alvl e-wlvl e-alvl)
   (define na (length a-buckets))
   (define ne (length e-buckets))
   (define a-vec (list->vector a-buckets))
@@ -2145,10 +2086,11 @@
     [(= acnt 0)
      (sim-verdict -500.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
     [else
+     ;; Check detector reach once, and only for a side facing stealth.
      (define ally-has-det?
-       (side-has-detection-near? ally-units ally-buildings emx emy allow-orbital-scan?))
+       (delay (side-has-detection-near? ally-units ally-buildings emx emy allow-orbital-scan?)))
      (define enemy-has-det?
-       (side-has-detection-near? enemy-units enemy-buildings amx amy #f))
+       (delay (side-has-detection-near? enemy-units enemy-buildings amx amy #f)))
 
      ;; Ally static defense only participates if located within engagement range of enemy centroid
      (define local-ally-bldgs
@@ -2344,13 +2286,10 @@
                    (sim-unit-profile-flying? p)))]))
 
         (define eff-choke (resolve-local-choke-width amx amy emx emy chokes choke-width))
-        (define-values (a-wlvl a-alvl) (infer-weapon-armor-levels ally-upgrades))
-        (define-values (e-wlvl e-alvl) (infer-weapon-armor-levels enemy-upgrades))
 
         (define pre
           (precompute-engagement-tables a-buckets e-buckets
                                         ally-upgrades enemy-upgrades
-                                        a-wlvl a-alvl e-wlvl e-alvl
                                         eff-choke uphill-vis? on-creep?
                                         #:ally-units ally-units
                                         #:ally-buildings local-ally-bldgs
@@ -2403,7 +2342,6 @@
              (define pre-tail
                (precompute-engagement-tables a-buckets tail-eb
                                              ally-upgrades enemy-upgrades
-                                             a-wlvl a-alvl e-wlvl e-alvl
                                              eff-choke uphill-vis? on-creep?
                                              #:ally-units ally-units
                                              #:ally-buildings local-ally-bldgs
@@ -2445,13 +2383,13 @@
 
         ;; Stealth block detection
         (define undetected-threat?
-          (and (not ally-has-det?)
-               (for/or ([eb (in-list e-buckets)])
+          (and (for/or ([eb (in-list e-buckets)])
                  (define ep (sim-bucket-prof eb))
                  (and (sim-bucket-undetected? eb)
                       (or (fx> (sim-unit-profile-gnd-hits ep) 0)
                           (fx> (sim-unit-profile-air-hits ep) 0)
-                          (eq? (sim-unit-profile-sym ep) 'widow-mine-burrowed))))))
+                          (eq? (sim-unit-profile-sym ep) 'widow-mine-burrowed))))
+               (not (force ally-has-det?))))
 
         ;; Danger-ring check on live visible enemies (<= erng + 2.0t vs >=9.0t artillery, <= erng + 0.5t otherwise)
         (define in-danger-ring?

@@ -119,7 +119,7 @@
      (check-= (sim-verdict-commit-net-delta v-with-int) (sim-verdict-commit-net-delta v-no-int) 1e-6)
      (check-= (sim-verdict-retreat-net-delta v-with-int) (sim-verdict-retreat-net-delta v-no-int) 1e-6)
 
-     ;; Broodling & Locust parent-hull dedup while preserving orphaned Locust kiting
+     ;; Brood Lords account for Broodling damage. Orphaned Locusts still force kiting.
      (define bls (mk-many 'brood-lord 4 120.0 120.0 1.5))
      (define blings (mk-many 'broodling 16 114.0 114.0 2.0))
      (define stalkers-12 (mk-many 'stalker 12 112.0 112.0 2.0))
