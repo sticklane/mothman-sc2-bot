@@ -32,7 +32,8 @@
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt"
-         (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values)
+         (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values
+                  zerg-reaper-defense-count)
          "worker-and-expand-governor.rkt"
          (only-in "infra-scaler.rkt"
                   perception-aware-total-bldgs
@@ -57,6 +58,7 @@
          detect-early-tvp-3gate-chargelot-rush?
          pvz-phoenix-cap-metrics
          zvt-mass-viking-ground-pivot?
+         zerg-reaper-defense-ready?
          zvp-heavy-immortal-comp?
          terran-max-live-ravens-cc
          zerg-max-live-vipers-cc
@@ -107,6 +109,25 @@
 (define CC-HIGH-BANK-CAPITAL-GAS-MIN  400)   ; physics: >= 400G Vespene reserve unlocks >100G siege-breaker/capital bank flush
 (define CC-SIEGE-BREAKER-CAPITAL-SYMS
   '(battlecruiser thor liberator brood-lord carrier tempest colossus))
+
+(define (zerg-reaper-defense-ready? fp anchors reapers safety-floor)
+  (define home
+    (and (hash? anchors) (or (hash-ref anchors 'main #f) (hash-ref anchors 'base #f))))
+  (and (frame-perception? fp) (pair? home) (real? (car home)) (real? (cdr home))
+       (let ([queens 0] [support 0.0])
+         ;; Recheck local support after casualties and move-outs. Keep the
+         ;; inject Queens separate from the mobile army safety floor.
+         (fp-grid-for-each-within
+          (frame-perception-ally-ground-grid fp)
+          (car home) (cdr home) 34.0 ; physics: inner home threat perimeter
+          (lambda (e _d2)
+            (when (fp-entry-ready-ally? e)
+              (case (fp-entry-sym e)
+                [(queen) (set! queens (add1 queens))]
+                [(zergling roach) (set! support (+ support (fp-entry-sup e)))])))
+          #:include-bldgs? #f)
+         (and (>= queens 2) ; pro-data: two Queens by 2:45 in 32 of 36 ZvT defenses
+              (>= support (max reapers safety-floor)))))) ; physics: one supply per Reaper
 
 ;; Per-engine-state detector/transport loss cooldown & stalemate trackers
 (define *detector-loss-cooldown-table* (make-weak-hasheq))
@@ -8805,10 +8826,13 @@
              (and ts (> (threat-summary-air-combat-cnt ts) 0)))))
 
   (define enemy-reaper-cnt-main
-    (max (ht-fl enemy-dist 'reaper 0.0) (obs-enemy-unit-cnt-pre 'reaper)))
+    (let ([forecast (max (ht-fl enemy-dist 'reaper 0.0) (obs-enemy-unit-cnt-pre 'reaper))])
+      (if (eq? race 'Zerg)
+          (zerg-reaper-defense-count sum fp e-rax-cnt-pre forecast)
+          forecast)))
   (define early-mass-reaper-threat?
     (and (< frame 8064) ; pro-data: W57-P0-3 < 6:00 (8064f @ 22.4fps) early mass-Reaper pressure window (#5185191)
-         (>= enemy-reaper-cnt-main 3.0))) ; physics: >= 3 confirmed Reapers require immediate home CyberCore/Battery/Stalker or Hellion/Cyclone or Queen/Ling/Roach
+         (>= enemy-reaper-cnt-main 3.0))) ; physics: >= 3 likely Reapers require immediate home CyberCore/Battery/Stalker or Hellion/Cyclone or Queen/Ling/Roach
   (define enemy-tempest-cnt-main
     (max (ht-fl enemy-dist 'tempest 0.0) (obs-enemy-unit-cnt-pre 'tempest)))
   (define enemy-cap-air-sup-main
@@ -14681,6 +14705,25 @@
                     (- (- SC2-MAX-SUPPLY ground-supply-reserve-cnt)
                        (+ (inexact->exact (ceiling (macro-step-input-supply-used input)))
                           committed-sup)))))))
+  ;; Once covered, additional defenders compete at ordinary priority
+  ;; so they cannot continuously cancel Drone and tech reservations.
+  (define reapers-covered?
+    (and (eq? race 'Zerg) early-mass-reaper-threat?
+         (eq? posture 'macro-expand) (>= r-bases 2)
+         (not imminent-home-danger?) (not contested-inner-breach?)
+         (zerg-reaper-defense-ready? fp (macro-step-input-anchors-xy input)
+                                     enemy-reaper-cnt-main s-safe)))
+  (define (urgent-reaper-defender? u)
+    (and early-mass-reaper-threat?
+         (case race
+           [(Protoss) (eq? u 'stalker)]
+           [(Terran)  (or (memq u '(hellion cyclone marauder))
+                          (and (eq? u 'reaper)
+                               (or (> (count-equivalent-structures tot 'factory) 0)
+                                   (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas
+           [(Zerg)    (and (not reapers-covered?) (memq u '(queen zergling roach)))]
+           [else #f])))
+
   ;; W50-P0-1: Zerg < 5:30 (7392f) unpressured early-macro harmony (5m 1,358 vs 783 over-army fix).
   ;; When home is unbreached, no rush/cheese/air-threat is detected, and Drones < 44, keep a modest
   ;; defensive Queen + ~6-8 Ling (~4 supply) safety floor instead of Larva-flushing excess army
@@ -15819,16 +15862,7 @@
          (and (eq? u 'thor)
               thor-needs-open-fac-tl?
               (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))) ; physics: W57-P0-1 interleave 11t HIP Thors ahead of Viking drain on open FactoryTechLab
-       (define early-reaper-core-def-u?
-         (and early-mass-reaper-threat?
-              (case race
-                [(Protoss) (eq? u 'stalker)]
-                [(Terran)  (or (memq u '(hellion cyclone marauder))
-                               (and (eq? u 'reaper)
-                                    (or (> (count-equivalent-structures tot 'factory) 0)
-                                        (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas before home Reaper
-                [(Zerg)    (memq u '(queen zergling roach))]
-                [else      #f])))
+       (define early-reaper-core-def-u? (urgent-reaper-defender? u))
        (define first-4-bl-u?
          (and (eq? u 'brood-lord)
               (< have-cnt bl-core-target-cnt) ; physics: W55-P0-1C + W58-P0-3B first 6-8 Brood Lords vs >= 6-8 Tanks (4 default) break siege lines ahead of ground filler
@@ -16701,16 +16735,7 @@
            (corruptor-escrow-legal?)))
     (define thor-cap-air-core-prio?
       (and (eq? u 'thor) thor-needs-open-fac-tl?)) ; physics: W57-P0-1 nonstop 11t HIP Thors at T1-core vs >= 12 supply capital air
-    (define early-reaper-t0-prio?
-      (and early-mass-reaper-threat?
-           (case race
-             [(Protoss) (eq? u 'stalker)]
-             [(Terran)  (or (memq u '(hellion cyclone marauder))
-                            (and (eq? u 'reaper)
-                                 (or (> (count-equivalent-structures tot 'factory) 0)
-                                     (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas before home Reaper
-             [(Zerg)    (memq u '(queen zergling roach))]
-             [else      #f])))
+    (define early-reaper-t0-prio? (urgent-reaper-defender? u))
     (define early-tvp-chargelot-t0-prio?
       (and early-tvp-3gate-chargelot-main?
            (or (and (eq? u 'widow-mine) (< (count-equivalent-units units 'widow-mine) 3)) ; physics: W62-P0-2D WidowMine + Hellbat + Marauder defense vs 3-Gate Chargelots (#5189896)

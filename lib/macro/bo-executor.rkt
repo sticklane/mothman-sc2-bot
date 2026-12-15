@@ -39,7 +39,20 @@
          build-bo-eval-world-and-scouts
          playbook-owns-pre16-supply?
          reaper-expand-window?
+         zerg-reaper-defense-count
          run-bo-executor!)
+
+(define (zerg-reaper-defense-count sum fp barracks forecast)
+  ;; On a confirmed expansion with one Barracks, a single scout can
+  ;; inflate the production forecast for minutes. Wait for corroboration
+  ;; before spending emergency reserves. Retain early warning in fog.
+  (define seen
+    (max (if (frame-perception? fp) (fp-enemy-count fp 'reaper) 0)
+         (if sum (hash-ref (opponent-world-summary-known-unit-counts sum) 'reaper 0) 0)))
+  (if (and sum (>= (opponent-world-summary-confirmed-bases sum) 2)
+           (< barracks 2) (< seen 2)) ; pro-data: multi-Reaper or multi-Barracks pressure
+      seen
+      (max seen forecast)))
 
 (define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
 (define BO-EARLY-POOL-MAX-FRAME    3800)  ; pro-data: <= 2:50 early Zergling sighting marks early pool
@@ -3030,13 +3043,14 @@
              (>= (bo-eval-world-total-bases world) 2) ; physics: natural started
              (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'spawning-pool) 0)
              (> (ledger-open-slot-count ledger 'townhall-any) 0))
+    (define reapers (zerg-reaper-defense-count sum fp e-rax-bo e-reaper-bo))
     (define reaper-defense?
       (and (<= frame BO-EARLY-RUSH-UNIT-MAX-FR)
            (not (bo-scout-signals-enemy-worker-rush? scouts))
-           (or (>= e-reaper-bo 2) ; pro-data: multi-Reaper rush
+           (or (>= reapers 2) ; pro-data: multi-Reaper rush
                (and (>= e-rax-bo 2) ; pro-data: second Barracks supports continued Reaper production
                     (zero? (+ e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
-                    (or (positive? e-reaper-bo)
+                    (or (positive? reapers)
                         (and sum (= conf-eb-grad 1)
                              (>= (opponent-world-summary-confirmed-geysers sum) 2))))))) ; physics: both main gases
     (define w (world-with-ledger-commits world ledger))
@@ -3045,7 +3059,7 @@
         [reaper-defense?
          ;; In 32 of 36 pro ZvT openings facing 3+ early Reapers, two Queens
          ;; finished by 2:45. The same number had three by 3:35.
-         (- (if (>= e-reaper-bo 3) 3 2) ; pro-data: two-base defense and reinforcement
+         (- (if (>= reapers 3) 3 2) ; pro-data: two-base defense and reinforcement
             (ht-int (bo-eval-world-live-units w) 'queen))]
         ;; A safe direct handoff can skip the followup build's first inject Queen.
         [(and cheese-followup-active? eff-handoff?

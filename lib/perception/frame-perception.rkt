@@ -65,6 +65,7 @@
 
  ;; Entry Flag Predicates
  fp-entry-combat?
+ fp-entry-ready-ally?
  fp-entry-true-worker?
  fp-entry-anti-air?
  fp-entry-non-combat-scout?
@@ -863,6 +864,9 @@
 (define (fp-entry-combat? e)
   (and (not (fp-entry-bldg? e))
        (fx= (fxand (fp-entry-flags e) MASK-ENEMY-COMBAT-EXCL) 0)))
+
+(define (fp-entry-ready-ally? e)
+  (fx= (fxand (fp-entry-flags e) (fxior FLAG-HALLUCINATION FLAG-IN-PROGRESS)) 0))
 
 (define (fp-entry-true-worker? e)
   (and (not (fp-entry-bldg? e))

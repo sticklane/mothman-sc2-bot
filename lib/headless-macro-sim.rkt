@@ -302,7 +302,8 @@
        [(Terran)  'Protoss]
        [else      'Terran])]
     [(cloaked-dt-3m50 capital-air-skytoss-8m00 blocked-nat-2m10) 'Protoss]
-    [(two-base-siege-tank-push-4m30 proxy-rax-bunker-2m00) 'Terran]
+    [(two-base-siege-tank-push-4m30 proxy-rax-bunker-2m00
+      reaper-pressure reaper-blind reaper-scout) 'Terran]
     [(early-ling-flood-2m15 passive-air-zvz) 'Zerg]
     [else 'Terran]))
 
@@ -350,6 +351,27 @@
     (case enemy-race [(Zerg) 'roach] [(Terran) 'marine] [else 'stalker]))
 
   (cond
+    ;; Targeted regression scripts. Keep one tag per arrival across observations.
+    [(memq script '(reaper-pressure reaper-blind reaper-scout))
+     (define scout? (eq? script 'reaper-scout))
+     (define arrivals
+       (if scout? '(146) '(146 178 184 212 219 225))) ; pro-data: early ZvT Reaper wave fixture
+     (define pack
+       (for/list ([arrive (in-list arrivals)] [i (in-naturals)]
+                  #:when (and (>= sec arrive) (or (not scout?) (< sec 240.0)))) ; physics: scout leaves at 4:00
+         (mk-sim-entity (+ 9200 i) 'reaper (+ 35.0 i) 36.0 #:hp 60.0)))
+     (define buildings
+       (cond
+         [(or (eq? script 'reaper-blind) (< sec 100.0)) '()] ; physics: scout arrives at 1:40
+         [else
+          (list* (mk-sim-entity 9000 'command-center ex ey #:hp 1500.0)
+                 (mk-sim-entity 9001 'barracks (- ex 6.0) ey #:hp 1000.0)
+                 (mk-sim-entity 9002 'refinery (+ ex 4.0) ey #:hp 500.0)
+                 (if scout?
+                     (list (mk-sim-entity 9004 'command-center enx eny #:hp 1500.0))
+                     (list (mk-sim-entity 9003 'barracks (- ex 6.0) (- ey 4.0) #:hp 1000.0)
+                           (mk-sim-entity 9005 'refinery (+ ex 4.0) (+ ey 4.0) #:hp 500.0))))]))
+     (values pack buildings (pair? pack) (length pack) #f #f #f)]
     [(peaceful-script? script)
      (define b-cnt
        (cond [(>= sec 480.0) 4] ; pro-data: 8:00 4th base

@@ -1680,6 +1680,68 @@
     (check-true wave? "Only finished units count toward the first attack")
     (check-true prism? "The second Immortal must leave time to finish the Prism")))
 
+(test-case "ZvT distinguishes one scout at an expansion from a supported Reaper wave"
+  (define (known bases n)
+    (mk-owm-summary #:enemy-race 'Terran #:confirmed-bases bases #:known-units (hasheq 'reaper n)))
+  (define fp
+    (build-frame-perception 4500 '() '() (list (mk-fp-unit 901 'reaper 35 36)) '() #:race 'Zerg))
+  (check-equal? (zerg-reaper-defense-count (known 2 1) fp 1 4) 1)
+  (check-equal? (zerg-reaper-defense-count (known 2 1) fp 2 4) 4)
+  (check-equal? (zerg-reaper-defense-count (known 2 2) fp 1 4) 4)
+  (check-equal? (zerg-reaper-defense-count (known 1 1) fp 1 4) 4)
+  (check-equal? (zerg-reaper-defense-count (known 2 5) fp 1 3) 5))
+
+(test-case "ZvT emergency priority depends on ready defenders near home"
+  (define (covered? x progress reapers floor)
+    (define fp
+      (build-frame-perception
+       4500 (list (mk-fp-unit 1 'queen 33 33)
+                  (mk-fp-unit 2 'queen 48 33 #:build-progress progress)
+                  (mk-fp-unit 3 'roach 40 34)
+                  (mk-fp-unit 4 'roach x 34))
+       '() '() '() #:race 'Zerg))
+    (zerg-reaper-defense-ready? fp (hasheq 'main (cons 32.0 32.0)) reapers floor))
+  (check-true (covered? 41 1.0 4 4))
+  (check-false (covered? 100 1.0 4 4))
+  (check-false (covered? 41 0.4 4 4))
+  (check-false (covered? 41 1.0 5 4))
+  (check-false (covered? 41 1.0 4 5)))
+
+(test-case "ZvT keeps its early Queens and resumes Drone production through Reaper pressure"
+  (for ([script '(reaper-pressure reaper-pressure reaper-blind reaper-scout)]
+        [loss? '(#f #t #t #f)]
+        [min-drones '(26 23 23 35)])
+    (define hit? #f)
+    (define first-pair #f)
+    (define third #f)
+    (define live #f)
+    (define emergency? #f)
+    (run-headless-macro-trajectory
+     'Zerg script #:playbook (lookup-playbook-by-id 'ZvT-16-HATCH-MACRO)
+     #:dt-frames 16 #:horizon-frames (SC2-SECONDS->FRAMES 300)
+     #:fault-injector
+     (lambda (st out frame)
+       (set! live (hms-state-units st))
+       (define queens (hash-ref live 'queen 0))
+       (when (and (not first-pair) (>= queens 2)) (set! first-pair frame))
+       (when (and (not third) (>= queens 3)) (set! third frame))
+       (when (and loss? (not hit?) (>= frame (SC2-SECONDS->FRAMES 218)))
+         (set! hit? #t)
+         (for ([u '(drone queen zergling)] [n '(2 1 6)])
+           (hash-update! live u (lambda (v) (- v n)))))
+       (for ([o (in-list (macro-step-output-orders out))])
+         (when (memq (macro-order-reason o)
+                     '(reaper-defense-queen anti-mass-reaper-mineral-spine
+                       anti-mass-reaper-roach-warren anti-mass-reaper-ling-speed))
+           (set! emergency? #t)))))
+    (with-check-info (['script script] ['loss? loss?])
+      (check-equal? hit? loss?)
+      (check-true (and first-pair (<= first-pair (SC2-SECONDS->FRAMES 165))))
+      (check-true (and third (<= third (SC2-SECONDS->FRAMES 215))))
+      (check-equal? emergency? (not (eq? script 'reaper-scout)))
+      (check-true (>= (hash-ref live 'queen 0) 3))
+      (check-true (>= (hash-ref live 'drone 0) min-drones)))))
+
 ;; Exercise supply triggers with the actual worker, larva and escrow controllers.
 ;; The default macro trajectory cannot catch a stall specific to a cheese opening.
 (let ()
