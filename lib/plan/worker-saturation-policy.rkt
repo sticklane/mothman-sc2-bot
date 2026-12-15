@@ -57,6 +57,7 @@
  (struct-out sat-mineral-info)
  (struct-out sat-mule-info)
  (struct-out sat-directive)
+ worker-return-batches
  compute-flow-balanced-gas-target
  evaluate-worker-saturation-policy!
  evaluate-worker-saturation-proposals
@@ -266,6 +267,51 @@
   (or (sat-base-info-flying? b)
       (memq (sat-base-info-unit-type b) '(command-center-flying orbital-command-flying))
       (memv (sat-base-info-unit-type b) '(136 134))))
+
+(define (th-lethal-evac? th)
+  (define v (sat-base-info-enemy-threat-near? th))
+  (or (eq? v 'lethal)
+      (and (real? v) (>= v 5000.0)))) ; physics: confirmed lethal overrun or HP-loss evacuation
+
+;; A scout and workers displaced by different raids can be on opposite sides
+;; of the same fight. Choose a route per worker before batching MOVE orders.
+(define (worker-return-batches workers bases returning frame fp home)
+  (define anchors
+    (for/list ([b (in-list bases)]
+               #:when (and (sat-base-info-ready? b)
+                           (not (base-is-flying? b))
+                           (not (th-lethal-evac? b))))
+      b))
+  (define exposed? (make-worker-route-check fp home))
+  (define groups (make-hasheq))
+  (for ([w (in-list workers)] #:when (pair? anchors))
+    (define id (sat-worker-info-tag w))
+    (define last-frame (hash-ref returning id #f))
+    (when (and last-frame
+               (>= (- frame last-frame)
+                   (if (zero? (worker-ab w))
+                       (SC2-SECONDS->FRAMES 2.14) ; governor-param: idle recovery
+                       (SC2-SECONDS->FRAMES 5.0)))) ; governor-param: minimap cruise
+      (define sx (sat-worker-info-x w))
+      (define sy (sat-worker-info-y w))
+      (define (distance b)
+        (fl-dist (fl-num sx) (fl-num sy)
+                 (fl-num (sat-base-info-x b)) (fl-num (sat-base-info-y b))))
+      (define ordered (if (null? (cdr anchors)) anchors (sort anchors < #:key distance)))
+      ;; Prefer a clear approach to a quiet base. If every route crosses
+      ;; fire, keep a way home for stranded scouts and retry on new evidence.
+      (define-values (quiet threatened)
+        (partition (lambda (b) (not (threat-flag? (sat-base-info-enemy-threat-near? b)))) ordered))
+      (define (clear? b)
+        (not (exposed? sx sy (sat-base-info-x b) (sat-base-info-y b))))
+      (define target
+        (or (and (null? (cdr ordered)) (car ordered))
+            (findf clear? quiet)
+            (findf clear? threatened)
+            (if (pair? quiet) (car quiet) (car ordered))))
+      (hash-update! groups target (lambda (ids) (cons id ids)) '())))
+  (for/list ([b (in-list anchors)] #:when (hash-has-key? groups b))
+    (cons b (reverse (hash-ref groups b)))))
 
 (define (worker-ab w)
   (safe-int (sat-worker-info-order-ability-id w) 0))
@@ -596,10 +642,6 @@
 
   (define (th-combat-unsafe? th)
     (threat-flag? (sat-base-info-enemy-threat-near? th)))
-  (define (th-lethal-evac? th)
-    (define v (sat-base-info-enemy-threat-near? th))
-    (or (eq? v 'lethal)
-        (and (real? v) (>= v 5000.0)))) ; physics: >=5000.0 marks confirmed lethal overrun or HP-loss evacuation
   (define (th-evac-cooldown-active? th)
     (< (- cur-loop (hash-ref evac-last-ht (sat-base-info-tag th) -1000)) 112)) ; governor-param: 112f (5.0s) base-evacuation hysteresis cooldown
   (define (th-safety-score th)

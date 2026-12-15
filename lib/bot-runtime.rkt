@@ -5599,7 +5599,7 @@
   (define pending-scout-wid #f)
   (define pending-scout-commit #f)
   (define pending-proxy-move #f)
-  (define pending-return-wids '())
+  (define pending-returns '())
   (define pending-depot-lower-bids '())
   (define pending-scan-actor #f)
   (define pending-scan-pre-push? #f)
@@ -14265,8 +14265,7 @@
 
   ;; Safe Anchor Handback (`0` cross-map orphans, `0` `FP-4` enemy-base drill drops):
   ;; For ANY `'returning-home` scout or non-builder idle worker with `min_dist_to_own_th > 18.0t`,
-  ;; hold `excl? = #t` in `ret-wht` and issue `'minimap-coarse` `MOVE (16)` (`112f` cadence) toward
-  ;; `(base-x, base-y)`, releasing ONLY once `dist(w, own_ready_th) <= 14.0t` (or unit died).
+  ;; reserve the worker until it reaches a ready base. Saturation chooses the return route.
   (when (pair? workers)
     (define active-scout-ph-now (hash-ref scout-st-top 'v2-scout-phase #f))
     (for ([rwid (in-list (hash-keys ret-wht))])
@@ -14287,6 +14286,7 @@
         (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
         (when (and (> wid 0) ; physics: positive worker tag
                    (not (hash-has-key? ret-wht wid))
+                   (not (set-member? raid-evac-active-wset wid))
                    (not (set-member? claimed-builders wid))
                    (not (set-member? leased-def-set wid))
                    (not (set-member? proxy-wset-all wid))
@@ -14308,38 +14308,7 @@
                         (safe-nonneg-int (hash-ref w-ord0 'ability-id (hash-ref w-ord0 'ability_id 0)) 0) ; physics: 0 null ability
                         0)))) ; physics: 0 null ability
             (when (memv w-ab '(0 18 3665 3793)) ; physics: idle / hold / stop worker orders
-              (hash-set! ret-wht wid -1000)))))) ; governor-param: -1000 triggers immediate home MOVE
-    (when (> (hash-count ret-wht) 0) ; physics: >0 active returning workers
-      (define due-ret-wids
-        (for/list ([(rwid last-rf) (in-hash ret-wht)]
-                   #:when (let ([rw (hash-ref workers-by-id rwid #f)])
-                            (and rw
-                                 (let ([rab (safe-nonneg-int (hash-ref rw 'order-ability-id 0) 0)]) ; physics: 0 idle ability
-                                   (or (>= (- frame last-rf) 112) ; governor-param: 112f (5.0s) minimap return cadence
-                                       (and (zero? rab) (>= (- frame last-rf) 48))))))) ; governor-param: 48f idle worker recovery
-          rwid))
-      (when (pair? due-ret-wids)
-        (define ret-anchor
-          (if (<= (min-dist-to-own-th base-x base-y) 6.0) ; physics: <=6.0t main TownHall alive at (base-x, base-y)
-              (cons base-x base-y)
-              (car own-ready-th-pts)))
-        (define urgent-build-cancel-ret?
-          (ormap (lambda (rwid)
-                   (define rw (hash-ref workers-by-id rwid #f))
-                   (and rw (worker-has-engine-build-order? rw)))
-                 due-ret-wids))
-        (set! pending-return-wids due-ret-wids)
-        (set! macro-intents
-              (cons (fp2:make-intent-cmd
-                     #:source 'macro-scout
-                     #:priority (if urgent-build-cancel-ret? 1 3) ; governor-param: P1 proxy-build abort recall vs P3 routine return
-                     #:squad-or-group-id 'worker-return
-                     #:unit-tags due-ret-wids
-                     #:ability-id 16 ; physics: AbilityId.MOVE = 16
-                     #:target-kind 'point
-                     #:target-x (car ret-anchor)
-                     #:target-y (cdr ret-anchor))
-                    macro-intents)))))
+              (hash-set! ret-wht wid -1000))))))) ; governor-param: -1000 triggers immediate home MOVE
 
   (define nuke-evac-until-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-nuke-evac-until-ht (lambda () (make-hasheqv))))
@@ -14703,6 +14672,25 @@
          excl?
          excl?)))
 
+    (when (positive? (hash-count ret-wht))
+      (set! pending-returns
+            (wsat:worker-return-batches sat-workers sat-bases ret-wht frame step-fp our-ground-bfs))
+      (for ([batch (in-list pending-returns)])
+        (define th (car batch))
+        (define urgent?
+          (for/or ([id (in-list (cdr batch))])
+            (worker-has-engine-build-order? (hash-ref workers-by-id id))))
+        (set! macro-intents
+              (cons (fp2:make-intent-cmd
+                     #:source 'macro-scout
+                     #:priority (if urgent? 1 3) ; governor-param: proxy-build abort vs routine return
+                     #:squad-or-group-id (string->symbol (format "worker-return-~a" (wsat:sat-base-info-tag th)))
+                     #:unit-tags (cdr batch)
+                     #:ability-id 16 ; physics: MOVE
+                     #:target-kind 'point
+                     #:target-x (wsat:sat-base-info-x th)
+                     #:target-y (wsat:sat-base-info-y th))
+                    macro-intents))))
     (define fr-rep (and m-out (m2:macro-step-output-flow-report m-out)))
     (define bo-front-sat (and m-out (m2:macro-step-output-bo-front m-out)))
     (define heavy-wr-sat?
@@ -17320,8 +17308,10 @@
         (hash-set! ss 'v2-scout-dispatched? #t)
         (hash-set! ss 'v2-scout-last-cmd-frame frame)
         (hash-set! ss 'v2-scout-last-wp-key (cons s-ph s-idx))))
-    (for ([rwid (in-list pending-return-wids)])
-      (when (fp2:emitted-cmd-sig-present? emitted-sigs rwid 16) ; physics: 16 = MOVE
+    (for* ([batch (in-list pending-returns)] [rwid (in-list (cdr batch))])
+      (define th (car batch))
+      (when (fp2:emitted-cmd-sig-point-near? emitted-sigs rwid 16
+              (wsat:sat-base-info-x th) (wsat:sat-base-info-y th) 2.5) ; physics: minimap MOVE snapping
         (hash-set! ret-wht rwid frame)))
     (when (and (vector? pending-prepool-kite-commit)
                (ormap (lambda (kwid) (fp2:emitted-cmd-sig-present? emitted-sigs kwid 16)) ; physics: 16 = MOVE
