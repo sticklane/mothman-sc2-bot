@@ -232,11 +232,18 @@
                    'minerals 1500 'mineral-contents 1500)))
     (define workers-ordered? #f)
     (define guard-ordered? #f)
-    (for ([f (in-range 400 548 4)])
+    (define recalled? #f)
+    (define reengaged? #f)
+    (for ([f (in-range 400 816 4)])
+      ;; First the whole wave peels off, then it returns to the miners.
+      (define outside? (<= 560 f 700))
+      (define chasing? (<= 560 f 608))
       (define joined? (>= f 444))
       (define attackers
         (for/list ([i (in-range 15)])
-          (point (+ i 300) 'probe (if (and (<= 444 f 516) (zero? i)) 10.3 5.0)
+          (point (+ i 300) 'probe (cond [outside? 12.8]
+                                       [(and (<= 444 f 516) (zero? i)) 10.3]
+                                       [else 5.0])
                  (- (* 0.25 i) 2.0) (if (zero? i) 5 40))))
       (define obs
         (hash 'frame f 'race race 'actual-race race 'opponent-requested-race 'Protoss
@@ -244,9 +251,11 @@
               'supply-used 16 'supply-cap 23 'supply-left 7 'minerals 100 'gas 0
               'base-x 141.0 'base-y 137.0 'enemy-x (x 65.0) 'enemy-y 40.0
               'natural-x (x 26.0) 'natural-y 141.0 'map-width 260 'map-height 196
-              'mineral-patches patches
+              'mineral-patches patches 'neutral-units patches
               'ally-buildings (list (hash-set (point 200 hall 0.0 0.0 1500) 'build-progress 1.0))
-              'ally-units (if joined? (cons (point 400 guard 3.0 3.0 40) miners) miners)
+              'ally-units (if joined? (cons (hash-set (point 400 guard (if chasing? 11.4 3.0) 0.0 40)
+                                                'order-ability-id (if (and outside? recalled?) 16 23))
+                                      miners) miners)
               'enemy-units attackers))
       (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
       (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
@@ -254,11 +263,38 @@
         (define tags (fairplay-unit-cmd-unit-tags c))
         (define miners? (ormap (lambda (t) (<= 100 t 115)) tags))
         (when (member 400 tags)
-          (check-false miners?)
-          (set! guard-ordered? #t))
-        (when (and miners? (= 23 (fairplay-unit-cmd-ability-id c)))
+          (cond
+            [outside?
+             (check-false (= 23 (fairplay-unit-cmd-ability-id c)) "Do not renew pursuit")
+             (when (and chasing? (= 16 (fairplay-unit-cmd-ability-id c)))
+               (check-true (< (abs (- (fairplay-unit-cmd-target-x c) (x 0.0))) 5.0))
+               (set! recalled? #t))]
+            [(< f 560) (check-false miners?) (set! guard-ordered? #t)]
+            [(= 23 (fairplay-unit-cmd-ability-id c)) (set! reengaged? #t)]))
+        (when (and (< f 560) miners? (= 23 (fairplay-unit-cmd-ability-id c)))
           (check-equal? (fairplay-unit-cmd-target-unit-tag c) 0)
           (check-= (fairplay-unit-cmd-target-x c) (x 5.0) 1.5)
           (when (< f 520) (set! workers-ordered? #t)))))
     (check-true workers-ordered?)
-    (check-true guard-ordered?)))
+    (check-true guard-ordered?)
+    (check-true recalled?)
+    (check-true reengaged?)))
+
+(test-case "A split worker rush draws displaced guards home without abandoning exposed buildings"
+  (define (at id type x) (hash 'id id 'type type 'x x 'y 40.0 'hp 40))
+  (define (post #:x [x 53.0] #:extra [extra '()] #:guards [n 2] #:attackers [more '()])
+    (define us (cons (at 1 'drone 35.0)
+                     (for/list ([i (in-range n)]) (at (+ 10 i) 'zergling 51.0))))
+    (define enemies (append more (for/list ([i (in-range 4)]) (at (+ 100 i) 'scv x))))
+    (define fp (build-frame-perception 640 us (cons (at 3 'hatchery 40.0) extra)
+                                       enemies '() #:race 'Zerg))
+    (worker-rush-guard-post
+     fp (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) 40.0 40.0 22.0)
+     (list (hash-set (at 4 'mineral-field 34.0) 'mineral-contents 1500))))
+  (check-true (guard-post-clear? (post)))
+  (check-false (guard-post-clear? (post #:attackers (list (at 300 'scv 35.0)))))
+  (check-false (post #:x 31.0))
+  (check-false (post #:extra (list (at 7 'spawning-pool 51.0))))
+  (check-false (post #:extra (list (at 8 'hatchery 62.0))))
+  (check-false (post #:guards 4))
+  (check-false (post #:attackers (list (at 300 'marine 46.0)))))

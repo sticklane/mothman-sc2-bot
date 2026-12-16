@@ -4801,10 +4801,37 @@
          #:nat-x [nat-x home-x]
          #:nat-y [nat-y home-y]
          #:known-enemy-pts [known-enemy-pts '()])
+  (define post
+    (and (eq? sid 'home-defense) (pair? rem-units) (positive? (rem-fn))
+         (ormap (lambda (u) (memq (uh-sym u) '(zergling zealot marine))) rem-units)
+         (worker-rush-guard-post fp enemy-entries neutral-units)))
+  (define-values (returning active)
+    (if post
+        (partition
+         (lambda (u)
+           (define-values (ux uy) (uh-xy u (guard-post-x post) (guard-post-y post)))
+           (define d (dist2d ux uy (guard-post-x post) (guard-post-y post)))
+           (and (memq (uh-sym u) '(zergling zealot marine))
+                (< d 22.0) ; physics: local worker defense perimeter
+                (or (guard-post-clear? post) (> d 8.5)))) ; physics: displaced beyond mining pocket
+         rem-units)
+        (values '() rem-units)))
+  ;; Move breaks pursuit. While the wave stays outside, exclude even
+  ;; guards that have returned from the general focus-fire pass.
+  (when (pair? returning)
+    (define recall
+      (for/list ([u (in-list returning)]
+                 #:do [(define-values (ux uy) (uh-xy u (guard-post-x post) (guard-post-y post)))]
+                 #:when (or (> (dist2d ux uy (guard-post-x post) (guard-post-y post))
+                               4.5) ; physics: town hall footprint and melee reach
+                            (eqv? (hash-ref u 'order-ability-id 0) 23)))
+        (uh-tag u)))
+    (when (pair? recall)
+      (try-emit-point! 'batch-move 'move recall (guard-post-x post) (guard-post-y post))))
   (define-values (pulled-ws non-ws)
-    (partition (lambda (u) (memq (uh-sym u) '(scv probe drone))) rem-units))
+    (partition (lambda (u) (memq (uh-sym u) '(scv probe drone))) active))
   (cond
-    [(null? pulled-ws) rem-units]
+    [(null? pulled-ws) active]
     [else
      (define th-pts
        (let ([ths (for/fold ([acc '()]) ([th (in-list (append (frame-perception-ally-completed-ths fp)
