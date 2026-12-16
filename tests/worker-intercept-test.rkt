@@ -2,6 +2,7 @@
 (require rackunit racket/math
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/worker-intercept.rkt"
+         (only-in "../lib/tactics/mineral-line-defense.rkt" worker-rush-melee)
          "../lib/bot-runtime.rkt" "../lib/fairplay/fairplay-types.rkt")
 
 ;; The six contact points and base offsets come from the tracker at loop
@@ -209,10 +210,28 @@
     (check-equal? recalled engaged "Recall the actual pull, leaving any builder alone")
     (check-true reengaged?)))
 
+(test-case "Local melee requires a visible worker group touching multiple defenders"
+  (define (at id x) (hash 'id id 'type 'probe 'x x 'y 42.0 'hp 20))
+  (define us (list (at 1 41.0) (at 2 41.5)))
+  (define near (list (at 11 42.0) (at 12 43.0) (at 13 44.0)))
+  (define far (list (at 14 48.0) (at 15 49.0) (at 16 50.0)))
+  (define (target attackers #:pull [pull us] #:visible [visible attackers])
+    (worker-rush-melee (build-frame-perception 420 us '() attackers '())
+                       visible pull 41.25 42.0))
+  (define wave (append near far))
+  (check-equal? (target wave) (car near))
+  (check-false (target wave #:pull (cdr us)))
+  (check-false (target wave #:visible (cdr wave)))
+  (check-false (target (cons (car near) far)))
+  (check-false (target (cons (hash-set (car near) 'display-type 2) (cdr wave))))
+  (check-false (target (cons (hash-set (car near) 'type 'zealot) (cdr wave)))))
+
 ;; A wounded Probe leaves a pack just as the first defender arrives.
+;; In the split case seven attackers stay beside the workers and eight
+;; pull away. Keep fighting the close group before and after reinforcement.
 ;; Follow the issued commands through the transition on both spawn sides.
-(for* ([race '(Terran Protoss Zerg)] [side '(-1 1)])
-  (test-case (format "~a worker rush stays on the group after reinforcement, side ~a" race side)
+(for* ([race '(Terran Protoss Zerg)] [side '(-1 1)] [split? '(#f #t)])
+  (test-case (format "~a worker rush stays on the group, side ~a, split ~a" race side split?)
     (define rt (make-live-bot-runtime #:race race))
     (define-values (worker hall guard hp)
       (case race
@@ -230,6 +249,7 @@
       (for/list ([i (in-range 8)])
         (hash-set* (point (+ 8000 i) 'mineral-field -6.0 (- i 3.5) 900)
                    'minerals 1500 'mineral-contents 1500)))
+    (define before-guard? #f)
     (define workers-ordered? #f)
     (define guard-ordered? #f)
     (define recalled? #f)
@@ -242,9 +262,11 @@
       (define attackers
         (for/list ([i (in-range 15)])
           (point (+ i 300) 'probe (cond [outside? 12.8]
+                                       [(and split? (> i 6)) 8.2]
                                        [(and (<= 444 f 516) (zero? i)) 10.3]
                                        [else 5.0])
-                 (- (* 0.25 i) 2.0) (if (zero? i) 5 40))))
+                 (if split? (- (* 0.5 (modulo i 8)) 1.75) (- (* 0.25 i) 2.0))
+                 (if (= i (if split? 7 0)) 5 40))))
       (define obs
         (hash 'frame f 'race race 'actual-race race 'opponent-requested-race 'Protoss
               'army-supply (if joined? 2 0) 'worker-supply 16 'ideal-mineral-harvesters 16
@@ -259,7 +281,7 @@
               'enemy-units attackers))
       (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
       (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
-      (for ([c (in-list cmds)] #:when joined?)
+      (for ([c (in-list cmds)] #:when (or joined? split?))
         (define tags (fairplay-unit-cmd-unit-tags c))
         (define miners? (ormap (lambda (t) (<= 100 t 115)) tags))
         (when (member 400 tags)
@@ -272,9 +294,12 @@
             [(< f 560) (check-false miners?) (set! guard-ordered? #t)]
             [(= 23 (fairplay-unit-cmd-ability-id c)) (set! reengaged? #t)]))
         (when (and (< f 560) miners? (= 23 (fairplay-unit-cmd-ability-id c)))
-          (check-equal? (fairplay-unit-cmd-target-unit-tag c) 0)
-          (check-= (fairplay-unit-cmd-target-x c) (x 5.0) 1.5)
-          (when (< f 520) (set! workers-ordered? #t)))))
+          (when (or joined? (>= (length tags) 3))
+            (check-equal? (fairplay-unit-cmd-target-unit-tag c) 0 (format "frame ~a" f))
+            (check-= (fairplay-unit-cmd-target-x c) (x 5.0) 1.5 (format "frame ~a" f))
+            (cond [(not joined?) (set! before-guard? #t)]
+                  [(< f 520) (set! workers-ordered? #t)])))))
+    (when split? (check-true before-guard?))
     (check-true workers-ordered?)
     (check-true guard-ordered?)
     (check-true recalled?)

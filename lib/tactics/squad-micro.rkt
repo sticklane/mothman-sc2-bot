@@ -40,7 +40,7 @@
                   plan-own-wall-integrity-defense
                   plan-counter-expansion-and-gas-blocks)
          "worker-intercept.rkt"
-         (only-in "mineral-line-defense.rkt" worker-rush-contact)
+         (only-in "mineral-line-defense.rkt" worker-rush-contact worker-rush-melee)
          "retreat-route.rkt"
          "order-ledger.rkt"
          "concave-positioning.rkt")
@@ -4885,13 +4885,15 @@
                        (not (fp-entry-hallucination? e))
                        (sc2-unit-can-attack-ground? (fp-entry-sym e))))
                 #:include-bldgs? #f)
-               (worker-rush-contact
-                fp (for/list ([e (in-list gnd-es)]
-                              #:when (and (not (fp-entry-hallucination? e))
-                                          (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
-                                          (fl<= (dist2d thx thy (fp-entry-x e) (fp-entry-y e))
-                                                SC2-BASE-RESOURCE-RADIUS)))
-                     (fp-entry-unit e)))))
+               (let ([visible
+                      (for/list ([e (in-list gnd-es)]
+                                 #:when (and (not (fp-entry-hallucination? e))
+                                             (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                                             (fl<= (dist2d thx thy (fp-entry-x e) (fp-entry-y e))
+                                                   SC2-BASE-RESOURCE-RADIUS)))
+                        (fp-entry-unit e))])
+                 (or (worker-rush-melee fp visible healthy-ws wcx wcy)
+                     (worker-rush-contact fp visible)))))
         ;; Keep directed focus on approach. Switch only when the pull
         ;; has actually reached the group.
         (define contact

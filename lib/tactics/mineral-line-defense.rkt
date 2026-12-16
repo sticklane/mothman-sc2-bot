@@ -48,7 +48,7 @@
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
          rotating-defender?
-         worker-rush-contact
+         worker-rush-contact worker-rush-melee
          step-cohesive-worker-rush-surround!
          step-mineral-line-defense!)
 
@@ -387,6 +387,35 @@
        (or (andmap faster-ranged-raider? enemies)
            (and (pair? (cdr enemies)) (exposed-worker-charge? fp enemies)))))
 
+(define (worker-rush-melee fp visible defenders cx cy)
+  ;; A second group can pull the center of the rush away from the fight.
+  ;; Use a local attack point only when several defenders are already
+  ;; touching a group of visible workers. Ignore lone scouts and decoys.
+  (and (frame-perception? fp)
+       (>= (length visible) 3)
+       (andmap (lambda (e) (memq (canon-unit-sym e) '(probe scv drone))) visible)
+       (let ()
+         (define tags (for/seteqv ([e (in-list visible)]) (hash-ref e 'id 0)))
+         (define (rusher? e)
+           (and (fp-entry-true-worker? e) (not (fp-entry-hallucination? e))
+                (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                (set-member? tags (fp-entry-tag e))))
+         (define grid (frame-perception-enemy-ground-grid fp))
+         (define near (fp-grid-nearest grid cx cy melee-contact-radius
+                                       #:include-bldgs? #f #:pred rusher?))
+         (and near
+              (>= (fp-grid-count-within grid (fp-entry-x near) (fp-entry-y near)
+                                        2.25 ; physics: three worker diameters
+                                        #:include-bldgs? #f #:pred rusher?)
+                  3)
+              (>= (for/sum ([w (in-list defenders)])
+                    (if (<= (dist2d (fp-entry-x near) (fp-entry-y near)
+                                    (hash-ref w 'x +inf.0) (hash-ref w 'y +inf.0))
+                            melee-contact-radius)
+                        1 0))
+                  2)
+              (fp-entry-unit near)))))
+
 ;; Aim at an occupied position in the main group. A command tied to one
 ;; wounded worker ends when it dies and follows it if it runs past the pack.
 (define (worker-rush-contact fp visible)
@@ -570,7 +599,9 @@
                                               22.5 15.0))) ; physics: on-screen target margin
                      eff-in-base-enemies))
            (when (pair? on-vp-es)
-             (define contact (worker-rush-contact fp on-vp-es))
+             (define contact
+               (or (worker-rush-melee fp on-vp-es on-vp-sur dcx dcy)
+                   (worker-rush-contact fp on-vp-es)))
              (define target
                (or contact
                    (argmin (lambda (e)
