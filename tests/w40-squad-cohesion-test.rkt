@@ -467,6 +467,48 @@
      (and (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)
           (equal? (tactical-command-batch-unit-tags b) '(900001))))))
 
+(test-case "Group attacks leave a deploying Prism alone unless it needs to escape"
+  (define (run camera-home? danger?)
+    (define reg (make-squad-registry))
+    (define abilities (make-squad-ability-state))
+    (define ledger (make-order-ledger))
+    (define wave (append (mk-many 'zealot 2 90.0 80.0 0.5)
+                         (list (mk-unit 'adept 90.0 79.0) (mk-unit 'stalker 90.0 81.0))))
+    (define bases (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+    (define intent
+      (make-default-macro-tactical-intent
+       #:posture 'cheese-commit #:timing-attack-ready? #t
+       #:primary-objective-xy '(125.0 . 80.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define (step frame x y order [enemies '()])
+      (define prism (hash-set (mk-unit 'warp-prism x y #:id 900001 #:flying? #t)
+                              'order-ability-id order))
+      (define fp (build-frame-perception frame (cons prism wave) bases enemies '()
+                                         #:supply-used 42 #:supply-cap 70 #:race 'Protoss))
+      (define-values (views _needs _breach)
+        (step-squad-registry! reg fp #f intent #:ally-upgrades '(warpgate)))
+      (define budget
+        (make-default-fairplay-tactical-budget #:frame frame
+                                              #:cam-x (if camera-home? 32.0 88.0)
+                                              #:cam-y (if camera-home? 32.0 80.0)))
+      (step-squad-micro! reg abilities fp views budget ledger #:ally-upgrades '(warpgate)))
+    (define (orders-for-prism batches)
+      (for/list ([b batches] #:when (memv 900001 (tactical-command-batch-unit-tags b)))
+        (tactical-command-batch-ability-sym b)))
+    (void (step 6800 54.0 34.0 0))
+    (check-equal? (orders-for-prism (step 7050 83.0 80.0 0)) '(morph-warp-prism-phasing))
+    (define next (step 7054 83.0 80.0 1528 (if danger? (list (mk-unit 'stalker 86.0 81.0)) '())))
+    (cond
+      [danger? (check-equal? (orders-for-prism next) '(move))]
+      [else
+       (check-equal? (orders-for-prism next) '())
+       (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) next))
+       (check-not-false (pair? (orders-for-prism (step 7078 83.0 80.0 0)))
+                        "A canceled deployment must not leave an idle Prism locked")]))
+  (run #f #f)
+  (run #t #f)
+  (run #f #t))
+
 (test-case "W40-4: 1st WarpPrism escorts >=26-sup main-army (2nd to harass-prong-a, warps join main-army) & 34t cluster eval-xy"
   (define ths (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
   (define intent-h

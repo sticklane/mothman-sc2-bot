@@ -23,6 +23,7 @@
          "combat-sim.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
+         (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   unit-mode-tracker-set-owm-enemy-counts!)
          (only-in "pro-spellcaster-micro.rkt"
@@ -1444,6 +1445,16 @@
   (and (hash? u)
        (for/or ([aid (in-list (unit-order-ability-ids-micro u))])
          (not (not (memv aid MICRO-CHANNEL-ORDER-IDS))))))
+
+;; A group move or attack can interrupt deployment before the Prism's
+;; type changes. Only protect an active order. Hazard dodges run first,
+;; and nearby anti-air can still force the Prism to move.
+(define (prism-deploying-safely? fp u)
+  (and (hash? u)
+       (eq? (uh-sym u) 'warp-prism)
+       (eqv? (hash-ref u 'order-ability-id #f) MORPH-WARP-PRISM-PHASING-ABILITY-ID)
+       (let-values ([(x y) (uh-xy u 0.0 0.0)])
+         (not (fp-enemy-aa-within? fp x y 10.0))))) ; physics: same clearance as escort deployment
 
 (define (unit-approach-cast-protected? u oledger frame)
   (cond
@@ -4038,6 +4049,7 @@
     (filter (lambda (t)
               (define u (and fp (fp-ally-unit-by-tag fp t)))
               (and (not (unit-channeling-order? u))
+                   (not (prism-deploying-safely? fp u))
                    (not (mobile-move-excluded-unit? u))))
             (squad-view-unit-tags sv)))
   (define st (squad-view-state sv))
@@ -5556,6 +5568,7 @@
          (cond
            [(not u) acc]
            [(or (unit-channeling-order? u)
+                (prism-deploying-safely? fp u)
                 (unit-approach-cast-protected? u oledger frame))
             (hash-set! acted-tags t #t)
             acc]
