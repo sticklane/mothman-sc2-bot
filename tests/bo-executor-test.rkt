@@ -529,17 +529,19 @@
   (define pb (lookup-playbook-by-id 'ZvX-ANTI-EARLY-RUSH))
   (define (hold bank #:wave [wave 6] #:larva [larva 3] #:slots [slots 1]
                 #:alive [alive 0] #:hatching [hatching 0] #:x [x 40.0]
+                #:bases [bases 1] #:queens [queens 0] #:threat [threat #f]
                 #:pool [pool 1] #:free [free 12] #:frame [frame 2800])
     (define st (make-macro-engine-state))
     (define (observe f minerals lings eggs)
-      (define ready (hasheq 'hatchery 1 'spawning-pool pool 'extractor 1 'spine-crawler 1))
-      (define used (+ 14 (/ (+ lings eggs) 2)))
+      (define ready (hasheq 'hatchery bases 'spawning-pool pool 'extractor 1 'spine-crawler 1))
+      (define used (+ 14 (* 2 queens) (/ (+ lings eggs) 2)))
       (define fp
         (build-frame-perception
          f
          (append (for/list ([i (in-range 14)]) (mk-fp-unit (+ i 10) 'drone 31.0 30.0))
+                 (for/list ([i (in-range queens)]) (mk-fp-unit (+ i 70) 'queen 30.0 33.0))
                  (for/list ([i (in-range lings)]) (mk-fp-unit (+ i 50) 'zergling 31.0 35.0)))
-         (list (mk-fp-unit 1 'hatchery 32.0 32.0))
+         (for/list ([i (in-range bases)]) (mk-fp-unit (+ i 1) 'hatchery (+ 32.0 (* i 26.0)) 32.0))
          (for/list ([i (in-range wave)]) (mk-fp-unit (+ i 90) 'zergling x 32.0))
          '() #:race 'Zerg #:minerals minerals #:vespene 148
          #:supply-used used #:supply-cap (+ used free)))
@@ -548,7 +550,7 @@
        #:supply-used used #:supply-cap (+ used free) #:larva larva #:mineral-harvesters 11
        #:ready-bldgs ready #:total-bldgs ready
        #:open-slots (hasheq 'worker 11 'townhall-any slots 'larva larva)
-       #:units (hasheq 'drone 14 'overlord 3 'zergling (+ lings eggs))
+       #:owm (and (>= f 2650) threat) #:units (hasheq 'queen queens 'drone 14 'overlord 3 'zergling (+ lings eggs))
        #:override-playbook pb #:perception fp
        #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0))))
     (void (step-macro-engine! st (observe 2400 20 6 0)))
@@ -557,8 +559,32 @@
     (for/sum ([o (in-list orders)] #:when (eq? (macro-order-reason o) 'replace-opening-lings))
       (check-eq? (macro-order-sym o) 'zergling)
       (macro-order-count o)))
+  (define owm (make-opponent-world-model 'Zerg))
+  (define threat
+    (step-opponent-world-model!
+     owm (hasheq 'frame 2650 'enemy-race 'Zerg 'base-x 32.0 'base-y 32.0
+                 'natural-x 58.0 'natural-y 32.0 'enemy-x 122.0 'enemy-y 166.0
+                 'ally-units (list (mk-fp-unit 9 'drone 31.0 30.0))
+                 'enemy-units (for/list ([i (in-range 6)]) (mk-fp-unit (+ 90 i) 'zergling 56.0 32.0))
+                 'enemy-buildings '())))
+  (check-true (owm-early-pool-latched? threat))
   (define queen-cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
   (define pair-cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'zergling)))
+  ;; The natural must actually exist. Enemies between the two bases
+  ;; appear in both perception queries but require only one response.
+  (check-equal? (pairs (hold 75 #:frame 3600 #:bases 2 #:x 58.0 #:wave 4 #:alive 1)) 1)
+  (check-equal? (pairs (hold queen-cost #:bases 2 #:x 45.0 #:wave 2)) 1)
+  (check-equal? (pairs (hold queen-cost #:bases 2 #:x 40.0 #:wave 6 #:hatching 2)) 2)
+  (check-equal? (pairs (hold queen-cost #:bases 2 #:x 58.0 #:wave 4 #:queens 1)) 0)
+  (define (followup f history #:bases [bases 2] #:x [x 58.0])
+    (hold 170 #:frame f #:threat history #:bases bases #:x x #:wave 10 #:queens 1))
+  (define next-wave (followup 4080 threat))
+  (check-equal? (pairs next-wave) 1)
+  (check-false (for/or ([o next-wave]) (memq (macro-order-reason o) '(rush-1base-queen rush-1base-spine))))
+  (for ([orders (list (followup 4080 #f) (followup 4080 threat #:bases 1)
+                      (followup 4080 threat #:x 92.0) (followup 4080 threat #:bases 3)
+                      (followup 4600 threat) (hold 75 #:bases 2 #:x 58.0 #:free 0))])
+    (check-equal? (pairs orders) 0))
   (check-equal? (pairs (hold 135)) 2)
   (check-equal? (pairs (hold queen-cost)) 3)
   (check-equal? (pairs (hold queen-cost #:wave 3 #:slots 0)) 2)
@@ -575,6 +601,37 @@
                       (hold queen-cost #:free 0) (hold (sub1 pair-cost)))])
     (check-equal? (pairs orders) 0))
   (check-true (orders-have-sym? (hold queen-cost #:hatching 6) 'queen)))
+
+(test-case "A confirmed early Pool can trigger a second wave of defenders at the natural"
+  (define (defend first-wave)
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define (units start sym n x y)
+      (for/list ([i (in-range n)]) (mk-fp-unit (+ i start) sym x (+ y (* 0.5 i)))))
+    (define (step f followup?)
+      (define our-units
+        (append (units 100 'drone 10 28.0 30.0)
+                (units 500 'overlord 3 32.0 32.0)
+                (units 750 'larva 3 33.0 31.0)
+                (if followup? (units 240 'queen 1 55.0 35.0) (units 200 'zergling 8 56.0 32.0))))
+      (define obs
+        (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg 'enable-opponent-world-model #t
+              'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 36.0
+              'enemy-x 160.0 'enemy-y 165.0 'minerals (if followup? 75 10) 'gas 132
+              'worker-supply 10 'mineral-harvesters 10 'gas-harvesters 0
+              'supply-used (if followup? 12 14) 'supply-cap 36 'army-supply (if followup? 2 4)
+              'ally-buildings (list (mk-fp-unit 1 'hatchery 32.0 32.0)
+                                    (mk-fp-unit 2 'hatchery 58.0 36.0)
+                                    (mk-fp-unit 3 'spawning-pool 32.0 37.0)
+                                    (mk-fp-unit 4 'extractor 28.0 27.0))
+              'ally-units our-units
+              'enemy-units (units 300 'zergling (if followup? 10 first-wave) 58.0 32.0)))
+      (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+      (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+    (for ([f '(2652 2744 3104 3280 3360)]) (step f #f))
+    (for/sum ([cmd (step 4080 #t)] #:when (= (fairplay-unit-cmd-ability-id cmd) 1343))
+      (length (fairplay-unit-cmd-unit-tags cmd))))
+  (check-equal? (defend 6) 1)
+  (check-equal? (defend 4) 0))
 
 (test-case "Zerg handoff saves for the first inject after starting a safe natural"
   (define (recover bank #:bases [bases 2] #:pool [pool 1] #:slots [slots 1]

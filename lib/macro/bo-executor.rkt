@@ -60,6 +60,7 @@
 
 (define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
 (define BO-EARLY-POOL-MAX-FRAME    3800)  ; pro-data: <= 2:50 early Zergling sighting marks early pool
+(define BO-EARLY-POOL-DEFENSE-END 4500) ; pro-data: defend a confirmed early pool through 3:20
 (define BO-EARLY-POOL-2BASE-MAX-FR 2800)  ; pro-data: <= 2:05 (2800f) >= 4 Lings on 2 bases precedes standard 17-Pool
 (define BO-EARLY-POOL-2BASE-FLOOD  10)    ; pro-data: >= 10 Zerglings <= 2:50 on 2 bases confirms Speedling flood
 (define BO-CANNON-RUSH-MAX-FRAME   4500)  ; pro-data: <= 3:20 enemy Pylon/Cannon/Bunker near home marks rush
@@ -1314,9 +1315,7 @@
 ;; replace losses up to the smaller of the opening group and the local wave.
 ;; The live count already includes eggs and this step's ledger commitments.
 (define (replace-opening-lings! ledger w pb fp anchors standing-supply)
-  (define home (and (hash? anchors) (hash-ref anchors 'main #f)))
-  (when (and (frame-perception? fp) (pair? home)
-             (real? (car home)) (real? (cdr home))
+  (when (and (frame-perception? fp)
              (positive? (ledger-open-slot-count ledger 'larva))
              (positive? (fp-enemy-count fp 'zergling)))
     (define quota
@@ -1325,12 +1324,16 @@
                               (eq? (bo-step-count-basis s) 'produced-or-retire)))
         (bo-step-target-count s)))
     (when (and quota (>= (ht-int (bo-eval-world-produced-units w) 'zergling) quota))
-      (define incoming
-        (fp-grid-count-within
+      ;; Only owned bases count. The same grid entry can be within range
+      ;; of both Hatcheries when Zerglings run between the mineral lines.
+      (define attackers (make-hasheq))
+      (for ([pt (in-list (resolve-inner-home-th-pts fp anchors))])
+        (fp-grid-for-each-within
          (frame-perception-enemy-ground-grid fp)
-         (exact->inexact (car home)) (exact->inexact (cdr home))
-         (sqrt BO-HOME-PERIM-18-SQ)
-         #:pred (lambda (e) (eq? (fp-entry-sym e) 'zergling))))
+         (car pt) (cdr pt) (sqrt BO-HOME-PERIM-18-SQ)
+         (lambda (e _d2)
+           (when (eq? (fp-entry-sym e) 'zergling) (hash-set! attackers e #t)))))
+      (define incoming (hash-count attackers))
       (define node (lookup-sc2-tech-node 'zergling))
       (define spawn (sc2-unit-spawn-count 'zergling))
       (define live (count-equivalent-units (bo-eval-world-live-units w) 'zergling))
@@ -1679,7 +1682,7 @@
          (if sum (exact->inexact (opponent-world-summary-rush-posterior-floor sum)) 0.0)
          (if (or (bo-scout-signals-enemy-worker-rush? scouts)
                  (bo-scout-signals-enemy-cannon-rush? scouts)
-                 (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500))) ; pro-data: <= 3:20 early pool rush signal
+                 (and (bo-scout-signals-enemy-early-pool? scouts) (< frame BO-EARLY-POOL-DEFENSE-END))) ; pro-data: <= 3:20 early pool rush signal
              0.90 ; governor-param: 0.90 confirmed early scout rush posterior floor
              0.0)))
   (define standing-combat-sup
@@ -2562,7 +2565,7 @@
         (cond
           [(and wr-early-gate-ok? (bo-scout-signals-enemy-worker-rush? scouts)) 'defend-worker-rush]
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
-               (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
+               (and (bo-scout-signals-enemy-early-pool? scouts) (< frame BO-EARLY-POOL-DEFENSE-END)) ; pro-data: <= 3:20 early pool defense
                protoss-early-proxy-or-3rax-rush?
                (and protoss-reaper-rush-bo? (not (bo-cheese-meta? prelim-cm))) ; pro-data: do not abort active proxy cheese solely from scouting enemy Barracks
                under-home-pressure?
@@ -3697,7 +3700,6 @@
              (<= frame 7392) ; pro-data: <= 5:30 1-base Zerg rush-defense Queen + Spine hold window
              (eq? eff-forced-posture 'defend-rush)
              (not (bo-scout-signals-enemy-worker-rush? scouts))
-             (<= (bo-eval-world-total-bases (world-with-ledger-commits world ledger)) 1) ; physics: 1-base hold
              (>= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'spawning-pool) 1)
              (or real-home-threat?
                  (bo-scout-signals-enemy-cannon-rush? scouts)
@@ -3708,32 +3710,36 @@
                           (eq? (bo-front-result-forced-posture raw-front) 'defend-rush)))))
     (define w-zdef (world-with-ledger-commits world ledger))
     (when (and (eq? enemy-race 'Zerg)
-               (<= frame BO-EARLY-POOL-MAX-FRAME)
+               (<= (bo-eval-world-total-bases w-zdef) 2) ; physics: main and natural opening
+               (or (<= frame BO-EARLY-POOL-MAX-FRAME)
+                   (and (bo-scout-signals-enemy-early-pool? scouts)
+                        (< frame BO-EARLY-POOL-DEFENSE-END)))
                (bo-playbook? next-pb)
                (not eff-handoff?))
       (replace-opening-lings! ledger w-zdef next-pb fp anchors-bo standing-combat-sup))
-    (when (and (= (count-equivalent-units (bo-eval-world-live-units w-zdef) 'queen) 0)
-               (> (ledger-open-slot-count ledger 'townhall-any) 0))
-      (define qnode (lookup-sc2-tech-node 'queen))
-      (when qnode
-        (ledger-try-commit!
-         ledger
-         (ledger-request 'queen 'bo 'T0-survival 'train
-                         (sc2-tech-node-min-cost qnode) (sc2-tech-node-gas-cost qnode)
-                         (sc2-tech-node-supply-cost qnode) 'townhall-any
-                         (tech-node-slot-duration-sec qnode) 1 #f 'rush-1base-queen))))
-    (when (= (count-equivalent-structures (bo-eval-world-total-buildings w-zdef) 'spine-crawler) 0)
-      (define spnode (lookup-sc2-tech-node 'spine-crawler))
-      (when spnode
-        (define sp-anchors (macro-step-input-anchors-xy input))
-        (define sp-xy (and (hash? sp-anchors) (hash-ref sp-anchors 'main #f)))
-        (hash-set! directives-ht 'spine-crawler (bo-directives #f 0 #f 'main #f #t))
-        (define spreq
-          (ledger-request 'spine-crawler 'bo 'T0-survival 'build
-                          (sc2-tech-node-min-cost spnode) (sc2-tech-node-gas-cost spnode) 0
-                          'worker (tech-node-slot-duration-sec spnode) 1 sp-xy 'rush-1base-spine))
-        (unless (ledger-try-commit! ledger spreq)
-          (ledger-reserve! ledger (struct-copy ledger-request spreq [tier 'T1-core]))))))
+    (when (<= (bo-eval-world-total-bases w-zdef) 1) ; physics: 1-base hold
+      (when (and (= (count-equivalent-units (bo-eval-world-live-units w-zdef) 'queen) 0)
+                 (> (ledger-open-slot-count ledger 'townhall-any) 0))
+        (define qnode (lookup-sc2-tech-node 'queen))
+        (when qnode
+          (ledger-try-commit!
+           ledger
+           (ledger-request 'queen 'bo 'T0-survival 'train
+                           (sc2-tech-node-min-cost qnode) (sc2-tech-node-gas-cost qnode)
+                           (sc2-tech-node-supply-cost qnode) 'townhall-any
+                           (tech-node-slot-duration-sec qnode) 1 #f 'rush-1base-queen))))
+      (when (= (count-equivalent-structures (bo-eval-world-total-buildings w-zdef) 'spine-crawler) 0)
+        (define spnode (lookup-sc2-tech-node 'spine-crawler))
+        (when spnode
+          (define sp-anchors (macro-step-input-anchors-xy input))
+          (define sp-xy (and (hash? sp-anchors) (hash-ref sp-anchors 'main #f)))
+          (hash-set! directives-ht 'spine-crawler (bo-directives #f 0 #f 'main #f #t))
+          (define spreq
+            (ledger-request 'spine-crawler 'bo 'T0-survival 'build
+                            (sc2-tech-node-min-cost spnode) (sc2-tech-node-gas-cost spnode) 0
+                            'worker (tech-node-slot-duration-sec spnode) 1 sp-xy 'rush-1base-spine))
+          (unless (ledger-try-commit! ledger spreq)
+            (ledger-reserve! ledger (struct-copy ledger-request spreq [tier 'T1-core])))))))
 
   ;; 3. Execute / reserve frontier steps when opening is still active
   (unless eff-handoff?
