@@ -1565,6 +1565,84 @@
      (check-true (<= (abs (- (tactical-command-batch-target-x b-flk2) 150.0)) 3.0)
                  "W49-OPEN-5: Shift-queued runby attack targets enemy 3rd expansion @(150, 100)"))
 
+   (test-case "A runby keeps its route across camera changes and leaves the waypoint behind"
+     (define sid 'harass-prong-a)
+     (define reg (make-squad-registry))
+     (define sq (hash-ref (squad-registry-squads reg) sid))
+     (define ab (make-squad-ability-state))
+     (define ol (make-order-ledger))
+     (define (order id x y) (hasheq 'ability-id id 'target-x x 'target-y y))
+     (define moving (order 16 150.0 141.0))
+     (define attacking (order 23 99.0 174.0))
+     (define route (list moving attacking))
+     (define (step f x y #:orders [orders '()] #:cam [focused? #f] #:destination [goal '(100.0 . 173.0)] #:foes [foes '()]
+                   #:state [st 'commit] #:flank [flank '(151.0 . 140.0)] #:sweep [sweep #f] #:first [start 101])
+       (define units
+         (for/list ([i (in-range 8)])
+           (define u (mk-unit (+ start i) (if (< i 6) 'zergling 'roach) x (+ y (* 0.1 i))))
+           (if (null? orders) u
+               (hash-set* u 'orders orders 'order-ability-id (hash-ref (car orders) 'ability-id)
+                          'order-target-x (hash-ref (car orders) 'target-x)
+                          'order-target-y (hash-ref (car orders) 'target-y)))))
+       (define tags (map (lambda (u) (hash-ref u 'id)) units))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+       (set-squad-record-state! sq st)
+       (unless (positive? (squad-record-state-entered-frame sq))
+         (set-squad-record-state-entered-frame! sq 7400))
+       (set-squad-record-objective-x! sq (car goal))
+       (set-squad-record-objective-y! sq (cdr goal))
+       (set-squad-record-anchor-x! sq 132.0)
+       (set-squad-record-anchor-y! sq 62.0)
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'base-x 132.0 'base-y 62.0 'harass-flank-wp flank 'winning-endgame-sweep-active? sweep))
+       (define fp (build-frame-perception f units (list (mk-bldg 90 'hatchery 132.0 62.0)) foes '() #:race 'Zerg))
+       (define sv (squad-view sid st tags #f x y 7.0 #f))
+       (define b (make-default-fairplay-tactical-budget #:frame f #:cam-x (if focused? x 32.0) #:cam-y (if focused? y 32.0)
+                      #:camera-fixated? focused? #:focused-squad-id (if focused? sid 'home-defense)
+                      #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+       (define out (step-squad-micro! reg ab fp (list sv) b ol))
+       (filter (lambda (b) (eq? sid (tactical-command-batch-squad-id b))) out))
+
+     (define (kinds frames) (map tactical-command-batch-kind frames))
+     (check-equal? (kinds (step 7400 139.0 92.0)) '(batch-move))
+     ;; The camera arrives between the two clicks. The observation
+     ;; acknowledges the queued attack one step after the move.
+     (define second (step 7404 139.0 92.0 #:orders (list moving) #:cam #t))
+     (check-equal? (kinds second) '(batch-attack-pos))
+     (check-true (tactical-command-batch-queue? (car second)))
+     (check-equal? (step 7408 139.0 92.0 #:orders (list moving) #:cam #t) '())
+     ;; Follow the same move and queued attack through several camera changes.
+     (check-equal? (step 7424 140.0 95.0 #:orders route #:cam #t) '())
+     (check-equal? (step 7444 142.0 103.0 #:orders route) '())
+     (check-equal? (step 7468 143.0 111.0 #:orders route #:cam #t) '())
+     (check-equal? (step 7492 144.0 120.0 #:orders route #:flank #f) '())
+     (check-equal? (step 7516 147.0 130.0 #:orders route) '())
+     ;; Far enough past the turn to be outside its arrival radius again.
+     (check-equal? (step 7540 134.0 150.0 #:orders (list attacking)) '())
+     (check-equal? (step 7564 130.0 152.0 #:orders (list attacking)) '())
+     ;; A new group departing home must still be routed.
+     (check-equal? (kinds (step 7600 139.0 92.0 #:first 201)) '(batch-move))
+     (define redirected (step 7604 139.0 92.0 #:first 201 #:destination '(60.0 . 90.0)))
+     (check-false (ormap tactical-command-batch-queue? redirected))
+     (define retreat (step 7640 139.0 92.0 #:first 201 #:state 'retreat #:orders route))
+     (check-equal? (kinds retreat) '(batch-move))
+     (check-false (tactical-command-batch-queue? (car retreat)))
+     ;; A live route must yield to local combat, a sweep or a changed target.
+     (define contact (step 7680 140.0 95.0 #:orders route #:cam #t
+                           #:foes (list (mk-unit 4000 'marine 143.0 96.0))))
+     (check-equal? (kinds contact) '(batch-attack-unit))
+     (check-equal? (tactical-command-batch-target-tag (car contact)) 4000)
+     (check-equal? (kinds (step 7720 135.0 98.0 #:orders route #:sweep #t)) '(batch-attack-pos))
+     (define changed (step 7760 139.0 92.0 #:orders route #:cam #t #:destination '(60.0 . 90.0)))
+     (check-equal? (kinds changed) '(batch-attack-pos))
+     (check-equal? (tactical-command-batch-target-x (car changed)) 60.0)
+     ;; A replacement group must not inherit the previous group's queued attack.
+     (check-equal? (kinds (step 7800 139.0 92.0 #:first 301)) '(batch-move))
+     (check-equal? (step 7804 139.0 92.0 #:first 401) '())
+     (check-equal? (kinds (step 7840 139.0 92.0 #:first 401)) '(batch-move))
+     (check-equal? (step 7844 139.0 92.0 #:first 401
+                         #:foes (list (mk-unit 4000 'marine 141.0 96.0))) '()))
+
    ;; --------------------------------------------------------------------------
    ;; 13. Wave 50 Lane 4: Early-Wipe Latched Hard-Disengage Micro (#5187141)
    ;; --------------------------------------------------------------------------

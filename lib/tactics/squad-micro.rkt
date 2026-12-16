@@ -4039,6 +4039,72 @@
               (values (clamp-playable (fl+ ex0 (fl* (fl+ hit-r 1.0) (fl/ dx dd)))) ; physics: +1.0t clearance cushion outside siege ring
                       (clamp-playable (fl+ ey0 (fl* (fl+ hit-r 1.0) (fl/ dy dd))))))))))
 
+;; The camera can change before a runby reaches its flank. A direct
+;; attack on the same mineral line would erase the remaining move.
+(define (raid-destination? sq x y)
+  (and (real? x) (real? y)
+       (fl<= (dist2d (to-fl x 0.0) (to-fl y 0.0)
+                     (squad-record-objective-x sq) (squad-record-objective-y sq))
+             3.5))) ; physics: same minimap tolerance as the active move
+
+(define (quiet-raid? sv fp nav)
+  (and (eq? (squad-view-id sv) 'harass-prong-a)
+       (eq? (squad-view-state sv) 'commit)
+       (not (and (hash? nav) (hash-ref nav 'winning-endgame-sweep-active? #f)))
+       (not (and fp (fp-active-enemy-combat-within?
+                     fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
+                     18.0))))) ; physics: existing flank contact radius
+
+(struct raid-attack (x y members))
+
+(define (pending-waypoints sq sv fp nav tags frame)
+  (define rec (hash-ref SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq #f))
+  (and rec
+       (let ([next (car (vector-ref rec 0))])
+         (cond
+           [(and (<= 0 (- frame (vector-ref rec 1)) 40) ; pro-data: 40f shift-queue follow-up window
+                 (or (not (raid-attack? next))
+                     (and (quiet-raid? sv fp nav)
+                          (raid-destination? sq (raid-attack-x next) (raid-attack-y next))
+                          (for/and ([t (in-list tags)])
+                            (hash-has-key? (raid-attack-members next) t)))))
+            rec]
+           [else (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq) #f]))))
+
+(define (pending-raid? sq sv fp nav tags frame)
+  (and (eq? (squad-view-id sv) 'harass-prong-a)
+       (let ([rec (pending-waypoints sq sv fp nav tags frame)])
+         (and rec (raid-attack? (car (vector-ref rec 0)))))))
+
+(define (following-raid-route? sq sv fp nav tags frame #:moving? [moving? #f])
+  (and fp (pair? tags) (quiet-raid? sv fp nav)
+       (let* ([wp (and (hash? nav) (hash-ref nav 'harass-flank-wp #f))]
+              [fx (if (pair? wp) (to-fl (car wp) 0.0) (squad-record-last-offscreen-x sq))]
+              [fy (if (pair? wp) (to-fl (cdr wp) 0.0) (squad-record-last-offscreen-y sq))]
+              [pending? (pending-raid? sq sv fp nav tags frame)]
+              ;; The first observation after the Shift click can still
+              ;; show only the move. Allow one normal minimap interval.
+              [awaiting? (and (<= 0 (- frame (squad-record-last-offscreen-frame sq)))
+                              (< (- frame (squad-record-last-offscreen-frame sq))
+                                 OFFSCREEN-SQUAD-CADENCE-FRAMES)
+                              (fl<= (dist2d fx fy (squad-record-last-offscreen-x sq)
+                                            (squad-record-last-offscreen-y sq)) 3.5))])
+         (define (attacking? order)
+           (and (hash? order)
+                (or (memv (hash-ref order 'ability-id 0) '(23 3674)) ; physics: attack and generic attack
+                    (eq? (hash-ref order 'ability #f) 'attack))
+                (raid-destination? sq (hash-ref order 'target-x #f) (hash-ref order 'target-y #f))))
+         (define (following? t)
+           (define u (fp-ally-unit-by-tag fp t))
+           (define orders (and u (hash-ref u 'orders #f)))
+           (and (pair? orders)
+                (or (and (not moving?) (attacking? (car orders)))
+                    (and (unit-already-moving-within-3.5t? u fx fy)
+                         (if (pair? (cdr orders))
+                             (attacking? (cadr orders))
+                             (or pending? awaiting?))))))
+         (>= (count following? tags) (* REDUNDANT-BATCH-QUORUM (length tags))))))
+
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
                                #:choke-door-tag [choke-door-tag #f]
                                #:ability-st [ability-st #f]
@@ -4105,14 +4171,7 @@
     (and (memq sid '(recon-scout harass-prong-a))
          (not recon-flee-pt)
          (not (eq? st 'retreat))
-         (let ([v0 (hash-ref SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq #f)])
-           (and (vector? v0)
-                (>= (vector-length v0) 2)
-                (pair? (vector-ref v0 0))
-                (let ([f0 (vector-ref v0 1)])
-                  (if (and (>= frame f0) (<= (- frame f0) 40)) ; pro-data: 40f shift-queue follow-up window
-                      v0
-                      (begin (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq) #f)))))))
+         (pending-waypoints sq sv fp nav-meta tags frame)))
   (define eff-cadence
     (cond
       [shift-q-rec 4] ; pro-data: 4f human Shift+Click follow-up waypoint cadence
@@ -4137,9 +4196,9 @@
      (if (pair? rest-pts)
          (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector rest-pts frame))
          (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))
-     (define next-is-atk? (and (vector? next-item) (eq? (vector-ref next-item 2) 'batch-attack-pos)))
-     (define qwx (quantize-minimap (if (vector? next-item) (vector-ref next-item 0) (car next-item))))
-     (define qwy (quantize-minimap (if (vector? next-item) (vector-ref next-item 1) (cdr next-item))))
+     (define next-is-atk? (raid-attack? next-item))
+     (define qwx (quantize-minimap (if next-is-atk? (raid-attack-x next-item) (car next-item))))
+     (define qwy (quantize-minimap (if next-is-atk? (raid-attack-y next-item) (cdr next-item))))
      (define waypoint-tags (if next-is-atk? tags (mobile-point-tags fp tags)))
      (cond
        [(null? waypoint-tags) '()]
@@ -4151,11 +4210,7 @@
                                      waypoint-tags 0 qwx qwy #t))])]
     [else
      (define harass-flank-wp
-       (and (eq? sid 'harass-prong-a)
-            (eq? st 'commit)
-            (not recon-flee-pt)
-            (hash? nav-meta)
-            (not (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)) ; physics: dead-air corner sweep flies directly without mid-map runby flank detour
+       (and (hash? nav-meta) (quiet-raid? sv fp nav-meta)
             (let ([fwp (hash-ref nav-meta 'harass-flank-wp #f)])
               (and (pair? fwp) (real? (car fwp)) (real? (cdr fwp))
                    (let* ([scx0 (squad-view-centroid-x sv)]
@@ -4166,7 +4221,9 @@
                           [fy0 (to-fl (cdr fwp) oy0)])
                      (and (fl> (dist2d scx0 scy0 ox0 oy0) 28.0) ; physics: >28.0t from outer base routes via outer-flank waypoint
                           (fl> (dist2d scx0 scy0 fx0 fy0) 12.0) ; physics: >12.0t before passing flank waypoint
-                          (not (and fp (fp-active-enemy-combat-within? fp scx0 scy0 18.0))) ; physics: 18.0t combat guard
+                          ;; The radius grows again after the turn. Never
+                          ;; double back once closer to the objective.
+                          (fl> (dist2d scx0 scy0 ox0 oy0) (dist2d fx0 fy0 ox0 oy0))
                           (cons fx0 fy0)))))))
      (define tank-standoff-off
        (and fp
@@ -4486,6 +4543,9 @@
                (quotient (length tags) 2))))
      (cond
        [(or recon-already-moving-3.5t?
+            (and (eq? sid 'harass-prong-a) (not tank-standoff-off)
+                 (or harass-flank-wp (and (not force-pure-move?) (raid-destination? sq qx qy)))
+                 (following-raid-route? sq sv fp nav-meta tags frame #:moving? harass-flank-wp))
             (not (or state-just-changed? moved-enough? idle-or-passive-in-commit?
                      (stalled-reinforcements?))))
         '()]
@@ -4577,14 +4637,15 @@
            (when (and (memq sid '(recon-scout harass-prong-a))
                       (eq? kind 'batch-move)
                       (not recon-flee-pt)
+                      (not tank-standoff-off)
                       (not urgent-retreat-off?)
                       (hash? nav-meta))
              (cond
-               [(and (eq? sid 'harass-prong-a) harass-flank-wp)
+               [harass-flank-wp
                 (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq
-                           (vector (list (vector (squad-record-objective-x sq)
-                                                 (squad-record-objective-y sq)
-                                                 'batch-attack-pos))
+                           (vector (list (raid-attack (squad-record-objective-x sq)
+                                                      (squad-record-objective-y sq)
+                                                      (for/hasheqv ([t (in-list eff-tags)]) (values t #t))))
                                    frame))]
                [else
                 (define raw-wpts
@@ -5732,6 +5793,10 @@
              (values tx ty)))
        (cond
          [(or (<= rem 0) (null? tags)) (void)]
+         [(and (eq? kind 'batch-attack-pos)
+               (eq? sid 'harass-prong-a)
+               (raid-destination? sq eff-tx eff-ty)
+               (following-raid-route? sq sv fp nav-meta tags frame)) (void)]
          [(point-in-safe-viewport? eff-tx eff-ty)
           (try-emit!
            (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 eff-tx eff-ty #f))]
@@ -10743,13 +10808,15 @@
                     (set! rem-off (max 0 (- rem-off 1))))
                 (set! all-batches (append all-batches (list gs-batch))))))))))
 
-  ;; 2. Execute off-camera combat squads via CG + minimap macro-orders (>= 45f routine, 16f urgent retreat, 3.0t grid)
+  ;; 2. Execute off-camera combat squads via control groups and the minimap.
   (for ([sv (in-list squad-views)])
     (define sid (squad-view-id sv))
-    (when (and (not (eq? sid 'detectors-support))
-               (not (memq sid colocated-onscreen-sids))
-               (> rem-off 0))
-      (define sq (hash-ref (squad-registry-squads reg) sid))
+    (define sq (and (squad-registry? reg) (hash-ref (squad-registry-squads reg) sid #f)))
+    (when (and sq (not (eq? sid 'detectors-support)) (> rem-off 0)
+               ;; A camera change between the two clicks must not drop the
+               ;; queued leg. Keep the normal minimap budget and acted tags.
+               (or (not (memq sid colocated-onscreen-sids))
+                   (pending-raid? sq sv fp nav-meta (squad-view-unit-tags sv) b-frame)))
       (define last-eval-f (hash-ref SQUAD-OFFSCREEN-MARCH-EVAL-TABLE sq -9999))
       (define elapsed-eval (- b-frame last-eval-f))
       (define offscreen-contact-within-24t?
