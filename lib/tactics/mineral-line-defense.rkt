@@ -1718,7 +1718,7 @@
 
      (define route-exposed?
        (make-worker-route-check step-fp (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
-     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [covered #f])
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [covered #f] #:raiders [raiders '()])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -1746,12 +1746,29 @@
                             (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
                             (clear? px py)
                             (cons px py)))))))
+       (define shelter
+         (and (pair? miners)
+              (air-raid-shelter
+               step-fp sx sy rcx rcy (map canon-unit-sym raiders)
+               (lambda (x y)
+                 (and (placement:placement-in-playable-bounds? x y)
+                      (or (not map-grids) (placement:sc2-grid-pathable? map-grids x y #t))
+                      (not (raid-point-has-enemy? x y 9.5)) ; physics: mineral raid entry radius
+                      ;; The dispatcher stops issuing MOVE within four tiles.
+                      ;; Keep a safe arrival here while the raid continues.
+                      (or (> (dist2d sx sy x y) 4.0) ; physics: evacuation arrival radius
+                          (not (raid-point-has-enemy? sx sy 9.5)))
+                      (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
+                      (for/and ([p (in-list active-nuke-pts)])
+                        (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+                      (clear? x y))))))
        (define safe-adj-ths
-         (and (not local-step)
+         (and (not local-step) (not shelter)
               (filter (lambda (th) (clear? (hash-ref th 'x) (hash-ref th 'y)))
                       (safer-adj-ths-for tid thx thy))))
        (cond
          [local-step local-step]
+         [shelter shelter]
          [(pair? safe-adj-ths)
           (define best-th
             (argmin (lambda (oth)
@@ -1839,7 +1856,7 @@
                  (values (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr)
                          (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr)))
                (values mcx mcy)))
-         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws))
+         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws #:raiders raiders-now))
          (define dx-tgt (car dst-xy))
          (define dy-tgt (cdr dst-xy))
          (for ([w (in-list local-ws)])
