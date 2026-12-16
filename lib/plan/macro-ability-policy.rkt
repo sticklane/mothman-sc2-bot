@@ -32,6 +32,10 @@
                   owm-calibrated-upgrades))
 
 (provide score-warp-reinforcement
+         warp-in-air-coverage
+         warp-in-exposed?
+         fast-home-warp?
+         cannon-covered-warp?
          (struct-out macro-oc-info)
          (struct-out macro-depot-info)
          (struct-out macro-nexus-info)
@@ -2195,6 +2199,27 @@
             (set! pairs (cons (cons ctag ttag) pairs))))
         (reverse pairs)])]))
 
+;; A unit in transit cannot dodge or fight back. Compute aircraft reach
+;; once per batch from visible combatants. A Liberator covers its observed
+;; target circle, not the area underneath the aircraft.
+(define (warp-in-air-coverage fp clearance)
+  (for/list ([u (in-list (frame-perception-enemy-air-combat fp))]
+             #:when (eqv? (hash-ref u 'display-type 1) 1)
+             #:do [(define sym (hash-ref u 'type #f))]
+             #:when (and (not (memq sym '(liberator liberator-ag)))
+                         (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+                         (sc2-unit-can-attack-ground? sym)
+                         (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f)))
+             #:do [(define stats (sc2-unit-combat-stats sym))]
+             #:when (positive? (hash-ref stats 'ground-range)))
+    (vector (hash-ref u 'x) (hash-ref u 'y)
+            (+ (hash-ref stats 'ground-range) (hash-ref stats 'radius) clearance))))
+
+(define (warp-in-exposed? circles x y)
+  (for/or ([zone (in-list circles)])
+    (<= (+ (sqr (- x (vector-ref zone 0))) (sqr (- y (vector-ref zone 1))))
+        (sqr (vector-ref zone 2)))))
+
 (define (pylon-warp-delay-distance fp x y ready?)
   ;; Score the extra warp time in travel tiles. Replay tracker Init to
   ;; Done spans 81 or 256 loops. Use base Zealot speed for the shared
@@ -2215,6 +2240,27 @@
       (* (hash-ref (sc2-unit-combat-stats 'zealot) 'speed)
          (/ (- 256.0 81.0) SC2-FASTER-FPS)))) ; physics: measured slow and fast warp durations
 
+;; Between the Cannon and the mineral line a fast warp can finish while
+;; the Cannon fires. Do not extend this exception to a slow field.
+(define (fast-home-warp? fp x y dist-home ready?)
+  (and (<= dist-home 22.0) ; physics: main reinforcement radius
+       (positive? (fp-ally-count fp 'photon-cannon))
+       (positive? (fp-enemy-count fp 'zergling))
+       (zero? (pylon-warp-delay-distance fp x y ready?))))
+
+(define (cannon-covered-warp? fp x y ready?)
+  (and (fp-grid-ormap-within
+        (frame-perception-ally-all-grid fp) x y 7.0 ; physics: Cannon ground range
+        (lambda (e _)
+          (and (eq? (fp-entry-sym e) 'photon-cannon)
+               (ready? (fp-entry-unit e))
+               (hash-ref (fp-entry-unit e) 'powered? #t))))
+       (not (fp-grid-ormap-within
+             (frame-perception-enemy-all-grid fp) x y 14.0 ; physics: local siege and escort range
+             (lambda (e _)
+               (and (fp-entry-combat? e) (not (eq? (fp-entry-sym e) 'zergling))))
+             #:include-bldgs? #f))))
+
 (define (score-warp-reinforcement fp x y ready? dist-home dist-nat dist-front
                                   #:breach? acute-main-breach? #:forward? want-forward-warp?
                                   #:safe? ps-safe? #:on-camera? on-cam? #:prism? is-prism?
@@ -2225,7 +2271,13 @@
   (define travel (+ dist-front delay))
   (cond
     [acute-main-breach?
-     (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+     ;; A slow remote warp leaves the main undefended through both the
+     ;; warp and the walk back. Prefer a clear tile at a contested home
+     ;; Pylon. The caller still checks the individual tile for threats.
+     (define stranded? (and (> dist-home 22.0) (positive? delay))) ; physics: beyond main defense radius
+     (define penalty 25000.0) ; governor-param: existing contested field penalty
+     (+ (if stranded? penalty 0.0)
+        (if ps-safe? 0.0 penalty)
         (cond
           [(and (not is-prism?) (<= dist-home 22.0)) ; physics: <=22.0t Main base Pylon
            (+ -10000.0 (if on-cam? 0.0 500.0))] ; governor-param: reinforce Main breach immediately

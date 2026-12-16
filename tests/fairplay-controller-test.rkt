@@ -34,6 +34,8 @@
          "../lib/plan/worker-saturation-policy.rkt"
          (only-in "../lib/plan/macro-ability-policy.rkt"
                   score-warp-reinforcement
+                  fast-home-warp?
+                  cannon-covered-warp?
                   make-macro-policy-latch
                   macro-oc-info
                   macro-self-unit-info
@@ -7905,14 +7907,15 @@
   (test-case "Warp delay affects travel without overriding safety or fixation"
     (define (rank type distance #:powered? [powered? #t] #:progress [progress 1.0]
                   #:safe? [safe? #t] #:visible? [visible? #t] #:breach? [breach? #f]
-                  #:forward? [forward? #f] #:front [front 12.0] #:prism? [prism? #f])
+                  #:forward? [forward? #f] #:front [front 12.0] #:prism? [prism? #f]
+                  #:home [home 12.0])
       (define building
         (hash 'id 71 'type type 'x (+ 40.0 distance) 'y 40.0
               'powered? powered? 'build-progress progress))
       (define fp (build-frame-perception 6000 '() (list building) '() '() #:race 'Protoss))
       (score-warp-reinforcement
        fp 40.0 40.0 (lambda (b) (>= (hash-ref b 'build-progress) 1.0))
-       12.0 18.0 front #:breach? breach? #:forward? forward?
+       home 18.0 front #:breach? breach? #:forward? forward?
        #:safe? safe? #:on-camera? visible? #:prism? prism?
        #:outer? (and forward? (not prism?)) #:proxy-penalty 0.0))
     (define slow (rank 'gateway 4.0))
@@ -7926,10 +7929,32 @@
     (check-true (< slow (rank 'nexus 6.0 #:visible? #f)))
     (check-true (< (rank 'gateway 4.0 #:breach? #t)
                    (rank 'nexus 6.0 #:breach? #t #:safe? #f)))
+    (define contested-home (rank 'nexus 6.0 #:breach? #t #:safe? #f))
+    (check-true (< contested-home (rank 'gateway 4.0 #:breach? #t #:home 37.0)))
+    (check-true (< (rank 'warp-gate 4.0 #:breach? #t #:home 37.0) contested-home))
     (check-true (< (rank 'gateway 4.0 #:forward? #t #:prism? #t)
                    (rank 'nexus 6.0 #:forward? #t)))
     (check-true (< (rank 'gateway 4.0 #:front 1.0)
                    (rank 'warp-gate 4.0 #:front 50.0))))
+
+  (test-case "A fast warp under a working Cannon can reinforce against Zerglings"
+    (define (scene #:power [power #t] #:progress [progress 1.0] #:enemy [extra '()])
+      (build-frame-perception
+       7308 '()
+       (list (hash 'id 1 'type 'nexus 'x 40.0 'y 36.0 'build-progress 1.0)
+             (hash 'id 2 'type 'photon-cannon 'x 40.0 'y 40.0
+                   'powered? power 'build-progress progress))
+       (cons (hash 'id 3 'type 'zergling 'x 39.0 'y 40.0) extra) '() #:race 'Protoss))
+    (define (ready? b) (= (hash-ref b 'build-progress) 1.0))
+    (define (covered fp) (cannon-covered-warp? fp 47.0 40.0 ready?))
+    (define fp (scene))
+    (check-true (fast-home-warp? fp 40.0 42.0 6.0 ready?))
+    (check-false (fast-home-warp? fp 40.0 44.0 8.0 ready?))
+    (check-true (covered fp))
+    (check-false (cannon-covered-warp? fp 47.1 40.0 ready?))
+    (check-false (covered (scene #:power #f)))
+    (check-false (covered (scene #:progress 0.8)))
+    (check-false (covered (scene #:enemy (list (hash 'id 4 'type 'roach 'x 42.0 'y 40.0))))))
 
   (test-case "W56-P1-4 (a): Forward Phasing Warp Prism & outer Pylon (>22t) trigger >=16f camera jump + 4f fixation and warp forward (0 FP-7/FP-8 violations)"
     (define w56-grids
@@ -7962,9 +7987,8 @@
              (hash 'id 95314 'type 'warp-gate 'x 40.0 'y 32.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd))
        extra-bldgs))
 
-    ;; Reinforce the same natural with a Pylon just outside or inside
-    ;; Nexus support. The rear Pylon is powered by the four Warp Gates.
-    (for ([outer-x '(68.0 66.0)])
+    (define (reinforcements outer-x #:enemies [enemies '()] #:effects [effects '()]
+                            #:until [until 6517])
       (define rt (make-live-bot-runtime #:race 'Protoss))
       (define outer (hash 'id 95390 'type 'pylon 'x outer-x 'y 32.0 'hp 200 'shield 200
                           'max-hp 200 'max-shield 200 'build-progress 1.0))
@@ -7982,21 +8006,54 @@
                   'ally-units (append w56-probes
                                       (for/list ([u (in-list w56-fwd-stalkers)])
                                         (hash-set* u 'x 60.0 'y 31.0)))
-                  'enemy-units '())))
+                  'enemy-units enemies 'effects effects)))
       (void (observe 6460 10.0))
       (reset-human-attention-controller! (rt-attention-controller rt)
                                          #:initial-cam-x 40.0 #:initial-cam-y 36.0)
       (define targets
-        (for*/list ([frame (in-range 6500 6517)]
+        (for*/list ([frame (in-range 6500 until)]
                     [c (in-list (fairplay-step-result-wire-unit-commands
                                  (hash-ref (observe frame 0.0) 'fairplay-step-result)))]
                     #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
           (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))
+      targets)
+
+    ;; Reinforce the same natural with a Pylon just outside or inside
+    ;; Nexus support. The rear Pylon is powered by the four Warp Gates.
+    (for ([outer-x '(68.0 66.0)])
+      (define targets (reinforcements outer-x))
       (check-true (pair? targets) (format "No reinforcement with Pylon at x=~a" outer-x))
       (for ([pt (in-list targets)])
         (define-values (x y) (if (= outer-x 68.0) (values 40.0 36.0) (values outer-x 32.0)))
         (check-true (<= (fairplay-dist2d (car pt) (cdr pt) x y) 6.5)
                     (format "Unexpected target ~a with outer Pylon at ~a" pt outer-x))))
+
+    ;; The outer Pylon is fast. A deployment circle there must move the
+    ;; actual wire targets, even if the Liberator itself is out of sight.
+    (define (outer-distance pt)
+      (fairplay-dist2d (car pt) (cdr pt) 66.0 32.0))
+    (for ([eid '(8 9)])
+      (define zone (hash 'effect-id eid 'alliance 4 'x 66.0 'y 32.0 'radius 5.0))
+      (define clear (reinforcements 66.0 #:effects (list zone)))
+      (check-true (pair? clear))
+      (check-true (andmap (lambda (pt) (< 5.65 (outer-distance pt) 6.5)) clear))
+      (define friendly (reinforcements 66.0 #:effects (list (hash-set zone 'alliance 1))))
+      (check-true (pair? friendly))
+      (check-true (andmap (lambda (pt) (< (outer-distance pt) 5.0)) friendly)))
+    ;; A Banshee covers the entire forward field. Leave time for the
+    ;; camera to return to the rear Pylon and actually issue a warp.
+    (for ([kind '(banshee tempest viking liberator)])
+      (define enemy (hash 'id 23456 'type kind 'x 66.0 'y 32.0 'hp 100 'max-hp 100
+                          'flying? #t 'is-flying #t))
+      (define ground-fire? (memq kind '(banshee tempest)))
+      (define pts (reinforcements 66.0 #:enemies (list enemy)
+                                  #:until (if ground-fire? 6601 6517)))
+      (check-true (pair? pts) (format "No reinforcement against ~a" kind))
+      (for ([pt (in-list pts)])
+        (check-true (<= (if ground-fire?
+                            (fairplay-dist2d (car pt) (cdr pt) 40.0 36.0)
+                            (outer-distance pt))
+                        6.5) (format "Unexpected warp against ~a at ~a" kind pt))))
 
     ;; (1) Live safe Phasing Warp Prism at (98, 102) off-screen while Main Pylon (40, 36) is ON-SCREEN:
     ;;     Must bid >=16f-dwell 'warp-in-forward camera jump to Prism, wait 4f fixation, then warp at Prism!

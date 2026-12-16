@@ -275,9 +275,14 @@
   (for/or ([c (in-list hazards)])
     (<= (dist2d x y (vector-ref c 0) (vector-ref c 1)) (vector-ref c 3))))
 
-(define (extract-hostile-keepout-circles raw-effects [cannon-hazards '()])
+(define (extract-hostile-keepout-circles raw-effects [cannon-hazards '()]
+                                         #:clearance [clearance #f])
   (define-values (haz _scans) (extract-mineral-effect-circles raw-effects))
-  (patch-keepouts (append haz cannon-hazards)))
+  (define circles (append haz cannon-hazards))
+  (if clearance
+      (for/list ([h (in-list circles)])
+        (vector (vector-ref h 0) (vector-ref h 1) (+ (vector-ref h 2) clearance)))
+      (patch-keepouts circles)))
 
 (define (patch-keepouts hazards)
   (for/list ([hv (in-list hazards)])

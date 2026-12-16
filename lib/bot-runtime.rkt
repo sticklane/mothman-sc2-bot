@@ -10667,7 +10667,12 @@
                         has-live-prism?
                         (and def-front-xy #t)
                         (eq? warp-posture 'cheese-commit))))
-             (define (warp-pt-enemy-safe? wx wy)
+             (define warp-clearance 0.65) ; physics: ground unit clearance shared by the batch
+             (define warp-zones
+               (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '())
+                                                     #:clearance warp-clearance))
+             (define air-coverage (warp-in-air-coverage step-fp warp-clearance))
+             (define (warp-pt-enemy-safe? wx wy fast-home?)
                (define in-static-killzone?
                  (for/or ([es (in-list enemy-static-recs)])
                    (and (vector-ref es 2)
@@ -10681,18 +10686,25 @@
                    (define d (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)))
                    (or (and (vector-ref ev 4) (<= d 14.0)) ; physics: 14.0t Sieged Tank / Burrowed Lurker range + splash
                        (and (vector-ref ev 3) (<= d 11.5))))) ; physics: 11.5t enemy ground combat warp-in danger zone
-               (and (not in-static-killzone?)
+               (and (not (warp-in-exposed? air-coverage wx wy))
+                    (not in-static-killzone?)
                     (not direct-melee-overlap?)
                     (or (not in-killzone?)
+                        (and fast-home? (cannon-covered-warp? step-fp wx wy bldg-ready?))
                         (let-values ([(av14 ev14) (local-vals-14t wx wy)])
                           (> av14 (* 1.35 ev14)))))) ; governor-param: >1.35x local allied value supremacy override
              (define (valid-warp-pt? wx wy)
-               (and (point-clear-of-obstacles? wx wy 0.65) ; physics: 0.65t ground unit radius clearance
+               ;; Hostile effects also exclude emergency fallback sites.
+               (and (not (warp-in-exposed? warp-zones wx wy))
+                    (point-clear-of-obstacles? wx wy warp-clearance)
                     (grid-pos? pathing-ref-fn wx wy #t)
                     (grid-pos? placement-ref-fn wx wy #t)
                     (for/and ([rp (in-list step-reserved-pts)])
                       (> (fast-dist2d wx wy (car rp) (cdr rp)) 1.35)))) ; physics: >1.35t same-step warp/build spoke separation
              (define (gen-ps-spokes px py raw-rad is-prism?)
+               (define fast-home?
+                 (and acute-main-breach? (not ht-safe-warp?) (not is-prism?)
+                      (fast-home-warp? step-fp px py (fast-dist2d px py base-x base-y) bldg-ready?)))
                (define max-r (min 6.0 (max 2.5 raw-rad))) ; physics: <=6.0t safe interior of power field
                (define rings (if is-prism? '(1.2 2.2 3.1) '(2.2 3.4 4.6 5.7))) ; physics: concentric warp-in rings inside Prism (3.75t) / Pylon (6.5t) field
                (for*/list ([r (in-list rings)]
@@ -10701,7 +10713,7 @@
                            [ang (in-value (* 0.5236 (exact->inexact i)))] ; physics: pi/6 = 0.5236 rad spoke spacing
                            [wx (in-value (+ px (* r (cos ang))))]
                            [wy (in-value (+ py (* r (sin ang))))]
-                           #:when (and (valid-warp-pt? wx wy) (warp-pt-enemy-safe? wx wy)))
+                           #:when (and (valid-warp-pt? wx wy) (warp-pt-enemy-safe? wx wy fast-home?)))
                  (cons wx wy)))
              (define (ps-meta ps px py raw-rad)
                (define-values (ps-av14 ps-ev14) (local-vals-14t px py))
