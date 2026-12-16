@@ -71,7 +71,8 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
-         (only-in "macro/bo-executor.rkt" opening-supply-walk-placement opening-supply-walk-due?)
+         (only-in "macro/bo-executor.rkt" opening-supply-walk-placement opening-supply-walk-due?
+                  opening-hatchery-walk-due?)
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
@@ -10006,6 +10007,48 @@
     (define step-solved-sym-ht (make-hasheq)) ; governor-param: per-symbol SimCity solve counter per 4f step
     (define step-solved-total 0) ; physics: 0 initial total ground SimCity solves this 4f step
     (define multi-base-simcity-cap? (>= (length (frame-perception-ally-ths step-fp)) 4)) ; pro-data: >=4 bases enables per-step SimCity solve dedup
+    (define (expansion-site sym)
+      (define active-th-cnt (length (frame-perception-ally-ths step-fp)))
+      (define cur-tac-pos (hash-ref (rt-l2-scratch rt) 'v2-last-tac-pos 'hold))
+      (placement:select-uncamped-expansion-pad
+       expansion-pads
+       (< active-th-cnt 2) ; physics: prefer natural pad on 1st expansion
+       #:base-x base-x #:base-y base-y
+       #:nat-x nat-x #:nat-y nat-y
+       #:third-x third-x #:third-y third-y
+       #:enemy-x enemy-x #:enemy-y enemy-y
+       #:townhalls (frame-perception-ally-ths step-fp)
+       #:enemy-units enemy-units
+       #:enemy-bldgs enemy-bldgs
+       #:ally-combat-units (frame-perception-ally-combat-units step-fp)
+       #:pad-available?
+       (lambda (x y)
+         (and (not (hash-has-key? rej-sites-ht (cons (exact-round x) (exact-round y))))
+              (not (expansion-pad-claimed? x y ctable pending-construction-commits
+                                           pending-offscreen-expand-hold))
+              (not (early-site-crept-for-nonzerg? sym x y))))
+       #:live-obs? #t
+       #:active-bases (max 1 active-th-cnt) ; physics: >=1 active base count
+       #:frame frame
+       #:rush-posterior 0.0 ; physics: 0.0 default rush posterior
+       #:destroyed-th-pads recent-th-death-sites
+       #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
+       #:posture cur-tac-pos))
+    ;; Use the funded order's safety checks, but never stage at a fallback
+    ;; site or count an unfunded walk as construction. Recheck every step.
+    (when (opening-hatchery-walk-due? m-in m-out (fast-dist2d base-x base-y nat-x nat-y))
+      (define-values (nx ny) (expansion-site 'hatchery))
+      (when (and nx ny (= nx nat-x) (= ny nat-y))
+        (define bw (pick-builder-worker nat-x nat-y))
+        (when (and bw (not (v2-unit-has-move-order-near? bw nat-x nat-y 2.5))) ; physics: half a Hatchery footprint
+          (set! macro-intents
+                (cons (fp2:make-intent-cmd
+                       #:source 'macro-build #:priority 1 ; governor-param: opening builder walk
+                       #:squad-or-group-id 'base-expand
+                       #:unit-tags (list (hash-ref bw 'id))
+                       #:ability-id 16 ; physics: MOVE
+                       #:target-kind 'point #:target-x nat-x #:target-y nat-y)
+                      macro-intents)))))
     (for ([ord (in-list (m2:macro-step-output-orders m-out))])
       (define kind (m2:macro-order-kind ord))
       (define sym (m2:macro-order-sym ord))
@@ -10015,33 +10058,7 @@
       (define hint (m2:macro-order-hint-xy ord))
       (case kind
         [(expand)
-         (define active-th-cnt (length (frame-perception-ally-ths step-fp)))
-         (define cur-tac-pos (hash-ref (rt-l2-scratch rt) 'v2-last-tac-pos 'hold))
-         (define-values (px0 py0)
-           (placement:select-uncamped-expansion-pad
-            expansion-pads
-            (< active-th-cnt 2) ; physics: prefer natural pad on 1st expansion
-            #:base-x base-x #:base-y base-y
-            #:nat-x nat-x #:nat-y nat-y
-            #:third-x third-x #:third-y third-y
-            #:enemy-x enemy-x #:enemy-y enemy-y
-            #:townhalls (frame-perception-ally-ths step-fp)
-            #:enemy-units enemy-units
-            #:enemy-bldgs enemy-bldgs
-            #:ally-combat-units (frame-perception-ally-combat-units step-fp)
-            #:pad-available?
-            (lambda (x y)
-              (and (not (hash-has-key? rej-sites-ht (cons (exact-round x) (exact-round y))))
-                   (not (expansion-pad-claimed? x y ctable pending-construction-commits
-                                                pending-offscreen-expand-hold))
-                   (not (early-site-crept-for-nonzerg? sym x y))))
-            #:live-obs? #t
-            #:active-bases (max 1 active-th-cnt) ; physics: >=1 active base count
-            #:frame frame
-            #:rush-posterior 0.0 ; physics: 0.0 default rush posterior
-            #:destroyed-th-pads recent-th-death-sites
-            #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
-            #:posture cur-tac-pos))
+         (define-values (px0 py0) (expansion-site sym))
          ;; The selector has already considered the default third. When
          ;; every site fails placement or safety checks, wait for a new frame.
          (when (and px0 py0)

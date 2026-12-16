@@ -41,6 +41,7 @@
          playbook-owns-pre16-supply?
          opening-supply-walk-placement
          opening-supply-walk-due?
+         opening-hatchery-walk-due?
          reaper-expand-window?
          zerg-reaper-defense-count
          run-bo-executor!)
@@ -1168,6 +1169,35 @@
        (not (eq? (macro-step-output-posture output) 'defend-worker-rush))
        (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'pylon)
        (car rs)))
+
+(define (opening-hatchery-walk-due? input output distance)
+  ;; Only stage a Drone for a Hatch-first natural the build order is
+  ;; already saving for. A move leaves the reservation interruptible.
+  (define counts (macro-step-input-total-bldg-counts input))
+  (define miners (macro-step-input-mineral-harvesters input))
+  (define rs (macro-step-output-reservations output))
+  (define fp (macro-step-input-perception input))
+  (and (eq? (macro-step-input-race input) 'Zerg)
+       (eq? (macro-step-output-posture output) 'macro-expand)
+       (= (hash-ref counts 'hatchery 0) 1)
+       (= (hash-ref (macro-step-input-ready-bldg-counts input) 'hatchery 0) 1)
+       (zero? (hash-ref counts 'spawning-pool 0))
+       (not (and (frame-perception? fp) (fp-enemy-near-th-14? fp)))
+       (> miners 1) ; physics: one Drone leaves the mineral line
+       (pair? rs)
+       (let* ([r (car rs)] [req (ledger-reservation-req r)]
+              [eta (ledger-reservation-eta-fund-sec r)])
+         (and (eq? (ledger-request-controller req) 'bo)
+              (eq? (ledger-request-action-kind req) 'expand)
+              (eq? (ledger-request-id req) 'hatchery)
+              (positive? eta)
+              ;; Discount one miner from the ledger forecast. Use the
+              ;; straight line as a lower bound on the walk from home.
+              (<= (* eta (/ miners (sub1 miners)))
+                  (/ distance 3.94)))) ; physics: Drone speed in tiles per second
+       (not (for/or ([ord (in-list (macro-step-output-orders output))])
+              (or (eq? (macro-order-kind ord) 'expand)
+                  (eq? (macro-order-tier ord) 'T0-survival))))))
 
 (define (opening-supply-walk-due? provider output distance)
   ;; A 13-supply timing can reserve the Pylon immediately after queuing

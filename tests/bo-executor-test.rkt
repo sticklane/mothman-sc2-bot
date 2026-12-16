@@ -97,6 +97,80 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "Hatch-first travel uses the head reservation, remaining miners and map distance"
+  (define (opening minerals miners)
+    (mk-bo-step-input #:race 'Zerg #:enemy-race 'Zerg #:frame 862 #:minerals minerals #:gas 0
+                      #:supply-used 16 #:supply-cap 22 #:mineral-harvesters miners #:gas-harvesters 0
+                      #:units (hasheq 'drone 16 'overlord 2) #:larva 2
+                      #:ready-bldgs (hasheq 'hatchery 1) #:total-bldgs (hasheq 'hatchery 1)
+                      #:open-slots (hasheq 'hatchery 1)))
+  (define (step input) (step-macro-engine! (make-macro-engine-state) input))
+  (define input (opening 195 16))
+  (define out (step input))
+  (define (due? in [result (step in)] [distance 26.0])
+    (opening-hatchery-walk-due? in result distance))
+  (check-true (due? input))
+  (check-false (due? (opening 120 16)))
+  (check-false (due? (opening 195 8)))
+  (check-false (due? (opening 270 1)))
+  (check-false (due? input out 12.0))
+  (check-false (due? input (struct-copy macro-step-output out [posture 'defend-worker-rush])))
+  (check-false (due? input (struct-copy macro-step-output out [posture 'cheese-commit])))
+  (check-false (due? (struct-copy macro-step-input input
+                                 [total-bldg-counts (hasheq 'hatchery 1 'spawning-pool 1)]) out))
+  (check-false (due? (opening 275 16))))
+
+(test-case "The Drone stages once and can switch to Pool defense before the Hatchery is funded"
+  (define (walk-frame f bank traveler wx #:enemies [enemies '()] #:miners [miners 16])
+    (define workers
+      (for/list ([i (in-range 16)])
+        (define id (+ i 100))
+        (define walking? (eqv? id traveler))
+        (hash-set* (mk-fp-unit id 'drone (if walking? wx 28.0) (if walking? 32.0 (+ 30.0 (/ i 5.0))))
+                  'order-target-x (and walking? 57.0) 'order-target-y (and walking? 33.0) 'order-ability-id (if walking? 16 295))))
+    (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg 'supply-used 16 'supply-cap 22
+          'minerals bank 'gas 0 'mineral-harvesters miners 'gas-harvesters 0
+          'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+          'expansion-pads (list (cons 58.0 32.0))
+          'mineral-patches (for/list ([i (in-range 8)])
+                            (hash 'id (+ 300 i) 'type 'mineral-field 'x 25.0 'y (+ 28.0 i) 'mineral-contents 1500))
+          'ally-buildings (list (mk-fp-unit 50 'hatchery 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0))
+          'ally-units (append workers (list (mk-fp-unit 60 'overlord 28.0 32.0) (mk-fp-unit 61 'overlord 42.0 32.0)))
+          'enemy-units enemies))
+  ;; Feed the issued MOVE back through observations until funding. Simulate
+  ;; travel only. This checks wire commands, not construction completion.
+  (define (run pressure-frame)
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define traveler #f)
+    (define departure #f)
+    (define events '())
+    (for ([f (in-range 766 1050 4)] #:break (and (pair? events) (memv (caar events) '(1152 1155))))
+      (define bank (min 275 (+ 110 (* 5 (quotient (- f 766) 8)))))
+      (define wx (if departure (+ 28.0 (* 3.94 (/ (- f departure) 22.4))) 28.0))
+      (define obs
+        (walk-frame f bank traveler wx #:miners (if traveler 15 16)
+                    #:enemies (if (>= f pressure-frame) (list (mk-fp-unit 700 'zergling 58.0 32.0)) '())))
+      (define res (step-live-bot-runtime! rt obs))
+      (define cmds (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+      (for ([c (in-list cmds)]
+            #:when (ormap (lambda (id) (<= 100 id 115)) (fairplay-unit-cmd-unit-tags c)))
+        (define ability (fairplay-unit-cmd-ability-id c))
+        (define tag (car (fairplay-unit-cmd-unit-tags c)))
+        (when (= ability 16)
+          (check-= (fairplay-unit-cmd-target-x c) 58.0 2.5)
+          (check-= (fairplay-unit-cmd-target-y c) 32.0 2.5)
+          (set! traveler tag)
+          (set! departure f))
+        (set! events (cons (list ability bank tag) events))))
+    (reverse events))
+  (define normal (run +inf.0))
+  (check-equal? (map car normal) '(16 1152))
+  (check-true (< (second (first normal)) 275))
+  (check-equal? (second (second normal)) 275)
+  (check-equal? (third (first normal)) (third (second normal)))
+  (check-equal? (map car (run 940)) '(16 1155))
+  (check-equal? (map car (run 766)) '(1155)))
+
 (test-case "Pulled miners do not count as defenders or unlock the opening tech budget"
   (for ([race '(Terran Protoss)])
     (define terran? (eq? race 'Terran))
