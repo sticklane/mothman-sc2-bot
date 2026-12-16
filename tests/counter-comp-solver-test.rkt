@@ -128,6 +128,54 @@
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
 (let ()
+  ;; The first warp-ins must compete with expansion and tech through the ledger.
+  (define (wave-orders #:stalkers [stalkers 3] #:gates [gates 3] #:enemy [attackers 4]
+                       #:slots [slots 1] #:bases [bases 2] #:their-bases [theirs 2]
+                       #:robo [robo 1] #:air [air 0] #:det [det? #f]
+                       #:gas [gas 100] #:minerals [minerals 250] #:free [free 16]
+                       #:upgrades [upgs '(warp-gate-research)] #:refusals [refusals #f])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define ow (mk-owm-summary #:frame 6200 #:enemy-race 'Protoss #:confirmed-bases theirs
+                               #:believed-army-sup 14 #:believed-army-val 1300 #:req-det? det?
+                               #:known-bldgs (hasheq 'gateway gates 'nexus theirs)
+                               #:known-units (hasheq 'stalker attackers 'zealot 1)))
+    (define out
+      (step-macro-engine!
+       st (mk-step-input #:frame 6200 #:race 'Protoss #:enemy-race 'Protoss #:owm ow
+                         #:minerals minerals #:gas gas #:supply-used 54 #:supply-cap (+ 54 free)
+                         #:mineral-harvesters 28 #:gas-harvesters 9
+                         #:ready-bldgs (hasheq 'nexus bases 'pylon 5 'warp-gate 3 'stargate air
+                                               'robotics-facility robo 'cybernetics-core 1)
+                         #:units (hasheq 'probe 37 'stalker stalkers 'sentry 1 'zealot 2 'immortal 1)
+                         #:open-slots (hasheq 'warp-gate slots 'gateway slots 'robotics-facility 0)
+                         #:physical-refusals refusals #:researched-upgrades upgs)))
+    (filter (lambda (o) (eq? (macro-order-reason o) 'pvp-gateway-wave))
+            (macro-step-output-orders out)))
+  (define response (wave-orders))
+  (check-equal? (map macro-order-kind response) '(warp-in-batch))
+  (check-equal? (map macro-order-sym response) '(stalker))
+  (check-equal? (map macro-order-producer-slot response) '(warp-gate))
+  (check-equal? (map macro-order-count response) '(1))
+  (check-equal? (wave-orders #:gates 1) '() "One Gateway cannot reinforce the wave")
+  (check-equal? (wave-orders #:gates 2 #:enemy 3) '() "Six defenders cover four attackers and two reinforcements")
+  (check-equal? (length (wave-orders #:gates 2 #:enemy 4)) 1 "A fifth attacker creates a shortfall")
+  (check-equal? (length (wave-orders #:gates 3 #:enemy 3)) 1 "A third Gate creates a shortfall")
+  (check-equal? (wave-orders #:enemy 2) '() "Buildings alone are insufficient")
+  (check-equal? (wave-orders #:stalkers 5) '() "Existing defenders cover the wave")
+  (check-equal? (wave-orders #:slots 0) '() "Respect Warp Gate cooldowns")
+  (check-equal? (wave-orders #:upgrades '()) '() "Warp Gate must be researched")
+  (check-equal? (wave-orders #:bases 3) '())
+  (check-equal? (wave-orders #:their-bases 3) '())
+  (check-equal? (wave-orders #:air 1) '())
+  (check-equal? (wave-orders #:robo 0) '())
+  (check-equal? (wave-orders #:det #t) '() "Protect detection")
+  (check-equal? (wave-orders #:gas 49) '())
+  (check-equal? (wave-orders #:minerals 124) '())
+  (check-equal? (wave-orders #:free 1) '())
+  (check-equal? (wave-orders #:refusals (hasheq 'stalker 6300)) '()))
+
+(let ()
   ;; A staffed Factory with a Tech Lab can replace the mobile screen
   ;; between waves without changing the long term army mix.
   (define (flame-orders #:lings [lings 24] #:roaches [roaches 0] #:tanks [tanks 2]

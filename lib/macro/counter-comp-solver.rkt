@@ -10225,6 +10225,44 @@
              (> (resource-ledger-g-rate-sec ledger) 0.20)) ; physics: reserve 75M/25G WidowMine or Cyclone ahead of Starport/EBay/Turret
          (ledger-reserve! ledger preq)])))
 
+  ;; Cover a scouted Gateway wave while the Robo produces its first Immortals.
+  ;; In eight 2024 pro PvP replays with two bases each and a Robo opening,
+  ;; the defender started at least two warp-ins within 64s of the first Warp Gate.
+  (when (and (eq? race 'Protoss) (eq? enemy-race 'Protoss)
+             post-opening-or-handoff?
+             (= r-bases 2) (= t-bases 2)
+             (positive? (ht-int rdy 'robotics-facility 0))
+             (zero? (ht-int tot 'stargate 0))
+             (memq 'warp-gate-research r-upgs)
+             (positive? (ledger-open-slot-count ledger 'warp-gate))
+             (not (owm-control-signals-requires-detection? sig))
+             (not (and sum (opponent-world-summary-requires-detection? sum)))
+             (not sig-air-threat?)
+             (<= (if sum (opponent-world-summary-confirmed-bases sum) 0) 2))
+    ;; Count each view separately. A remembered Gateway may now be a Warp Gate.
+    (define (gates view)
+      (+ (ht-int view 'gateway 0) (ht-int view 'warp-gate 0)))
+    (define wave (min 3 (max (gates owm-known-bldgs) (gates fp-enemy-cnts))))
+    (define seen (+ (obs-enemy-unit-cnt-pre 'stalker) (obs-enemy-unit-cnt-pre 'zealot)
+                    (obs-enemy-unit-cnt-pre 'adept)))
+    (define screen
+      (for/sum ([sym '(stalker zealot adept sentry)])
+        (+ (count-equivalent-units units sym)
+           (same-step-committed-unit-cnt ledger sym))))
+    (when (and (>= wave 2)
+               (>= seen 4) ; physics: eight supply of observed Gateway attackers
+               (< screen (min 8 (+ seen wave))) ; physics: cover one round from up to three Gates
+               (< ally-sup 24) ; physics: eight Gateway units and two Immortals
+               (not (memq 'stalker suppressed-units))
+               (not (refusal-active? (macro-step-input-physical-refusals input) 'stalker frame))
+               (tech-prereqs-ready? 'stalker rdy units r-upgs))
+      (define node (lookup-sc2-tech-node 'stalker))
+      (ledger-try-commit!
+       ledger (ledger-request 'stalker 'counter-comp 'T1-core 'train
+                              (sc2-tech-node-min-cost node) (sc2-tech-node-gas-cost node)
+                              (sc2-tech-node-supply-cost node) 'warp-gate
+                              (tech-node-slot-duration-sec node) 1 #f 'pvp-gateway-wave))))
+
   ;; Keep core anti-air & capital-ship counter tech (`lair`, `hydralisk-den`, `spire`, `hive`,
   ;; `cybernetics-core`, `stargate`, `fleet-beacon`, `factory`, `starport`, `armory`, `fusion-core`)
   ;; unlocked at `'T1-core` whenever `sig-air-threat?` (`capital-or-heavy-air-active?`)!
