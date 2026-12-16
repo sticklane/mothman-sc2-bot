@@ -4,13 +4,47 @@
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide worker-defense-enemies other-base-contact worker-group-contact)
+(provide worker-rush-clear? worker-defense-enemies other-base-contact worker-group-contact)
 
 (define (grounded? hall)
   (and (real? (hash-ref hall 'x #f)) (real? (hash-ref hall 'y #f))
        (not (or (hash-ref hall 'flying? #f) (hash-ref hall 'flying #f)
                 (hash-ref hall 'is-flying #f) (hash-ref hall 'in-transit? #f)))
        (>= (hash-ref hall 'build-progress 1.0) 0.85))) ; physics: same nearly ready threshold as the mining split
+
+;; An attack on a worker can follow it all the way down the ramp. Stop the
+;; pull when the whole wave clears the mining pocket, even if our first
+;; combat unit just arrived. Protect exposed buildings and working miners.
+(define (worker-rush-clear? fp rushers patches)
+  (define halls (frame-perception-ally-ths fp))
+  (define (near? point bx by radius)
+    (define x (hash-ref point 'x #f))
+    (define y (hash-ref point 'y #f))
+    (and (real? x) (real? y)
+         (<= (+ (sqr (- x bx)) (sqr (- y by))) (sqr radius))))
+  (define (clear-of-building? e)
+    (not (fp-grid-ormap-within
+          (frame-perception-ally-all-grid fp)
+          (hash-ref e 'x) (hash-ref e 'y)
+          3.0 ; physics: building footprint plus worker melee reach
+          (lambda (u _d2) (and (fp-entry-bldg? u) (not (fp-entry-air? u)))))))
+  (define (clear-patch? mp)
+    (not (fp-grid-ormap-within
+          (frame-perception-enemy-ground-grid fp)
+          (hash-ref mp 'x) (hash-ref mp 'y)
+          3.0 ; physics: mineral footprint, miner and melee contact
+          (lambda (u _d2) (fp-entry-true-worker? u)))))
+  (and (pair? halls) (null? (cdr halls)) (grounded? (car halls))
+       (>= (length rushers) 3) ; pro-data: same minimum group as early worker defense
+       (let ([bx (hash-ref (car halls) 'x)] [by (hash-ref (car halls) 'y)])
+         (and (for/and ([e (in-list rushers)])
+                (and (not (near? e bx by 8.5)) ; physics: pre-Pool mineral pocket radius
+                     (clear-of-building? e)))
+              ;; A defender moving home on a gather order is still out in
+              ;; the open. Test the patches, not the moving defender.
+              (let ([home (filter (lambda (p) (near? p bx by SC2-BASE-RESOURCE-RADIUS))
+                                  patches)])
+                (and (pair? home) (andmap clear-patch? home)))))))
 
 (define (contacts grid x y)
   (for/list ([ee (in-list (fp-grid-query-radius

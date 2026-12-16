@@ -81,7 +81,7 @@
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in cannon: "tactics/cannon-defense.rkt")
-         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies)
+         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies worker-rush-clear?)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -13552,6 +13552,11 @@
     (if (or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
         10.0 ; physics: W64-P0-2 <=10.0t cohesive surround engage leash
         eff-pre-combat-wr-leash-r))
+  (define rush-cleared?
+    (and active-worker-rush-hold? prepool-pure-wr-no-armed-combat?
+         (or (not (eq? race 'Zerg)) zerg-pool-ready?)
+         (not early-proxy-cannon-pull?)
+         (worker-rush-clear? step-fp enemy-workers-22t step-mps)))
   (define (within-def-worker-leash? rec)
     (cond
       [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
@@ -13585,7 +13590,7 @@
          (>= (length plateau-th-recs) 2))) ; physics: >=2 ready grounded bases evacuate workers via raid-evac instead of suicide A-moving into armies
   (define leased-def-worker-tags
     (cond
-      [(and (not midgame-multi-base-evac-preferred?)
+      [(and (not rush-cleared?) (not midgame-multi-base-evac-preferred?)
             (not zerg-prepool-staging-pocket-hold?)
             (< eff-home-def-sup worker-def-sup-cap)
             (or (pair? eff-in-base-enemies)
@@ -13911,11 +13916,15 @@
                                          #:target-x tx #:target-y ty #:target-unit-tag tid)
                     macro-intents)))))
 
-  ;; Immediate return-to-mineral gather (`3666`) whenever ANY leased defense worker is released
-  ;; so released defenders never keep chasing across the map while new miners get pulled.
-  ;; During `defend-worker-rush` (or `>= 3` enemy workers within `15.0t` of Main TownHall),
-  ;; NEVER peel healthy defending pulled workers back to `worker-gather`!
-  ;; During active Zerg pre-Pool all-evac (`zerg-prepool-all-evac?`), NEVER send any Drone back to `worker-gather`!
+  ;; Keep healthy defenders on an active breach. Once the workers leave,
+  ;; cancel outstanding attack orders through the normal mineral recall.
+  (define (retain-rush-defender? worker)
+    (and active-worker-rush-hold? (not rush-cleared?)
+         (not zerg-pool-ling-bank-reserve?)
+         (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
+         worker (> (unit-total-hp-and-shield worker) def-worker-min-hp-now)
+         (within-def-worker-leash? worker)))
+  (define rush-recall? (or pre-combat-worker-rush? rush-cleared?))
   (define rel-def-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-released-def-gather-ht (lambda () (make-hasheqv))))
   (when zerg-prepool-all-evac?
@@ -13930,14 +13939,7 @@
     (for ([pwid (in-list prev-sticky-def-tags)])
       (unless (set-member? leased-def-set pwid)
         (define pw0 (hash-ref workers-by-id pwid #f))
-        (define healthy-rush-defender?
-          (and active-worker-rush-hold?
-               (not zerg-pool-ling-bank-reserve?)
-               (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
-               pw0
-               (> (unit-total-hp-and-shield pw0) def-worker-min-hp-now)
-               (within-def-worker-leash? pw0)))
-        (unless healthy-rush-defender?
+        (unless (retain-rush-defender? pw0)
           (hash-set! rel-def-ht pwid frame))))
     (when pre-combat-worker-rush?
       (define wr-recall-beyond-r
@@ -14042,16 +14044,9 @@
       (define rel-f (hash-ref rel-def-ht rwid 0))
       (define rw (hash-ref workers-by-id rwid #f))
       (define rw-ab (and rw (safe-nonneg-int (hash-ref rw 'order-ability-id 0) 0)))
-      (define rw-healthy-hold?
-        (and active-worker-rush-hold?
-             (not zerg-pool-ling-bank-reserve?)
-             (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
-             rw
-             (> (unit-total-hp-and-shield rw) def-worker-min-hp-now)
-             (within-def-worker-leash? rw)))
       (cond
         [(or (not rw)
-             rw-healthy-hold?
+             (retain-rush-defender? rw)
              (set-member? leased-def-set rwid)
              (set-member? injured-surround-pull-wset rwid)
              (set-member? raid-evac-active-wset rwid)
@@ -14066,7 +14061,7 @@
          (define rwx (exact->inexact (hash-ref rw 'x base-x)))
          (define rwy (exact->inexact (hash-ref rw 'y base-y)))
          (if (> (min-dist-to-own-th rwx rwy)
-                (if pre-combat-worker-rush? 28.0 (if active-worker-rush-hold? 22.0 18.0))) ; physics: 28.0t mineral-walk recall vs 18.0t routine
+                (if rush-recall? 28.0 (if active-worker-rush-hold? 22.0 18.0))) ; physics: 28.0t mineral-walk recall vs 18.0t routine
              (begin
                (unless (hash-has-key? ret-wht rwid) (hash-set! ret-wht rwid -1000))
                (hash-remove! rel-def-ht rwid))
@@ -14077,7 +14072,7 @@
                            (memv rwid cg3-bound-now)))
                   (unless rel-ref-xy (set! rel-ref-xy (cons rwx rwy)))
                   (set! rel-onscreen-wids (cons rwid rel-onscreen-wids))]
-                 [pre-combat-worker-rush?
+                 [rush-recall?
                   (unless rel-offscreen-recall-wxy
                     (set! rel-offscreen-recall-wxy (cons rwx rwy)))])))]))
     (define wr-staged-ht
@@ -14099,7 +14094,7 @@
                                   (exact->inexact (hash-ref mp 'x base-x))
                                   (exact->inexact (hash-ref mp 'y base-y))))
                    main-mps0)))
-    (when (and pre-combat-worker-rush? rel-offscreen-recall-wxy (pair? step-mps))
+    (when (and rush-recall? rel-offscreen-recall-wxy (pair? step-mps))
       (define mp0 (pick-wr-main-mp rel-offscreen-recall-wxy))
       (when mp0
         (define mpx0 (exact->inexact (hash-ref mp0 'x base-x)))
@@ -14130,7 +14125,7 @@
       (define onscreen-legal-mps (force return-patches))
       (cond
         [(pair? onscreen-legal-mps)
-         (when pre-combat-worker-rush?
+         (when rush-recall?
            (set! macro-cam-bids
                  (cons (fp2:camera-bid 'home-defense eff-cam-x eff-cam-y 1.19 #t 8) ; governor-param: hold co-screen viewport during recall click
                        macro-cam-bids)))
@@ -14161,7 +14156,7 @@
                           #:target-unit-tag (hash-ref rmp 'id 0)) ; physics: 0 null tag
                          macro-intents))
              (loop-rel (drop rem-wids chunk-n) (add1 mp-idx))))]
-        [pre-combat-worker-rush?
+        [rush-recall?
          (define mp0 (pick-wr-main-mp rel-ref-xy))
          (when mp0
            (define mpx0 (exact->inexact (hash-ref mp0 'x base-x)))

@@ -82,3 +82,77 @@
   (check-equal? (pull ling other #:danger? #t) '())
   (check-equal? (pull ling other #:base (hash-set nat 'build-progress 0.40)) '())
   (check-equal? (pull ling other #:base (hash-set nat 'flying? #t)) '()))
+
+(test-case "A worker wave must clear the hall, the mineral line and exposed structures"
+  (define (at id type x)
+    (hash 'id id 'type type 'x x 'y 40.0 'hp 40))
+  (define hall (at 1 'nexus 40.0))
+  (define patch (at 2 'mineral-field 34.0))
+  (define (clear? x #:extra [extra '()] #:patches [patches (list patch)] #:count [n 3])
+    (define enemies (for/list ([i (in-range n)]) (at (+ 100 i) 'scv x)))
+    (define fp (build-frame-perception 480 '() (cons hall extra) enemies '() #:race 'Protoss))
+    (worker-rush-clear? fp enemies patches))
+  (check-true (clear? 50.0))
+  (check-false (clear? 48.0))
+  (check-false (clear? 31.0))
+  (check-false (clear? 50.0 #:extra (list (at 3 'gateway 48.0))))
+  (check-false (clear? 50.0 #:extra (list (at 4 'nexus 59.0))))
+  (check-false (clear? 50.0 #:patches '()))
+  (check-false (clear? 50.0 #:count 2)))
+
+;; In the worker rush replays a pursuing group crossed the mineral line
+;; perimeter before or just as the first combat unit joined the defense.
+;; Use synthetic observations to test the orders that reach the wire.
+(for* ([race '(Terran Zerg Protoss)] [reinforce? '(#f #t)])
+  (test-case (format "~a recalls the pull and can defend again, reinforcement ~a" race reinforce?)
+    (define-values (worker hall guard)
+      (case race
+        [(Terran) (values 'scv 'command-center 'marine)]
+        [(Zerg) (values 'drone 'hatchery 'zergling)]
+        [(Protoss) (values 'probe 'nexus 'zealot)]))
+    (define rt (make-live-bot-runtime #:race race))
+    (define (at id type x y)
+      (hash 'id id 'type type 'x x 'y (+ 40.0 y) 'hp 40 'max-hp 40))
+    (define minerals
+      (for/list ([i (in-range 8)])
+        (hash-set (at (+ 800 i) 'mineral-field 34.0 (- i 3.5)) 'mineral-contents 1500)))
+    (define structures
+      (cons (at 1 hall 40.0 0.0)
+            (if (eq? race 'Zerg) (list (at 2 'spawning-pool 46.0 0.0)) '())))
+    (define recalled (make-hasheqv))
+    (define engaged (make-hasheqv))
+    (define reengaged? #f)
+    (for ([f (in-range 400 580 4)])
+      (define outside? (<= 444 f 516))
+      (define army? (and reinforce? (>= f 444)))
+      (define defenders
+        (for/list ([i (in-range 16)])
+          (hash-set (at (+ 100 i) worker (if outside? 48.8 44.0) (- (* i 0.28) 2.0))
+                    'order-ability-id (if (and outside? (hash-has-key? recalled (+ i 100))) 3666 23))))
+      (define attackers
+        (for/list ([i (in-range 15)])
+          (at (+ 300 i) 'probe (if outside? 50.3 45.0) (- (* i 0.25) 2.0))))
+      (define obs
+        (hash 'frame f 'race race 'opponent-requested-race 'Protoss
+              'base-x 40.0 'base-y 40.0 'natural-x 64.0 'natural-y 40.0
+              'enemy-x 126.0 'enemy-y 140.0 'minerals 100 'gas 0
+              'worker-supply 16 'supply-used 16 'supply-cap 23 'supply-left 7
+              'army-supply (if army? 2 0)
+              'ally-buildings structures 'mineral-patches minerals 'enemy-units attackers
+              'ally-units (if army? (cons (at 3 guard 43.0 3.0) defenders) defenders)))
+      (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+      (for* ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))]
+             [id (in-list (fairplay-unit-cmd-unit-tags c))] #:when (<= 100 id 115))
+        (case (fairplay-unit-cmd-ability-id c)
+          [(319 881) ; Supply Depot or Pylon builder now belongs to construction
+           (when (< f 444) (hash-remove! engaged id))]
+          [(23)
+           (check-false outside? "Do not renew an attack outside the base")
+           (if (< f 444) (hash-set! engaged id #t) (set! reengaged? #t))]
+          [(3666)
+           (when outside?
+             (check-true (<= 800 (fairplay-unit-cmd-target-unit-tag c) 807))
+             (hash-set! recalled id #t))])))
+    (check-true (>= (hash-count engaged) 15))
+    (check-equal? recalled engaged "Recall the actual pull, leaving any builder alone")
+    (check-true reengaged?)))
