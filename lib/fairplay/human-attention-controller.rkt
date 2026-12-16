@@ -20,6 +20,7 @@
          "../sc2-typed-commands.rkt"
          "../perception/frame-perception.rkt"
          "../macro/macro-types.rkt"
+         "../macro/expansion-cancel.rkt"
          "../plan/worker-saturation-policy.rkt"
          "../tactics/tactics-types.rkt")
 
@@ -46,6 +47,8 @@
          classify-ability-locality
          resolve-symbol-ability-id
          macro-order->intent-cmds
+         cancel-build-intent
+         expansion-alerts->intents+bids
          sat-cmd->intent-cmd
          tactical-batch->intent-cmd
          salience-req->camera-bid
@@ -443,6 +446,27 @@
 ;; =============================================================================
 ;; 3. Cross-Module Zero-Cycle Bridge Helpers (`lib/macro/` & `lib/tactics/`)
 ;; =============================================================================
+
+(define (cancel-build-intent tag x y)
+  (make-intent-cmd #:source 'macro-train #:priority 0
+                   #:squad-or-group-id 'cg-macro-prod
+                   #:unit-tags (list tag)
+                   #:ability-id (hash-ref SC2-SPELL-ABILITY-IDS 'cancel-build)
+                   #:target-x x #:target-y y))
+
+;; Unfinished sites may be outside the bound production groups. Request
+;; the camera so the normal selection and viewport checks can admit them.
+(define (expansion-alerts->intents+bids alerts)
+  (for/fold ([orders '()] [bids '()]) ([a (in-list alerts)])
+    (define x (expansion-alert-x a))
+    (define y (expansion-alert-y a))
+    (values
+     (if (expansion-alert-cancel? a)
+         (cons (cancel-build-intent (expansion-alert-tag a) x y) orders)
+         orders)
+     (cons (make-camera-bid #:region-id 'base-defense #:focus-x x #:focus-y y
+                            #:urgent-crisis? #t #:salience 1.0)
+           bids))))
 
 (define (tier->intent-priority tier)
   (case tier

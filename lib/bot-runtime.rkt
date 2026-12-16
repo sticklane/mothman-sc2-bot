@@ -75,6 +75,7 @@
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
+         "macro/expansion-cancel.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          "tactics/expansion-recon.rkt"
          "tactics/emergency-scan.rkt"
@@ -6472,9 +6473,9 @@
     (for*/seteqv ([(_idx ts) (in-hash bound-cg-ht)]
                   [t (in-list ts)])
       t))
-  (define macro-intents '())
+  (define-values (macro-intents macro-cam-bids)
+    (fp2:expansion-alerts->intents+bids (expansion-alerts step-fp ally-dmg-frame-ht)))
   (define chrono-plan #f)
-  (define macro-cam-bids '())
   (define step-morphing-unit-tags (mutable-seteqv))
   (define m-out #f)
   (define any-ally-gas-bldg-has-vespene?
@@ -9509,16 +9510,7 @@
           (cond
             [(and (< hp-pct 0.12) (> near-enemy-attackers 0)) ; pro-data: <12% HP under active enemy fire -> salvage 75% via CancelBuild
              (set! macro-intents
-                   (cons (fp2:make-intent-cmd
-                          #:source 'macro-train
-                          #:priority 0 ; governor-param: P0 emergency cancel salvage
-                          #:squad-or-group-id 'cg-macro-prod
-                          #:unit-tags (list bid)
-                          #:ability-id 314 ; physics: AbilityId.CANCEL_BUILDINPROGRESS = 314
-                          #:target-kind 'none
-                          #:target-x bx
-                          #:target-y by)
-                         macro-intents))]
+                   (cons (fp2:cancel-build-intent bid bx by) macro-intents))]
             [(and (>= (- frame (hash-ref halted-ht bid -1000)) 24) ; governor-param: 24f (~1.1s) halted resume retry cd
                   (or (< near-enemy-attackers 3) ; governor-param: safe to resume when <3 enemy attackers within 13t
                       (<= (fast-dist2d bx by base-x base-y) 14.0))) ; physics: <=14.0t main base defense perimeter
