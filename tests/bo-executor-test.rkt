@@ -449,6 +449,57 @@
          (for/or ([r (in-list (macro-step-output-reservations out))])
            (eq? 'reaper-defense-queen (ledger-request-reason (ledger-reservation-req r))))))))
 
+(test-case "Replace the opening Zerglings lost to a breach before saving for the next Queen"
+  (define pb (lookup-playbook-by-id 'ZvX-ANTI-EARLY-RUSH))
+  (define (hold bank #:wave [wave 6] #:larva [larva 3] #:slots [slots 1]
+                #:alive [alive 0] #:hatching [hatching 0] #:x [x 40.0]
+                #:pool [pool 1] #:free [free 12] #:frame [frame 2800])
+    (define st (make-macro-engine-state))
+    (define (observe f minerals lings eggs)
+      (define ready (hasheq 'hatchery 1 'spawning-pool pool 'extractor 1 'spine-crawler 1))
+      (define used (+ 14 (/ (+ lings eggs) 2)))
+      (define fp
+        (build-frame-perception
+         f
+         (append (for/list ([i (in-range 14)]) (mk-fp-unit (+ i 10) 'drone 31.0 30.0))
+                 (for/list ([i (in-range lings)]) (mk-fp-unit (+ i 50) 'zergling 31.0 35.0)))
+         (list (mk-fp-unit 1 'hatchery 32.0 32.0))
+         (for/list ([i (in-range wave)]) (mk-fp-unit (+ i 90) 'zergling x 32.0))
+         '() #:race 'Zerg #:minerals minerals #:vespene 148
+         #:supply-used used #:supply-cap (+ used free)))
+      (mk-bo-step-input
+       #:frame f #:race 'Zerg #:enemy-race 'Zerg #:minerals minerals #:gas 148
+       #:supply-used used #:supply-cap (+ used free) #:larva larva #:mineral-harvesters 11
+       #:ready-bldgs ready #:total-bldgs ready
+       #:open-slots (hasheq 'worker 11 'townhall-any slots 'larva larva)
+       #:units (hasheq 'drone 14 'overlord 3 'zergling (+ lings eggs))
+       #:override-playbook pb #:perception fp
+       #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0))))
+    (void (step-macro-engine! st (observe 2400 20 6 0)))
+    (macro-step-output-orders (step-macro-engine! st (observe frame bank alive hatching))))
+  (define (pairs orders)
+    (for/sum ([o (in-list orders)] #:when (eq? (macro-order-reason o) 'replace-opening-lings))
+      (check-eq? (macro-order-sym o) 'zergling)
+      (macro-order-count o)))
+  (define queen-cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
+  (define pair-cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'zergling)))
+  (check-equal? (pairs (hold 135)) 2)
+  (check-equal? (pairs (hold queen-cost)) 3)
+  (check-equal? (pairs (hold queen-cost #:wave 3 #:slots 0)) 2)
+  (check-equal? (pairs (hold queen-cost #:alive 2 #:hatching 2)) 1)
+  (check-equal? (pairs (hold queen-cost #:larva 1)) 1)
+  (check-equal? (pairs (hold queen-cost #:free 1)) 1)
+  (define funded (hold (+ queen-cost (* 3 pair-cost)) #:wave 10 #:larva 5))
+  (check-equal? (pairs funded) 3)
+  (check-true (orders-have-sym? funded 'queen))
+  (for ([orders (list (hold queen-cost #:hatching 6) (hold queen-cost #:alive 6)
+                      (hold queen-cost #:x 53.0) (hold queen-cost #:wave 0)
+                      (hold queen-cost #:frame (SC2-SECONDS->FRAMES 200))
+                      (hold queen-cost #:larva 0) (hold queen-cost #:pool 0)
+                      (hold queen-cost #:free 0) (hold (sub1 pair-cost)))])
+    (check-equal? (pairs orders) 0))
+  (check-true (orders-have-sym? (hold queen-cost #:hatching 6) 'queen)))
+
 (test-case "Zerg handoff saves for the first inject after starting a safe natural"
   (define (recover bank #:bases [bases 2] #:pool [pool 1] #:slots [slots 1]
                    #:queens [queens 0] #:cap [cap 38] #:rush [rush 0] #:graduate? [graduate? #t])

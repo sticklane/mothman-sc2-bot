@@ -1262,6 +1262,45 @@
                      [produced-units punits]
                      [pending-upgrades pupgs]))))
 
+;; Opening quotas count production even after casualties. During a breach,
+;; replace losses up to the smaller of the opening group and the local wave.
+;; The live count already includes eggs and this step's ledger commitments.
+(define (replace-opening-lings! ledger w pb fp anchors standing-supply)
+  (define home (and (hash? anchors) (hash-ref anchors 'main #f)))
+  (when (and (frame-perception? fp) (pair? home)
+             (real? (car home)) (real? (cdr home))
+             (positive? (ledger-open-slot-count ledger 'larva))
+             (positive? (fp-enemy-count fp 'zergling)))
+    (define quota
+      (for/first ([s (in-list (bo-playbook-steps pb))]
+                  #:when (and (eq? (bo-step-target-sym s) 'zergling)
+                              (eq? (bo-step-count-basis s) 'produced-or-retire)))
+        (bo-step-target-count s)))
+    (when (and quota (>= (ht-int (bo-eval-world-produced-units w) 'zergling) quota))
+      (define incoming
+        (fp-grid-count-within
+         (frame-perception-enemy-ground-grid fp)
+         (exact->inexact (car home)) (exact->inexact (cdr home))
+         (sqrt BO-HOME-PERIM-18-SQ)
+         #:pred (lambda (e) (eq? (fp-entry-sym e) 'zergling))))
+      (define node (lookup-sc2-tech-node 'zergling))
+      (define spawn (sc2-unit-spawn-count 'zergling))
+      (define live (count-equivalent-units (bo-eval-world-live-units w) 'zergling))
+      (define target (min incoming quota))
+      ;; Credit other standing defenders and the pairs still in eggs.
+      (define pending (max 0 (- live (fp-ally-count fp 'zergling))))
+      (define covered (+ pending (* spawn (/ standing-supply (sc2-tech-node-supply-cost node)))))
+      (define batch (inexact->exact (ceiling (/ (- target (max covered live)) spawn))))
+      (when (positive? batch)
+        (ledger-try-commit!
+         ledger
+         (ledger-request 'zergling 'bo 'T0-survival 'train
+                         (* batch (sc2-tech-node-min-cost node))
+                         (* batch (sc2-tech-node-gas-cost node))
+                         (* batch (sc2-tech-node-supply-cost node))
+                         (sc2-tech-node-producer-slot node)
+                         (tech-node-slot-duration-sec node) batch #f 'replace-opening-lings))))))
+
 (define (step-current-have step world [ledger #f])
   (define w (world-with-ledger-commits world ledger))
   (define sym (bo-step-target-sym step))
@@ -3583,6 +3622,11 @@
                       (or (bo-scout-signals-enemy-1base-allin? scouts)
                           (eq? (bo-front-result-forced-posture raw-front) 'defend-rush)))))
     (define w-zdef (world-with-ledger-commits world ledger))
+    (when (and (eq? enemy-race 'Zerg)
+               (<= frame BO-EARLY-POOL-MAX-FRAME)
+               (bo-playbook? next-pb)
+               (not eff-handoff?))
+      (replace-opening-lings! ledger w-zdef next-pb fp anchors-bo standing-combat-sup))
     (when (and (= (count-equivalent-units (bo-eval-world-live-units w-zdef) 'queen) 0)
                (> (ledger-open-slot-count ledger 'townhall-any) 0))
       (define qnode (lookup-sc2-tech-node 'queen))
