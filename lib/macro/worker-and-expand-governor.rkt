@@ -56,10 +56,50 @@
          worker-expand-plan-confirm-scout-priority
          worker-expand-plan-early-survival-deficit?
          worker-expand-plan-holding-third?
+         pvz-forge-headroom
          schedule-first-raid-detector!
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
+
+;; A one-base defense can stay below the normal 26-worker upgrade threshold
+;; through several waves. Against unarmored Zerglings, +1 takes a Zealot
+;; from three attacks to two (four 9-damage hits against 35 HP). Protect a
+;; fresh Zealot as well as research. Never save for this through a breach.
+(define (pvz-forge-headroom ledger input)
+  (define fp (macro-step-input-perception input))
+  (define owm (macro-step-input-owm input))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define units (macro-step-input-unit-counts input))
+  (define done (macro-step-input-researched-upgrades input))
+  (define pending (macro-step-input-pending-upgrades input))
+  (and (eq? (macro-step-input-race input) 'Protoss)
+       (eq? (macro-step-input-enemy-race input) 'Zerg)
+       (frame-perception? fp)
+       (not (fp-enemy-near-th-26? fp))
+       (= (count-equivalent-structures tot 'nexus) 1)
+       (positive? (count-equivalent-structures rdy 'nexus))
+       (<= 16 (count-equivalent-units units 'probe) 25) ; physics: one mineral line, below normal 26-worker upgrade policy
+       (positive? (count-equivalent-structures rdy 'gateway))
+       (>= (count-equivalent-structures tot 'gateway) 2) ; physics: second production line started
+       (positive? (count-equivalent-structures rdy 'photon-cannon))
+       (positive? (count-equivalent-structures rdy 'forge))
+       (positive? (ledger-open-slot-count ledger 'forge))
+       (positive? (count-equivalent-units units 'zealot))
+       (tech-satisfied? 'warp-gate-research rdy tot units done pending)
+       (not (tech-satisfied? 'protoss-ground-weapons-1 rdy tot units done pending))
+       (>= (owm-recent-unit-peak-count owm 'zergling) 16) ; physics: eight supply across opening waves
+       (not (for/or ([up (in-list (owm-calibrated-upgrades owm))])
+              (memq up '(zerg-ground-carapace-1 zerg-ground-carapace-2 zerg-ground-carapace-3
+                         zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3))))
+       (let* ([weapons (lookup-sc2-tech-node 'protoss-ground-weapons-1)]
+              [guard (lookup-sc2-tech-node 'zealot)]
+              [cost (+ (sc2-tech-node-min-cost weapons) (sc2-tech-node-min-cost guard))])
+         (and (>= (resource-ledger-avail-min ledger) cost)
+              (>= (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost weapons))
+              (>= (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost guard))
+              cost))))
 
 ;; The unit table already includes training orders. PlayerCommon gives a
 ;; second count even when workers are missing from raw units. Only add the
@@ -3954,7 +3994,9 @@
              (hash-has-key? etas 'disruptor))))
   (define urgent-combat-spike-min-headroom
     (cond
-      [(< r-bases 2) 0] ; physics: never delay Natural expansion
+      [(and handoff-active? (not (eq? posture 'defend-worker-rush))
+            (pvz-forge-headroom ledger input)) => values]
+      [(< r-bases 2) 0]
       [(and (eq? race 'Terran)
             (or handoff-active? graduated-early-pressure?)
             (>= live-bio-sup-we 12) ; physics: >= 12 standing Bio supply needs Stimpack/Combat Shield ASAP

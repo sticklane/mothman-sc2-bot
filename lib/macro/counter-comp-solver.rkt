@@ -8464,6 +8464,7 @@
             [(Zerg)    'drone]
             [(Protoss) 'probe]
             [else      'scv]))))
+  (define ling-defense-weapons? (pvz-forge-headroom ledger input))
   (define foundational-unlock-pending-1a?
     (case race
       [(Protoss)
@@ -8488,7 +8489,7 @@
              (not foundational-unlock-pending-1a?)
              (= (count-equivalent-structures rdy 'hive) 0) ; physics: Hive late-game defers to Step 5 Ultralisk/Viper gas guards
              (or (< live-workers-1a 34) (< frame 6048)) ; pro-data: covers early/midgame 26..33w or pre-4:30 idle ready bay before Step 5 schedule
-             (>= live-workers-1a 26) ; pro-data: >= 26w starts +1 Weapons immediately on any ready idle upgrade bay
+             (or ling-defense-weapons? (>= live-workers-1a 26)) ; pro-data: >= 26w starts +1 Weapons immediately on any ready idle upgrade bay
              (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M +1 Weapons mineral cost
              (>= (resource-ledger-avail-gas ledger) 100)) ; sc2-constant: 100G +1 Weapons Vespene cost
     (define lvl1-wep-cands-1a
@@ -8509,7 +8510,9 @@
         (define u-roi (ht-fl upg-roi-ht up -1000.0))
         (if (and unode
                  uslot
-                 (> u-roi best-roi)
+                 ;; Current army value misses replacement Zealots between waves.
+                 (or (and ling-defense-weapons? (eq? up 'protoss-ground-weapons-1))
+                     (> u-roi best-roi))
                  (> (ledger-open-slot-count ledger uslot) 0)
                  (not (tech-satisfied? up rdy tot units r-upgs p-upgs 1))
                  (not (upgrade-superseded-by-higher? up r-upgs p-upgs))
@@ -8520,13 +8523,26 @@
       (define up (car best-lvl1-1a))
       (define unode (cadr best-lvl1-1a))
       (define uslot (caddr best-lvl1-1a))
-      (ledger-try-commit!
-       ledger
-       (ledger-request up 'counter-comp 'T1-core 'research
-                       (sc2-tech-node-min-cost unode)
-                       (sc2-tech-node-gas-cost unode)
-                       0 uslot (tech-node-slot-duration-sec unode) 1 #f
-                       'idle-bay-lvl1-weapons))))
+      ;; Commit the next defender before research so later infrastructure
+      ;; and Probe orders cannot spend the same minerals.
+      (define (cover-next-wave!)
+        (define slot (resolve-producer-slot-for-node ledger 'zealot))
+        (define guard (lookup-sc2-tech-node 'zealot))
+        (or (zero? (ledger-open-slot-count ledger slot))
+            (ledger-try-commit!
+             ledger
+             (ledger-request 'zealot 'counter-comp 'T0-survival (tech-node-action-kind guard)
+                             (sc2-tech-node-min-cost guard) (sc2-tech-node-gas-cost guard)
+                             (sc2-tech-node-supply-cost guard) slot
+                             (tech-node-slot-duration-sec guard) 1 #f 'ling-wave-zealot))))
+      (when (or (not ling-defense-weapons?) (cover-next-wave!))
+        (ledger-try-commit!
+         ledger
+         (ledger-request up 'counter-comp 'T1-core 'research
+                         (sc2-tech-node-min-cost unode)
+                         (sc2-tech-node-gas-cost unode)
+                         0 uslot (tech-node-slot-duration-sec unode) 1 #f
+                         'idle-bay-lvl1-weapons)))))
 
   ;; 1b. Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` + TvZ midgame `defend-rush` Tank continuity):
   ;; Compute `desired-addons` from `comp-mix` BEFORE Stage 6 unit filler, committing or

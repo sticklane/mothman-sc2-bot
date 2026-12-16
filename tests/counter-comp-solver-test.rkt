@@ -6,6 +6,7 @@
 ;; =============================================================================
 
 (require rackunit
+         (only-in racket/set set-add!)
          racket/list
          racket/math
          "../builds/schema.rkt"
@@ -126,6 +127,76 @@
 
 (define (reservations-have-sym? resvs sym)
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
+
+(let ()
+  ;; One base between waves, with Warp Gate research in progress. The
+  ;; frame has no enemy units. Only the world model remembers the losses.
+  (define (pool-weapons minerals gas #:waves [waves 2] #:gates [gates 2] #:open [open 1]
+                        #:zealots [zealots 1] #:cannons [cannons 1]
+                        #:threat [threat 0] #:ready [ready 1] #:slot [slot 1]
+                        #:frame [frame 6376] #:pending [pending '(warp-gate-research)]
+                        #:done [done '()] #:armor [armor? #f] #:free [free 12])
+    (define model (make-opponent-world-model 'Zerg))
+    (define (lings n start)
+      (for/list ([i (in-range start (+ start n))])
+        (hash-set (mk-fp-unit i 'zergling 37.0 33.0 #:hp 35.0 #:max-hp 35.0) 'id i)))
+    (when armor? (set-add! (opponent-world-model-observed-upgrades-set model) 'zerg-ground-carapace-1))
+    (define enemies (lings threat 901))
+    (for ([i (in-range (add1 waves))])
+      (define start (+ 801 (* 8 i)))
+      (void (step-opponent-world-model!
+             model (hash 'frame (- frame (* (- waves i) 448)) 'our-race 'Protoss 'enemy-race 'Zerg
+                         'enemy-units (if (= i waves) enemies (lings 8 start))
+                         'dead-unit-tags (if (zero? i) '() (range (- start 8) start))))))
+    (define fp
+      (build-frame-perception
+       frame (append (for/list ([i (in-range zealots)]) (mk-fp-unit (+ i 50) 'zealot 34.0 34.0))
+                     (list (mk-fp-unit 60 'adept 33.0 35.0)))
+       (append (list (mk-fp-unit 100 'nexus 32.0 32.0))
+               (if (zero? cannons) '() (list (mk-fp-unit 102 'photon-cannon 36.0 36.0))))
+       enemies '() #:race 'Protoss))
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define used (+ 21 (* 2 (+ zealots 1))))
+    (define input
+      (mk-step-input #:frame frame #:race 'Protoss #:enemy-race 'Zerg
+                     #:minerals minerals #:gas gas #:supply-used used #:supply-cap (+ used free)
+                     #:mineral-harvesters 16 #:gas-harvesters 5
+                     #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway gates 'photon-cannon cannons
+                                           'cybernetics-core 1 'forge ready 'assimilator 2)
+                     #:open-slots (hasheq 'gateway open 'forge slot 'worker 21)
+                     #:units (hasheq 'probe 21 'zealot zealots 'adept 1)
+                     #:pending-upgrades pending #:researched-upgrades done
+                     #:perception fp #:owm model))
+    (macro-step-output-orders (step-macro-engine! st input)))
+  (define up 'protoss-ground-weapons-1)
+  (define (has? orders sym) (orders-have-sym? orders sym))
+  (define exact-bank (pool-weapons 200 100))
+  (check-equal? (map macro-order-sym exact-bank) (list 'zealot up))
+  (define rich (pool-weapons 600 100))
+  (for ([id (list 'nexus 'zealot up)])
+    (check-true (has? rich id) "Expand as well when all three orders are funded"))
+  (define busy (pool-weapons 285 277 #:open 0))
+  (check-true (has? busy up))
+  (check-false (has? busy 'zealot))
+  (check-true (has? (pool-weapons 285 277 #:pending '() #:done '(warp-gate-research)) up))
+  (define breach (pool-weapons 285 277 #:threat 10))
+  (check-true (has? breach 'zealot))
+  (for ([orders (list breach (pool-weapons 199 100) (pool-weapons 200 99)
+                      (pool-weapons 285 277 #:waves 1)
+                      (pool-weapons 285 277 #:frame 7800)
+                      (pool-weapons 285 277 #:armor #t)
+                      (pool-weapons 285 277 #:gates 1)
+                      (pool-weapons 285 277 #:zealots 0)
+                      (pool-weapons 285 277 #:cannons 0)
+                      (pool-weapons 285 277 #:slot 0)
+                      (pool-weapons 285 277 #:ready 0)
+                      (pool-weapons 285 277 #:free 1)
+                      (pool-weapons 285 277 #:pending '())
+                      (pool-weapons 285 277 #:pending (list 'warp-gate-research up))
+                      (pool-weapons 285 277 #:done (list up)))])
+    (check-false (has? orders up))
+    (check-false (ormap (lambda (o) (eq? (macro-order-reason o) 'ling-wave-zealot)) orders))))
 
 (let ()
   ;; The first warp-ins must compete with expansion and tech through the ledger.
