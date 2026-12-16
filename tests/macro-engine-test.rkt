@@ -324,6 +324,47 @@
               reservations)
        #t))
 
+;; Keep the army total fixed and move the same units across the map.
+;; Both the build order and the expansion governor can fund this Nexus.
+(let ()
+  (define (one-base-defense near enemies minerals #:unfinished? [unfinished? #f])
+    (define frame (SC2-SECONDS->FRAMES 300))
+    (define total 9)
+    (define fp
+      (build-frame-perception
+       frame
+       (for/list ([i (in-range total)])
+         (mk-fp-unit (+ 1000 i) 'stalker (if (< i near) 38.0 98.0) (+ 34.0 i)
+                     #:build-progress (if (and unfinished? (>= i 3)) 0.5 1.0)))
+       (list (mk-fp-unit 2000 'nexus 32.0 32.0))
+       (for/list ([i (in-range enemies)])
+         (mk-fp-unit (+ 3000 i) 'zealot (+ 37.0 i) 33.0))
+       '() #:race 'Protoss #:minerals minerals #:vespene 200
+       #:supply-used (+ 22 (* 2 total)) #:supply-cap 62))
+    (define inp
+      (mk-step-input #:frame frame #:race 'Protoss #:enemy-race 'Protoss
+                     #:minerals minerals #:gas 200
+                     #:supply-used (+ 22 (* 2 total)) #:supply-cap 62
+                     #:ready-bldgs (hasheq 'nexus 1 'pylon 6 'warp-gate 2 'cybernetics-core 1
+                                           'robotics-facility 1 'assimilator 2)
+                     #:units (hasheq 'probe 22 'stalker total)
+                     #:mineral-harvesters 16 #:gas-harvesters 6
+                     #:open-slots (hasheq 'worker 16 'townhall-any 1 'warp-gate 2 'robotics-facility 1)
+                     #:researched-upgrades '(warp-gate-research) #:perception fp))
+    (step-macro-engine! (make-macro-engine-state) inp))
+  (define (expanding? result)
+    (or (orders-have-sym? (macro-step-output-orders result) 'nexus)
+        (reservations-have-sym? (macro-step-output-reservations result) 'nexus)))
+  (for ([bank '(210 500)])
+    (define split (one-base-defense 3 6 bank))
+    (check-false (expanding? split) "No expansion order or savings during a local breach")
+    (check-true (orders-have-sym? (macro-step-output-orders split) 'zealot)
+                "Use the freed minerals for reinforcements in the same step")
+    (check-true (expanding? (one-base-defense 9 6 bank)) "Nearby reinforcements restore safety")
+    (check-false (expanding? (one-base-defense 9 6 bank #:unfinished? #t))
+                 "Unfinished warp-ins cannot cover the ramp")
+    (check-true (expanding? (one-base-defense 3 2 bank)) "Minor harassment allows expansion")))
+
 ;; After a proxy fails, two unscouted expansions can look like a three-base
 ;; opponent. The army we saw at 6:45 already outnumbers our defenders.
 (let ()

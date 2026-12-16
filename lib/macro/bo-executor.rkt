@@ -327,6 +327,28 @@
              (for/or ([th (in-list (frame-perception-enemy-ths fp))])
                (reached? (hash-ref th 'x #f) (hash-ref th 'y #f)))))))
 
+;; Count only the force available at the last base. A squad on
+;; the far side of the map cannot cover a new expansion during a breach.
+(define (outnumbered-at-hall? fp pt)
+  (define x (car pt))
+  (define y (cdr pt))
+  (define radius 26.0) ; physics: same perimeter as the early ramp defense check
+  (define pressure (fp-combat-supply-within fp x y radius #t))
+  (and (>= pressure 6.0) ; physics: three Zealots or equivalent
+       (let ([defenders 0.0])
+         (fp-grid-for-each-within
+          (frame-perception-ally-all-grid fp) x y radius
+          (lambda (e _d2)
+            (when (fp-entry-ready-ally? e)
+              (cond
+                [(fp-entry-combat? e)
+                 (set! defenders (+ defenders (fp-entry-sup e)))]
+                [(memq (fp-entry-sym e) '(photon-cannon spine-crawler bunker planetary-fortress))
+                 ;; Same supply credit as a static threat in fp-inner-home-threat-values.
+                 (set! defenders (+ defenders 3.0))]))) ; physics: one defensive emplacement
+          #:include-bldgs? #t)
+         (< defenders (* BO-BREACH-CONTESTED-RATIO pressure)))))
+
 ;; Counts distinct live allied combat units (excluding workers & structures) inside `34.0t` of home TownHalls.
 (define (fp-inner-home-ally-combat-count fp [anchors-xy #f])
   (if (not (frame-perception? fp))
@@ -2509,8 +2531,16 @@
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
   ;; Acute home rush / multi-facility flood override if playbook lacks explicit reactive branch
-  (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
+  (define-values (home-val-34 home-val-18 _home-sup-34 real-home-threat?)
     (fp-inner-home-threat-values fp anchors-bo))
+  ;; A global army count can unlock the natural while the ramp is overrun.
+  ;; Decline this step for both the opening and the expansion governor.
+  (when (and (= (bo-eval-world-ready-bases world) 1)
+             (= (bo-eval-world-total-bases world) 1)
+             (>= home-val-18 BO-HOME-THREAT-VAL-34)
+             (for/or ([pt (in-list (resolve-inner-home-th-pts fp anchors-bo))])
+               (outnumbered-at-hall? fp pt)))
+    (ledger-add-step-refusal! ledger (race-expand-sym race)))
   (define under-home-pressure?
     (and (frame-perception? fp)
          real-home-threat?
