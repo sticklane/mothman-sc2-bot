@@ -466,6 +466,33 @@
      (check-true (>= (hash-ref (hash-ref (squad-registry-tether-map reg-z1) 0 (hasheq)) 'cg2-runby-dispatches 0) 1)
                  "W63-P1-3: tether-map[0] publishes 'cg2-runby-dispatches >= 1 for Lane 1 telemetry")
 
+     ;; Anti-air towers should not turn a light Marine screen into a retreat.
+     (define arrived
+       (for/list ([u (in-list z-army1)] [i (in-naturals)])
+         (if (memv (hash-ref u 'id) (squad-view-unit-tags hp-z1))
+             (hash-set* u 'x (+ 150.0 (* 0.5 (modulo i 4))) 'y 104.0)
+             u)))
+     (define workers (mk-many 'drone 60 34.0 34.0 2.5))
+     (define marines (mk-many 'marine 5 153.0 105.0 1.0))
+     (define (raid-orders frame defense guards)
+       (define-values (views _n _h)
+         (step-squad-registry!
+          reg-z1
+          (build-frame-perception frame (append workers arrived) z-ths (append e-units guards)
+                                  (append defense e-bldgs)
+                                  #:supply-used 113 #:supply-cap 160 #:race 'Zerg)
+          owm-z intent-z))
+       (define raiders (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) views))
+       (define meta (hash-ref (squad-registry-tether-map reg-z1) 0))
+       (list (and raiders (squad-view-state raiders))
+             (and (memq 'harass-prong-a (hash-ref meta 'harass-worker-priority-sids '())) #t)))
+     (define towers (list (mk-bldg 'missile-turret 147.0 102.0)
+                          (mk-bldg 'missile-turret 155.0 101.0)))
+     (check-equal? (raid-orders 11040 '() marines) '(commit #t))
+     (check-equal? (raid-orders 11048 towers marines) '(commit #t))
+     (check-equal? (raid-orders 11056 (list (mk-bldg 'planetary-fortress 144.0 104.0)) '())
+                   '(retreat #f))
+
      ;; (b) 3-base Zerg with pure Roaches (24 Roaches = 48 sup, 0 Zerglings) peels >=4 Roaches!
      (define reg-z2 (make-squad-registry))
      (define z-roaches-24 (mk-many 'roach 24 68.0 68.0 2.0))

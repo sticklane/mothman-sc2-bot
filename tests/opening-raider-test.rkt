@@ -14,21 +14,26 @@
 (define (raid #:home [home 'far] #:type [type 'hellion] #:size [size 4]
               #:workers [workers 16] #:guard [guard 'queen] #:hp [hp 90]
               #:progress [progress 1.0] #:snapshot? [snapshot? #f] #:fog? [fog? #f] #:static? [static? #f])
+  (define tower (if (symbol? static?) static? 'spine-crawler))
   (define race (if (memq type '(adept dark-templar)) 'Protoss 'Terran))
   (define rt (make-live-bot-runtime #:race race))
   (define hx (if (eq? home 'near) 124.0 39.0))
   (define hy (if (eq? home 'near) 48.0 135.0))
-  (define zerg? (eq? guard 'queen))
+  (define-values (foe base-type worker-type)
+    (case guard
+      [(queen) (values 'Zerg 'hatchery 'drone)]
+      [(marine) (values 'Terran 'command-center 'scv)]
+      [else (values 'Protoss 'nexus 'probe)]))
   (define town
-    (hash-set* (entity 55 (if zerg? 'hatchery 'nexus) 142.5 33.5 1500)
+    (hash-set* (entity 55 base-type 142.5 33.5 1500)
                'display-type (if snapshot? 2 1) 'build-progress progress))
   (define base
-    (hash 'race race 'enemy-race (if zerg? 'Zerg 'Protoss)
+    (hash 'race race 'enemy-race foe
           'base-x hx 'base-y hy 'enemy-x 142.5 'enemy-y 33.5
           'minerals 0 'gas 0 'supply-used (* (if (eq? type 'reaper) 1 2) size) 'supply-cap 24
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
-                                 (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
+                                 (if static? (list (entity 56 tower 139.0 34.0 300)) '()))))
   (lambda (frame close? guards [seen workers] #:damage [damage 0] #:cooldown [cooldown 0.0]
           #:miners [miners #f]
           #:detector [detector #f] #:revealed? [revealed? #f])
@@ -52,7 +57,7 @@
               (for/list ([i (in-range seen)])
                 (define wx (if miners (car miners) 139.0))
                 (define wy (if miners (cdr miners) 28.0))
-                (hash-set (entity (+ 700 i) (if zerg? 'drone 'probe) (+ wx (* 0.45 i)) wy 40)
+                (hash-set (entity (+ 700 i) worker-type (+ wx (* 0.45 i)) wy 40)
                           'display-type (if fog? 2 1)))))
     (define obs (hash-set* base 'frame frame 'ally-units units 'enemy-units enemies))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
@@ -291,3 +296,18 @@
       (step 276 #t 6 12 #:miners (cons mx 29.5) #:cooldown 35.0))
     (check-eq? state 'retreat)
     (check-false priority?)))
+
+(for ([tower '(missile-turret spore-crawler)])
+  (test-case (format "Ground raiders can pass ~a but it still detects a cloaked raid" tower)
+    (define guard (if (eq? tower 'missile-turret) 'marine 'queen))
+    (define step (raid #:guard guard #:static? tower))
+    (define-values (state active? _orders) (step 1940 #f 1))
+    (check-eq? state 'commit)
+    (check-not-false active?)
+    (check-not-false
+     (for/or ([frame (in-range 1944 2044 4)])
+       (define-values (_state priority? cmds) (step frame #t 1))
+       (and priority? (shoots-worker? cmds))))
+    (define dt (raid #:type 'dark-templar #:size 3 #:guard guard #:static? tower))
+    (define-values (_state visible? _cmds) (dt 1940 #t 0))
+    (check-false visible?)))

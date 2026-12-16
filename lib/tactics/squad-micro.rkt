@@ -1735,7 +1735,9 @@
               (for/and ([e (in-list entries)])
                 (cond
                   [(memq (fp-entry-sym e) '(probe drone scv supply-depot-lowered)) #t]
-                  [(entry-is-armed-or-tactical-threat? e) #f]
+                  ;; Anti-air towers still occupy space on the path to a miner.
+                  [(and (not (raid-aa-tower? (fp-entry-sym e)))
+                        (entry-is-armed-or-tactical-threat? e)) #f]
                   [(and (fp-entry-bldg? e) (not (fp-entry-air? e)))
                    ;; Include the corners of square building footprints.
                    (define r (fl+ (unit-collision-radius 'zergling)
@@ -1970,12 +1972,12 @@
        (if (boolean? allow-creep-tumors-arg)
            allow-creep-tumors-arg
            (zero-armed-enemies-in-weapon-window? ready-units enemy-entries scx scy)))
-     (define any-ally-flying?
-       (for/or ([au (in-list ready-units)]) (uh-flying? au)))
+     (define any-ally-air-target?
+       (for/or ([au (in-list ready-units)])
+         (or (uh-flying? au) (eq? (uh-sym au) 'colossus))))
      (define any-ally-stealth?
        (for/or ([au (in-list ready-units)])
-         (or (memq (uh-sym au) '(banshee ghost dark-templar lurker-burrowed lurker-mp-burrowed mothership))
-             (eq? (hash-ref au 'burrowed #f) #t))))
+         (raid-detector-sensitive? (uh-sym au) au)))
      (define any-armed-present?
        (for/or ([ee (in-list enemy-entries)])
          (and (not (entry-is-spawned-submunition? ee))
@@ -2154,7 +2156,7 @@
                                     a-per)
                                0.0))
              (define max-dps
-               (if (and (eq? prof-sym 'spore-crawler) (not any-ally-flying?) (not any-ally-stealth?))
+               (if (and (raid-aa-tower? prof-sym) (not any-ally-air-target?) (not any-ally-stealth?))
                    g-dps
                    (flmax g-dps a-dps)))
              (define has-cargo?
@@ -2184,7 +2186,7 @@
                  [(eq? prof-sym 'bunker) (if bldg-done? 230.0 115.0)] ; governor-param: armed Terran Bunker priority
                  [(memq prof-sym '(photon-cannon spine-crawler)) (if bldg-done? 195.0 95.0)] ; governor-param: armed static defense priority
                  [(eq? prof-sym 'spore-crawler)
-                  (if (and bldg-done? (or any-ally-flying? any-ally-stealth?)) 240.0 75.0)] ; governor-param: AA/detector Spore priority
+                  (if (and bldg-done? (or any-ally-air-target? any-ally-stealth?)) 240.0 75.0)] ; governor-param: AA/detector Spore priority
                  [(memq prof-sym '(warp-prism warp-prism-phasing medivac overlord-transport))
                   (if has-cargo? 340.0 220.0)] ; governor-param: loaded/active transport & healer focus priority
                  [(memq prof-sym '(high-templar viper infestor ghost raven disruptor baneling widow-mine widow-mine-burrowed))
@@ -6106,13 +6108,18 @@
        (or raid-priority?
            (and (memq sid '(harass-prong-a harass-prong-b))
                 (not (eq? st 'retreat))
-                (let* ([raider-val
+                (let* ([ground-raid?
+                        (for/and ([u (in-list vis-units)])
+                          (not (or (uh-flying? u) (eq? (uh-sym u) 'colossus)
+                                   (raid-detector-sensitive? (uh-sym u) u))))]
+                       [raider-val
                         (for/fold ([rv 0.0]) ([u (in-list vis-units)])
                           (fl+ rv (sim-unit-profile-value (lookup-sim-unit-profile (uh-sym u)))))]
                        [def-val
                         (for/fold ([dv 0.0]) ([ee (in-list enemy-entries)])
                           (define es (fp-entry-sym ee))
                           (if (or (memq es '(scv probe drone drone-burrowed))
+                                  (and ground-raid? (raid-aa-tower? es))
                                   (and (fp-entry-bldg? ee)
                                        (not (memq es '(photon-cannon bunker planetary-fortress spine-crawler
                                                        spore-crawler missile-turret auto-turret)))))

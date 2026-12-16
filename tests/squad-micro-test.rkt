@@ -1009,6 +1009,12 @@
        (check-true (full-focus? bs))
        (check-equal? (length bs) 1)
        (check-equal? (tactical-command-batch-target-tag (car bs)) 200))
+     ;; A ground raider can pass an anti-air tower, but cannot run through it.
+     (for ([tower '(missile-turret spore-crawler)] [w '(scv drone)] [th '(command-center hatchery)])
+       (define (pass? y)
+         (full-focus? (wave #:worker w #:townhall th #:wall (list (mk-bldg 302 tower 119.0 y)))))
+       (check-true (pass? 51.0))
+       (check-false (pass? 45.0)))
      (check-false (full-focus? (wave #:wall (list (mk-bldg 302 'gateway 119.0 45.0)))))
      (check-false (full-focus? (wave #:defenders (list (mk-unit 400 'stalker 119.0 45.0)))))
      (check-false (full-focus? (wave #:wall (list (mk-bldg 302 'photon-cannon 120.0 50.0)))))

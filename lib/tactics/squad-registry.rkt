@@ -60,6 +60,8 @@
  NEG-SLOPE-LOSS-RATIO
  NEG-SLOPE-MAX-PARITY
  HARASS-WORKER-FOCUS-DEFENDER-MAX
+ raid-aa-tower?
+ raid-detector-sensitive?
  HARASS-RAIDER-RETREAT-DEFENDER-MIN
  COHORT-RETREAT-TEMPEST-CLEAR-DIST
  TEMPEST-MUSTER-MIN-COHESION-FRAC
@@ -1372,7 +1374,18 @@
 (define RUNBY-STATIC-DEF-SYMS
   '(photon-cannon planetary-fortress spine-crawler bunker missile-turret))
 
-(define (pad-known-static-def-count fp owm px py [r 13.0])
+(define (raid-aa-tower? sym)
+  (memq sym '(missile-turret spore-crawler)))
+
+(define (raid-detector-sensitive? sym u)
+  (or (memq sym '(banshee ghost dark-templar lurker-burrowed lurker-mp-burrowed mothership))
+      (hash-ref u 'burrowed #f)
+      (hash-ref u 'is-burrowed #f)))
+
+(define (pad-known-static-def-count fp owm px py [r 13.0] #:ground-raid? [ground? #f])
+  (define (relevant? sym)
+    (and (memq sym RUNBY-STATIC-DEF-SYMS)
+         (not (and ground? (raid-aa-tower? sym)))))
   (define seen-tags (make-hasheqv))
   (define seen-pts '())
   (define cnt 0)
@@ -1386,11 +1399,11 @@
        (set! cnt (+ cnt 1))]))
   (when (frame-perception? fp)
     (for ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) px py r))])
-      (when (memq (fp-entry-sym ee) RUNBY-STATIC-DEF-SYMS)
+      (when (relevant? (fp-entry-sym ee))
         (record! (fp-entry-tag ee) (fp-entry-x ee) (fp-entry-y ee)))))
   (when (opponent-world-model? owm)
     (for ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
-      (when (and (memq (tracked-enemy-bldg-canon-type rec) RUNBY-STATIC-DEF-SYMS)
+      (when (and (relevant? (tracked-enemy-bldg-canon-type rec))
                  (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) px py) r))
         (record! (tracked-enemy-bldg-tag rec) (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec)))))
   cnt)
@@ -1627,13 +1640,15 @@
 ;; A raiding group can see the town hall before it sees a single miner.
 ;; Approach only until the far side should be visible to a member of the
 ;; group. Known defenses and local defender strength still govern the raid.
-(define (opening-raid-site fp owm th ents cx cy home prior)
+(define (opening-raid-site fp owm th ents cx cy home prior mobile?)
   (define bx (rec-x th -999.0))
   (define by (rec-y th -999.0))
   (define base (cons bx by))
   (and (fl<= (dist2d cx cy bx by) HARASS-RETREAT-ENTER-DIST)
        (not (enemy-rec-flying? th))
-       (zero? (pad-known-static-def-count fp owm bx by))
+       ;; The mobile opening group is ground only. Hidden Templars
+       ;; still need a clear approach and a detector-free mineral line.
+       (zero? (pad-known-static-def-count fp owm bx by #:ground-raid? mobile?))
        (let ([workers
               (filter fp-entry-true-worker?
                       (fp-grid-query-radius (frame-perception-enemy-ground-grid fp)
@@ -8639,7 +8654,7 @@
                 (and (clear? cx cy)
                      (for/or ([th (in-list (frame-perception-enemy-ths fp))])
                        (and (clear? (rec-x th) (rec-y th))
-                            (opening-raid-site fp owm th ents cx cy home-xy prior-raid)))))))
+                            (opening-raid-site fp owm th ents cx cy home-xy prior-raid mobile?)))))))
        (define is-harass-prong?
          (or (pair? raid-base)
              (and (not is-caster-excursion-squad?)
@@ -8936,6 +8951,14 @@
                    (values te td)
                    (values best bd)))
              raw-near-e))
+       ;; Anti-air towers cannot shoot a ground runby. Keep their value for
+       ;; aircraft, mixed squads and units whose safety depends on detection.
+       (define raid-has-air? (and is-harass-prong? (ormap fp-entry-air? ents)))
+       (define ground-raid?
+         (and is-harass-prong? (not raid-has-air?)
+              (not (for/or ([e (in-list ents)])
+                     (or (eq? (fp-entry-sym e) 'colossus)
+                         (raid-detector-sensitive? (fp-entry-sym e) (fp-entry-unit e)))))))
        ;; For harass prongs, detect visible enemy mineral-line workers and local combat defender value
        (define-values (harass-vis-worker-xy harass-pre-def-val)
          (if (not is-harass-prong?)
@@ -8959,7 +8982,8 @@
                             (values (fl+ sx (fp-entry-x te)) (fl+ sy (fp-entry-y te)) (+ wn 1) dv)]
                            [(or (hash-ref ENDGAME-NOISE-SYMS tsym #f)
                                 (entry-is-hallucination? te)
-                                (entry-unloaded-weaponless-transport-or-detector? te))
+                                (entry-unloaded-weaponless-transport-or-detector? te)
+                                (and ground-raid? (raid-aa-tower? tsym)))
                             (values sx sy wn dv)]
                            [(or (and (not (fp-entry-bldg? te)) (fp-entry-combat? te))
                                 (memq tsym '(bunker planetary-fortress photon-cannon spine-crawler
@@ -9157,8 +9181,7 @@
                        harass-worker-focus-mode?)
          (if (not is-harass-prong?)
              (values #f 999.0 -9999 0.0 #f #f)
-             (let* ([any-fly? (for/or ([ee (in-list ents)]) (fp-entry-air? ee))]
-                    [has-oracle? (for/or ([ee (in-list ents)]) (eq? (fp-entry-sym ee) 'oracle))]
+             (let* ([has-oracle? (for/or ([ee (in-list ents)]) (eq? (fp-entry-sym ee) 'oracle))]
                     [harass-tot-ehp
                      (for/fold ([hsum 0.0]) ([ee (in-list ents)])
                        (define uh (fp-entry-unit ee))
@@ -9184,7 +9207,7 @@
                      (for/fold ([md (dist2d cx cy (fp-entry-x te) (fp-entry-y te))]) ([he (in-list ents)])
                        (flmin md (dist2d (fp-entry-x he) (fp-entry-y he) (fp-entry-x te) (fp-entry-y te)))))
                    (cond
-                     [any-fly?
+                     [raid-has-air?
                       (define a-rng
                         (case tsym
                           [(queen) 8.0] ; physics: LotV Queen 8.0t anti-air range
