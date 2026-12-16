@@ -8746,6 +8746,7 @@
                                  (fl>= (to-fl (hash-ref b 'build-progress 1.0) 1.0) 0.999)))) ; physics: completed producer
                   (let ([e (argmin (lambda (u) (dist2d cx cy (fp-entry-x u) (fp-entry-y u))) ents)])
                     (cons (fp-entry-x e) (fp-entry-y e))))))
+       (define defended-line #f)
        (define squad-obj
          (cond
            [raid-base raid-base]
@@ -8771,6 +8772,8 @@
                               (fl+ (if (home-breach-cluster-in-mineral-line? cl) 0.0 30.0) ; governor-param: mineral-line raiders first
                                    (dist2d cx cy (home-breach-cluster-cx cl) (home-breach-cluster-cy cl))))
                             reach-clusters))
+                  (when (home-breach-cluster-in-mineral-line? best-cl)
+                    (set! defended-line (home-breach-cluster-base-xy best-cl)))
                   (cons (home-breach-cluster-cx best-cl)
                         (home-breach-cluster-cy best-cl))]
                  [else
@@ -8890,7 +8893,7 @@
              (and squad-home-raider-26?
                   (memq sid '(home-defense main-army)))))
        (define ignored-scout (and (eq? sid 'main-army) home-scout))
-       (define raw-near-e
+       (define nearest-contact
          (nearest-real-enemy-entry fp cx cy SIM-ENGAGE-HORIZON-TILES
                                    #:home-scout ignored-scout
                                    #:building-hunt-only? skip-worker-distraction?
@@ -8900,6 +8903,15 @@
                                    #:ground-squad? squad-is-ground?
                                    #:squad-aa-sup squad-aa-sup
                                    #:gnd-pad-pts gnd-pad-pts))
+       ;; Reinforcements can still be fighting far from a raided base.
+       ;; Their centroid must not send the local guard back to that fight.
+       (define raw-near-e
+         (and nearest-contact
+              (or (not defended-line)
+                  (fl<= (dist2d (fp-entry-x nearest-contact) (fp-entry-y nearest-contact)
+                                (car defended-line) (cdr defended-line))
+                        26.0)) ; physics: use the same raider perimeter as the base intercept
+              nearest-contact))
        (define (handled-distant-home-poke-enemy? te)
          (and (eq? sid 'main-army)
               (or proportional-home-peel-active? decisive-closeout-small-home-poke?)
@@ -8982,7 +8994,8 @@
               (fl< (fl/ harass-pre-def-val (flmax 1.0 squad-est-val))
                    worker-focus-limit)))
        (define raw-best-clus
-         (and (not is-harass-prong?)
+         (and (not defended-line)
+              (not is-harass-prong?)
               (not (eq? sid 'reinforce-staging))
               (not near-e)
               (not bldg-hunt-mode?)
