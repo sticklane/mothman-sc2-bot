@@ -1105,6 +1105,17 @@
            (hash-ref stasis-rt-hash 'mineral-harvesters 0)
            15)
 
+(define mixed-stasis-obs
+  (make-test-obs 1600 400 200
+                 (list (make-test-unit 981 84 1 35.0 32.0 #:buffs '(72))
+                       (make-test-unit 982 105 1 36.0 32.0 #:buffs '(129))
+                       (make-test-unit 983 84 1 37.0 32.0 #:buffs '(57)))))
+(define mixed-stasis-rt (sc2-observation->runtime-obs-hash mixed-stasis-obs))
+(check-eqv "both-stasis-buffs-counted-but-not-scryer"
+           (sort (hash-ref mixed-stasis-rt 'stasis-frozen-unit-ids) <) '(981 982))
+(check-eqv "only-frozen-workers-deducted"
+           (hash-ref mixed-stasis-rt 'stasis-frozen-worker-count) 1)
+
 (define sd-cmds
   (translate-bot-actions->sc2-raw-commands
    '((pull-workers-attack (951 952) 999 60.0 60.0)

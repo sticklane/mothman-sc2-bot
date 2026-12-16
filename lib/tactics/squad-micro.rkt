@@ -17,6 +17,7 @@
          racket/math
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         (only-in "../sc2-common.rkt" unit-in-stasis?)
          "tactics-types.rkt"
          "reaper-height.rkt"
          "combat-sim.rkt"
@@ -7925,8 +7926,7 @@
                 (define-values (x y) (uh-xy u scx scy))
                 (define r (can-unit-attack-entry? u near-enemy-e x y))
                 (and r (fl>= r 4.0) ; physics: fire outside the ward
-                     (not (uh-has-buff-sym-or-id? u '(stasis oracle-stasis-trap-target stasis-ward-target)
-                                                  '(72 129))))) ; physics: SC2 Stasis buffs
+                     (not (unit-in-stasis? u))))
               (define shooters (filter shooter? back))
               (and (pair? front)
                    (>= (length shooters) 2) ; governor-param: avoid singleton attack batches

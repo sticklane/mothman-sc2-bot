@@ -16,6 +16,7 @@
          racket/set
          "../neural/goal-cortex.rkt"
          "../perception/frame-perception.rkt"
+         (only-in "../sc2-common.rkt" unit-in-stasis?)
          "tactics-types.rkt"
          "combat-sim.rkt"
          "squad-registry.rkt"
@@ -54,6 +55,8 @@
            (equal? (hash-ref u1 'x #f) (hash-ref u2 'x #f))
            (equal? (hash-ref u1 'y #f) (hash-ref u2 'y #f))
            (equal? (hash-ref u1 'hp #f) (hash-ref u2 'hp #f))
+           ;; A stationary squad may freeze or thaw with no other state change.
+           (eq? (unit-in-stasis? u1) (unit-in-stasis? u2))
            (equal? (hash-ref u1 'cloak #f) (hash-ref u2 'cloak #f))
            (equal? (hash-ref u1 'detected? #f) (hash-ref u2 'detected? #f))
            (equal? (hash-ref u1 'shield #f) (hash-ref u2 'shield #f))

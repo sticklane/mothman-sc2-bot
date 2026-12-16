@@ -36,6 +36,7 @@
                   solve-terran-ramp-wall
                   terran-wall-barracks-slot?)
          (only-in "sc2-common.rkt"
+                  stasis-buffs? unit-in-stasis?
                   SC2-SINGLETON-TECH-BUILDINGS
                   SC2-DUAL-CAP-TECH-BUILDINGS)
          "plan/macro-ability-policy.rkt"
@@ -6983,19 +6984,14 @@
              [else #f]))
          (sc2-unit-orders b))))))
 
-  ;; Stasis-frozen friendly unit & worker tracking (Oracle Stasis Ward buff 129 = 21.4s / 480 frames)
-  (define (unit-record-stasis-frozen? u)
-    (define bfs (hash-ref u 'buffs '()))
-    (or (memq 'oracle-stasis-trap-target bfs)
-        (memq 'stasis-ward-target bfs)))
   (define stasis-frozen-unit-ids
     (for/list ([u (in-list ally-unit-records)]
-               #:when (unit-record-stasis-frozen? u))
+               #:when (unit-in-stasis? u))
       (hash-ref u 'id 0)))
   (define stasis-frozen-worker-count
     (for/sum ([u (in-list ally-unit-records)]
               #:when (and (memq (hash-ref u 'type 'unknown) '(drone probe scv))
-                          (unit-record-stasis-frozen? u)))
+                          (unit-in-stasis? u)))
       1))
 
   (define mineral-patch-records
@@ -12252,7 +12248,7 @@
     (define struct? (sc2-unit-is-structure? u))
     (define worker? (sc2-unit-is-worker? u))
     (define flying? (sc2-unit-is-flying u))
-    (define stasis? (memv 57 (sc2-unit-buff-ids u)))
+    (define stasis? (stasis-buffs? (sc2-unit-buff-ids u)))
     (hash-set! self-unit-by-tag utag u)
     (hash-set! self-unit-pos-by-tag utag (cons ux uy))
     (hash-update! self-units-by-sym usym (lambda (xs) (cons u xs)) '())
@@ -21224,7 +21220,7 @@
                        [up (sc2-unit-pos u)])
                    (and (not (sc2-unit-is-structure? u))
                         (not (sc2-unit-is-flying u))
-                        (not (memv 57 (sc2-unit-buff-ids u)))
+                        (not (stasis-buffs? (sc2-unit-buff-ids u)))
                         (not (memv (sc2-unit-unit-type u) '(32 500 503 151)))
                         (not (set-member? builder-worker-tags utag))
                         (not (worker-has-build-order? u cur-loop self-structures))

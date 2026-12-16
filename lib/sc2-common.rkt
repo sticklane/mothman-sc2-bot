@@ -43,6 +43,8 @@
  safe-dist2d
  safe-tile-coord
  unit-type-sym
+ stasis-buffs?
+ unit-in-stasis?
  safe-list
  safe-hash-list
  dyn-hash-ref
@@ -110,6 +112,22 @@
   (if (and (exact-integer? raw) (= clamped (->fl (exact-round half-rounded))))
       (exact-round half-rounded)
       half-rounded))
+
+;; Buffs arrive as numeric IDs on the wire and named effects in perception.
+;; Never infer expiry from a timer. The next observation is authoritative.
+(define (stasis-buffs? buffs)
+  (define (frozen? b)
+    (case b
+      [(72 129 stasis oracle-stasis-trap-target stasis-ward-target) #t] ; sc2-constant: Stasis and OracleStasisTrapTarget
+      [else #f]))
+  (cond [(pair? buffs) (and (list? buffs) (ormap frozen? buffs))]
+        [(vector? buffs) (for/or ([b (in-vector buffs)]) (frozen? b))]
+        [else #f]))
+
+(define (unit-in-stasis? u)
+  (and (hash? u)
+       (or (stasis-buffs? (hash-ref u 'buffs #f))
+           (stasis-buffs? (hash-ref u 'buff-ids #f)))))
 
 (define (unit-type-sym u)
   (cond

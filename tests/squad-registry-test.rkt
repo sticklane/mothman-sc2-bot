@@ -101,6 +101,46 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "Stasis removes only unavailable fighters until they can act again"
+     (define state (make-tactics-engine-state))
+     (define owm (make-opponent-world-model 'Protoss))
+     (define intent (make-default-macro-tactical-intent #:primary-objective-xy (cons 84.0 88.0)))
+     (define foes (mk-many 'stalker 3 84 88 2.0))
+     (define lings (mk-many 'zergling 12 79 88 1.5))
+     (define support (mk-many 'hydralisk 4 77 88 1.0))
+     (define (ids units) (sort (map (lambda (u) (hash-ref u 'tag)) units) <))
+     (define frozen
+       (for/list ([u (in-list lings)] [i (in-naturals)])
+         (case (modulo i 4)
+           [(0) (hash-set u 'buffs '(oracle-stasis-trap-target))]
+           [(1) (hash-set u 'buffs '(stasis))]
+           [(2) (hash-set u 'buff-ids '#(129))]
+           [else (hash-set u 'buffs '(72))])))
+     (define (step f units)
+       (step-tactics-engine!
+        state (build-frame-perception f units '() foes '() #:race 'Zerg) owm intent
+        (make-default-fairplay-tactical-budget
+         #:frame f #:cam-x 80.0 #:cam-y 88.0 #:assigned-control-groups (hasheq 'main-army 1))))
+     (define (active result)
+       (sort (append-map squad-view-unit-tags (tactics-step-result-squad-views result)) <))
+     (define (ordered result)
+       (append-map tactical-command-batch-unit-tags (tactics-step-result-command-batches result)))
+     (define all (append lings support))
+     (check-equal? (active (step 200 all)) (ids all))
+     (define mixed (step 212 (append frozen support)))
+     (check-equal? (active mixed) (ids support))
+     (check-false (ormap (lambda (t) (memv t (ids lings))) (ordered mixed)))
+     (define disabled (step 320 (cdr frozen)))
+     (check-equal? (active disabled) '())
+     (check-equal? (ordered disabled) '())
+     ;; No elapsed-time assumption. One tag died, and an unrelated buff persists.
+     (define ready (map (lambda (u) (hash-set u 'buff-ids '(57))) (cdr lings)))
+     (define thawed (step 324 ready))
+     (check-equal? (active thawed) (ids ready))
+     (check-true (pair? (ordered thawed)))
+     (check-false (squad-registry-owner-of (tactics-engine-state-registry state)
+                                          (hash-ref (car lings) 'tag))))
+
    (test-case "A forward Observer checks the unseen natural before returning to escort"
      (define reg (make-squad-registry))
      (define owm (make-opponent-world-model 'Protoss))

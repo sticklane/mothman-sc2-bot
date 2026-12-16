@@ -20,6 +20,7 @@
          racket/set
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         (only-in "../sc2-common.rkt" unit-in-stasis?)
          "../opponent-world-model.rkt"
          "../neural/goal-cortex.rkt"
          "tactics-types.rkt"
@@ -722,7 +723,10 @@
       (define sym (fp-entry-sym ee))
       (define is-worker? (memq sym '(scv probe drone drone-burrowed)))
       (define hallu? (entry-is-hallucination? ee))
+      ;; Frozen units still own supply, but cannot contribute to a fight,
+      ;; anchor a formation or spend this frame's command budget.
       (unless (or (hash-ref SQUAD-EXCLUDED-SYMS sym #f)
+                  (unit-in-stasis? (fp-entry-unit ee))
                   (and is-worker?
                        (or hallu?
                            (and (not (hash-has-key? leased-worker-set tag))
@@ -3826,10 +3830,13 @@
     (unless (hash-has-key? alive-map t)
       (define prev-s (hash-ref (squad-registry-tag-owner reg) t #f))
       (define raw-u (and (hash? raw-by-tag) (hash-ref raw-by-tag t #f)))
+      ;; Like a morph, Stasis temporarily removes a live tag. Remember
+      ;; its assignment, but recompute the squad verdict when it returns.
       (when (and prev-s raw-u
-                 (memq (rec-sym raw-u)
-                       '(queen queen-burrowed
-                         baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon)))
+                 (or (unit-in-stasis? raw-u)
+                     (memq (rec-sym raw-u)
+                           '(queen queen-burrowed
+                             baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon))))
         (hash-set! cocoon-owners t prev-s))
       (hash-remove! (squad-registry-tag-owner reg) t)
       (hash-remove! (squad-registry-tag-assigned-frame reg) t)
