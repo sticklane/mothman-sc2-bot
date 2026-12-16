@@ -24,6 +24,7 @@
          "../plan/pro-curves.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         (only-in "supply-governor.rkt" natural-covers-pool-defense?)
          "resource-ledger.rkt")
 
 (provide (struct-out bo-exec-outcome)
@@ -3972,7 +3973,10 @@
                (set-macro-engine-state-bo-handoff-active?! st #t)
                (loop-steps (cdr steps) blocked-slots))]
 
-          [(or skip-greedy-under-rush?
+          [(or (and (eq? raw-sym 'overlord)
+                    (natural-covers-pool-defense?
+                     input (bo-scout-signals-enemy-early-pool? raw-scouts)))
+               skip-greedy-under-rush?
                skip-expand-before-core-prereqs?
                (bo-step-satisfied? step w-step))
            (when (pair? (cdr steps))

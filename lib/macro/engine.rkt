@@ -960,6 +960,7 @@
 
   ;; Stage 1: Supply Lead-Time Governor
   (run-supply-governor! ledger input #:bo-owns-pre16-supply? pre16-owned?
+                        #:early-pool? (bo-scout-signals-enemy-early-pool? bo-scouts)
                         #:reaper-expand? (and (not real-home-threat?)
                                               (not (macro-engine-state-bo-handoff-active? st))
                                               (reaper-expand-window? cur-pb bo-world bo-scouts scouted-eb-eng)))

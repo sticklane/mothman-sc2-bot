@@ -31,6 +31,7 @@
 (provide MACRO-SUPPLY-LEAD-PT-SEC
          MACRO-SUPPLY-LEAD-ZERG-SEC
          compute-supply-burn-and-headroom
+         natural-covers-pool-defense?
          run-supply-governor!)
 
 (define MACRO-SUPPLY-LEAD-PT-SEC     20.5) ; physics: 18.0s Depot/Pylon build + 2.5s worker walk
@@ -353,10 +354,42 @@
                              #:include-bldgs? #t))
                        (cons ux uy))))))))
 
+(define (natural-covers-pool-defense? input early-pool?)
+  ;; Hatch-first ZvZ against a scouted early Pool. The incoming six supply
+  ;; can cover two Queens and another pair of Larvae after the first wave.
+  ;; Pro replays cf3ae2f3 and 9f0d0acc had Lings before
+  ;; the third Overlord finished. Recheck construction on every step.
+  (and early-pool?
+       (eq? (macro-step-input-race input) 'Zerg)
+       (eq? (macro-step-input-enemy-race input) 'Zerg)
+       (let* ([rdy (macro-step-input-ready-bldg-counts input)]
+              [tot (macro-step-input-total-bldg-counts input)]
+              [etas (macro-step-input-in-progress-etas-sec input)]
+              [units (macro-step-input-unit-counts input)]
+              [free (- (macro-step-input-supply-cap input)
+                       (macro-step-input-supply-used input))]
+              [pool (if (positive? (ht-int rdy 'spawning-pool))
+                        0.0 (ht-fl etas 'spawning-pool #f))])
+         (and pool
+              (positive? (ht-int tot 'spawning-pool))
+              (= (ht-int tot 'hatchery) 2)
+              (zero? (ht-int units 'queen))
+              (zero? (ht-int units 'zergling))
+              (case (ht-int rdy 'hatchery)
+                [(1)
+                 (define hatch (ht-fl etas 'hatchery #f))
+                 (and hatch (>= free 3) ; physics: three Larvae can morph six Lings
+                      (<= hatch (+ pool 11.0)))] ; physics: one natural Larva cycle
+                [(2)
+                 ;; Give the first Larva at the new base to the defenders.
+                 (>= free SC2-HATCHERY-SUPPLY-PROVIDED)]
+                [else #f])))))
+
 ;; Runs Stage 1 Supply Governor, committing or reserving `supply-depot`/`pylon`/`overlord`
 ;; into `ledger`. Returns count of providers committed or reserved this step.
 (define (run-supply-governor! ledger input
                               #:reaper-expand? [reaper-expand? #f]
+                              #:early-pool? [early-pool? #f]
                               #:bo-owns-pre16-supply? [bo-owns-pre16-supply? #f]
                               #:worker-target [worker-target 44])
   (define race (macro-step-input-race input))
@@ -414,6 +447,7 @@
   (cond
     ;; At 200 max cap (without an unpowered Protoss structure), zero providers needed
     [(and (not repower-xy) (>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY)) 0]
+    [(natural-covers-pool-defense? input early-pool?) 0]
     ;; Yield pre-16 supply to `bo-executor` for exact 14-Depot / 14-Pylon / 14-Overlord openings
     [(and (not repower-xy)
           (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield
