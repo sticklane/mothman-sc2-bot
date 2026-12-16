@@ -352,6 +352,62 @@
                 "Pulled-back vanguard links up with 60-sup reinforce-staging into a single 94-sup deathball")
   (check-equal? (length (squad-registry-tags-for reg-c 'reinforce-staging)) 0))
 
+(test-case "A staged wave retries a missed march while the camera stays with the vanguard"
+  (define reg (make-squad-registry))
+  (define bases (list (mk-bldg 'hatchery 124.5 46.5) (mk-bldg 'hatchery 97.5 45.5)))
+  (define front (mk-many 'zergling 12 87.0 143.0))
+  (define enemy (mk-many 'stalker 2 89.0 146.0))
+  (define wave (append (mk-many 'ravager 2 96.0 54.0) (mk-many 'roach 2 98.0 54.0)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'cheese-commit #:timing-attack-ready? #t
+     #:primary-objective-xy '(95.5 . 158.5)
+     #:defend-bases-xy '((124.5 . 46.5) (97.5 . 45.5))))
+  (define abilities (make-squad-ability-state))
+  (define ledger (make-order-ledger))
+  (define (march frame rear)
+    (define fp (build-frame-perception frame (append front rear) bases enemy '()
+                                       #:supply-used 39 #:supply-cap 52 #:race 'Zerg))
+    (define-values (views _needs _breach) (step-squad-registry! reg fp #f intent))
+    (define budget
+      (make-default-fairplay-tactical-budget #:frame frame #:cam-x 87.0 #:cam-y 143.0))
+    (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'reinforce-staging))
+           (step-squad-micro! reg abilities fp views budget ledger)))
+  (void (march 4200 '()))
+  (define initial (march 4924 wave))
+  (check-not-false initial)
+  (check-equal? (tactical-command-batch-kind initial) 'batch-move)
+  (define x (tactical-command-batch-target-x initial))
+  (define y (tactical-command-batch-target-y initial))
+  (check-true (< 100.0 y 136.0))
+  (check-false (march 4928 wave) "Respect the minimap command cadence")
+  (check-equal? (march 5016 wave) initial "The first command never reached the idle wave")
+  (define moving
+    (for/list ([u wave])
+      (hash-set u 'orders (list (hasheq 'ability-id 16 'target-x x 'target-y y)))))
+  (check-false (march 5100 moving))
+  (check-false (march 5200 (cons (car wave) (cdr moving))) "One straggler cannot redirect the wave")
+  (define (at x y) (for/list ([u wave]) (hash-set* u 'x x 'y y)))
+  (define guard enemy)
+  (set! enemy (cons (mk-unit 'stalker 91.0 105.0) guard))
+  (define blocked (march 5300 (at 94.0 79.0)))
+  (check-not-false blocked)
+  (check-true (< (tactical-command-batch-target-y blocked) 79.0)
+              "Fall back if a Stalker cuts off the approach itself")
+  (set! enemy guard)
+  (check-equal? (march 5400 (at 93.0 96.0)) initial
+                "Resume the march once the route clears despite contact ahead")
+  (check-false (march 5600 (at x y)) "Wait in place while the last leg is unsafe")
+  (set! enemy (for/list ([u enemy]) (hash-set u 'y 155.0)))
+  (define link (march 5700 (at x y)))
+  (check-not-false link)
+  (define lx (tactical-command-batch-target-x link))
+  (define ly (tactical-command-batch-target-y link))
+  (check-true (< y ly 141.0))
+  (void (march 5820 (at lx ly)))
+  (for ([u wave])
+    (check-equal? (squad-registry-owner-of reg (hash-ref u 'id)) 'main-army)))
+
 ;; -----------------------------------------------------------------------------
 ;; 4. P1 First WarpPrism Main-Army Escort & 34t Armed-Cluster Sim Target
 ;; -----------------------------------------------------------------------------

@@ -8480,6 +8480,36 @@
               (or main-inner-home-def?
                   (fl>= (fl+ mvsup releasable-sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
               (not convoy-corridor-blocked?)))
+       ;; A fight at the vanguard can block the last leg without making
+       ;; the rear staging point unsafe. Keep a cohesive wave there until
+       ;; it can reach merge distance without entering enemy range.
+       (define clear-rear-approach?
+         (and (eq? sid 'reinforce-staging)
+              (eq? main-cur-order 'commit)
+              (pair? main-ents-now)
+              (not (or home-breach? skirmish-mode? main-inner-home-def?))
+              (fl<= sp80 cohere-r)
+              (fl>= releasable-sup (flmax sq-wave-min-sup CONVOY-MIN-SUPPLY))
+              (not (fp-active-enemy-combat-within? fp cx cy CONVOY-INTERDICT-RADIUS))
+              (let ([rx (car convoy-rear-stage-xy)] [ry (cdr convoy-rear-stage-xy)])
+                (and (fl>= (dist2d mvx mvy rx ry) CONVOY-ACTIVE-COMMIT-MERGE-DIST)
+                     (not (point-in-own-territory? rx ry base-pts))
+                     (not (corridor-interdicted-3pt? cx cy rx ry))
+                     (not (fp-active-enemy-combat-within? fp rx ry CONVOY-INTERDICT-RADIUS))))))
+       (define can-stage? (or clear-rear-approach? (not convoy-corridor-blocked?)))
+       (define convoy-link-xy
+         (and clear-rear-approach? convoy-staged-at-rear-pocket?
+              (eq? (squad-record-state sq) 'stage)
+              (fl<= (dist2d cx cy mvx mvy)
+                    (fl+ CONVOY-REAR-STAGING-OFFSET-TILES 3.0)) ; physics: one minimap cell around the staging point
+              (let* ([dx (fl- cx mvx)] [dy (fl- cy mvy)]
+                     [d (flmax OFFBASE-REINF-MERGE-RADIUS (dist2d cx cy mvx mvy))]
+                     [scale (fl/ OFFBASE-REINF-MERGE-RADIUS d)]
+                     [lx (fl+ mvx (fl* scale dx))]
+                     [ly (fl+ mvy (fl* scale dy))])
+                (and (not (corridor-interdicted-3pt? cx cy lx ly))
+                     (not (fp-active-enemy-combat-within? fp lx ly CONVOY-INTERDICT-RADIUS))
+                     (cons lx ly)))))
        (define is-caster-excursion-squad?
          (and (eq? sid 'harass-prong-b)
               caster-excursion-squad-active?
@@ -8688,10 +8718,10 @@
               [main-offbase-under-fire?
                (if (and (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                         (not (memq main-cur-order '(retreat regroup)))
-                        (not convoy-corridor-blocked?)
+                        can-stage?
                         (fl<= sp80 cohere-r)
                         (fl>= releasable-sup sq-wave-min-sup))
-                   convoy-rear-stage-xy
+                   (or convoy-link-xy convoy-rear-stage-xy)
                    stage-anchor)]
               [(and convoy-ready?
                     (not main-active-front?))
@@ -8701,10 +8731,10 @@
               [(and (pair? main-ents-now)
                     (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                     (not (memq main-cur-order '(retreat regroup)))
-                    (not convoy-corridor-blocked?)
+                    can-stage?
                     (fl<= sp80 cohere-r)
                     (fl>= releasable-sup sq-wave-min-sup))
-               convoy-rear-stage-xy]
+               (or convoy-link-xy convoy-rear-stage-xy)]
               [else stage-anchor])]
            [(and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
             air-hunter-prong-target-xy]
@@ -12625,7 +12655,6 @@
                  'stage)]
             [(or winning-sweep-force-commit? universal-stalemate-closeout-push? tvt-late-closeout-push? cap-lock-deadlock-closeout?) 'commit]
             [(eq? sid 'reinforce-staging)
-             (void convoy-staged-at-rear-pocket?)
              (define reinf-offbase-target-hot?
                (and (pair? main-ents-now)
                     (not home-breach?)
@@ -12652,7 +12681,7 @@
                 'commit]
                [(and (fl<= sp80 cohere-r)
                      (fl>= releasable-sup sq-wave-min-sup)
-                     (not convoy-corridor-blocked?)
+                     can-stage?
                      (not (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?
                               outer-base-wave-muster-hold? onbase-tank-sync-muster-hold? hd-def-outnumbered-latched?
                               hd-cohort-retreat-latched? main-cohort-retreat-now?

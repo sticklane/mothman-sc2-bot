@@ -4386,9 +4386,23 @@
                             (not (unit-busy-in-fp? fp t))
                             (let-values ([(ux uy) (uh-xy u0 qx qy)])
                               (fl> (dist2d ux uy qx qy) 8.0)))))))) ; physics: > 8.0t idle peeled defender far from breach target
+     ;; A minimap batch can miss the wave before its control group is bound.
+     ;; Retry the same safe waypoint only if most of the wave is still idle
+     ;; outside the registry's arrival radius. Keep the usual cadence and ledger.
+     (define (stalled-reinforcements?)
+       (and fp offbase-reinf-muster-guard? (not offbase-muster-point-blank?)
+            (> (for/sum ([t (in-list tags)])
+                 (define u (fp-ally-unit-by-tag fp t))
+                 (if (and u (not (immobile-rooted-siege-unit? u))
+                          (not (unit-busy-in-fp? fp t))
+                          (let-values ([(ux uy) (uh-xy u qx qy)])
+                            (fl> (dist2d ux uy qx qy) 9.0))) ; physics: 9t convoy arrival radius
+                     1 0))
+               (quotient (length tags) 2))))
      (cond
        [(or recon-already-moving-3.5t?
-            (not (or state-just-changed? moved-enough? idle-or-passive-in-commit?)))
+            (not (or state-just-changed? moved-enough? idle-or-passive-in-commit?
+                     (stalled-reinforcements?))))
         '()]
        [else
         (define v (squad-record-verdict sq))
