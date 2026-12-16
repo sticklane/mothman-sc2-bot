@@ -1488,6 +1488,32 @@
        (fx> (sim-unit-profile-gnd-hits p) 0)
        (fl<= (sim-unit-profile-gnd-range p) 1.8))) ; physics: melee contact range
 
+;; The distance matrix moves an entire row or column at once. When two
+;; melee fronts meet, stop at reach so the rest of the step cannot also
+;; put a slower back line in reach.
+(define (melee-advance movement d reach)
+  (flmin movement (flmax 0.0 (fl- d reach))))
+
+;; Estimate the target disk from its spread and combined footprint.
+;; Each attacker occupies twice its angular half-width on the perimeter.
+;; A closing group gets the near semicircle on its first hit. Once in
+;; contact, allow a surround. A group already in range may start wrapped.
+(define (contact-count n attacker target reach closing?)
+  (define r (sim-unit-profile-radius (sim-bucket-prof attacker)))
+  (cond
+    [(or (fl<= n 1.0) (fl<= r 0.0) (not (ground-melee-bucket? attacker))
+         (not (ground-melee-bucket? target))) n]
+    [else
+     (define tr (sim-unit-profile-radius (sim-bucket-prof target)))
+     (define target-radius
+       (flmax (sim-bucket-spread target)
+              (fl* tr (flsqrt (exact->inexact (sim-bucket-count0 target))))))
+     (define ring (fl+ reach (fl+ target-radius r)))
+     (define half-angle (flasin (fl/ r ring)))
+     (define arc (if closing? (fl* 0.5 pi) pi))
+     ;; Include exact fits despite rounding and always admit the first attacker.
+     (flmin n (flmax 1.0 (flfloor (fl+ 1e-9 (fl/ arc half-angle)))))]))
+
 (define (run-rollout-trajectory mode pre)
   (define na        (vector-ref pre 0))
   (define ne        (vector-ref pre 1))
@@ -1504,8 +1530,8 @@
   (define e-spd     (vector-ref pre 12))
   (define e-spl     (vector-ref pre 13))
   (define e-tot-val0 (vector-ref pre 14))
-  (define pair-dist
-    (flvector-copy (if (eq? mode 'commit) (vector-ref pre 26) (vector-ref pre 15))))
+  (define initial-dist (if (eq? mode 'commit) (vector-ref pre 26) (vector-ref pre 15)))
+  (define pair-dist (flvector-copy initial-dist))
   (define ae-dps    (vector-ref pre 16))
   (define ae-rng    (vector-ref pre 17))
   (define ea-dps    (vector-ref pre 18))
@@ -1564,6 +1590,7 @@
     (and commit? (for/and ([b (in-vector e-vec)]) (ground-melee-bucket? b))
          (for/or ([b (in-vector a-vec)]) (ground-melee-bucket? b))
          (make-flvector na 0.0)))
+  (define enemy-first-hit? (and pending-close (make-vector ne #t)))
   (define support-caught? #f)
   (define (close-row! i distance)
     (define row (* i ne))
@@ -1643,6 +1670,12 @@
                                         (fl+ t-elapsed best-prd)
                                         (fl+ nxt best-prd))))]
                   [else
+                   (define striking
+                     (if pending-close
+                         (contact-count eff-n bi (vector-ref e-vec best-j) best-rng
+                                        (and (not (vector-ref bucket-fired-vec i))
+                                             (fl> (flvector-ref initial-dist (+ row best-j)) best-rng)))
+                         eff-n))
                    (vector-set! bucket-fired-vec i #t)
                    (define frontal-surf-mult
                      (cond
@@ -1651,7 +1684,7 @@
                        [(and frontal-siege-charge? (not (sim-bucket-flying? bi)) (fl<= best-rng 7.0))
                         0.88] ; physics: single-angle frontal column firing-surface congestion into entrenched siege zone
                        [else 1.0]))
-                   (define step-dmg (fl* eff-n (fl* best-dps (fl* spl (fl* frontal-surf-mult SIM-STEP-DT-SEC)))))
+                   (define step-dmg (fl* striking (fl* best-dps (fl* spl (fl* frontal-surf-mult SIM-STEP-DT-SEC)))))
                    (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
                [else
                 (define frontal-close-mult
@@ -1666,7 +1699,10 @@
                     [else 1.0]))
                 (define step-close (fl* (flvector-ref a-spd i) (fl* frontal-close-mult SIM-STEP-DT-SEC)))
                 (if pending-close
-                    (flvector-set! pending-close i step-close)
+                    (flvector-set! pending-close i
+                                   (if (ground-melee-bucket? bi)
+                                       (melee-advance step-close d best-rng)
+                                       step-close))
                     (close-row! i step-close))]))))
       (when (and (not aoe-applied?) (= step 1) (fl> a-aoe-imp 0.0) (> ne 0))
         (set! aoe-applied? #t)
@@ -1758,7 +1794,14 @@
                     (if (and commit? frontal-siege-charge? (eq? sym-j 'liberator-ag))
                         1.30 ; physics: 1.30x overlapping Liberator Defender Mode freedom-zone kill-funnel amplification
                         1.0))
-                  (define step-dmg (fl* n-alive (fl* best-dps (fl* spl (fl* lib-zone-mult SIM-STEP-DT-SEC)))))
+                  (define striking
+                    (if enemy-first-hit?
+                        (contact-count n-alive bj (vector-ref a-vec best-i) best-rng
+                                       (and (vector-ref enemy-first-hit? j)
+                                            (fl> (flvector-ref initial-dist idx) best-rng)))
+                        n-alive))
+                  (when enemy-first-hit? (vector-set! enemy-first-hit? j #f))
+                  (define step-dmg (fl* striking (fl* best-dps (fl* spl (fl* lib-zone-mult SIM-STEP-DT-SEC)))))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) step-dmg))])]
               [commit?
                (define guard-screener?
@@ -1775,7 +1818,11 @@
                                (and (fl<= d (fl+ d-ak 1.0)) ; physics: screener stands at or ahead of siege anchor
                                     (fl> d-ak (flvector-ref ae-rng ak-idx)))))))) ; physics: step in if anchor is exposed
                (unless guard-screener?
-                 (define step-close (fl* (flvector-ref e-spd j) SIM-STEP-DT-SEC))
+                 (define advance (fl* (flvector-ref e-spd j) SIM-STEP-DT-SEC))
+                 (define step-close
+                   (if (and pending-close (ground-melee-bucket? (vector-ref a-vec best-i)))
+                       (melee-advance advance d best-rng)
+                       advance))
                  (for ([i (in-range na)])
                    (define k (+ (* i ne) j))
                    (flvector-set! pair-dist k (flmax 0.1 (fl- (flvector-ref pair-dist k) step-close)))))]
