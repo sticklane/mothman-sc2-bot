@@ -10478,7 +10478,8 @@
 (define (solve-spine-creep-spot
          placement-grid pathing-grid creep-grid
          enemy-main enemy-nat our-main
-         #:minerals [minerals '()])
+         #:minerals [minerals '()]
+         #:site-ok? [site-ok? #f])
   (define-values (emx emy) (cheese-pt->xy enemy-main))
   (define-values (enx eny) (cheese-pt->xy enemy-nat))
   (define-values (omx omy) (cheese-pt->xy our-main))
@@ -10529,7 +10530,8 @@
          (when (and (>= d min-r) (<= d max-r) (spine-2x2-ok? sx sy))
            (define sc (+ (* 4.0 (spine-backing sx sy))
                          (- (* 1.5 (abs (- d ideal-r))))))
-           (when (> sc best-sc)
+           (when (and (> sc best-sc)
+                      (or (not site-ok?) (site-ok? (exact->inexact sx) (exact->inexact sy))))
              (set! best-sc sc)
              (set! best-pt (cons (exact->inexact sx) (exact->inexact sy))))))
        best-pt)

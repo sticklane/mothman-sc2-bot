@@ -3,9 +3,9 @@
 (require "../../builds/schema.rkt"
          (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates solve-hidden-proxy-site
                   sc2-ground-bfs-dist-at
-                  solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
+                  solve-spine-creep-spot solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
-(provide prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
+(provide proxy-spine-site prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
          cancel-unplaced-proxies! (struct-out proxy-move))
 
 ;; Distance alone cannot distinguish an expansion from a proxy. Preserve
@@ -25,11 +25,27 @@
 ;; Only an admitted command can claim a worker across frames.
 (struct proxy-move (worker point) #:transparent)
 
+(define (proxy-spine-site grids enemy enemy-natural home minerals clear?)
+  ;; The generic placement search can fall back to a friendly Hatchery.
+  ;; Check live creep and reservations again for every new foundation.
+  (and (hash? grids) (extract-simcity-creep-ref grids)
+       (solve-spine-creep-spot grids grids grids enemy enemy-natural home
+                               #:minerals minerals #:site-ok? clear?)))
+
 ;; Keep placement and movement on the same side of the map.
 (define (prepare-proxy-staging! state kind buildings obs home natural enemy enemy-natural)
   (define grids (hash-ref obs 'map-grids #f))
   (define bfs (hash-ref obs 'our-ground-bfs #f))
   (define pads (hash-ref obs 'expansion-candidates (hash-ref obs 'expansion-pads '())))
+  ;; Scout the approach to the enemy main even before we see creep.
+  ;; Only an actual foundation should lock the proxy location.
+  (when (and (eq? kind 'proxy-spine)
+             (not (hash-ref state 'proxy-xy-resolved #f)))
+    (define dx (- (car enemy-natural) (car enemy)))
+    (define dy (- (cdr enemy-natural) (cdr enemy)))
+    (define scale (/ 8.5 (max 1.0 (sqrt (+ (* dx dx) (* dy dy)))))) ; physics: same main creep ring as solve-spine-creep-spot
+    (hash-set! state 'proxy-xy (cons (+ (car enemy) (* dx scale))
+                                     (+ (cdr enemy) (* dy scale)))))
   (define (blocked-wall?)
     (define walls (hash-ref state 'cannon-wall-spots '()))
     (and (eq? kind 'close-cannon) (pair? walls)

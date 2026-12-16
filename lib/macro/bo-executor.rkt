@@ -4112,6 +4112,12 @@
                     (natural-covers-pool-defense?
                      input (bo-scout-signals-enemy-early-pool? raw-scouts)))
                skip-greedy-under-rush?
+               ;; Keep training the escort while the builders scout for creep.
+               ;; The live placement pass will supply a site once it sees one.
+               (and (eq? raw-sym 'spine-crawler)
+                    (eq? (bo-step-directives-placement dirs) 'proxy)
+                    (hash? anchors)
+                    (not (hash-ref anchors 'proxy-spine-xy #t)))
                skip-expand-before-core-prereqs?
                (bo-step-satisfied? step w-step))
            (when (pair? (cdr steps))

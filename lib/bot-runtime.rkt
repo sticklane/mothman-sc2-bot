@@ -462,7 +462,7 @@
                       cheese-phase followup-frame edge-detected?
                       commit-enemy-val-lost bo-seeded-spec-id
                       cannon-wall-spots cannon-wall-idx proxy-battery-xy
-                      nydus-perch-xy nydus-worm-xy bunker-choke-xy proxy-spine-xy
+                      nydus-perch-xy nydus-worm-xy bunker-choke-xy
                       proxy-xy-used-exps? proxy-xy-used-bfs?
                       prev-wounded-enemy-wids enemy-workers-killed-est
                       sig-unit-spawned? cheese-traded-or-stabilized?
@@ -921,18 +921,6 @@
           #:minerals mps-sync))
        (when (pair? bpt)
          (hash-set! cst 'bunker-choke-xy bpt)))
-     (when (and (hash? mgrids-sync)
-                (memq 'spine-crawler pbldgs-sync)
-                (not (hash-ref cst 'proxy-spine-xy #f)))
-       (define spt
-         (placement:solve-spine-creep-spot
-          mgrids-sync mgrids-sync mgrids-sync
-          (cons enemy-x-sync enemy-y-sync)
-          (cons enemy-nat-x0 enemy-nat-y0)
-          home-xy-sync
-          #:minerals mps-sync))
-       (when (pair? spt)
-         (hash-set! cst 'proxy-spine-xy spt)))
      (define proxy-spec? (not (eq? pkind-sync 'none)))
      (when proxy-spec?
        (prepare-proxy-staging! cst pkind-sync pbldgs-sync obs home-xy-sync nat-xy-sync
@@ -7417,6 +7405,14 @@
                   (hash-set! l2s-mp 'v2-local-mps-memo (vector frame mp-key lmps lgs))
                   (values lmps lgs))))))
 
+    (define (find-proxy-spine clear?)
+      (proxy-spine-site map-grids (cons enemy-x enemy-y) (cons enemy-exp-x enemy-exp-y)
+                        (cons base-x base-y) step-mps clear?))
+    (define spine-site
+      (and cheese-opening-window? cspec-step
+           (eq? (cheese-build-spec-proxy-kind cspec-step) 'proxy-spine)
+           (not proxy-in-base-redir-now?)
+           (find-proxy-spine #f)))
     (define m-in
       (m2:macro-step-input
        frame
@@ -7454,6 +7450,7 @@
                'geysers ally-local-geysers
                'map-mp-count (if mps-covers-bases? (length step-mps) 0) ; physics: total map mineral patch count
                'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
+               'proxy-spine-xy spine-site
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
                'cheese-signature-spawned? (and (rt-cheese-mode? rt)
@@ -8345,12 +8342,6 @@
                                         [(eq? canon-b0 'spine-crawler)
                                          (define spt
                                            (cond
-                                             [(eq? placement-dir 'proxy)
-                                              (or (and (rt-cheese-mode? rt) (hash-ref (rt-cheese-state rt) 'proxy-spine-xy #f))
-                                                  (placement:solve-spine-creep-spot
-                                                   map-grids map-grids map-grids
-                                                   (cons enemy-x enemy-y) (cons enemy-exp-x enemy-exp-y) (cons base-x base-y)
-                                                   #:minerals step-mps))]
                                              [keep-main-nat-frame?
                                               (define skey (list base-x base-y nat-x nat-y enemy-x enemy-y (quotient frame 64))) ; governor-param: 64f defensive Spine creep-spot cache refresh
                                               (define scache (hash-ref (rt-l2-scratch rt) 'cached-def-spine-creep #f))
@@ -10112,7 +10103,14 @@
                 (if (and (eq? pdir 'proxy) proxy-in-base-redir-now?)
                     #f
                     eff-hint))
-              (define raw-xy (resolve-structure-xy eff-sym eff-pdir eff-hint-redir))
+              (define raw-xy
+                (if (and (eq? pdir 'proxy) (eq? eff-sym 'spine-crawler))
+                    (and spine-site
+                         (let ([clear? (lambda (x y) (build-fallback-site-clear? eff-sym x y))])
+                           (if (clear? (car spine-site) (cdr spine-site))
+                               spine-site
+                               (find-proxy-spine clear?))))
+                    (resolve-structure-xy eff-sym eff-pdir eff-hint-redir)))
               (define snapped-away-from-outer?
                 (and rewiring-outer-pylon?
                      outer-tgt-pt
@@ -10122,8 +10120,10 @@
                     (values ord sym (resolve-structure-xy sym 'in-main-safe #f))
                     (values eff-ord eff-sym raw-xy)))
               (define is-proxy? (eq? eff-pdir 'proxy))
-              (define bw (pick-builder-worker (car xy) (cdr xy) is-proxy?))
+              (define bw (and xy (pick-builder-worker (car xy) (cdr xy) is-proxy?)))
               (when bw
+                (when (and is-proxy? (eq? fin-sym 'spine-crawler))
+                  (set! step-reserved-pts (cons xy step-reserved-pts)))
                 (dispatch-build-or-walk-to-reveal! fin-ord 'build fin-sym bw 0 (car xy) (cdr xy) is-proxy?)))])] ; physics: 0 point-target sentinel
 
         [(addon)

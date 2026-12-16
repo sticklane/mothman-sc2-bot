@@ -1,6 +1,7 @@
 #lang racket/base
 (require racket/list rackunit
          "../lib/bot-runtime.rkt"
+         (only-in "../lib/macro/proxy-dispatch.rkt" proxy-spine-site)
          "../lib/fairplay/fairplay-types.rkt")
 
 (define (record tag type x y hp [bp 1.0])
@@ -83,3 +84,76 @@
 (test-case "A distant Robotics Facility outside a proxy opening still rallies"
   (define-values (rallies _m _s) (sample-pvp 'quiet #:proxy? #f))
   (check-not-false (assv 106 rallies)))
+
+(test-case "Proxy Spines wait for forward creep while the escort keeps training"
+  (define (run race reveal)
+    (define rt (make-live-bot-runtime #:race race #:cheese-mode? #t
+                                      #:cheese-profile 'zvz-12pool-proxy-spine))
+    (define workers
+      (for/list ([i (in-range 15)])
+        (hash-set (record (+ i 100) 'drone (if (< i 2) 127.0 46.5)
+                          (if (< i 2) (+ 134.0 i) (+ 44.0 (* 0.4 i))) 40)
+                  'order-ability-id (if (< i 2) 16 3666))))
+    (define army
+      (append workers
+              (for/list ([i (in-range 10)]) (record (+ i 4000) 'zergling 41.0 47.0 35))
+              (for/list ([i (in-range 3)]) (record (+ i 3000) 'larva 41.0 44.0 25))
+              (list (record 200 'overlord 49.0 55.0 200) (record 201 'overlord 44.0 51.0 200))))
+    (define (tick f)
+      (define (creep x y)
+        (if (or (< (+ (expt (- x 42) 2) (expt (- y 46) 2)) 135)
+                (and (>= f reveal) (< (+ (expt (- x 141) 2) (expt (- y 137) 2)) 135))) 1 0))
+      (define grids
+        (hash 'width 192 'height 192 'pathing-ref (lambda (x y) 1)
+              'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125) 'creep-ref creep))
+      (define obs
+        (hash 'race 'Zerg 'enemy-race 'Zerg 'frame f 'map-grids grids
+              'base-x 42.5 'base-y 46.5 'natural-x 60.5 'natural-y 51.5
+              'enemy-x 141.5 'enemy-y 137.5 'enemy-expand-x 115.5 'enemy-expand-y 138.5
+              'minerals (if (>= f 1440) 150 0) 'gas 0 'supply-used 20 'supply-cap 30
+              'mineral-harvesters 13 'gas-harvesters 0
+              'ally-buildings (list (record 1 'hatchery 42.5 46.5 1500)
+                                    (record 2 'spawning-pool 40.5 50.5 1000 (if (< f 1440) 0.95 1.0)))
+              'ally-units army 'enemy-units '()
+              'enemy-buildings (if (>= f reveal) (list (record 300 'hatchery 141.5 137.5 1500)) '())))
+      (fairplay-step-result-wire-unit-commands
+       (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+    (define opening (append-map tick '(1060 1168 1172 1420)))
+    (check-true
+     (for/or ([c opening])
+       (and (= 16 (fairplay-unit-cmd-ability-id c))
+            (memv 100 (fairplay-unit-cmd-unit-tags c))
+            (> (fairplay-unit-cmd-target-x c) 120.0))))
+    (define orders (append-map tick '(1440 1444 1448 1452 1456)))
+    (define training (findf (lambda (c) (= 1343 (fairplay-unit-cmd-ability-id c))) orders))
+    (check-equal? (length (fairplay-unit-cmd-unit-tags training)) (if (> reveal 1440) 3 1))
+    (define spines (filter (lambda (c) (= 1166 (fairplay-unit-cmd-ability-id c))) orders))
+    (check-equal? (pair? spines) (<= reveal 1440))
+    (for ([c spines])
+      (check-true (> (fairplay-unit-cmd-target-x c) 125.0))
+      (check-true (> (fairplay-unit-cmd-target-y c) 120.0))))
+  (for ([race '(Zerg Random)])
+    (run race +inf.0)
+    (run race 1440)))
+
+(test-case "Three Spine foundations fit separately on the enemy natural"
+  (define natural '(115.5 . 138.5))
+  (define (on-creep? x y)
+    (< (+ (expt (- x (car natural)) 2) (expt (- y (cdr natural)) 2)) 64))
+  (define grids
+    (hash 'width 192 'height 192 'pathing-ref (lambda (x y) 1)
+          'placement-ref (lambda (x y) 1)
+          'creep-ref (lambda (x y) (if (on-creep? x y) 1 0))))
+  (define (find-site allow?)
+    (proxy-spine-site grids '(141.5 . 137.5) natural '(42.5 . 46.5) '() allow?))
+  (check-false (find-site (lambda (x y) #f)))
+  (for/fold ([placed '()]) ([_ (in-range 3)])
+    (define (free? x y)
+      (for/and ([p placed])
+        (or (>= (abs (- (car p) x)) 2) (>= (abs (- (cdr p) y)) 2))))
+    (define pt (find-site free?))
+    (check-true (pair? pt))
+    (check-true (free? (car pt) (cdr pt)))
+    (for* ([dx '(-1 0)] [dy '(-1 0)])
+      (check-true (on-creep? (+ (car pt) dx) (+ (cdr pt) dy))))
+    (cons pt placed)))
