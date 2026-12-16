@@ -7752,12 +7752,19 @@
          (and (eq? canon 'photon-cannon)
               (eq? placement-dir 'main)
               (= ready-nexus-cnt 1)
-              (not (simcity-locus-covered? bx-f by-f def-pts 7.0)) ; physics: Photon Cannon range
-              (first-def-valid
-               (filter (lambda (pt)
-                         (<= (dist2d bx-f by-f (car pt) (cdr pt)) 7.0)) ; physics: Photon Cannon range
-                       (force pylon-ring-cands-p))
-               main-h)))
+              ;; The first Cannon covers the Nexus. Extend toward the approach
+              ;; with a second site that the first can protect during warp-in.
+              (let* ([reach 7.0] ; physics: Photon Cannon ground range
+                     [cover (filter (lambda (pt)
+                                      (<= (dist2d bx-f by-f (car pt) (cdr pt)) reach))
+                                    def-pts)]
+                     [anchor (if (null? cover) (cons bx-f by-f) (car cover))])
+                (and (<= (length cover) 1)
+                     (first-def-valid
+                      (filter (lambda (pt)
+                                (<= (dist2d (car anchor) (cdr anchor) (car pt) (cdr pt)) reach))
+                              (force pylon-ring-cands-p))
+                      main-h)))))
        ;; A Battery requested at home must stay there even when the natural
        ;; has power. Favor sites close to both ends of the mining route.
        (define (pick-main-battery)

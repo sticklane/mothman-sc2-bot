@@ -2238,7 +2238,8 @@
   (check-true (owm-early-pool-latched? threat))
   (define ready (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1 'forge 1
                         'photon-cannon 1 'cybernetics-core 1))
-  (define (recover bank guards [belief threat])
+  (define (recover bank guards [belief threat] #:wave [lings 0] #:y [y 60.0]
+                   #:cannon-progress [progress 1.0] #:pending [pending 0])
     (define used (+ 22 (* 2 (length guards))))
     (define fp
       (build-frame-perception
@@ -2247,16 +2248,34 @@
        (list (mk-fp-unit 1 'nexus 124.5 48.5) (mk-fp-unit 2 'pylon 121.0 58.0)
              (mk-fp-unit 3 'gateway 116.5 58.5) (mk-fp-unit 4 'assimilator 131.5 51.5)
              (mk-fp-unit 5 'cybernetics-core 120.5 61.5) (mk-fp-unit 6 'forge 126.5 59.5)
-             (mk-fp-unit 7 'photon-cannon 122.0 54.0) (mk-fp-unit 8 'pylon 126.0 54.0))
-       '() '() #:race 'Protoss #:minerals bank #:vespene 70 #:supply-used used #:supply-cap 31))
+             (mk-fp-unit 7 'photon-cannon 122.0 54.0 #:bp progress) (mk-fp-unit 8 'pylon 126.0 54.0))
+       (for/list ([i (in-range lings)]) (mk-fp-unit (+ 100 i) 'zergling 114.0 y))
+       '() #:race 'Protoss #:minerals bank #:vespene 70 #:supply-used used #:supply-cap 31))
     (step-macro-engine!
      (make-macro-engine-state)
      (mk-bo-step-input
       #:frame 3720 #:enemy-race 'Zerg #:minerals bank #:gas 70 #:supply-used used #:supply-cap 31
-      #:mineral-harvesters 19 #:gas-harvesters 3 #:ready-bldgs ready #:total-bldgs ready
+      #:mineral-harvesters 19 #:gas-harvesters 3 #:ready-bldgs (if (< progress 1.0) (hash-remove ready 'photon-cannon) ready)
+      #:total-bldgs (hash-set ready 'photon-cannon (add1 pending))
       #:open-slots (hasheq 'worker 16 'gateway 1 'townhall-any 1)
       #:units (hasheq 'probe 22 'zealot (length guards)) #:perception fp #:owm belief
       #:anchors-xy (hasheq 'main (cons 124.5 48.5) 'natural (cons 105.5 62.5)))))
+  (define (cannon? out)
+    (orders-have-sym? (macro-step-output-orders out) 'photon-cannon))
+  (check-true (cannon? (recover 150 '(54.0) #:wave 8)))
+  (define tight (recover 149 '(54.0) #:wave 8))
+  (check-false (cannon? tight))
+  (check-equal? (ledger-request-id (ledger-reservation-req (car (macro-step-output-reservations tight))))
+                'photon-cannon)
+  (for ([out (list (recover 300 '(54.0))
+                   (recover 300 '() #:wave 8)
+                   (recover 300 '(54.0 55.0) #:wave 8)
+                   (recover 300 '(54.0) #:wave 8 #:y 150.0)
+                   (recover 300 '(54.0) #:wave 8 #:cannon-progress 0.5)
+                   (recover 300 '(54.0) #:wave 8 #:pending 1))])
+    (check-false (cannon? out))
+    (check-false (for/or ([rv (macro-step-output-reservations out)])
+                   (eq? (ledger-request-id (ledger-reservation-req rv)) 'photon-cannon))))
   (define (expanding? out)
     (or (orders-have-sym? (macro-step-output-orders out) 'nexus)
         (for/or ([rv (macro-step-output-reservations out)])
@@ -2381,25 +2400,38 @@
   (check-equal? (placement (opening 250 #:core? #t) 'pylon) 'natural-wall)
   (check-equal? (placement (opening 250 #:core? #t #:home? #t #:expanding? #t) 'pylon) 'natural-wall))
 
-(test-case "The first home Cannon order is powered and covers the Nexus with or without terrain data"
+(test-case "Home Cannons cover the Nexus and each other with or without terrain data"
   (define flat (hash 'width 200 'height 200 'pathing-ref (lambda (x y) 1)
                      'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125)))
   (for ([grid (list flat #f)])
     (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-cannon-rush))
     (define (step f)
+      (define followup? (>= f 4360))
       (define obs
         (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg 'map-grids grid
-              'mineral-harvesters 16 'gas-harvesters 0 'minerals 275 'gas 0 'supply-used 17 'supply-cap 23
+              'mineral-harvesters 16 'gas-harvesters 0 'minerals 275 'gas 0 'supply-used (if followup? 19 17) 'supply-cap (if followup? 31 23)
               'base-x 124.0 'base-y 48.0 'natural-x 105.0 'natural-y 62.0 'enemy-x 124.0 'enemy-y 159.0
-              'ally-buildings (list (mk-fp-unit 1 'nexus 124.0 48.0 #:hp 1000 #:max-hp 1000)
+              'ally-buildings
+              (append (if followup?
+                          (list (mk-fp-unit 4 'gateway 116.0 58.0)
+                                (mk-fp-unit 5 'pylon 126.0 54.0)
+                                (mk-fp-unit 6 'cybernetics-core 120.0 61.0)
+                                (mk-fp-unit 7 'photon-cannon 122.0 54.0))
+                          '())
+                      (list (mk-fp-unit 1 'nexus 124.0 48.0 #:hp 1000 #:max-hp 1000)
                                     (mk-fp-unit 2 'pylon 121.0 58.0 #:hp 200 #:max-hp 200)
-                                    (mk-fp-unit 3 'forge 126.0 59.0 #:hp 400 #:max-hp 400))
-              'ally-units (cons (mk-fp-unit 9 'probe 121.0 151.0)
+                                    (mk-fp-unit 3 'forge 126.0 59.0 #:hp 400 #:max-hp 400)))
+              'ally-units (cons (if followup? (mk-fp-unit 70 'zealot 119.0 53.0)
+                                     (mk-fp-unit 9 'probe 121.0 151.0))
                                 (for/list ([i (in-range 16)])
                                   (hash-set (mk-fp-unit (+ 10 i) 'probe 126.0 (+ 45.0 (* 0.3 i)))
                                             'order-ability-id 3666)))
-              'enemy-units (if (< f 1760) '()
-                               (for/list ([i (in-range 4)]) (mk-fp-unit (+ 100 i) 'zergling 124.0 155.0)))
+              'enemy-units (cond [followup?
+                                  (for/list ([i (in-range 8)])
+                                    (mk-fp-unit (+ 100 i) 'zergling (+ 114.0 (* i 0.2)) 60.0))]
+                                 [(< f 1760) '()]
+                                 [else (for/list ([i (in-range 4)])
+                                         (mk-fp-unit (+ 100 i) 'zergling 124.0 155.0))])
               'enemy-buildings (list (mk-fp-unit 200 'hatchery 124.0 159.0)
                                      (mk-fp-unit 201 'spawning-pool 123.0 165.0))
               'mineral-patches (for/list ([i (in-range 8)])
@@ -2418,7 +2450,17 @@
     (define (dist a b) (sqrt (+ (expt (- x a) 2) (expt (- y b) 2))))
     (check-true (and (integer? x) (integer? y)))
     (check-true (<= (dist 121.0 58.0) 6.45))
-    (check-true (<= (dist 124.0 48.0) 7.0))))
+    (check-true (<= (dist 124.0 48.0) 7.0))
+    (define second
+      (for*/first ([f (in-range 4360 4448 4)] [c (in-list (step f))]
+                   #:when (= (fairplay-unit-cmd-ability-id c) 887))
+        c))
+    (check-not-false second)
+    (define (distance-to px py)
+      (sqrt (+ (sqr (- (fairplay-unit-cmd-target-x second) px))
+               (sqr (- (fairplay-unit-cmd-target-y second) py)))))
+    (check-true (<= 2.0 (distance-to 122.0 54.0) 7.0))
+    (check-true (<= (min (distance-to 121.0 58.0) (distance-to 126.0 54.0)) 6.45))))
 
 (test-case "W69-P1-4 (#5191542/#5191543): pvp-proxy-robo-immortal graduates to 2-base 4-Gate + Robo + continuous Probes without Stargate/2nd-Robo stall"
   (define robo-pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))

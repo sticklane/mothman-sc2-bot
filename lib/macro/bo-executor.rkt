@@ -2922,9 +2922,21 @@
         (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))))
   ;; A Forge opener can finish a Cannon before a new Gateway produces its
   ;; first Zealot. Only use the Forge after switching to home defense.
-  (when (and defending-early-lings?
+  (define ready-home-gates
+    (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway))
+  (define first-cannon? (and defending-early-lings? (zero? ready-home-gates)))
+  (define check-followup?
+    (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+         (positive? ready-home-gates)
+         (= (bo-eval-world-total-bases world) 1)
+         (or (owm-control-signals-early-pool-latched? sig)
+             (eq? (bo-playbook-id next-pb) 'PvZ-ANTI-EARLY-POOL))
+         (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+         (frame-perception? fp)
+         (positive? (fp-ally-total-count fp 'photon-cannon))
+         (positive? (fp-enemy-count fp 'zergling))))
+  (when (and (or first-cannon? check-followup?)
              (positive? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'forge))
-             (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway))
              (frame-perception? fp))
     (define home (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
     (define (near-main? pred)
@@ -2933,15 +2945,40 @@
             (frame-perception-ally-all-grid fp)
             (exact->inexact (car home)) (exact->inexact (cdr home))
             16.0 pred #:include-bldgs? #t))) ; physics: Main perimeter used for mineral-line defense
+    (define (ready-building? e)
+      (define u (fp-entry-unit e))
+      (>= (hash-ref u 'build-progress (hash-ref u 'build_progress 1.0))
+          SC2-BUILD-COMPLETE-PROGRESS))
     (define (ready-pylon? e _d2)
-      (and (eq? (fp-entry-sym e) 'pylon)
-           (let ([u (fp-entry-unit e)])
-             (>= (hash-ref u 'build-progress (hash-ref u 'build_progress 1.0))
-                 SC2-BUILD-COMPLETE-PROGRESS))))
+      (and (eq? (fp-entry-sym e) 'pylon) (ready-building? e)))
+    ;; After the first guard arrives, reinforce a lone home Cannon only
+    ;; when another wave at the main exceeds the local mobile ground supply.
+    ;; A remembered Pool alone cannot tell us if the main is under attack.
+    (define (overrun?)
+      (define x (exact->inexact (car home)))
+      (define y (exact->inexact (cdr home)))
+      (define radius (sqrt BO-HOME-PERIM-18-SQ))
+      (define nearby (fp-grid-query-radius (frame-perception-ally-all-grid fp) x y radius))
+      (define cannons (filter (lambda (e) (eq? (fp-entry-sym e) 'photon-cannon)) nearby))
+      (and (= (length cannons) 1)
+           (ready-building? (car cannons))
+           (let ([guards
+                  (for/sum ([e (in-list nearby)]
+                            #:when (and (fp-entry-combat? e) (fp-entry-ready-ally? e)
+                                        (not (fp-entry-air? e))))
+                    (fp-entry-sup e))]
+                 [ling-supply
+                  (for/sum ([e (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                              x y radius #:include-bldgs? #f))]
+                            #:when (eq? (fp-entry-sym e) 'zergling))
+                    (fp-entry-sup e))])
+             (< 0 guards ling-supply))))
     ;; A visible forward Cannon cannot cover home. An order still on its
     ;; way to the site has no position in the grid yet, so wait for it.
     (when (and (near-main? ready-pylon?)
-               (not (near-main? (lambda (e _d2) (eq? (fp-entry-sym e) 'photon-cannon))))
+               (if first-cannon?
+                   (not (near-main? (lambda (e _d2) (eq? (fp-entry-sym e) 'photon-cannon))))
+                   (overrun?))
                (<= (count-equivalent-structures (bo-eval-world-total-buildings world) 'photon-cannon)
                    (fp-ally-total-count fp 'photon-cannon))
                (zero? (ledger-committed-unit-count ledger 'photon-cannon)))
