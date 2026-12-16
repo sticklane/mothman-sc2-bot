@@ -103,6 +103,8 @@
 (define TANK-SIEGE-LINE-COVER-MIN-RATIO 0.45) ; governor-param: >= 0.45x allied out-ranging siege supply vs enemy Sieged Tanks
 (define TANK-SIEGE-LINE-COVER-SYMS
   '(siege-tank-sieged liberator-ag brood-lord broodlord viper tempest))
+(define HOME-DEFENSE-RADIUS-TILES 38.0) ; physics: home and natural defense zone
+(define BASE-BREACH-RADIUS-TILES 12.0) ; physics: fight at the town hall instead of staging
 (define STATIC-DEF-FORTRESS-SCAN-RADIUS-TILES 10.0) ; physics: 10.0t approach scan outside 7.0t Cannon/Spine/Bunker/PF range
 (define STATIC-DEF-FORTRESS-CLUSTER-RADIUS-TILES 8.0) ; physics: 8.0t static-defense cluster span (covers 6.0t Shield Battery link)
 (define STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES 8.5) ; physics: >=8.5t safe screen standoff outside 7.5t Cannon range
@@ -3034,7 +3036,7 @@
            (define-values (thx thy)
              (if (fp-entry? th) (values (fp-entry-x th) (fp-entry-y th)) (uh-xy th home-x home-y)))
            (for/or ([sd (in-list cluster-sdefs)])
-             (fl<= (dist2d thx thy (fp-entry-x sd) (fp-entry-y sd)) 12.0))))) ; physics: <=12.0t TH breach never abandons base
+             (fl<= (dist2d thx thy (fp-entry-x sd) (fp-entry-y sd)) BASE-BREACH-RADIUS-TILES))))) ; physics: <=12.0t TH breach never abandons base
   (define mobile-diver-outside-wall?
     (for/or ([ee (in-list enemy-entries)]
              #:when (and (not (fp-entry-bldg? ee))
@@ -3098,16 +3100,52 @@
            (if offscreen-minimap?
                (fl+ STATIC-DEF-FORTRESS-STANDOFF-MAX-TILES 2.25) ; physics: +2.25t absorbs 3.0t diagonal minimap quantization
                STATIC-DEF-FORTRESS-STANDOFF-MAX-TILES))
-         (let loop ([r 8.75]) ; physics: 8.75t nominal screen standoff inside 8.5..9.5t safe band outside 7.5t Cannon range
-           (define sx (clamp-playable (fl+ org-x (fl* r ux))))
-           (define sy (clamp-playable (fl+ org-y (fl* r uy))))
+         (define (stage-at x y)
+           (define sx (clamp-playable x))
+           (define sy (clamp-playable y))
            (define chk-x (if offscreen-minimap? (quantize-minimap sx) sx))
            (define chk-y (if offscreen-minimap? (quantize-minimap sy) sy))
-           (if (or (fl>= r max-standoff-r)
-                   (for/and ([sd (in-list cluster-sdefs)])
-                     (fl>= (dist2d chk-x chk-y (fp-entry-x sd) (fp-entry-y sd)) STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES)))
-               (vector short-gnd-u other-u sx sy)
-               (loop (fl+ r 0.25))))))) ; physics: 0.25t standoff clearance step
+           (and (for/and ([sd (in-list cluster-sdefs)])
+                  (fl>= (dist2d chk-x chk-y (fp-entry-x sd) (fp-entry-y sd))
+                        STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES))
+                (vector short-gnd-u other-u sx sy)))
+         (or (let loop ([r 8.75]) ; physics: nominal screen standoff outside static fire
+               (and (fl<= r max-standoff-r)
+                    (or (stage-at (fl+ org-x (fl* r ux)) (fl+ org-y (fl* r uy)))
+                        (loop (fl+ r 0.25))))) ; physics: 0.25t clearance step
+             ;; Moving directly away from one structure can cross the next.
+             ;; Try the nearest clear exit around the squad's side of the line.
+             (for*/fold ([best #f] [cost +inf.0] #:result best)
+                        ([dx (in-list '(-1.0 0.0 1.0))]
+                         [dy (in-list '(-1.0 0.0 1.0))]
+                         #:unless (and (fl= dx 0.0) (fl= dy 0.0)))
+               (define scale (fl/ max-standoff-r (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+               (define pt (stage-at (fl+ nsdx (fl* scale dx)) (fl+ nsdy (fl* scale dy))))
+               (define d (if pt (dist2d scx scy (vector-ref pt 2) (vector-ref pt 3)) +inf.0))
+               (if (fl< d cost) (values pt d) (values best cost)))))))
+
+;; Enemy cargo is hidden. Two completed Bunkers covering the same approach
+;; can shelter two infantry squads. Keep fighting if either is already
+;; inside a mineral line. A remote Bunker pair is not a home containment.
+(define (proxy-bunker-pair? fp front cluster)
+  (and (eq? (fp-entry-sym front) 'bunker)
+       (bunker-manned? front #t)
+       (for/or ([other (in-list cluster)]
+                #:when (and (eq? (fp-entry-sym other) 'bunker)
+                            (not (= (fp-entry-tag other) (fp-entry-tag front)))
+                            (bunker-manned? other #t)
+                            (fl<= (dist2d (fp-entry-x front) (fp-entry-y front)
+                                          (fp-entry-x other) (fp-entry-y other))
+                                  STATIC-DEF-FORTRESS-CLUSTER-RADIUS-TILES)))
+         (for/fold ([near? #f]) ([th (in-list (frame-perception-ally-ths fp))])
+           (define-values (x y)
+             (if (fp-entry? th) (values (fp-entry-x th) (fp-entry-y th))
+                 (uh-xy th (fp-entry-x front) (fp-entry-y front))))
+           (define a (dist2d x y (fp-entry-x front) (fp-entry-y front)))
+           (define b (dist2d x y (fp-entry-x other) (fp-entry-y other)))
+           (define breached? (fl<= (flmin a b) BASE-BREACH-RADIUS-TILES))
+           #:final breached?
+           (and (not breached?) (or near? (fl<= (flmax a b) HOME-DEFENSE-RADIUS-TILES)))))))
 
 (define (compute-static-defense-fortress-standoff-pt
          fp sid st scx scy rem-units enemy-entries home-x home-y
@@ -3171,7 +3209,8 @@
                               (when (> etag 0) (hash-set! seen-cl etag #t))
                               (set! bat-cnt (+ bat-cnt 1))])))
                        (and (or (>= (length cluster-sdefs) 4) ; pro-data: >=4 clustered completed static defenses form fortress
-                                (and (>= cannon-cnt 3) (>= bat-cnt 2))) ; pro-data: >=3 Cannons + >=2 Shield Batteries form sustain wall
+                                (and (>= cannon-cnt 3) (>= bat-cnt 2)) ; pro-data: >=3 Cannons + >=2 Shield Batteries form sustain wall
+                                (proxy-bunker-pair? fp front-sd cluster-sdefs))
                             (compute-static-defense-fortress-standoff-pt/eval
                              fp sid scx scy home-x home-y ag eg rem-units short-gnd-u other-u enemy-entries cluster-sdefs nav-meta
                              offscreen-minimap?)))))))))
@@ -4589,7 +4628,7 @@
   (and (pair? th-hubs)
        (or (eq? sid 'home-defense)
            (for/or ([h (in-list th-hubs)])
-             (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 38.0))))) ; physics: <=38.0t home/natural defense zone
+             (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) HOME-DEFENSE-RADIUS-TILES))))) ; physics: <=38.0t home/natural defense zone
 
 ;; A single visible Reaper can draw the Queens off creep while the rest
 ;; of the raid is in fog. Use the same perimeter on and off camera. Keep

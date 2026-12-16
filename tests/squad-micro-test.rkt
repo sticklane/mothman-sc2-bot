@@ -607,6 +607,70 @@
      (check-equal? (tactical-command-batch-kind b-hd) 'batch-attack-pos
                    "W64-P1-4 negative guard: Home-defense crisis remains 100% unblocked and emits batch-attack-pos"))
 
+   (test-case "A short-range squad waits outside paired Bunkers, including its Adepts"
+     (define frame 5800)
+     (define army
+       (for/list ([i (in-range 6)] [sym (in-cycle '(stalker adept zealot))])
+         (mk-unit (+ i 1) sym (- 91.0 (* (quotient i 3) 0.75)) (+ 81.0 (* 0.9 (modulo i 3))))))
+     (define tags (map (lambda (u) (hash-ref u 'tag)) army))
+     (define nexus (mk-bldg 300 'nexus 66 76))
+     (define front (mk-bldg 501 'bunker 98 82 #:hp 400.0))
+     (define rear (hash-set (mk-bldg 502 'bunker 101 81 #:hp 400.0) 'cargo-space-taken 0))
+     (define (orders cam? second)
+       (define reg (make-squad-registry))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq (- frame 100))
+       (set-squad-record-objective-x! sq 98.0)
+       (set-squad-record-objective-y! sq 82.0)
+       (define fp (build-frame-perception frame army (list nexus) '() (list front second) #:race 'Protoss))
+       (step-squad-micro!
+        reg (make-squad-ability-state) fp
+        (list (squad-view 'main-army 'commit tags #f 91.0 82.0 12.0 #f))
+        (make-default-fairplay-tactical-budget
+         #:frame frame #:cam-x (if cam? 91.0 10.0) #:cam-y 82.0 #:camera-fixated? #t
+         #:focused-squad-id (if cam? 'main-army 'home-defense)
+         #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+        (make-order-ledger)))
+     (for ([cam? '(#t #f)])
+       (define cmds (orders cam? rear))
+       (check-equal? (map tactical-command-batch-kind cmds) '(batch-move))
+       (check-equal? (sort (tactical-command-batch-unit-tags (car cmds)) <) tags)
+       (check-true (<= (tactical-command-batch-target-x (car cmds)) 89.5)))
+     (for ([second (list (hash-set rear 'empty? #t) (hash-set rear 'build-progress 0.7))])
+       (check-not-false (member 'batch-attack-unit (map tactical-command-batch-kind (orders #t second))))))
+
+   (test-case "Bunker staging respects location, force and the clearance of both structures"
+     (define front (mk-bldg 501 'bunker 98 82))
+     (define rear (mk-bldg 502 'bunker 106 82))
+     (define home (mk-bldg 300 'nexus 73 82))
+     (define (stage x #:halls [halls (list home)] #:other [other rear] #:n [n 6]
+                    #:mobile [mobile '()] #:off? [off? #f])
+       (define army (for/list ([i (in-range n)]) (mk-unit (+ i 1) 'stalker x 82)))
+       (define fp (build-frame-perception 5800 army halls mobile (list front other) #:race 'Protoss))
+       (compute-static-defense-fortress-standoff-pt
+        fp 'main-army 'stage x 82.0 army
+        (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x 82.0 18.0)
+        73.0 82.0 #:offscreen-minimap? off?))
+     (check-not-false (stage 90.0))
+     (check-false (stage 90.0 #:n 15))
+     (check-false (stage 90.0 #:other front))
+     (check-false (stage 100.0 #:other (mk-bldg 502 'bunker 107 82)))
+     (check-false (stage 90.0 #:halls (list (mk-bldg 300 'nexus 30 82))))
+     (check-false (stage 90.0 #:mobile (list (mk-unit 401 'marine 89 82))))
+     (define breached (mk-bldg 301 'nexus 115 82))
+     (for ([halls (list (list breached home) (list home breached))])
+       (check-false (stage 90.0 #:halls halls)))
+     (for* ([x '(100.0 104.0)] [off? '(#t #f)])
+       (define pt (stage x #:off? off?))
+       (check-not-false pt)
+       (define (coord i)
+         (define v (vector-ref pt i))
+         (if off? (* 3.0 (round (/ v 3.0))) v))
+       (for ([bx '(98.0 106.0)])
+         (check-true (>= (magnitude (make-rectangular (- (coord 2) bx) (- (coord 3) 82.0))) 8.5)))))
+
    ;; --------------------------------------------------------------------------
    ;; 5. W68-P0-2: Clean Group Retreat Engine (On-Screen & Off-Screen Unified Move)
    ;; --------------------------------------------------------------------------

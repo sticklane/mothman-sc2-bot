@@ -48,6 +48,7 @@
  SIM-STANDOFF-BUFFER-TILES
  (struct-out sim-unit-profile)
  lookup-sim-unit-profile
+ bunker-manned?
  upgrade-levels-for-unit
  compute-side-sustain-and-spells
  point-segment-dist-sq

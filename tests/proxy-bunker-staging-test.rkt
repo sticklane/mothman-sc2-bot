@@ -8,7 +8,7 @@
 
 ;; The lead Marine is at the enemy expansion. Two new Marines spawn
 ;; before the Bunker finishes, with less than a full convoy available.
-(define (sample threat #:bunker? [bunker? #t] #:lifted? [lifted? #f])
+(define (sample threat #:contact [contact 2864] #:bunker? [bunker? #t] #:lifted? [lifted? #f])
   (define rax (if lifted? 'barracks-flying 'barracks))
   (define rt (make-live-bot-runtime #:race 'Terran #:bot-name 'Mothman-TC #:cheese-mode? #t #:cheese-profile 'tvz-proxy-2rax-bunker))
   (define workers (for/list ([i (in-range 17)])
@@ -40,7 +40,7 @@
             (list (record 655 'hatchery 33.5 138.5 1500)
                   (record 656 'hatchery 31.5 113.5 1500 (progress 752 2352))
                   (record 657 'spawning-pool 39 132 1000))
-            'enemy-units (if (or (< f 2864) (eq? threat 'quiet)) '()
+            'enemy-units (if (or (< f contact) (eq? threat 'quiet)) '()
                              (for/list ([i (in-range 2)])
                                (record (+ 600 i) 'zergling (+ (case threat [(home) 142.0] [(route) 53.0] [else 31.0]) i)
                                        (case threat [(home) 36.0] [(route) 104.0] [else 110.5]) 35)))))
@@ -52,18 +52,29 @@
       (hash-set! orders (cons f tag) (fairplay-unit-cmd-target-x c))))
   orders)
 
+;; The small off-camera convoy moves every 28 frames from its first
+;; order at 2796. Check both Marines at the next beat and reject any
+;; earlier wrong-way order. A home breach still requires immediate recall.
+(define (check-convoy orders contact safe?)
+  (define next-beat (+ 2796 (* 28 (ceiling (/ (- contact 2796) 28)))))
+  (for ([tag '(201 202)])
+    (check-true (hash-has-key? orders (cons next-beat tag)))
+    (for ([(key x) (in-hash orders)]
+          #:when (and (= tag (cdr key)) (<= contact (car key) next-beat)))
+      (check-true (safe? x) (format "unexpected order at ~a to x=~a" key x)))))
+
 (test-case "Forward Barracks and partial waves stay near an unfinished Bunker"
   (define orders (sample 'expansion))
   (check-false (for/or ([key (in-hash-keys orders)]) (memv (cdr key) '(102 103))))
   (check-true (< (hash-ref orders '(2796 . 201)) 55.0))
-  (for ([tag '(201 202)])
-    (check-true (< (hash-ref orders (cons 2864 tag)) 55.0))))
+  (check-convoy orders 2864 (lambda (x) (< x 55.0))))
 
 (test-case "An attack at home takes priority over the proxy"
   (check-true (> (hash-ref (sample 'home) '(2864 . 201)) 120.0)))
 
 (test-case "A blocked approach prevents a partial wave walking into Zerglings"
-  (check-true (> (hash-ref (sample 'route) '(2864 . 201)) 60.0)))
+  (for ([contact '(2864 2880)])
+    (check-convoy (sample 'route #:contact contact) contact (lambda (x) (> x 60.0)))))
 
 (test-case "Reinforcements wait at the proxy if the Bunker never starts"
   (define orders (sample 'quiet #:bunker? #f))

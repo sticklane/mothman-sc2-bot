@@ -20,6 +20,7 @@
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
+         (only-in "combat-sim.rkt" bunker-manned?)
          "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point)
          "concave-positioning.rkt"
@@ -336,7 +337,9 @@
     (cond
       [(and (fp-entry-bldg? ee)
             (memq esym '(photon-cannon bunker planetary-fortress spine-crawler)))
-       (set! sdef-cnt (+ sdef-cnt 1))
+       (when (and (fl>= (uh-progress (fp-entry-unit ee)) SC2-BUILD-COMPLETE-PROGRESS)
+                  (or (not (eq? esym 'bunker)) (bunker-manned? ee #t)))
+         (set! sdef-cnt (+ sdef-cnt 1)))
        (set! val-sum (fl+ val-sum (flmax 150.0 (fp-entry-val ee))))] ; physics: static defense threat value
       [(and (fp-entry-combat? ee)
             (not (memq esym '(phoenix corruptor viking-fighter))))
@@ -1595,7 +1598,10 @@
            (define-values (tx ty)
              (clamp-vp-pt (fl+ acx (fl* (flmin d 6.5) (fl/ dx d))) ; physics: 6.5t local raider pursuit shade
                           (fl+ acy (fl* (flmin d 6.5) (fl/ dy d)))))
-           (list 'defend tx ty)]
+           ;; Apply the landing safety check before spending the cast and
+           ;; taking the Adepts out of the squad's movement order.
+           (define-values (_threat defenses) (enemy-combat-or-sdef-val-near fp tx ty 8.5)) ; physics: defensive shade landing range
+           (and (< defenses 2) (list 'defend tx ty))]
           ;; Follow a retreat order even at parity with the defenders.
           [(and (not defending-own-base?)
                 (fl> enemy-val 0.0)
