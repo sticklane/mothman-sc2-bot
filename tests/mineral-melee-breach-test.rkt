@@ -11,7 +11,7 @@
                 #:other-front? [other-front? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
-                #:cooldown [cd 0.0] #:energy [energy 50]
+                #:target [target 0] #:cooldown [cd 0.0] #:energy [energy 50]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
                 #:runtime? [runtime? #f] #:hit? [hit? #t] #:leased? [leased? #f] #:frame [now 2688])
@@ -37,6 +37,7 @@
       (define enemy-shield (if (eq? enemy 'zealot) 50 0))
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 offset-y (* 0.75 i))
             'shield enemy-shield 'max-shield enemy-shield
+            'engaged-target-tag target
             'cloak cloak 'energy energy 'weapon-cooldown cd 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
   ;; Mirror the mineral line at the far base. Only the first base is on camera.
   (define (mirror u)
@@ -374,6 +375,31 @@
      (define hidden (after-loss 'drone 'oracle 2 4.0 #:visible? #f))
      (check-equal? (moved hidden) '())
      (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
+   (test-case "A single aircraft only threatens a few healthy workers per casualty"
+     (for ([worker '(drone probe scv)] [air '(oracle oracle banshee)])
+       (define state (make-hasheq))
+       (define (loss frame)
+         (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 40.0 frame))))
+       (define (escape frame y #:target [target 0] #:damage [d 0] #:count [n 1])
+         (define r (breach #:worker worker #:scratch state #:frame frame #:enemy air
+                           #:offset-y y #:distance 3.0 #:count n #:target target
+                           #:damage d #:hit? (positive? d)))
+         (when (and (= frame 9800) (pair? (moved r)))
+           ;; Step beyond the attacker's reach, not to a distant rally point.
+           (define x (mld-intent-spec-target-x (car (mineral-line-defense-result-intents r))))
+           (check-true (< 26.0 x 33.0)))
+         (moved r))
+       (loss 9800)
+       (check-equal? (escape 9800 0.0) '(100 101))
+       ;; A new nearest pair on the next frame is not a new attack.
+       (check-equal? (escape 9804 3.0) '(100 101))
+       (check-equal? (escape 9808 3.0 #:target 107) '(107))
+       (check-equal? (escape 9812 3.0 #:target 107 #:damage 14) '(100 107))
+       (loss 9816)
+       (check-equal? (escape 9816 2.2 #:target 999) '(105 106))
+       (check-true (> (length (escape 9820 2.0 #:count 2)) 2))
+       (check-equal? (escape 9900 2.0) '())
+       (check-false (hash-has-key? state 'air-rotation))))
    (test-case "The wire moves exposed miners after a death and releases them once safe"
      (for* ([attack '(marine oracle covered-oracle)]
             [(race worker hall hp shield)

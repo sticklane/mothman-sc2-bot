@@ -193,8 +193,12 @@
               (and (melee-raider? (canon-unit-sym e)) (not (rec-hallucination? e))))
             #:include-bldgs? #f))))
 
+;; Only one mining base is eligible for an individual air rotation.
+(struct air-rotation (site base raider tags) #:transparent)
+
 (define (reset-mineral-line-defense-scratch! l2s)
   (when (hash? l2s)
+    (hash-remove! l2s 'air-rotation)
     (hash-remove! l2s 'v2-raid-evac-state-ht)
     (hash-remove! l2s 'v2-raid-evac-worker-ht)
     (hash-remove! l2s 'v2-raid-evac-last-frame)
@@ -795,6 +799,8 @@
                   (cons (vector pwx pwy frame) acc)
                   acc))))))
   (hash-set! raid-evac-l2s 'v2-recent-worker-death-sites recent-worker-death-sites)
+  (when (or cold-init-or-rewind? (< frame prev-raid-evac-f) (null? recent-worker-death-sites))
+    (hash-remove! raid-evac-l2s 'air-rotation))
   (hash-clear! prev-worker-pos-ht)
   (for ([w (in-list workers)] #:when (hash? w))
     (define wid (hash-ref w 'id 0))
@@ -1070,14 +1076,20 @@
      ;; Count shots that can land before the next move retry. A single
      ;; aircraft can kill a light worker in two shots even when its average
      ;; damage against an untyped target looks harmless.
-     (define (air-damage-before-retry e sym stats w)
+     (define (air-shots-before-retry e sym stats)
        (define spec (sc2-ground-weapon sym))
        (define remaining
          (- worker-retry-sec (max 0.0 (safe-fl (hash-ref e 'weapon-cooldown 0.0) 0.0))
             (hash-ref stats 'damage-point 0.0)))
        (cond
          [(or (negative? remaining) (not spec) (not (positive? (sc2-weapon-spec-period spec)))
-              (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0.0]
+              (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0]
+         [else (add1 (inexact->exact (floor (/ remaining (sc2-weapon-spec-period spec)))))]))
+
+     (define (air-damage-before-retry e sym stats w)
+       (define shots (air-shots-before-retry e sym stats))
+       (cond
+         [(zero? shots) 0.0]
          ;; A single-target weapon cannot focus every full-health miner.
          ;; Keep healthy miners under a tower firing on the raider.
          ;; Injured miners, siege attacks and splash still trigger escape.
@@ -1090,7 +1102,6 @@
                                           #:detected-at? point-covered-by-ally-detection?)))
           0.0]
          [else
-          (define shots (add1 (floor (/ remaining (sc2-weapon-spec-period spec)))))
           (* shots
              (compute-exact-hit-damage-vs-target
               sym (canon-unit-sym w)
@@ -1098,6 +1109,38 @@
               #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
               #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
               #:target-shields (hash-ref w 'shield 0)))]))
+
+     ;; A single-target aircraft cannot apply its entire volley to
+     ;; every miner in reach. Preserve injured miners and prefer a live
+     ;; target. Without a target, cover the closest possible victims,
+     ;; at most one healthy miner per shot before the next move.
+     (define (focus-air-rotation tid site e candidates)
+       (define sym (canon-unit-sym e))
+       (define target (hash-ref e 'engaged-target-tag #f))
+       (define attacker (hash-ref e 'id 0))
+       (define prev (hash-ref raid-evac-l2s 'air-rotation #f))
+       (define (remember miners)
+         (hash-set! raid-evac-l2s 'air-rotation
+                    (air-rotation site tid attacker (for/seteqv ([w (in-list miners)]) (hash-ref w 'id))))
+         miners)
+       (define-values (priority healthy)
+         (partition (lambda (w)
+                      (or (eqv? target (hash-ref w 'id))
+                          (< (rec-total-hp-sh w) (rec-max-hp-sh w))))
+                    candidates))
+       (cond
+         [(null? candidates) '()]
+         [(pair? priority) (remember priority)]
+         ;; The previous move changes who is closest. Do not cycle
+         ;; through every healthy miner on the evidence of one death.
+         [(and prev (eq? site (air-rotation-site prev))
+               (eqv? tid (air-rotation-base prev)) (eqv? attacker (air-rotation-raider prev)))
+          (filter (lambda (w) (set-member? (air-rotation-tags prev) (hash-ref w 'id))) healthy)]
+         [else
+          (define shots (air-shots-before-retry e sym (sc2-unit-combat-stats sym)))
+          (define (distance w)
+            (dist2d (hash-ref w 'x) (hash-ref w 'y) (hash-ref e 'x) (hash-ref e 'y)))
+          (remember (take (sort healthy < #:key distance #:cache-keys? #t) (min shots (length healthy))))]))
 
      ;; A nearby casualty at the last base permits an individual rotation.
      ;; Keep the ground crossfire rule and include lethal aircraft in reach.
@@ -1421,11 +1464,12 @@
                      (define sym (canon-unit-sym e))
                      (and (melee-raider? sym) (univ-hostile-raider? e sym)))
                    #:include-bldgs? #f))))
-         (define local-worker-died-48f?
-           (ormap (lambda (v)
-                    (or (<= (dist2d (vector-ref v 0) (vector-ref v 1) mcx mcy) 14.5)
-                        (<= (dist2d (vector-ref v 0) (vector-ref v 1) thx thy) 14.5)))
-                  recent-worker-death-sites))
+         (define local-loss
+           (for/first ([v (in-list recent-worker-death-sites)]
+                       #:when (or (<= (dist2d (vector-ref v 0) (vector-ref v 1) mcx mcy) 14.5)
+                                  (<= (dist2d (vector-ref v 0) (vector-ref v 1) thx thy) 14.5)))
+             v))
+         (define local-worker-died-48f? (and local-loss #t))
 
          (define-values (raiders-9.5 univ-raiders-10 hostile-raiders-16 raiders-13.0 dropships-10.5 wall-bust-enemies-18.5)
            (for/fold ([r9 '()] [ur10 '()] [h16 '()] [r13 '()] [ds10 '()] [wb18 '()]) ([e (in-list local-e-units)])
@@ -1517,7 +1561,7 @@
          (hash-set! base-meta-ht tid
                     (vector thx thy mcx mcy local-ws raiders-enter-now
                             (append synthetic-quarantine-raiders raiders-13.0)
-                            local-worker-died-48f?))
+                            local-loss))
 
          (cond
            [nuke-near-th?
@@ -1790,7 +1834,7 @@
 
      (define route-exposed?
        (make-worker-route-check step-fp (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
-     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [covered #f] #:raiders [raiders '()])
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f] #:raiders [raiders '()])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -1805,11 +1849,11 @@
               (make-intercept-check (canon-unit-sym (car miners)) raiders sx sy group-retry-sec)))
        (define (escape-clear? x y)
          (and (clear? x y) (not (and pursuit? (pursuit? x y)))))
-       ;; Under cover, step beyond the attacker's reach for one move retry
+       ;; For a local rotation, step outside attack range for one move retry
        ;; interval. Avoid sending one injured miner all the way to another base.
        (define local-step
-         (and covered
-              (let* ([sym (canon-unit-sym covered)]
+         (and step-away-from
+              (let* ([sym (canon-unit-sym step-away-from)]
                      [worker-sym (canon-unit-sym (car miners))]
                      [d (dist2d sx sy rcx rcy)]
                      [reach (+ (unit-collision-radius sym) (unit-collision-radius worker-sym)
@@ -2063,17 +2107,25 @@
             (define mcx (vector-ref bmeta 2))
             (define mcy (vector-ref bmeta 3))
             (define local-ws (vector-ref bmeta 4))
-            (define last-line-loss? (and single-line? (vector-ref bmeta 7)))
-            (define wounded-ws
+            (define last-line-loss (and single-line? (vector-ref bmeta 7)))
+            (define lone-air
+              (and last-line-loss
+                   (pair? (vector-ref bmeta 6)) (null? (cdr (vector-ref bmeta 6)))
+                   (eq? (car (vector-ref bmeta 6)) (car raiders-now))
+                   (memq (canon-unit-sym (car raiders-now)) '(oracle banshee))
+                   (car raiders-now)))
+            (define at-risk
               (filter (lambda (w)
                         (define wid (hash-ref w 'id 0))
                         (define cur-hp (rec-total-hp-sh w))
                         (or (hash-has-key? exposed wid)
-                            (and last-line-loss? (under-lethal-fire? w))
+                            (and last-line-loss (under-lethal-fire? w))
                             (and (not hit-only)
                                  (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
                                      (and (recently-hit? w) (wounded? w))))))
                       local-ws))
+            (define wounded-ws
+              (if lone-air (focus-air-rotation tid last-line-loss lone-air at-risk) at-risk))
             (define wounded-set (for/seteqv ([w (in-list wounded-ws)]) (hash-ref w 'id 0)))
             (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
               (define wv (hash-ref raid-evac-worker-ht wid #f))
@@ -2086,7 +2138,7 @@
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
               (define dst-xy
                 (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy wounded-ws
-                                     (and (set-member? rotate-only tid) (car raiders-now))))
+                                     (or lone-air (and (set-member? rotate-only tid) (car raiders-now)))))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
