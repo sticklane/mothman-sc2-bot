@@ -545,6 +545,43 @@
                    (recover short #:bases 1) (recover short #:pool 0) (recover short #:cap 24))])
     (check-false (saved? out))))
 
+(test-case "TvT scouts two Barracks and two Refineries before the first Reaper arrives"
+  (define opening '(command-center barracks barracks refinery refinery))
+  (define (input buildings #:sec [sec 90] #:bases [bases 1])
+    (define frame (SC2-SECONDS->FRAMES sec))
+    (define ready (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1))
+    (define fp
+      (build-frame-perception
+       frame '() '() '()
+       (for/list ([sym buildings] [tag (in-naturals 1)])
+         (mk-fp-unit tag sym (+ 120.0 (* tag 4.0)) 130.0
+                     #:bp (if (= tag 3) 0.5 1.0)))
+       #:race 'Terran))
+    (mk-bo-step-input
+     #:frame frame #:race 'Terran #:enemy-race 'Terran
+     #:minerals 250 #:gas 75 #:supply-used 19 #:supply-cap 31
+     #:ready-bldgs ready #:total-bldgs (hash-set ready 'command-center bases)
+     #:units (hasheq 'scv 19)
+     #:open-slots (hasheq 'worker 16 'barracks 1 'barracks-naked 1 'townhall-any 1)
+     #:perception fp #:override-playbook (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK)))
+  (define (warning? inp)
+    (define-values (_ scouts) (build-bo-eval-world-and-scouts (make-macro-engine-state) inp))
+    (bo-scout-signals-enemy-1base-allin? scouts))
+  (check-true (warning? (input opening #:sec 80)))
+  (check-true (warning? (input opening #:sec 100)))
+  (check-false (warning? (input opening #:sec 101)))
+  (check-false (warning? (input opening #:bases 2)))
+  (for ([other (list (remove 'refinery opening) (remove 'barracks opening)
+                     (cons 'command-center opening) (cons 'factory opening)
+                     (cons 'barracks-techlab opening) (cons 'barracks-reactor opening))])
+    (check-false (warning? (input other)) (format "~a" other)))
+  (define st (make-macro-engine-state))
+  (define out (step-macro-engine! st (input opening)))
+  (check-equal? (bo-playbook-id (macro-engine-state-active-playbook st))
+                'TvX-ANTI-PROXY-BUNKER-TANK)
+  (check-true (orders-have-sym? (macro-step-output-orders out) 'marine))
+  (check-false (orders-have-sym? (macro-step-output-orders out) 'reaper)))
+
 (test-case "Warp Gate conversions do not advance the eight-Gateway opening"
   (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
   (define gates (filter (lambda (s) (eq? (bo-step-target-sym s) 'gateway)) (bo-playbook-steps pb)))

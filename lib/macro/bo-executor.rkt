@@ -1057,8 +1057,26 @@
                   sum
                   (or (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'photon-cannon) 0)
                       (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'bunker) 0))))))
+  ;; In 21 pro TvT openings from 2024 with this production by 1:40,
+  ;; all made at least three Reapers by 3:30. Use observed buildings
+  ;; before reserving the natural. Do not count predicted production.
+  (define early-double-rax-gas?
+    (and (eq? race 'Terran) (eq? enemy-race 'Terran)
+         (<= frame (SC2-SECONDS->FRAMES 100.0)) ; pro-data: before the usual natural
+         (= t-bases 1)
+         (<= conf-enemy-bases 1)
+         (let ([known (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))])
+           (define (seen sym)
+             (max (ht-int known sym 0)
+                  (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+           (and (>= (seen 'barracks) 2)
+                (>= (+ (seen 'refinery) (seen 'refinery-rich)) 2)
+                (zero? (+ (seen 'barracks-techlab) (seen 'barracks-reactor)
+                          (seen 'factory) (seen 'starport)))
+                (<= (known-enemy-townhall-count owm sum fp) 1)))))
   (define one-base-allin?
     (or multi-fac-rush-flood?
+        early-double-rax-gas?
         (and (<= conf-enemy-bases 1)
              (early-rush-unit-signature? owm fp frame))
         (and verified-1base-ev?
