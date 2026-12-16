@@ -5,7 +5,7 @@
 (define-build TvT-DOUBLE-GAS-111-RAVEN-TANK
   #:matchup TvT
   #:archetype macro-3base
-  #:summary "16 Rax Reaper FE into fast 1:45 Natural CC, Factory Hellion safety, 1-1-1 Tank/Viking/Raven control, and 4:35 3rd CC"
+  #:summary "Reaper expand into one scouting Hellion, Tank and Viking coverage, then Stim and Raven"
 
   #:steps
   ([14  supply-depot #:placement main]
@@ -16,15 +16,17 @@
    [@started:orbital-command expand]                  ; 1:44 Natural Command Center (#2 on Pro GM timing)
    [20  factory]                                      ; 1:55 Fast Factory right after Natural CC
    [21  refinery #:total 2]                           ; 2:00 Refinery #2 (completes ahead of Starport)
-   [22  barracks-techlab]                             ; 2:05 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot]
-   [@barracks-techlab stimpack]                       ; 2:25 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]
-   [@fac hellion 2]                                   ; 2:28 Pair of Hellions before TechLab for Reaper/map safety
-   [@fac starport]                                    ; 2:45 1-1-1 Starport in parallel with Hellions
-   [@starport factory-techlab]                        ; TechLab after 2 Hellions are out
-   [@factory-techlab siege-tank]                      ; Defensive Siege Tank #1
-   [@starport viking-fighter]                         ; 3:10 Air control Viking #1
+   ;; The Factory can attach its lab as soon as the scout leaves.
+   ;; The anti-Reaper response can still request more Hellions under pressure.
+   [@fac hellion]
+   [@fac starport]
+   [@fac factory-techlab]
+   [@factory-techlab siege-tank]
+   [@starport viking-fighter]
+   [22  barracks-techlab]
+   [@barracks-techlab stimpack]
    [30  starport-techlab]
    [@starport-techlab raven]                          ; 4:05 Anti-cloak / Interference Matrix Raven
    [34  barracks +2]

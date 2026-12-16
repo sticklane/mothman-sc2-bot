@@ -2627,6 +2627,53 @@
   (check-true (>= army-cnt 1)
               (format "w25-b3: Zerg neural Larva split simultaneously produces combat units (got ~a)" army-cnt)))
 
+(test-case "TvT uses the first Factory Tech Lab for a tank even when the scouting Hellion died"
+  (define pb (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
+  (define ready (hasheq 'orbital-command 2 'supply-depot 3 'refinery 2 'barracks 2
+                        'barracks-techlab 1 'factory 1 'factory-techlab 1))
+  (for* ([live '(0 1)] [minerals '(100 150)])
+    (define out
+      (step-macro-engine!
+       (make-macro-engine-state)
+       (mk-step-input #:frame 5660 #:race 'Terran #:enemy-race 'Terran
+                      #:minerals minerals #:gas 180 #:supply-used 36 #:supply-cap 54
+                      #:mineral-harvesters 23 #:gas-harvesters 6
+                      #:ready-bldgs ready #:total-bldgs (hash-set ready 'starport 1)
+                      #:units (hasheq 'scv 29 'marine 7 'hellion live)
+                      #:produced-units (hasheq 'hellion 1 'reaper 1)
+                      #:open-slots (hasheq 'factory-techlab 1 'barracks-techlab 1
+                                           'barracks-techlab-research 1)
+                      #:override-playbook pb)))
+    (define orders (macro-step-output-orders out))
+    (check-false (orders-have-sym? orders 'hellion))
+    (check-false (orders-have-sym? orders 'stimpack))
+    (if (= minerals 150)
+        (check-true (orders-have-sym? orders 'siege-tank))
+        (check-true (reservations-have-sym? (macro-step-output-reservations out) 'siege-tank)))))
+
+(test-case "TvT finishes its scout before attaching the lab and keeps air cover"
+  (define starts (make-hasheq))
+  (define overlap? #f)
+  (run-headless-macro-trajectory
+   'Terran 'peaceful-macro-mirror #:dt-frames 16
+   #:playbook (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK)
+   #:horizon-frames (SC2-SECONDS->FRAMES 300)
+   #:fault-injector
+   (lambda (st out frame)
+     (define tasks (hms-state-in-progress st))
+     (when (> (for/sum ([task tasks]
+                        #:when (memq (hms-in-progress-producer-slot task)
+                                     '(factory-naked factory-bare factory-techlab)))
+                1)
+              (hash-ref (hms-state-ready-buildings st) 'factory 0))
+       (set! overlap? #t))
+     (for ([task tasks])
+       (hash-ref! starts (hms-in-progress-id task) (lambda () (hms-in-progress-start-frame task))))))
+  (check-false overlap?)
+  (define (start sym) (hash-ref starts sym))
+  (check-true (< (start 'hellion) (start 'factory-techlab) (start 'siege-tank) (start 'stimpack)))
+  (check-true (< (start 'starport) (start 'viking-fighter) (start 'raven))))
+
 ;; (c) Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` structural fix):
 ;; Bare Factory attaches/reserves `factory-techlab` at T1-core and trains `siege-tank` instead of 10 `widow-mine`s!
 (let ()

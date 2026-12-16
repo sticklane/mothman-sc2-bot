@@ -1007,19 +1007,21 @@
     (define n-tl (min n-fac (hash-ref ready-ht tl-sym 0)))
     (define n-rx (min (max 0 (- n-fac n-tl)) (hash-ref ready-ht rx-sym 0)))
     (define tot-addons (+ (hash-ref total-ht tl-sym 0) (hash-ref total-ht rx-sym 0)))
-    (define n-bare (max 0 (- n-fac tot-addons (hash-ref busy-slots bare-sym 0))))
-    (define n-naked (max 0 (- n-fac n-tl n-rx (hash-ref busy-slots bare-sym 0))))
+    ;; Training and attaching an addon use the same unmodified building.
+    ;; total-ht already includes addons under construction. Count each once.
+    (define open-plain (max 0 (- n-fac tot-addons (hash-ref busy-slots nk-sym 0))))
+    (when (hash-has-key? min-rem-sec nk-sym)
+      (hash-set! min-rem-sec bare-sym (hash-ref min-rem-sec nk-sym)))
 
     (define open-tl (max 0 (- n-tl (hash-ref busy-slots tl-sym 0))))
     (define open-tlr (max 0 (- n-tl (hash-ref busy-slots tlr-sym 0))))
     (define open-rx (max 0 (- (* 2 n-rx) (hash-ref busy-slots rx-sym 0))))
-    (define open-nk (max 0 (- n-naked (hash-ref busy-slots nk-sym 0))))
     (hash-set! open-slots tl-sym open-tl)
     (hash-set! open-slots tlr-sym open-tlr)
     (hash-set! open-slots rx-sym open-rx)
-    (hash-set! open-slots nk-sym open-nk)
-    (hash-set! open-slots bare-sym n-bare)
-    (hash-set! open-slots fac (+ open-tl open-rx open-nk)))
+    (hash-set! open-slots nk-sym open-plain)
+    (hash-set! open-slots bare-sym open-plain)
+    (hash-set! open-slots fac (+ open-tl open-rx open-plain)))
 
   ;; Protoss Gateways, cooling/ready Warp Gates, Robo, Stargate
   (define rdy-wg (hash-ref ready-ht 'warp-gate 0))
