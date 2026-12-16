@@ -20,6 +20,7 @@
 
 (require rackunit
          rackunit/text-ui
+         (only-in racket/math sqr)
          racket/list
          racket/set
          racket/string
@@ -27,6 +28,7 @@
          "../builds/registry.rkt"
          (only-in "../builds/evaluator.rkt" bo-step-satisfied?)
          (only-in "../lib/sc2-game-constants.rkt" SC2-SECONDS->FRAMES)
+         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement)
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/engine.rkt"
@@ -1283,6 +1285,14 @@
   (define sb-ord (findf (lambda (o) (eq? (macro-order-sym o) 'shield-battery)) ords-kp))
   (check-not-false sb-ord
                    "W65-P0-2: Protoss immediately schedules Main mineral-line Shield Battery under >= 3 early Reapers")
+  (check-equal? (macro-order-placement-directive sb-ord) 'main)
+  (define unbooked
+    (step-macro-engine! (make-macro-engine-state)
+                        (struct-copy macro-step-input inp-kosec-p [override-playbook #f])))
+  (check-equal? (for/list ([o (in-list (macro-step-output-orders unbooked))]
+                           #:when (eq? (macro-order-reason o) 'reaper-rush-main-battery))
+                  (macro-order-placement-directive o))
+                '(main))
   (check-true (orders-have-sym? ords-kp 'stalker)
               "W65-P0-2: Protoss trains Stalker defense immediately under >= 3 early Reapers")
   (check-false (or (orders-have-sym? ords-kp 'nexus)
@@ -1291,6 +1301,39 @@
   (check-false (or (orders-have-sym? ords-kp 'stargate)
                    (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'stargate)) resv-kp))
                "W65-P0-2: Protoss defers unguarded Stargate greed until >= 6 Stalkers/Adepts stand vs >= 3 Reapers"))
+
+(test-case "A main Battery covers the mining route even with a powered natural"
+  ;; Replay 7ba661d054ae. Use tracker buildings and minerals on synthetic terrain.
+  (define grid
+    (hash 'width 180 'height 180 'pathing-ref (lambda (x y) 1)
+          'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) (if (< x 53) 160 112))))
+  (define patches
+    (for/list ([x '(30 31 31 31 32 35 37 38)] [y '(33 30 32 34 29 28 27 28)] [i (in-naturals 20)])
+      (mk-fp-unit i 'mineral-field x (+ y 0.5))))
+  (define (place ex dir #:power [power 1.0] #:extra [extra '()])
+    (define buildings
+      (list (mk-fp-unit 1 'nexus 37.5 34.5) (mk-fp-unit 2 'pylon 41.0 44.0 #:bp power)
+            (mk-fp-unit 3 'gateway 46.5 42.5) (mk-fp-unit 4 'nexus 65.5 30.5)
+            (mk-fp-unit 5 'pylon 72.0 36.0) (mk-fp-unit 6 'cybernetics-core 35.5 45.5)
+            (mk-fp-unit 7 'twilight-council 41.5 48.5) (mk-fp-unit 8 'assimilator 30.5 37.5)
+            (mk-fp-unit 9 'assimilator 41.5 27.5)))
+    (define-values (x y)
+      (solve-pro-simcity-layout-placement
+       'shield-battery 'Protoss 37.5 34.5 65.5 30.5
+       #:enemy-x ex #:enemy-y 145.5 #:enemy-race 'Terran #:map-grids grid
+       #:ally-bldgs (append buildings extra) #:mineral-patches patches #:placement-dir dir))
+    (cons x y))
+  (define (distance pt x y)
+    (sqrt (+ (sqr (- (car pt) x)) (sqr (- (cdr pt) y)))))
+  (for* ([ex '(37.5 130.5)] [extra (list '() (list (mk-fp-unit 10 'shield-battery 70.0 34.0)))])
+    (define p (place ex 'main #:extra extra))
+    (check-true (<= (distance p 41.0 44.0) 6.45))
+    (check-true (<= (distance p 37.5 34.5) 5.0))
+    (check-equal? (place ex 'main #:power 0.4 #:extra extra) (cons #f #f)))
+  (define rear (place 37.5 'main #:extra (list (mk-fp-unit 11 'pylon 28.0 34.0))))
+  (check-true (<= (distance rear 33.0 30.875) 7.0))
+  (for ([dir '(natural auto)])
+    (check-true (<= (distance (place 130.5 dir) 65.5 30.5) 9.0))))
 
 ;; =============================================================================
 ;; Wave 66 Lane W66-P0-2: vc Premature-Bailout Horizon + Post-Commit Hold + Live

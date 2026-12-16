@@ -6950,6 +6950,9 @@
         (hash-set! PROTOSS-SIMCITY-RAMP-CACHE key res)
         res)))
 
+(define (main-battery-order? canon placement-dir)
+  (and (eq? canon 'shield-battery) (eq? placement-dir 'main)))
+
 ;; Protoss Pro SimCity (`Dual-Pylon` power matrix, Natural/Third 1-tile anti-runby wedge, rear mineral shadow tech).
 ;; Enforces open-plateau spine anchoring (never clinging to main-ramp wall Pylons), >= 2.0t non-wall building
 ;; egress lanes (Immortal-safe), and >= 3.0t main-Nexus-to-ramp-top egress corridor clearance.
@@ -7140,6 +7143,9 @@
                       (<= (dist2d (first ps) (second ps) bx-f by-f) 24.0))) ; physics: <=24.0t main power zone
                 ready-power-sources)))
   (define (build-filtered-pylon-ring ps-list tgt-h req-terr?)
+    ;; Battery centers are integers. Rounding half-tile samples to even
+    ;; would skip odd rows and columns around a Pylon.
+    (define ring-center (if (main-battery-order? canon placement-dir) floor snap-fn))
     (if (null? ps-list)
         '()
         (let ([seen-pts (make-hash)]
@@ -7153,8 +7159,8 @@
                              (define prad (third ps))]
                        [dx (in-range -6.5 7.0 1.0)] ; physics: full 6.5t Pylon power disk X scan
                        [dy (in-range -6.5 7.0 1.0)] ; physics: full 6.5t Pylon power disk Y scan
-                       #:do [(define cx0 (snap-fn (+ px0 dx)))
-                             (define cy0 (snap-fn (+ py0 dy)))
+                       #:do [(define cx0 (ring-center (+ px0 dx)))
+                             (define cy0 (ring-center (+ py0 dy)))
                              (define key (cons cx0 cy0))]
                        #:when (and (not (hash-has-key? seen-pts key))
                                    (<= (dist2d cx0 cy0 px0 py0) prad)
@@ -7752,13 +7758,28 @@
                          (<= (dist2d bx-f by-f (car pt) (cdr pt)) 7.0)) ; physics: Photon Cannon range
                        (force pylon-ring-cands-p))
                main-h)))
-       (if front-battery-no-main-fallback?
+       ;; A Battery requested at home must stay there even when the natural
+       ;; has power. Favor sites close to both ends of the mining route.
+       (define (pick-main-battery)
+         (define (nexus-distance pt)
+           (dist2d bx-f by-f (car pt) (cdr pt)))
+         (define (route-distance pt)
+           (max (nexus-distance pt) (dist2d min-cx min-cy (car pt) (cdr pt))))
+         (first-def-valid
+          (sort (filter (lambda (pt) (<= (nexus-distance pt) 16.0)) ; physics: main defense radius used by the macro planner
+                        (force main-h-pylon-ring-p))
+                < #:key route-distance #:cache-keys? #t)
+          main-h))
+       (cond
+         [(main-battery-order? canon placement-dir) (pick-main-battery)]
+         [front-battery-no-main-fallback?
            (or (first-def-valid powered-choke-cands exp-h)
                (first-def-valid (force front-powered-choke-ring-p) exp-h)
                (first-def-valid powered-choke-cands #f grids-ok?)
                (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)
                (first-def-valid (force outer-nexus-power-cands-p) exp-h)
-               (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))
+               (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))]
+         [else
            (or (pick-main-cannon)
                (and choke-needs-this?
                     (or (first-def-valid powered-choke-cands exp-h)
@@ -7778,7 +7799,7 @@
                  (and (pair? prc)
                       (or (first-def-valid prc exp-h)
                           (first-def-valid prc main-h)
-                          (first-def-valid prc #f grids-ok?))))))]
+                          (first-def-valid prc #f grids-ok?)))))])]
       ;; 4. Gateway, CyberneticsCore, Forge, RoboticsFacility, TwilightCouncil:
       ;;    Dual-Pylon Matrix (`>= 2` pylons, `>= 2.0`-tile Immortal-safe avenues).
       ;;    Strictly exclude `robotics-facility`, `twilight-council`, and non-wall `forge` from `want-flank?` / `anchor-wedged`
@@ -9013,6 +9034,8 @@
   (define target-outer-th
     (and outer-static-or-power-sym?
          (not (eq? placement-dir 'proxy))
+         ;; Enemy distance can put a lateral natural deeper than the main.
+         (not (main-battery-order? canon placement-dir))
          (let ([near-th
                 (findf (lambda (b)
                          (<= (dist2d in-bx-f in-by-f
