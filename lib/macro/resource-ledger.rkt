@@ -29,6 +29,7 @@
          MACRO-MULE-MINERAL-RATE-SEC
          MACRO-ANTI-ZENO-LOCK-SEC
          MACRO-FLOW-HORIZON-SEC
+         MACRO-GAS-STAFFING-BANK
          active-geyser-counts-for-input
          compute-live-income-rates
          refusal-active?
@@ -64,6 +65,7 @@
 (define MACRO-FLOW-HORIZON-SEC            30.0)          ; governor-param: 30s steady-state stoichiometry window
 (define MACRO-FWD-TECH-WINDOW-SEC         25.0)          ; physics: 25s lead window to pre-fill gas before tech finishes
 (define MACRO-COMPLETING-FAC-WEIGHT       0.65)          ; governor-param: 0.65x drain weight on completing facilities
+(define MACRO-GAS-STAFFING-BANK          200)            ; governor-param: protect the runtime full-geyser floor below 200G
 (define MACRO-GAS-TAPER-FLOOR             550.0)         ; physics: >= 550G above reserved gas begins smooth surplus taper
 (define MACRO-GAS-TAPER-SPAN              350.0)         ; governor-param: 550..900G smooth gas-bank taper span
 (define MACRO-MIN-BACKBONE-FLOOR          12)            ; physics: >= 12 workers minimum 1-base mineral backbone
@@ -1312,7 +1314,8 @@
 ;;     across active non-depleted geysers, excluding lump-sum mineral saves (`res-min-tot`).
 ;;   - Enforces continuous Vespene harvest floor (`min(6, 3 * active_geysers)` at `>= 20` workers,
 ;;     `min(3, 3 * active_geysers)` at `16..19` workers, yield-adjusted on Rich Vespene) whenever
-;;     `gas_bank < 550G` and `active_gas_pull_count == 0`, with smooth taper across `550..900G`.
+;;     `gas_bank < 550G` and `active_gas_pull_count == 0`, subject to the mineral
+;;     backbone and the funded home-defense check below.
 (define (compute-flow-stoichiometry ledger input
                                     #:comp-mix [comp-mix (hasheq)]
                                     #:active-gas-pull-count [active-gas-pull-count 0]
@@ -1617,7 +1620,22 @@
     (if bo-saturate-geysers?
         max-gas-slots
         (min max-gas-slots 24))) ; pro-data: 24-worker (8-geyser) late-game Vespene saturation ceiling
-  (define max-allowed-g (min pro-gas-slot-cap (max 0 (- w-alive w-min-backbone))))
+  ;; The home defense cannot staff both a full mineral line and one
+  ;; geyser. Keep one gas miner if the remaining bank covers reservations
+  ;; and the next production window. Include tech about to finish even if
+  ;; its units are absent from the current composition.
+  (define funded-defense?
+    (and (ledger-crisis-preempt? ledger)
+         (zero? active-gas-pull-count)
+         (< w-alive (+ SC2-IDEAL-WORKERS-PER-MINERAL-LINE SC2-IDEAL-WORKERS-PER-GEYSER))
+         (< (resource-ledger-avail-min ledger)
+            (* MACRO-FLOW-HORIZON-SEC (+ m-fac-sec m-worker-sec)))
+         (>= (- avail-g-post res-gas-tot)
+             (max MACRO-GAS-STAFFING-BANK
+                  (* MACRO-FLOW-HORIZON-SEC (+ g-fac-sec fwd-tech-gas-sec upg-tech-baseline-sec))))))
+  (define available-for-gas (min pro-gas-slot-cap (max 0 (- w-alive w-min-backbone))))
+  (define max-allowed-g
+    (if funded-defense? (min 1 available-for-gas) available-for-gas)) ; physics: keep one gas miner if possible
   ;; Idle production capacity can make even tapered demand exceed every
   ;; geyser's combined yield. Credit surplus gas against reachable income
   ;; in proportion to the facility cycles our minerals cannot fund.

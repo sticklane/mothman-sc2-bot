@@ -14629,7 +14629,7 @@
       (and fr-rep (m2:flow-stoichiometry-report-target-gas-workers fr-rep)))
     (define unconditional-gas-floor-sat?
       (and (pair? live-nonlethal-gases-sat)
-           (< obs-gas-sat 200) ; pro-data: <200G unconditional 1-geyser staffing floor
+           (< obs-gas-sat m2:MACRO-GAS-STAFFING-BANK)
            (>= (length workers) 14) ; pro-data: >=14 workers sustains >=1 full gas geyser cleanly
            (not early-wr-or-kite-sat?)
            (not early-bo-gas-pull-sat?)))

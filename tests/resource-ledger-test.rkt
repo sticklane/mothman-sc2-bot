@@ -813,4 +813,88 @@
                 (ledger-request 'zergling 'counter-comp 'T0-survival 'train 50 0 1 'larva 17.0 1 #f 'emergency-ling))
                "W72-P0-2: T0-survival supply-consuming unit leaving <= 4 free supply must preserve Overlord mineral escrow"))
 
-(printf "W70-P0-2 resource-ledger-test: ALL PASSED\n")
+
+
+;; Low-worker defenses can lose the mineral line while a staffed gas
+;; building keeps mining gas that already covers the next production window.
+(define (defensive-flow race #:gas [gas 268] #:minerals [mins 85]
+                        #:crisis? [crisis? #t] #:workers [w 15] #:state [key #f]
+                        #:reserve? [reserve? #f] #:paid? [paid? #f] #:tech? [tech? #f])
+  (define-values (rdy mix)
+    (case race
+      [(Zerg) (values (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1)
+                      (hasheq 'zergling 1.0))]
+      [(Terran) (values (hasheq 'command-center 1 'refinery 1 'barracks 1)
+                        (hasheq 'marine 1.0))]
+      [(Protoss) (values (hasheq 'nexus 1 'assimilator 1 'gateway 1 'cybernetics-core 1)
+                         (hasheq 'stalker 1.0))]))
+  (define input
+    (mk-ledger-input #:frame 4480 #:race race #:enemy-race 'Zerg
+                     #:minerals mins #:gas gas #:mineral-harvesters (- w 3) #:gas-harvesters 3
+                     #:units (hasheq (case race [(Zerg) 'drone] [(Protoss) 'probe] [else 'scv]) w)
+                     #:ready-bldgs rdy #:total-bldgs (if tech? (hash-set* rdy 'stargate 1 'robotics-facility 1) rdy)
+                     #:in-progress-etas (if tech? (hasheq 'stargate 10.0 'robotics-facility 12.0) (hasheq))
+                     #:open-slots (hasheq 'worker 1 'gateway 1)))
+  (define ledger (make-resource-ledger input))
+  (set-ledger-crisis-preempt?! ledger crisis?)
+  (when reserve?
+    (check-not-false
+     (ledger-reserve! ledger (ledger-request 'stargate 'bo 'T1-core 'build
+                                             150 150 0 'worker 0.0 1 #f 'test))))
+  (when paid?
+    (check-not-false
+     (ledger-try-commit! ledger (ledger-request 'stalker 'counter-comp 'T0-survival 'train
+                                                125 50 2 'gateway 30.0 1 #f 'test))))
+  (flow-stoichiometry-report-target-gas-workers
+   (compute-flow-stoichiometry ledger input #:comp-mix mix #:hysteresis-key key
+                               #:posture 'defend-rush #:bo-saturate-geysers? #t)))
+
+(for ([race '(Zerg Terran Protoss)])
+  (test-case (format "~a returns gas workers to an understrength home defense" race)
+    (define st (gensym))
+    (check-equal? (defensive-flow race #:state st #:crisis? #f) 3)
+    (check-equal? (defensive-flow race #:state st) 1)
+    (check-equal? (defensive-flow race #:state st #:gas 90) 3)
+    (check-equal? (defensive-flow race #:minerals 450) 3)
+    (check-equal? (defensive-flow race #:workers 22) 3)))
+
+(test-case "Gas already spent, reserved or needed for finishing tech cannot fund defense twice"
+  (check-equal? (defensive-flow 'Protoss #:minerals 155 #:gas 215 #:paid? #t) 3)
+  (check-equal? (defensive-flow 'Protoss #:gas 210 #:reserve? #t) 3)
+  (check-equal? (defensive-flow 'Protoss #:gas 205 #:tech? #t) 3))
+
+;; Approaching Lings trigger the engine's own crisis signal. The first
+;; three workers have gas orders. Check actions as well as the target.
+(define (defense-orders r g n)
+  (define rt (make-live-bot-runtime #:race r))
+  (define-values (worker th site prod)
+    (case r [(Zerg) (values 'drone 'hatchery 'extractor 'spawning-pool)]
+          [(Terran) (values 'scv 'command-center 'refinery 'barracks)]
+          [else (values 'probe 'nexus 'assimilator 'gateway)]))
+  (define (u id type x y [hp 45])
+    (hash 'id id 'type type 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
+  (define obs
+    (hash 'race r 'enemy-race 'Zerg 'enable-opponent-world-model #t
+          'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+          'natural-x 55.0 'natural-y 50.0 'minerals 85 'gas g
+          'supply-used 15 'supply-cap 30 'gas-harvesters 3 'mineral-harvesters 12
+          'ally-buildings (list (hash-set* (u 1 th 40.0 40.0 1500) 'assigned-harvesters 12 'ideal-harvesters 16)
+                                (hash-set* (u 2 site 39.0 46.0 500) 'assigned-harvesters 3 'ideal-harvesters 3 'vespene-contents 1600)
+                                (u 3 prod 41.0 34.0 900))
+          'ally-units (for/list ([i (in-range 15)])
+                 (hash-set* (u (+ 10 i) worker (if (< i 3) 39.0 36.0) (if (< i 3) 44.0 40.0))
+                        'order-ability-id 3666 'order-target-id (if (< i 3) 2 (+ 500 (modulo i 8)))))
+          'mineral-patches (for/list ([i (in-range 8)])
+                             (hash-set (u (+ 500 i) 'mineral-field 34.0 (+ i 36.0)) 'mineral-contents 1500))
+          'enemy-buildings (list (u 301 'hatchery 140.0 140.0 1500))
+          'enemy-units (for/list ([i (in-range n)]) (u (+ 400 i) 'zergling 60.0 (+ 37.0 (* 0.5 i))))))
+  (define step (step-live-bot-runtime! rt (hash-set obs 'frame 4480)))
+  (for/list ([a (in-list (hash-ref step 'actions))]
+             #:when (and (eq? (car a) 'harvest-mineral) (<= 10 (cadr a) 12)))
+    (cadr a)))
+
+(for ([race '(Zerg Terran Protoss)])
+  (test-case (format "~a sends two gas miners to minerals only under funded pressure" race)
+    (check-equal? (length (remove-duplicates (defense-orders race 268 12))) 2)
+    (check-equal? (defense-orders race 90 12) '())
+    (check-equal? (defense-orders race 268 0) '())))

@@ -39,6 +39,7 @@
          "infra-scaler.rkt")
 
 (provide (all-from-out "macro-types.rkt")
+         MACRO-GAS-STAFFING-BANK
          make-macro-engine-state
          reset-macro-engine-state!
          step-macro-engine!
