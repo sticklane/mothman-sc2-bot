@@ -972,6 +972,49 @@
    ;; 16. Wave 52 Lane 3: W52-P0-2 Queen Stacked Injects + Creep Protection &
    ;;     W52-P1-5 Viper Proactive <150e Consume + 11.0t High-Value Abduct
    ;; --------------------------------------------------------------------------
+   (test-case "An inject Queen on camera can save small defenders during a rush"
+     (define (rush-batches en tags #:hurt [hp 10.0] #:kind [kind 'drone] #:foes [n 14] #:distance [dist 5.0])
+       (define q (mk-unit 'queen 34.0 32.0 #:id 111 #:energy en))
+       (define h (mk-bldg 'hatchery 32.0 32.0 #:id 201))
+       (define ally (mk-unit kind 35.0 33.0 #:hp hp #:id 301))
+       (define guard (mk-unit 'zergling 34.0 33.0 #:id 401))
+       (define foes (for/list ([i (in-range n)]) (mk-unit 'zergling (+ 34.0 dist) (+ 32.0 (/ i 10.0)))))
+       (define fp (build-frame-perception 4000 (list q ally guard) (list h) foes '() #:race 'Zerg))
+       (define bud (make-default-fairplay-tactical-budget
+                    #:frame 4000 #:cam-x 34.0 #:cam-y 32.0 #:camera-fixated? #t #:max-onscreen-batches 2))
+       (define-values (bs _acted)
+         (step-squad-abilities! (make-squad-ability-state) fp
+                                (squad-view 'home-defense 'commit tags #f 34.0 32.0 3.0 #f)
+                                bud (make-order-ledger)
+                                #:owner-lookup (lambda (uid) 'home-defense)
+                                #:max-batches 2))
+       (map tactical-command-batch-ability-sym bs))
+     ;; A Queen may be on screen without being part of the selected squad.
+     (for* ([tags '((111 301 401) (401 301))] [en '(50.0 75.0)])
+       (for ([kind '(drone zergling)])
+         (check-equal? (rush-batches en tags #:kind kind) '(transfusion)))
+       (check-equal? (rush-batches en tags #:hurt 35.0) '())
+       (check-equal? (rush-batches en tags #:foes 1) '())
+       (check-equal? (rush-batches 25.0 tags) '()))
+     (check-equal? (rush-batches 50.0 '(111 301 401) #:distance 30.0) '(inject-larva)))
+
+   (test-case "A healthy Hatchery does not reserve a heal, but an injured Roach gets priority"
+     (define q (mk-unit 'queen 34.0 32.0 #:id 111 #:energy 50.0))
+     (define h (mk-bldg 'hatchery 32.0 32.0 #:id 201))
+     (define drone (mk-unit 'drone 35.0 33.0 #:id 301 #:hp 10.0))
+     (define (orders snapshot? type hp)
+       (define allies (list q drone (mk-unit 'roach 34.0 31.0 #:id 402 #:hp hp)))
+       (define enemies (for/list ([i (in-range 4)]) (mk-unit type 39.0 32.0)))
+       (define fp (and snapshot? (build-frame-perception 4000 allies (list h) enemies '() #:race 'Zerg)))
+       (for/list ([d (in-list (plan-zerg-spellcaster-micro
+                               allies enemies #:ally-buildings (list h) #:inject-queen-tags '(111)
+                               #:current-frame 4000 #:perception fp))])
+         (list (spell-directive-ability d) (spell-directive-target-tag d))))
+     (for ([snapshot? '(#t #f)])
+       (check-equal? (orders snapshot? 'zergling 145.0) '((transfusion 301)))
+       (check-equal? (orders snapshot? 'zergling 50.0) '((transfusion 402)))
+       (check-equal? (orders snapshot? 'overlord 145.0) '((inject-larva 201)))))
+
    (test-case "W52-P0-2: Queen >=50e stacks inject (<=2) on already-injected Hatchery and blocks Creep Tumor theft while nearby Hatchery <=24t is unstacked"
      ;; (a) 55e Inject Queen next to ALREADY-injected Hatchery (buff queen-spawn-larva-timer, <19 larvae, stack 1)
      ;;     must cast stacked inject-larva (NOT blocked by queen-spawn-larva-timer and NOT casting spawn-creep-tumor)!

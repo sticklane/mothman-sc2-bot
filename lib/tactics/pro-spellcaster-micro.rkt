@@ -3130,21 +3130,28 @@
            (case sym
              ;; --- QUEEN ---
              [(queen)
+              ;; Use the same injury test for picking a priority target and
+              ;; reserving energy for one just outside immediate cast range.
+              (define (needs-transfusion? [a : Any]) : Boolean
+                (and (not (= (uh-tag a) tag))
+                     (not (uh-hallucination? a))
+                     (> (queen-transfuse-priority (uh-type a)) 0.0)
+                     (>= (uh-missing-hp a)
+                         (if (memq (uh-type a) '(hydralisk hydralisk-burrowed)) 35.0 50.0))
+                     (< (uh-hp-ratio a) 0.72)
+                     (< (spell-unit-claim-count claims 'transfusion (uh-tag a) current-frame)
+                        (unit-claim-effective-cap 'transfusion 0.0 (uh-missing-hp a) #f #t))))
+              (define (attacker? [e : Any]) : Boolean
+                (and (sc2-enemy-unit-targetable? e)
+                     (not (uh-hallucination? e))
+                     (sc2-unit-can-attack-ground? (uh-type e))))
               (define transfuse-d : (Option spell-directive)
                 (and (>= en SC2-QUEEN-TRANSFUSION-ENERGY)
                      (or
                       (let-values ([(ok? tgt _w)
                                     (best-unit-target
                                      ux uy (if (>= current-frame 5376) 13.5 9.5) all-allies
-                                     (lambda ([a : Any])
-                                       (and (not (= (uh-tag a) tag))
-                                            (not (uh-hallucination? a))
-                                            (> (queen-transfuse-priority (uh-type a)) 0.0)
-                                            (>= (uh-missing-hp a)
-                                                (if (memq (uh-type a) '(hydralisk hydralisk-burrowed)) 35.0 50.0))
-                                            (< (uh-hp-ratio a) 0.72)
-                                            (< (spell-unit-claim-count claims 'transfusion (uh-tag a) current-frame)
-                                               (unit-claim-effective-cap 'transfusion 0.0 (uh-missing-hp a) #f #t))))
+                                     needs-transfusion?
                                      (lambda ([a : Any])
                                        (- (+ (queen-transfuse-priority (uh-type a))
                                              (* 30.0 (- 1.0 (uh-hp-ratio a)))
@@ -3157,16 +3164,10 @@
                                      #:caster-tag tag #:missing-hp (uh-missing-hp tgt))
                                     (spell-directive tag 'queen 'transfusion 'unit ttag
                                                      (uh-x tgt) (uh-y tgt) 'queen-transfuse)))))
-                      ;; L27-P0-3 (`z12` mineral-line last-stand): when a lone defending Queen has
-                      ;; NO high-HP ally (`queen-transfuse-priority > 0`) within 14t and >= 4 enemy
-                      ;; rushers are within 8.0t, Transfuse a critically wounded defending Zergling
-                      ;; or Drone (`< 58%` HP) rather than dying with unspent 50+ energy!
-                      (and (not (any-unit-within?
-                                 all-allies ux uy 14.0
-                                 (lambda ([a : Any])
-                                   (and (not (= (uh-tag a) tag))
-                                        (> (queen-transfuse-priority (uh-type a)) 0.0)))))
-                           (>= (count-units-within enemy-units ux uy 8.0 sc2-enemy-unit-targetable?) 4)
+                      ;; A healthy Hatchery should not prevent an emergency
+                      ;; heal on a wounded defender during a local rush.
+                      (and (>= (count-units-within enemy-units ux uy 8.0 attacker?) 4) ; physics: existing rush threshold
+                           (not (any-unit-within? all-allies ux uy 14.0 needs-transfusion?))
                            (let-values ([(ok? tgt _w)
                                          (best-unit-target
                                           ux uy 7.0 ally-units
@@ -3186,6 +3187,12 @@
                                           #:caster-tag tag #:missing-hp (uh-missing-hp tgt))
                                          (spell-directive tag 'queen 'transfusion 'unit ttag
                                                           (uh-x tgt) (uh-y tgt) 'queen-transfuse)))))))))
+              ;; Keep the Queen fighting while a local attacker can interrupt
+              ;; the walk to inject. Other Queens can still service their bases.
+              (define in-combat?
+                (if (frame-perception? fp)
+                    (fp-active-enemy-combat-within? fp ux uy 10.0) ; physics: macro Queen combat radius
+                    (any-unit-within? enemy-units ux uy 10.0 attacker?)))
               (or transfuse-d
                   ;; W52-P0-2: Unified LotV Queen Inject (uninjected >= 25e AND stacked <= 2 at >= 50e)
                   ;; + strict Creep Tumor energy protection whenever any ready Hatchery <= 24t is
@@ -3240,7 +3247,7 @@
                             (min 168 (max 48 (+ (exact-ceiling (/ d 0.14)) 32))))]) ; physics: 0.14t/f creep Queen speed + 32f cast margin, clamped [48f, 168f]
                     (or
                      ;; 2a. Priority Uninjected Ready Hatchery (`>= 25.0e`, `<= 24.0t`, `< 19` larvae)
-                     (and (not already-injecting?)
+                     (and (not in-combat?) (not already-injecting?)
                           (>= en 25.0) ; sc2-constant: 25.0e Inject Larva cost
                           (let-values ([(ok? th _w)
                                         (best-unit-target
@@ -3260,7 +3267,7 @@
                                         (spell-directive tag 'queen 'inject-larva 'unit btag
                                                          (uh-x th) (uh-y th) 'queen-inject-larva))))))
                      ;; 2b. LotV Stacked Inject (`<= 2` stacks) when Queen has `>= 50.0e` and Hatchery has `< 19` larvae
-                     (and (not already-injecting?)
+                     (and (not in-combat?) (not already-injecting?)
                           pinned-inject-queen?
                           (>= en 50.0) ; sc2-constant: >=50.0e allows LotV stacked inject without starving Transfuse/next cycle
                           (let-values ([(ok? th _w)
@@ -3292,7 +3299,7 @@
                                 (>= en 75.0)] ; sc2-constant: roaming Queen <=24t from unstacked Hatchery keeps >=50.0e
                                [else
                                 (>= en (->float SC2-QUEEN-TUMOR-ENERGY))])])
-                       (and (not already-injecting?)
+                       (and (not in-combat?) (not already-injecting?)
                             creep-ok?
                             (not (any-unit-within? all-enemies ux uy 14.0 sc2-enemy-unit-targetable?))
                             (let* ([dx (- enemy-base-x ux)]

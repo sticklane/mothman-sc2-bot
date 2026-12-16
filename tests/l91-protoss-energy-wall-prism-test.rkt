@@ -79,6 +79,31 @@
               (and (set-member? (zerg-queen-ability-decision-transfuse-hold-queen-tags dec-transfuse) 201)
                    (null? (zerg-queen-ability-decision-inject-pairs dec-transfuse))))
 
+  ;; The live engine passes enemies through the frame snapshot only.
+  (define (nearby type)
+    (for/list ([i (in-range 14)])
+      (hasheq 'id (+ 501 i) 'type type 'x 39.0 'y (+ 32.0 (* 0.1 i)))))
+  (define (queen-orders foes [first q1-55e] [home h1])
+    (define far (hash-set h2 'buffs '()))
+    (plan-zerg-queen-macro-abilities
+     #:queens (list first q2) #:hatcheries (list home far)
+     #:loop 6000 #:active-tumor-count 2
+     #:perception (build-frame-perception 6000 (list q1-55e q2) (list home far) foes '() #:race 'Zerg)))
+  (define breach (queen-orders (nearby 'zergling)))
+  (check-eq "queen-in-combat-leaves-other-base-injecting"
+            (zerg-queen-ability-decision-inject-pairs breach) '((202 . 102)))
+  (check-eq "defender-is-not-reassigned-to-guard"
+            (zerg-queen-ability-decision-guard-pairs (queen-orders (nearby 'zergling) q1)) '())
+  (check-eq "combat-also-blocks-stacking-with-normalized-queen"
+            (zerg-queen-ability-decision-inject-pairs
+             (queen-orders (nearby 'zergling) (macro-queen-info 201 34.0 32.0 55.0 #f #f)
+                           (hash-set h1 'buffs '(inject-larva))))
+            '((202 . 102)))
+  (for ([foes (in-list (list '() (nearby 'overlord)))])
+    (check-eq "both-queens-inject-after-threat-clears-or-only-scouts-remain"
+              (sort (zerg-queen-ability-decision-inject-pairs (queen-orders foes)) < #:key car)
+              '((201 . 101) (202 . 102))))
+
   ;; Negative Guard: Minor scratch (< 35 missing HP) does NOT hold Queen off Inject Larva!
   (define scratched-roach
     (hasheq 'id 302 'type 'roach 'x 36.0 'y 33.0 'hp 125.0 'max-hp 145.0))

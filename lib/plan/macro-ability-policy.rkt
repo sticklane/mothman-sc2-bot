@@ -2776,8 +2776,18 @@
          #:total-larva-count [total-larva-count #f]
          #:hatch-inject-stacks [hatch-inject-stacks #f]
          #:live-game? [live-game? #t])
+  ;; The live engine supplies its frame snapshot without a separate enemy list.
+  ;; Apply the same local combat lock to both Queen representations.
   (define q-infos
-    (filter-map (lambda (q) (normalize-queen-info q enemy-units live-game?)) queens))
+    (for/list ([q (in-list queens)]
+               #:do [(define info (normalize-queen-info q (if (frame-perception? fp) '() enemy-units) live-game?))]
+               #:when info)
+      (if (and (frame-perception? fp)
+               (not (macro-queen-info-close-combat? info))
+               (fp-active-enemy-combat-within? fp (macro-queen-info-x info) (macro-queen-info-y info)
+                                               10.0)) ; physics: same combat radius as the list input
+          (struct-copy macro-queen-info info [close-combat? #t])
+          info)))
   (define h-infos
     (filter-map normalize-hatchery-info hatcheries))
   (cond
@@ -3024,6 +3034,7 @@
            (if (and (not (set-member? used-qids qid))
                     (not (equal? qid bootstrap-creep-qid))
                     (not (set-member? transfuse-hold-set qid))
+                    (not (macro-queen-info-close-combat? q))
                     (or (set-member? pinned-qids qid)
                         (<= (length q-infos) ready-hatch-cnt))
                     (< (macro-queen-info-energy q)

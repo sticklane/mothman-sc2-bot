@@ -3366,6 +3366,8 @@
          (define-values (qx qy) (uh-xy qu cam-x cam-y))
          (if (and (point-in-budget-viewport? budget qx qy)
                   (or (not (memv qid inject-queen-tags))
+                      ;; A small defender cannot meet the usual 50 HP injury threshold.
+                      (fp-active-enemy-combat-within? fp qx qy 10.0) ; physics: Queen combat radius
                       (for/or ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) qx qy 10.0))]) ; physics: 7.0t Transfuse + 3.0t step
                         (define au (fp-entry-unit ae))
                         (and (hash? au)
