@@ -3068,6 +3068,29 @@
   (check-false (confirmed-natural-door ready (hash-set wall 'slot-3 '(83.5 . 57.5))))
   (check-false (confirmed-natural-door
                 (perceive (cons (mk-bldg 7 'pylon 91.0 61.0) closed) 92.0 60.5) wall))
+  ;; The same observations can recur after an intervening reassignment.
+  ;; Reusing the first view here used to crash on the third step.
+  (define state (make-tactics-engine-state))
+  (define reg (tactics-engine-state-registry state))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((124.5 . 48.5) (95.5 . 51.5))
+     #:primary-objective-xy '(124.5 . 159.5)))
+  (define (step frame door)
+    (define fp
+      (build-frame-perception frame (list (mk-unit 6 'zealot 90.5 60.5)) closed '() '()
+                              #:supply-used 23 #:supply-cap 31 #:race 'Protoss))
+    (define out (step-tactics-engine! state fp #f intent #:natural-wall door))
+    (define owners
+      (for/list ([view (in-list (tactics-step-result-squad-views out))]
+                 #:when (member 6 (squad-view-unit-tags view)))
+        (squad-view-id view)))
+    (check-equal? owners (list (squad-registry-owner-of reg 6)))
+    (car owners))
+  (check-not-eq? (step 2700 #f) 'home-defense)
+  (check-eq? (step 2704 wall) 'home-defense)
+  (check-eq? (step 2708 #f) 'home-defense)
+  (check-eq? (step 2712 wall) 'home-defense)
   (define (guard fp)
     (define intent (make-default-macro-tactical-intent
                     #:defend-bases-xy '((124.5 . 48.5) (95.5 . 51.5))

@@ -412,6 +412,9 @@
        (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq))
                  'harass-worker-priority-sids '()))
      (define prior-raids (worker-raids))
+     (define (door-guard)
+       (hash-ref (squad-registry-visited-sweep-pads reg) 'choke-door-tag #f))
+     (define prior-guard (door-guard))
      (define hit-reg-memo
        (findf (lambda (rec)
                 (and (vector? rec)
@@ -433,26 +436,11 @@
              (values (vector-ref hit-reg-memo 7)
                      (vector-ref hit-reg-memo 8)
                      (vector-ref hit-reg-memo 9)))
-           (let-values ([(svs nd? hb?)
-                         (step-squad-registry! reg fp owm intent
-                                               #:ally-upgrades ally-upgrades
-                                               #:chokes chokes
-                                               #:confirmed-door door
-                                               #:goal-directive eff-goal-dir)])
-             (if (not hb?)
-                 (let* ([fresh-rec (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir door)]
-                        ;; A memo contains squad views but does not restore
-                        ;; the mutable priority map. Drop the other view when
-                        ;; entering or leaving a worker raid.
-                        [compatible (if (equal? prior-raids (worker-raids)) cached-reg-recs '())]
-                        [kept (for/list ([r (in-list compatible)]
-                                         #:when (and (vector? r)
-                                                     (<= 0 (- frame (vector-ref r 0)) 32))) ; governor-param: <=32f recent exact-state LRU window
-                                r)])
-                   (hash-set! engine-registry-step-cache-ht st
-                              (cons fresh-rec (if (pair? kept) (list (car kept)) '())))) ; governor-param: 2-slot exact-state registry LRU
-                 (hash-remove! engine-registry-step-cache-ht st))
-             (values svs nd? hb?))))
+           (step-squad-registry! reg fp owm intent
+                                 #:ally-upgrades ally-upgrades
+                                 #:chokes chokes
+                                 #:confirmed-door door
+                                 #:goal-directive eff-goal-dir)))
      (define cur-mem-sig
        (for/list ([sv (in-list squad-views)])
          (cons (squad-view-id sv) (squad-view-unit-tags sv))))
@@ -462,6 +450,25 @@
             (equal? cur-mem-sig (vector-ref prev-cache 0))))
      (unless mem-unchanged?
        (assert-squads-pairwise-disjoint! reg squad-views))
+     (unless hit-reg-memo
+       ;; Cached views do not restore the live registry. Keep the second
+       ;; slot only while both views share membership and tactical roles.
+       (cond
+         [home-breach? (hash-remove! engine-registry-step-cache-ht st)]
+         [else
+          (define fresh
+            (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig
+                    squad-views needs-det? home-breach? eff-goal-dir door))
+          (define prior
+            (and mem-unchanged?
+                 (equal? prior-raids (worker-raids))
+                 (equal? prior-guard (door-guard))
+                 (findf (lambda (rec)
+                          (and (vector? rec)
+                               (<= 0 (- frame (vector-ref rec 0)) 32))) ; governor-param: same reuse window as lookup
+                        cached-reg-recs)))
+          (hash-set! engine-registry-step-cache-ht st
+                     (if prior (list fresh prior) (list fresh)))]))
      (define cam-reqs
        (compute-squad-camera-requests fp squad-views home-breach? effects))
      (define batches
