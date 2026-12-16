@@ -320,6 +320,26 @@
      (define hidden (after-loss 'scv 8 4.0 #:visible? #f))
      (check-equal? (moved hidden) '())
      (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
+   (test-case "A casualty under static air cover does not send every healthy worker away"
+     (define (orders worker tower x #:damage [damage 0] #:progress [bp 1.0] #:powered? [powered? #t]
+                     #:distance [distance -4.0] #:enemy [enemy 'oracle])
+       (define state (make-hasheq))
+       (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 40.0 9800)))
+       (moved (breach #:worker worker #:enemy enemy #:count 2 #:distance distance
+                      #:damage damage #:hit? (positive? damage) #:frame 9800 #:scratch state
+                      #:defenses (list (hash 'id 600 'type tower 'x x 'y 40.0
+                                             'build-progress bp 'powered? powered?)))))
+     (for ([worker '(drone probe scv)] [tower '(spore-crawler photon-cannon missile-turret)])
+       (check-equal? (orders worker tower 33.0) '())
+       (check-equal? (orders worker tower 33.0 #:damage 22) '(100))
+       (check-not-false (memv 100 (orders worker tower 33.0 #:progress 0.7)))
+       ;; Worker is under the tower, aircraft is beyond its range.
+       (check-not-false (memv 100 (orders worker tower 42.0)))
+       ;; Tower can shoot the aircraft but the workers are outside its range.
+       (check-not-false (memv 100 (orders worker tower 24.0))))
+     (check-not-false (memv 100 (orders 'probe 'photon-cannon 33.0 #:powered? #f)))
+     (check-not-false (memv 100 (orders 'drone 'spore-crawler-uprooted 33.0)))
+     (check-equal? (orders 'drone 'spore-crawler 33.0 #:enemy 'banshee) '()))
    (test-case "At the last mineral line rotate only workers in reach of lethal air fire"
      (define (after-loss worker enemy n distance #:loss? [loss? #t] #:cd [cd 0.0] #:energy [energy 50]
                          #:illusion? [illusion? #f] #:visible? [visible? #t])
@@ -355,17 +375,20 @@
      (check-equal? (moved hidden) '())
      (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
    (test-case "The wire moves exposed miners after a death and releases them once safe"
-     (for* ([air? '(#f #t)]
+     (for* ([attack '(marine oracle covered-oracle)]
             [(race worker hall hp shield)
              (in-parallel '(Zerg Protoss Terran) '(drone probe scv)
                           '(hatchery nexus command-center) '(40 20 45) '(0 20 0))])
+       (define air? (not (eq? attack 'marine)))
+       (define covered? (eq? attack 'covered-oracle))
+       (define tower (case race [(Zerg) 'spore-crawler] [(Protoss) 'photon-cannon] [else 'missile-turret]))
        (define rt (make-live-bot-runtime #:race race))
        (define miners
          (for/list ([i (in-range 13)])
            (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 36.0 (* i 0.7))
                  'hp hp 'max-hp hp 'shield shield 'max-shield shield 'order-ability-id 3666)))
        (define pack
-         (for/list ([i (in-range (cond [(not air?) 8] [(eq? race 'Terran) 2] [else 1]))])
+         (for/list ([i (in-range (cond [(not air?) 8] [(or covered? (eq? race 'Terran)) 2] [else 1]))])
            (hash 'id (+ 300 i) 'type (if air? 'oracle 'marine) 'flying? air?
                  'x (+ 39.5 (quotient i 4)) 'y (+ 36.0 (modulo i 4))
                  'hp 45 'max-hp 45 'energy 50)))
@@ -376,7 +399,11 @@
                  'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
                  'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
                  'supply-used (if (< f 9800) 13 12) 'supply-cap 23
-                 'ally-buildings (list (hash 'id 200 'type hall 'x 40.0 'y 40.0 'build-progress 1.0))
+                 'ally-buildings
+                 (cons (hash 'id 200 'type hall 'x 40.0 'y 40.0 'build-progress 1.0)
+                       (if covered?
+                           (list (hash 'id 201 'type tower 'x 37.0 'y 36.0 'build-progress 1.0))
+                           '()))
                  'mineral-patches (for/list ([i (in-range 8)])
                                     (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
                                           'minerals 1500 'mineral-contents 1500))
@@ -387,12 +414,15 @@
          (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
                #:when (= 16 (fairplay-unit-cmd-ability-id cmd)))
            (define tags (fairplay-unit-cmd-unit-tags cmd))
+           (when covered?
+             (for ([id (in-list tags)])
+               (check-false (<= 101 id 112) "Healthy miners stay under cover")))
            (check-false (memv 112 tags) "Keep the far miner at work")
            (when (memv 102 tags)
              (check-true (<= 9800 f 9820))
              (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))
              (set! sent? #t))))
-       (check-true sent? (format "~a needs a wire move after the first death" race))
+       (check-equal? sent? (not covered?) (format "~a response to ~a after the first death" race attack))
        (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht)))))
    (test-case "Rotate a miner under ranged fire even when the expansion has defenders"
      (define army

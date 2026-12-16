@@ -1078,6 +1078,17 @@
        (cond
          [(or (negative? remaining) (not spec) (not (positive? (sc2-weapon-spec-period spec)))
               (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0.0]
+         ;; A single-target weapon cannot focus every full-health miner.
+         ;; Keep healthy miners under a tower firing on the raider.
+         ;; Injured miners, siege attacks and splash still trigger escape.
+         [(and (raid-air-sym? sym) (not (long-range-air-raid-sym? sym))
+               (zero? (hash-ref stats 'splash-radius))
+               (>= (rec-total-hp-sh w) (rec-max-hp-sh w))
+               (not (unanswered-aircraft? step-fp e (hash-ref e 'x) (hash-ref e 'y)
+                                          (unit-collision-radius sym)
+                                          #:cover-worker w
+                                          #:detected-at? point-covered-by-ally-detection?)))
+          0.0]
          [else
           (define shots (add1 (floor (/ remaining (sc2-weapon-spec-period spec)))))
           (* shots

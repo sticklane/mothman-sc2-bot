@@ -6,9 +6,22 @@
 
 (provide unanswered-aircraft? air-raid-shelter)
 
+(define (active-air-tower? e)
+  (define s (fp-entry-sym e))
+  (define u (fp-entry-unit e))
+  (and (memq s '(missile-turret photon-cannon spore-crawler))
+       (not (fp-entry-hallucination? e))
+       (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+       (not (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'spore-crawler-uprooted))
+       (or (not (eq? s 'photon-cannon))
+           (hash-ref u 'powered? (hash-ref u 'is-powered #t)))))
+
 ;; Measure return fire at the attacker. A Bunker needs a passenger
-;; with an air weapon before it can cover anyone.
-(define (unanswered-aircraft? fp e x y er #:detected-at? [detected-at? (lambda (x y) #f)])
+;; with an air weapon before it can cover anyone. If a worker needs
+;; sustained cover, require a static defense covering both positions.
+(define (unanswered-aircraft? fp e x y er
+                              #:cover-worker [worker #f]
+                              #:detected-at? [detected-at? (lambda (x y) #f)])
   (define cloak (hash-ref e 'cloak (hash-ref e 'cloak-state #f)))
   (or (memq cloak '(1 cloaked)) ; sc2-constant: Cloaked, unlike CloakedDetected
       (hash-ref e 'is-shimmer? #f)
@@ -23,15 +36,23 @@
           (define ds (fp-entry-sym d))
           (define u (fp-entry-unit d))
           (and (sc2-unit-can-attack-air? ds)
-               (not (fp-entry-hallucination? d))
-               (or (not (eq? ds 'bunker))
-                   (for/or ([p (in-list (hash-ref u 'passengers '()))])
-                     (and (hash? p) (sc2-unit-can-attack-air? (hash-ref p 'type #f)))))
-               (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-               (or (not (eq? ds 'photon-cannon))
-                   (hash-ref u 'powered? (hash-ref u 'is-powered #t)))
-               (<= d2 (sqr (+ er (unit-collision-radius ds)
-                              (hash-ref (sc2-unit-combat-stats ds) 'air-range))))))))))
+               (cond
+                 [(memq ds '(missile-turret photon-cannon spore-crawler))
+                  (active-air-tower? d)]
+                 [else
+                  (and (not worker)
+                       (not (fp-entry-hallucination? d))
+                       (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                       (or (not (eq? ds 'bunker))
+                           (for/or ([p (in-list (hash-ref u 'passengers '()))])
+                             (and (hash? p) (sc2-unit-can-attack-air? (hash-ref p 'type #f))))))])
+               (let ([reach (+ (unit-collision-radius ds)
+                               (hash-ref (sc2-unit-combat-stats ds) 'air-range))])
+                 (and (<= d2 (sqr (+ er reach)))
+                      (or (not worker)
+                          (<= (+ (sqr (- (fp-entry-x d) (hash-ref worker 'x)))
+                                 (sqr (- (fp-entry-y d) (hash-ref worker 'y))))
+                              (sqr reach)))))))))))
 
 ;; In an air chase an undefended expansion can leave the entire line in
 ;; the open. Look for a short exit behind a detector with enough reach
@@ -48,12 +69,7 @@
           (frame-perception-ally-all-grid fp) sx sy SC2-BASE-RESOURCE-RADIUS
           (lambda (e _d2)
             (define s (fp-entry-sym e))
-            (define b (fp-entry-unit e))
-            (when (and (memq s '(missile-turret photon-cannon spore-crawler))
-                       (not (fp-entry-hallucination? e))
-                       (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                       (or (not (eq? s 'photon-cannon))
-                           (hash-ref b 'powered? (hash-ref b 'is-powered #t)))
+            (when (and (active-air-tower? e)
                        (> (hash-ref (sc2-unit-combat-stats s) 'air-range) longest))
               (define tx (fp-entry-x e))
               (define ty (fp-entry-y e))
