@@ -2829,7 +2829,7 @@
   (define lings-q
     (cons (mk-unit 53099 'queen 34.5 36.5 #:z 12.0 #:energy 25.0)
           (for/list ([i (in-range 10)]) (mk-unit (+ 53101 i) 'zergling 34.0 (+ 34.0 (* 0.35 i)) #:z 12.0))))
-  ;; 3a. 4 Reapers below cliff at z=8.0 (within Queen's 13t check): melee squad holds <=9.0t from TH/minerals (0 attack!)
+  ;; Below the cliff, the Queen covers the mineral line while the Zerglings hold.
   (define reapers-low
     (for/list ([i (in-range 4)]) (mk-unit (+ 53901 i) 'reaper 28.0 (+ 41.0 (* 0.5 i)) #:z 8.0)))
   (define fp-cr1 (build-frame-perception 1600 (append drones-6 lings-q) hatch-hi reapers-low '() #:race 'Zerg))
@@ -2838,9 +2838,13 @@
                    #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0))
   (define res-cr1 (step-tactics-engine! eng-cr fp-cr1 #f #f bud-cr1 #f))
   (define bs-cr1 (tactics-step-result-command-batches res-cr1))
-  (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-cr1))
-  (define mv-cr1 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-cr1))
+  (define cliff-attacks
+    (filter (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-cr1))
+  (check-equal? (map tactical-command-batch-unit-tags cliff-attacks) '((53099)))
+  (define mv-cr1 (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                         (memv 53101 (tactical-command-batch-unit-tags b)))) bs-cr1))
   (check-not-false mv-cr1)
+  (check-equal? (sort (tactical-command-batch-unit-tags mv-cr1) <) (range 53101 53111))
   (check-true (<= (sqrt (+ (sqr (- (tactical-command-batch-target-x mv-cr1) 33.0))
                            (sqr (- (tactical-command-batch-target-y mv-cr1) 33.0))))
                   9.0))
@@ -2852,7 +2856,8 @@
   (define res-cr2 (step-tactics-engine! eng-cr fp-cr2 #f #f (struct-copy fairplay-tactical-budget bud-cr1 [frame 1620]) #f))
   (define bs-cr2 (tactics-step-result-command-batches res-cr2))
   (define atk-cr2
-    (findf (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))) bs-cr2))
+    (findf (lambda (b) (and (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))
+                            (memv 53101 (tactical-command-batch-unit-tags b)))) bs-cr2))
   (check-not-false atk-cr2 "Zerglings engage Reaper inside <=6.5t same-elevation mineral line")
   (when (eq? (tactical-command-batch-kind atk-cr2) 'batch-attack-unit)
     (check-equal? (tactical-command-batch-target-tag atk-cr2) 53910)))
