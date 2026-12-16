@@ -2068,6 +2068,47 @@ def compute_step_p95_ms(step_ms_samples: list[float]) -> float:
     return round(vals[max(0, idx)], 2)
 
 
+def runby_result(scen: SkirmishSpec, state: dict[str, Any]) -> dict[str, Any]:
+    """Use the same worker and trade thresholds at the checkpoint and finish."""
+    kills = max(0, state["p2_w_start_cnt"] - state["p2_w_alive_cnt"])
+    lost = round(max(0.0, state["p1_start_val"] - state["p1_rem_val"]), 1)
+    combat = round(max(0.0, state["p2_start_val"] - state["p2_rem_val"] - 50.0 * kills), 1)
+    score = round(kills * 100.0 - 0.5 * lost + 0.5 * combat, 1)
+    return {
+        "enemy_workers_killed": kills,
+        "our_units_lost_val": lost,
+        "enemy_combat_killed_val": combat,
+        "runby_score": score,
+        "passed": kills >= scen.pass_workers_killed_min and score > 0.0,
+    }
+
+
+def runby_stop(scen: SkirmishSpec, state: dict[str, Any], raiders: list[Any],
+               elapsed: int, quiet: int) -> tuple[str | None, int]:
+    """Allow travel and redeployment until the raid budget expires."""
+    if state["p2_w_alive_cnt"] == 0 and state["p2_w_start_cnt"] > 0:
+        return "runby_workers_wiped", 1
+    warp = (elapsed < 448 and any(u.unit_type in (81, 136) for u in raiders)
+            and any(u.unit_type == 133 for u in raiders))
+    nydus = elapsed < 560 and any(
+        u.unit_type == 142 or (u.unit_type == 95 and getattr(u, "passengers", ()))
+        for u in raiders
+    )
+    if not (warp or nydus) and (not raiders or state["p1_combat_alive_cnt"] == 0):
+        return "runby_raiders_spent", 0
+    if elapsed >= scen.max_loops:
+        return "runby_complete", 0
+    # Record what the previous no-damage rule would have scored once per raid.
+    if (not (warp or nydus) and "runby_first_lull" not in state
+            and min(elapsed, quiet) >= STALEMATE_NO_DAMAGE_LOOPS):
+        state["runby_first_lull"] = {
+            "elapsed_frames": elapsed,
+            "our_surviving_val": round(state["p1_rem_val"], 1),
+            **runby_result(scen, state),
+        }
+    return None, 0
+
+
 def format_stream_jsonl_record(
     rec: dict[str, Any],
     rev_meta: dict[str, str] | None = None,
@@ -2138,8 +2179,9 @@ def format_stream_jsonl_record(
         payload["non_combat_score"] = rec["non_combat_score"]
     if "net_econ_score" in rec:
         payload["net_econ_score"] = rec["net_econ_score"]
-    if "runby_score" in rec:
-        payload["runby_score"] = rec["runby_score"]
+    for key in ("runby_score", "enemy_workers_killed", "runby_first_lull", "runby_workers_after_lull"):
+        if key in rec:
+            payload[key] = rec[key]
     return payload
 
 
@@ -5578,29 +5620,27 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             p2_mins_gath = round(max(0.0, float(dstate["p2_econ_cur_minerals"]) - float(dstate["p2_econ_start_minerals"])), 1)
                             expected_p2_mins = 0.95 * (fight_loops / 22.4) * min(max(1, en_w_start), 16)
                             enemy_minerals_denied = round(max(0.0, expected_p2_mins - p2_mins_gath), 1)
-                            our_units_lost_val = round(p1_lost, 1)
-                            enemy_combat_killed_val = round(max(0.0, p2_lost - 50.0 * enemy_workers_killed), 1)
-                            runby_score = round(
-                                enemy_workers_killed * 100.0
-                                - 0.5 * our_units_lost_val
-                                + 0.5 * enemy_combat_killed_val,
-                                1,
-                            )
-                            passed_runby = (enemy_workers_killed >= scen.pass_workers_killed_min) and (runby_score > 0.0)
+                            result = runby_result(scen, dstate)
+                            passed_runby = result["passed"]
+                            runby_score = result["runby_score"]
                             winner = p1_tag if passed_runby else p2_tag
                             win_type = "runby_pass" if passed_runby else "runby_fail"
                             econ_extra = {
                                 "enemy_minerals_gathered": p2_mins_gath,
                                 "enemy_minerals_denied": enemy_minerals_denied,
-                                "our_units_lost_val": our_units_lost_val,
-                                "enemy_combat_killed_val": enemy_combat_killed_val,
+                                "our_units_lost_val": result["our_units_lost_val"],
+                                "enemy_combat_killed_val": result["enemy_combat_killed_val"],
                                 "runby_score": runby_score,
                                 "pass_workers_killed_min": scen.pass_workers_killed_min,
                             }
+                            if "runby_first_lull" in dstate:
+                                first = dstate["runby_first_lull"]
+                                econ_extra["runby_first_lull"] = first
+                                econ_extra["runby_workers_after_lull"] = enemy_workers_killed - first["enemy_workers_killed"]
                             econ_ctx = (
                                 f" | RUNBY wkills={enemy_workers_killed}/{scen.pass_workers_killed_min} "
                                 f"score={runby_score:.1f} denied={enemy_minerals_denied:.0f}M "
-                                f"lost={our_units_lost_val:.0f} ckill={enemy_combat_killed_val:.0f}"
+                                f"lost={result['our_units_lost_val']:.0f} ckill={result['enemy_combat_killed_val']:.0f}"
                             )
                         elif scen.scoring_mode == "non-combat":
                             nc_pass, nc_score, nc_metrics, nc_ctx = evaluate_non_combat_objective(
@@ -7011,6 +7051,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_det_start_cnt"] = 0
                                         dstate["p2_det_alive_cnt"] = 0
                                         dstate["p2_w_start_cnt"] = 0
+                                        dstate.pop("runby_first_lull", None)
                                         dstate["p2_w_alive_cnt"] = 0
                                         dstate["p2_own_units"] = None
                                         dstate["p2_own_units_loop"] = -1
@@ -7532,28 +7573,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "mineral_defense_complete"
                                             elif scen.scoring_mode == "worker-runby":
-                                                has_live_warp_prism_prod = bool(
-                                                    any(u.unit_type in (81, 136) for u in p1u)
-                                                    and any(u.unit_type == 133 for u in p1u)
+                                                end_reason, ko_side = runby_stop(
+                                                    scen, dstate, p1u, fight_elapsed, no_dmg_elapsed
                                                 )
-                                                has_live_nydus_raid = bool(
-                                                    any(u.unit_type == 95 and len(getattr(u, "passengers", ())) > 0 for u in p1u)
-                                                    or any(u.unit_type == 142 for u in p1u)
-                                                )
-                                                if dstate["p2_w_alive_cnt"] == 0 and dstate["p2_w_start_cnt"] > 0:
-                                                    end_reason, ko_side = "runby_workers_wiped", 1
-                                                elif (not p1u or dstate["p1_combat_alive_cnt"] == 0) and not (
-                                                    (has_live_warp_prism_prod and fight_elapsed < 448)
-                                                    or (has_live_nydus_raid and fight_elapsed < 560)
-                                                ):
-                                                    end_reason = "runby_raiders_spent"
-                                                elif fight_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and no_dmg_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and not (
-                                                    (has_live_warp_prism_prod and fight_elapsed < 448)
-                                                    or (has_live_nydus_raid and fight_elapsed < 560)
-                                                ):
-                                                    end_reason = "no_damage_stalemate"
-                                                elif fight_elapsed >= scen.max_loops:
-                                                    end_reason = "runby_complete"
                                             elif scen.scoring_mode == "non-combat":
                                                 nc_t = dstate.get("nc") or {}
                                                 nc_tp = scen.non_combat_params or {}

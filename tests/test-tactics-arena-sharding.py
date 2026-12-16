@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +30,57 @@ def _load_arena_module():
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+class TestRunbyWindow(unittest.TestCase):
+    def setUp(self):
+        self.arena = _load_arena_module()
+        self.scen = SimpleNamespace(max_loops=960, pass_workers_killed_min=3)
+        self.state = dict(p2_w_start_cnt=16, p2_w_alive_cnt=16, p1_combat_alive_cnt=2,
+                          p1_start_val=500, p1_rem_val=500, p2_start_val=1100, p2_rem_val=800)
+        self.units = [SimpleNamespace(unit_type=689)]
+
+    def stop(self, elapsed, quiet):
+        return self.arena.runby_stop(self.scen, self.state, self.units, elapsed, quiet)
+
+    def test_redeploy_then_kill_workers(self):
+        self.assertEqual(self.stop(312, 164), (None, 0))
+        self.assertNotIn("runby_first_lull", self.state)
+        self.assertEqual(self.stop(316, 168), (None, 0))
+        first = self.state["runby_first_lull"]
+        self.assertEqual(first["elapsed_frames"], 316)
+        self.assertEqual(first["runby_score"], 150)
+        self.assertFalse(first["passed"])
+        self.state.update(p2_w_alive_cnt=13, p2_rem_val=650, p1_rem_val=250)
+        self.assertEqual(self.stop(800, 200), (None, 0))
+        self.assertIs(self.state["runby_first_lull"], first)
+        self.assertEqual(self.stop(960, 360), ("runby_complete", 0))
+        result = self.arena.runby_result(self.scen, self.state)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["runby_score"], 325)
+        row = self.arena.format_stream_jsonl_record(dict(
+            result, runby_first_lull=first, runby_workers_after_lull=3))
+        self.assertFalse(row["runby_first_lull"]["passed"])
+        self.assertEqual(row["runby_workers_after_lull"], 3)
+        self.assertEqual(row["enemy_workers_killed"], 3)
+
+    def test_late_losses_can_reverse_a_pass(self):
+        self.state.update(p2_w_alive_cnt=13, p2_rem_val=950, p1_start_val=600, p1_rem_val=600)
+        self.assertEqual(self.stop(300, 180), (None, 0))
+        self.assertTrue(self.state["runby_first_lull"]["passed"])
+        self.state.update(p1_combat_alive_cnt=0, p1_rem_val=0)
+        self.assertEqual(self.stop(320, 0), ("runby_raiders_spent", 0))
+        self.assertFalse(self.arena.runby_result(self.scen, self.state)["passed"])
+
+    def test_terminal_states_and_reinforcement_grace(self):
+        self.state.update(p1_combat_alive_cnt=0)
+        for types, limit in [([81, 133], 448), ([142], 560), ([95], 560)]:
+            self.units = [SimpleNamespace(unit_type=t, passengers=[1]) for t in types]
+            self.assertEqual(self.stop(limit - 1, 200), (None, 0))
+            self.assertEqual(self.stop(limit, 200), ("runby_raiders_spent", 0))
+        self.state.update(p2_w_alive_cnt=0)
+        self.assertEqual(self.stop(960, 200), ("runby_workers_wiped", 1))
+        self.assertNotIn("runby_first_lull", self.state)
 
 
 class TestTacticsArenaShardingAndStreaming(unittest.TestCase):

@@ -218,7 +218,12 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 305)
+        self.assertEqual(len(specs), 307)
+        for sid in ("sc2-def-rd30-zvt-queen-ling-reaper-defense",
+                    "sc2-def-rd31-zvt-queen-speedling-reaper-defense"):
+            defense = next(s for s in specs if s.id == sid)
+            self.assertEqual(defense.scoring_mode, "mineral-defense")
+            self.assertFalse(defense.fast_core)
         self.assertEqual(sum(1 for s in specs if s.fast_core), 115)
 
         raid = next(s for s in specs if s.id == "sc2-det-tvz-scan-burrowed-lurkers")
