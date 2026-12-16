@@ -84,6 +84,30 @@ class SituationTests(unittest.TestCase):
         self.assertEqual([r["nearby_worker_losses"] for r in rows],
                          [[1000], [1001], [], [], []])
 
+    def test_prism_switch_counts_each_interrupted_unit_and_excludes_combat(self):
+        self.game["born"] = [
+            [1004, 1, "WarpPrism", None, None, 33],
+            [2004, 2, "WarpPrism", None, None, 34],
+            [3004, 1, "WarpPrism", 12, 15, 35],
+        ]
+        self.game["kills"].append([1005, 1, "Zealot", 82, 40, "Marine", False])
+        self.game["warp_ins"] = [
+            [1000, 1, "Zealot", 80, 40, None, 1005, 10],
+            [1000, 1, "Zealot", 81, 40, None, 1005, 11],
+            [1000, 1, "Zealot", 82, 40, None, 1005, 12],
+            [1000, 1, "Zealot", 83, 40, None, 1006, 13],
+            [900, 1, "Zealot", 84, 40, 981, 1005, 14],
+            [2000, 1, "Zealot", 85, 40, None, 2005, 15],
+            [3000, 1, "Zealot", 86, 40, None, 3005, 16],
+            [3100, 1, "Zealot", 87, 40, None, None, 17],
+        ]
+        rows = list(warp_arrivals(self.game, 1))
+        self.assertEqual([r["prism_switch_loop"] for r in rows], [1004, 1004] + [None] * 6)
+        review = dict(fixture=["us", "them", "map", 1], arm="Candidate", result="Win", arrivals=rows)
+        self.assertIn("2 (first at 0:44)", warp_table([review]))
+        del rows[0]["prism_switch_loop"]
+        self.assertIn("Not scored", warp_table([review]))
+
     def test_expansion_warps_require_the_original_main_and_a_full_window(self):
         self.game["buildings"][0][6] = 5000
         self.game["buildings"].append([2500, 1, "Nexus", 20, 55, 3000, None, 3])

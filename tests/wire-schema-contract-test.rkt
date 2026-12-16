@@ -10,6 +10,8 @@
          racket/math
          racket/port
          racket/set
+         (only-in "../lib/perception/frame-perception.rkt"
+                  build-frame-perception fp-ally-in-prog-count fp-ally-count)
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-placement.rkt"
          "../lib/sc2-protobuf-ws.rkt"
@@ -247,6 +249,9 @@
      (enc-raw-unit #:tag 3002 #:unit-type 84 #:x 32.5 #:y 37.5 #:radius 0.375
                    #:hp 20.0 #:hp-max 20.0 #:sh 20.0 #:sh-max 20.0
                    #:buffs '(274))
+     ;; Reinforcement still warping into the power field
+     (enc-raw-unit #:tag 3004 #:unit-type 73 #:x 39.0 #:y 35.0 #:build-progress 0.05
+                   #:hp 5.0 #:hp-max 100.0 #:sh 2.5 #:sh-max 50.0)
      ;; Ally Stalker with 18.0f weapon cooldown
      (enc-raw-unit #:tag 3003 #:unit-type 74 #:x 42.0 #:y 36.0 #:radius 0.625
                    #:hp 80.0 #:hp-max 80.0 #:sh 80.0 #:sh-max 80.0
@@ -376,6 +381,12 @@
       target-x target-y tx ty progress))
   (define nex-ord0 (first (hash-ref nex 'orders)))
   (define aunits (hash-ref h 'ally-units))
+  (define incoming (findf (lambda (u) (= (hash-ref u 'id) 3004)) aunits))
+  (assert-approx! "warp-in-progress" (hash-ref incoming 'build-progress 1.0) 0.05)
+  (define fp (build-frame-perception 448 aunits bldgs '() '() #:race 'Protoss))
+  (assert-eq! "warping-zealot-in-progress" (fp-ally-in-prog-count fp 'zealot) 1)
+  (assert-eq! "warping-zealot-not-ready" (fp-ally-count fp 'zealot) 0)
+  (assert-eq! "completed-stalker-ready" (fp-ally-count fp 'stalker) 1)
   (define p3001 (findf (lambda (u) (= (hash-ref u 'id 0) 3001)) aunits))
   (define p3002 (findf (lambda (u) (= (hash-ref u 'id 0) 3002)) aunits))
   (define s3003 (findf (lambda (u) (= (hash-ref u 'id 0) 3003)) aunits))

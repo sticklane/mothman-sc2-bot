@@ -128,6 +128,10 @@ def warp_arrivals(game, side):
     bases = [r for r in game["buildings"] if r[1] == side and r[2] == "Nexus"]
     main = next((r for r in bases if r[0] == 0), None)
     workers = [r for r in game["kills"] if r[1] == side and r[2] in WORKERS]
+    # Mode switches have no birth location. A newly built Prism does.
+    transport = {t for t, s, name, x, *_ in game.get("born", [])
+                 if s == side and name == "WarpPrism" and x is None}
+    enemy_kills = {(t, name, x, y) for t, s, name, x, y, *_ in game["kills"] if s == side}
     for tick, owner, unit, x, y, done, gone, _ in game.get("warp_ins", []):
         if owner != side:
             continue
@@ -149,9 +153,14 @@ def warp_arrivals(game, side):
             and tick + 256 <= game["end"]
         )
         loops = None if done is None else done - tick
+        after_switch = (
+            done is None and gone is not None and gone > tick
+            and gone - 1 in transport and (gone, unit, x, y) not in enemy_kills
+        )
         yield {
             "start": tick, "unit": unit, "at": [x, y], "loops": loops,
             "duration": {81: "fast", 256: "slow", None: "unfinished"}.get(loops, "other"),
+            "prism_switch_loop": gone - 1 if after_switch else None,
             "near_nexus": bool(base and distance(base) <= 22),
             "two_base_expansion": expansion,
             "nearby_worker_losses": [

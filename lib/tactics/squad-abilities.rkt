@@ -2317,7 +2317,17 @@
 (define (main-army-escort-prism-should-unphase? fp trx try has-main? mcx mcy)
   (or (fp-enemy-aa-within? fp trx try 8.5) ; physics: <=8.5t enemy anti-air closes on phased escort Prism
       (and has-main?
-           (fl> (dist2d trx try mcx mcy) 14.0)))) ; physics: >14.0t main-army move-away unphases escort Prism
+           (fl> (dist2d trx try mcx mcy) 14.0) ; physics: escort follows the advancing army
+           ;; Breaking the field cancels unfinished reinforcements. Check
+           ;; the live field on both camera paths, even when the previous
+           ;; batch finished and another Warp Gate has just started.
+           (not (fp-grid-ormap-within
+                 (frame-perception-ally-ground-grid fp) trx try 3.75 ; physics: Prism power radius
+                 (lambda (e _d2)
+                   (and (not (fp-entry-ready-ally? e))
+                        (not (fp-entry-hallucination? e))
+                        (memq (fp-entry-sym e)
+                              '(zealot stalker adept sentry high-templar dark-templar)))))))))
 
 (define (pass-0d-offscreen-prism-phase!
          fp squad-view main-squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y

@@ -6401,6 +6401,7 @@
        (define raw-wcd (sc2-unit-weapon-cooldown u))
        (hasheq 'id (sc2-unit-tag u)
                'type utype-sym
+               'build-progress (sc2-unit-build-progress u)
                'x (sc2-point3d-x p)
                'y (sc2-point3d-y p)
                'z (sc2-point3d-z p)

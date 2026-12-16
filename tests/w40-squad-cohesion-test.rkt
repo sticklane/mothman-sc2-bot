@@ -467,6 +467,38 @@
      (and (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)
           (equal? (tactical-command-batch-unit-tags b) '(900001))))))
 
+(test-case "An escort Prism powers the whole batch before following the army"
+  (define (unphase? focused? progress #:x [x 83.0] #:danger? [danger? #f]
+                    #:other [other '()] #:state [st (make-squad-ability-state)] #:frame [f 11929])
+    (define prism (mk-unit 'warp-prism-phasing 80.0 80.0 #:id 850 #:flying? #t))
+    (define active (hash-set (mk-unit 'zealot x 80.0 #:id 851) 'build-progress progress))
+    (define army (mk-many 'zealot 10 103.0 80.0 0.4))
+    (define fp
+      (build-frame-perception f (list* prism active (append other army))
+                              (list (mk-bldg 'nexus 32.0 32.0))
+                              (if danger? (list (mk-unit 'marine 84.0 81.0)) '()) '() #:race 'Protoss))
+    (define main (squad-view 'main-army 'commit (cons 850 (map (lambda (u) (hash-ref u 'id)) army))
+                             #f 103.0 80.0 20.0 #f))
+    (define cam (if focused? 80.0 30.0))
+    (define budget (make-default-fairplay-tactical-budget #:frame f #:cam-x cam #:cam-y cam))
+    (define-values (batches _rem)
+      (step-squad-abilities! st fp main budget (make-order-ledger)
+                             #:push-target-xy '(125.0 . 80.0)
+                             #:owner-lookup (lambda (id) 'main-army) #:main-squad-view main))
+    (for/or ([b (in-list batches)])
+      (and (memv 850 (tactical-command-batch-unit-tags b))
+           (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-transport))))
+  (for ([focused? '(#t #f)])
+    (define st (make-squad-ability-state))
+    (define second (hash-set (mk-unit 'stalker 78.0 80.0) 'build-progress 0.95))
+    (check-false (unphase? focused? 0.05 #:state st))
+    (check-false (unphase? focused? 1.0 #:other (list second) #:state st #:frame 12009))
+    (check-true (unphase? focused? 1.0 #:state st #:frame 12013))
+    (check-false (unphase? focused? 0.94 #:x 83.75))
+    (check-true (unphase? focused? 0.05 #:x 84.0))
+    (check-true (unphase? focused? 0.05 #:danger? #t))
+    (check-true (unphase? focused? 1.0 #:other (list (hash-set second 'hallucination? #t))))))
+
 (test-case "Group attacks leave a deploying Prism alone unless it needs to escape"
   (define (run camera-home? danger?)
     (define reg (make-squad-registry))
