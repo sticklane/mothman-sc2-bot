@@ -198,10 +198,10 @@
                    "W75-2c: 0 FP-4 drill-stack violations during worker-rush defense"))
 
    (test-case "A wounded straggler cannot drag the whole defense past a worker rush"
-     (define (first-order race worker hall rusher side [split? #f])
+     (define (first-order race worker hall rusher side [split? #f] [defender-x 33.5])
        (define rt (make-live-bot-runtime #:race race))
        (define (x dx) (+ 38.0 (* side dx)))
-       (define defenders (make-workers worker 33.5 34.0 15 88100))
+       (define defenders (make-workers worker defender-x 34.0 15 88100))
        (define group
          (for/list ([w (in-list (make-workers rusher 0.0 33.0 11 88300))] [i (in-naturals)])
            (define flank (if (and split? (>= i 6)) -1 1))
@@ -235,8 +235,15 @@
          (check-equal? (fairplay-unit-cmd-target-unit-tag cmd) 0)
          (check-true (<= 4.0 (* side (- (fairplay-unit-cmd-target-x cmd) 38.0)) 5.36))
          (check-true (<= 33.0 (fairplay-unit-cmd-target-y cmd) 34.0))))
-     ;; Six attackers on each flank leave no single group to intercept.
-     (define split (first-order 'Zerg 'drone 'hatchery 'scv 1 #t))
+     ;; The left flank is already in melee with the defenders. Attack its
+     ;; occupied position even though neither flank has a majority.
+     (define close (first-order 'Zerg 'drone 'hatchery 'scv 1 #t))
+     (check-eq? (fairplay-unit-cmd-target-kind close) 'point)
+     (check-equal? (fairplay-unit-cmd-target-unit-tag close) 0)
+     (check-true (<= 32.65 (fairplay-unit-cmd-target-x close) 34.0))
+     (check-true (<= 33.0 (fairplay-unit-cmd-target-y close) 34.0))
+     ;; With the defenders between the flanks, neither group is in contact.
+     (define split (first-order 'Zerg 'drone 'hatchery 'scv 1 #t 37.5))
      (check-eq? (fairplay-unit-cmd-target-kind split) 'unit)
      (check-equal? (fairplay-unit-cmd-target-unit-tag split) 88400))
 

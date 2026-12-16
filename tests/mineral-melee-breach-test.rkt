@@ -7,7 +7,7 @@
          "../lib/tactics/mineral-line-defense.rkt")
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
-(define (breach #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
+(define (breach #:offset-y [offset-y 0.0] #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
                 #:other-front? [other-front? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
@@ -35,7 +35,7 @@
     (for/list ([i (in-range count)])
       (define enemy-hp (case enemy [(reaper) 60] [(zealot) 100] [else 35]))
       (define enemy-shield (if (eq? enemy 'zealot) 50 0))
-      (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
+      (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 offset-y (* 0.75 i))
             'shield enemy-shield 'max-shield enemy-shield
             'cloak cloak 'energy energy 'weapon-cooldown cd 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
   ;; Mirror the mineral line at the far base. Only the first base is on camera.
@@ -202,6 +202,22 @@
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "A fast pack can cut across the way to a second base"
+     ;; The workers are at (35,42.2). The pack is off the straight line
+     ;; to (68,40), but can reach the crossing before the next move.
+     ;; Shift the eight attackers from their default mean y of 42.625.
+     (for* ([worker '(scv probe drone)] [side '(1.0 -1.0)])
+       (for ([distance '(4.0 -4.0)])
+         (define result
+           (breach #:worker worker #:frame 11040 #:second? #t #:count 8
+                   #:distance distance #:offset-y (- (* side 5.5) 0.425) #:hit? #f))
+         (check-equal? (length (moved result)) 12)
+         (define order (car (mineral-line-defense-result-intents result)))
+         (define dx (- (mld-intent-spec-target-x order) 35.0))
+         (define dy (- (mld-intent-spec-target-y order) 42.2))
+         (if (positive? distance)
+             (check-true (negative? (+ (* dx distance) (* dy side 5.5))))
+             (check-equal? (cons dx dy) (cons 33.0 (- 40.0 42.2)))))))
    (test-case "A defender in range keeps a lone raider from pulling healthy miners"
      (for* ([now '(3600 5280)] [worker '(drone scv probe)] [side '(1.0 -1.0)])
        (define defender

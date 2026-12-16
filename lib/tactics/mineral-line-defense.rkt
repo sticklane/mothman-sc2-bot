@@ -625,6 +625,34 @@
    out-intents
    out-cam-bids))
 
+;; For enemies at least as fast as a worker, the distance to the moving
+;; group minus enemy travel can only decrease. Test the end of the first
+;; move interval and allow the group to run away from pursuers behind it.
+(define (make-intercept-check worker raiders sx sy retry-sec)
+  (define speed (hash-ref (sc2-unit-combat-stats worker) 'speed))
+  (define threats
+    (for/list ([e (in-list raiders)]
+               #:do [(define sym (canon-unit-sym e))]
+               #:when (melee-raider? sym)
+               #:do [(define stats (sc2-unit-combat-stats sym))]
+               #:when (>= (hash-ref stats 'speed) speed))
+      (vector (- (hash-ref e 'x) sx) (- (hash-ref e 'y) sy) (hash-ref stats 'speed)
+              (+ (unit-collision-radius sym) (unit-collision-radius worker)
+                 (hash-ref stats 'ground-range)))))
+  (and (pair? threats) (positive? speed)
+       (lambda (x y)
+         (define dx (- x sx))
+         (define dy (- y sy))
+         (define d (sqrt (+ (sqr dx) (sqr dy))))
+         (define t (min retry-sec (/ d speed)))
+         (define fraction (if (zero? d) 0.0 (/ (* speed t) d)))
+         (for/or ([threat (in-list threats)])
+           (define ex (vector-ref threat 0))
+           (define ey (vector-ref threat 1))
+           (and (positive? (+ (* ex dx) (* ey dy)))
+                (<= (dist2d ex ey (* dx fraction) (* dy fraction))
+                    (+ (* t (vector-ref threat 2)) (vector-ref threat 3))))))))
+
 ;; -----------------------------------------------------------------------------
 ;; Main Mineral-Line Raid Evacuation, Mine Quarantine, Effect-Circle Dodge &
 ;; Pre-Breach Wall Evacuation Step
@@ -828,6 +856,7 @@
                       (lambda (_ee _d2) #t)))))))
      (when (and allow-raid-evac? (not peaceful-mineral-lines?))
      (define grounded-th-cnt (length ready-gnd-ths))
+     (define group-retry-sec 2.14) ; governor-param: reissue an active group move after 48 loops
      (define worker-retry-sec 1.07) ; governor-param: time between individual move attempts
      (define single-line? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
      (define live-th-ids
@@ -1760,6 +1789,11 @@
                         #:result (values (/ x n) (/ y n))) ([w (in-list miners)])
                (values (+ x (hash-ref w 'x)) (+ y (hash-ref w 'y)) (add1 n)))))
        (define (clear? x y) (not (route-exposed? sx sy x y)))
+       (define pursuit?
+         (and (pair? miners) (pair? (cdr miners))
+              (make-intercept-check (canon-unit-sym (car miners)) raiders sx sy group-retry-sec)))
+       (define (escape-clear? x y)
+         (and (clear? x y) (not (and pursuit? (pursuit? x y)))))
        ;; Under cover, step beyond the attacker's reach for one move retry
        ;; interval. Avoid sending one injured miner all the way to another base.
        (define local-step
@@ -1796,7 +1830,7 @@
                       (clear? x y))))))
        (define safe-adj-ths
          (and (not local-step) (not shelter)
-              (filter (lambda (th) (clear? (hash-ref th 'x) (hash-ref th 'y)))
+              (filter (lambda (th) (escape-clear? (hash-ref th 'x) (hash-ref th 'y)))
                       (safer-adj-ths-for tid thx thy))))
        (cond
          [local-step local-step]
@@ -1821,7 +1855,7 @@
                                  [ty0 (safe-fl (hash-ref ab 'y -9999.0) -9999.0)])
                              (and (>= (dist2d rcx rcy tx0 ty0) 10.0)
                                   (not (raid-point-has-enemy? tx0 ty0 13.5))
-                                  (clear? tx0 ty0)))))
+                                  (escape-clear? tx0 ty0)))))
                     non-tumor-ally-bldgs))
           (define army-cus (frame-perception-ally-combat-units step-fp))
           (define army-pt
@@ -1831,7 +1865,7 @@
                         [ay (/ (for/sum ([u (in-list army-cus)]) (safe-fl (hash-ref u 'y base-y) base-y)) na)])
                    (and (>= (dist2d rcx rcy ax ay) 10.0)
                         (not (raid-point-has-enemy? ax ay 13.5))
-                        (clear? ax ay)
+                        (escape-clear? ax ay)
                         (cons ax ay)))))
           (cond
             [(pair? safe-turrets)
@@ -1854,15 +1888,20 @@
                  [(> (dist2d thx thy base-x base-y) 16.0) (atan (- base-y rcy) (- base-x rcx))]
                  [(> (dist2d thx thy rcx rcy) 0.5) (atan (- thy rcy) (- thx rcx))]
                  [else (atan (- thy mcy) (- thx mcx))]))
-             (or (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
-                           [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
-                   (define px (+ rcx (* r (cos (+ base-ang da)))))
-                   (define py (+ rcy (* r (sin (+ base-ang da)))))
-                   (and (placement:placement-in-playable-bounds? px py)
-                        (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                        (not (raid-point-has-enemy? px py 12.5))
-                        (clear? px py)
-                        (cons px py)))
+             ;; If every route risks interception, still avoid paths through
+             ;; current attack ranges before resorting to any walkable tile.
+             (define (find-exit safe?)
+               (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
+                         [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
+                 (define px (+ rcx (* r (cos (+ base-ang da)))))
+                 (define py (+ rcy (* r (sin (+ base-ang da)))))
+                 (and (placement:placement-in-playable-bounds? px py)
+                      (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                      (not (raid-point-has-enemy? px py 12.5))
+                      (safe? px py)
+                      (cons px py))))
+             (or (find-exit escape-clear?)
+                 (and pursuit? (find-exit clear?))
                  (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))]
                            [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
                    (define px (+ rcx (* r (cos (+ base-ang da)))))
@@ -1926,7 +1965,7 @@
                 (define due-cmd?
                   (and in-danger-zone?
                        (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
-                       (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 2.14))
+                       (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
                 ;; Return idle arrivals to normal saturation. Keep the source
                 ;; offline and retain workers that are still exposed or en route.
