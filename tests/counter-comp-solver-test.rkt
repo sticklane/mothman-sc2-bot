@@ -127,6 +127,70 @@
 (define (reservations-have-sym? resvs sym)
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
+(let ()
+  ;; A staffed Factory with a Tech Lab can replace the mobile screen
+  ;; between waves without changing the long term army mix.
+  (define (flame-orders #:lings [lings 24] #:roaches [roaches 0] #:tanks [tanks 2]
+                        #:armory [armory 0] #:flames [flames 2] #:slots [slots 1]
+                        #:queued [queued? #f] #:blue [blue? #f] #:spire [spire? #f]
+                        #:perception [fp #f] #:model [model #f] #:frame [frame 7300])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define ow
+      (or model
+          (mk-owm-summary #:frame frame #:enemy-race 'Zerg #:confirmed-bases 2
+                          #:believed-army-sup (+ (* 0.5 lings) (* 2 roaches))
+                          #:believed-army-val (+ (* 25 lings) (* 100 roaches))
+                          #:known-bldgs (if spire? (hasheq 'spire 1) (hasheq))
+                          #:known-units (hasheq 'zergling lings 'roach roaches))))
+    (define out
+      (step-macro-engine!
+       st (mk-step-input #:frame frame #:race 'Terran #:enemy-race 'Zerg #:owm ow #:perception fp
+                         #:minerals 400 #:gas 200 #:supply-used 66 #:supply-cap 100
+                         #:mineral-harvesters 26 #:gas-harvesters 6
+                         #:ready-bldgs (hasheq 'orbital-command 2 'barracks 2 'barracks-techlab 1
+                                               'barracks-reactor 1 'factory slots 'factory-techlab slots
+                                               'supply-depot 8 'refinery 2 'armory armory)
+                         #:units (hasheq 'scv 32 'marine 18 'hellion flames 'siege-tank tanks 'widow-mine 1)
+                         #:open-slots (hasheq 'factory-techlab slots)
+                         #:researched-upgrades (if blue? '(infernal-pre-igniter) '())
+                         #:in-progress-etas-sec (if queued? (hasheq 'hellion 10.0) (hasheq)))))
+    (for/sum ([o (in-list (macro-step-output-orders out))] #:when (eq? (macro-order-sym o) 'hellion))
+      (macro-order-count o)))
+  (define model (make-opponent-world-model 'Zerg))
+  (define (wave frame first count dead)
+    (void (step-opponent-world-model!
+           model (hash 'frame frame 'our-race 'Terran 'enemy-race 'Zerg
+                       'enemy-units (for/list ([i (in-range first (+ first count))])
+                                      (hash-set (mk-fp-unit i 'zergling 50.0 33.0 #:hp 35.0 #:max-hp 35.0) 'id i))
+                       'dead-unit-tags dead))))
+  (wave 4800 901 8 '())
+  (wave 5300 911 8 (range 901 909))
+  (wave 5800 921 8 (range 911 919))
+  (define (ling-frame x)
+    (build-frame-perception
+     7300 '() (list (mk-fp-unit 300 'orbital-command 32.0 32.0))
+     (for/list ([i (in-range 24)]) (mk-fp-unit (+ i 100) 'zergling x 33.0))
+     '() #:race 'Terran))
+  (check-equal? (flame-orders #:perception (ling-frame 40.0)) 1 "Cover the natural")
+  (check-equal? (flame-orders #:perception (ling-frame 130.0)) 0 "No home response across the map")
+  (check-equal? (flame-orders) 1 "Fill the missing Hellion on a Factory Tech Lab")
+  (check-equal? (flame-orders #:slots 3) 1 "More idle slots cannot inflate the deficit")
+  (check-equal? (flame-orders #:queued #t) 0 "Count a Hellion already in production")
+  (check-equal? (flame-orders #:blue #t) 0 "Two upgraded Hellions cover a base Zergling")
+  (check-equal? (flame-orders #:tanks 0) 0 "Preserve access to the first Tank")
+  (check-equal? (flame-orders #:lings 6) 0 "An isolated small wave does not qualify")
+  (check-equal? (flame-orders #:flames 3) 0 "Stop the override at the target")
+  (check-equal? (flame-orders #:armory 1) 0 "Return to the planned mix once Hellbats unlock")
+  (check-equal? (flame-orders #:spire #t) 0 "Leave air response intact")
+  (check-equal? (flame-orders #:roaches 10) 0 "Preserve Tank production against Roaches")
+  (check-equal? (flame-orders #:lings 8 #:frame 5800) 0)
+  (check-equal? (owm-recent-unit-peak-count model 'zergling) 16)
+  (check-equal? (flame-orders #:model model #:frame 5800) 1
+                "Two earlier waves change the response to the same eight Zerglings")
+  (wave 6000 931 0 (range 921 929))
+  (check-equal? (flame-orders #:model model #:frame 6000) 0 "Kills alone cannot restart the response"))
+
 ;; -----------------------------------------------------------------------------
 ;; 1. Zerg Hive T3 Deadlock (`Ultralisk`/`Viper` 150..199G Guard, `GreaterSpire`
 ;;    Fortified-Siege Escalation, & `< 0.15` Combat-Air `Spire` Deferral)

@@ -15732,6 +15732,36 @@
                    (<= (length (resource-ledger-reservations ledger)) 2))
           (ledger-reserve! ledger ms-req)))))
 
+  ;; Once the first Tank is up, give the Factory a mobile screen between
+  ;; waves. A planned Hellbat cannot be trained before the Armory finishes.
+  (define flame-shortfall
+    (if (and (eq? race 'Terran) (eq? enemy-race 'Zerg))
+        (- (if (memq 'infernal-pre-igniter r-upgs) 2 3) ; physics: 35 HP vs 19 or 14 damage per hit
+           (count-equivalent-units units 'hellion)
+           (count-equivalent-units units 'hellbat)
+           (if (positive? (ht-fl (macro-step-input-in-progress-etas-sec input) 'hellion 0.0)) 1 0))
+        0))
+  (define tvz-ling-screen?
+    (and (positive? flame-shortfall)
+         (zero? (count-equivalent-structures rdy 'armory))
+         (positive? (count-equivalent-units units 'siege-tank))
+         (or (not (frame-perception? fp)) home-under-attack? imminent-home-danger?)
+         (not sum-has-real-air-tech?)
+         (not (for/or ([sym '(roach ravager lurker lurker-mp ultralisk mutalisk)])
+                (>= (ht-fl enemy-dist sym 0.0) 1.0)))
+         ;; The early rush estimate retains confirmed kills between waves.
+         ;; Require current contact too, so an old fight cannot trigger production.
+         (let ([live (cond
+                       [(frame-perception? fp) (ht-int (frame-perception-enemy-counts fp) 'zergling 0)]
+                       [sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling 0)]
+                       [else 0])])
+           (and (>= live 4) ; physics: two supply of current Zerglings
+                (>= (max live (owm-recent-unit-peak-count owm 'zergling)) 16))) ; physics: eight supply across waves
+         ;; The model also estimates defensive Queens from Hatchery count.
+         ;; A new Hatchery alone does not change the composition of the wave.
+         (>= (* (ht-fl enemy-dist 'zergling 0.0) (enemy-combat-unit-value 'zergling))
+             (* 0.65 (max 1.0 (- enemy-tot-val ; governor-param: Light flood threshold from bio scoring
+                                 (* (ht-fl enemy-dist 'queen 0.0) (enemy-combat-unit-value 'queen))))))))
   (define comp-mix-step6
     (let* ([cm0 (if (and (> sentry-gs-floor-cnt-main (count-equivalent-units units 'sentry))
                          (<= (ht-fl comp-mix 'sentry 0.0) 0.02))
@@ -15745,7 +15775,9 @@
                          (<= (ht-fl cm1 'infestor 0.0) 0.02))
                     (hash-set cm1 'infestor 0.06) ; governor-param: inject Infestor Neural floor into Step-6 candidates
                     cm1)])
-      cm2))
+      (if tvz-ling-screen?
+          (hash-set cm2 'hellion (max (ht-fl cm2 'hellion 0.0) 0.06)) ; governor-param: admit the missing chassis to production
+          cm2)))
 
   (define deficit-ranked
     (sort
@@ -15936,6 +15968,7 @@
          (cond
            [early-reaper-core-def-u?
             (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W57-P0-3 prioritize core anti-Reaper defenders ahead of greedy tech/filler
+           [(and tvz-ling-screen? (eq? u 'hellion)) (* eff-sup flame-shortfall)]
            [early-tvp-chargelot-def-u?
             (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W62-P0-2D prioritize WidowMine + Hellbat + Marauder vs < 5:00 3-Gate Chargelots (#5189896)
            [anti-cannon-tank-u?
@@ -16021,6 +16054,10 @@
        (vector u w eff-sup def-sup))
      (lambda (a b)
        (cond
+         ;; Change priority without inflating the number of units requested.
+         [(and tvz-ling-screen? (not (eq? (vector-ref a 0) (vector-ref b 0)))
+               (or (eq? (vector-ref a 0) 'hellion) (eq? (vector-ref b 0) 'hellion)))
+          (eq? (vector-ref a 0) 'hellion)]
          [(not (= (vector-ref a 3) (vector-ref b 3)))
           (> (vector-ref a 3) (vector-ref b 3))]
          [(not (= (vector-ref a 1) (vector-ref b 1)))
@@ -16967,6 +17004,7 @@
                               (<= (ledger-open-slot-count ledger 'barracks-techlab) 1)))))))
       (define filler-on-demanded-techlab?
         (and (not allow-early-hellion-vs-reapers?)
+             (not (and tvz-ling-screen? (eq? u 'hellion)))
              (not (and early-tvp-3gate-chargelot-main?
                        (eq? u 'widow-mine)
                        (< (count-equivalent-units units 'widow-mine) 2))) ; physics: W62-P0-2D train first 2 Widow Mines on open Factory ahead of Tank vs 3-Gate Chargelots (#5189896)
