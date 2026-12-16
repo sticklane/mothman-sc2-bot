@@ -5,10 +5,11 @@ from pathlib import Path
 
 import decision_mining as mining
 import replay_archive
-from decision_pairs import References, compare, distance, grade
+from decision_pairs import References, compare, contact_history, distance, grade
 from decision_review import (
     CATALOG,
     attribution,
+    costly_wins,
     coverage,
     drill_ids,
     expansion_delays,
@@ -196,6 +197,129 @@ class Decisions(unittest.TestCase):
         ]:
             self.assertIsNone(distance(dict(c, role=role, sample=sample), c))
 
+    def test_local_guards_and_support_match_before_reference_limit(self):
+        c, y = records(game())[1200]
+        ling = {"Zergling": 15}
+        push = {**ling, "Roach": 3, "Hydralisk": 2}
+        guard = {"Marine": 3}
+        for role in ("raid", "defend"):
+
+            def row(sha, wave=push, guards=guard, role=role, **changes):
+                sample = [wave, guards] if role == "raid" else [guards, wave]
+                ctx = dict(c, role=role, sample=sample, static=["Bunker"], **changes)
+                return {
+                    "sha": sha,
+                    "tick": 1200,
+                    "side": 1,
+                    "seq": 1,
+                    "matchup": "ZvT",
+                    "context": encode(ctx),
+                    "outcome": encode(y),
+                    "year": 2026,
+                    "baseBuild": 75689,
+                }
+
+            bad = [row(i, ling) for i in range(10)]
+            bad.extend(
+                [
+                    row(10, guards={}),
+                    row(11, guards={"Marine": 7}),
+                    row(12, guards={"Hellion": 3}),
+                    row(13, {**ling, "Baneling": 3}),
+                    row(14, recentContact=720),
+                ]
+            )
+            empty = row(15)
+            empty["context"] = encode(dict(json.loads(empty["context"]), static=[]))
+            good = row(16, {**ling, "Hydralisk": 2}, {"Marine": 6})
+            refs = References([*bad, empty, good])
+            self.assertEqual([v[1] for v in refs.choose(row(17))], [16])
+            self.assertEqual(
+                [v[1] for v in refs.choose(row(18, recentContact=900))], [14]
+            )
+            good["outcome"] = encode({"worker": [12, 12]})
+            self.assertEqual(
+                [v[1] for v in References([*bad, good]).choose(row(19))], [16]
+            )
+
+    def test_recent_contact_is_local_to_a_replay_side_and_base(self):
+        def row(t, **changes):
+            return dict(
+                {
+                    "sha": "one",
+                    "tick": t,
+                    "side": 1,
+                    "role": "raid",
+                    "x": 11,
+                    "y": 21,
+                    "threat": "Zergling",
+                    "context": "{}",
+                },
+                **changes,
+            )
+
+        rows = [
+            row(0),
+            row(680, x=12),
+            row(700, side=2),
+            row(710, role="defend"),
+            row(720, threat="Overlord"),
+            row(912),
+            row(1825),
+            row(2000, sha="two"),
+        ]
+
+        def elapsed(rows):
+            return [
+                json.loads(r["context"]).get("recentContact")
+                for r in contact_history(rows)
+            ]
+
+        self.assertEqual(elapsed(rows), [None] * 5 + [912, None, None])
+        self.assertEqual(elapsed(rows[:6]), elapsed(rows)[:6])
+
+    def test_wins_include_ungraded_and_parallel_losses_without_practice_votes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db = mining.connect(folder)
+            self.addCleanup(db.close)
+            db.execute("create table pairs(sha,side,seq,n,gap,refs)")
+            for key in ("win", "loss", "mirror", "short", "excluded"):
+                split = "exclude" if key == "excluded" else "validation"
+                db.execute(
+                    "insert into games values(?,'','loop',?,0,'',5000,'')", (key, split)
+                )
+                db.execute(
+                    "insert into sides values(?,1,'','TvZ',?,1)",
+                    (key, 2 if key == "loss" else 1),
+                )
+                for seq, lost in enumerate((4, 5, 6)):
+                    db.execute(
+                        "insert into cases values(?,1,?,1800,0,0,'defend','Zergling',?,?,?)",
+                        (
+                            key,
+                            seq,
+                            key != "short",
+                            encode({"parallel": [0, 1, 0]}),
+                            encode(
+                                {
+                                    "worker": [lost, 0],
+                                    "workerHits": [[[1, "Roach"]] * 4, []],
+                                }
+                            ),
+                        ),
+                    )
+            db.execute("insert into sides values('mirror',2,'','ZvT',2,1)")
+            db.execute("insert into pairs values('win',1,1,3,2,'[]')")
+            cases = list(costly_wins(db))
+            self.assertEqual(
+                [x["decision"] for x in cases], [["win", 1, 2], ["win", 1, 1]]
+            )
+            self.assertEqual([x["median"] for x in cases], [None, 3])
+            self.assertEqual(cases[0]["killers"], [("Roach", 4), ("Unknown", 2)])
+            self.assertEqual(cases[0]["parallel"], ["raid"])
+            self.assertFalse(practice(db, folder, CATALOG))
+
     def test_pressure_group_regrades_each_side_once_per_training_game(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -279,17 +403,25 @@ class Decisions(unittest.TestCase):
             self.assertFalse(any(r["supported"] for r in raid_attribution(db)["train"]))
             db.execute(
                 "update cases set outcome=? where sha in ('a','b','c')",
-                (encode({"worker": [1, 3], "workerHits": [[], [[10, "Marauder"]] * 3]}),),
+                (
+                    encode(
+                        {"worker": [1, 3], "workerHits": [[], [[10, "Marauder"]] * 3]}
+                    ),
+                ),
             )
             raid = pressure_groups(db, {})[0]["examples"][0]
-            self.assertEqual((raid["credited"], raid["unknown"], raid["proCredit"]), (0, 1, 3))
+            self.assertEqual(
+                (raid["credited"], raid["unknown"], raid["proCredit"]), (0, 1, 3)
+            )
             queue = practice(db, folder, CATALOG)
             self.assertEqual((queue[0]["games"], queue[0]["wins"]), (3, 1))
             audit = raid_attribution(db)["train"]
             self.assertEqual(len(audit), 8)
             self.assertEqual(sum(r["shortfall"] for r in audit), 6)
             db.execute("savepoint mixed_attack")
-            db.execute("update cases set outcome=replace(outcome,'Marauder','Marine') where sha in ('a','b')")
+            db.execute(
+                "update cases set outcome=replace(outcome,'Marauder','Marine') where sha in ('a','b')"
+            )
             self.assertFalse(pressure_groups(db, {}))
             self.assertFalse(practice(db, folder, CATALOG))
             db.execute("rollback to mixed_attack")
@@ -318,7 +450,7 @@ class Decisions(unittest.TestCase):
 
     def test_lone_oracle_replays_route_to_unguarded_probe_defense(self):
         catalog = {s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]}
-        name, = drill_ids(catalog, "PvP", "defend", "Oracle", "later")
+        (name,) = drill_ids(catalog, "PvP", "defend", "Oracle", "later")
         drill = catalog[name]
         self.assertEqual(drill["scoring_mode"], "mineral-defense")
         self.assertEqual([u[:2] for u in drill["p1_units"]], [["probe", 16]])

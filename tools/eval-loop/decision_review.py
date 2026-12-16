@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 from statistics import median
@@ -578,6 +578,40 @@ def ungraded_losses(db):
         ]
 
 
+def costly_wins(db):
+    """Audit every large loss in wins, including unscored and held-out windows.
+
+    Five workers is a display filter only. Never feed these outcomes back into
+    matching, model inputs or the practice queue.
+    """
+    rows = db.execute("""select sha,side,seq,tick,split,matchup,threat,context,outcome,n,gap
+        from games join sides using(sha) join cases using(sha,side)
+        left join pairs using(sha,side,seq)
+        where source='loop' and split in ('train','validation') and bot and result=1
+          and complete and role='defend' and json_extract(outcome,'$.worker[0]')>=5
+          and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
+        order by json_extract(outcome,'$.worker[0]') desc,sha,tick,seq""")
+    for sha, side, seq, tick, split, match, threat, ctx, outcome, n, gap in rows:
+        y = json.loads(outcome)
+        lost = y["worker"][0]
+        hits = y.get("workerHits", [[], []])[0]
+        killers = Counter(name or "Unknown" for _, name in hits)
+        if len(hits) < lost:
+            killers["Unknown"] += lost - len(hits)
+        yield {
+            "decision": [sha, side, seq],
+            "tick": tick,
+            "split": split,
+            "match": match,
+            "threat": threat,
+            "parallel": list(pressure(ctx)),
+            "lost": lost,
+            "killers": killers.most_common(),
+            "peers": n or 0,
+            "median": None if gap is None else lost - gap,
+        }
+
+
 def report(db):
     stats = dict(
         db.execute("""select case when error!='' then 'unreadable' else source end k,count(*)
@@ -597,6 +631,7 @@ def report(db):
     stats["attribution"] = attribution(db)
     stats["raids"] = raid_attribution(db)
     stats["ungraded"] = list(ungraded_losses(db))
+    stats["costlyWins"] = list(costly_wins(db))
     stats["simultaneous"] = (
         db.execute("""select count(distinct sha) from cases where role='defend'
            and json_extract(context,'$.parallel[0]')>0""").fetchone()[0]

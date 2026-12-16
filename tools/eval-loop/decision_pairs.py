@@ -7,10 +7,11 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from statistics import median
 
+from decision_mining import POSITION_INTERVAL
 from play_review import FPS, encode, peer_limit, peer_priority, save
-from situations import SCOUTS
+from situations import SCOUTS, WINDOW
 
-VERSION = 7
+VERSION = 8
 
 
 def attackers(c):
@@ -25,6 +26,58 @@ def activity(c):
     return tuple(bool(n) for n in c["parallel"])
 
 
+def contact_history(rows):
+    """Rows must be ordered by replay and tick. Track each base separately."""
+    current = None
+    last = {}
+    for row in rows:
+        if row["sha"] != current:
+            current = row["sha"]
+            last.clear()
+        if row["role"] in ("raid", "defend") and row["threat"] not in SCOUTS | {
+            "Unknown"
+        }:
+            key = row["side"], row["role"], row["x"], row["y"]
+            tick = row["tick"]
+            previous = last.get(key)
+            last[key] = tick
+            # A second window can open just after the first timed out.
+            # This is evidence of recent contact, not proof of the same units.
+            if (
+                previous is not None
+                and 0 < tick - previous <= WINDOW + POSITION_INTERVAL
+            ):
+                c = json.loads(row["context"])
+                c["recentContact"] = tick - previous
+                row = dict(row, context=encode(c))
+        yield row
+
+
+def local_forces(a, b):
+    """Compare sampled escorts and opposition without assuming unseen units."""
+    role = a["role"]
+    i = int(role == "defend")
+    left, right = a["sample"][i], b["sample"][i]
+    lead = a["threat"]
+    if lead not in left or lead not in right:
+        return None
+    # Do not use a solo-type runby as the benchmark for a mixed push.
+    x, y = set(left) - {lead}, set(right) - {lead}
+    if (x or y) and not x & y:
+        return None
+    cost = 0
+    for l, r in zip(a["sample"], b["sample"], strict=True):
+        small, large = sorted((sum(l.values()), sum(r.values())))
+        if not large:
+            continue
+        shared = sum(min(n, r.get(k, 0)) for k, n in l.items())
+        # Use the same twofold sampling tolerance for each local force.
+        if not shared or large > 2 * small:
+            return None
+        cost += 1 - shared / large
+    return cost
+
+
 def signature(match, t, c):
     if c["role"] == "economy":
         return (
@@ -36,7 +89,10 @@ def signature(match, t, c):
             bool(c["lost"]),
             bool(c["parallel"][0]),
         )
-    return (match, c["role"], c["site"], c["threat"], bool(c["hit"]))
+    key = (match, c["role"], c["site"], c["threat"], bool(c["hit"]))
+    if sampled_attack(c):
+        return (*key, bool(c.get("recentContact")), tuple(sorted(set(c["static"]))))
+    return key
 
 
 def distance(a, b):
@@ -47,15 +103,13 @@ def distance(a, b):
         return None
     force_cost = 0
     if sampled_attack(a):
-        left, right = attackers(a), attackers(b)
-        if a["threat"] not in left or a["threat"] not in right:
+        if bool(a.get("recentContact")) != bool(b.get("recentContact")) or set(
+            a["static"]
+        ) != set(b["static"]):
             return None
-        small, large = sorted((sum(left.values()), sum(right.values())))
-        # A review tolerance for sparse position samples, not a combat model.
-        if large > 2 * small:
+        force_cost = local_forces(a, b)
+        if force_cost is None:
             return None
-        shared = sum(min(n, right.get(k, 0)) for k, n in left.items())
-        force_cost = 1 - shared / large
     score = (
         sum(
             abs(min(x, 2) - min(y, 2))
@@ -195,9 +249,11 @@ def compare(db, folder):
         ).encode()
     ).hexdigest()
     refs = References(
-        db.execute(f"""select c.*,s.matchup,b.baseBuild,b.year from cases c join sides s using(sha,side)
+        contact_history(
+            db.execute(f"""select c.*,s.matchup,b.baseBuild,b.year from cases c join sides s using(sha,side)
         join game_builds b using(sha)
-        where c.sha in (select sha {pool}) and c.complete=1""")
+        where c.sha in (select sha {pool}) and c.complete=1 order by c.sha,c.tick,c.seq""")
+        )
     )
     todo = list(
         db.execute(
@@ -216,7 +272,7 @@ def compare(db, folder):
         where c.sha=? order by tick,seq""",
             (sha,),
         )
-        for r in rows:
+        for r in contact_history(rows):
             y = json.loads(r["outcome"])
             peers = refs.choose(r) if r["complete"] and split != "exclude" else []
             score = grade(r["role"], r["threat"], y, peers, r["baseBuild"])
