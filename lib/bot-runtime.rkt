@@ -5583,6 +5583,11 @@
               (and (hash? u)
                    (memq (fast-canonical-unit-sym (unit-type-sym u)) '(scv probe drone))))
             ally-units))
+  (define raid-evac-l2s (rt-l2-scratch rt))
+  (define raid-evac-state-ht
+    (hash-ref! raid-evac-l2s 'v2-raid-evac-state-ht (lambda () (make-hasheqv))))
+  (define raid-evac-worker-ht
+    (hash-ref! raid-evac-l2s 'v2-raid-evac-worker-ht (lambda () (make-hasheqv))))
   (define claimed-builders (mutable-seteqv))
   (define claimed-producers (mutable-seteqv))
   (for ([w (in-list workers)])
@@ -7626,31 +7631,11 @@
     (define proxy-wtags (rt-cheese-proxy-worker-tags rt))
     (define (pick-builder-worker tx ty [prefer-proxy? #f])
       (define active-scout-wid (hash-ref scout-st-top 'v2-scout-worker-id #f))
-      (define avail
-        (filter (lambda (w)
-                  (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
-                  (and (> wid 0) ; physics: positive worker tag
-                       (not (set-member? claimed-builders wid))
-                       (not (and active-scout-wid (= wid active-scout-wid)))
-                       (not (and pending-scout-wid (= wid pending-scout-wid)))
-                       (or prefer-proxy? (not (set-member? proxy-wtags wid)))))
-                workers))
-      (define non-ret-avail
-        (if (and (not prefer-proxy?)
-                 (or (> (hash-count ret-wht) 0)
-                     (> (hash-count failed-builder-cd-ht) 0))) ; physics: >0 returning or stalled-cooldown builders
-            (let ([hw (filter (lambda (w)
-                                (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
-                                (and (not (hash-has-key? ret-wht wid))
-                                     (> frame (hash-ref failed-builder-cd-ht wid -1)))) ; governor-param: rotate away from stalled builder for 448f (#5198877)
-                              avail)])
-              (if (pair? hw) hw avail))
-            avail))
       (define cands
-        (if (and prefer-proxy? (not (set-empty? proxy-wtags)))
-            (let ([pw (filter (lambda (w) (set-member? proxy-wtags (hash-ref w 'id 0))) non-ret-avail)])
-              (if (pair? pw) pw non-ret-avail))
-            non-ret-avail))
+        (wsat:builder-candidates
+         workers frame claimed-builders raid-evac-worker-ht
+         active-scout-wid pending-scout-wid proxy-wtags
+         prefer-proxy? ret-wht failed-builder-cd-ht))
       (and (pair? cands)
            (let ([best (argmin (lambda (w)
                                  (+ (if (worker-carrying-minerals-or-gas? w) 18.0 0.0) ; physics: prefer non-cargo worker
@@ -13910,11 +13895,6 @@
           (hash-ref! rel-def-ht wid (lambda () frame))))))
 
   ;; Layer 4 Mineral-Line Raid Evacuation, Mine Quarantine, Effect-Circle Dodge & Pre-Breach Wall Evac
-  (define raid-evac-l2s (rt-l2-scratch rt))
-  (define raid-evac-state-ht
-    (hash-ref! raid-evac-l2s 'v2-raid-evac-state-ht (lambda () (make-hasheqv))))
-  (define raid-evac-worker-ht
-    (hash-ref! raid-evac-l2s 'v2-raid-evac-worker-ht (lambda () (make-hasheqv))))
   (define effect-circle-dodge-ht
     (hash-ref! raid-evac-l2s 'v2-effect-circle-dodge-ht (lambda () (make-hasheqv))))
   (define mld-res

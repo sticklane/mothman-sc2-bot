@@ -59,6 +59,7 @@
  (struct-out sat-mineral-info)
  (struct-out sat-mule-info)
  (struct-out sat-directive)
+ builder-candidates
  worker-return-batches
  compute-flow-balanced-gas-target
  evaluate-worker-saturation-policy!
@@ -70,6 +71,38 @@
  SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST
  SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST
  mineral-legal-for-gather?)
+
+;; Macro assigns builders before defense updates its worker assignments.
+;; An evacuating worker stays unavailable until defense releases it, even
+;; when the only other workers are returning cargo or on retry cooldown.
+(define (builder-candidates workers frame claimed-builders evacuating
+                            active-scout-wid pending-scout-wid proxy-wtags
+                            prefer-proxy? ret-wht failed-builder-cd-ht)
+  (define avail
+    (filter (lambda (w)
+              (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+              (and (> wid 0) ; physics: positive worker tag
+                   (not (set-member? claimed-builders wid))
+                   (not (hash-has-key? evacuating wid))
+                   (not (and active-scout-wid (= wid active-scout-wid)))
+                   (not (and pending-scout-wid (= wid pending-scout-wid)))
+                   (or prefer-proxy? (not (set-member? proxy-wtags wid)))))
+            workers))
+  (define non-ret-avail
+    (if (and (not prefer-proxy?)
+             (or (> (hash-count ret-wht) 0)
+                 (> (hash-count failed-builder-cd-ht) 0))) ; physics: >0 returning or stalled-cooldown builders
+        (let ([hw (filter (lambda (w)
+                            (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+                            (and (not (hash-has-key? ret-wht wid))
+                                 (> frame (hash-ref failed-builder-cd-ht wid -1)))) ; governor-param: rotate away from stalled builder for 448f (#5198877)
+                          avail)])
+          (if (pair? hw) hw avail))
+        avail))
+  (if (and prefer-proxy? (not (set-empty? proxy-wtags)))
+      (let ([pw (filter (lambda (w) (set-member? proxy-wtags (hash-ref w 'id 0))) non-ret-avail)])
+        (if (pair? pw) pw non-ret-avail))
+      non-ret-avail))
 
 (define (worker-rush-defender-cost race posture slots supply-left)
   ;; Use the macro engine's admissible slots. A busy or unpowered producer
