@@ -207,11 +207,11 @@
   (define wall (solve-terran-ramp-wall bx by nx ny #:map-grids mg))
   (define (node id type pt)
     (hash 'id id 'type type 'x (car pt) 'y (cdr pt) 'build-progress 1.0))
-  (define (place sym buildings [reserved '()])
+  (define (place sym buildings [reserved '()] [dir 'auto])
     (define-values (x y)
       (solve-pro-simcity-layout-placement
        sym 'Terran bx by nx ny #:enemy-x 115.5 #:enemy-y 5.5 #:enemy-race 'Zerg
-       #:map-grids mg #:ally-bldgs buildings #:reserved-sites reserved))
+       #:map-grids mg #:ally-bldgs buildings #:reserved-sites reserved #:placement-dir dir))
     (cons x y))
   (define home (list (node 1 'command-center (cons bx by))))
   (define first (place 'supply-depot home))
@@ -229,6 +229,20 @@
                (length (make-wall-reserved-aabbs 'Terran #:terran-ramp-wall wall)) 3)
   (check-equal "ramp-depot-finishes-seal" (finish bare) seal)
   (check-equal "ramp-marine-training-permits-seal" (finish (hash-set bare 'order-ability-id 560)) seal)
+  ;; If the wall is full, a supply request alone cannot commit an SCV
+  ;; to a future base. An explicit natural wall still takes precedence.
+  (define full (list* (node 4 'supply-depot seal) bare start))
+  (define (in-main? p) (<= (dist2d bx by (car p) (cdr p)) 22.0))
+  (check-true "full ramp keeps next Depot at home" (in-main? (place 'supply-depot full)))
+  (check-true "blocked ramp keeps next Depot at home"
+              (in-main? (finish (hash-set bare 'order-ability-id 422))))
+  (define nat (node 5 'command-center (cons nx ny)))
+  (check-true "flying Command Center cannot anchor the natural"
+              (in-main? (place 'supply-depot (cons (hash-set nat 'flying? #t) full))))
+  (check-true "explicit natural wall still available"
+              (not (in-main? (place 'supply-depot full '() 'natural-wall))))
+  (check-true "building the natural allows a wall there"
+              (not (in-main? (place 'supply-depot (cons (hash-set nat 'build-progress 0.25) full)))))
   (check-true "ramp-reactor-order-protected"
               (not (equal? (finish (hash-set bare 'order-ability-id 422)) seal)))
   (check-true "ramp-queued-techlab-protected"
@@ -715,6 +729,12 @@
        ;; On real placement grids, make two approved turrets complement
        ;; each other without disturbing the existing ramp wall.
        (add! 'supply-depot-lowered second-depot)
+       (define spare (place 'supply-depot))
+       (check-true (format "~a keep extra Depot on the main plateau" label)
+                   (and (not (member spare depot-slots))
+                        (<= (dist2d bx by (car spare) (cdr spare)) 22.0)
+                        (footprint-buildable-on-grid? mg (car spare) (cdr spare) 1.0 1.0
+                                                      ((hash-ref mg 'height-ref) (exact-floor bx) (exact-floor by)))))
        (define first-tower (place 'missile-turret))
        (add! 'missile-turret first-tower)
        (define second-tower (place 'missile-turret))

@@ -6576,9 +6576,10 @@
        (define want-nat-depot-wall?
          (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
               (not (memq placement-dir '(main in-main-safe proxy)))
+              ;; A full or blocked ramp does not mean we own the natural.
+              ;; Keep automatic supply at home until construction starts.
               (or (memq placement-dir '(natural natural-wall))
-                  (memq enemy-race '(Zerg zerg))
-                  (and (memq enemy-race '(Protoss protoss)) has-nat-cc?))))
+                  (and has-nat-cc? (memq enemy-race '(Zerg zerg Protoss protoss))))))
        (define (pick-tvz-natural-wall-depot)
          (and want-nat-depot-wall?
               (let* ([nwall (solve-terran-natural-wall bx-f by-f nx-f ny-f
