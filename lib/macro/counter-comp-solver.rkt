@@ -9246,6 +9246,19 @@
                        (tech-node-slot-duration-sec nn-node-s4)
                        1 #f 'lair-nydus-bypass))))
 
+  ;; If the Nest or its first morphs fit, avoid letting the optional
+  ;; Warren reserve the same minerals first. Keep urgent tech independent.
+  (define opening-splash
+    (and handoff-active? (not (or req-aa? sig-air-threat?))
+         (> (ht-fl comp-mix 'baneling 0.0) 0.08) ; governor-param: existing Nest unlock share
+         (not (memq 'baneling suppressed-units))
+         (zvz-splash-step ledger input)))
+  (define (warren-funded?)
+    (or (not opening-splash)
+        (>= (resource-ledger-avail-min ledger)
+            (+ (splash-step-minerals opening-splash)
+               (sc2-tech-node-min-cost (lookup-sc2-tech-node 'roach-warren))))))
+
   (define (try-promote-tech! target-sym tier reason)
     (define eff-tot (live-total-bldg-counts))
     (unless (tech-satisfied? target-sym rdy eff-tot units r-upgs p-upgs 1)
@@ -9257,7 +9270,10 @@
       ;; carries a Reactor (`tot_fac <= tot_rx + tot_tl` with `tot_tl == 0`), `'*-bare` has 0
       ;; slots forever until a 2nd parent facility is built! Promote the parent facility (`<= 3`).
       (define defer-ftl-reaper-cc?
-        (or (protoss-early-tech-throttled?
+        (or (and (eq? raw-act-sym 'roach-warren)
+                 (not (eq? tier 'T0-survival))
+                 (not (warren-funded?)))
+            (protoss-early-tech-throttled?
              race frame ally-sup eff-tot raw-act-sym
              #:confirmed-cloak-threat? (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
              #:confirmed-air-threat? (or sig-air-threat? (>= air-share 0.20))
@@ -14845,6 +14861,25 @@
   (define zerg-early-safety-sup-floor
     (max 4.0 s-safe)) ; physics: ~6-8 Zerglings (3-4 supply) or s-safe floor alongside defensive Queens
   (define zerg-early-have-def-sup eff-ally-def-sup)
+  ;; When the normal safety floor is met, the Drone quota below consumes
+  ;; all Larvae and the army loop skips even supply-neutral morphs. Ask the
+  ;; ledger for the first splash response before spending on saturation.
+  (when (and opening-splash zerg-unpressured-early-drone-phase?
+             (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))
+    (define step (zvz-splash-step ledger input))
+    (when (and step (memq (car step) '(zergling baneling))
+               (not (memq (car step) suppressed-units))
+               (tech-prereqs-ready? (car step) rdy units r-upgs))
+      (define u (car step))
+      (define n (cdr step))
+      (define node (lookup-sc2-tech-node u))
+      (ledger-try-commit!
+       ledger (ledger-request u 'counter-comp 'T1-core (tech-node-action-kind node)
+                              (splash-step-minerals step) (* n (sc2-tech-node-gas-cost node))
+                              (* n (sc2-tech-node-supply-cost node))
+                              (resolve-producer-slot-for-node ledger u)
+                              (tech-node-slot-duration-sec node) n #f 'counter-comp-train))))
+
   (cond
     [(eq? race 'Zerg)
      (define open-larva (ledger-open-slot-count ledger 'larva))

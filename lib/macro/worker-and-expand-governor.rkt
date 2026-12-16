@@ -57,10 +57,52 @@
          worker-expand-plan-early-survival-deficit?
          worker-expand-plan-holding-third?
          pvz-forge-headroom
+         zvz-splash-step
+         splash-step-minerals
          schedule-first-raid-detector!
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
+
+;; Against eight supply of Zerglings, 11 of 20 comparable Hatchery-first
+;; pro sides had a pair of Banelings within a minute. Plan only the next
+;; usable step. Existing morphs count and half the Zerglings keep fighting.
+(define (zvz-splash-step ledger input)
+  (define fp (macro-step-input-perception input))
+  (define owm (macro-step-input-owm input))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define units (macro-step-input-unit-counts input))
+  (define (enemy sym) (owm-or-fp-enemy-count owm fp sym))
+  (and (eq? (macro-step-input-race input) 'Zerg)
+       (eq? (macro-step-input-enemy-race input) 'Zerg)
+       (>= (count-equivalent-structures rdy 'hatchery) 2)
+       (< (count-equivalent-units units 'drone) WE-ZVZ-SAFE-DRONE-MAX-CAP)
+       (positive? (count-equivalent-structures rdy 'spawning-pool))
+       (< (count-equivalent-units units 'baneling) 2) ; pro-data: first pair
+       (>= (enemy 'zergling) 16) ; physics: eight supply of Zerglings
+       (zero? (+ (enemy 'roach) (enemy 'ravager) (enemy 'mutalisk)))
+       (let* ([need (- 2 (count-equivalent-units units 'baneling))]
+              [screen (quotient (ledger-open-slot-count ledger 'zergling) 2)]
+              [gas (resource-ledger-avail-gas ledger)]
+              [morph (lookup-sc2-tech-node 'baneling)]
+              [affordable (quotient gas (sc2-tech-node-gas-cost morph))])
+         (cond
+           [(zero? (count-equivalent-structures tot 'baneling-nest))
+            (and (>= (count-equivalent-units units 'drone) 19) ; pro-data: same Pool tech unlock as the composition solver
+                 (>= gas (sc2-tech-node-gas-cost (lookup-sc2-tech-node 'baneling-nest)))
+                 (cons 'baneling-nest 1))]
+           [(or (zero? (count-equivalent-structures rdy 'baneling-nest))
+                (not (positive? affordable))) #f]
+           [(positive? screen) (cons 'baneling (min need screen affordable))]
+           [(and (< (count-equivalent-units units 'zergling) 2)
+                 (positive? (ledger-open-slot-count ledger 'larva))
+                 (positive? (resource-ledger-avail-supply ledger)))
+            (cons 'zergling 1)] ; physics: one Larva produces two Zerglings
+           [else #f]))))
+
+(define (splash-step-minerals step)
+  (if step (* (cdr step) (sc2-tech-node-min-cost (lookup-sc2-tech-node (car step)))) 0))
 
 ;; A one-base defense can stay below the normal 26-worker upgrade threshold
 ;; through several waves. Against unarmored Zerglings, +1 takes a Zealot
@@ -3992,6 +4034,7 @@
              (hash-has-key? etas 'high-templar)
              (hash-has-key? etas 'archon)
              (hash-has-key? etas 'disruptor))))
+  (define splash-step (and handoff-active? (zvz-splash-step ledger input)))
   (define urgent-combat-spike-min-headroom
     (cond
       [(and handoff-active? (not (eq? posture 'defend-worker-rush))
@@ -4092,6 +4135,10 @@
     ;; Honor an expansion the build order already funded or reserved. Once
     ;; construction is observed, the next site can be funded as usual.
     (when (and want-expand-now? (zero? same-step-exp-cnt)
+               (or (not splash-step) mined-out-emergency-expand? patch-halving-due?
+                   (>= (resource-ledger-avail-min ledger)
+                       (+ (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))
+                          (splash-step-minerals splash-step))))
                (or (= urgent-combat-spike-min-headroom 0)
                    mined-out-emergency-expand?
                    patch-halving-due?

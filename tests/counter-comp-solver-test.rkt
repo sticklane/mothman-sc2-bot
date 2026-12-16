@@ -9220,6 +9220,57 @@
               (format "w72-pro-pvt-ca: 96-army-sup Bio PvT lifts Chargelot >= 30% + HT/Archon >= 14% and decays Immortal <= 5% (mix=~a)"
                       mix-w72-pvt-late)))
 
+;; Hatchery-first ZvZ after handoff. The safety floor already permits Drones.
+(let ()
+  (define (response #:wave [wave 20] #:minerals [bank 280] #:gas [gas 100]
+                    #:lings [lings 6] #:banes [banes 0] #:bases [bases 2]
+                    #:nest [nest 1] #:warren [warren 1] #:cap [cap 62]
+                    #:other [other #hasheq()])
+    (define roaches (* 3 warren))
+    (define input
+      (mk-step-input
+       #:frame 5200 #:race 'Zerg #:enemy-race 'Zerg
+       #:minerals bank #:gas gas #:supply-cap cap #:larva-count 4
+       #:supply-used (+ 34 (quotient (+ lings banes) 2) (* 2 roaches))
+       #:mineral-harvesters 25 #:gas-harvesters 3
+       #:ready-bldgs (hasheq 'hatchery bases 'spawning-pool 1 'extractor 1
+                             'roach-warren warren 'baneling-nest nest)
+       #:open-slots (hasheq 'larva 4 'zergling lings 'worker 28)
+       #:units (hasheq 'drone 28 'baneling banes 'zergling lings
+                       'queen 3 'overlord 6 'roach roaches)
+       #:researched-upgrades '(metabolic-boost)
+       #:owm (mk-owm-summary #:frame 5200 #:enemy-race 'Zerg #:confirmed-bases 2
+                              #:believed-army-sup (quotient wave 2)
+                              #:believed-army-val (* wave 25) #:imminent-sup 0
+                              #:known-units (hash-set other 'zergling wave))))
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (macro-step-output-orders (step-macro-engine! st input)))
+  (define (orders plan unit)
+    (for/sum ([o (in-list plan)] #:when (eq? unit (macro-order-sym o)))
+      (macro-order-count o)))
+  (define limited (response #:wave 16))
+  (check-equal? (orders limited 'baneling) 2)
+  (check-equal? (orders limited 'drone) 4)
+  (check-equal? (orders limited 'hatchery) 0)
+  (define funded (response #:minerals 325 #:warren 0))
+  (check-equal? (orders funded 'hatchery) 1)
+  (check-equal? (orders funded 'baneling) 2)
+  (check-equal? (orders (response #:minerals 150 #:warren 0 #:nest 0) 'baneling-nest) 1)
+  (check-equal? (orders (response #:minerals 150 #:warren 0) 'baneling) 2)
+  (check-equal? (orders (response #:lings 2) 'baneling) 1)
+  (check-equal? (orders (response #:lings 0) 'zergling) 1)
+  (check-equal? (orders (response #:lings 0 #:cap 40) 'zergling) 0)
+  (check-equal? (orders (response #:banes 1) 'baneling) 1)
+  (check-equal? (orders (response #:gas 25) 'baneling) 1)
+  (for ([plan (list (response #:wave 15) (response #:gas 24)
+                    (response #:banes 2) (response #:bases 1)
+                    (response #:other (hasheq 'roach 6))
+                    (response #:other (hasheq 'mutalisk 6))
+                    (response #:other (hasheq 'ravager 6)))])
+    (check-equal? (orders plan 'baneling) 0)
+    (check-equal? (orders plan 'hatchery) 1)))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)
