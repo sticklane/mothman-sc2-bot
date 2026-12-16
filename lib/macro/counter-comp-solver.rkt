@@ -58,6 +58,7 @@
          detect-early-tvp-3gate-chargelot-rush?
          pvz-phoenix-cap-metrics
          zvt-mass-viking-ground-pivot?
+         terran-reaper-defense-ready?
          zerg-reaper-defense-ready?
          zvp-heavy-immortal-comp?
          terran-max-live-ravens-cc
@@ -109,6 +110,24 @@
 (define CC-HIGH-BANK-CAPITAL-GAS-MIN  400)   ; physics: >= 400G Vespene reserve unlocks >100G siege-breaker/capital bank flush
 (define CC-SIEGE-BREAKER-CAPITAL-SYMS
   '(battlecruiser thor liberator brood-lord carrier tempest colossus))
+
+(define (terran-reaper-defense-ready? fp anchors safety-floor)
+  (define home (and (hash? anchors) (hash-ref anchors 'main #f)))
+  (and (frame-perception? fp) (pair? home) (real? (car home)) (real? (cdr home))
+       (not (fp-enemy-near-th-38? fp))
+       (let ([marines 0] [support 0.0])
+         (fp-grid-for-each-within
+          (frame-perception-ally-ground-grid fp)
+          (car home) (cdr home) 34.0 ; physics: inner home threat perimeter
+          (lambda (e _d2)
+            (when (fp-entry-ready-ally? e)
+              (case (fp-entry-sym e)
+                [(marine) (set! marines (add1 marines))]
+                [(hellion hellbat cyclone) (set! support (+ support (fp-entry-sup e)))])))
+          #:include-bldgs? #f)
+         (and (>= marines TERRAN-REAPER-STAB-MARINES)
+              (positive? support)
+              (>= (+ marines support) safety-floor)))))
 
 (define (zerg-reaper-defense-ready? fp anchors reapers safety-floor)
   (zerg-home-guard-ready? fp anchors (max reapers safety-floor)))
@@ -14728,8 +14747,19 @@
          (not imminent-home-danger?) (not contested-inner-breach?)
          (zerg-reaper-defense-ready? fp (macro-step-input-anchors-xy input)
                                      enemy-reaper-cnt-main s-safe)))
+  ;; A Reaper forecast can persist after a raid. Once the main is
+  ;; guarded, let additional units compete with the natural normally.
+  (define guarded-terran-natural?
+    (and (eq? race 'Terran) early-mass-reaper-threat?
+         (= r-bases 1) (eq? posture 'macro-expand)
+         (not home-under-attack?) (not imminent-home-danger?)
+         (not contested-inner-breach?)
+         (for/or ([rv (in-list (resource-ledger-reservations ledger))])
+           (eq? (ledger-request-action-kind (ledger-reservation-req rv)) 'expand))
+         (terran-reaper-defense-ready? fp (macro-step-input-anchors-xy input) s-safe)))
   (define (urgent-reaper-defender? u)
     (and early-mass-reaper-threat?
+         (not guarded-terran-natural?)
          (case race
            [(Protoss) (eq? u 'stalker)]
            [(Terran)  (or (memq u '(hellion cyclone marauder))

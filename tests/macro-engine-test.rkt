@@ -1848,6 +1848,27 @@
   (check-equal? (zerg-reaper-defense-count (known 1 1) fp 1 4) 4)
   (check-equal? (zerg-reaper-defense-count (known 2 5) fp 1 3) 5))
 
+(test-case "TvT can save for the natural only with a local guard and a clear perimeter"
+  (define home (hasheq 'main (cons 32.0 32.0)))
+  (define (covered? #:x [x 40] #:progress [progress 1.0] #:marines [n 6]
+                    #:floor [floor 8] #:attack? [attack? #f] #:anchors [anchors home])
+    (define fp
+      (build-frame-perception
+       7000
+       (cons (mk-fp-unit 1 'hellion x 33 #:build-progress progress)
+             (for/list ([i n]) (mk-fp-unit (+ 10 i) 'marine 36 (+ 30 i))))
+       (list (mk-fp-unit 100 'orbital-command 32 32))
+       (if attack? (list (mk-fp-unit 200 'reaper 35 33)) '())
+       '() #:race 'Terran))
+    (terran-reaper-defense-ready? fp anchors floor))
+  (check-true (covered?))
+  (check-false (covered? #:attack? #t))
+  (check-false (covered? #:anchors (hasheq)))
+  (check-false (covered? #:floor 9))
+  (check-false (covered? #:marines 5 #:floor 7))
+  (check-false (covered? #:marines 13 #:x 100))
+  (check-false (covered? #:marines 13 #:progress 0.5)))
+
 (test-case "ZvT emergency priority depends on ready defenders near home"
   (define (covered? x progress reapers floor)
     (define fp
