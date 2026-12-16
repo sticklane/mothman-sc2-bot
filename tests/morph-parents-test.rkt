@@ -1,0 +1,62 @@
+#lang racket/base
+(require rackunit racket/set racket/list
+         "../lib/macro/morph-parents.rkt"
+         "../lib/perception/frame-perception.rkt")
+
+(define (unit id [sym 'zergling] [x 32.0] #:energy [e 0] #:hp [hp 100])
+  (hasheq 'id id 'tag id 'unit-type sym 'type sym 'hp hp 'max-hp 100
+          'x x 'y 32.0 'build-progress 1.0 'energy e))
+(define (choose units #:target [target 'baneling] #:count [n 1]
+                #:bound [bound (seteqv)] #:visible [visible '()]
+                #:owners [owners #hasheqv()] #:claimed [claimed (seteqv)]
+                #:enemy [enemy '()] #:static [static '()] #:storm [storm #f])
+  (define fp (build-frame-perception 0 units '() enemy static #:race 'Zerg))
+  (map (lambda (u) (hash-ref u 'id))
+       (select-morph-parents fp target n claimed bound
+                             (lambda (u) (memv (hash-ref u 'id) visible)) owners
+                             #:storm-soon? storm
+                             #:order-aids (lambda (u) (hash-ref u 'aids '())))))
+
+(test-case "Use reachable reserves without blocking a funded batch"
+  (define group (map unit (range 1 11)))
+  (define owners (for/hasheqv ([id (in-range 1 7)])
+                   (values id (if (odd? id) 'harass-prong-a 'harass-prong-b))))
+  (define bound (list->seteqv (range 1 10)))
+  (define (pick n)
+    (choose group #:count n #:bound bound #:visible '(10) #:owners owners))
+  (check-equal? (pick 1) '(7))
+  (check-equal? (pick 7) '(7 8 9 10 1 2 3))
+  (check-equal? (choose group #:count 7 #:bound bound #:visible '(10)) '(1 2 3 4 5 6 7))
+  (check-equal? (choose group #:count 6 #:bound (seteqv 2) #:owners owners) '(2 7 8 9 10 1))
+  (check-equal? (choose (take group 6) #:count 8 #:owners owners) '(1 2 3 4 5 6)))
+
+(test-case "Skip unavailable units and avoid enemies that can interrupt the morph"
+  (define candidates
+    (list (unit 0) (unit 1) (hash-set (unit 2) 'hallucination #t)
+          (hash-set (unit 3) 'build-progress 0.4) (unit 4 'roach)
+          (unit 5) (unit 6 'zergling 75.0)))
+  (define (pick enemy static)
+    (choose candidates #:count 5 #:claimed (seteqv 1) #:enemy enemy #:static static))
+  (check-equal? (pick (list (unit 7 'marine 44.0)) '()) '(6))
+  (check-equal? (pick '() (list (unit 8 'photon-cannon 40.0))) '(6))
+  (check-equal? (pick (list (unit 9 'probe)) (list (unit 10 'pylon))) '(5 6)))
+
+(test-case "Other unit morphs still respect channeling and Overlord exceptions"
+  (for ([source '(roach hydralisk corruptor)] [target '(ravager lurker brood-lord)])
+    (check-equal? (choose (list (unit 1 source) (unit 2 source))
+                          #:bound (seteqv 2) #:target target) '(2)))
+  (check-equal? (choose (list (hash-set (unit 1 'corruptor) 'aids '(2324)))
+                        #:target 'brood-lord) '())
+  (for ([target '(overseer overlord-transport)])
+    (check-equal? (choose (list (unit 1 'overlord)) #:target target
+                          #:enemy (list (unit 2 'marine))) '(1))))
+
+(test-case "Templars merge in complete pairs and preserve Storm unless injured"
+  (define templars (list (unit 1 'high-templar #:energy 75)
+                         (unit 2 'high-templar #:energy 20)
+                         (unit 3 'dark-templar)
+                         (unit 4 'high-templar #:energy 90 #:hp 20)))
+  (check-equal? (choose templars #:target 'archon #:count 2) '(3 2 1 4))
+  (check-equal? (choose templars #:target 'archon #:count 2 #:storm #t) '(3 2))
+  (check-equal? (choose (list (first templars) (last templars)) #:target 'archon #:storm #t) '())
+  (check-equal? (choose (list (second templars) (last templars)) #:target 'archon #:storm #t) '(2 4)))

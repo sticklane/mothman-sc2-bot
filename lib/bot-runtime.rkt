@@ -32,6 +32,7 @@
                   current-tactical-neutral-units
                   current-tactical-expansion-centers)
          (only-in "tactics/squad-registry.rkt"
+                  squad-registry-tag-owner
                   sweep-pad-status squad-registry-sweep-target
                   squad-registry-dispatch-counts)
          "mirror-mind-predictor.rkt"
@@ -75,6 +76,7 @@
                   opening-hatchery-walk-due?)
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
+         "macro/morph-parents.rkt"
          "macro/proxy-dispatch.rkt"
          "macro/expansion-cancel.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
@@ -10388,23 +10390,13 @@
            (set! macro-intents (append (reverse icmds) macro-intents)))]
 
         [(morph-unit-batch)
-         (define-values (parent-sym per-out)
-           (case sym
-             [(archon)             (values 'high-templar 2)] ; physics: 2 Templars per Archon
-             [(ravager)            (values 'roach 1)] ; physics: 1 Roach per Ravager
-             [(baneling)           (values 'zergling 1)] ; physics: 1 Zergling per Baneling
-             [(lurker)             (values 'hydralisk 1)] ; physics: 1 Hydralisk per Lurker
-             [(brood-lord)         (values 'corruptor 1)] ; physics: 1 Corruptor per Brood Lord
-             [(overseer overlord-transport) (values 'overlord 1)] ; physics: 1 Overlord per Overseer/Dropperlord
-             [else                 (values 'zergling 1)])) ; physics: 1 parent unit fallback
-         (define non-combat-morph? (memq sym '(overseer overlord-transport)))
+         (define (morph-visible? u)
+           (fp2:in-fairplay-viewport?
+            eff-cam-x eff-cam-y
+            (exact->inexact (hash-ref u 'x base-x))
+            (exact->inexact (hash-ref u 'y base-y))))
          (define (morph-cand-bound-or-onscreen? u)
-           (define uid (hash-ref u 'id 0)) ; physics: 0 null tag
-           (or (set-member? bound-cg09-tags uid)
-               (fp2:in-fairplay-viewport?
-                eff-cam-x eff-cam-y
-                (exact->inexact (hash-ref u 'x base-x))
-                (exact->inexact (hash-ref u 'y base-y)))))
+           (or (set-member? bound-cg09-tags (hash-ref u 'id)) (morph-visible? u)))
          (define psi-storm-researched?
            (and (eq? sym 'archon)
                 (if (set? researched-upgs)
@@ -10421,72 +10413,15 @@
                       (and (memq (fast-canonical-structure-sym (unit-type-sym b)) '(templar-archive templar-archives))
                            (memv 1126 (extract-record-order-aids b)) ; sc2-constant: 1126 = RESEARCH_PSISTORM
                            (<= (bldg-first-order-rem-sec b 79.0) 20.0)))))) ; sc2-constant: 79.0s PsiStorm research; <=20.0s ETA protects >=50e HTs
-         (define (ht-low-hp-survival-emerg? u)
-           (define uhp (exact->inexact (safe-finite-real (hash-ref u 'hp (hash-ref u 'health 40.0)) 40.0))) ; sc2-constant: 40 HT max HP
-           (define raw-mhp (exact->inexact (safe-finite-real (hash-ref u 'max-hp (hash-ref u 'health-max (hash-ref u 'max-health 40.0))) 40.0)))
-           (< (/ uhp (if (> raw-mhp 0.0) raw-mhp 40.0)) 0.40)) ; governor-param: <40% HP emergency Archon merge survival
-         (define raw-cands
-           (filter (lambda (u)
-                     (define uid (hash-ref u 'id 0)) ; physics: 0 null tag
-                     (define ut-sym (fast-canonical-unit-sym (unit-type-sym u)))
-                     (define ht-emerg? (and (eq? sym 'archon) (eq? ut-sym 'high-templar) (ht-low-hp-survival-emerg? u)))
-                     (and (> uid 0) ; physics: positive unit tag
-                          (not (set-member? claimed-producers uid))
-                          (if (eq? sym 'archon)
-                              (or (eq? ut-sym 'dark-templar)
-                                  (and (eq? ut-sym 'high-templar)
-                                       (or (not psi-storm-ready-or-soon?)
-                                           ht-emerg?
-                                           (< (safe-finite-real (hash-ref u 'energy 0.0) 0.0) 50.0)))) ; pro-data: never merge HT >=50.0e with Storm ready/<=20s unless <40% HP
-                              (eq? ut-sym parent-sym))
-                          (or non-combat-morph?
-                              ht-emerg?
-                              (let ([ux (exact->inexact (hash-ref u 'x base-x))]
-                                    [uy (exact->inexact (hash-ref u 'y base-y))])
-                                (and (not (memv 2324 (extract-record-order-aids u))) ; sc2-constant: 2324 = EFFECT_CAUSTICSPRAY active channel
-                                     (not (ormap (lambda (e)
-                                                   (and (hash? e)
-                                                        (combat-unit-record? e)
-                                                        (<= (fast-dist2d ux uy
-                                                                         (exact->inexact (hash-ref e 'x 9999.0)) ; physics: 9999 sentinel
-                                                                         (exact->inexact (hash-ref e 'y 9999.0))) ; physics: 9999 sentinel
-                                                            12.0))) ; physics: 12.0t frontline combat exclusion so units never cocoon mid-fight
-                                                 enemy-units))
-                                     (not (ormap (lambda (eb)
-                                                   (and (hash? eb)
-                                                        (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                                              '(photon-cannon missile-turret spore-crawler spine-crawler bunker planetary-fortress))
-                                                        (<= (fast-dist2d ux uy
-                                                                         (exact->inexact (hash-ref eb 'x 9999.0)) ; physics: 9999 sentinel
-                                                                         (exact->inexact (hash-ref eb 'y 9999.0))) ; physics: 9999 sentinel
-                                                            12.0))) ; physics: 12.0t armed static-defense exclusion so units never cocoon under turret/cannon fire
-                                                 enemy-bldgs)))))))
-                   ally-units))
-         ;; Prioritize units already bound in CG 0..9 or inside `(eff-cam-x, eff-cam-y)` first;
-         ;; for Archon merges, tie-break by ascending energy so spellless Templars merge first.
-         (define cands
-           (sort raw-cands <
-                 #:key (lambda (u)
-                         (define uid (hash-ref u 'id 0)) ; physics: 0 null tag
-                         (define loc-rank
-                           (cond
-                             [(set-member? bound-cg09-tags uid) 0.0] ; governor-param: CG 0..9 bound unit first
-                             [(fp2:in-fairplay-viewport?
-                               eff-cam-x eff-cam-y
-                               (exact->inexact (hash-ref u 'x base-x))
-                               (exact->inexact (hash-ref u 'y base-y)))
-                              1.0] ; governor-param: on-screen unit second
-                             [else 2.0])) ; governor-param: off-screen unbound unit last
-                         (if (eq? sym 'archon)
-                             (+ (* 1000.0 loc-rank)
-                                (exact->inexact (safe-finite-real (hash-ref u 'energy 0.0) 0.0))) ; physics: 0.0 energy default
-                             loc-rank))))
-         (define avail-groups (quotient (length cands) per-out))
-         (when (> avail-groups 0)
-           (define chosen (take cands (* (min cnt avail-groups) per-out)))
+         (define chosen
+           (select-morph-parents
+            step-fp sym cnt claimed-producers bound-cg09-tags morph-visible?
+            (squad-registry-tag-owner (t2:tactics-engine-state-registry (rt-tactics-engine-state rt)))
+            #:storm-soon? psi-storm-ready-or-soon? #:order-aids extract-record-order-aids))
+         (when (pair? chosen)
            (for ([u (in-list chosen)]) (set-add! claimed-producers (hash-ref u 'id 0)))
            (define-values (admissible-chosen offscreen-unbound-chosen)
-             (if (= per-out 1) ; physics: single-parent Zerg unit morph
+             (if (not (eq? sym 'archon)) ; single-parent Zerg unit morph
                  (partition morph-cand-bound-or-onscreen? chosen)
                  (values chosen '())))
            (when (pair? admissible-chosen)
@@ -10508,7 +10443,7 @@
                            pending-inflight-morphs)))
              (set! macro-intents (append (reverse icmds-adm) macro-intents)))
            (define unbound-for-glance
-             (if (= per-out 1)
+             (if (not (eq? sym 'archon))
                  offscreen-unbound-chosen
                  (filter (lambda (u) (not (morph-cand-bound-or-onscreen? u))) chosen)))
            (when (pair? offscreen-unbound-chosen)
