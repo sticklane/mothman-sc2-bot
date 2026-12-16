@@ -4,7 +4,7 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt")
 
-(provide unanswered-aircraft? air-raid-shelter)
+(provide unanswered-aircraft? air-raid-shelter tower-protects-workers?)
 
 (define (active-air-tower? e)
   (define s (fp-entry-sym e))
@@ -16,18 +16,21 @@
        (or (not (eq? s 'photon-cannon))
            (hash-ref u 'powered? (hash-ref u 'is-powered #t)))))
 
+(define (unrevealed? e x y detected-at?)
+  (define cloak (hash-ref e 'cloak (hash-ref e 'cloak-state #f)))
+  (or (memq cloak '(1 cloaked)) ; sc2-constant: Cloaked, unlike CloakedDetected
+      (hash-ref e 'is-shimmer? #f)
+      (and (not (memq cloak '(2 cloaked-detected)))
+           (or (hash-ref e 'cloaked #f) (hash-ref e 'is-cloaked #f))
+           (not (detected-at? x y)))))
+
 ;; Measure return fire at the attacker. A Bunker needs a passenger
 ;; with an air weapon before it can cover anyone. If a worker needs
 ;; sustained cover, require a static defense covering both positions.
 (define (unanswered-aircraft? fp e x y er
                               #:cover-worker [worker #f]
                               #:detected-at? [detected-at? (lambda (x y) #f)])
-  (define cloak (hash-ref e 'cloak (hash-ref e 'cloak-state #f)))
-  (or (memq cloak '(1 cloaked)) ; sc2-constant: Cloaked, unlike CloakedDetected
-      (hash-ref e 'is-shimmer? #f)
-      (and (not (memq cloak '(2 cloaked-detected)))
-           (or (hash-ref e 'cloaked #f) (hash-ref e 'is-cloaked #f))
-           (not (detected-at? x y)))
+  (or (unrevealed? e x y detected-at?)
       (not
        (fp-grid-ormap-within
         (frame-perception-ally-all-grid fp) x y
@@ -53,6 +56,39 @@
                           (<= (+ (sqr (- (fp-entry-x d) (hash-ref worker 'x)))
                                  (sqr (- (fp-entry-y d) (hash-ref worker 'y))))
                               (sqr reach)))))))))))
+
+(define (tower-protects-workers? fp tower enemy d2 px py)
+  ;; Only ignore an aircraft the tower can shoot while the workers
+  ;; remain outside the aircraft's ground range.
+  (define es (fp-entry-sym enemy))
+  (define ts (fp-entry-sym tower))
+  (define u (fp-entry-unit enemy))
+  (and (fp-entry-air? enemy)
+       (not (unrevealed? u (fp-entry-x enemy) (fp-entry-y enemy) (lambda (_x _y) #f)))
+       (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
+       (sc2-unit-can-attack-ground? es)
+       (let* ([stats (sc2-unit-combat-stats es)]
+              [er (unit-collision-radius es)]
+              ;; All three workers share the same collision radius.
+              [fire (+ er (hash-ref stats 'ground-range) (unit-collision-radius 'drone))]
+              [cover (+ er (unit-collision-radius ts)
+                        (hash-ref (sc2-unit-combat-stats ts) 'air-range))])
+         (and (zero? (hash-ref stats 'splash-radius))
+              (> d2 (sqr fire))
+              (<= (+ (sqr (- (fp-entry-x tower) (fp-entry-x enemy)))
+                     (sqr (- (fp-entry-y tower) (fp-entry-y enemy))))
+                  (sqr cover))
+              ;; A worker close enough to stop can still be on the exposed
+              ;; edge of a spread-out group. Do not hold that group here.
+              (not (fp-grid-ormap-within
+                    (frame-perception-ally-ground-grid fp) px py
+                    4.0 ; physics: group MOVE arrival radius
+                    (lambda (w _)
+                      (and (fp-entry-true-worker? w)
+                           (<= (+ (sqr (- (fp-entry-x w) (fp-entry-x enemy)))
+                                  (sqr (- (fp-entry-y w) (fp-entry-y enemy))))
+                               (sqr fire))))
+                    #:include-bldgs? #f))))))
 
 ;; In an air chase an undefended expansion can leave the entire line in
 ;; the open. Look for a short exit behind a detector with enough reach
@@ -82,7 +118,7 @@
                 (define y (+ ty (* 2.0 (/ dy d))))
                 (define d2 (+ (sqr (- x sx)) (sqr (- y sy))))
                 (when (and (< d2 best-d2)
-                           (safe? x y))
+                           (safe? x y e))
                   (set! best (cons x y))
                   (set! best-d2 d2))))))
          best)))

@@ -1872,15 +1872,16 @@
        (for ([old-tid (in-list (hash-keys raid-evac-state-ht))])
          (release-raid-base-workers! old-tid)))
 
-     (define (raid-point-has-enemy? px py rad)
+     (define (raid-point-has-enemy? px py rad [tower #f])
        (or (fp-grid-ormap-within
             raid-enemy-grid px py rad
-            (lambda (ee _d2)
+            (lambda (ee d2)
               (define eu (fp-entry-unit ee))
               (and (hash? eu)
                    (not (rec-hallucination? eu))
                    (or (combat-unit-record? eu #t)
-                       (widow-mine-sym? (canon-unit-sym eu)))))
+                       (widow-mine-sym? (canon-unit-sym eu)))
+                   (not (and tower (tower-protects-workers? step-fp tower ee d2 px py)))))
             #:include-bldgs? #f)
            (ormap (lambda (at)
                     (<= (dist2d px py
@@ -1933,14 +1934,14 @@
          (and (pair? miners)
               (air-raid-shelter
                step-fp sx sy rcx rcy (map canon-unit-sym raiders)
-               (lambda (x y)
+               (lambda (x y tower)
                  (and (placement:placement-in-playable-bounds? x y)
                       (or (not map-grids) (placement:sc2-grid-pathable? map-grids x y #t))
-                      (not (raid-point-has-enemy? x y 9.5)) ; physics: mineral raid entry radius
+                      (not (raid-point-has-enemy? x y 9.5 tower)) ; physics: mineral raid entry radius
                       ;; The dispatcher stops issuing MOVE within four tiles.
                       ;; Keep a safe arrival here while the raid continues.
                       (or (> (dist2d sx sy x y) 4.0) ; physics: evacuation arrival radius
-                          (not (raid-point-has-enemy? sx sy 9.5)))
+                          (not (raid-point-has-enemy? sx sy 9.5 tower)))
                       (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
                       (for/and ([p (in-list active-nuke-pts)])
                         (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out

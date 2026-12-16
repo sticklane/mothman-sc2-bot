@@ -17653,6 +17653,48 @@
       "p1_units": [["drone", 16, -3.2, 0], ["queen", 1, 2.6, -1], ["zergling", 10, 3, 1]],
       "p2_units": [["reaper", 4, 9.5, 0]],
       "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd32-tvt-banshee-mineral-cover",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Two cloaked Banshees approach the mineral line from the side. A Missile Turret covers the workers. A second Command Center offers an evacuation route.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "215c1357797ad72fd91f02508de29a4c2010e19a69f6d2d3f5125e609cd8f9bb",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "banshee-defense", "detection-mineral-guard"],
+      "p2_upgrades": ["BansheeCloak"],
+      "p2_pre_cloaked": true,
+      "p1_units": [["scv", 16, -3.2, 0], ["missile-turret", 1, -4, -5], ["command-center", 1, 3, -24]],
+      "p2_units": [["banshee", 2, -4, 9.5]],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd33-tvt-banshee-distant-cover",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Two cloaked Banshees approach the mineral line from the side. A Missile Turret covers the route to the other base. A second Command Center offers an evacuation route.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "215c1357797ad72fd91f02508de29a4c2010e19a69f6d2d3f5125e609cd8f9bb",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "banshee-defense", "detection-mineral-guard"],
+      "p2_upgrades": ["BansheeCloak"],
+      "p2_pre_cloaked": true,
+      "p1_units": [["scv", 16, -3.2, 0], ["missile-turret", 1, -4, -16], ["command-center", 1, 3, -24]],
+      "p2_units": [["banshee", 2, -4, 9.5]],
+      "max_loops": 960
     }
   ]
 }

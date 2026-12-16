@@ -6,6 +6,7 @@
 ;; A flying raider trails a group of workers. The spare base lies much
 ;; farther east than the detector. Compare actual group MOVE destinations.
 (define (retreat race tower #:x [x 49.0] #:progress [progress 1.0]
+                  #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
                   #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
@@ -38,15 +39,25 @@
   (void (step-live-bot-runtime! rt obs))
   (define arrived
     (for/list ([w (in-list workers)])
-      (hash-set* w 'x 51.0 'order-ability-id 0)))
+      (hash-set* w 'x (if (and edge? (= (hash-ref w 'id) 104)) 47.5 51.0)
+                 'order-ability-id 0)))
+  (define (workers-at f)
+    (cond [(and chase (>= f 11116)) arrived]
+          [(and arrive? (>= f 11052)) arrived]
+          [else workers]))
+  ;; After the group has crossed the tower, the aircraft closes from
+  ;; the west. Keep the workers still so any second departure is visible.
+  (define (opposition f)
+    (if (and chase (>= f 11116))
+        (list (hash-set* (car enemies) 'x chase 'cloak (if hidden? 1 2)))
+        enemies))
   (define targets
-    (for*/list ([f (in-range 11020 11100 4)]
+    (for*/list ([f (in-range 11020 (if chase 11200 11100) 4)]
                 [cmd (in-list
                       (fairplay-step-result-wire-unit-commands
                        (hash-ref (step-live-bot-runtime!
-                                  rt (hash-set* obs 'frame f 'enemy-units enemies
-                                                 'ally-units (if (and arrive? (>= f 11052))
-                                                                 arrived workers)))
+                                  rt (hash-set* obs 'frame f 'enemy-units (opposition f)
+                                                 'ally-units (workers-at f)))
                                  'fairplay-step-result)))]
                 #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                             (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))
@@ -74,3 +85,18 @@
 (test-case "An unpowered Cannon cannot protect fleeing Probes"
   (for ([p (in-list (retreat 'Protoss 'photon-cannon #:power #f))])
     (check-= (car p) 90.0 1.0)))
+
+(for ([race '(Zerg Terran Protoss)] [tower '(spore-crawler missile-turret photon-cannon)])
+  (test-case (format "~a miners stay behind a firing tower until the attacker can reach them" race)
+    ;; The Banshee is seven tiles from the tower but nine from the workers.
+    (for ([p (in-list (retreat race tower #:chase 42.0))])
+      (check-= (car p) 51.0 1.0))
+    ;; If the Banshee gets close enough to shoot, release the group.
+    (check-not-false (for/or ([p (in-list (retreat race tower #:chase 46.0))])
+                       (> (car p) 60.0)))))
+
+(test-case "Keep evacuating if one miner is in reach or the pursuer remains hidden"
+  (for ([path (in-list (list (retreat 'Terran 'missile-turret #:chase 42.0 #:edge? #t)
+                             (retreat 'Zerg 'spore-crawler #:chase 42.0 #:hidden? #t)))])
+    (check-= (caar path) 51.0 1.0)
+    (check-not-false (for/or ([p (in-list (cdr path))]) (> (car p) 60.0)))))

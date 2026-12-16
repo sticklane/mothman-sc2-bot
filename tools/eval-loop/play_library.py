@@ -31,6 +31,10 @@ DRILLS = {
     ],
     ("TvP", "Adept"): ["sc2-econ-e03-3adept-scv-mineral-defense"],
     ("ZvT", "Hellion"): ["sc2-def-rd03-zvt-hellion-runby-defense"],
+    ("TvT", "Banshee"): [
+        "sc2-def-rd32-tvt-banshee-mineral-cover",
+        "sc2-def-rd33-tvt-banshee-distant-cover",
+    ],
     ("ZvT", "Banshee"): ["sc2-def-rd09-zvt-cloaked-banshee-defense"],
     ("PvT", "Banshee"): ["sc2-def-rd10-pvt-cloaked-banshee-defense"],
     ("TvZ", "Mutalisk"): ["sc2-def-rd11-tvz-mutalisk-harass-defense"],

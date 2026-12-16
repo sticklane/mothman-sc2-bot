@@ -238,7 +238,20 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 307)
+        self.assertEqual(len(specs), 309)
+        near = next(s for s in specs if s.id == "sc2-def-rd32-tvt-banshee-mineral-cover")
+        far = next(s for s in specs if s.id == "sc2-def-rd33-tvt-banshee-distant-cover")
+        self.assertEqual(near.p2_units, far.p2_units)
+        self.assertEqual(near.origin_match_id, far.origin_match_id)
+        for scenario, offset in ((near, -5), (far, -16)):
+            self.assertTrue(scenario.use_main_base)
+            self.assertTrue(scenario.p2_pre_cloaked)
+            self.assertEqual(scenario.scoring_mode, "mineral-defense")
+            self.assertEqual(scenario.p1_units, [
+                ("scv", 16, -3.2, 0), ("missile-turret", 1, -4, offset),
+                ("command-center", 1, 3, -24),
+            ])
+            self.assertEqual(scenario.p2_units, [("banshee", 2, -4, 9.5)])
         for sid in ("sc2-def-rd30-zvt-queen-ling-reaper-defense",
                     "sc2-def-rd31-zvt-queen-speedling-reaper-defense"):
             defense = next(s for s in specs if s.id == sid)
