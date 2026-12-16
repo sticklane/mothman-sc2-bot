@@ -1970,7 +1970,7 @@
          ;; Matching an enemy natural is a recovery rule for one-base play.
          ;; An established two-base timing already has its natural. Keep its
          ;; budget until the build branches, hands off or reaches its deadline.
-         (not (and (eq? (bo-playbook-archetype pb) 'two-base-timing)
+         (not (and (memq (bo-playbook-archetype pb) '(two-base-timing roach-ravager-timing))
                    (>= r-bases 2))) ; physics: Main and completed Natural
          (>= frame cheese-min-pivot-frame)
          (not cheese-first-key-unit-in-flight?)

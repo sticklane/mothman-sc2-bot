@@ -1654,7 +1654,7 @@
   (define pb (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager))
   (define hit (bo-cheese-meta-hit-trigger (bo-playbook-cheese-meta pb)))
   (define start (SC2-SECONDS->FRAMES (hash-ref hit 'min-sec)))
-  (define end (+ start (SC2-SECONDS->FRAMES 20))) ; earliest natural pivot
+  (define end (+ start (SC2-SECONDS->FRAMES 20))) ; first attack readiness window
   (for ([drain '(0 1 2)])
     (define ready? #f)
     (run-headless-macro-trajectory
@@ -1705,13 +1705,16 @@
   (check-equal? response 'PvZ-ANTI-EARLY-POOL))
 
 (test-case "Two-base timings keep their attack budget against an enemy natural, then release it"
-  (for ([id '(pvz-32p-8gate-chargelot-prism tvz-reaper-fe-hellion-banshee zvt-42d-queen-ling-nydus)]
-        [race '(Protoss Terran Zerg)]
-        [script '(peaceful-macro-cross peaceful-macro-3base peaceful-macro-cross)])
+  (for ([id '(pvz-32p-8gate-chargelot-prism tvz-reaper-fe-hellion-banshee zvt-42d-queen-ling-nydus
+              zvp-19d-speedling-roach-ravager)]
+        [race '(Protoss Terran Zerg Zerg)]
+        [script '(peaceful-macro-cross peaceful-macro-3base peaceful-macro-cross peaceful-macro-3base)])
     (define pb (lookup-playbook-by-id id))
     (define cm (bo-playbook-cheese-meta pb))
     (define hit (hash-ref (bo-cheese-meta-hit-trigger cm) 'min-sec))
     (define sample (SC2-SECONDS->FRAMES (+ hit 25)))
+    (define release
+      (SC2-SECONDS->FRAMES (bo-handoff-spec-worker-cap-release-sec (bo-playbook-handoff pb))))
     (define sampled? #f)
     (define released? #f)
     (define wave? #f)
@@ -1721,6 +1724,12 @@
      #:fault-injector
      (lambda (st out frame)
        (define committed? (eq? (macro-step-output-posture out) 'cheese-commit))
+       (when (and (eq? (bo-playbook-archetype pb) 'roach-ravager-timing)
+                  (<= sample frame release))
+         (check-equal? (count-equivalent-structures (hms-state-ready-buildings st) 'hatchery) 2)
+         (check-equal? committed? (< frame release))
+         (check-equal? (<= (macro-step-output-worker-target out) (bo-cheese-meta-worker-cap cm))
+                       (< frame release)))
        (when (and (>= frame sample) (not sampled?))
          (set! sampled? #t)
          (check-true committed? (symbol->string id))
