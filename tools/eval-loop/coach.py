@@ -6,20 +6,24 @@ from concurrent.futures import ProcessPoolExecutor
 
 from play_review import encode, profile, references, save, standard_start
 from replay_archive import OUTPUT, connect, load
-from situations import describe, encounters, grade, index_pro
+from situations import describe, encounters, grade, index_pro, shade_peers, shade_raids, shade_signature
 
-MODEL = 6
+MODEL = 7
 INDEX = {}
+SHADES = {}
 
 
 def professional(out):
     refs = references(out)
     records = []
+    shades = {}
     for r in refs:
         g = load(out, r["key"])
         scenes = describe(g, encounters(g), r["side"])
         records.append((r, scenes))
-    return refs, index_pro(records)
+        for raid in shade_raids(g, r["side"]):
+            shades.setdefault(shade_signature(r["match"], raid), []).append((r, raid))
+    return refs, index_pro(records), shades
 
 
 def analyze(task):
@@ -58,6 +62,11 @@ def analyze(task):
             if standard:
                 for a in scenes:
                     grade(INDEX, r["match"], a, "pro" + key)
+            if "shades" in g:
+                r["shade_raids"] = shade_raids(g, i)
+                if standard:
+                    for raid in r["shade_raids"]:
+                        raid["peers"] = shade_peers(SHADES, r["match"], g["build"], raid, "pro" + key)
             gaps = [a for a in scenes if a.get("gap", 0) > 0]
             r.update(
                 standard=standard,
@@ -85,12 +94,12 @@ def analyze(task):
 
 
 def run(out, workers=6):
-    global INDEX
+    global INDEX, SHADES
     db = connect(out)
     db.execute(
         "create table if not exists review(sha text primary key, profiles text,error text,model integer)"
     )
-    refs, INDEX = professional(out)
+    refs, INDEX, SHADES = professional(out)
     model = MODEL + int(hashlib.sha256(encode(refs).encode()).hexdigest()[:12], 16)
     todo = [
         (sha, out)

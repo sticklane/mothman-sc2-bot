@@ -12,7 +12,8 @@ from pro import DEFAULT_REFERENCE, _replay_tools
 
 ROOT = Path(__file__).resolve().parent / "runtime"
 FPS = 22.4
-TRACKER_VERSION = 2
+# Older caches discarded shade events and cannot recover their endpoints.
+TRACKER_VERSION = 3
 WARP_INS = {
     "Adept",
     "Archon",
@@ -216,12 +217,14 @@ def parse(path):
         "buildings": [],
         "born": [],
         "kills": [],
+        "shades": [],
         "positions": [],
         "upgrades": [],
         "bases": {},
     }
     units = {}
     buildings = {}
+    shades = {}
     for event in protocol.decode_replay_tracker_events(
         archive.read_file("replay.tracker.events")
     ):
@@ -253,6 +256,11 @@ def parse(path):
                 continue
             name = clean(event["m_unitTypeName"])
             units[idx] = (side, name, tag)
+            if name == "AdeptPhaseShift":
+                # Expiration and cancellation have no enemy killer. Keep both
+                # out of casualty counts and match endpoints by recycled tag.
+                shades[tag] = [tick, side, x, y, None, None, None]
+                game["shades"].append(shades[tag])
             if tick == 0 and name in BASE:
                 game["bases"][str(side)] = [BASE[name], x, y]
             if (
@@ -289,6 +297,8 @@ def parse(path):
             elif kind == "SUnitOwnerChangeEvent":
                 units[idx] = (event["m_controlPlayerId"], name, tag)
             elif kind == "SUnitDiedEvent":
+                if tag in shades:
+                    shades.pop(tag)[4:] = [tick, x, y]
                 killer = event.get("m_killerPlayerId")
                 k = units.get(event.get("m_killerUnitTagIndex"))
                 if tag in buildings:

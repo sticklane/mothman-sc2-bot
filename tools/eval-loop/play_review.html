@@ -19,6 +19,16 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <div id="warn" role="alert"></div>
 <h2 id="title"></h2><p id="intro"></p>
 <div id="signals" class="focus"></div>
+<section id="shadePanel" hidden>
+<h3>Adept raids near enemy bases</h3>
+<p>Each row follows one cast at one base. The first two counts show shades within 12 tiles at the start and when they disappeared. A shade can disappear after a cancel. Kills and losses count within 16 tiles until the next cast at that site, game end or ten seconds.</p>
+<div id="shadeRows"></div>
+<label for="shadeCast">Line up the maps at a cast</label><select id="shadeCast"></select>
+<p class="note">Select a cast to align nearby events with a matching pro example when available. Rings show shade starts and solid dots show where shades disappeared. Hover for details.</p>
+<details id="shadeDetails"><summary>Compare individual pro casts</summary>
+<p>Examples match the matchup, main or expansion, shade count, number starting within 12 tiles and nearby static defense count. We require a full ten seconds and show one cast per replay. Mobile defenders and upgrades may differ. Cross-patch examples are for review only.</p>
+<div id="shadePeers"></div></details>
+</section>
 <section><div class="row"><h3>Local situations</h3><select id="kind" aria-label="Window filter"><option>All situations</option><option>Unfavorable outcome</option><option>Home</option><option>Away</option><option>Field</option><option>Scout</option></select></div>
 <p class="note">Separate places can overlap in time. Select one to compare it with pro play. Counts cover up to 30 seconds at that location.</p>
 <select id="scene" aria-label="Situation"></select><p id="facts"></p>
@@ -48,6 +58,31 @@ const tm=t=>t==null?'—':Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).p
 const n=x=>x.toLocaleString(),opt=(v,label)=>'<option value="'+esc(v)+'">'+esc(label)+'</option>'
 const table=(cols,rows)=>'<div class="scroll"><table><thead><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
 let recordings={},reviews={},page=0,filtered=[],onlyWins=false,g,r,scenes,a,pro,pg,peerList,zoom='action',tab='buildings',offset=0,generation=0
+function showShades(raids=[]){
+ $('shadePanel').hidden=!raids.length
+ const rows=[],examples=[]
+ for(const w of raids){
+  const label=tm(w.start)+' · '+(w.main?'main':'expansion')+' ('+w.at.join(', ')+')'
+  const resolved=w.shades-w.unresolved
+  rows.push([label,w.started_near+'/'+w.shades,resolved?w.ended_near+'/'+resolved:'Unknown',
+   w.static,(w.window/22.4).toFixed(1)+'s',w.worker_kills,w.adept_losses,(w.peers||[]).length])
+  for(const p of w.peers||[]){
+   const ref=PRO.find(y=>y.key===p.key&&y.side===p.side)
+   if(ref)examples.push([label,ref.name+' vs '+ref.opp,ref.map,p.year,ref.patch,tm(p.start),p.worker_kills,p.adept_losses])
+  }
+ }
+ $('shadeRows').innerHTML=table(['Cast and site','Start / all','End / known','Static defenses','Window','Workers killed by Adepts','Adepts lost','Pro games'],rows)
+ $('shadeCast').innerHTML=opt('','Select a cast')+rows.map((row,i)=>opt(i,row[0])).join('')
+ $('shadeDetails').hidden=!examples.length
+ $('shadePeers').innerHTML=table(['Our cast','Pro game','Map','Year','Patch','Pro cast','Workers killed by Adepts','Adepts lost'],examples)
+}
+$('shadeCast').onchange=()=>{
+ if($('shadeCast').value==='')return
+ const w=r.shade_raids[+$('shadeCast').value]
+ $('kind').value='All situations'
+ zoom='action'
+ selectScenes(w.start,...w.at)
+}
 function storeGame(k,v){recordings[k]=v}
 function storeReview(k,v){reviews[k]=v}
 function load(k,suffix=''){
@@ -86,8 +121,11 @@ async function route(){
  page=Math.floor(filtered.indexOf(x)/100);fill();$('game').value=x[0]+':'+x[1]
  let seq=++generation
  await Promise.all([load(x[0]),load(x[0],'.review')]);if(seq!==generation)return
- g=recordings[x[0]];r=reviews[x[0]][0].find(y=>y.side===x[1]);scenes=reviews[x[0]][1][x[1]]
+ g=recordings[x[0]];r=reviews[x[0]][0].find(y=>y.side===x[1]);scenes=[...reviews[x[0]][1][x[1]]]
+ for(const w of r.shade_raids||[])scenes.push({t:w.start,x:w.at[0],y:w.at[1],kind:'Adept raid',area:w.main?'Away main':'Away expansion',shade:w})
+ scenes.sort((a,b)=>a.t-b.t)
  $('title').textContent=r.name+' vs '+r.opp+' · '+r.result
+ showShades(r.shade_raids)
  $('intro').textContent=[r.match,r.map,tm(g.end),r.opening,x[10],new Date(x[11]*1000).toLocaleDateString()].filter(Boolean).join(' · ')
  $('signals').textContent=r.n+' situations · '+r.paired+' with local pro examples · '+r.graded+' scored · '+r.flags+' worth reviewing. '+(r.standard?'':'Scenario or nonstandard game. No competitive scoring.')
  $('kind').value='All situations';$('stage').max=Math.ceil(g.end/22.4)
@@ -106,12 +144,21 @@ function selectScenes(t,cx,cy){
  const kind=$('kind').value
  const rows=scenes.map((s,i)=>[s,i]).filter(([s])=>kind==='All situations'||kind==='Unfavorable outcome'&&s.gap>0||s.area.startsWith(kind)||s.kind.startsWith(kind))
  $('scene').innerHTML=rows.map(([s,i])=>opt(i,[tm(s.t),s.area,s.kind,s.threat,s.gap>0?'Review':s.gap===0?'At median':s.gap<0?'Favorable':''].filter(Boolean).join(' · '))).join('')||opt('','No matching windows')
- const first=rows.find(([s])=>s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t)||rows[0]
+ const first=rows.find(([s])=>s.shade&&s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t)||rows[0]
  $('scene').value=first?first[1]:''
  scene()
 }
 function scene(){
  a=$('scene').value===''?null:scenes[+$('scene').value]
+ $('shadeCast').value=a?.shade?String(r.shade_raids.indexOf(a.shade)):''
+ if(a?.shade){
+  const w=a.shade
+  $('facts').textContent='Workers killed by Adepts '+w.worker_kills+' · Adepts lost '+w.adept_losses+' · '+(w.window/22.4).toFixed(1)+' seconds observed.'
+  peerList=(w.peers||[]).map(p=>({...PRO.find(y=>y.key===p.key&&y.side===p.side),why:'Local',t:p.start,x:p.at[0],y:p.at[1],raid:p})).filter(y=>y.key)
+  $('peer').innerHTML=peerList.map((p,i)=>opt(i,[p.year,p.patch,p.name+' vs '+p.opp,p.map,tm(p.t)].join(' · '))).join('')||opt('','No matching pro cast')
+  compare()
+  return
+ }
  if(a?.marker){
   $('facts').textContent=a.kind==='Attacker lost'?'Isolated attacker loss. No raid or defense score.':'Showing the time and location selected in Decisions.'
  }else{
@@ -139,6 +186,8 @@ async function compare(){
  $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. Compare positioning and responses. Timings and trades may differ. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
  $('local').innerHTML=pro?.area&&a?table(['Local window',r.name,pro.name],[
  ['Place',a.area,pro.area],['Start',tm(a.t),tm(pro.t)],['Nearby defenses',a.def,pro.d],['Workers lost',a.w,pro.w],['Workers killed',a.k,pro.kills],['Other units lost',a.lost,pro.lost],['Other units killed',a.took,pro.took]]):''
+ if(pro?.raid)$('local').innerHTML=table(['Ten seconds after cast',r.name,pro.name],[
+  ['Cast',tm(a.t),tm(pro.t)],['Workers killed by Adepts',a.shade.worker_kills,pro.raid.worker_kills],['Adepts lost',a.shade.adept_losses,pro.raid.adept_losses]])
  function sites(game,who){
   const prior=[],counts={},answer=new Map()
   for(const b of game.buildings){
@@ -189,12 +238,19 @@ function draw(){
     if(row[5]!=null&&row[5]<=tick)ctx.fillRect(px-4,py-4,8,8)
    }else if(type==='loss'){
     ctx.beginPath();ctx.moveTo(px-5,py-5);ctx.lineTo(px+5,py+5);ctx.moveTo(px-5,py+5);ctx.lineTo(px+5,py-5);ctx.stroke()
+   }else if(type==='cast'){
+    ctx.beginPath();ctx.arc(px,py,7,0,Math.PI*2);ctx.stroke()
    }else{ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fill()}
    marks.push([px,py,tm(t)+' · '+game.names[p-1]+' · '+name+' '+type+' ('+x+', '+y+')',color,name,type])
   }
   for(const b of game.buildings)if(b[0]<=tick&&(b[6]==null||b[6]>tick))mark(b,'site')
   for(const b of points)mark(b,'sample')
   for(const b of deaths)mark(b,'loss')
+  if(a?.shade)for(const [start,p,x,y,end,ex,ey] of game.shades||[]){
+   if(p!==who.side||start!==a.t+shift||start>tick)continue
+   mark([start,p,'Shade',x,y],'cast')
+   if(end!=null&&end<=tick)mark([end,p,'Shade',ex,ey],'end')
+  }
   let labels=[]
   for(const [x,y,,color,name,type] of marks){
    if(type!=='site'||x<0||x>760||y<0||y>620||zoom==='world')continue

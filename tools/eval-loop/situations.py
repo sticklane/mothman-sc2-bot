@@ -29,6 +29,102 @@ STATIC = {
 }
 
 
+def shade_raids(game, side):
+    """Group simultaneous shade starts at the same live enemy base.
+
+    Only tracker evidence is used. A shade's last location cannot establish
+    whether the Adept transferred or cancelled. Nearby losses are local
+    outcomes, since the tracker does not identify each shade's caster.
+    """
+    bases = [b for b in game["buildings"] if b[1] == 3 - side and b[2] in BASE]
+
+    def distance_sq(b, x, y):
+        return (b[3] + 0.5 - x) ** 2 + (b[4] + 0.5 - y) ** 2
+
+    waves = {}
+    for tick, owner, x, y, end, ex, ey in game.get("shades", []):
+        if owner != side:
+            continue
+        live = [i for i, b in enumerate(bases)
+                if b[5] is not None and b[5] <= tick and (b[6] is None or tick < b[6])]
+        idx = min(live, key=lambda i: distance_sq(bases[i], x, y), default=None)
+        if idx is None or distance_sq(bases[idx], x, y) > 16**2:
+            continue
+        base = bases[idx]
+        wave = waves.setdefault((tick, idx), {
+            "start": tick, "base": base[2], "at": base[3:5], "main": base[0] == 0,
+            "shades": 0, "started_near": 0, "ended_near": 0, "unresolved": 0,
+            "worker_kills": 0, "adept_losses": 0,
+            "window": min(round(10 * FPS), game["end"] - tick),
+        })
+        wave["shades"] += 1
+        wave["started_near"] += int(distance_sq(base, x, y) <= 12**2)
+        if end is None or ex is None or ey is None:
+            wave["unresolved"] += 1
+        elif distance_sq(base, ex, ey) <= 12**2:
+            wave["ended_near"] += 1
+
+    if not waves:
+        return []
+    # A new cast at this site ends the preceding outcome window. Assign
+    # each death to at most one site even when mineral lines overlap.
+    previous = {}
+    for (tick, idx), wave in sorted(waves.items()):
+        wave["static"] = sum(
+            b[1] == 3 - side and b[2] in STATIC
+            and b[5] is not None and b[5] <= tick and (b[6] is None or tick < b[6])
+            and distance_sq(bases[idx], b[3], b[4]) <= 16**2
+            for b in game["buildings"]
+        )
+        if idx in previous:
+            prior = previous[idx]
+            prior["window"] = min(prior["window"], tick - prior["start"])
+        previous[idx] = wave
+    for tick, pid, name, x, y, attacker, _ in game["kills"]:
+        if pid == side and name == "Adept":
+            stat = "adept_losses"
+        elif pid == 3 - side and name in WORKERS and attacker == "Adept":
+            stat = "worker_kills"
+        else:
+            continue
+        nearby = [(distance_sq(bases[i], x, y), -start, i)
+                  for (start, i), r in waves.items() if start <= tick < start + r["window"]]
+        if nearby:
+            d2, neg_start, i = min(nearby)
+            if d2 <= 16**2:
+                waves[-neg_start, i][stat] += 1
+    return [waves[k] for k in sorted(waves)]
+
+
+def shade_signature(match, raid):
+    return (match, raid["main"], raid["shades"], raid["started_near"], raid["static"])
+
+
+def shade_peers(index, match, build, raid, exclude):
+    """Return individual examples, never treating a repeated cast as another game."""
+    if raid["window"] != round(10 * FPS):
+        return []
+    peers = {}
+    choices = index.get(shade_signature(match, raid), [])
+    for ref, other in sorted(choices, key=lambda x: (
+        x[0]["build"] != build, x[0]["year"] == 2024,
+        abs(x[1]["start"] - raid["start"]), x[0]["key"]
+    )):
+        key = ref["key"]
+        if key == exclude or key in peers or other["window"] != raid["window"]:
+            continue
+        if ref["build"] != build and sum(p["build"] == build for p in peers.values()) >= 3:
+            break
+        peers[key] = {
+            "key": key, "side": ref["side"], "year": ref["year"], "build": ref["build"],
+            "start": other["start"], "at": other["at"],
+            "worker_kills": other["worker_kills"], "adept_losses": other["adept_losses"],
+        }
+        if len(peers) == 8:
+            break
+    return list(peers.values())
+
+
 def unit(name):
     return name.replace("Burrowed", "").replace("Sieged", "").removesuffix("MP")
 

@@ -9,8 +9,8 @@ from host_replays import RECENT, download
 from play_library import import_packs
 from play_review import encode, exclusion, played_year, separate_warp_ins, warp_arrivals
 from replay_archive import VERSION, connect, inventory, load, migrate_warp_ins, scan
-from report import warp_reviews, warp_table
-from situations import describe, encounters, grade, index_pro
+from report import shade_table, warp_reviews, warp_table
+from situations import describe, encounters, grade, index_pro, shade_peers, shade_raids, shade_signature
 
 
 class SituationTests(unittest.TestCase):
@@ -96,6 +96,67 @@ class SituationTests(unittest.TestCase):
         self.assertEqual(rows[1]["arrivals"], [])
         self.assertIn("Unavailable", warp_table(rows))
         self.assertIn("No standard arrivals", warp_table(rows))
+
+    def test_shades_separate_concurrent_bases_and_overlapping_casts(self):
+        self.game["shades"] = [
+            [2400, 2, 30, 22, 2560, 33, 31],
+            [2400, 2, 29, 22, 2480, 25, 21],
+            [2400, 2, 45, 24, 2560, 51, 19],
+            [2520, 2, 31, 22, None, None, None],
+            [2400, 1, 22, 20, 2560, 21, 22],
+        ]
+        self.game["kills"].extend([
+            [2430, 1, "Probe", 52, 20, "Adept", False],
+            [2431, 1, "Probe", 20, 20, "Oracle", False],
+            [2432, 1, "Probe", 21, 20, "Adept", False],
+            [2433, 1, "Probe", 21, 67, "Adept", False],
+            [2519, 2, "Adept", 24, 20, "Stalker", False],
+            [2520, 1, "Probe", 21, 20, "Adept", False],
+            [2624, 1, "Probe", 50, 20, "Adept", False],
+        ])
+        self.game["end"] = 2700
+        start, expansion, follow = shade_raids(self.game, 2)
+        self.assertEqual(start["shades"], 2)
+        self.assertEqual(start["started_near"], 2)
+        self.assertEqual(start["ended_near"], 1)
+        self.assertEqual(start["adept_losses"], 1)
+        self.assertEqual([r["worker_kills"] for r in (start, expansion, follow)], [1, 1, 1])
+        self.assertEqual([r["window"] for r in (start, expansion, follow)], [120, 224, 180])
+        self.assertEqual(follow["unresolved"], 1)
+        self.assertEqual(shade_raids(self.game, 1), [])
+        self.assertIn("unresolved", shade_table([dict(
+            fixture=["Mothman-P", "other", "arena", 4], arm="Candidate",
+            result="Win", shade_raids=[follow])]))
+
+    def test_shades_ignore_unfinished_destroyed_and_distant_bases(self):
+        self.game["buildings"][0][6] = 100
+        self.game["shades"] = [
+            [100, 2, 20, 20, 240, 22, 20],
+            [1600, 2, 50, 20, 1760, 52, 20],
+            [2000, 2, 80, 20, 2160, 52, 20],
+        ]
+        self.assertEqual(shade_raids(self.game, 2), [])
+
+    def test_shade_examples_require_matching_local_conditions_and_distinct_games(self):
+        self.game["shades"] = [[30, 2, 35, 20, 190, 25, 20]]
+        self.game["buildings"].append([0, 1, "PhotonCannon", 22, 20, 10, 90, 42])
+        raid, = shade_raids(self.game, 2)
+        self.assertEqual((raid["started_near"], raid["static"]), (0, 1))
+        key = shade_signature("PvP", raid)
+        def example(name, build=75689, **changes):
+            return dict(key=name, build=build, year=2025, side=2), dict(raid, **changes)
+
+        index = {key: [example("old", 1), example("self"), example("same", start=80),
+                       example("partial", window=100), example("same")]}
+        def find(row):
+            return shade_peers(index, "PvP", 75689, row, "self")
+        self.assertEqual([(x["key"], x["start"]) for x in find(raid)],
+                         [("same", 30), ("old", 30)])
+        for field, value in [("started_near", 1), ("main", False), ("static", 0),
+                             ("shades", 2), ("window", 100)]:
+            self.assertEqual(find(dict(raid, **{field: value})), [])
+        index[key].extend([example("second"), example("third")])
+        self.assertEqual({x["key"] for x in find(raid)}, {"same", "second", "third"})
 
     def test_reference_rules(self):
         self.assertEqual(played_year(133801632000000000), 2025)

@@ -11,6 +11,7 @@ from clips import cues
 from loop import HOME, compare, digest, read, sha
 from play_review import parse, warp_arrivals
 from pro import compare_replay
+from situations import shade_raids
 from tactics import summarize
 
 
@@ -120,10 +121,42 @@ def warp_reviews(pairs, docs):
             try:
                 path = Path(row["replay_path"])
                 review["sha256"] = sha(path)
-                review["arrivals"] = list(warp_arrivals(parse(path), 1))
+                game = parse(path)
+                review["arrivals"] = list(warp_arrivals(game, 1))
+                review["shade_raids"] = shade_raids(game, 1)
             except Exception as exc:  # One damaged replay must not hide the other arm.
                 review["error"] = str(exc)
             yield review
+
+
+def shade_table(reviews):
+    rows = []
+    for item in reviews:
+        bot, opp, mp, seed = item["fixture"]
+        for r in item.get("shade_raids", []):
+            site = "main" if r["main"] else "expansion"
+            x, y = r["at"]
+            ends = f'{r["ended_near"]} / {r["shades"] - r["unresolved"]}'
+            if r["unresolved"]:
+                ends += f' ({r["unresolved"]} unresolved)'
+            rows.append((f"{bot} vs {opp} · {mp} · {seed}", item["arm"], item["result"],
+                         clock(r["start"]), f"{site} ({x}, {y})",
+                         f'{r["started_near"]} / {r["shades"]}', ends,
+                         f'{r["window"]/22.4:.1f}s', r["worker_kills"], r["adept_losses"]))
+    if not rows:
+        return ""
+    return (
+        "<section><h2>Adept raids</h2>"
+        "<p>Shades cast together within 16 tiles of an enemy base count as one group. "
+        "The end point shows where each shade disappeared. A cancelled shade can also "
+        "end near the base. We count nearby workers killed by Adepts and Adepts "
+        "lost to the opponent within 16 tiles over the next ten seconds, stopping "
+        "at the next cast there or game end.</p>"
+        + table(["Fixture", "Arm", "Result", "Cast", "Base", "Started within 12 tiles / total",
+                 "Ended within 12 tiles / known",
+                 "Window", "Workers killed", "Adepts lost"], rows)
+        + "</section>"
+    )
 
 
 def warp_table(reviews):
@@ -266,6 +299,7 @@ def render(data, out):
         + "</details>"
     )
     s += warp_table(data.get("warp_reviews", []))
+    s += shade_table(data.get("warp_reviews", []))
     for rev in data["reviews"]:
         bot, opp, mp, seed = rev["pair"]["fixture"]
         s += f'<section><small>REPLAY REVIEW</small><h2>{esc(bot)} vs {esc(opp)}</h2><p>{esc(mp)} · seed {seed}</p><div class="grid">'
