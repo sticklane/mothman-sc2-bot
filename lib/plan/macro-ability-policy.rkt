@@ -31,7 +31,8 @@
                   owm-or-fp-enemy-count
                   owm-calibrated-upgrades))
 
-(provide (struct-out macro-oc-info)
+(provide score-warp-reinforcement
+         (struct-out macro-oc-info)
          (struct-out macro-depot-info)
          (struct-out macro-nexus-info)
          (struct-out macro-chrono-candidate-info)
@@ -2193,6 +2194,61 @@
             (set-add! claimed-tgts ttag)
             (set! pairs (cons (cons ctag ttag) pairs))))
         (reverse pairs)])]))
+
+(define (pylon-warp-delay-distance fp x y ready?)
+  ;; Score the extra warp time in travel tiles. Replay tracker Init to
+  ;; Done spans 81 or 256 loops. Use base Zealot speed for the shared
+  ;; field ranking, since one batch may contain several unit types.
+  (define fast?
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) x y 7.0 ; physics: Nexus support radius
+     (lambda (e d2)
+       (define u (fp-entry-unit e))
+       (and (not (hash-ref u 'in-transit? #f))
+            (case (fp-entry-sym e)
+              [(nexus) (positive? (hash-ref u 'build-progress 1.0))]
+              [(warp-gate)
+               (and (<= d2 (* 6.5 6.5)) ; physics: Pylon power radius
+                    (ready? u) (hash-ref u 'powered? #t))]
+              [else #f])))))
+  (if fast? 0.0
+      (* (hash-ref (sc2-unit-combat-stats 'zealot) 'speed)
+         (/ (- 256.0 81.0) SC2-FASTER-FPS)))) ; physics: measured slow and fast warp durations
+
+(define (score-warp-reinforcement fp x y ready? dist-home dist-nat dist-front
+                                  #:breach? acute-main-breach? #:forward? want-forward-warp?
+                                  #:safe? ps-safe? #:on-camera? on-cam? #:prism? is-prism?
+                                  #:outer? fwd-outer-pylon? #:proxy-penalty unescorted-proxy-pen)
+  ;; Lower scores arrive sooner within the same safety and camera tier.
+  (define prism-safe? (and is-prism? ps-safe?))
+  (define delay (if is-prism? 0.0 (pylon-warp-delay-distance fp x y ready?)))
+  (define travel (+ dist-front delay))
+  (cond
+    [acute-main-breach?
+     (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+        (cond
+          [(and (not is-prism?) (<= dist-home 22.0)) ; physics: <=22.0t Main base Pylon
+           (+ -10000.0 (if on-cam? 0.0 500.0))] ; governor-param: reinforce Main breach immediately
+          [(and (not is-prism?) (<= dist-nat 18.0)) ; physics: <=18.0t Natural Pylon secondary defense
+           (+ -5000.0 (if on-cam? 0.0 500.0))]
+          [else 5000.0]) ; governor-param: distant forward Pylons/Prisms deprioritized during acute Main breach
+        (+ dist-home delay))]
+    [want-forward-warp?
+     (cond
+       [(not ps-safe?)
+        (+ 25000.0 travel)] ; governor-param: +25000.0 contested/lethal-AA penalty
+       [prism-safe?
+        (+ -10000.0 travel (if on-cam? -2.0 0.0))] ; governor-param: Tier 1 live safe Phasing Warp Prism (0 off-screen penalty)
+       [fwd-outer-pylon?
+        (+ -5000.0 (* 2.0 travel) (if on-cam? -3.0 0.0))] ; governor-param: Tier 2 closest safe outer/forward Pylon toward front
+       [else
+        (+ (if on-cam? 0.0 500.0) unescorted-proxy-pen travel)])] ; governor-param: Tier 3 Main/Natural fallback only when no safe Prism/outer Pylon
+    [else
+     (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+        (if on-cam? -1000.0 0.0) ; governor-param: routine single-gate warp prefers co-screen power field
+        (if prism-safe? -500.0 0.0)
+        unescorted-proxy-pen
+        travel)]))
 
 (define (gateway-in-pylon-field? fp b ready?)
   ;; Predict power at completion only. Live power still decides cast legality.

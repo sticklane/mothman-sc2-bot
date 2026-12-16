@@ -9,6 +9,7 @@ from pathlib import Path
 
 from clips import cues
 from loop import HOME, compare, digest, read, sha
+from play_review import parse, warp_arrivals
 from pro import compare_replay
 from tactics import summarize
 
@@ -105,6 +106,56 @@ def read_probe(path):
     return not run.returncode and json.loads(run.stdout).get("streams")
 
 
+def warp_reviews(pairs, docs):
+    """Read every scored Protoss fixture, regardless of the video limit."""
+    for pair in pairs:
+        if pair["race"] != "Protoss":
+            continue
+        for label, doc in zip(("Baseline", "Candidate"), docs):
+            row = next(
+                r for r in doc["matches"]
+                if (r["bot1"], r["bot2"], r["map"], r["random_seed"]) == tuple(pair["fixture"])
+            )
+            review = {"fixture": pair["fixture"], "arm": label, "result": row["outcome"]}
+            try:
+                path = Path(row["replay_path"])
+                review["sha256"] = sha(path)
+                review["arrivals"] = list(warp_arrivals(parse(path), 1))
+            except Exception as exc:  # One damaged replay must not hide the other arm.
+                review["error"] = str(exc)
+            yield review
+
+
+def warp_table(reviews):
+    if not reviews:
+        return ""
+    rows = []
+    for item in reviews:
+        bot, opp, mp, seed = item["fixture"]
+        label = f"{bot} vs {opp} · {mp} · {seed}"
+        if "error" in item:
+            rows.append((label, item["arm"], "Unavailable", "", "", item["error"]))
+            continue
+        arrivals = item["arrivals"]
+        home = [a for a in arrivals if a["near_nexus"]]
+        slow = [a for a in home if a["duration"] == "slow"]
+        fast = sum(a["duration"] == "fast" for a in home)
+        first = min((t for a in slow for t in a["nearby_worker_losses"]), default=None)
+        rows.append((label, item["arm"], item["result"], f"{len(slow)} / {len(slow)+fast}"
+                     if fast or slow else "No standard arrivals",
+                     sum(a["duration"] == "unfinished" for a in arrivals),
+                     clock(first) if first is not None else "None"))
+    return (
+        "<section><h2>Protoss reinforcements</h2>"
+        "<p>Within 22 tiles of a completed Nexus, compare 256-loop arrivals with all "
+        "81 or 256-loop arrivals. Unfinished attempts count anywhere. The last column "
+        "shows the first worker death within 14 tiles during a slow arrival. "
+        "The replay cannot establish whether faster delivery would have saved it.</p>"
+        + table(["Fixture", "Arm", "Result", "Slow / standard", "Unfinished", "First nearby loss"], rows)
+        + "</section>"
+    )
+
+
 def build(args):
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -117,6 +168,7 @@ def build(args):
     pairs = sorted(report["pairs"], key=lambda r: r["delta"])
     if args.opponent:
         pairs = [p for p in pairs if p["fixture"][1] == args.opponent]
+    report["warp_reviews"] = list(warp_reviews(pairs, docs))
     report["reviews"] = []
     for p in pairs[: args.limit]:
         _bot, _opp, _mp, _seed = p["fixture"]
@@ -213,6 +265,7 @@ def render(data, out):
         )
         + "</details>"
     )
+    s += warp_table(data.get("warp_reviews", []))
     for rev in data["reviews"]:
         bot, opp, mp, seed = rev["pair"]["fixture"]
         s += f'<section><small>REPLAY REVIEW</small><h2>{esc(bot)} vs {esc(opp)}</h2><p>{esc(mp)} · seed {seed}</p><div class="grid">'

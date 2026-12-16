@@ -109,6 +109,9 @@ def separate_warp_ins(game):
     if not warps:
         return False
     game["buildings"] = [row for row in game["buildings"] if row[2] not in WARP_INS]
+    # Preserve starts and incomplete arrivals before normalizing the birth list.
+    # Archon merges use the same tracker events but do not use a power field.
+    game["warp_ins"] = [row for row in warps if row[2] != "Archon"]
     for _, side, unit, x, y, done, _, idx in warps:
         if done is not None:
             game["born"].append([done, side, unit, x, y, idx])
@@ -117,6 +120,35 @@ def separate_warp_ins(game):
         if death[2] in WARP_INS:
             death[-1] = False
     return True
+
+
+def warp_arrivals(game, side):
+    """Measure each warp at a live base separately, including simultaneous fights."""
+    bases = [r for r in game["buildings"] if r[1] == side and r[2] == "Nexus"]
+    workers = [r for r in game["kills"] if r[1] == side and r[2] in WORKERS]
+    for tick, owner, unit, x, y, done, gone, _ in game.get("warp_ins", []):
+        if owner != side:
+            continue
+        live = [
+            r for r in bases
+            if r[5] is not None and r[5] <= tick and (r[6] is None or r[6] > tick)
+        ]
+        def distance(r):
+            # Tracker cells for an odd-width building reference its center tile.
+            return math.hypot(x - r[3] - 0.5, y - r[4] - 0.5)
+
+        base = min(live, key=distance, default=None)
+        loops = None if done is None else done - tick
+        yield {
+            "start": tick, "unit": unit, "at": [x, y], "loops": loops,
+            "duration": {81: "fast", 256: "slow", None: "unfinished"}.get(loops, "other"),
+            "near_nexus": bool(base and distance(base) <= 22),
+            "nearby_worker_losses": [
+                r[0] for r in workers
+                if done is not None and tick <= r[0] < done
+                and math.hypot(x - r[3], y - r[4]) <= 14
+            ],
+        }
 
 
 def played_year(filetime):

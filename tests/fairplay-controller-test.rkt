@@ -33,6 +33,7 @@
          (only-in "../lib/opponent-world-model.rkt" opponent-world-summary)
          "../lib/plan/worker-saturation-policy.rkt"
          (only-in "../lib/plan/macro-ability-policy.rkt"
+                  score-warp-reinforcement
                   make-macro-policy-latch
                   macro-oc-info
                   macro-self-unit-info
@@ -7901,6 +7902,35 @@
                   (format "W55-P1-5A: Distant 20t assist Queen en-route across 128f walk must emit exactly 1 inject (251) with 0 dup jitter (got ~a)"
                           inj-cmds-w55)))
 
+  (test-case "Warp delay affects travel without overriding safety or fixation"
+    (define (rank type distance #:powered? [powered? #t] #:progress [progress 1.0]
+                  #:safe? [safe? #t] #:visible? [visible? #t] #:breach? [breach? #f]
+                  #:forward? [forward? #f] #:front [front 12.0] #:prism? [prism? #f])
+      (define building
+        (hash 'id 71 'type type 'x (+ 40.0 distance) 'y 40.0
+              'powered? powered? 'build-progress progress))
+      (define fp (build-frame-perception 6000 '() (list building) '() '() #:race 'Protoss))
+      (score-warp-reinforcement
+       fp 40.0 40.0 (lambda (b) (>= (hash-ref b 'build-progress) 1.0))
+       12.0 18.0 front #:breach? breach? #:forward? forward?
+       #:safe? safe? #:on-camera? visible? #:prism? prism?
+       #:outer? (and forward? (not prism?)) #:proxy-penalty 0.0))
+    (define slow (rank 'gateway 4.0))
+    (define fast (rank 'warp-gate 6.5))
+    (check-true (< fast slow))
+    (check-equal? (rank 'warp-gate 6.6) slow)
+    (check-equal? (rank 'warp-gate 4.0 #:powered? #f) slow)
+    (check-equal? (rank 'warp-gate 4.0 #:progress 0.6) slow)
+    (check-equal? (rank 'nexus 7.0) fast)
+    (check-equal? (rank 'nexus 7.1) slow)
+    (check-true (< slow (rank 'nexus 6.0 #:visible? #f)))
+    (check-true (< (rank 'gateway 4.0 #:breach? #t)
+                   (rank 'nexus 6.0 #:breach? #t #:safe? #f)))
+    (check-true (< (rank 'gateway 4.0 #:forward? #t #:prism? #t)
+                   (rank 'nexus 6.0 #:forward? #t)))
+    (check-true (< (rank 'gateway 4.0 #:front 1.0)
+                   (rank 'warp-gate 4.0 #:front 50.0))))
+
   (test-case "W56-P1-4 (a): Forward Phasing Warp Prism & outer Pylon (>22t) trigger >=16f camera jump + 4f fixation and warp forward (0 FP-7/FP-8 violations)"
     (define w56-grids
       (hash 'width 200 'height 200
@@ -8219,6 +8249,8 @@
     (define (mk-w56b-bldgs wg-cd)
       (list (hash 'id 95811 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
             (hash 'id 95812 'type 'nexus 'x 60.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
+            ;; A closer Pylon without a supporting Warp Gate or Nexus.
+            (hash 'id 95815 'type 'pylon 'x 37.0 'y 26.0 'build-progress 1.0)
             (hash 'id 95813 'type 'pylon 'x 40.0 'y 36.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
             (hash 'id 95814 'type 'cybernetics-core 'x 37.0 'y 38.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
             (hash 'id 95821 'type 'warp-gate 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
@@ -8226,7 +8258,8 @@
             (hash 'id 95823 'type 'warp-gate 'x 42.0 'y 34.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
             (hash 'id 95824 'type 'warp-gate 'x 40.0 'y 32.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)))
     (define w56b-ps
-      (list (hash 'tag 95813 'id 95813 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+      (list (hash 'tag 95815 'id 95815 'type 'pylon 'x 37.0 'y 26.0 'radius 6.5)
+            (hash 'tag 95813 'id 95813 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
             (hash 'tag 95750 'id 95750 'type 'warp-prism-phasing 'x 98.0 'y 102.0 'radius 3.75)))
     (define rt-breach (make-live-bot-runtime #:race 'Protoss))
     (void (step-live-bot-runtime!
@@ -8262,6 +8295,8 @@
     (check-true (>= (length b0-warps) 2)
                 (format "W56-P1-4 (b): Acute Main breach (<=14t) must reinforce Main immediately on tick 1 (got ~a warps)" (length b0-warps)))
     (for ([c (in-list b0-warps)])
+      (check-true (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 40.0 36.0) 6.5)
+                  "With both Pylons visible, reinforce through the fast field")
       (check-true (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 32.0 32.0) 22.0)
                   (format "W56-P1-4 (b): Acute Main breach warp (~a, ~a) must reinforce Main (<=22t), not distant Prism"
                           (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))

@@ -10845,31 +10845,12 @@
                          [else
                           (+ 18000.0 (- 2200.0 (* 100.0 (min 22.0 min-enemy-d))) (if on-cam? 0.0 5000.0))]) ; governor-param: frontline Pylon last
                        (* 0.01 dist-home))] ; governor-param: closer-to-Main tie-breaker
-                   [acute-main-breach?
-                    (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
-                       (cond
-                         [(and (not is-prism?) (<= dist-home 22.0)) ; physics: <=22.0t Main base Pylon
-                          (+ -10000.0 (if on-cam? 0.0 500.0))] ; governor-param: reinforce Main breach immediately
-                         [(and (not is-prism?) (<= dist-nat 18.0)) ; physics: <=18.0t Natural Pylon secondary defense
-                          (+ -5000.0 (if on-cam? 0.0 500.0))]
-                         [else 5000.0]) ; governor-param: distant forward Pylons/Prisms deprioritized during acute Main breach
-                       dist-home)]
-                   [want-forward-warp?
-                    (cond
-                      [(not ps-safe?)
-                       (+ 25000.0 dist-front)] ; governor-param: +25000.0 contested/lethal-AA penalty
-                      [prism-safe?
-                       (+ -10000.0 dist-front (if on-cam? -2.0 0.0))] ; governor-param: Tier 1 live safe Phasing Warp Prism (0 off-screen penalty)
-                      [fwd-outer-pylon?
-                       (+ -5000.0 (* 2.0 dist-front) (if on-cam? -3.0 0.0))] ; governor-param: Tier 2 closest safe outer/forward Pylon toward front
-                      [else
-                       (+ (if on-cam? 0.0 500.0) unescorted-proxy-pen dist-front)])] ; governor-param: Tier 3 Main/Natural fallback only when no safe Prism/outer Pylon
                    [else
-                    (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
-                       (if on-cam? -1000.0 0.0) ; governor-param: routine single-gate warp prefers co-screen power field
-                       (if prism-safe? -500.0 0.0)
-                       unescorted-proxy-pen
-                       dist-front)]))
+                    (score-warp-reinforcement
+                     step-fp px py bldg-ready? dist-home dist-nat dist-front
+                     #:breach? acute-main-breach? #:forward? want-forward-warp?
+                     #:safe? ps-safe? #:on-camera? on-cam? #:prism? is-prism?
+                     #:outer? fwd-outer-pylon? #:proxy-penalty unescorted-proxy-pen)]))
                (values on-cam? is-prism? fwd-target? ps-safe? base-sc))
              ;; Rank all power sources O(P) by strategic score, then validate spokes lazily from best candidate down
              (define ranked-meta

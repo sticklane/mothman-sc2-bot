@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 from host_replays import RECENT, download
 from play_library import import_packs
-from play_review import encode, exclusion, played_year, separate_warp_ins
+from play_review import encode, exclusion, played_year, separate_warp_ins, warp_arrivals
 from replay_archive import VERSION, connect, inventory, load, migrate_warp_ins, scan
+from report import warp_reviews, warp_table
 from situations import describe, encounters, grade, index_pro
 
 
@@ -55,6 +56,46 @@ class SituationTests(unittest.TestCase):
         self.assertEqual([b[2] for b in migrated["buildings"]], ["Nexus", "Nexus"])
         self.assertEqual([b[0] for b in migrated["born"]], [180, 300])
         self.assertFalse(migrated["kills"][-1][-1])
+
+    def test_warp_windows_are_local_to_the_warp_and_live_nexus(self):
+        self.game["born"] = []
+        self.game["buildings"].extend([
+            [1000, 1, "Stalker", 21, 20, 1256, 1800, 5],
+            [1000, 1, "Adept", 51, 20, 1081, None, 6],
+            [1000, 1, "Zealot", 21, 21, None, 1100, 7],
+            [1000, 2, "Sentry", 21, 22, 1081, None, 8],
+            [1000, 1, "Archon", 20, 22, 1200, None, 9],
+            [1800, 1, "Stalker", 51, 20, 1886, None, 10],
+            [1900, 1, "Stalker", 51, 20, 1981, None, 11],
+        ])
+        self.game["buildings"][1][6] = 1900
+        self.game["kills"].extend([
+            [1000, 1, "Probe", 20, 20, "Oracle", False],
+            [1001, 1, "Probe", 51, 20, "Oracle", False],
+            [1081, 1, "Probe", 51, 20, "Oracle", False],
+            [1256, 1, "Probe", 20, 20, "Oracle", False],
+            [1050, 2, "Probe", 20, 20, "Oracle", False],
+        ])
+        separate_warp_ins(self.game)
+        rows = list(warp_arrivals(self.game, 1))
+        self.assertEqual([r["duration"] for r in rows],
+                         ["slow", "fast", "unfinished", "other", "fast"])
+        self.assertEqual([r["near_nexus"] for r in rows], [True, False, True, True, False])
+        self.assertEqual([r["nearby_worker_losses"] for r in rows],
+                         [[1000], [1001], [], [], []])
+
+    def test_warp_review_keeps_wins_and_reports_missing_replays(self):
+        pair = dict(fixture=["Mothman-X", "other", "arena", 4], race="Protoss", delta=1)
+        match = dict(bot1="Mothman-X", bot2="other", map="arena", random_seed=4)
+        docs = [dict(matches=[dict(match, outcome="Loss")]),
+                dict(matches=[dict(match, outcome="Win", replay_path=__file__)])]
+        with patch("report.parse", return_value=self.game):
+            rows = list(warp_reviews([pair, dict(pair, race="Zerg")], docs))
+        self.assertEqual(len(rows), 2)
+        self.assertIn("error", rows[0])
+        self.assertEqual(rows[1]["arrivals"], [])
+        self.assertIn("Unavailable", warp_table(rows))
+        self.assertIn("No standard arrivals", warp_table(rows))
 
     def test_reference_rules(self):
         self.assertEqual(played_year(133801632000000000), 2025)
