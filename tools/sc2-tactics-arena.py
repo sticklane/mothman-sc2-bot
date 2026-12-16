@@ -43,7 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -534,7 +534,7 @@ DESTRUCTIBLE_ROCK_IDS = {
     642, 643, 644, 645, 646, 647, 648, 649, 650, 651, 652, 653, 658, 836,
 }
 FLAT_UNBUILDABLE_ROCK_IDS = {473, 474}
-STASIS_BUFF_ID = 72
+STASIS_BUFF_IDS = frozenset({72, 129})  # Stasis and OracleStasisTrapTarget
 GEYSER_IDS = {342, 343, 344, 345, 608, 880, 881}
 RACE_WORKER_IDS: dict[str, int] = {"Terran": 45, "Protoss": 84, "Zerg": 104}
 STARTER_BUILDING_SPECS: dict[str, dict[str, Any]] = {
@@ -675,6 +675,14 @@ def units_type_counts(units: list[Any]) -> dict[str, int]:
             pnm = CANONICAL_UNIT_NAMES.get(int(p.unit_type), str(p.unit_type))
             counts[pnm] = counts.get(pnm, 0) + 1
     return counts
+
+
+def track_stasis(seen: dict[int, str], units: list[Any]) -> None:
+    """Keep each observed victim once per round, even if it later dies or morphs."""
+    for unit in units:
+        if not STASIS_BUFF_IDS.isdisjoint(unit.buff_ids):
+            uid = int(unit.unit_type)
+            seen.setdefault(int(unit.tag), CANONICAL_UNIT_NAMES.get(uid, str(uid)))
 
 
 def count_matching_unit_ids(units: list[Any], id_set: set[int]) -> int:
@@ -4603,6 +4611,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "last_combat_event_loop": 0,
                         "prev_unit_hp_map": {},
                         "pos_samples": [],
+                        "p1_stasis": {},
+                        "p2_stasis": {},
                         "step_ms_samples": [],
                         "last_obs_sent_ts": None,
                         "results": [],
@@ -5795,6 +5805,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "role_inversion_pct": pos_agg["role_inversion_pct"],
                             "anti_splash_clump_score": pos_agg["anti_splash_clump_score"],
                             "dps_active_pct": pos_agg["dps_active_pct"],
+                            "p1_stasis_units": len(dstate["p1_stasis"]),
+                            "p2_stasis_units": len(dstate["p2_stasis"]),
+                            "p1_stasis_by_type": dict(Counter(dstate["p1_stasis"].values())),
+                            "p2_stasis_by_type": dict(Counter(dstate["p2_stasis"].values())),
                             "first_action_loop_offset": dstate.get("first_action_loop_offset", -1),
                             "loops_simulated": cur_loop - dstate["phase_start_loop"],
                             "step_p95_ms": compute_step_p95_ms(dstate.get("step_ms_samples") or []),
@@ -7068,6 +7082,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["econ_worker_total_ticks"] = 0
                                         dstate["nc"] = {}
                                         dstate["pos_samples"] = []
+                                        dstate["p1_stasis"] = {}
+                                        dstate["p2_stasis"] = {}
                                         dstate["step_ms_samples"] = []
                                         dstate["last_obs_sent_ts"] = None
 
@@ -7336,8 +7352,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     "allies_exited_tags": set(),
                                                     "worker_crossed_seam": False,
                                                     "worker_reached_goal_loop": None,
-                                                    "enemies_frozen_tags": set(),
-                                                    "allies_frozen_tags": set(),
+                                                    "enemies_frozen_tags": dstate["p2_stasis"],
+                                                    "allies_frozen_tags": dstate["p1_stasis"],
                                                     "start_p2_traps": len(traps0),
                                                     "start_p2_trap_tags": traps0,
                                                     "traps_cleared": 0,
@@ -7384,6 +7400,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["p2_pf_alive_cnt"] = count_matching_unit_ids(p2u, {130})
                                             dstate["p2_det_alive_cnt"] = count_matching_unit_ids(p2u, DETECTOR_IDS)
                                             dstate["p2_w_alive_cnt"] = count_matching_unit_ids(p2u, WORKER_IDS)
+                                            track_stasis(dstate["p1_stasis"], p1u)
+                                            track_stasis(dstate["p2_stasis"], p2u)
                                             if p1u and p2u:
                                                 pos_f = compute_positioning_frame_metrics(p1u, p2u)
                                                 if pos_f.get("valid"):
@@ -7527,8 +7545,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         live_p2_traps = {int(u.tag) for u in p2u if int(u.unit_type) == 732}
                                                         nc["traps_cleared"] = max(0, len(nc["start_p2_trap_tags"]) - len(nc["start_p2_trap_tags"] & live_p2_traps))
                                                         for u in p1u:
-                                                            if STASIS_BUFF_ID in list(u.buff_ids):
-                                                                nc["allies_frozen_tags"].add(int(u.tag))
                                                             if math.hypot(float(u.pos.x) - gx_nc, float(u.pos.y) - gy_nc) <= 5.5:
                                                                 nc["allies_crossed_tags"].add(int(u.tag))
                                                     elif var_s == "creep-vision":
@@ -7538,10 +7554,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         nc["pillar_total_ticks"] += 1
                                                         if any(int(u.unit_type) in (106, 129, 82, 1911) and float(u.health) > 0.0 for u in p1u):
                                                             nc["pillar_vision_ticks"] += 1
-                                                    else:
-                                                        for e in p2u:
-                                                            if STASIS_BUFF_ID in list(e.buff_ids):
-                                                                nc["enemies_frozen_tags"].add(int(e.tag))
 
                                             # Track HP/shield damage or unit deaths for smart no-damage stalemate early-stop
                                             cur_hp = {u.tag: float(u.health) + float(u.shield) for u in (p1u + p2u)}

@@ -42,6 +42,26 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.arena = _load_arena_module()
 
+    def test_stasis_records_unique_victims_and_penalizes_mass_freezes(self) -> None:
+        seen = {}
+        spec = types.SimpleNamespace(non_combat_objective="stasis-and-utility",
+                                     non_combat_params={"variant": "stasis-defuse"})
+        state = {"nc": {"allies_frozen_tags": seen, "traps_cleared": 2,
+                        "allies_crossed_tags": set(range(6))}}
+        def score():
+            return self.arena.evaluate_non_combat_objective(spec, state, 100, 0, 0)
+
+        self.assertEqual(score()[1], 100)
+        units = [types.SimpleNamespace(tag=i, unit_type=105, buff_ids=buffs)
+                 for i, buffs in enumerate(([129], [72], [72, 129], [129], [129], [], [27]))]
+        self.arena.track_stasis(seen, units)
+        self.arena.track_stasis(seen, units[1:])
+        self.assertEqual(seen, dict.fromkeys(range(5), "zergling"))
+        passed, result, metrics, _ = score()
+        self.assertFalse(passed)
+        self.assertEqual(result, 65)
+        self.assertEqual(metrics["allies_frozen"], 5)
+
     def test_concave_arc_width_clump_vs_wide_arc(self) -> None:
         enemy = [{"type": "stalker", "x": 95.0, "y": 80.0}]
         # Clumped single-file column along forward axis (y == 80.0 -> perpendicular spread == 0.0)

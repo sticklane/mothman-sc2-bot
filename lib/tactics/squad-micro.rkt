@@ -7903,6 +7903,52 @@
               #:uphill-z uz-cand
               #:weapon-range (unit-max-range u)))))
 
+     ;; A move past the defenders can send both wings through one trap.
+     ;; Let nearby ranged units fire first. Re-evaluate from vision each frame.
+     (define (try-clear-ward! pool)
+       (and near-enemy-e
+            (memq (fp-entry-sym near-enemy-e) '(oracle-stasis-trap stasis-ward))
+            (>= rem 2)
+            (positive? (fp-entry-tag near-enemy-e))
+            (point-in-safe-viewport? ex ey)
+            (let ([ward (fp-entry-unit near-enemy-e)])
+              (and (eqv? (hash-ref ward 'display-type 0) 1)
+                   (memv (hash-ref ward 'cloak 0) '(2 3)) ; physics: detected or uncloaked
+                   (not (hash-ref ward 'is-shimmer? #f))))
+            (fl<= (point-segment-dist-sq ex ey scx scy
+                                          (squad-record-objective-x sq) (squad-record-objective-y sq))
+                  (fl* 2.5 2.5)) ; physics: ward trigger corridor
+            (zero-armed-enemies-in-weapon-window? pool enemy-entries scx scy)
+            (let-values ([(front back)
+                          (partition (lambda (u) (memq (uh-sym u) '(zergling baneling zealot))) pool)])
+              (define (shooter? u)
+                (define-values (x y) (uh-xy u scx scy))
+                (define r (can-unit-attack-entry? u near-enemy-e x y))
+                (and r (fl>= r 4.0) ; physics: fire outside the ward
+                     (not (uh-has-buff-sym-or-id? u '(stasis oracle-stasis-trap-target stasis-ward-target)
+                                                  '(72 129))))) ; physics: SC2 Stasis buffs
+              (define shooters (filter shooter? back))
+              (and (pair? front)
+                   (>= (length shooters) 2) ; governor-param: avoid singleton attack batches
+                   (for/or ([u (in-list shooters)])
+                     (define-values (x y) (uh-xy u scx scy))
+                     (and (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+                          (fl<= (dist2d x y ex ey)
+                                (fl+ (can-unit-attack-entry? u near-enemy-e x y) 2.0)))) ; physics: weapon window
+                   (let ([attack (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit
+                                                         'attack (map uh-tag shooters) (fp-entry-tag near-enemy-e) #f #f #f)]
+                         [hold-tags (for/list ([u (in-list front)]
+                                               #:unless (eqv? (hash-ref u 'order-ability-id 0) 18)) ; physics: HOLD_POSITION
+                                      (uh-tag u))]
+                         [before rem])
+                     (try-emit! attack)
+                     (and (or (< rem before) (batch-redundant-in-ledger? oledger fp attack frame))
+                          (begin
+                            (when (pair? hold-tags)
+                              (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-hold
+                                                                 'hold-position hold-tags 0 #f #f #f)))
+                            #t)))))))
+
      ;; W73-L2: Pre-Contact AoE Splash Pre-Split (9..15t, >= 1.8..2.4t spacing) + Fast Melee 2-Wing Move-Past Wrap Surrounds
      (define (try-emit-pro-presplit-or-surround! pool-in pos-ctx-in enemy-hashes-in vanguard-d #:force-move? [force-move? #f])
        (define nav-muster-or-sync?
@@ -7956,6 +8002,8 @@
                    (fl+ snn (if (fl< nn 90.0) nn 0.0))))
                (fl/ sum-nn n-ps))))
        (cond
+         ;; Both staging and committed squads can start a wrap here.
+         [(and (not force-move?) (not nav-muster-or-sync?) (try-clear-ward! pool-in)) #t]
          ;; 1) Pre-Contact AoE Pre-Split (9..15t before Tank/Colossus/Storm/Disruptor/Baneling splash!)
          [(and (or (>= (length presplit-pool) 8)
                    (and (< eff-live-n 8) (>= (length presplit-pool) 4))) ; pro-data: >=4 per wing when live-combat>=8

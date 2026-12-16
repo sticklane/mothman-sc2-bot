@@ -106,7 +106,8 @@
   (for/list ([i (in-range 12)])
     (mk-unit (+ 70000 i) type (+ x (- (modulo i 4) 1.5)) (+ y (- (quotient i 4) 1)))))
 
-(define (bio-orders allies threats cd)
+(define (bio-orders allies threats cd #:enemy [prepare values] #:state [state 'commit]
+                    #:budget [budget 3] #:race [race 'Terran])
   (define frame 3400)
   (define army
     (for/list ([p allies] [i (in-naturals 1)])
@@ -114,29 +115,59 @@
   (define tags (map (lambda (u) (hash-ref u 'tag)) army))
   (define foes
     (for/list ([p threats] [i (in-naturals 301)])
-      (mk-unit i (car p) (cadr p) (caddr p))))
+      (prepare (mk-unit i (car p) (cadr p) (caddr p)))))
   (define reg (make-squad-registry))
   (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
   (define sq (hash-ref (squad-registry-squads reg) 'main-army))
-  (set-squad-record-state! sq 'commit)
+  (set-squad-record-state! sq state)
   (set-squad-record-state-entered-frame! sq (- frame 40))
   (set-squad-record-objective-x! sq 88.0)
   (set-squad-record-objective-y! sq 88.0)
   (define (avg get) (exact->inexact (/ (apply + (map get allies)) (length allies))))
   (define x (avg cadr))
   (define y (avg caddr))
-  (define fp (build-frame-perception frame army '() foes '() #:race 'Terran))
+  (define fp (build-frame-perception frame army '() foes '() #:race race))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
-   (list (squad-view 'main-army 'commit tags #f x y (exact->inexact (length tags)) #f))
+   (list (squad-view 'main-army state tags #f x y (exact->inexact (length tags)) #f))
    (make-default-fairplay-tactical-budget
     #:frame frame #:cam-x x #:cam-y y #:camera-fixated? #t
-    #:focused-squad-id 'main-army #:max-onscreen-batches 3)
+    #:focused-squad-id 'main-army #:max-onscreen-batches budget)
    (make-order-ledger)))
 
 (define w63-squad-micro-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
+
+   (test-case "Detected wards on the approach get ranged fire before a melee wrap"
+     (define lings (make-list 8 '(zergling 76 88)))
+     (define army (append lings (make-list 4 '(roach 75 88)) (make-list 4 '(hydralisk 74 88))))
+     (define foes '((immortal 84 88) (stalker 85 89)))
+     (define (orders #:cloak [cloak 2] #:display [display 1] #:y [y 89] #:units [units army]
+                     #:state [state 'commit] #:cd [cd 0.0] #:budget [budget 3] #:foes [guards foes])
+       (bio-orders units (cons (list 'oracle-stasis-trap 80 y) guards) cd
+                   #:race 'Zerg #:state state #:budget budget
+                   #:enemy (lambda (u)
+                             (if (eq? (hash-ref u 'type) 'oracle-stasis-trap)
+                                 (hash-set (hash-set u 'cloak cloak) 'display-type display)
+                                 u))))
+     (define (ward-shot? b)
+       (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+            (= (tactical-command-batch-target-tag b) 301)))
+     (define (hold? b) (eq? (tactical-command-batch-kind b) 'batch-hold))
+     (for ([cleared (list (orders) (orders #:state 'stage) (orders #:cloak 3 #:y 87))])
+       (check-equal? (length cleared) 2)
+       (check-equal? (sort (tactical-command-batch-unit-tags (findf ward-shot? cleared)) <) (range 9 17))
+       (check-equal? (sort (tactical-command-batch-unit-tags (findf hold? cleared)) <) (range 1 9)))
+     (for ([bs (list (orders #:cloak 1) (orders #:cloak 0) (orders #:display 2)
+                     (orders #:y 94) (orders #:units lings) (orders #:budget 1)
+                     (orders #:cd 12.0) (orders #:state 'retreat)
+                     (orders #:foes (cons '(zealot 77 88) foes)))])
+       (check-false (ormap ward-shot? bs))
+       (check-false (ormap hold? bs)))
+     (define released (bio-orders army foes 0.0 #:race 'Zerg))
+     (check-false (ormap hold? released))
+     (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) released)))
 
    (test-case "Health totals handle live and split pools and preserve missing-field defaults"
      (for ([u (list (hash 'hp 1250 'hull-hp 1000 'shield 250 'max-hp 2000)
