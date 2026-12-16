@@ -16845,7 +16845,7 @@
              (>= zvp-colossus-cnt-main 2.0) ; physics: >= 2 Colossi sweep Light Zerglings
              (>= (+ zvp-immortal-cnt-main zvp-archon-cnt-main) 4.0)))) ; physics: >= 4 Immortals+Archons melt Zergling spam
 
-  (for ([v (in-list candidate-vec-list)])
+  (define (train-ranked! v)
     (define u (vector-ref v 0))
     (define eff-sup (vector-ref v 2))
     (define def-sup (vector-ref v 3))
@@ -18109,6 +18109,43 @@
                                        res-cnt-mp
                                        #f
                                        'morph-parent-feed)))))])))
+
+  ;; A Marine batch uses one Barracks type at a time. Once the Reactor
+  ;; fills, use the same ranked request on idle Barracks before training
+  ;; surplus Marauders. Keep Tech Labs available for actual specialist demand.
+  (define marine-row
+    (and (eq? race 'Terran)
+         (findf (lambda (v) (eq? (vector-ref v 0) 'marine)) candidate-vec-list)))
+  (define (marine-shortfall)
+    (- (* (vector-ref marine-row 1) s-army-target)
+       (count-equivalent-units units 'marine)
+       (same-step-committed-unit-cnt ledger 'marine))) ; sc2-constant: one supply per Marine
+  (define (marine-slot)
+    (and marine-row
+         (positive? (marine-shortfall))
+         (let ([slot (resolve-producer-slot-for-node ledger 'marine)])
+           (and (positive? (ledger-open-slot-count ledger slot))
+                (not (slot-has-active-reservation? ledger slot))
+                (not (hash-ref techlab-demanded-slots slot #f))
+                slot))))
+  (define first-marine-slot #f)
+  (for ([v (in-list candidate-vec-list)])
+    (when (eq? v marine-row)
+      (set! first-marine-slot (resolve-producer-slot-for-node ledger 'marine)))
+    (unless (and (eq? (vector-ref v 0) 'marauder)
+                 (<= (vector-ref v 3) 0.0)
+                 (not early-tvp-3gate-chargelot-main?)
+                 (marine-slot))
+      (train-ranked! v)))
+  ;; Finish the remaining deficit after higher priority orders. Never
+  ;; retry a partial batch on the same producer or increase the target.
+  (when (and first-marine-slot
+             (zero? (ledger-open-slot-count ledger first-marine-slot))
+             (positive? (same-step-committed-unit-cnt ledger 'marine)))
+    (for ([slot '(barracks-naked barracks-techlab)])
+      (when (eq? slot (marine-slot))
+        (train-ranked! (vector 'marine (vector-ref marine-row 1)
+                               (vector-ref marine-row 2) (marine-shortfall))))))
 
   (when (and deferred-gas-res-req
              (let* ([d-id (ledger-request-id deferred-gas-res-req)]

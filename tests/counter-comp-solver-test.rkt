@@ -129,6 +129,56 @@
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
 (let ()
+  (define (bio enemy mrd reactor #:marines [marines 14] #:minerals [minerals 1100] #:bare [bare 0])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define input
+      (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Terran
+                     #:minerals minerals #:gas 680 #:supply-used (+ 70 marines (* mrd 2) (* 6 3)) #:supply-cap 200
+                     #:mineral-harvesters 48 #:gas-harvesters 12
+                     #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 4
+                                           'barracks (+ 5 bare) 'barracks-reactor 3 'barracks-techlab 2
+                                           'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
+                                           'engineering-bay 2 'armory 1)
+                     #:open-slots (hasheq 'townhall-any 0 'barracks-reactor reactor 'barracks-techlab 2 'barracks-naked bare
+                                          'factory-techlab 0 'starport-reactor 0 'engineering-bay 0 'armory 0 'worker 60)
+                     #:units (hasheq 'scv 60 'marine marines 'marauder mrd 'siege-tank 6 'medivac 5)
+                     #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                             terran-infantry-weapons-1 terran-infantry-armor-1
+                                             terran-infantry-weapons-2 terran-infantry-armor-2)
+                     #:owm (mk-owm-summary #:frame 13440 #:enemy-race 'Terran #:confirmed-bases 4
+                                           #:believed-army-sup 80 #:believed-army-val 4500
+                                           #:known-units enemy)))
+    (step-macro-engine! st input))
+  (define (barracks-orders out)
+    (for/list ([o (in-list (macro-step-output-orders out))]
+               #:when (memq (macro-order-sym o) '(marine marauder)))
+      (list (macro-order-sym o) (macro-order-producer-slot o) (macro-order-count o))))
+  (define light (hasheq 'marine 30))
+  (define (orders enemy n r #:bare [bare 0] #:minerals [m 1100])
+    (barracks-orders (bio enemy n r #:bare bare #:minerals m)))
+  (check-equal? (orders (hasheq 'marine 6) 21 1)
+                '((marine barracks-reactor 1) (marine barracks-techlab 2))
+                "Only a few Marines are known while most enemy spending is unseen")
+  (check-equal? (for/sum ([o (in-list (macro-step-output-orders (bio light 24 1 #:marines 29)))]
+                          #:when (eq? (macro-order-sym o) 'marine))
+                  (macro-order-count o))
+                1 "Stop when the Reactor alone fills the target")
+  (check-equal? (orders light 24 1)
+                '((marine barracks-reactor 1) (marine barracks-techlab 2))
+                "Fill the Marine deficit instead of adding a surplus Marauder")
+  (check-equal? (orders light 24 1 #:bare 3 #:minerals 1500)
+                '((marine barracks-reactor 1) (marine barracks-naked 1) (marine barracks-techlab 2))
+                "One Marine target spans Reactor, bare Barracks and Tech Lab")
+  (check-equal? (orders light 24 0) '((marine barracks-techlab 2))
+                "A single Barracks type only fills once")
+  (check-equal? (orders light 24 1 #:minerals 450) '((marine barracks-reactor 1))
+                "No extra orders when the ledger cannot afford the next Marine")
+  (check-equal? (orders (hasheq 'marauder 15 'siege-tank 6) 0 1)
+                '((marauder barracks-techlab 2) (marine barracks-reactor 1))
+                "Armored enemies retain both Tech Labs for the required Marauders"))
+
+(let ()
   ;; One base between waves, with Warp Gate research in progress. The
   ;; frame has no enemy units. Only the world model remembers the losses.
   (define (pool-weapons minerals gas #:waves [waves 2] #:gates [gates 2] #:open [open 1]

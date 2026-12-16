@@ -9,7 +9,8 @@
 (define (u id type x y [progress 1.0])
   (hash 'id id 'type type 'x x 'y y 'build-progress progress 'hp 100 'max-hp 100))
 
-(define (barracks-commands blocked?)
+(define (barracks-commands blocked? #:established? [ready? #f])
+  (define start (if ready? 4600 3944))
   (define rt (make-live-bot-runtime #:race 'Terran))
   (define grids
     (hash 'width 168 'height 168 'pathing-ref (lambda (x y) 1)
@@ -18,8 +19,8 @@
     (list (u 1 'orbital-command 37.5 34.5) (u 2 'barracks 53.5 40.5)
           (u 3 'supply-depot 53.0 38.0) (u 4 'bunker 50.5 41.5)
           (u 5 'refinery 30.5 37.5) (u 6 'refinery 41.5 27.5)
-          (u 7 'factory 53.5 46.5 0.5) (u 8 'barracks 42.5 42.5 0.2)
-          (u 9 'command-center 65.5 30.5 0.4) (u 10 'supply-depot 44.0 53.0)))
+          (u 7 'factory 53.5 46.5 (if ready? 1.0 0.5)) (u 8 'barracks 42.5 42.5 0.2)
+          (u 9 'command-center 65.5 30.5 (if ready? 1.0 0.4)) (u 10 'supply-depot 44.0 53.0)))
   (define (commands-at f)
     (define obs
       (hash 'frame f 'race 'Terran 'enemy-race 'Terran 'enable-opponent-world-model #t
@@ -30,7 +31,7 @@
             'enemy-units (list (u 501 'marauder 55.0 32.0) (u 502 'marauder 57.0 32.0))))
     (define res (step-live-bot-runtime! rt obs))
     (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
-  (for*/list ([f (in-range 3944 3976 4)]
+  (for*/list ([f (in-range start (+ start 32) 4)]
               [cmd (in-list (commands-at f))]
               #:when (member 2 (fairplay-unit-cmd-unit-tags cmd)))
     (fairplay-unit-cmd-ability-id cmd)))
@@ -43,8 +44,15 @@
      (check-not-false (member 560 ids))
      (check-false (member 421 ids))
      (check-false (member 3679 ids)))
-   (test-case "The same Barracks can start the Tech Lab with a clear pad"
-     (check-not-false (member 421 (barracks-commands #f))))
+   (test-case "The opening needs a Marine even with a clear pad and no defenders"
+     (check-not-false (member 560 (barracks-commands #f))))
+   (test-case "After the natural and Factory finish, only a clear pad allows the Tech Lab"
+     (define clear (barracks-commands #f #:established? #t))
+     (define blocked (barracks-commands #t #:established? #t))
+     (check-not-false (member 421 clear))
+     (check-not-false (member 560 blocked))
+     (check-false (member 421 blocked))
+     (check-false (member 3679 blocked)))
    (test-case "Pending lifts change eligibility without rebuilding the frame index"
      (define pending '())
      (define-values (add! airborne? blocked?) (make-terran-lift-checks (lambda () pending)))
