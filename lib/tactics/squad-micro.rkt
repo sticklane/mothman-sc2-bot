@@ -18,6 +18,7 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
          "tactics-types.rkt"
+         "reaper-height.rkt"
          "combat-sim.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
@@ -4561,7 +4562,7 @@
   (define mz (and (pair? mzs) (fl/ (for/fold ([s 0.0]) ([z (in-list mzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length mzs)))))
   (define rzs (filter real? (map (lambda (re) (hash-ref (fp-entry-unit re) 'z #f)) reapers)))
   (define rz-mean (and (pair? rzs) (fl/ (for/fold ([s 0.0]) ([z (in-list rzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length rzs)))))
-  (define lone-cliff? (and (= rcnt 1) (= (length combat-es) 1) mz rz-mean (fl>= (flabs (fl- rz-mean mz)) 0.45))) ; physics: >=0.45z cliff step
+  (define lone-offset? (and (= rcnt 1) (= (length combat-es) 1) mz rz-mean (fl>= (flabs (fl- rz-mean mz)) 0.45))) ; physics: check any lone height offset against the base before pursuit
   (define defending-home-nat?
     (and (pair? th-hubs)
          (or (eq? sid 'home-defense)
@@ -4573,7 +4574,7 @@
          (or (and (>= rcnt 2) (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val)))) ; pro-data: >=2 Reapers & >=0.60 enemy val
              (and (>= g-rcnt 2) (fl>= g-rval (fl* 0.60 (flmax 1.0 g-eval)))
                   (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val))))
-             lone-cliff?)))
+             lone-offset?)))
   (cond
     [(not reaper-dom?)
      (values real-enemy-entries #f #f)]
@@ -4591,8 +4592,8 @@
                (define bx (vector-ref h 0)) (define by (vector-ref h 1)) (define bz (vector-ref h 2))
                (define mcx (vector-ref h 3)) (define mcy (vector-ref h 4))
                (and (if (and ez0 bz)
-                        (fl< (flabs (fl- ez0 bz)) 0.45) ; physics: <0.45z same elevation as TownHall
-                        (or (not (and ez0 mz)) (fl< (flabs (fl- ez0 mz)) 0.45)))
+                        (reaper-on-base-level? ez0 bz)
+                        (or (not (and ez0 mz)) (reaper-on-base-level? ez0 mz)))
                     (fl<= (flmin (dist2d rx ry bx by) (dist2d rx ry mcx mcy)) 13.5)))] ; physics: <=13.5t same-elevation plateau breach
             [else
              (and (or (fp-entry-air? ee) (not (and ez0 mz)) (fl< (flabs (fl- ez0 mz)) 0.45))

@@ -23,6 +23,7 @@
          "../opponent-world-model.rkt"
          "../neural/goal-cortex.rkt"
          "tactics-types.rkt"
+         "reaper-height.rkt"
          "combat-sim.rkt"
          (only-in "transport-drop-micro.rkt"
                   COUNTER-DROP-DEFENSE-POWER-MULT
@@ -12357,7 +12358,7 @@
 
        ;; Cliff-Reaper Anti-Chase: anchor melee-heavy home/natural squads (>= 0.55 melee share)
        ;; within 9.0t of friendly TownHall/mineral-line centroids unless an enemy Reaper is on the
-       ;; same elevation (|dz| < 0.45) AND within 6.5t of a friendly TownHall or mineral line.
+       ;; same plateau and within 13.5 tiles of a friendly town hall or mineral line.
        (define-values (cliff-reaper-melee-anchor cliff-reaper-breach-xy)
          (let* ([n-ents (length ents)]
                 [any-fly-sq? (for/or ([ee (in-list ents)]) (fp-entry-air? ee))]
@@ -12418,12 +12419,12 @@
                                       (exact->inexact r-cnt))]
                             [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re)))
                                       (exact->inexact r-cnt))]
-                            [lone-cliff?
+                            [lone-offset?
                              (and (= r-cnt 1) (= ne-cnt 1) mz-mean rz-mean
-                                  (fl>= (flabs (fl- rz-mean mz-mean)) 0.45))] ; physics: >=0.45z cliff step
+                                  (fl>= (flabs (fl- rz-mean mz-mean)) 0.45))] ; physics: check any lone height offset against the base before pursuit
                             [reaper-dom?
                              (or (and (>= r-cnt 2) (fl>= r-val (fl* 0.60 (flmax 1.0 near-e-val)))) ; pro-data: >=2 Reapers & >=0.60 val
-                                 lone-cliff?)]
+                                 lone-offset?)]
                             [ag (frame-perception-ally-all-grid fp)]
                             [th-hubs
                              (for/fold ([acc '()])
@@ -12454,8 +12455,8 @@
                                            (define bx0 (vector-ref h 0)) (define by0 (vector-ref h 1)) (define bz0 (vector-ref h 2))
                                            (define mcx0 (vector-ref h 3)) (define mcy0 (vector-ref h 4))
                                            (and (if (and rz bz0)
-                                                    (fl< (flabs (fl- rz bz0)) 0.45) ; physics: <0.45z same elevation
-                                                    (or (not (and rz mz-mean)) (fl< (flabs (fl- rz mz-mean)) 0.45)))
+                                                    (reaper-on-base-level? rz bz0)
+                                                    (or (not (and rz mz-mean)) (reaper-on-base-level? rz mz-mean)))
                                                 (fl<= (flmin (dist2d rx ry bx0 by0) (dist2d rx ry mcx0 mcy0)) 13.5))) ; physics: <=13.5t same-elevation plateau breach
                                          (cons rx ry))))]
                             [near-h (filter (lambda (h) (fl<= (dist2d cx cy (vector-ref h 0) (vector-ref h 1)) 32.0)) th-hubs)]

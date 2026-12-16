@@ -17614,6 +17614,45 @@
       "p1_units": [["probe", 16, -3.2, 0]],
       "p2_units": [["oracle", 1, 9.5, 0]],
       "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd30-zvt-queen-ling-reaper-defense",
+      "our_race": "Zerg",
+      "enemy_race": "Terran",
+      "description": "Protect the mineral line from four Reapers on the main plateau before Zergling speed completes.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "27ea3fc31d67ea6080d7c2c4535e784697da14b423fab443f0c6c49c918f4c90",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "reaper-defense", "zergling-defense"],
+      "p1_units": [["drone", 16, -3.2, 0], ["queen", 1, 2.6, -1], ["zergling", 10, 3, 1]],
+      "p2_units": [["reaper", 4, 9.5, 0]],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd31-zvt-queen-speedling-reaper-defense",
+      "our_race": "Zerg",
+      "enemy_race": "Terran",
+      "description": "Protect the mineral line from four Reapers on the main plateau after Zergling speed completes.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "27ea3fc31d67ea6080d7c2c4535e784697da14b423fab443f0c6c49c918f4c90",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "reaper-defense", "zergling-defense"],
+      "p1_upgrades": ["MetabolicBoost"],
+      "p1_units": [["drone", 16, -3.2, 0], ["queen", 1, 2.6, -1], ["zergling", 10, 3, 1]],
+      "p2_units": [["reaper", 4, 9.5, 0]],
+      "max_loops": 960
     }
   ]
 }
