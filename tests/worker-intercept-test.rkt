@@ -68,7 +68,7 @@
 ;; miners can time the crossing from the first Zergling eggs.
 (define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f]
                        #:wave [reinforce? #f] #:urgent? [urgent? #f]
-                       #:loss [loss #f])
+                       #:loss [loss #f] #:early-hatch? [early? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define (point id type dx dy)
     (hash 'id id 'type type 'x (+ 141.0 (* dx side)) 'y (+ 137.0 dy)
@@ -80,12 +80,17 @@
   (for ([f (in-range 2540 (if reinforce? 3136 2812) 4)])
     (define ready? (>= f 2744))
     (define batch
-      (cond
+      (append
+       (if (and early? (<= 2668 f 3068))
+           (list (hash-set* (point 751 'egg 1.0 -3.0)
+                            'order-ability-id 1344 'order-progress (/ (- f 2668) 400.0)))
+           '())
+       (cond
         [(not reinforce?) '()]
         [(< f 2764) (list (point 750 'larva 1.0 1.0))]
         [else
          (list (hash-set* (point 750 'egg 1.0 1.0)
-                          'order-ability-id 1343 'order-progress (/ (- f 2764) 380.0)))]))
+                          'order-ability-id 1343 'order-progress (/ (- f 2764) 380.0)))])))
     (define defenders
       (for/list ([i (in-range 19)])
         (hash-set (point (+ 100 i) 'drone (if (and staffed? (= i 0)) 25.0 -3.5)
@@ -106,7 +111,7 @@
                                        [(and urgent? (>= f 2852)) 300]
                                        [else 1250])
                              'max-hp 1500
-                             'build-progress (if (and reinforce? (>= f 2812)) 1.0 0.93))
+                             'build-progress (if (and reinforce? (>= f (if early? 2668 2812))) 1.0 0.93))
                   (hash-set (point 3 'spawning-pool 0.0 5.0) 'build-progress (if ready? 1.0 0.90))
                   (point 4 'extractor -4.0 -5.0))
             'mineral-patches minerals 'ally-units (append batch defenders) 'enemy-units wave))
@@ -145,6 +150,18 @@
     (check-equal? (caar (hatch-defense side #:wave #t #:staffed? #t)) 2572)
     (check-equal? (caar (hatch-defense side #:wave #t #:split? #t)) 2572)))
 
+;; In b46858e6 the natural finished before the Pool. An Overlord
+;; was already morphing when the first Zerglings were ordered.
+(for ([side '(-1 1)])
+  (test-case (format "A completed natural and an Overlord egg do not trigger an early pull, side ~a" side)
+    (define (first-pull #:staffed? [staffed? #f] #:split? [split? #f] #:loss [loss #f])
+      (caar (hatch-defense side #:early-hatch? #t #:wave #t
+                           #:staffed? staffed? #:split? split? #:loss loss)))
+    (check-true (<= 2992 (first-pull) 3000))
+    (check-equal? (first-pull #:staffed? #t) 2572)
+    (check-equal? (first-pull #:split? #t) 2572)
+    (check-equal? (first-pull #:loss 2800) 2668)))
+
 (test-case "Honor the first Zergling hatch at either base without delaying an active defense"
   (define (at id type x)
     (hash 'id id 'type type 'x x 'y 42.0 'hp 1200 'build-progress 1.0))
@@ -153,14 +170,23 @@
     (hash-set* (at id 'egg x) 'order-ability-id aid 'order-progress progress))
   (define miners (list (at 4 'drone 29.0) (at 5 'larva 30.0)))
   (define wave (list (at 6 'zergling 53.0) (at 7 'zergling 54.0)))
-  (define (pull extra #:foes [foes wave] #:engaged? [active? #f])
-    (define fp (build-frame-perception 2904 (append miners extra) buildings foes '() #:race 'Zerg))
+  (define (pull extra #:foes [foes wave] #:engaged? [active? #f] #:larva? [free? #t])
+    (define group (if free? miners (list (car miners))))
+    (define fp (build-frame-perception 2904 (append group extra) buildings foes '() #:race 'Zerg))
     (worker-defense-enemies fp foes '() (lambda (_) #t) (lambda (_x _y) #f) #:engaged? active?))
   (define training (list (egg 8 30.0 0.3)))
   (check-equal? (pull training) '())
   (check-equal? (pull (list (egg 8 56.0 0.3))) '())
   (check-equal? (pull (cons (egg 9 56.0 0.8) training)) wave)
-  (check-equal? (pull (list (egg 8 30.0 0.3 1344))) wave)
+  (define supply (list (egg 8 30.0 0.3 1344)))
+  (check-equal? (pull supply) '())
+  (check-equal? (pull supply #:larva? #f) wave)
+  (check-equal? (pull (list (egg 8 30.0 0.3 1342))) wave)
+  (define trailing (cons (at 10 'zergling 66.0) wave))
+  (check-equal? (pull training #:foes trailing) '())
+  (check-equal? (pull (cons (at 11 'drone 67.0) training) #:foes trailing) trailing)
+  (define split (cons (at 10 'zergling 45.0) wave))
+  (check-equal? (pull training #:foes split) split)
   (check-equal? (pull (list (egg 8 30.0 #f))) wave)
   (check-equal? (pull training #:engaged? #t) wave)
   (check-equal? (pull (cons (at 9 'zergling 30.0) training)) wave)

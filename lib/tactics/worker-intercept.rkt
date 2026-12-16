@@ -140,7 +140,9 @@
   (define halls (frame-perception-ally-ths fp))
   (and (pair? enemies)
        (= (length halls) 2) ; physics: main and natural
-       (positive? (fp-ally-count fp 'spawning-pool))
+       ;; The natural can finish first. Its completion expands the
+       ;; breach perimeter before the Pool can produce defenders.
+       (positive? (fp-ally-total-count fp 'spawning-pool))
        (zero? (fp-ally-count fp 'zergling))
        (zero? (fp-ally-count fp 'queen))
        (null? (frame-perception-ally-ground-combat fp))
@@ -154,9 +156,20 @@
          (define home (if (eq? hall (car halls)) (cadr halls) (car halls)))
          (and (grounded? home)
               (>= (hash-ref home 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+              ;; Include trailing Zerglings in the same breach. Once
+              ;; any reach the other base, keep its defenders available.
               (for/and ([e (in-list enemies)])
-                (<= (+ (sqr (- x (hash-ref e 'x))) (sqr (- y (hash-ref e 'y))))
-                    (sqr 8.5))) ; physics: one melee wave inside the mining pocket
+                (define ex (hash-ref e 'x))
+                (define ey (hash-ref e 'y))
+                (define breach2 (sqr 16.0)) ; physics: worker defense perimeter
+                (and (<= (+ (sqr (- x ex)) (sqr (- y ey))) breach2)
+                     (> (+ (sqr (- (hash-ref home 'x) ex))
+                           (sqr (- (hash-ref home 'y) ey))) breach2)
+                     (not (fp-grid-ormap-within
+                           (frame-perception-ally-ground-grid fp) ex ey
+                           1.5 ; physics: worker melee reach between observations
+                           (lambda (u _d2) (fp-entry-true-worker? u))
+                           #:include-bldgs? #f))))
               (not (fp-grid-ormap-within
                     (frame-perception-ally-ground-grid fp) x y SC2-BASE-RESOURCE-RADIUS
                     (lambda (e _d2) (or (fp-entry-true-worker? e) (fp-entry-combat? e)))
@@ -189,24 +202,28 @@
   (define crossing (max walk (/ (sqrt farthest) speed)))
   (and (positive? farthest) (real? hp)
        (> hp (* dps (+ crossing (hash-ref ling 'weapon-period))))
-       (cond
-         ;; Bridge the gap between Pool completion and the first
-         ;; morph only while the crossing still fits the health budget.
-         [(zero? (fp-ally-total-count fp 'egg))
-          (positive? (fp-ally-count fp 'larva))]
-         [else
-          ;; The first pair can hatch at either base. Use the earliest
-          ;; observed morph, even when another batch just started.
-          (define remaining
-            (for*/fold ([eta #f]) ([units (in-list (list group (nearby hall)))]
-                                   [e (in-list units)] #:when (eq? (fp-entry-sym e) 'egg))
-              (define u (fp-entry-unit e))
-              (define progress (hash-ref u 'order-progress #f))
-              (if (and (eqv? (hash-ref u 'order-ability-id #f) 1343) ; physics: LARVATRAIN_ZERGLING
-                       (real? progress) (<= 0 progress 1))
-                  (min (or eta train) (* train (- 1.0 progress)))
-                  eta)))
-          (and remaining (> remaining walk))])))
+       (let ()
+         ;; A supply egg can already be morphing when the Pool
+         ;; finishes. It does not consume another free Larva.
+         (define-values (remaining supply-only?)
+           (for*/fold ([eta #f] [supply? #t])
+                      ([units (in-list (list group (nearby hall)))]
+                       [e (in-list units)] #:when (eq? (fp-entry-sym e) 'egg))
+             (define u (fp-entry-unit e))
+             (define progress (hash-ref u 'order-progress #f))
+             (case (hash-ref u 'order-ability-id #f)
+               [(1343) ; physics: LARVATRAIN_ZERGLING
+                (values (if (and (real? progress) (<= 0 progress 1))
+                            (min (or eta train) (* train (- 1.0 progress)))
+                            eta)
+                        #f)]
+               [(1344) (values eta supply?)] ; physics: LARVATRAIN_OVERLORD
+               [else (values eta #f)])))
+         ;; Use the first hatch at either base. Until it starts,
+         ;; only wait if a Larva is available and the hall can last.
+         (if remaining (> remaining walk)
+             (and supply-only? (positive? (fp-ally-count fp 'larva)))))))
+
 
 ;; A pack circling a lone base can draw nearly all workers away
 ;; from their patches. Keep supporting allies already in melee.
