@@ -32,6 +32,7 @@
                   compute-active-mining-spine-anchor))
 
 (provide
+ raider-in-worker-range?
  SQUAD-TENURE-MIN-FRAMES
  HOME-CLEAR-MERGE-FRAMES
  SQUAD-STAGE-DWELL-FRAMES
@@ -1671,6 +1672,20 @@
                  (if (null? workers) pocket base))]
            [else #f]))))
 
+(define (raider-in-worker-range? fp sym x y bx by)
+  (define p (lookup-sim-unit-profile sym))
+  (fp-grid-ormap-within
+   (frame-perception-enemy-ground-grid fp) x y
+   ;; The grid measures center distances. SCVs, Drones and Probes
+   ;; share a collision radius, and weapons measure edge to edge.
+   (fl+ (fl+ (sim-unit-profile-gnd-range p) (sim-unit-profile-radius p))
+        (sim-unit-profile-radius (lookup-sim-unit-profile 'probe)))
+   (lambda (w _d2)
+     (and (fp-entry-true-worker? w)
+          (not (or (entry-is-fog-snapshot? w) (entry-is-hallucination? w)))
+          (fl<= (dist2d bx by (fp-entry-x w) (fp-entry-y w))
+                12.0))))) ; physics: mineral line radius
+
 ;; Do not relax the entry condition for a new base or a chase. Once a
 ;; raider has a visible miner in range, use the existing retreat boundary.
 (define (opening-raid-in-range? fp ents base prior)
@@ -1679,18 +1694,8 @@
                      (squad-record-objective-x prior) (squad-record-objective-y prior))
              12.0) ; physics: same mineral line
        (for/or ([e (in-list ents)])
-         (define p (lookup-sim-unit-profile (fp-entry-sym e)))
-         (fp-grid-ormap-within
-          (frame-perception-enemy-ground-grid fp) (fp-entry-x e) (fp-entry-y e)
-          ;; The grid measures center distances. SCVs, Drones and Probes
-          ;; share a collision radius, and weapons measure edge to edge.
-          (fl+ (fl+ (sim-unit-profile-gnd-range p) (sim-unit-profile-radius p))
-               (sim-unit-profile-radius (lookup-sim-unit-profile 'probe)))
-          (lambda (w _d2)
-            (and (fp-entry-true-worker? w)
-                 (not (or (entry-is-fog-snapshot? w) (entry-is-hallucination? w)))
-                 (fl<= (dist2d (car base) (cdr base) (fp-entry-x w) (fp-entry-y w))
-                       12.0))))))) ; physics: mineral line radius
+         (raider-in-worker-range? fp (fp-entry-sym e) (fp-entry-x e) (fp-entry-y e)
+                                  (car base) (cdr base)))))
 
 (define (entry-is-fog-snapshot? ee)
   (define u (fp-entry-unit ee))

@@ -889,6 +889,52 @@
      (check-false (full-focus? (wave #:display 2)))
      (check-false (full-focus? (wave #:state 'retreat))))
 
+   (test-case "A committed raid passes guards while the camera is away"
+     (define (orders sym worker-x #:raid? [raid? #t] #:snapshot? [snapshot? #f])
+       (define tags '(71 72 73))
+       (define units (for/list ([tag (in-list tags)] [y '(131 132 133)])
+                       (mk-unit tag sym 40 y)))
+       (define miners
+         (if worker-x
+             (list (hash-set (mk-unit 88 'probe worker-x 132) 'display-type (if snapshot? 2 1)))
+             '()))
+       (define fp
+         (build-frame-perception 204 units '()
+                                 (append miners (list (mk-unit 80 'stalker 36 135)
+                                                      (mk-unit 81 'stalker 35 136)))
+                                 (list (mk-bldg 90 'nexus 33.5 138.5))
+                                 #:race 'Protoss))
+       (define reg (make-squad-registry))
+       (for ([tag (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) tag 'main-army))
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'base-x 142.0 'base-y 34.0
+                          'harass-worker-priority-sids (if raid? '(main-army) '())))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 204)
+       (set-squad-record-objective-x! sq 30.0)
+       (set-squad-record-objective-y! sq 141.0)
+       (define bs
+         (step-squad-micro! reg (make-squad-ability-state) fp
+                            (list (squad-view 'main-army 'commit tags #f 40.0 132.0 6.0 #f))
+                            (make-default-fairplay-tactical-budget
+                             #:frame 204 #:cam-x 142.0 #:cam-y 34.0 #:camera-fixated? #f
+                             #:max-onscreen-batches 0 #:max-offscreen-batches 1)
+                            (make-order-ledger)))
+       (check-equal? (length bs) 1)
+       (define b (car bs))
+       (check-false (tactical-command-batch-requires-viewport? b))
+       (check-equal? (sort (tactical-command-batch-unit-tags b) <) tags)
+       (check-equal? (tactical-command-batch-target-x b) 30.0)
+       (check-equal? (tactical-command-batch-target-y b) 141.0)
+       (tactical-command-batch-kind b))
+     (check-eq? (orders 'adept #f #:raid? #f) 'batch-attack-pos)
+     (check-eq? (orders 'adept 35.5) 'batch-attack-pos)
+     (check-eq? (orders 'adept #f) 'batch-move)
+     (check-eq? (orders 'adept 35.5 #:snapshot? #t) 'batch-move)
+     (check-eq? (orders 'hellion 31) 'batch-move)
+     (check-eq? (orders 'hellion 35) 'batch-attack-pos))
+
    (test-case "CG2 <0.85x worker focus prioritizes SCV/Probe/Drone over lone defender & structures, and all 3 races sync OWM counts"
      (define t-ths
        (list (mk-bldg 70101 'orbital-command 32.0 32.0)))

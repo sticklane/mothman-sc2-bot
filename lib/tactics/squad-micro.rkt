@@ -4317,8 +4317,23 @@
               (and (> mc 0)
                    (>= (* 2 mc) (max 1 cc)) ; governor-param: >=50% melee off-screen staging refuses A-move into mines
                    (>= (length (undetected-burrowed-mines-near fp qx qy 12.0)) 2))))) ; physics: >=2 uncovered burrowed mines within 12.0t
+     ;; Before the camera arrives, an attack-move stops the raid at the
+     ;; first guard. Follow the registry's mineral-line objective until
+     ;; a raider can hit a visible worker. Keep the normal minimap cadence.
+     (define approaching-miners?
+       (and fp (eq? sid 'main-army) (eq? st 'commit)
+            (hash? nav-meta)
+            (memq sid (hash-ref nav-meta 'harass-worker-priority-sids '()))
+            (for/and ([t (in-list tags)])
+              (define u (fp-ally-unit-by-tag fp t))
+              (and u (memq (uh-sym u) '(hellion adept reaper dark-templar))
+                   (let-values ([(ux uy) (uh-xy u qx qy)])
+                     (not (raider-in-worker-range? fp (uh-sym u) ux uy
+                                                   (squad-record-objective-x sq)
+                                                   (squad-record-objective-y sq))))))))
      (define force-pure-move?
        (or all-unarmed-or-pure-caster?
+           approaching-miners?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
            cohort-retreat-off?
