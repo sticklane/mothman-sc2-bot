@@ -63,6 +63,58 @@
   (test-case (format "~a worker defense on side ~a, ~a" race side mode)
     (defense mode side race)))
 
+;; Hatch-first defense with a melee pack at the unfinished natural. The
+;; miners remain at their patches until the first Pool finishes.
+(define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f])
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define (point id type dx dy)
+    (hash 'id id 'type type 'x (+ 141.0 (* dx side)) 'y (+ 137.0 dy)
+          'hp 40 'max-hp 40))
+  (define minerals
+    (for/list ([i (in-range 8)])
+      (hash-set (point (+ 800 i) 'mineral-field -6.0 (- i 3.5)) 'mineral-contents 1500)))
+  (define attack-frames '())
+  (for ([f (in-range 2540 2812 4)])
+    (define ready? (>= f 2744))
+    (define defenders
+      (for/list ([i (in-range 19)])
+        (hash-set (point (+ 100 i) 'drone (if (and staffed? (= i 0)) 25.0 -3.5)
+                         (- (* i 0.3) 2.0)) 'order-ability-id 3666)))
+    (define wave
+      (for/list ([i (in-range (if (>= f 2572) 6 0))])
+        (point (+ 300 i) 'zergling (if (and split? (< i 2)) 4.0 26.0) (+ 0.5 (* i 0.2)))))
+    (define obs
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+            'base-x 141.0 'base-y 137.0 'natural-x (+ 141.0 (* 26 side)) 'natural-y 141.0
+            'enemy-x (+ 141.0 (* 65 side)) 'enemy-y 40.0 'map-width 260 'map-height 196
+            'minerals 430 'gas 95 'worker-supply 19 'mineral-harvesters 16 'gas-harvesters 3
+            'supply-used 19 'supply-cap 22 'supply-left 3 'army-supply 0
+            'ally-buildings
+            (list (point 1 'hatchery 0.0 0.0)
+                  (hash-set (point 2 'hatchery 26.0 4.0) 'build-progress 0.93)
+                  (hash-set (point 3 'spawning-pool 0.0 5.0) 'build-progress (if ready? 1.0 0.90))
+                  (point 4 'extractor -4.0 -5.0))
+            'mineral-patches minerals 'ally-units defenders 'enemy-units wave))
+    (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))]
+          #:when (and (= (fairplay-unit-cmd-ability-id c) 23)
+                      (ormap (lambda (id) (<= 100 id 118)) (fairplay-unit-cmd-unit-tags c))))
+      (set! attack-frames (cons (list f (fairplay-unit-cmd-target-x c)) attack-frames))))
+  (reverse attack-frames))
+
+(for ([side '(-1 1)])
+  (test-case (format "Wait for the Pool before crossing to an empty expansion, side ~a" side)
+    (define at-natural (hatch-defense side))
+    (check-true (pair? at-natural))
+    (check-equal? (caar at-natural) 2744)
+    (check-true (< (abs (- (cadar at-natural) (+ 141.0 (* 26 side)))) 3.0))
+    (define staffed (hatch-defense side #:staffed? #t))
+    (check-equal? (caar staffed) 2572)
+    (check-true (< (abs (- (cadar staffed) (+ 141.0 (* 26 side)))) 3.0))
+    (define split (hatch-defense side #:split? #t))
+    (check-equal? (caar split) 2572)
+    (check-true (< (abs (- (cadar split) 141.0)) 6.0))))
+
 (test-case "An unfinished base needs real melee contact before pulling distant miners"
   (define main (hash 'id 1 'type 'hatchery 'x 42.0 'y 42.0 'build-progress 1.0))
   (define nat (hash-set* main 'id 2 'x 68.0 'build-progress 0.92))

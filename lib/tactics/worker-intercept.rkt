@@ -53,9 +53,22 @@
              #:when (and (memq (fp-entry-sym ee) '(zergling zealot))
                          (not (fp-entry-hallucination? ee))
                          (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)))
-    (fp-entry-unit ee)))
+    ee))
 
 (define (multiple? xs) (and (pair? xs) (pair? (cdr xs))))
+
+;; Drones sent down the ramp before the Pool finishes can meet the
+;; incoming wave alone. In replay 9f0d0acc the main group joined the
+;; natural after Pool completion. Keep defending workers already there.
+(define (wait-for-pool? fp x y attackers)
+  (and (positive? (fp-ally-in-prog-count fp 'spawning-pool))
+       (zero? (fp-ally-count fp 'spawning-pool))
+       (zero? (fp-ally-count fp 'zergling))
+       (andmap (lambda (e) (eq? (fp-entry-sym e) 'zergling)) attackers)
+       (not (fp-grid-ormap-within
+             (frame-perception-ally-ground-grid fp) x y SC2-BASE-RESOURCE-RADIUS
+             (lambda (e _d2) (fp-entry-true-worker? e))
+             #:include-bldgs? #f))))
 
 ;; Keep the established breach and proxy checks first. While a second base
 ;; finishes, a melee pack already at its footprint can warrant a pull.
@@ -75,9 +88,10 @@
            (define y (hash-ref hall 'y))
            (define attackers (contacts (frame-perception-enemy-ground-grid fp) x y))
            (and (multiple? attackers) (not (cannon-zone? x y))
+                (not (wait-for-pool? fp x y attackers))
                 (for/and ([e (in-list attackers)])
-                  (not (cannon-zone? (hash-ref e 'x) (hash-ref e 'y))))
-                attackers))
+                  (not (cannon-zone? (fp-entry-x e) (fp-entry-y e))))
+                (map fp-entry-unit attackers)))
          '())]))
 
 (define (nearest-hall halls cx cy eligible?)
