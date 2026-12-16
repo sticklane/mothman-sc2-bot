@@ -11,7 +11,8 @@
 ;;   - Pure L2a plan module (zero upward imports from `lib/tactics/*`)
 ;; =============================================================================
 
-(require racket/list
+(require "depot-clearance.rkt"
+         racket/list
          racket/math
          typed/racket/unsafe
          "../sc2-types.rkt"
@@ -623,7 +624,7 @@
          (filter-map (lambda ([p : Any]) (parse-pt-pair p door-x door-y)) raw-ws)
          (filter-map (lambda ([p : Any]) (parse-pt-pair p door-x door-y)) raw-ows))))
 
-  (: ground-enemy-within? (-> Flonum Flonum Flonum Boolean))
+  (: ground-enemy-within? (-> Flonum Flonum (U Flonum 'depot-clearance) Boolean))
   (define (ground-enemy-within? px py r)
     (for/or : Boolean ([e (in-list enemy-units)])
       (and (hash? e)
@@ -632,7 +633,9 @@
            (<= (dist2d px py
                        (safe-real (dyn-hash-ref e 'x 9999.0) 9999.0)
                        (safe-real (dyn-hash-ref e 'y 9999.0) 9999.0))
-               r))))
+               (if (eq? r 'depot-clearance)
+                   (depot-clearance-radius (dyn-hash-ref e 'type (dyn-hash-ref e 'unit-type 0)))
+                   r)))))
 
   ;; Threat within 15.0 tiles of door/wall slots OR any lowered Supply Depot (handles main ramp & Arena `nc-11`!)
   (define runby-threat?
@@ -702,7 +705,7 @@
                                              wall-slots)))))))
                 ally-bldgs)))
 
-  ;; 1b. Safe raised depots with 0 ground enemies within 16.0t AND a friendly unit waiting right beside (`<= 3.2t`)
+  ;; 1b. Safe raised depots with ground enemies outside the clearance radius AND a friendly unit waiting right beside (`<= 3.2t`)
   (define clear-raised-depots : (Listof Any)
     (filter (lambda ([b : Any])
               (and (hash? b)
@@ -710,7 +713,7 @@
                        (= (safe-exact-int (dyn-hash-ref b 'unit-type 0) 0) 19))
                    (let ([bx (safe-real (dyn-hash-ref b 'x 9999.0) 9999.0)]
                          [by (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0)])
-                     (and (not (ground-enemy-within? bx by 16.0))
+                     (and (not (ground-enemy-within? bx by 'depot-clearance))
                           (for/or : Boolean ([u (in-list ally-units)])
                             (and (hash? u)
                                  (not (dyn-hash-ref u 'flying #f))
@@ -761,7 +764,7 @@
           (hash-set! used-ids did #t)
           (emit! (list 'cast-spell did 'morph-supply-depot-raise))]))
 
-     ;; 1b. Lower raised depots once threat clears (`> 16.0t`) and friendlies need to walk out
+     ;; 1b. Lower raised depots once the threat clears and friendlies need to walk out
      (for ([dep (in-list clear-raised-depots)])
        (define did (dyn-hash-ref dep 'id 0))
        (unless (hash-has-key? used-ids did)

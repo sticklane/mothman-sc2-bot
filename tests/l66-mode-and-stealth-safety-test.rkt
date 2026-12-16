@@ -82,6 +82,15 @@
                    (= (hash-ref ext-cd 101 0) (+ 501 44)))
               (format "dirs=~a cd=~a" dirs1 (hash-ref ext-cd 101 0)))
 
+  (define rim
+    (plan-mode-and-stealth-safety!
+     (make-mode-stealth-state) #:loop 501
+     #:self-units (list (mk-info 102 19 50.0 50.0 #:structure? #t))
+     #:enemy-units (list (mk-info 203 105 67.25 50.0 #:combat? #t))))
+  (check-true "Keep the depot raised across the full fast-unit margin"
+              (null? (mode-stealth-plan-directives rim))
+              (format "got=~a" (mode-stealth-plan-directives rim)))
+
   ;; Footprint guard: friendly Marine standing on depot footprint (`<= 1.40t`) blocks raise!
   (define d-low2 (mk-info 102 47 50.0 50.0 #:structure? #t))
   (define ally-on-foot (mk-info 150 48 50.8 50.5 #:combat? #t))

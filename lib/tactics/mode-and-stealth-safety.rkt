@@ -25,7 +25,8 @@
 ;;     Split Controller (`plan-mobile-detector-cloak-and-home-escort`).
 ;; =============================================================================
 
-(require racket/list
+(require "../plan/depot-clearance.rkt"
+         racket/list
          racket/math
          racket/set
          racket/flonum
@@ -453,13 +454,6 @@
                           (add1 iter))))))))
   (values tx ty rx ry mineral-breach-close?))
 
-;; Fast-breach ground threats: Zergling(105), Baneling(9), Reaper(49), Hellion(53),
-;; Hellbat(484), Adept(311), Zealot(73), DarkTemplar(76)
-(define (fast-breach-type? ut)
-  (or (memv ut '(105 9 49 53 484 311 73 76))
-      (and (symbol? ut)
-           (memq ut '(zergling baneling reaper hellion hellbat adept zealot dark-templar)))))
-
 ;; Creep Tumors (87, 137, 138) & ephemeral invulnerable shades/projectiles (801, 830, 733)
 (define (non-combat-tumor-or-ephemeral? ut)
   (not (not (memv ut '(87 137 138 801 830 733)))))
@@ -668,7 +662,7 @@
     (when (and (not (ms-unit-info-flying? e))
                (not (non-combat-tumor-or-ephemeral? et)))
       (set! enemy-ground-units (cons e enemy-ground-units))
-      (when (fast-breach-type? et)
+      (when (depot-fast-threat? et)
         (set! enemy-fast-breach-units (cons e enemy-fast-breach-units))))
     (when (memv et MS-ENEMY-AA-TYPES)
       (set! enemy-aa-pts-ms (cons (cons (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e)))
@@ -775,9 +769,9 @@
                   (flmin best (dist2d-fl ux uy (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e))))))
               (define fast-breach-near?
                 (for/or ([e (in-list enemy-fast-breach-units)])
-                  (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e))) 17.0)))
+                  (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e))) DEPOT-FAST-CLEARANCE)))
               (define depot-raise-dist (if fast-breach-near? 16.0 14.0))
-              (define depot-lower-clear-dist (if fast-breach-near? 17.5 15.5))
+              (define depot-lower-clear-dist (if fast-breach-near? DEPOT-FAST-CLEARANCE DEPOT-CLEARANCE))
               (define friendly-on-footprint?
                 (friendly-unit-on-depot-footprint-info? ux uy self-ground-nonstruct))
               (define friendly-transit?

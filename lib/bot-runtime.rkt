@@ -81,6 +81,7 @@
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in cannon: "tactics/cannon-defense.rkt")
+         (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
          (only-in "tactics/worker-intercept.rkt" worker-defense-enemies worker-rush-clear?)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
@@ -12838,8 +12839,7 @@
 
   ;; Global Action-Modality Supply Depot Lowering (`556`):
   ;; Emits `556 (MORPH_SUPPLYDEPOT_LOWER)` for any completed raised `SupplyDepot` (even off-screen,
-  ;; triggering a brief per-base Fair-Play camera glance in peacetime) whenever `0` enemy combat
-  ;; ground units are within `9.0t` (ignoring `< 3` passive enemy worker scouts).
+  ;; triggering a brief per-base Fair-Play camera glance in peacetime) when the tactical gate is clear.
   (when (pair? ally-bldgs)
     (define door-st (rt-door-state rt))
     (define depot-lower-ht
@@ -12849,32 +12849,6 @@
             (let ([ht (make-hasheqv)])
               (hash-set! door-st 'v2-depot-lower-ht ht)
               ht))))
-    (define (enemy-flying-rec? e esym)
-      (or (eq? (hash-ref e 'flying? #f) #t)
-          (eq? (hash-ref e 'is-flying #f) #t)
-          (memq esym '(overlord overseer observer warp-prism
-                       medivac viking-fighter banshee liberator liberator-ag raven battlecruiser
-                       phoenix void-ray oracle carrier tempest mothership
-                       mutalisk corruptor viper brood-lord))))
-    (define enemy-grid-dep (frame-perception-enemy-all-grid step-fp))
-    (define (depot-safe-to-lower-at? dx dy)
-      (define near-combat-gnd 0) ; physics: 0 initial nearby enemy combat ground count
-      (define near-workers 0) ; physics: 0 initial nearby enemy worker count
-      (fp-grid-for-each-within
-       enemy-grid-dep dx dy 9.0 ; physics: 9.0t Supply Depot raise/lower safety radius
-       (lambda (ee _d2)
-         (define e (fp-entry-unit ee))
-         (when (and (hash? e) (zero? near-combat-gnd) (< near-workers 3)) ; pro-data: early-out once unsafe
-           (define esym (fast-canonical-unit-sym (unit-type-sym e)))
-           (unless (or (enemy-flying-rec? e esym)
-                       (memq esym '(larva egg cocoon mule changeling
-                                    changeling-zealot changeling-marine-shield changeling-marine changeling-zergling changeling-zergling-wings)))
-             (if (memq esym '(scv probe drone))
-                 (set! near-workers (add1 near-workers))
-                 (set! near-combat-gnd (add1 near-combat-gnd))))))
-       #:include-bldgs? #f)
-      (and (zero? near-combat-gnd)
-           (< near-workers 3))) ; pro-data: ignore <3 passive enemy worker scouts
     (define safe-raised-depots
       (for/list ([b (in-list (if (eq? race 'Terran) ally-bldgs '()))]
                  #:when (and (hash? b)
@@ -12884,7 +12858,7 @@
                              (not (eq? (hash-ref b 'in-transit? #f) #t))
                              (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS) ; physics: 1.0 completed default
                              (>= (- frame (hash-ref depot-lower-ht (hash-ref b 'id 0) -1000)) 24) ; pro-data: 24f per-depot toggle debounce
-                             (depot-safe-to-lower-at?
+                             (depot-safe-to-lower? step-fp
                               (exact->inexact (hash-ref b 'x base-x))
                               (exact->inexact (hash-ref b 'y base-y)))))
         b))

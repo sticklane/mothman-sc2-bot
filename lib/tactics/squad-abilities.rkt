@@ -20,6 +20,7 @@
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
+         "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point)
          "concave-positioning.rkt"
          "pro-spellcaster-micro.rkt"
@@ -144,7 +145,6 @@
 (define FRAGILE-FLYER-ESCAPE-STEP-TILES 12.0) ; physics: 12.0t retreat step away from <=11.0t enemy AA or HP loss
 (define OFFSCREEN-MINIMAP-GRID 3.0)          ; pro-data: 3.0t coarse minimap click quantization
 (define OFFSCREEN-DETECTOR-CD-FRAMES 20)     ; pro-data: 20f (0.89s) off-screen minimap command cadence
-(define DEPOT-WORKER-RUSH-MIN-COUNT 3)       ; pro-data: >=3 enemy workers = worker rush; ignore 1-2 passive scouts
 (define KINEMATIC-WATCHDOG-TARGET-MIN-DIST 4.5) ; physics: >4.5t remaining distance to order target
 (define KINEMATIC-WATCHDOG-MIN-PROGRESS-TILES 1.75) ; physics: <1.75t displacement marks wedged unit
 (define KINEMATIC-WATCHDOG-STUCK-FRAMES 90)  ; physics: 90 game loops (4.02s Faster) stuck threshold
@@ -1031,25 +1031,6 @@
              (ground-weapon-reaches? es 'scv d2)
              (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e)
                                    (unit-collision-radius es)))]))))
-
-(define (depot-ground-combat-threat-near? fp bx by)
-  (define near-gnd
-    (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) bx by 10.0)) ; physics: 10.0t ramp/wall raise radius
-  (define-values (combat-found? worker-cnt)
-    (for/fold ([cf? #f] [wcnt 0]) ([ee (in-list near-gnd)])
-      (define esym (fp-entry-sym ee))
-      (cond
-        [(fp-entry-bldg? ee) (values cf? wcnt)]
-        [(or (fp-entry-true-worker? ee)
-             (memq esym '(scv probe drone drone-burrowed mule)))
-         (values cf? (add1 wcnt))]
-        [(memq esym '(larva egg changeling changeling-zealot changeling-marine
-                      changeling-marine-shield changeling-zergling changeling-zergling-wings
-                      creep-tumor creep-tumor-burrowed creep-tumor-queen))
-         (values cf? wcnt)]
-        [else
-         (values #t wcnt)])))
-  (or combat-found? (>= worker-cnt DEPOT-WORKER-RUSH-MIN-COUNT)))
 
 (define (resolve-target-id-xy fp tid)
   (cond
@@ -4047,7 +4028,7 @@
                       (point-in-budget-viewport? budget bx by))
              (cond
                [(and (eq? bsym 'supply-depot-lowered)
-                     (depot-ground-combat-threat-near? fp bx by)
+                     (depot-threat-near? fp bx by)
                      (> (- frame (hash-ref mode-ht-bldg (cons bid 'depot-mode) -9999)) 24)) ; pro-data: 24f depot toggle debounce
                 (hash-set! mode-ht-bldg (cons bid 'depot-mode) frame)
                 (emit-batch!
@@ -4089,7 +4070,7 @@
              (when (and (> bid 0)
                         (not (hash-has-key? acted-tags bid))
                         (point-in-budget-viewport? budget bx by)
-                        (not (depot-ground-combat-threat-near? fp bx by))
+                        (depot-safe-to-lower? fp bx by)
                         (> (- frame (hash-ref mode-ht-bldg (cons bid 'depot-mode) -9999)) 24)) ; pro-data: 24f depot toggle debounce
                (hash-set! mode-ht-bldg (cons bid 'depot-mode) frame)
                (emit-batch!
