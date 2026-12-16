@@ -111,6 +111,9 @@
   '(battlecruiser thor liberator brood-lord carrier tempest colossus))
 
 (define (zerg-reaper-defense-ready? fp anchors reapers safety-floor)
+  (zerg-home-guard-ready? fp anchors (max reapers safety-floor)))
+
+(define (zerg-home-guard-ready? fp anchors min-support)
   (define home
     (and (hash? anchors) (or (hash-ref anchors 'main #f) (hash-ref anchors 'base #f))))
   (and (frame-perception? fp) (pair? home) (real? (car home)) (real? (cdr home))
@@ -127,7 +130,7 @@
                 [(zergling roach) (set! support (+ support (fp-entry-sup e)))])))
           #:include-bldgs? #f)
          (and (>= queens 2) ; pro-data: two Queens by 2:45 in 32 of 36 ZvT defenses
-              (>= support (max reapers safety-floor)))))) ; physics: one supply per Reaper
+              (>= support min-support)))))
 
 ;; Per-engine-state detector/transport loss cooldown & stalemate trackers
 (define *detector-loss-cooldown-table* (make-weak-hasheq))
@@ -9681,8 +9684,15 @@
          (when (and (not (tech-satisfied? 'metabolic-boost rdy tot units r-upgs p-upgs 1))
                     (tech-prereqs-ready? 'metabolic-boost rdy units r-upgs))
            (try-promote-tech! 'metabolic-boost 'T0-survival 'anti-mass-reaper-ling-speed))
+         ;; Reapers can pull Drones off minerals without killing them. Keep
+         ;; saving through a partial evacuation if the opening guard is
+         ;; still home. Eggs cannot build and idle Drones earn no income.
          (when (and (= (count-equivalent-structures (live-total-bldg-counts) 'roach-warren) 0)
-                    (>= workers 16)) ; pro-data: W58-P0-3C(i) >= 16 Drones unlocks Roach Warren vs < 6:00 mass Reapers
+                    (or (>= workers 16) ; pro-data: W58-P0-3C(i) Warren worker floor
+                        (and (positive? (macro-step-input-mineral-harvesters input))
+                             (frame-perception? fp)
+                             (>= (fp-ally-count fp 'drone) 16) ; pro-data: same floor, including evacuated Drones
+                             (zerg-home-guard-ready? fp anc-mr 2.0)))) ; physics: two Queens plus four Lings or one Roach
            (try-promote-tech! 'roach-warren 'T0-survival 'anti-mass-reaper-roach-warren))
          (when (and (= (count-equivalent-structures (live-total-bldg-counts) 'spine-crawler) 0)
                     (tech-prereqs-ready? 'spine-crawler rdy units r-upgs)

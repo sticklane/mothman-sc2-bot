@@ -1864,6 +1864,43 @@
   (check-false (covered? 41 1.0 5 4))
   (check-false (covered? 41 1.0 4 5)))
 
+(test-case "ZvT keeps funding a Warren when Reapers temporarily displace miners"
+  (define pb (lookup-playbook-by-id 'ZvT-16-HATCH-MACRO))
+  (define ready (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1 'spine-crawler 1))
+  (define (defense minerals #:mining [mining 8] #:living [living 19] #:ling-x [ling-x 39])
+    (define fp
+      (build-frame-perception
+       5220
+       (append (for/list ([i 3]) (mk-fp-unit (+ 1 i) 'queen 35 32))
+               (for/list ([i 10]) (mk-fp-unit (+ 10 i) 'zergling ling-x 32))
+               (for/list ([i living]) (mk-fp-unit (+ 100 i) 'drone 31 35)))
+       (list (mk-fp-unit 211 'hatchery 32 32) (mk-fp-unit 212 'hatchery 52 32)
+             (mk-fp-unit 213 'spawning-pool 28 29) (mk-fp-unit 214 'spine-crawler 31 33))
+       (for/list ([i 5]) (mk-fp-unit (+ 300 i) 'reaper 38 (+ 32 i)))
+       '() #:race 'Zerg))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:race 'Zerg #:enemy-race 'Terran #:frame 5220
+                    #:minerals minerals #:gas 232 #:supply-used 30 #:supply-cap 52 #:larva-count 2
+                    #:mineral-harvesters mining #:gas-harvesters 0 #:ready-bldgs ready
+                    ;; The macro counts include eggs. Perception counts completed Drones.
+                    #:units (hasheq 'drone 19 'queen 3 'overlord 4 'zergling 10)
+                    #:produced-units (hasheq 'queen 3 'zergling 30 'overlord 4)
+                    #:open-slots (hasheq 'worker living 'townhall-any 2 'larva 2)
+                    #:perception fp #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 5220 #:enemy-race 'Terran #:confirmed-bases 1
+                                          #:known-bldgs (hasheq 'barracks 2)
+                                          #:known-units (hasheq 'reaper 8))
+                    #:override-playbook pb)))
+  (for ([minerals '(50 100)])
+    (define out (defense minerals))
+    (check-true (reservations-have-sym? (macro-step-output-reservations out) 'roach-warren))
+    (check-false (orders-have-sym? (macro-step-output-orders out) 'zergling)))
+  (check-true (orders-have-sym? (macro-step-output-orders (defense 150)) 'roach-warren))
+  (for ([out (list (defense 150 #:mining 0) (defense 150 #:living 15) (defense 150 #:ling-x 100))])
+    (check-false (orders-have-sym? (macro-step-output-orders out) 'roach-warren))
+    (check-true (orders-have-sym? (macro-step-output-orders out) 'zergling))))
+
 (test-case "ZvT keeps its early Queens and resumes Drone production through Reaper pressure"
   (for ([script '(reaper-pressure reaper-pressure reaper-blind reaper-scout)]
         [loss? '(#f #t #t #f)]
