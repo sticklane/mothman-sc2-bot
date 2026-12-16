@@ -159,3 +159,11 @@ After the fit, run `racket tools/check-policy-replays.rkt WEIGHTS TRAINING_DIR E
 Check metrics by matchup, bot, opponent and visibility. A missing matchup means there is no evidence for it in the final holdout. The separate cross-validation report leaves each training opponent out in turn. Never count those games as extra final validation games. Check performance on recent pro builds separately and run paired games before promoting a candidate. Training writes only to the experiment directory.
 
 The macro ledger decides whether a unit, building or upgrade can be funded. Placement owns buildable terrain, power and construction constraints. Tactical code executes movement, evacuation and repair orders. Keep these constraints out of learned labels. Historical tracker forecasts can use information hidden by fog of war, so they cannot directly provide live control inputs.
+
+## Comparing tactical decisions across builds
+
+The first target run uses a fresh seed. Odd-numbered target jobs also draw a new seed. Each positive even-numbered job tries to repeat the previous completed target job against the same frozen control. The rotating breadth lane always uses fresh seeds. Job numbers start at zero.
+
+The baseline requests the previous starts only for shared, previously valid scenarios. The runner, catalog, scenario definition, map bytes, image setting and step size must match. Newly selected scenarios take the game's assigned start. The candidate requests the actual baseline starts for the entire current batch. Only coordinates go into the runner's start file.
+
+Check the job's retest-plan.json for requested starts and retest.json for observed comparisons. The latter records both candidate results, their metrics, any control score change and exclusion reasons. A changed control result warns that the same setup can produce different play. The matched count excludes any mismatch in either arm across the two runs. An unavailable or incompatible archive leaves a reason in retest-skipped.json. The ordinary within-run comparison.json remains independent. Retests are diagnostic and never count as confirmation games.

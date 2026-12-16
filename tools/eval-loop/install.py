@@ -78,6 +78,8 @@ FILES = (
     "strategies_test.py",
     "style.css",
     "tactics.py",
+    "target_retests.py",
+    "test_target_retests.py",
     "tactics_test.py",
     "test_loop.py",
     "test_progress.py",

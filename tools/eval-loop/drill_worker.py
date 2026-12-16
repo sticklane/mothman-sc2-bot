@@ -117,6 +117,17 @@ def prepare(snapshot, arena, plan_path, catalog_path, shard, image, ids_path=Non
     )
 
 
+def scenario_digest(manifest, spec):
+    return object_digest(
+        {
+            "spec": spec,
+            "map_sha256": manifest["map_sha256"][spec.get("map") or DEFAULT_MAP],
+            "image": manifest["image"],
+            "step_size": manifest["step_size"],
+        }
+    )
+
+
 def paired_starts(reference, manifest):
     """Transfer only initial locations. The runner never sees baseline outcomes."""
     if reference["catalog_sha256"] != manifest["catalog_sha256"]:
@@ -147,7 +158,23 @@ def valid_start(xy):
     )
 
 
-def run(snapshot, out, arena, manifest, selected, catalog_data, reference=None):
+def repeat_starts(path, manifest):
+    starts = load(path)
+    if (
+        manifest["selection"] != "targeted"
+        or "duel_seed" not in manifest
+        or not isinstance(starts, dict)
+        or not starts
+        or not starts.keys() <= set(manifest["scenario_ids"])
+        or not all(map(valid_start, starts.values()))
+    ):
+        raise ValueError("invalid retest starts")
+    return starts
+
+
+def run(
+    snapshot, out, arena, manifest, selected, catalog_data, reference=None, repeat=None
+):
     if out == arena or not out.is_relative_to(arena):
         raise ValueError(
             "live output must be in a dedicated directory under the arena directory"
@@ -218,6 +245,10 @@ def run(snapshot, out, arena, manifest, selected, catalog_data, reference=None):
             raw = reference.read_bytes()
             starts = paired_starts(json.loads(raw), manifest)
             manifest["paired_reference_sha256"] = digest(raw)
+        elif repeat:
+            starts = repeat_starts(repeat, manifest)
+            manifest["repeat_starts_sha256"] = object_digest(starts)
+        if reference or repeat:
             write_json(out / "starts.json", starts)
             command.extend(["--start-file", str(out / "starts.json")])
         manifest["command"] = command
@@ -290,14 +321,7 @@ def run(snapshot, out, arena, manifest, selected, catalog_data, reference=None):
                 and not spec.get("p2_units")
                 and not spec.get("p2_loaded_transports")
             )
-            row["scenario_sha256"] = object_digest(
-                {
-                    "spec": spec,
-                    "map_sha256": manifest["map_sha256"][effective_map],
-                    "image": manifest["image"],
-                    "step_size": manifest["step_size"],
-                }
-            )
+            row["scenario_sha256"] = scenario_digest(manifest, spec)
         write_json(report, result)
         diagnostics = summarize(report)
         write_json(out / "diagnostics.json", diagnostics)
@@ -343,7 +367,9 @@ def main():
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--paired-runner", type=Path)
     parser.add_argument("--duel-seed", type=int)
-    parser.add_argument("--paired-reference", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--paired-reference", type=Path)
+    source.add_argument("--repeat-starts", type=Path)
     parser.add_argument(
         "--plan-only",
         action="store_true",
@@ -380,6 +406,8 @@ def main():
             )
         elif args.paired_reference or args.duel_seed is not None:
             raise ValueError("paired duels need a shared runner")
+        if args.repeat_starts:
+            manifest["repeat_count"] = len(repeat_starts(args.repeat_starts, manifest))
         if args.plan_only:
             print(json.dumps(manifest, indent=2, sort_keys=True))
             return 0
@@ -391,6 +419,7 @@ def main():
             selected,
             data,
             args.paired_reference,
+            args.repeat_starts,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(error, file=sys.stderr)

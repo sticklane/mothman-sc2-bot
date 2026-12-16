@@ -464,6 +464,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
             elif index(s, s == base) != read(s / "identity.json"):
                 raise RuntimeError("snapshot input drift")
     paired = False
+    retest = None
     if drill:
         args = ["--ids", plan / "drills.json"] if lane == "target" else ["--shard", n]
         args += [
@@ -476,7 +477,19 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         runner = cand / "tools/sc2-tactics-arena.py"
         paired = "--duel-seed" in runner.read_text()
         if paired:
-            seed = int(digest([lane, n, "sc2-duel"])[:8], 16) or 1
+            from target_retests import duel_seed, plan_retest, previous_target
+
+            seed = duel_seed(lane, n)
+            if lane == "target" and n > 0 and n % 2 == 0:
+                try:
+                    prior = previous_target(out.parent.parent, n)
+                    retest = plan_retest(prior, n, base, cand, ARENA, plan)
+                except (KeyError, OSError, TypeError, ValueError) as error:
+                    save(out / "retest-skipped.json", {"reason": str(error)})
+                else:
+                    seed = retest["seed"]
+                    save(out / "retest-plan.json", retest)
+                    save(out / "repeat-starts.json", retest["starts"])
             args += ["--paired-runner", runner, "--duel-seed", seed]
         if dry:
             args += ["--plan-only"]
@@ -498,6 +511,8 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
             if (not drill or paired) and not dry and name == "candidate"
             else []
         )
+        if retest and name == "baseline":
+            reference = ["--repeat-starts", out / "repeat-starts.json"]
         invoke(
             "drill_worker.py" if drill else "ladder_worker.py",
             snap,
@@ -511,7 +526,17 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
     if drill:
         from tactics import summarize
 
-        save(out / "comparison.json", summarize(b / "arena.json", a / "arena.json"))
+        current = summarize(b / "arena.json", a / "arena.json")
+        if retest:
+            from target_retests import compare_retest
+
+            try:
+                comparison = compare_retest(retest, out, current)
+            except (KeyError, OSError, TypeError, ValueError) as error:
+                save(out / "retest-skipped.json", {"reason": str(error)})
+            else:
+                save(out / "retest.json", comparison)
+        save(out / "comparison.json", current)
         return
     x, y = a / "summary.json", b / "summary.json"
     left, right = read(x), read(y)
