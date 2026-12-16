@@ -298,3 +298,69 @@
   (check-false (post #:extra (list (at 8 'hatchery 62.0))))
   (check-false (post #:guards 4))
   (check-false (post #:attackers (list (at 300 'marine 46.0)))))
+
+;; A single-base defense should retain the mineral line while the pack
+;; circles outside, then react immediately to a breach from either side.
+(for* ([race '(Zerg Protoss Terran)] [side '(-1 1)])
+  (test-case (format "~a defends the line without following retreating Lings, side ~a" race side)
+    (define rt (make-live-bot-runtime #:race race))
+    (define-values (worker hall)
+      (case race [(Zerg) (values 'drone 'hatchery)] [(Protoss) (values 'probe 'nexus)]
+            [else (values 'scv 'command-center)]))
+    (define (at id type dx dy)
+      (hash 'id id 'type type 'x (+ 40.0 (* dx side)) 'y (+ 40.0 dy) 'hp 40 'max-hp 40))
+    (define miners
+      (for/list ([i (in-range 15)])
+        (hash-set* (at (+ 100 i) worker -4.0 (- (* i 0.5) 3.5))
+                   'order-ability-id 3666 'order-target-id (+ 800 (modulo i 8)))))
+    (define minerals
+      (for/list ([i (in-range 8)])
+        (hash-set (at (+ 800 i) 'mineral-field -6.0 (- i 3.5)) 'mineral-contents 1500)))
+    (define buildings
+      (cons (at 1 hall 0.0 0.0)
+            (if (eq? race 'Zerg) (list (at 2 'spawning-pool 0.0 6.0)) '())))
+    (for ([frame '(4480 4508 4536 4564 4592 4620)]
+          [x '(12.0 8.0 9.0 13.0 9.0 -8.0)]
+          [fight? '(#f #t #t #f #f #t)])
+      (define step
+        (step-live-bot-runtime!
+         rt (hash 'frame frame 'race race 'enemy-race 'Zerg
+                  'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+                  'minerals 85 'gas 0 'supply-used 15 'supply-cap 30
+                  'ally-buildings buildings 'mineral-patches minerals
+                  'ally-units
+                  (if (= frame 4564)
+                      (for/list ([m (in-list miners)])
+                        (hash-set* m 'x (+ 40.0 (* 7.0 side)) 'order-ability-id 23 'order-target-id 400))
+                      miners)
+                  'enemy-units (for/list ([i (in-range 12)])
+                                 (at (+ 400 i) 'zergling x (* 0.5 (- i 6)))))))
+      (define leases (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+      (check-equal? (pair? leases) fight? (format "worker leases at ~a" frame))
+      (define orders (hash-ref step 'actions))
+      (define (issued? kind)
+        (for/or ([a (in-list orders)])
+          (and (eq? kind (car a)) (<= 100 (cadr a) 114))))
+      (when (= frame 4564) (check-true (issued? 'harvest-mineral)))
+      (when (or (not fight?) (= frame 4508) (= frame 4620))
+        (check-equal? (issued? 'attack-pos) fight? (format "attack at ~a" frame))))))
+
+(test-case "Only stand down when the whole pack is clear of the base and friendly units"
+  (define (at id type x) (hash 'id id 'type type 'x x 'y 40.0 'hp 40))
+  (define pack (for/list ([id '(10 11 12)]) (at id 'zergling 53.0)))
+  (define patch (at 4 'mineral-field 34.0))
+  (define (defend enemies #:extra [extra '()] #:units [units '()] #:patches [patches (list patch)])
+    (define fp (build-frame-perception 4480 units (cons (at 1 'nexus 40.0) extra) enemies '()
+                                       #:race 'Protoss))
+    (worker-defense-enemies fp enemies '() (lambda (_) #t) (lambda (_x _y) #f)
+                            #:patches patches))
+  (for ([lings (list pack (cdr pack) (cddr pack))])
+    (check-equal? (defend lings) '()))
+  (check-equal? (defend pack #:patches '()) pack)
+  (check-equal? (defend pack #:extra (list (at 2 'pylon 51.0))) pack)
+  (check-equal? (defend pack #:extra (list (at 2 'nexus 69.0))) pack)
+  (check-equal? (defend pack #:units (list (at 3 'probe 52.0))) pack)
+  (check-equal? (defend pack #:units (list (at 3 'zealot 52.0))) pack)
+  (for ([other (list (at 5 'zergling 43.0) (at 5 'zergling 31.0) (at 5 'zealot 53.0))])
+    (define incoming (cons other pack))
+    (check-equal? (defend incoming) incoming)))

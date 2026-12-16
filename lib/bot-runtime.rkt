@@ -13001,11 +13001,12 @@
                           (within-own-th-dist? ex ey 18.0)] ; physics: <=18.0t in-base proxy Pylon/Cannon detection radius
                          [else
                           (within-own-th-dist? ex ey 16.0)]))))))) ; physics: 16.0t combat breach perimeter
+  (define prev-sticky-def-tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
   (define in-base-enemies
-    (worker-defense-enemies step-fp enemy-units enemy-bldgs in-base-enemy-pred? in-completed-cannon-zone?))
+    (worker-defense-enemies step-fp enemy-units enemy-bldgs in-base-enemy-pred? in-completed-cannon-zone?
+                            #:patches step-mps #:engaged? (pair? prev-sticky-def-tags)))
   (define proxy-wset-all (rt-cheese-proxy-worker-tags rt))
   (define active-scout-wid-now (hash-ref scout-st-top 'v2-scout-worker-id #f))
-  (define prev-sticky-def-tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
   (define (def-worker-base-eligible? w #:allow-low-hp? [allow-low-hp? #f] #:min-hp [min-hp SC2-FIGHTING-WORKER-DISENGAGE-HP])
     (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
     (and (> wid 0) ; physics: positive worker tag
