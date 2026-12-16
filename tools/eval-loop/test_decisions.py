@@ -14,6 +14,8 @@ from decision_review import (
     expansion_delays,
     practice,
     pressure_groups,
+    raid_attribution,
+    raid_credit,
     supports_defense,
     ungraded_losses,
 )
@@ -102,6 +104,32 @@ class Decisions(unittest.TestCase):
         y["worker"][0] = 4
         y["workerHits"][0].append([4, "Marine"])
         self.assertFalse(supports_defense(y, "SiegeTank", 0))
+
+    def test_raid_votes_use_opponent_workers_and_conservative_kill_credit(self):
+        def raid(*killers):
+            return {
+                "worker": [2, len(killers)],
+                "workerHits": [
+                    [[1, "Zergling"], [2, "Zergling"]],
+                    [[i, k] for i, k in enumerate(killers)],
+                ],
+            }
+
+        peers = [
+            ("a", raid("ZerglingBurrowed", "Zergling", "Roach")),
+            ("b", raid("Zergling", "Zergling", "Unknown")),
+            ("c", raid("Roach", "Roach", "Roach")),
+        ]
+        credit = raid_credit(raid("Roach", "Unknown"), "Zergling", peers)
+        self.assertEqual((credit["credited"], credit["unknown"]), (0, 1))
+        self.assertEqual(credit["proCredit"], 2)
+        self.assertTrue(credit["supported"])
+        for actual in (raid("Zergling", "Unknown"), {"worker": [0, 2]}):
+            self.assertFalse(raid_credit(actual, "Zergling", peers)["supported"])
+        self.assertFalse(raid_credit(raid(), "Zergling", peers[:2])["supported"])
+        self.assertFalse(raid_credit(raid(), "Medivac", peers)["supported"])
+        peers[1] = ("b", raid("Unknown", "Roach"))
+        self.assertEqual(raid_credit(raid(), "Zergling", peers)["proCredit"], 0)
 
     def test_recent_sample_is_local_deduplicated_and_never_looks_ahead(self):
         g = game()
@@ -244,7 +272,27 @@ class Decisions(unittest.TestCase):
             )
             db.execute("rollback to change_source")
             db.execute("update cases set role='raid',threat='Marauder'")
+            # Team kills alone are insufficient for a Marauder drill.
+            db.execute("update pairs set gap=2 where sha in ('1','2','3')")
+            self.assertFalse(pressure_groups(db, {}))
+            self.assertFalse(practice(db, folder, CATALOG))
+            self.assertFalse(any(r["supported"] for r in raid_attribution(db)["train"]))
+            db.execute(
+                "update cases set outcome=? where sha in ('a','b','c')",
+                (encode({"worker": [1, 3], "workerHits": [[], [[10, "Marauder"]] * 3]}),),
+            )
             raid = pressure_groups(db, {})[0]["examples"][0]
+            self.assertEqual((raid["credited"], raid["unknown"], raid["proCredit"]), (0, 1, 3))
+            queue = practice(db, folder, CATALOG)
+            self.assertEqual((queue[0]["games"], queue[0]["wins"]), (3, 1))
+            audit = raid_attribution(db)["train"]
+            self.assertEqual(len(audit), 8)
+            self.assertEqual(sum(r["shortfall"] for r in audit), 6)
+            db.execute("savepoint mixed_attack")
+            db.execute("update cases set outcome=replace(outcome,'Marauder','Marine') where sha in ('a','b')")
+            self.assertFalse(pressure_groups(db, {}))
+            self.assertFalse(practice(db, folder, CATALOG))
+            db.execute("rollback to mixed_attack")
             self.assertEqual((raid["actual"], raid["median"]), (1, 3))
             db.execute("update games set split='validation' where sha='2'")
             self.assertFalse(pressure_groups(db, {}))

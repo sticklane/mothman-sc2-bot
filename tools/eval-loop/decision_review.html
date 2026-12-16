@@ -21,6 +21,10 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <nav><a href="../../dashboard.html#games">← Game summaries</a> · <a href="../index.html">Replay library</a> · <a href="recovery.html">After a worker dies</a> · <a href="walls.html">Terran walls</a></nav>
 <h1>What else was happening?</h1>
 <p id="coverage"></p>
+<details id="raid-audit" hidden><summary id="raid-count"></summary>
+<p>A raid can fall short because a later wave did less damage. We compare worker kills by the opening unit type against confirmed kills by that type in the same pro games. A raid contributes to unit practice only if the team fell short and the unit still trails the pro median after we credit it with every unidentified kill.</p>
+<p>These are 30-second windows against outside opponents. Training and held-out results stay separate. Open a decision to inspect the kill timeline and other fights.</p>
+<div id="raid-groups"></div></details>
 <details id="causes" hidden><summary id="cause-count"></summary>
 <p>These defense windows fell below the pro median against outside opponents. We keep the grade for the whole fight. A drill for the opening threat needs that unit type to account for more than half the worker deaths and more than the pro median for all causes. Unknown kills stay in the total.</p>
 <p>These counts use the broad comparison before grouping games. The overlapping comparison checks the same rule against its own median. Held-out games never vote for practice.</p>
@@ -108,6 +112,29 @@ if(stats.attribution?.train){
   })
   return '<details><summary>'+(split==='train'?'Training':'Held out')+' · '+rows.length+' of '+g.total+' below median need review</summary><p>In '+g.none+' windows, the opening threat had no confirmed worker kills.</p><div class="scroll"><table><thead><tr><th>Game and decision</th><th>Opening threat</th><th>Credited / lost</th><th>Overlap</th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div></details>'
  }).join('')
+}
+const raidCases=new Map()
+if(stats.raids){
+ let total=0, removed=0
+ $('raid-groups').innerHTML=Object.entries(stats.raids).map(([split,all])=>{
+  for(const r of all)raidCases.set(r.decision.join(':'),r)
+  const gaps=all.filter(r=>r.shortfall)
+  const skipped=gaps.filter(r=>!r.supported)
+  if(split==='train'){total=gaps.length;removed=skipped.length}
+  for(const r of skipped)withheld.add(r.decision.join(':'))
+  const rows=skipped.map(r=>{
+   const [k,p,i]=r.decision, g=games.get(k+':'+p)
+   const label=[r.match,g?g[2]+' vs '+g[3]:k.slice(0,8),i].join(' · ')
+   return '<tr><td>'+link(k,p,i,label)+'</td><td>'+esc(r.threat)+'</td><td>'+r.team+'</td><td>'+r.credited+'</td><td>'+r.unknown+'</td><td>'+(r.proCredit??'Unavailable')+'</td></tr>'
+  })
+  return '<details><summary>'+(split==='train'?'Training':'Held out')+' · '+rows.length+' of '+gaps.length+' team shortfalls lack unit evidence, including '+skipped.filter(r=>r.win).length+' in wins</summary><div class="scroll"><table><thead><tr><th>Game and decision</th><th>Opening unit</th><th>Team kills</th><th>Unit kills</th><th>Unknown killer</th><th>Pro unit median</th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div></details>'
+ }).join('')
+ $('raid-audit').hidden=!raidCases.size
+ $('raid-count').textContent='Which raids need unit practice? We set aside '+removed+' of '+total+' training shortfalls'
+}
+function raidLine(r,name){
+ if(!r||r.proCredit==null)return ''
+ return '<p>Worker kills by '+esc(name)+' · '+r.credited+' confirmed · '+r.unknown+' with an unidentified killer · Pro median '+r.proCredit+'</p>'
 }
 function workerTimeline(hits){
  return (hits||[]).map((group,j)=>{
@@ -227,8 +254,9 @@ function draw(){
  'Workers lost / killed '+a.worker.join(' / ')+' · Other units '+a.unit.join(' / ')+' · Buildings '+a.building.join(' / ')
  $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.crossBuild?' · Different builds, for review only':'')+(m.recent===0?' · All examples from 2024':m.recent?' · '+m.recent+' of '+m.n+' examples from 2025 or 2026':'')+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
  workerTimeline(a.workerHits)+
+ raidLine(raidCases.get(key(current)+':'+i),c.threat)+
  (needsReview?'<p>The opening threat alone does not meet the drill criteria for the broad comparison.</p>':'')+
- (pressure?'<p><strong>Same mix of other contacts</strong> · '+metric+' '+pressure.actual+' · Pro median '+pressure.median+' across '+pressure.refs.length+' games</p>'+pressure.refs.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
+ (pressure?'<p><strong>Same mix of other contacts</strong> · '+metric+' '+pressure.actual+' · Pro median '+pressure.median+' across '+pressure.refs.length+' games</p>'+raidLine(pressure,c.threat)+pressure.refs.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
  (changed?'<p><strong>Using only 2025 and 2026, this result '+(changed==='added'?'falls below':'meets or beats')+' the pro median.</strong></p>':'')+
  (m.starts?.length?'<p>Pro starts in this window · '+m.starts.map(([name,count])=>esc(name)+' in '+count+' of '+m.n).join(' · ')+'</p>':'')+
  (m.buildings?'<p>Pro median buildings lost / destroyed '+m.buildings.join(' / ')+'.'+(m.static!=null?' At first contact, '+m.static+' static defenses and '+m.ready+' completed wall candidates nearby.':'')+'</p>':'')+

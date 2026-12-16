@@ -177,6 +177,90 @@ def attribution(db):
     return report
 
 
+def pressure(context):
+    return tuple(
+        k
+        for k, n in zip(
+            ("defend", "raid", "field"),
+            json.loads(context)["parallel"],
+            strict=True,
+        )
+        if n
+    )
+
+
+def attack_peers(db, years, refs, match, role, threat, other=None):
+    """Resolve the original pro references without selecting on kill outcomes."""
+    peers = {}
+    for ref in json.loads(refs):
+        key, player, tick, pos = ref
+        if key not in years or key in peers:
+            continue
+        peer = db.execute(
+            """select context,outcome from cases join sides using(sha,side)
+            where sha=? and side=? and seq=? and tick=? and matchup=? and role=? and threat=?
+            and complete""",
+            (key, player, pos, tick, match, role, threat),
+        ).fetchone()
+        if peer and (other is None or pressure(peer[0]) == other):
+            peers[key] = (ref, json.loads(peer[1]))
+    return list(peers.values())
+
+
+def raid_kills(outcome, threat):
+    """Count known kills by the opening type and leave missing killers unresolved."""
+    hits = outcome.get("workerHits", [[], []])[1]
+    known = [name for _, name in hits if name and name != "Unknown"]
+    return (
+        sum(contact_type(name) == threat for name in known),
+        outcome["worker"][1] - len(known),
+    )
+
+
+def raid_credit(outcome, threat, peers):
+    """A team shortfall alone cannot identify which unit needs practice."""
+    confirmed, unknown = raid_kills(outcome, threat)
+    typical = (
+        median(raid_kills(y, threat)[0] for _, y in peers) if len(peers) >= 3 else None
+    )
+    # Give the bot every unresolved kill and the pros only confirmed ones.
+    # Keep zeroes in the pro sample, including kills by other unit types.
+    return {
+        "credited": confirmed,
+        "unknown": unknown,
+        "proCredit": typical,
+        "supported": typical is not None and confirmed + unknown < typical,
+    }
+
+
+def raid_attribution(db):
+    """Show both measurements for every scored raid against an outside opponent."""
+    years = reference_years(db)
+    report = {}
+    rows = db.execute("""select split,sha,side,seq,matchup,threat,outcome,refs,result,gap
+        from games join sides using(sha) join cases using(sha,side)
+        join pairs using(sha,side,seq)
+        where source='loop' and split in ('train','validation') and bot and complete
+        and role='raid' and gap is not null
+        and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
+        order by gap desc,sha,side,seq""")
+    for split, sha, side, seq, match, threat, outcome, refs, result, gap in rows:
+        y = json.loads(outcome)
+        peers = attack_peers(db, years, refs, match, "raid", threat)
+        report.setdefault(split, []).append(
+            {
+                "decision": [sha, side, seq],
+                "match": match,
+                "threat": threat,
+                "team": y["worker"][1],
+                "shortfall": gap > 0,
+                "win": result == 1,
+                **raid_credit(y, threat, peers),
+            }
+        )
+    return report
+
+
 def pressure_groups(db, templates):
     """Regrade complete loop attacks against peers with the same other contacts."""
     years = reference_years(db)
@@ -189,40 +273,17 @@ def pressure_groups(db, templates):
         and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
         order by modified desc,sha,tick,seq""")
 
-    def pressure(context):
-        return tuple(
-            k
-            for k, n in zip(
-                ("defend", "raid", "field"),
-                json.loads(context)["parallel"],
-                strict=True,
-            )
-            if n
-        )
-
     for sha, side, seq, t, match, role, threat, result, ctx, outcome, refs in rows:
         other = pressure(ctx)
         if not other:
             continue
         # Include ties and better results here. Removing irrelevant peers
         # can reveal a deficit as well as clear a false alarm.
-        peers = {}
-        index = int(role == "raid")
-        for ref in json.loads(refs):
-            key, player, tick, pos = ref
-            if key not in years or key in peers:
-                continue
-            peer = db.execute(
-                """select context,outcome from cases join sides using(sha,side)
-                where sha=? and side=? and seq=? and tick=? and matchup=? and role=? and threat=?
-                and complete""",
-                (key, player, pos, tick, match, role, threat),
-            ).fetchone()
-            if peer and pressure(peer[0]) == other:
-                peers[key] = (ref, json.loads(peer[1])["worker"][index])
+        peers = attack_peers(db, years, refs, match, role, threat, other)
         if len(peers) < 3:
             continue
-        typical = median(y for _, y in peers.values())
+        index = int(role == "raid")
+        typical = median(y["worker"][index] for _, y in peers)
         y = json.loads(outcome)
         actual = y["worker"][index]
         gap = (typical - actual) if index else (actual - typical)
@@ -231,6 +292,12 @@ def pressure_groups(db, templates):
         eligible[group].add(sha)
         if gap <= 0 or (role == "defend" and not supports_defense(y, threat, typical)):
             continue
+        if role == "raid":
+            credit = raid_credit(y, threat, peers)
+            if not credit["supported"]:
+                continue
+        else:
+            credit = {"credited": credited_losses(y, threat)}
         groups[group].setdefault(
             sha,
             {
@@ -239,8 +306,8 @@ def pressure_groups(db, templates):
                 "win": result == 1,
                 "actual": actual,
                 "median": typical,
-                "credited": credited_losses(y, threat) if role == "defend" else None,
-                "refs": [p for p, _ in peers.values()],
+                **credit,
+                "refs": [p for p, _ in peers],
             },
         )
 
@@ -335,7 +402,13 @@ def practice(db, folder, catalog, recoveries=()):
        and (role in ('defend','raid') or role='field' and gap>=3 or role='economy' and gap>=2)
        order by modified desc,seq""")
     groups = defaultdict(dict)
+    years = reference_years(db)
     for sha, side, seq, t, match, role, threat, result, gap, refs, outcome in rows:
+        if role == "raid":
+            peers = attack_peers(db, years, refs, match, role, threat)
+            if not raid_credit(json.loads(outcome), threat, peers)["supported"]:
+                continue
+            refs = encode([p for p, _ in peers])
         if role == "defend":
             y = json.loads(outcome)
             if not supports_defense(y, threat, y["worker"][0] - gap):
@@ -346,7 +419,6 @@ def practice(db, folder, catalog, recoveries=()):
         )
     queue = []
     picks = {}
-    years = reference_years(db)
     templates = {s["id"]: s for s in json.loads(catalog.read_text())["scenarios"]}
     concurrent = pressure_groups(db, templates)
     for issue in concurrent:
@@ -523,6 +595,7 @@ def report(db):
     stats["scored"] = db.execute("select count(gap) from pairs").fetchone()[0]
     stats["coverage"] = coverage(db)
     stats["attribution"] = attribution(db)
+    stats["raids"] = raid_attribution(db)
     stats["ungraded"] = list(ungraded_losses(db))
     stats["simultaneous"] = (
         db.execute("""select count(distinct sha) from cases where role='defend'
