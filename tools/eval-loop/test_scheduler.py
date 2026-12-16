@@ -45,12 +45,17 @@ class ParallelArenaTests(unittest.TestCase):
             fresh = dict(pins, replay_evidence={})
 
             def rerun(lane, name, details, ids):
-                with patch(
-                    "pair.make_plan",
-                    side_effect=lambda _a, _b, d, _n: write(d, details, ids),
-                ):
-                    return review_legacy_plan(lane, None, None, plan, Path(tmp) / name)
+                def rebuild(_a, _b, d, block, *, external_batch):
+                    self.assertEqual(block, pins["block"])
+                    self.assertEqual(external_batch, 7 if lane == "external" else None)
+                    write(d, details, ids)
 
+                with patch("pair.make_plan", side_effect=rebuild):
+                    return review_legacy_plan(
+                        lane, None, None, plan, Path(tmp) / name, batch=7
+                    )
+
+            rerun("external", "regular", fresh, ["control"])
             job = rerun("target", "first", fresh, ["control", "lost"])
             self.assertEqual(
                 read(job / "drills.json")["scenario_ids"], ["control", "lost"]
@@ -574,10 +579,28 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(plan(), {"next_batch": 1, "recheck": {
                 "run": run.name, "match": fixtures[1]
             }})
+            # launch() saves the current job before its worker rebuilds an
+            # older plan. A failed run can also leave a manifest without a
+            # comparison. Neither one advances the regular schedule.
+            active = root / "101-external"
+            active.mkdir()
+            save(active / "job.json", {"number": 1, "candidate": "."})
+            save(root / "policy.json", policy)
+            save(root / "details.json", {"policy": digest(policy)})
+            for stage in ("launched", "fixtures"):
+                with self.subTest(stage=stage), patch("pair.HOME", root):
+                    rotation = external_rotation(
+                        rows, new, root, root, ["m"], policy, batch=1
+                    )
+                    save(root / "external.json", {"matches": rows, "rotation": rotation})
+                    dispatch = ladder_manifest("external", root, 1, root)
+                    self.assertEqual(dispatch["matches"], rows[4:] + [fixtures[1]])
+                    self.assertEqual(dispatch["recheck"], run.name)
+                    save(active / "fixtures.json", {"matches": rows[4:]})
             policy["confirmation_opponents"] = ["1"]
             self.assertEqual(plan(), {})
             policy["confirmation_opponents"] = []
-            later = root / "101-external"
+            later = root / "102-external"
             later.mkdir()
             save(later / "job.json", {"number": 2})
             save(later / "fixtures.json", {"matches": [], "recheck": run.name})

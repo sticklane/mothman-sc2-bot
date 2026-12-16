@@ -90,7 +90,7 @@ def sims(lane, snaps, out):
     save(out / "comparison.json", delta(lane, *results))
 
 
-def paired_recheck(path, prior, identity, remaining, regular_count, *, shared_only=False):
+def paired_recheck(path, prior, identity, remaining, regular_count, *, shared_only=False, defense=None):
     """Prefer a regression, then an early loss shared by both versions."""
     if not prior or not any(
         k.startswith(("lib/", "builds/", "bots/", "data/", "compiler/"))
@@ -115,6 +115,17 @@ def paired_recheck(path, prior, identity, remaining, regular_count, *, shared_on
         return tuple(row[k] for k in ("bot", "opponent", "map", "random_seed"))
 
     eligible = {key(row): row for row in remaining if row in fixtures}
+    if defense:
+        fixture = tuple(defense["fixture"])
+        row = eligible.get(fixture)
+        if not row or not any(tuple(p["fixture"]) == fixture and p["delta"] == 0 for p in pairs):
+            return None
+        from defense_retests import verified_replays
+
+        if not verified_replays(docs, defense):
+            return None
+        return {"run": path.name, "match": row, "reason": "worker-loss", "defense": defense}
+
     for pair in sorted(pairs, key=lambda p: p["delta"]):
         if shared_only or pair["delta"] >= 0:
             break
@@ -207,7 +218,7 @@ def attack_rotation(rows, identity, runs, snapshots):
     return ordered[-offset:] + ordered[:-offset], rotation
 
 
-def external_rotation(rows, identity, runs, snapshots, maps, policy):
+def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=None):
     """Keep four regular matches, with room for a drop and a shared loss."""
     screens = [
         p
@@ -216,18 +227,23 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
     ]
     screen = screens[0] if screens else None
     shared_reviews = set()
+    defense_reviews = set()
     played = set()
-    number = 0
+    number = batch if batch is not None else 0
     history = []
     repeated = set()
     for path in sorted(runs.glob("*-external")):
         if not (path / "job.json").is_file():
             continue
-        number = max(number, read(path / "job.json")["number"] + 1)
+        # launch() already saved this worker's job. When restoring a plan,
+        # use the assigned batch for both exclusions and dispatch.
+        if batch is None:
+            number = max(number, read(path / "job.json")["number"] + 1)
         if (path / "fixtures.json").is_file():
             manifest = read(path / "fixtures.json")
             repeated.add(manifest.get("recheck"))
             shared_reviews.add(manifest.get("shared_loss"))
+            defense_reviews.add(manifest.get("defense_recheck"))
             played.update(digest(r) for r in manifest["matches"][4:])
             if (path / "comparison.json").is_file():
                 history.append(path)
@@ -238,8 +254,11 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
     pool = {matchup(r) for r in rows}
     scheduled = {matchup(r) for r in chunk(rows, number)}
 
-    def review(path, regular_only=False, shared_only=False):
-        if path is None or path.name in (shared_reviews if shared_only else repeated):
+    def review(path, regular_only=False, shared_only=False, defense=None):
+        used = shared_reviews if shared_only else repeated
+        if defense:
+            used = defense_reviews
+        if path is None or path.name in used:
             return None
         fixtures = read(path / "fixtures.json")["matches"]
         if regular_only:
@@ -249,6 +268,7 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
             r
             for r in fixtures
             if (not shared_only or (r.get("cohort") == "core" and digest(r) not in played))
+            and (not defense or digest(r) not in played)
             and matchup(r) in pool
             and matchup(r) not in scheduled
             and r["map"] in maps
@@ -261,7 +281,8 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
         source = snapshots / read(path / "job.json")["candidate"] / "identity.json"
         if source.is_file():
             return paired_recheck(
-                path, read(source), identity, eligible, len(fixtures), shared_only=shared_only
+                path, read(source), identity, eligible, len(fixtures),
+                shared_only=shared_only, defense=defense
             )
         return None
 
@@ -280,6 +301,7 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
     if retry:
         rotation["recheck"] = retry
         played.add(digest(retry["match"]))
+        scheduled.add(matchup(retry["match"]))
         if retry.get("reason") == "shared-loss":
             shared_reviews.add(retry["run"])
     for source in reversed(screens[:2]):
@@ -287,10 +309,24 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
         if shared:
             rotation["shared_loss"] = shared
             break
+    # Alternate the second diagnostic with the shared loss. Keep the
+    # regular sweep and the first regression slot intact.
+    if number % 2 == 0 or "shared_loss" not in rotation:
+        from defense_retests import defense_drops
+
+        for drop in defense_drops(runs.parent):
+            path = runs / drop["run"]
+            if not all((path / (k + ".json")).is_file() for k in ("job", "fixtures", "comparison")):
+                continue
+            rematch = review(path, regular_only=path.name.endswith("-external"), defense=drop)
+            if rematch:
+                rotation.pop("shared_loss", None)
+                rotation["defense_recheck"] = rematch
+                break
     return dict(rotation, next_batch=number) if rotation else {}
 
 
-def make_plan(base, candidate, out, n):
+def make_plan(base, candidate, out, n, *, external_batch=None):
     from loop import plan
 
     a, b = [read(p / "identity.json") for p in [base, candidate]]
@@ -330,6 +366,7 @@ def make_plan(base, candidate, out, n):
                 ROOT,
                 docs["details"]["maps"],
                 read(HOME / "policy.json"),
+                batch=external_batch,
             )
             if rotation:
                 doc["rotation"] = rotation
@@ -350,12 +387,15 @@ def ladder_manifest(lane, plan, n, candidate):
     manifest = {"matches": rows}
     rotation = doc.get("rotation", {})
     if lane in ("attack", "external") and n == rotation.get("next_batch"):
-        for slot in (("recheck", "shared_loss") if lane == "external" else ("recheck",)):
+        slots = ("recheck", "shared_loss", "defense_recheck") if lane == "external" else ("recheck",)
+        for slot in slots:
             if slot in rotation:
                 retry = rotation[slot]
                 require(retry["match"] not in rows, "duplicate rematch")
                 rows.append(retry["match"])
                 manifest[slot] = retry["run"]
+                if slot == "defense_recheck":
+                    manifest["defense_evidence"] = retry["defense"]
     if lane not in ("screen", "attack", "external"):
         return manifest
 
@@ -408,7 +448,7 @@ def arena_workers(drill):
     return max(1, min(8 if drill else 6, cpus // 4))
 
 
-def review_legacy_plan(lane, base, candidate, plan, out):
+def review_legacy_plan(lane, base, candidate, plan, out, *, batch=None):
     """Keep old schedulers from losing replay evidence on a block rollover."""
     if lane not in ("attack", "external", "target") or not (plan / "ready").is_file():
         return plan
@@ -419,7 +459,10 @@ def review_legacy_plan(lane, base, candidate, plan, out):
     derived = out / "reviewed-plan"
     if (derived / "ready").is_file():
         return derived
-    make_plan(base, candidate, derived, old["block"])
+    make_plan(
+        base, candidate, derived, old["block"],
+        external_batch=batch if lane == "external" else None,
+    )
     new = read(derived / "details.json")
     for name in (
         "policy",
@@ -453,7 +496,7 @@ def review_legacy_plan(lane, base, candidate, plan, out):
 def arena_pair(lane, snaps, out, n, plan, dry=False):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
-    plan = review_legacy_plan(lane, base, cand, plan, out)
+    plan = review_legacy_plan(lane, base, cand, plan, out, batch=n)
     if not dry:
         from compile_snapshot import compile_snapshot
 

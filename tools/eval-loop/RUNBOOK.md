@@ -24,6 +24,10 @@ After a gameplay change the first attack batch can include one extra pair from t
 
 The four regular external matches keep their slots. After a gameplay change, the planner checks the latest screen for a regression, then regular external batches for an unreviewed regression, oldest first. A loss shared by both versions on the latest screen comes next. A second diagnostic slot can retry the shortest core game that both builds lost. It checks the two most recent screens, oldest first, so a regression review cannot displace that game when a new screen finishes. Check `recheck` and `shared_loss` in `fixtures.json` for the source. Both rematches preserve the map, seed and build selection. The planner skips reserved confirmation maps and opponents, uses each review slot once per source batch and keeps bonus games out of future rematch selections.
 
+On even external batches, the second diagnostic slot first checks for a defense where the candidate lost at least five more workers than the control in the first 30 seconds of contact. Both games must have the same result, including wins. The planner matches the opponent opening, matchup, base type and lead threat. First contacts must be within 30 seconds of each other. It checks training replays only and prefers earlier attacks. On odd batches it uses this rule only if there is no shared loss to review.
+
+For these rematches, `defense_recheck` identifies the source run and `defense_evidence` records each replay hash, contact time in game loops and worker losses. Check whether saving workers also kept the base alive. These games are diagnostics and do not count as independent confirmation.
+
 A paired ladder game counts only when both players issued commands in both replays. The worker maps replay user IDs to players and checks for orders. Camera movement and selections do not count. A missing stream or undecodable mapping is reported separately from a player issuing no commands. Archived reviews can apply a command-checks.json file in each arm when its checksum matches the original summary. These exclusions also apply to rematches and opponent model training.
 
 ## Dashboard and tournament downloads

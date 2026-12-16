@@ -16,6 +16,8 @@ FILES = (
     "clips_test.py",
     "compile_snapshot.py",
     "drill_worker.py",
+    "defense_retests.py",
+    "test_defense_retests.py",
     "freeze.py",
     "health.py",
     "games.py",
