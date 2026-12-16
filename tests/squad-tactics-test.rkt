@@ -293,6 +293,55 @@
                      7.5)
                  "Fallback worker-defense position clusters in inner mineral pocket <=7.5t of TownHall"))
 
+   (test-case "An off-camera worker pull stays at the threatened hall after crossing the midpoint"
+     (define (target-x side offset mode camera [gap 26.0])
+       (define (x d) (+ 141.0 (* side d)))
+       (define wx (x offset))
+       (define workers
+         (for/list ([i (in-range 8)])
+           (mk-unit (+ i 100) 'drone wx (+ 137.0 (* i 0.4)) #:order-ab 23)))
+       (define halls (list (mk-bldg 1 'hatchery 141.0 137.0)
+                           (mk-bldg 2 'hatchery (x gap) 141.0)))
+       (define attackers
+         (for/list ([i (in-range (if (eq? mode 'single) 1 6))])
+           (define at-main? (and (eq? mode 'split) (< i 4)))
+           (mk-unit (+ 200 i) 'zergling (x (if at-main? 3.0 gap)) (+ 138.0 (* i 0.3)))))
+       (define fp (build-frame-perception 3100 workers halls attackers '() #:race 'Zerg))
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (set-squad-record-state! sq 'regroup)
+       (set-squad-record-state-entered-frame! sq 2750)
+       (set-squad-record-anchor-x! sq 141.0)
+       (set-squad-record-anchor-y! sq 137.0)
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'base-x 141.0 'base-y 137.0 'nat-x (x gap) 'nat-y 141.0))
+       (define tags (map (lambda (u) (hash-ref u 'id)) workers))
+       (for ([tag (in-list tags)])
+         (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+       (define sv (squad-view 'home-defense 'regroup tags #f wx 139.0 8.0 #f))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 3100 #:cam-x (if (eq? camera 'workers) wx 75.0)
+          #:cam-y (if (eq? camera 'workers) 139.0 75.0) #:camera-fixated? #t
+          #:focused-squad-id (and (eq? camera 'workers) 'home-defense)
+          #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+       (define commands
+         (step-squad-micro! reg (make-squad-ability-state) fp (list sv) budget (make-order-ledger)))
+       (check-equal? (length commands) 1)
+       (define order (car commands))
+       (check-equal? (tactical-command-batch-kind order) 'batch-attack-pos)
+       (* side (- (tactical-command-batch-target-x order) 141.0)))
+     (for ([side '(-1 1)])
+       (for* ([camera '(away workers)] [offset '(12.0 14.0 22.0)])
+         (check-= (target-x side offset 'natural camera) 26.0 3.0))
+       ;; Beyond the main's 28-tile scan, these are still attack orders.
+       (check-= (target-x side 5.0 'natural 'away 32.0) 32.0 3.0)
+       (check-= (target-x side 20.0 'natural 'away 32.0) 32.0 3.0)
+       ;; When both halls are hit, defend the one closest to these workers.
+       (check-= (target-x side 4.0 'split 'away) 0.0 3.0)
+       (check-= (target-x side 22.0 'split 'away) 26.0 3.0)
+       (check-= (target-x side 22.0 'single 'away) 0.0 3.0)))
+
    (test-case "W41-3b: Off-screen 'home-defense with enemy within 22.0t of home ALWAYS emits 'batch-attack-pos ('attack) even in 'regroup/'retreat"
      (define home-x 155.5)
      (define home-y 133.5)

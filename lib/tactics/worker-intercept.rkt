@@ -258,8 +258,17 @@
 
 ;; The squad's home point can already be the expansion. Anchor the local
 ;; threat check to the workers just as we do when the camera is on them.
-(define (worker-group-contact fp cx cy)
+(define (worker-group-contact fp cx cy home-x home-y)
   (define halls (frame-perception-ally-ths fp))
   (define nearest
     (and (multiple? halls) (nearest-hall halls cx cy (lambda (x y) #t))))
-  (and nearest (other-base-contact fp (car nearest) (cdr nearest))))
+  ;; Past the midpoint the destination becomes the nearest hall. Falling
+  ;; back to the squad's home anchor here would reverse an off-camera
+  ;; pull while the same melee pack is still attacking the destination.
+  (and nearest
+       (let ([x (car nearest)] [y (cdr nearest)])
+         (if (and (> (+ (sqr (- x home-x)) (sqr (- y home-y)))
+                     (sqr 10.5)) ; physics: minimap worker leash around the squad anchor
+                  (multiple? (contacts (frame-perception-enemy-ground-grid fp) x y)))
+             nearest
+             (other-base-contact fp x y)))))

@@ -4442,7 +4442,8 @@
             (for/and ([t (in-list (or all-squad-tags tags))])
               (define u (fp-ally-unit-by-tag fp t))
               (and u (memq (uh-sym u) '(scv probe drone))))
-            (worker-group-contact fp (squad-view-centroid-x sv) (squad-view-centroid-y sv))))
+            (worker-group-contact fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
+                                  home-x home-y)))
      (define leash-x (if worker-contact (car worker-contact) home-x))
      (define leash-y (if worker-contact (cdr worker-contact) home-y))
      (define-values (clamped-tx clamped-ty)
@@ -4499,7 +4500,11 @@
             (not outer-wave-muster-off?) ; W68-P0-2: outer-base wave-muster hold regroups via batch-move!
             (not home-def-muster-move-only?)
             fp
-            (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on in all states
+            ;; A distant expansion can be outside the main's local scan.
+            ;; The worker contact already confirms a melee pack at that hall.
+            (or worker-contact
+                (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                             home-x home-y 28.0))))) ; physics: home breach radius
      (define all-unarmed-or-pure-caster?
        (and (pair? tags)
             (for/and ([t (in-list tags)])
