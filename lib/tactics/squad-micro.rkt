@@ -4575,7 +4575,26 @@
              (and (>= g-rcnt 2) (fl>= g-rval (fl* 0.60 (flmax 1.0 g-eval)))
                   (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val))))
              lone-offset?)))
+  ;; Once the enemy leaves, home defenders can transfer to the main army
+  ;; and resume chasing. Queens can cover the perimeter from weapon range.
+  ;; Recall them with the melee screen if the whole pack has left that range.
+  (define recall-queens?
+    (and defending-home-nat? (memq sid '(home-defense main-army reinforce-staging))
+         (positive? qcnt) (= nu (+ qcnt mcnt))
+         (> rcnt qcnt) (= rcnt (length real-enemy-entries))
+         (let ([reach (+ 13.5 ; physics: same base perimeter as the melee screen
+                         (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
+                         (unit-collision-radius 'queen) (unit-collision-radius 'reaper))])
+           (for/and ([re (in-list reapers)])
+             (define x (fp-entry-x re))
+             (define y (fp-entry-y re))
+             (for/and ([h (in-list th-hubs)])
+               (and (> (dist2d x y (vector-ref h 0) (vector-ref h 1)) reach)
+                    (> (dist2d x y (vector-ref h 3) (vector-ref h 4)) reach)))))))
   (cond
+    [recall-queens?
+     (define h (argmin (lambda (h) (dist2d scx scy (vector-ref h 0) (vector-ref h 1))) th-hubs))
+     (values '() (cons (vector-ref h 0) (vector-ref h 1)) #f)]
     [(not reaper-dom?)
      (values real-enemy-entries #f #f)]
     [else
@@ -8143,12 +8162,12 @@
      (define raw-rem-after-reaper
        (if (not cliff-reaper-hold-pt)
            raw-rem-after-spore
-           (let-values ([(melee-hold raw-non-melee)
+           (let-values ([(screen raw-non-melee)
                          (partition (lambda (u)
-                                      (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling)))
+                                      (or (null? enemy-entries)
+                                          (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling))))
                                     raw-rem-after-spore)])
-             ;; W58-P0-1C (#5185197): Never pull ranged defenders (Queen/Roach/Stalker/Marine/Hydra/Adept/Marauder/Cyclone)
-             ;; into cliff-reaper hold-pool batch-move; ranged defenders always shoot Reapers!
+             ;; Keep ranged defenders shooting whenever the guard retained targets.
              (define-values (ranged-def-keep other-keep)
                (partition (lambda (u) (memq (uh-sym u) CLIFF-REAPER-RANGED-DEFENDER-SYMS)) raw-non-melee))
              (define local-threat-val
@@ -8163,7 +8182,7 @@
              (define other-can-poke-alone?
                (fl>= other-val (fl* 0.55 (flmax 1.0 local-threat-val)))) ; governor-param: >=0.55x non-ranged backup engages
              (define hold-pool
-               (if other-can-poke-alone? melee-hold (append melee-hold other-keep)))
+               (if other-can-poke-alone? screen (append screen other-keep)))
              (when (and (> rem 0) (pair? hold-pool))
                (try-emit-point! 'batch-move 'move (map uh-tag hold-pool)
                                 (car cliff-reaper-hold-pt) (cdr cliff-reaper-hold-pt)))
