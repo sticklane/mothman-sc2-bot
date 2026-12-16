@@ -65,8 +65,9 @@
     (defense mode side race)))
 
 ;; Hatch-first defense with a melee pack at the unfinished natural. The
-;; miners remain at their patches until the first Pool finishes.
-(define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f])
+;; miners can time the crossing from the first Zergling eggs.
+(define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f]
+                       #:wave [reinforce? #f] #:urgent? [urgent? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define (point id type dx dy)
     (hash 'id id 'type type 'x (+ 141.0 (* dx side)) 'y (+ 137.0 dy)
@@ -75,8 +76,15 @@
     (for/list ([i (in-range 8)])
       (hash-set (point (+ 800 i) 'mineral-field -6.0 (- i 3.5)) 'mineral-contents 1500)))
   (define attack-frames '())
-  (for ([f (in-range 2540 2812 4)])
+  (for ([f (in-range 2540 (if reinforce? 3136 2812) 4)])
     (define ready? (>= f 2744))
+    (define batch
+      (cond
+        [(not reinforce?) '()]
+        [(< f 2764) (list (point 750 'larva 1.0 1.0))]
+        [else
+         (list (hash-set* (point 750 'egg 1.0 1.0)
+                          'order-ability-id 1343 'order-progress (/ (- f 2764) 380.0)))]))
     (define defenders
       (for/list ([i (in-range 19)])
         (hash-set (point (+ 100 i) 'drone (if (and staffed? (= i 0)) 25.0 -3.5)
@@ -92,10 +100,12 @@
             'supply-used 19 'supply-cap 22 'supply-left 3 'army-supply 0
             'ally-buildings
             (list (point 1 'hatchery 0.0 0.0)
-                  (hash-set (point 2 'hatchery 26.0 4.0) 'build-progress 0.93)
+                  (hash-set* (point 2 'hatchery 26.0 4.0)
+                             'hp (if (and urgent? (>= f 2852)) 300 1250) 'max-hp 1500
+                             'build-progress (if (and reinforce? (>= f 2812)) 1.0 0.93))
                   (hash-set (point 3 'spawning-pool 0.0 5.0) 'build-progress (if ready? 1.0 0.90))
                   (point 4 'extractor -4.0 -5.0))
-            'mineral-patches minerals 'ally-units defenders 'enemy-units wave))
+            'mineral-patches minerals 'ally-units (append batch defenders) 'enemy-units wave))
     (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
     (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))]
           #:when (and (= (fairplay-unit-cmd-ability-id c) 23)
@@ -115,6 +125,39 @@
     (define split (hatch-defense side #:split? #t))
     (check-equal? (caar split) 2572)
     (check-true (< (abs (- (cadar split) 141.0)) 6.0))))
+
+(for ([side '(-1 1)])
+  (test-case (format "Cover the first eggs across natural completion, side ~a" side)
+    ;; First batch starts at 2764. A 26.3 tile crossing at 3.94 tiles/s
+    ;; takes about 150 loops. The worker group should leave near 2994.
+    (define crossing (hatch-defense side #:wave #t))
+    (check-true (<= 2992 (caar crossing) 3000))
+    (check-true (< (abs (- (cadar crossing) (+ 141.0 (* 26 side)))) 3.0))
+    (check-equal? (caar (hatch-defense side #:wave #t #:urgent? #t)) 2852)
+    (check-equal? (caar (hatch-defense side #:wave #t #:staffed? #t)) 2572)
+    (check-equal? (caar (hatch-defense side #:wave #t #:split? #t)) 2572)))
+
+(test-case "Honor the first Zergling hatch at either base without delaying an active defense"
+  (define (at id type x)
+    (hash 'id id 'type type 'x x 'y 42.0 'hp 1200 'build-progress 1.0))
+  (define buildings (list (at 1 'hatchery 30.0) (at 2 'hatchery 56.0) (at 3 'spawning-pool 34.0)))
+  (define (egg id x progress [aid 1343])
+    (hash-set* (at id 'egg x) 'order-ability-id aid 'order-progress progress))
+  (define miners (list (at 4 'drone 29.0) (at 5 'larva 30.0)))
+  (define wave (list (at 6 'zergling 53.0) (at 7 'zergling 54.0)))
+  (define (pull extra #:foes [foes wave] #:engaged? [active? #f])
+    (define fp (build-frame-perception 2904 (append miners extra) buildings foes '() #:race 'Zerg))
+    (worker-defense-enemies fp foes '() (lambda (_) #t) (lambda (_x _y) #f) #:engaged? active?))
+  (define training (list (egg 8 30.0 0.3)))
+  (check-equal? (pull training) '())
+  (check-equal? (pull (list (egg 8 56.0 0.3))) '())
+  (check-equal? (pull (cons (egg 9 56.0 0.8) training)) wave)
+  (check-equal? (pull (list (egg 8 30.0 0.3 1344))) wave)
+  (check-equal? (pull (list (egg 8 30.0 #f))) wave)
+  (check-equal? (pull training #:engaged? #t) wave)
+  (check-equal? (pull (cons (at 9 'zergling 30.0) training)) wave)
+  (define mixed (cons (at 10 'roach 54.0) wave))
+  (check-equal? (pull training #:foes mixed) mixed))
 
 (test-case "An unfinished base needs real melee contact before pulling distant miners"
   (define main (hash 'id 1 'type 'hatchery 'x 42.0 'y 42.0 'build-progress 1.0))
