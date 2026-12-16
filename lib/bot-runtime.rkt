@@ -5804,38 +5804,14 @@
                                                                   (exact->inexact (hash-ref cb 'y -9999.0)))
                                                      2.5))) ; physics: 2.5t same-pad morph replacement radius
                                           ally-bldgs)))))
-                (cons (vector pbx pby (+ frame 2688) psym) ; pro-data: 2688f (120.0s) corpse rebuild exclusion TTL
+                (cons (vector pbx pby (+ frame placement:destroyed-site-lifetime) psym)
                       (filter (lambda (v) (> (fast-dist2d pbx pby (vector-ref v 0) (vector-ref v 1)) 3.0)) acc))
                 acc)))))
   (hash-set! (rt-l2-scratch rt) 'v2-recent-bldg-death-sites recent-bldg-death-sites)
   (define recent-th-death-sites
-    (let ([kept-th
-           (filter (lambda (v)
-                     (and (vector? v)
-                          (>= frame (vector-ref v 2))
-                          (< (- frame (vector-ref v 2)) 2688))) ; pro-data: 2688f (120.0s) destroyed-TownHall pad cooldown
-                   (hash-ref (rt-l2-scratch rt) 'v2-recent-th-death-sites '()))])
-      (if (or cold-init-or-rewind? synth-snapshot-jump?)
-          kept-th
-          (for/fold ([acc kept-th]) ([(bid pvec) (in-hash prev-bldgs-ht)])
-            (define psym (vector-ref pvec 0))
-            (define pbx (vector-ref pvec 1))
-            (define pby (vector-ref pvec 2))
-            (define pf (vector-ref pvec 3))
-            (if (and (memq psym '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
-                     (not (and (hash? ally-bt-top) (hash-has-key? ally-bt-top bid)))
-                     (or (set-member? dead-tags-top bid)
-                         (and (<= (- frame pf) 64) ; physics: <=64f contiguous step window
-                              (not (ormap (lambda (cb)
-                                            (and (hash? cb)
-                                                 (<= (fast-dist2d pbx pby
-                                                                  (exact->inexact (hash-ref cb 'x -9999.0))
-                                                                  (exact->inexact (hash-ref cb 'y -9999.0)))
-                                                     2.5))) ; physics: 2.5t same-pad morph replacement radius
-                                          ally-bldgs)))))
-                (cons (vector pbx pby frame)
-                      (filter (lambda (v) (> (fast-dist2d pbx pby (vector-ref v 0) (vector-ref v 1)) 5.0)) acc))
-                acc)))))
+    (placement:update-destroyed-th-pads
+     (hash-ref (rt-l2-scratch rt) 'v2-recent-th-death-sites '())
+     recent-bldg-death-sites frame))
   (hash-set! (rt-l2-scratch rt) 'v2-recent-th-death-sites recent-th-death-sites)
   (hash-clear! prev-bldgs-ht)
   (for ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
@@ -9727,6 +9703,7 @@
                                                                                   pending-offscreen-expand-hold 12.0))) ; physics: 12t landing separation
                                                    #:live-obs? #t #:frame frame
                                                    #:destroyed-th-pads recent-th-death-sites
+                                                   #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
                                                    #:posture (hash-ref (rt-l2-scratch rt) 'v2-last-tac-pos 'hold))])
                                      (and px0 py0
                                           (let ([fx0 (exact->inexact px0)] [fy0 (exact->inexact py0)])
@@ -10063,6 +10040,7 @@
             #:frame frame
             #:rush-posterior 0.0 ; physics: 0.0 default rush posterior
             #:destroyed-th-pads recent-th-death-sites
+            #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
             #:posture cur-tac-pos))
          ;; The selector has already considered the default third. When
          ;; every site fails placement or safety checks, wait for a new frame.

@@ -117,6 +117,7 @@
          owm-planning-upgrades
          owm-calibrated-unit-counts
          owm-recent-unit-peak-count
+         owm-hidden-siege-tanks
          owm-tech-posterior-entropy
          owm-offensive-map-pin?
          owm-scenario-weights
@@ -311,6 +312,7 @@
   (hash-set! ht 'confirmed-enemy-base-pts '())
   (hash-set! ht 'turtle-breakdown DEFAULT-TURTLE-BREAKDOWN)
   (hash-set! ht 'raw-unit-types (make-hasheqv))
+  (hash-set! ht 'deployed-tanks (make-hasheqv))
   (hash-set! ht 'transport-cargo-ht (make-hasheqv))
   (hash-set! ht 'estimated-enemy-bases 1)
   (hash-set! ht 'estimated-enemy-gases 0)
@@ -376,6 +378,14 @@
     [(opponent-world-model? x) (hash-ref owm-l86-ring-state-table x #f)]
     [(opponent-world-summary? x) (hash-ref owm-summary-l86-ring-state-table x #f)]
     [else #f]))
+
+(define (owm-hidden-siege-tanks model)
+  (define st (and (opponent-world-model? model) (owm-l86-ring-state model)))
+  (if st
+      (for/list ([u (in-hash-values (hash-ref st 'deployed-tanks))]
+                 #:when (< (hash-ref u 'last-seen-frame) (hash-ref st 'frame)))
+        u)
+      '()))
 
 ;; Decayed recent observed/killed unit peak for `unit-sym` (retains multi-Reaper
 ;; rush recognition across waves before 5:00 even when earlier waves are killed).
@@ -1349,6 +1359,7 @@
   (define observed-upgs (opponent-world-model-observed-upgrades-set owm))
 
   ;; Step A: Process explicit `dead-unit-tags` from wire
+  (define deployed-tanks (hash-ref ring-st 'deployed-tanks))
   (define raw-unit-types
     (or (hash-ref ring-st 'raw-unit-types #f)
         (let ([ht (make-hasheqv)])
@@ -2511,6 +2522,10 @@
               (values (tracked-enemy-unit-min-cost prev-u)
                       (tracked-enemy-unit-gas-cost prev-u))]
              [else (entity-cumulative-min-gas ctype)]))
+         (when (eq? utype 'siege-tank-sieged)
+           (hash-set! deployed-tanks tag
+                      (hasheq 'type utype 'id tag 'x ux 'y uy 'last-seen-frame frame
+                              'radius (hash-ref u 'radius #f))))
          (hash-set! raw-unit-types tag utype)
          (if (hash-has-key? WEAPONLESS-TRANSPORT-SET ctype)
              (hash-set! transport-cargo-ht tag (enemy-unit-cargo-taken u))
@@ -3008,6 +3023,17 @@
     (let ([vg (or (and obs-map-grids (hash-ref obs-map-grids 'visibility-grid #f))
                   (hash-ref obs 'visibility-grid #f))])
       (and vg (struct? vg) vg)))
+  ;; Preserve a stationary threat through fog. An empty visible tile
+  ;; clears the position without writing off the unit's economic value.
+  (for ([tag (in-list (hash-keys deployed-tanks))])
+    (define u (hash-ref deployed-tanks tag))
+    (when (or (not (hash-has-key? known-units tag))
+              (not (eq? (hash-ref raw-unit-types tag #f) 'siege-tank-sieged))
+              (and obs-vis-grid (< (hash-ref u 'last-seen-frame) frame)
+                   (= 2 (sc2-image-grid-vis-ref obs-vis-grid
+                                                (exact-floor (hash-ref u 'x))
+                                                (exact-floor (hash-ref u 'y))))))
+      (hash-remove! deployed-tanks tag)))
   (define ally-sight-cells
     (if obs-vis-grid
         #f

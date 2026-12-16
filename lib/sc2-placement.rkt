@@ -98,6 +98,8 @@
  pad->xy
  pad-already-owned?
  pad-camped-posterior
+ update-destroyed-th-pads
+ destroyed-site-lifetime
  select-uncamped-expansion-pad
 
  ;; W15-P0-2: Symmetry-Agnostic Map Geometry & O(1) Dual Ground-BFS Voronoi Territory
@@ -5039,6 +5041,33 @@
    #:dist-to-enemy-base (dist2d px py enemy-x enemy-y)
    #:rush-posterior rush-post))
 
+;; The existing two-minute placement memory doubles after repeat losses.
+;; Keep one count per site, even when the general structure list coalesces
+;; losses at the same coordinates.
+(define destroyed-site-lifetime (SC2-SECONDS->FRAMES 120.0))
+(define (pad-retry-delay count)
+  (* destroyed-site-lifetime (expt 2 (min 4 (max 0 (sub1 count))))))
+
+(define (update-destroyed-th-pads previous sites frame)
+  (define kept
+    (for/list ([p (in-list previous)]
+               #:when (<= 0 (- frame (vector-ref p 2))
+                          (sub1 (pad-retry-delay (vector-ref p 3)))))
+      p))
+  (for/fold ([pads kept]) ([site (in-list sites)]
+                           #:when (and (= (vector-ref site 2) (+ frame destroyed-site-lifetime))
+                                       (memq (vector-ref site 3) SC2-TOWNHALL-STRUCTURE-SYMS)))
+    (define x (vector-ref site 0))
+    (define y (vector-ref site 1))
+    (define prior
+      (for/first ([p (in-list pads)]
+                  #:when (<= (dist2d x y (vector-ref p 0) (vector-ref p 1)) 5.0)) ; physics: one 5x5 footprint
+        p))
+    (cond
+      [(not prior) (cons (vector x y frame 1) pads)]
+      [(= frame (vector-ref prior 2)) pads]
+      [else (cons (vector x y frame (add1 (vector-ref prior 3))) (remq prior pads))])))
+
 (define *placement-enemy-combat-sightings* (make-hash)) ; physics: per-match rolling 120s (2688f) combat-sighting memory for fogged pads
 
 ;; Selects an unowned, uncamped expansion pad `(values x y)` avoiding proxy-blocked natural or enemy side.
@@ -5117,13 +5146,29 @@
                (<= (dist2d px py (hash-ref a 'x base-x) (hash-ref a 'y base-y)) 14.0)) ; physics: 14.0t local pad escort radius
           (+ sup (combat-rec-supply a))
           sup)))
-  (define (enemy-siege-within-15t? px py)
-    (or (ormap (lambda (eu)
-                 (and (placement-combat-unit-record? eu)
-                      (memq (unit-type-sym eu)
-                            '(siege-tank-sieged siege-tank lurker-burrowed lurker-mp-burrowed liberator-ag))
-                      (<= (dist2d px py (hash-ref eu 'x 9999.0) (hash-ref eu 'y 9999.0)) 15.0))) ; physics: 13.0t SiegeTank + 2.0t footprint
-               e-units)
+  ;; An escort can drive off a patrol while a deployed tank still
+  ;; reaches the foundation. Range is edge to edge, including the 5x5 hall.
+  (define (siege-covers-pad? px py)
+    (define (covers? eu)
+      (and (placement-combat-unit-record? eu)
+           (let ([type (unit-type-sym eu)])
+             (and (memq type '(siege-tank-sieged siege-tank lurker-burrowed
+                               lurker-mp-burrowed liberator-ag tempest brood-lord))
+                  (let* ([stats (sc2-unit-combat-stats type)]
+                         [radius (hash-ref eu 'radius #f)]
+                         [range (hash-ref stats 'ground-range)]
+                         [reach (+ (if (eq? type 'siege-tank-sieged)
+                                       (max SC2-SIEGE-TANK-SIEGE-RANGE range)
+                                       range)
+                                   (if (and (real? radius) (> radius 0))
+                                       radius (hash-ref stats 'radius))
+                                   (building-footprint-half-extent 'hatchery))])
+                    (<= (dist2d px py (hash-ref eu 'x 9999.0) (hash-ref eu 'y 9999.0))
+                        ;; Retain the approach buffer for mobile tanks and burrowed units.
+                        (if (memq type '(tempest brood-lord)) reach (max 15.0 reach))))))))
+    (or (ormap covers? e-units)
+        (for/or ([u (in-list owm-e-units)])
+          (and (combat-rec-recent-within-18t? u px py) (covers? u)))
         (ormap (lambda (eb)
                  (and (hash? eb)
                       (memq (sc2-canonical-structure-sym (unit-type-sym eb))
@@ -5154,12 +5199,12 @@
          (> (dist2d px py base-x base-y) 10.0) ; physics: >10.0t excludes Main base pad
          (> (dist2d px py nat-x nat-y) 10.0) ; physics: >10.0t excludes Natural base pad
          (let-values ([(k latest-df) (pad-death-stats px py)])
-           (define exp-cd (* 2688 (expt 2 (min 4 (max 0 (- k 1)))))) ; pro-data: 2688f * 2^(k-1) exponential repeat-death backoff
+           (define exp-cd (pad-retry-delay k))
            (and (> k 0)
                 (>= latest-df 0)
                 (< (- frame latest-df) exp-cd)
                 (not (and (eq? posture 'attack)
-                          (not (enemy-siege-within-15t? px py))
+                          (not (siege-covers-pad? px py))
                           (>= (ally-army-within-14t px py) (if (> k 1) 30.0 24.0)))))))) ; pro-data: >=24s (k=1) / >=30s (k>=2) + 0 siege overrides
   (define (camped-post px py)
     (define base-p
@@ -5173,7 +5218,7 @@
                             #:ally-combat-units a-combat
                             #:live-obs? live-obs?
                             #:rush-posterior rush-post))
-    (if (and (enemy-siege-within-15t? px py) (< (ally-army-within-14t px py) 24.0))
+    (if (and (siege-covers-pad? px py) (< (ally-army-within-14t px py) 24.0))
         (max base-p 0.65) ; physics: uncontested 13t Siege Tank / PF camping pad blocks suicide rebuild
         base-p))
   (define nat-bldg-blockers
@@ -5230,7 +5275,7 @@
     (or (>= (pad-recent-worker-deaths-14t px py) 2) ; physics: >= 2 recent worker deaths within 14.0t marks lethal camped pad
         (and enemy-combat-18t?
              (not (and (eq? posture 'attack)
-                       (not (enemy-siege-within-15t? px py))
+                       (not (siege-covers-pad? px py))
                        (>= (ally-army-within-14t px py) 24.0)))))) ; pro-data: >= 24.0 escorted attack army with 0 siege clears pad
   (define natural-blocked?
     (or obs-natural-blocked?
@@ -5238,6 +5283,7 @@
         (if (and (<= (length ths) 1)
                  (< frame 2500)) ; pro-data: 2500f (~111.6s) natural expansion timing window
             (or (pair? nat-bldg-blockers)
+                (siege-covers-pad? nat-x nat-y)
                 (>= (length nat-combat-blockers) 2)) ; physics: block only on enemy structure or >= 2 combat units
             (or (>= (camped-post nat-x nat-y) 0.55) ; governor-param: 0.55 Bayesian camp posterior threshold
                 (pad-threat-rejected? nat-x nat-y)))))
@@ -5298,7 +5344,7 @@
        (define-values (death-k _ld) (pad-death-stats px py))
        (define escort-sup (ally-army-within-14t px py))
        (define attack-escorted?
-         (and (eq? posture 'attack) (>= escort-sup 24.0) (not (enemy-siege-within-15t? px py))))
+         (and (eq? posture 'attack) (>= escort-sup 24.0) (not (siege-covers-pad? px py))))
        (define res-bonus (/ (pad-remaining-res px py) 200.0))
        (define prox-risk (+ (* 120.0 cp)
                             (* 0.35 (dist2d px py base-x base-y))
