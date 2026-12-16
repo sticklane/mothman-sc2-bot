@@ -1512,6 +1512,19 @@
          (or (memq esym '(zealot zergling baneling ultralisk dark-templar broodling))
              (fl<= (sim-unit-profile-gnd-range (lookup-sim-unit-profile esym)) 1.5)))))
 
+(define (ordinary-melee-pursuit? enemies)
+  ;; A charge or splash can close the gap faster than the walking
+  ;; speed estimate. Keep moving under mixed or uncertain pressure.
+  (for/and ([ee (in-list enemies)] #:when (fp-entry-combat? ee))
+    (define sym (fp-entry-sym ee))
+    (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+    (and stats (melee-enemy-entry? ee)
+         (not (eq? sym 'zealot))
+         (zero? (hash-ref stats 'splash-radius))
+         (not (fp-entry-hallucination? ee))
+         (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+         (not (eqv? (hash-ref (fp-entry-unit ee) 'cloak 0) 1))))) ; sc2-constant: undetected cloak
+
 (define (retreat-volley movers enemies in-view?)
   ;; Only target a pursuer already in range. Count eligible shooters from
   ;; the current formation, including the collision radii at both ends.
@@ -8496,11 +8509,13 @@
                             (values (fp-entry-x th) (fp-entry-y th))
                             (uh-xy th -999.0 -999.0)))
                       (fl<= (dist2d scx scy thx thy) 18.0)))) ; physics: <=18.0t active own TownHall perimeter
+             (define ret-outnumbered?
+               (and (fl> ret-enemy-sup 0.0)
+                    (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup))))) ; physics: >1.35x outnumbered forces hard-disengage
              (define ret-genuinely-losing?
                (or (fl< ret-tr 0.75) ; governor-param: <0.75x losing trade requires full withdrawal distance
                    (fl< ret-surv 0.35) ; governor-param: <35% survival requires full withdrawal distance
-                   (and (fl> ret-enemy-sup 0.0)
-                        (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))) ; physics: >1.35x outnumbered forces hard-disengage
+                   ret-outnumbered?))
              (define hard-disengage?
                (or early-wipe-disengage-latched? ; W50-P1-5A: 6s early-wipe disengage forces pure zero-fire batch-move pullback!
                    cohort-retreat-on? ; W68-P0-2: clean cohort retreat forces unified zero-fire batch-move (0 stop-and-turn suicides!)
@@ -8702,14 +8717,21 @@
              ;; forced withdrawals and escapes from area damage uninterrupted.
              (define volley
                (and hard-disengage? (not cohort-retreat-on?)
-                    (not retreating-from-artillery?) (not bio-melee-retreat?)
+                    (not retreating-from-artillery?)
+                    (or (not bio-melee-retreat?)
+                        (and (not ret-outnumbered?)
+                             (not ret-near-own-th-18t?)
+                             (ordinary-melee-pursuit? enemy-entries)))
                     (not pure-summons-only?) (zero? ret-uncovered-wm-cnt)
                     (null? hazards) (null? retreat-shooters)
                     (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999))
                         (* 2 ONSCREEN-MICRO-BEAT-FRAMES)) ; physics: leave a movement beat after the shot
                     (>= (length retreat-movers) 4) ; governor-param: minimum firing group
                     (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
-             (when (and volley (or (> rem 1) (= (length (cdr volley)) (length retreat-movers))))
+             ;; If melee is closing, only stop when the whole moving
+             ;; group can hit the same target before contact.
+             (when (and volley (or (= (length (cdr volley)) (length retreat-movers))
+                                   (and (not bio-melee-retreat?) (> rem 1))))
                (define remaining-before rem)
                (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                                   (cdr volley) (fp-entry-tag (car volley)) #f #f #f))

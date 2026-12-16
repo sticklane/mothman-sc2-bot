@@ -610,6 +610,38 @@
    ;; --------------------------------------------------------------------------
    ;; 5. W68-P0-2: Clean Group Retreat Engine (On-Screen & Off-Screen Unified Move)
    ;; --------------------------------------------------------------------------
+   (test-case "Retreating Marines can fire together before melee contact"
+     (define (orders gap cd #:side [side 1] #:front [front 'zergling] #:count [n 6])
+       (define army
+         (for/list ([i (in-range n)])
+           (list 'marine (- 76.0 (* side (quotient i 3) 0.75))
+                 (+ 87.25 (* (modulo i 3) 0.75)))))
+       (define threats
+         (for/list ([i (in-range 14)])
+           (list (if (zero? i) front 'zergling)
+                 (+ 76.0 (* side (+ gap (* (quotient i 5) 0.75))))
+                 (+ 86.5 (* (modulo i 5) 0.75)))))
+       (bio-orders army threats cd #:state 'retreat))
+     (define (check-group batches kind)
+       (for ([b batches]) (check-equal? (tactical-command-batch-kind b) kind))
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags batches) <)
+                     '(1 2 3 4 5 6)))
+     (for ([side '(-1 1)])
+       (define shots (orders 3.5 0.0 #:side side))
+       (check-equal? (length shots) 1)
+       (check-group shots 'batch-attack-unit)
+       (check-true (<= 301 (tactical-command-batch-target-tag (car shots)) 314))
+       (check-group (orders 2.0 0.0 #:side side) 'batch-move)
+       (check-group (orders 3.0 5.0 #:side side) 'batch-move)
+       (check-group (orders 3.5 12.0 #:side side) 'batch-move))
+     (for ([threat '(roach baneling zealot)])
+       (check-group (orders 3.5 0.0 #:front threat) 'batch-move))
+     ;; A forward rank already in danger must not be left behind.
+     (define retreat (orders 2.0 0.0 #:count 12))
+     (for ([b retreat]) (check-equal? (tactical-command-batch-kind b) 'batch-move))
+     (check-equal? (sort (append-map tactical-command-batch-unit-tags retreat) <)
+                   (range 1 13)))
+
    (test-case "Losing ground squads can return fire without walking toward the pursuit"
      (define (pullback ready foes #:forced? [forced? #f] #:budget [budget 4])
        (retreat-orders #t foes #:anchor '(32.0 . 88.0) #:type 'marine
