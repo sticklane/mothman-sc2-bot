@@ -1339,7 +1339,7 @@
                        true-en-army-w
                        (fl+ true-en-army-w ip-army-w)
                        true-en-army-unw
-                       (flclamp (to-fl (hash-ref true-upgs qp 0)) 0.0 9.0)
+                       (flclamp (to-fl (hash-ref true-upgs qp 0)) 0.0 OWM-MAX-PRED-UPGRADES)
                        true-clade-shares
                        train-wt))
                     ;; Preserve tracker targets and weights, but use the actual

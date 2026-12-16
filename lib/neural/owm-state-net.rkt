@@ -27,6 +27,7 @@
 
 (provide OWM-OBS-FEATURE-DIM
          OWM-STATE-HEAD-DIM
+         OWM-MAX-PRED-UPGRADES
          OWM-CLADE-KEYS
          (struct-out owm-obs-features)
          (struct-out owm-state-prediction)
@@ -79,7 +80,7 @@
 (define OWM-MAX-PRED-WORKERS        90.0)   ; physics: upper bound on predicted alive workers
 (define OWM-MAX-PRED-BASES          8.0)    ; physics: upper bound on predicted active bases
 (define OWM-MAX-PRED-GASES          12.0)   ; physics: upper bound on predicted active geysers
-(define OWM-MAX-PRED-UPGRADES       9.0)    ; physics: upper bound on completed combat upgrades
+(define OWM-MAX-PRED-UPGRADES       9.0)    ; governor-param: prediction and training label cap
 (define OWM-MAX-LOG1P-UNSEEN-P50    9.8)    ; governor-param: expm1(9.8) = 18033 max unseen p50 army
 (define OWM-MAX-LOG1P-SPREAD-P80    9.5)    ; governor-param: expm1(9.5) = 13359 max p80-p50 spread
 (define OWM-WIPED-ALIVE-GATE        0.08)   ; governor-param: wiped-base remnant decay factor

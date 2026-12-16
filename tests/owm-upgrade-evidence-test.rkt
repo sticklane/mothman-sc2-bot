@@ -29,3 +29,25 @@
     (check-false (set-member? (opponent-world-model-observed-upgrades-set owm) predicted))
     (define row (line->training-frame (hash-ref (owm-belief-telemetry-snapshot owm #f f) 'net-input-line)))
     (check-equal? (owm-training-frame-upgrades row) 0.0)))
+
+(test-case "Unit observations and runtime telemetry count each Zerg weapon level once"
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define (unit id type tier)
+    (hash 'id id 'type type 'x 141.0 'y 140.0 'hp 35 'max-hp 35
+          'build-progress 1.0 'attack-upgrade-level tier))
+  (define army (list (unit 400 'zergling 1) (unit 401 'roach 2) (unit 402 'mutalisk 3)))
+  (define expected '(zerg-melee-weapons-1 zerg-missile-weapons-1 zerg-missile-weapons-2
+                     zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3))
+  (for ([f '(6720 7168)])
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Zerg 'enable-opponent-world-model #t
+            'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+            'frame f 'enemy-units army 'enemy-buildings (list (unit 301 'hatchery 0))))
+    (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (define owm (rt-opponent-world-model rt))
+    (define row (line->training-frame (hash-ref (owm-belief-telemetry-snapshot owm #f f) 'net-input-line)))
+    (check-equal? (owm-training-frame-upgrades row) 6.0)
+    (define upgrades (hash-ref (hash-ref result 'telemetry) 'enemy-upgrades))
+    (for ([u expected]) (check-not-false (memq u upgrades)))
+    (for ([u upgrades])
+      (check-false (regexp-match? #rx"^zerg-.*-attacks-" (symbol->string u))))))

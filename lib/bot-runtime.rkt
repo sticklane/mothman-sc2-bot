@@ -6046,11 +6046,11 @@
         [(memq esym '(zealot stalker sentry adept immortal colossus archon dark-templar high-templar probe))
          (add-tiered-upgs! 'protoss-ground-weapons-1 'protoss-ground-weapons-2 'protoss-ground-weapons-3 atk-l)]
         [(memq esym '(mutalisk corruptor brood-lord broodlord))
-         (add-tiered-upgs! 'zerg-flyer-attacks-1 'zerg-flyer-attacks-2 'zerg-flyer-attacks-3 atk-l)]
+         (add-tiered-upgs! 'zerg-flyer-weapons-1 'zerg-flyer-weapons-2 'zerg-flyer-weapons-3 atk-l)]
         [(memq esym '(roach ravager hydralisk lurker lurker-mp queen))
-         (add-tiered-upgs! 'zerg-missile-attacks-1 'zerg-missile-attacks-2 'zerg-missile-attacks-3 atk-l)]
+         (add-tiered-upgs! 'zerg-missile-weapons-1 'zerg-missile-weapons-2 'zerg-missile-weapons-3 atk-l)]
         [(memq esym '(zergling baneling ultralisk drone))
-         (add-tiered-upgs! 'zerg-melee-attacks-1 'zerg-melee-attacks-2 'zerg-melee-attacks-3 atk-l)]))
+         (add-tiered-upgs! 'zerg-melee-weapons-1 'zerg-melee-weapons-2 'zerg-melee-weapons-3 atk-l)]))
     (when (> arm-l 0) ; physics: >0 active armor upgrade
       (cond
         [(memq esym '(battlecruiser viking viking-fighter viking-assault banshee liberator liberator-ag

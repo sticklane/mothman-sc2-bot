@@ -3,7 +3,8 @@
 (require json racket/file racket/list racket/set racket/path racket/string file/sha1
          "train-owm-state-net.rkt"
          "../lib/neural/owm-training-frame.rkt"
-         (only-in "../lib/neural/owm-state-net.rkt" owm-state-prediction-upgrades)
+         (only-in "../lib/neural/owm-state-net.rkt" owm-state-prediction-upgrades
+                  OWM-MAX-PRED-UPGRADES)
          "../lib/neural/owm-state-weights.rkt")
 (define (read-scouting in)
   (define source #f)
@@ -52,7 +53,10 @@
 (define (upgrade-evidence row)
   (define seen (owm-replay-sample-seen-upgs row))
   (define done (owm-replay-sample-true-upgs row))
-  (cond [(> seen done) 'above_tracker]
+  ;; The tracker label saturates at the decoder limit. Beyond it we
+  ;; cannot distinguish an exact count from an overcount.
+  (cond [(>= done OWM-MAX-PRED-UPGRADES) 'label_capped]
+        [(> seen done) 'above_tracker]
         [(zero? done) 'none_completed]
         [(zero? seen) 'none_seen]
         [(< seen done) 'partly_seen]
@@ -263,6 +267,8 @@
                      (list (sample "a" 0 0) (sample "a" 0 2) (sample "a" 1 2)
                            (sample "b" 2 2) (sample "b" 3 2)))
                 '(none_completed none_seen partly_seen count_matches above_tracker))
+  (for ([seen '(8.0 9.0 11.0)])
+    (check-equal? (upgrade-evidence (sample "late" seen 9.0)) 'label_capped))
   (check-equal? (upgrade-errors (list (sample "a" 0 1) (sample "a" 0 1) (sample "b" 0 4))
                                 owm-replay-sample-seen-upgs)
                 (hasheq 'frame_mae 2 'game_mae 5/2))
