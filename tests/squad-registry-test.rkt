@@ -101,6 +101,92 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "A forward Observer checks the unseen natural before returning to escort"
+     (define reg (make-squad-registry))
+     (define owm (make-opponent-world-model 'Protoss))
+     (define main (pad-belief-entry 'enemy-main 37.0 34.0 'confirmed-base 801 -9999 4100))
+     (define nat (pad-belief-entry 'enemy-natural 65.0 30.0 'unscouted #f -9999 -9999))
+     (set-opponent-world-model-pads! owm (list main nat))
+     (define summary (mk-owm-summary 4777 'Protoss 8.0 700.0 (hasheq 'nexus 1 'gateway 2) 1))
+     (set-opponent-world-model-last-summary! owm summary)
+     (define obs (mk-unit 'observer 39 72 #:flying? #t))
+     (define tag (hash-ref obs 'id))
+     (define intent (make-default-macro-tactical-intent #:primary-objective-xy '(37.0 . 34.0)))
+     (define (step f #:unit [u obs] #:robo [robo (mk-bldg 'robotics-facility 39 75)]
+                   #:foes [foes '()] #:buildings [buildings '()])
+       (step-squad-registry! reg
+         (build-frame-perception f (list u (mk-unit 'stalker 41 138))
+                                 (list (mk-bldg 'nexus 37 145) robo)
+                                 foes buildings #:race 'Protoss)
+         owm intent)
+       (squad-registry-owner-of reg tag))
+     (check-equal? (step 4777) 'recon-scout)
+     (define sq (hash-ref (squad-registry-squads reg) 'recon-scout))
+     (check-equal? (cons (squad-record-anchor-x sq) (squad-record-anchor-y sq)) '(65.0 . 30.0))
+     (check-equal? (step 4920 #:unit (hash-set* obs 'x 50.0 'y 55.0)) 'recon-scout)
+     (check-equal? (step 5100 #:unit (hash-set* obs 'x 62.0 'y 35.0)) 'detectors-support)
+     (check-equal? (step 5120) 'detectors-support "Do not relaunch when the Observer passes the Robo")
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777) 'recon-scout)
+     (check-equal? (step 4785 #:foes (list (mk-unit 'zealot 41 144))) 'detectors-support)
+     (check-equal? (step 6000) 'detectors-support)
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777) 'recon-scout)
+     (check-equal? (step 5400) 'detectors-support "A blocked route cannot hold the detector forever")
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777 #:robo (mk-bldg 'robotics-facility 39 144)) 'detectors-support)
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777 #:unit (hash-set obs 'y 141.0)
+                        #:robo (mk-bldg 'robotics-facility 39 144)) 'detectors-support)
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777 #:buildings (list (mk-bldg 'photon-cannon 63 33))) 'detectors-support)
+     (reset-squad-registry! reg)
+     (check-equal? (step 4777 #:foes (list (mk-unit 'observer 47 75 #:flying? #t))) 'detectors-support)
+     (reset-squad-registry! reg)
+     (set-opponent-world-model-last-summary! owm
+       (struct-copy opponent-world-summary summary [requires-detection? #t]))
+     (check-equal? (step 4777) 'detectors-support)
+     (reset-squad-registry! reg)
+     (set-opponent-world-model-last-summary! owm summary)
+     (set-pad-belief-entry-state! nat 'confirmed-base)
+     (check-equal? (step 4777) 'detectors-support)
+     (reset-squad-registry! reg)
+     (set-pad-belief-entry-state! nat 'confirmed-empty)
+     (check-equal? (step 4777) 'detectors-support))
+
+   (test-case "The forward detector gets a single scouting move, then a move back to its army"
+     (define state (make-tactics-engine-state))
+     (define owm (make-opponent-world-model 'Protoss))
+     (define obs (mk-unit 'observer 39 72 #:flying? #t))
+     (define army (mk-many 'stalker 5 41 145 1.0))
+     (define buildings (list (mk-bldg 'nexus 37 145) (mk-bldg 'robotics-facility 39 70)))
+     (define intent (make-default-macro-tactical-intent #:primary-objective-xy '(37.0 . 34.0)))
+     (define (orders f u)
+       (define fp (build-frame-perception f (cons u army) buildings '() '() #:race 'Protoss))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame f #:cam-x 37.0 #:cam-y 145.0
+          #:assigned-control-groups (hasheq 'main-army 1 'home-defense 3 'detectors-support 7
+                                            'recon-scout 9 'reinforce-staging 0)))
+       (define result (step-tactics-engine! state fp owm intent budget))
+       (filter (lambda (b) (memv (hash-ref obs 'id) (tactical-command-batch-unit-tags b)))
+               (tactics-step-result-command-batches result)))
+     (void (step-opponent-world-model!
+            owm (hasheq 'frame 4777 'our-race 'Protoss 'enemy-race 'Protoss
+                        'enemy-x 37.0 'enemy-y 34.0 'enemy-exp-x 65.0 'enemy-exp-y 30.0
+                        'enemy-bldgs (list (mk-bldg 'nexus 37 34) (mk-bldg 'gateway 45 34)))))
+     (define launch (append* (for/list ([f '(4777 4781 4785 4789)]) (orders f obs))))
+     (check-equal? (map tactical-command-batch-squad-id launch) '(recon-scout))
+     (check-equal? (map tactical-command-batch-kind launch) '(batch-move))
+     (define move (car launch))
+     (check-false (tactical-command-batch-queue? move))
+     (check-true (< (d2 65.0 30.0 (tactical-command-batch-target-x move)
+                         (tactical-command-batch-target-y move)) 3.0))
+     (define back (orders 5252 (hash-set* obs 'x 65.0 'y 30.0)))
+     (check-equal? (map tactical-command-batch-squad-id back) '(detectors-support))
+     (check-true (< (d2 41.0 145.0 (tactical-command-batch-target-x (car back))
+                         (tactical-command-batch-target-y (car back))) 10.0)))
+
    (test-case "A small ground army covers the gap between repeated attacks on its last base"
      (define state (make-tactics-engine-state))
      (define reg (tactics-engine-state-registry state))

@@ -3592,6 +3592,36 @@
           (values av hsup cnt pmv pms mrem))))
   (void tot-val av4 cnt4))
 
+;; A mobile Observer produced across the map can check the enemy natural
+;; before joining the army. Never detach an existing escort for this trip.
+(define (forward-observer-target reg fp owm home entry frame prior)
+  (define tag (fp-entry-tag entry))
+  (define x (fp-entry-x entry))
+  (define y (fp-entry-y entry))
+  (define (pad label)
+    (findf (lambda (p) (eq? (pad-belief-entry-label p) label))
+           (opponent-world-model-pads owm)))
+  (define nat (pad 'enemy-natural))
+  (and nat (eq? (pad-belief-entry-state nat) 'unscouted)
+       (eq? (fp-entry-sym entry) 'observer)
+       (if prior
+           (and (= tag (car prior))
+                (eq? (squad-registry-owner-of reg tag) 'recon-scout)
+                (<= 0 (- frame (cdr prior)) (SC2-SECONDS->FRAMES 25.0))) ; governor-param: one short scouting pass
+           (and (not (squad-registry-owner-of reg tag))
+                (let ([main (pad 'enemy-main)])
+                  (and main
+                       (fl< (dist2d x y (pad-belief-entry-x main) (pad-belief-entry-y main))
+                            (dist2d x y (car home) (cdr home)))))
+                (fp-grid-ormap-within
+                 (frame-perception-ally-all-grid fp) x y 6.0 ; physics: freshly produced beside the Robo
+                 (lambda (u _d2) (eq? (fp-entry-sym u) 'robotics-facility)))))
+       (let* ([tx (pad-belief-entry-x nat)] [ty (pad-belief-entry-y nat)]
+              [d (dist2d x y tx ty)])
+         (and (fl< 9.0 d) ; physics: match the recon pad vision radius
+              (fl<= d 60.0) ; physics: within a 25s trip at base Observer speed
+              (cons tx ty)))))
+
 (define (step-squad-registry! reg fp owm intent
                               #:ally-upgrades [ally-upgrades '()]
                               #:chokes [chokes '()]
@@ -4831,6 +4861,27 @@
                   (memq (fp-entry-sym en)
                         '(viking-fighter viking phoenix corruptor mutalisk widow-mine-burrowed widow-mine tempest carrier)))
                 #:include-bldgs? #f)))))
+  ;; A single detector gets one look only while neither front needs it.
+  (define prior-pass (hash-ref v-sweep-ht 'forward-observer #f))
+  (define forward-target
+    (and (pair? obs-tags-sorted) (null? (cdr obs-tags-sorted))
+         (opponent-world-model? owm)
+         (not skirmish-mode?) (not sweep-ready?)
+         (not home-recently-threatened?) (not home-has-stealth-threat?)
+         (not active-cloaked-contact?) (not confirmed-mobile-cloak?)
+         (not (owm-tactical-context-requires-detection? owm-ctx))
+         (not (owm-tactical-context-hidden-cloak-risk? owm-ctx))
+         (not static-aa-det-confirmed?) (null? (frame-perception-enemy-detectors fp))
+         (det-tag-clear-of-local-aa? (car obs-tags-sorted))
+         (let ([pt (forward-observer-target reg fp owm home-xy
+                                            (hash-ref alive-map (car obs-tags-sorted)) frame prior-pass)])
+           (and pt (not (ormap recon-only-entry? eligible-entries)) pt))))
+  (cond
+    [forward-target
+     (define tag (car obs-tags-sorted))
+     (hash-set! extra-recon-set tag #t)
+     (unless prior-pass (hash-set! v-sweep-ht 'forward-observer (cons tag frame)))]
+    [prior-pass (hash-remove! v-sweep-ht 'forward-observer)])
   ;; W62-P1-4A (#5187477): With >=2 Protoss Observers vs confirmed mobile cloak, pin Obs #1 to
   ;; 'detectors-support (>=8.5t behind frontline) and route Obs #2/#3 to exposed outer mineral lines!
   (define protoss-multi-obs-cloak-defense?
@@ -6701,6 +6752,8 @@
     (and air-corner-sweep-active? (pair? recon-flyer-ents)))
   (define recon-ring-pts
     (cond
+      ;; The offscreen controller queues other ring points after the first move.
+      [forward-target (list forward-target)]
       [recon-air-corner-mode?
        air-corner-ring-pts]
       [static-aa-det-confirmed?
