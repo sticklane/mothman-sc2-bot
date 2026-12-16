@@ -121,6 +121,7 @@
        (positive? (fp-ally-count fp 'spawning-pool))
        (zero? (fp-ally-count fp 'zergling))
        (zero? (fp-ally-count fp 'queen))
+       (null? (frame-perception-ally-ground-combat fp))
        (for/and ([e (in-list enemies)])
          (and (eq? (hash-ref e 'type #f) 'zergling)
               (eqv? (hash-ref e 'display-type 1) 1)
@@ -143,8 +144,10 @@
 (define (can-time-crossing? fp home hall n)
   (define hx (hash-ref home 'x))
   (define hy (hash-ref home 'y))
-  (define walk (/ (sqrt (+ (sqr (- hx (hash-ref hall 'x))) (sqr (- hy (hash-ref hall 'y)))))
-                  (hash-ref (sc2-unit-combat-stats 'drone) 'speed)))
+  (define (distance2 x y)
+    (+ (sqr (- x (hash-ref hall 'x))) (sqr (- y (hash-ref hall 'y)))))
+  (define speed (hash-ref (sc2-unit-combat-stats 'drone) 'speed))
+  (define walk (/ (sqrt (distance2 hx hy)) speed))
   (define ling (sc2-unit-combat-stats 'zergling))
   ;; Budget the crossing and one attack cycle without assuming armor
   ;; or regeneration. A low Hatchery needs immediate help.
@@ -155,27 +158,33 @@
     (fp-grid-query-radius (frame-perception-ally-ground-grid fp)
                           (hash-ref h 'x) (hash-ref h 'y) SC2-BASE-RESOURCE-RADIUS
                           #:include-bldgs? #f))
-  (and (real? hp) (> hp (* dps (+ walk (hash-ref ling 'weapon-period))))
-       (let ([miners (nearby home)])
-         ;; The first pair can hatch at either base. Use the earliest
-         ;; observed morph, even when another batch just started.
-         (define remaining
-           (for*/fold ([eta #f]) ([group (in-list (list miners (nearby hall)))]
-                                  [e (in-list group)] #:when (eq? (fp-entry-sym e) 'egg))
-             (define u (fp-entry-unit e))
-             (define progress (hash-ref u 'order-progress #f))
-             (if (and (eqv? (hash-ref u 'order-ability-id #f) 1343) ; physics: LARVATRAIN_ZERGLING
-                      (real? progress) (<= 0 progress 1))
-                 (min (or eta train) (* train (- 1.0 progress)))
-                 eta)))
-         (and (for/or ([e (in-list miners)]) (fp-entry-true-worker? e))
-              (if remaining
-                  (> remaining walk)
-                  ;; Bridge the Pool-to-morph gap only while larvae are
-                  ;; available and the hall can absorb a training cycle.
-                  (and (> hp (* dps train))
-                       (zero? (fp-ally-total-count fp 'egg))
-                       (positive? (fp-ally-count fp 'larva))))))))
+  (define group (nearby home))
+  ;; Miners can start behind the Hatchery. Budget for the trailing
+  ;; worker, not just the distance between the buildings.
+  (define farthest
+    (for/fold ([d2 0.0]) ([e (in-list group)] #:when (fp-entry-true-worker? e))
+      (max d2 (distance2 (fp-entry-x e) (fp-entry-y e)))))
+  (define crossing (max walk (/ (sqrt farthest) speed)))
+  (and (positive? farthest) (real? hp)
+       (> hp (* dps (+ crossing (hash-ref ling 'weapon-period))))
+       (cond
+         ;; Bridge the gap between Pool completion and the first
+         ;; morph only while the crossing still fits the health budget.
+         [(zero? (fp-ally-total-count fp 'egg))
+          (positive? (fp-ally-count fp 'larva))]
+         [else
+          ;; The first pair can hatch at either base. Use the earliest
+          ;; observed morph, even when another batch just started.
+          (define remaining
+            (for*/fold ([eta #f]) ([units (in-list (list group (nearby hall)))]
+                                   [e (in-list units)] #:when (eq? (fp-entry-sym e) 'egg))
+              (define u (fp-entry-unit e))
+              (define progress (hash-ref u 'order-progress #f))
+              (if (and (eqv? (hash-ref u 'order-ability-id #f) 1343) ; physics: LARVATRAIN_ZERGLING
+                       (real? progress) (<= 0 progress 1))
+                  (min (or eta train) (* train (- 1.0 progress)))
+                  eta)))
+          (and remaining (> remaining walk))])))
 
 ;; A pack circling a lone base can draw nearly all workers away
 ;; from their patches. Keep supporting allies already in melee.

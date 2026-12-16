@@ -67,7 +67,8 @@
 ;; Hatch-first defense with a melee pack at the unfinished natural. The
 ;; miners can time the crossing from the first Zergling eggs.
 (define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f]
-                       #:wave [reinforce? #f] #:urgent? [urgent? #f])
+                       #:wave [reinforce? #f] #:urgent? [urgent? #f]
+                       #:loss [loss #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define (point id type dx dy)
     (hash 'id id 'type type 'x (+ 141.0 (* dx side)) 'y (+ 137.0 dy)
@@ -101,7 +102,10 @@
             'ally-buildings
             (list (point 1 'hatchery 0.0 0.0)
                   (hash-set* (point 2 'hatchery 26.0 4.0)
-                             'hp (if (and urgent? (>= f 2852)) 300 1250) 'max-hp 1500
+                             'hp (cond [loss (max 1.0 (* 60.0 (/ (- loss f) 22.4)))]
+                                       [(and urgent? (>= f 2852)) 300]
+                                       [else 1250])
+                             'max-hp 1500
                              'build-progress (if (and reinforce? (>= f 2812)) 1.0 0.93))
                   (hash-set (point 3 'spawning-pool 0.0 5.0) 'build-progress (if ready? 1.0 0.90))
                   (point 4 'extractor -4.0 -5.0))
@@ -134,6 +138,10 @@
     (check-true (<= 2992 (caar crossing) 3000))
     (check-true (< (abs (- (cadar crossing) (+ 141.0 (* 26 side)))) 3.0))
     (check-equal? (caar (hatch-defense side #:wave #t #:urgent? #t)) 2852)
+    ;; Synthetic continuous damage ending at the earliest observed
+    ;; control loss. Leave time for the miners behind the Hatchery.
+    (define under-fire (hatch-defense side #:wave #t #:loss 3076))
+    (check-true (< 2764 (caar under-fire) (- 3076 169)))
     (check-equal? (caar (hatch-defense side #:wave #t #:staffed? #t)) 2572)
     (check-equal? (caar (hatch-defense side #:wave #t #:split? #t)) 2572)))
 
@@ -156,6 +164,7 @@
   (check-equal? (pull (list (egg 8 30.0 #f))) wave)
   (check-equal? (pull training #:engaged? #t) wave)
   (check-equal? (pull (cons (at 9 'zergling 30.0) training)) wave)
+  (check-equal? (pull (cons (at 9 'roach 30.0) training)) wave)
   (define mixed (cons (at 10 'roach 54.0) wave))
   (check-equal? (pull training #:foes mixed) mixed))
 
