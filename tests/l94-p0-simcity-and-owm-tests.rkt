@@ -259,6 +259,20 @@
           (solve-pro-simcity-layout-placement 'pylon 'Protoss bx by nx ny
                                               #:enemy-x ex #:enemy-y ey
                                               #:ally-bldgs init-b #:map-grids mgrids))
+        ;; With PvP confirmed, plan the expansion field even before the
+        ;; Nexus starts. Include both mineral lines and all reserved pads.
+        (define (resources kind)
+          (for/list ([pt (in-list (hash-ref m kind))] [id (in-naturals 500)])
+            (hash 'id id 'x (car pt) 'y (cadr pt) 'mineral-contents 1500)))
+        (define-values (px py)
+          (solve-pro-simcity-layout-placement
+           'pylon 'Protoss bx by nx ny #:enemy-x ex #:enemy-y ey
+           #:ally-bldgs init-b #:map-grids mgrids #:enemy-race 'Protoss
+           #:mineral-patches (resources 'minerals) #:geysers (resources 'geysers)
+           #:expansion-pads (hash-ref m 'pads)))
+        (check! (and px py (<= 5.5 (dist2d px py nx ny) SC2-NEXUS-FAST-WARP-RADIUS)
+                     (not (placement-point-overlaps-expansion-pad? px py (hash-ref m 'pads))))
+                (format "~a spawn ~a natural Pylon (~a, ~a) must support fast warps" mname sidx px py))
         (define b-after-p2 (cons (hash 'id 5 'type 'pylon 'x p2x 'y p2y) init-b))
         (define-values (rbx rby)
           (solve-pro-simcity-layout-placement 'robotics-facility 'Protoss bx by nx ny

@@ -126,6 +126,7 @@ def separate_warp_ins(game):
 def warp_arrivals(game, side):
     """Measure each warp at a live base separately, including simultaneous fights."""
     bases = [r for r in game["buildings"] if r[1] == side and r[2] == "Nexus"]
+    main = next((r for r in bases if r[0] == 0), None)
     workers = [r for r in game["kills"] if r[1] == side and r[2] in WORKERS]
     for tick, owner, unit, x, y, done, gone, _ in game.get("warp_ins", []):
         if owner != side:
@@ -139,11 +140,20 @@ def warp_arrivals(game, side):
             return math.hypot(x - r[3] - 0.5, y - r[4] - 0.5)
 
         base = min(live, key=distance, default=None)
+        # Keep both versions observable for a full slow warp. A Nexus
+        # completed on loop zero is live until its actual death.
+        expansion = (
+            len(live) == 2 and main in live and base is not main
+            and distance(main) > 22 and distance(base) <= 14
+            and math.hypot(base[3] - main[3], base[4] - main[4]) > 18
+            and tick + 256 <= game["end"]
+        )
         loops = None if done is None else done - tick
         yield {
             "start": tick, "unit": unit, "at": [x, y], "loops": loops,
             "duration": {81: "fast", 256: "slow", None: "unfinished"}.get(loops, "other"),
             "near_nexus": bool(base and distance(base) <= 22),
+            "two_base_expansion": expansion,
             "nearby_worker_losses": [
                 r[0] for r in workers
                 if done is not None and tick <= r[0] < done

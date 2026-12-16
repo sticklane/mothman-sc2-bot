@@ -7962,6 +7962,42 @@
              (hash 'id 95314 'type 'warp-gate 'x 40.0 'y 32.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd))
        extra-bldgs))
 
+    ;; Reinforce the same natural with a Pylon just outside or inside
+    ;; Nexus support. The rear Pylon is powered by the four Warp Gates.
+    (for ([outer-x '(68.0 66.0)])
+      (define rt (make-live-bot-runtime #:race 'Protoss))
+      (define outer (hash 'id 95390 'type 'pylon 'x outer-x 'y 32.0 'hp 200 'shield 200
+                          'max-hp 200 'max-shield 200 'build-progress 1.0))
+      (define (observe frame cd)
+        (step-live-bot-runtime!
+         rt (hash 'frame frame 'race 'Protoss 'enemy-race 'Protoss
+                  'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+                  'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                  'researched-upgrades '(warp-gate-research)
+                  'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                  'enemy-x 160.0 'enemy-y 160.0 'mineral-patches w56-mps
+                  'power-sources (list (hash 'tag 95303 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+                                       (hash-set* outer 'tag 95390 'radius 6.5))
+                  'ally-buildings (mk-w56-base-bldgs (list outer) cd)
+                  'ally-units (append w56-probes
+                                      (for/list ([u (in-list w56-fwd-stalkers)])
+                                        (hash-set* u 'x 60.0 'y 31.0)))
+                  'enemy-units '())))
+      (void (observe 6460 10.0))
+      (reset-human-attention-controller! (rt-attention-controller rt)
+                                         #:initial-cam-x 40.0 #:initial-cam-y 36.0)
+      (define targets
+        (for*/list ([frame (in-range 6500 6517)]
+                    [c (in-list (fairplay-step-result-wire-unit-commands
+                                 (hash-ref (observe frame 0.0) 'fairplay-step-result)))]
+                    #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
+          (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))
+      (check-true (pair? targets) (format "No reinforcement with Pylon at x=~a" outer-x))
+      (for ([pt (in-list targets)])
+        (define-values (x y) (if (= outer-x 68.0) (values 40.0 36.0) (values outer-x 32.0)))
+        (check-true (<= (fairplay-dist2d (car pt) (cdr pt) x y) 6.5)
+                    (format "Unexpected target ~a with outer Pylon at ~a" pt outer-x))))
+
     ;; (1) Live safe Phasing Warp Prism at (98, 102) off-screen while Main Pylon (40, 36) is ON-SCREEN:
     ;;     Must bid >=16f-dwell 'warp-in-forward camera jump to Prism, wait 4f fixation, then warp at Prism!
     (define rt-prism (make-live-bot-runtime #:race 'Protoss))

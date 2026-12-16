@@ -167,24 +167,34 @@ def warp_table(reviews):
         bot, opp, mp, seed = item["fixture"]
         label = f"{bot} vs {opp} · {mp} · {seed}"
         if "error" in item:
-            rows.append((label, item["arm"], "Unavailable", "", "", item["error"]))
+            rows.append((label, item["arm"], "Unavailable", "", "", "", item["error"]))
             continue
         arrivals = item["arrivals"]
         home = [a for a in arrivals if a["near_nexus"]]
         slow = [a for a in home if a["duration"] == "slow"]
         fast = sum(a["duration"] == "fast" for a in home)
+        outer = [a for a in arrivals if a.get("two_base_expansion")]
+        quick = sum(a["duration"] == "fast" for a in outer)
+        expansion = f"{quick} / {len(outer)}" if outer else "No attempts"
+        if any("two_base_expansion" not in a for a in arrivals):
+            expansion = "Not scored"
         first = min((t for a in slow for t in a["nearby_worker_losses"]), default=None)
         rows.append((label, item["arm"], item["result"], f"{len(slow)} / {len(slow)+fast}"
                      if fast or slow else "No standard arrivals",
+                     expansion,
                      sum(a["duration"] == "unfinished" for a in arrivals),
                      clock(first) if first is not None else "None"))
     return (
         "<section><h2>Protoss reinforcements</h2>"
         "<p>Within 22 tiles of a completed Nexus, compare 256-loop arrivals with all "
-        "81 or 256-loop arrivals. Unfinished attempts count anywhere. The last column "
+        "81 or 256-loop arrivals. With the main and one expansion complete, the next column "
+        "counts fast warps out of all attempts within 14 tiles of the expansion and over "
+        "22 from the main. We require 256 loops of replay after the order. "
+        "Unfinished attempts count anywhere. The last column "
         "shows the first worker death within 14 tiles during a slow arrival. "
         "The replay cannot establish whether faster delivery would have saved it.</p>"
-        + table(["Fixture", "Arm", "Result", "Slow / standard", "Unfinished", "First nearby loss"], rows)
+        + table(["Fixture", "Arm", "Result", "Slow / standard", "Expansion fast / attempts",
+                 "Unfinished", "First nearby loss"], rows)
         + "</section>"
     )
 

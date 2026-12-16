@@ -50,6 +50,8 @@
 ;; 1. Core SC2 Engine Timing, Map Coordinate & Supply Constants
 ;; -----------------------------------------------------------------------------
 (define SC2-FASTER-FPS                     22.4)
+;; A Pylon within this distance of a Nexus supplies fast warp-ins.
+(define SC2-NEXUS-FAST-WARP-RADIUS         7.0) ; physics: center to center in tiles
 (define SC2-FRAMES-PER-SECOND-INT          22)
 (: SC2-SECONDS->FRAMES (-> Real Integer))
 (define SC2-SECONDS->FRAMES

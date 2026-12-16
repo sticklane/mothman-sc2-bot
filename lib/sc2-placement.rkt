@@ -6352,6 +6352,8 @@
     (cond
       [want-natural-zone?
        (cond
+         [(<= 5.5 d-nat SC2-NEXUS-FAST-WARP-RADIUS) ; physics: clear the Nexus and retain fast warps
+          (+ 140.0 36.0 (- d-nat))] ; governor-param: offset the maximum dispersion bonus for a slow field
          [(and (>= d-nat 5.5) (<= d-nat 13.5)) ; pro-data: <=14.0t pro_deep natural supply zone clear of 5x5 Nexus
           (- 140.0 (* 3.0 (abs (- d-nat 8.5))))] ; pro-data: lift natural Pylon share toward Pro 91.4%
          [(<= d-nat 16.0) 45.0] ; governor-param: outer natural choke margin
@@ -7442,7 +7444,7 @@
              (cons (+ nx-f (* fwd out-ux) (* lat n-perp-x))
                    (+ ny-f (* fwd out-uy) (* lat n-perp-y)))))
          (define nat-ring
-           (for*/list ([rad (in-list '(7.5 9.5 11.5))] ; pro-data: <=14.0t natural supply ring clear of 5x5 Nexus
+           (for*/list ([rad (in-list '(6.0 7.5 9.5 11.5))] ; physics: inner ring leaves room for grid snapping inside Nexus support
                        [k (in-range 12)]) ; governor-param: 12-angle natural ring
              (define ang (* k (/ (* 2.0 pi) 12.0))) ; physics: 2*pi / 12 angular step
              (cons (+ nx-f (* rad (cos ang)))

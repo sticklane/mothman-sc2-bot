@@ -84,6 +84,29 @@ class SituationTests(unittest.TestCase):
         self.assertEqual([r["nearby_worker_losses"] for r in rows],
                          [[1000], [1001], [], [], []])
 
+    def test_expansion_warps_require_the_original_main_and_a_full_window(self):
+        self.game["buildings"][0][6] = 5000
+        self.game["buildings"].append([2500, 1, "Nexus", 20, 55, 3000, None, 3])
+        self.game["warp_ins"] = [
+            [t, 1, "Stalker", x, 20, finish, None, i]
+            for i, (t, x, finish) in enumerate([
+                (1600, 50, 1681), (1700, 50, 1781), (1700, 21, 1781),
+                (2000, 64, 2256), (2100, 65, 2181), (2500, 50, None),
+                (3000, 50, 3081), (5000, 50, 5081),
+            ])
+        ]
+        def attempts():
+            return [a for a in warp_arrivals(self.game, 1) if a["two_base_expansion"]]
+
+        self.assertEqual([a["start"] for a in attempts()], [1700, 2000, 2500])
+        review = dict(fixture=["us", "them", "map", 1], arm="Candidate",
+                      result="Win", arrivals=attempts())
+        self.assertIn("1 / 3", warp_table([review]))
+        del review["arrivals"][0]["two_base_expansion"]
+        self.assertIn("Not scored", warp_table([review]))
+        self.game["end"] = 2755
+        self.assertEqual([a["start"] for a in attempts()], [1700, 2000])
+
     def test_warp_review_keeps_wins_and_reports_missing_replays(self):
         pair = dict(fixture=["Mothman-X", "other", "arena", 4], race="Protoss", delta=1)
         match = dict(bot1="Mothman-X", bot2="other", map="arena", random_seed=4)

@@ -2201,7 +2201,7 @@
   ;; field ranking, since one batch may contain several unit types.
   (define fast?
     (fp-grid-ormap-within
-     (frame-perception-ally-all-grid fp) x y 7.0 ; physics: Nexus support radius
+     (frame-perception-ally-all-grid fp) x y SC2-NEXUS-FAST-WARP-RADIUS
      (lambda (e d2)
        (define u (fp-entry-unit e))
        (and (not (hash-ref u 'in-transit? #f))
@@ -2239,10 +2239,12 @@
         (+ 25000.0 travel)] ; governor-param: +25000.0 contested/lethal-AA penalty
        [prism-safe?
         (+ -10000.0 travel (if on-cam? -2.0 0.0))] ; governor-param: Tier 1 live safe Phasing Warp Prism (0 off-screen penalty)
-       [fwd-outer-pylon?
-        (+ -5000.0 (* 2.0 travel) (if on-cam? -3.0 0.0))] ; governor-param: Tier 2 closest safe outer/forward Pylon toward front
+       ;; A fast field behind the front can deliver reinforcements before
+       ;; a slow warp at the fight. Compare arrival on the same scale.
+       [(and (zero? unescorted-proxy-pen) (or fwd-outer-pylon? (zero? delay)))
+        (+ -5000.0 (* 2.0 travel) (if on-cam? -3.0 0.0))] ; governor-param: existing forward field and camera weights
        [else
-        (+ (if on-cam? 0.0 500.0) unescorted-proxy-pen travel)])] ; governor-param: Tier 3 Main/Natural fallback only when no safe Prism/outer Pylon
+        (+ (if on-cam? 0.0 500.0) unescorted-proxy-pen travel)])] ; governor-param: slow rear fallback
     [else
      (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
         (if on-cam? -1000.0 0.0) ; governor-param: routine single-gate warp prefers co-screen power field
