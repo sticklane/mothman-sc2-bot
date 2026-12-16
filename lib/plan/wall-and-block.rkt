@@ -798,12 +798,16 @@
                                 (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0))
                         1.8))))) ; physics: <= 1.8t raised/lowered Supply Depot doorway footprint
        (unless door-covered-by-depot?
+         ;; Keep other units visible for transit checks without assigning
+         ;; a second guard when a closer unit walks past the door.
+         (define assigned (safe-exact-int (dyn-hash-ref sanitized-obs 'door-guard-tag 0) 0))
          (define door-candidates : (Listof Any)
            (filter (lambda ([u : Any])
                      (and (hash? u)
                           (let ([uid (safe-exact-int (dyn-hash-ref u 'id 0) 0)])
                             (and (> uid 0)
                                  (not (hash-ref used-ids uid #f))
+                                 (or (zero? assigned) (= assigned uid))
                                  (not (unit-leased-above? eff-leases uid 'door-guard frame))
                                  (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
                                                  WALL-DOOR-UNIT-ORDER)))

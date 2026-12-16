@@ -473,7 +473,8 @@
           (hash-set! engine-registry-step-cache-ht st
                      (if prior (list fresh prior) (list fresh)))]))
      (define cam-reqs
-       (compute-squad-camera-requests fp squad-views home-breach? effects))
+       (compute-squad-camera-requests fp squad-views home-breach? effects
+                                      #:nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f)))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger
                           #:evacuating-workers evacuating-workers

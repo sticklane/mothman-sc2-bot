@@ -816,8 +816,13 @@
                   (values bxy bsc))))
           (outer (cdr rem) next-xy next-sc)]))]))
 
+;; A registry decision of #f releases the guard. Only standalone callers
+;; without a registry may infer a door from adjacent buildings.
+(define (registry-door? nav)
+  (and (hash? nav) (hash-has-key? nav 'choke-door-tag)))
+
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
-                                       #:cam-xy [cam-xy #f])
+                                       #:cam-xy [cam-xy #f] #:nav-meta [nav-meta #f])
   (define frame (frame-perception-frame fp))
   (reset-w73-micro-tables-if-rollback! frame)
   (when (< frame stranded-cam-last-global-frame)
@@ -1339,8 +1344,10 @@
                  (fp-grid-ormap-within (frame-perception-ally-ground-grid fp) nx0 ny0 18.0 ; physics: 18.0t doorway Zealot/Adept prefilter
                                        (lambda (ae _d2) (memq (fp-entry-sym ae) '(zealot adept)))
                                        #:include-bldgs? #f)]
-                [door-xy (and has-plug-near?
-                              (resolve-natural-wall-door-xy fp #f nx0 ny0 SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y))])
+                [door-xy (if (registry-door? nav-meta)
+                             (hash-ref nav-meta 'choke-door-xy #f)
+                             (and has-plug-near?
+                                  (resolve-natural-wall-door-xy fp #f nx0 ny0 SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)))])
            (and door-xy
                 (let* ([dx0 (car door-xy)]
                        [dy0 (cdr door-xy)]
@@ -9827,8 +9834,10 @@
                                (lambda (ae _d2) (memq (fp-entry-sym ae) '(zealot adept)))
                                #:include-bldgs? #f)))
   (define eff-door-xy
-    (and (or (pair? choke-door-xy) protoss-door-candidate-near?)
-         (resolve-natural-wall-door-xy fp choke-door-xy eff-nat-x eff-nat-y eff-home-x eff-home-y)))
+    (if (registry-door? nav-meta)
+        choke-door-xy
+        (and (or (pair? choke-door-xy) protoss-door-candidate-near?)
+             (resolve-natural-wall-door-xy fp choke-door-xy eff-nat-x eff-nat-y eff-home-x eff-home-y))))
   (define nearby-enemy-block-bldg?
     (and (frame-perception? fp)
          (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) eff-nat-x eff-nat-y 52.0 ; physics: 52.0t natural/third expansion-block scan
@@ -9860,6 +9869,7 @@
             'base-y eff-home-y
             'natural-x eff-nat-x
             'natural-y eff-nat-y
+            'door-guard-tag choke-door-tag
             'door-pos eff-door-xy
             'wall-door-x (and eff-door-xy (car eff-door-xy))
             'wall-door-y (and eff-door-xy (cdr eff-door-xy))
@@ -9883,6 +9893,7 @@
       (for ([cu (in-list (frame-perception-ally-combat-units fp))] #:when (hash? cu))
         (define ctag (uh-tag cu))
         (when (and (> ctag 0)
+                   (or (not choke-door-tag) (equal? ctag choke-door-tag))
                    (memq (uh-sym cu) '(zealot adept))
                    (memv 18 (unit-order-ability-ids-micro cu))) ; physics: SC2 18 HOLD_POSITION
           (define-values (cux cuy) (uh-xy cu dx0 dy0))
@@ -9920,6 +9931,9 @@
          (define uu (and (exact-positive-integer? uid) (fp-ally-unit-by-tag fp uid)))
          (define osid (and uu (squad-registry? reg) (squad-registry-owner-of reg uid)))
          (when (and uu osid (not (hash-has-key? global-acted-tags uid)))
+           ;; Keep the assigned guard out of attack batches between move
+           ;; updates, including frames where the ledger suppresses a repeat.
+           (when (equal? uid choke-door-tag) (hash-set! global-acted-tags uid #t))
            (define-values (uux uuy) (uh-xy uu tx ty))
            (define on-vp?
              (and (fairplay-tactical-budget-camera-fixated? budget)

@@ -6842,9 +6842,20 @@
            (eq? (squad-record-state msq) 'commit)
            (not (point-in-own-territory? (squad-record-objective-x msq) (squad-record-objective-y msq)
                                          base-pts global-enemy-main-x global-enemy-main-y)))))
+  ;; A rush can reach production from outside a completed wall. Keep the
+  ;; verified door staffed until an attacker crosses toward the main.
+  (define guard-confirmed-door?
+    (and confirmed-door
+         (let ([inside (- (dist2d (car confirmed-door) (cdr confirmed-door)
+                                  (car home-xy) (cdr home-xy))
+                          2.5)]) ; physics: same breach margin as the on-screen door guard
+           (for/and ([he (in-list real-home-combat-enemies)])
+             (or (enemy-rec-flying? he)
+                 (> (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy))
+                            (car home-xy) (cdr home-xy)) inside))))))
   (define raw-door-xy
     (and (not skirmish-mode?)
-         (not last-stand-breach?)
+         (if confirmed-door guard-confirmed-door? (not last-stand-breach?))
          (not main-pushing-out-now?)
          (memq my-race '(Protoss protoss Zerg zerg))
          (or confirmed-door
