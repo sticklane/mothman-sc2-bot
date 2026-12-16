@@ -8,7 +8,8 @@
 
 ;; The lead Marine is at the enemy expansion. Two new Marines spawn
 ;; before the Bunker finishes, with less than a full convoy available.
-(define (sample threat)
+(define (sample threat #:bunker? [bunker? #t] #:lifted? [lifted? #f])
+  (define rax (if lifted? 'barracks-flying 'barracks))
   (define rt (make-live-bot-runtime #:race 'Terran #:bot-name 'Mothman-TC #:cheese-mode? #t #:cheese-profile 'tvz-proxy-2rax-bunker))
   (define workers (for/list ([i (in-range 17)])
                     (hash-set (record (+ 500 i) 'scv (if (>= i 15) 42.0 148.5)
@@ -31,15 +32,15 @@
             'ally-buildings
             (append (list (record 100 'command-center 142.5 33.5 1500)
                           (record 101 'supply-depot 136.0 47.0 400)
-                          (record 102 'barracks 63.5 97.5 1000 (progress 968 2008))
-                          (record 103 'barracks 63.5 102.5 1000 (progress 1288 2328)))
-                    (if (> f 2490) (list (record 104 'bunker 41.5 115.5 400 (progress 2490 3130))) '()))
+                          (record 102 rax 63.5 97.5 1000 (progress 968 2008))
+                          (record 103 rax 63.5 102.5 1000 (progress 1288 2328)))
+                    (if (and bunker? (> f 2490)) (list (record 104 'bunker 41.5 115.5 400 (progress 2490 3130))) '()))
             'ally-units (append workers raiders)
             'enemy-buildings
             (list (record 655 'hatchery 33.5 138.5 1500)
                   (record 656 'hatchery 31.5 113.5 1500 (progress 752 2352))
                   (record 657 'spawning-pool 39 132 1000))
-            'enemy-units (if (< f 2864) '()
+            'enemy-units (if (or (< f 2864) (eq? threat 'quiet)) '()
                              (for/list ([i (in-range 2)])
                                (record (+ 600 i) 'zergling (+ (case threat [(home) 142.0] [(route) 53.0] [else 31.0]) i)
                                        (case threat [(home) 36.0] [(route) 104.0] [else 110.5]) 35)))))
@@ -63,3 +64,17 @@
 
 (test-case "A blocked approach prevents a partial wave walking into Zerglings"
   (check-true (> (hash-ref (sample 'route) '(2864 . 201)) 60.0)))
+
+(test-case "Reinforcements wait at the proxy if the Bunker never starts"
+  (define orders (sample 'quiet #:bunker? #f))
+  (check-true (< 55.0 (hash-ref orders '(2796 . 201)) 80.0))
+  (for ([(key x) (in-hash orders)] #:when (memv (cdr key) '(201 202)))
+    (check-true (< 55.0 x 80.0) (format "unexpected order at ~a to x=~a" key x))))
+
+(test-case "Lifted Barracks cannot anchor an isolated Marine"
+  (check-true (> (hash-ref (sample 'expansion #:bunker? #f #:lifted? #t) '(2796 . 201)) 120.0)))
+
+(test-case "A home breach recalls reinforcements waiting by the Barracks"
+  (define orders (sample 'home #:bunker? #f))
+  (check-true (< 55.0 (hash-ref orders '(2796 . 201)) 80.0))
+  (check-true (> (hash-ref orders '(2864 . 201)) 120.0)))

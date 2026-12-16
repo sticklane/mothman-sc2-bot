@@ -8592,6 +8592,38 @@
                        (and (not (corridor-interdicted-3pt? cx cy sx sy radius))
                             (not (fp-active-enemy-combat-within? fp sx sy radius))
                             (cons sx sy)))))))
+       ;; A partial wave born at a proxy should not cross the map twice
+       ;; just because the next forward structure has not started. Use a
+       ;; tile occupied by the squad, clear of the producer's footprint.
+       (define proxy-stage
+         (or bunker-stage
+             (and (eq? sid 'reinforce-staging)
+                  (eq? posture 'cheese-commit)
+                  (not (or home-breach? skirmish-mode? main-cohort-retreat-now?
+                           (memq main-cur-order '(retreat regroup))))
+                  (fl< releasable-sup sq-wave-min-sup)
+                  (pair? base-pts)
+                  (pair? ents)
+                  (for/and ([e (in-list ents)])
+                    (and (not (fp-entry-air? e))
+                         (not (unit-staging-hold? e))
+                         (fl<= (dist2d cx cy (fp-entry-x e) (fp-entry-y e)) cohere-r)
+                         (fl> (min-dist-to-own-bases (fp-entry-x e) (fp-entry-y e)) 38.0) ; physics: outside home defense
+                         (not (fp-active-enemy-combat-within? fp (fp-entry-x e) (fp-entry-y e)
+                                                              OFFBASE-MUSTER-ENEMY-CLEAR-DIST))))
+                  (fp-grid-nearest
+                   (frame-perception-ally-all-grid fp) cx cy 18.0 ; physics: same local producer radius as proxy recall
+                   #:pred (lambda (e)
+                            (define b (fp-entry-unit e))
+                            (and (memq (fp-entry-sym e) '(barracks factory gateway warp-gate robotics-facility))
+                                 (not (fp-entry-air? e))
+                                 ;; Frame perception normalizes lifted production to its ground type.
+                                 (not (memq (hash-ref b 'type (hash-ref b 'unit-type #f))
+                                            '(barracks-flying factory-flying)))
+                                 (fl> (min-dist-to-own-bases (fp-entry-x e) (fp-entry-y e)) 38.0)
+                                 (fl>= (to-fl (hash-ref b 'build-progress 1.0) 1.0) 0.999)))) ; physics: completed producer
+                  (let ([e (argmin (lambda (u) (dist2d cx cy (fp-entry-x u) (fp-entry-y u))) ents)])
+                    (cons (fp-entry-x e) (fp-entry-y e))))))
        (define squad-obj
          (cond
            [raid-base raid-base]
@@ -8647,7 +8679,7 @@
                    hd-cohort-retreat-latched? main-cohort-retreat-now?)
                rear-muster-anchor]
               [(or post-retreat-rally-hold? offensive-rally-muster-hold?) stage-anchor]
-              [bunker-stage bunker-stage]
+              [proxy-stage proxy-stage]
               [main-offbase-under-fire?
                (if (and (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                         (not (memq main-cur-order '(retreat regroup)))
@@ -12606,7 +12638,7 @@
                     hd-cohort-retreat-latched? main-cohort-retreat-now?
                     offensive-rally-muster-hold?)
                 'regroup]
-               [bunker-stage 'stage]
+               [proxy-stage 'stage]
                [(and convoy-ready?
                      (not main-active-front?)
                      (not reinf-offbase-target-hot?) ; physics: regroup at forward muster before entering <=14t enemy weapon range
