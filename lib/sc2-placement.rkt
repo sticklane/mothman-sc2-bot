@@ -4357,6 +4357,20 @@
           (not res-blocked?)
           (not enemy-unit-blocked?))]))
 
+;; The chosen seal may put a Depot on the Barracks add-on footprint.
+;; Never reserve that space twice on a grid-verified wall.
+(define (depot-uses-barracks-pad? wall)
+  (and (hash? wall) (hash-ref wall 'grid-solved? #f)
+       (not (hash-ref wall 'addon-clear? #t))
+       (not (hash-ref wall 'seals-with-addon? #f))
+       (let ([rax (hash-ref wall 'barracks #f)])
+         (and (pair? rax)
+              (let ([pad (terran-addon-pad-aabb (car rax) (cdr rax))])
+                (for/or ([key '(depot-1 depot-2)])
+                  (define pt (hash-ref wall key #f))
+                  (and (pair? pt)
+                       (aabb-overlaps? (car pt) (cdr pt) 1.0 1.0 pad)))))))) ; physics: 2x2 Depot
+
 ;; Builds reserved AABBs for wall-in slots, doorway corridor, and ramp add-on pad.
 (define (make-wall-reserved-aabbs race
                                   #:terran-ramp-wall [terran-ramp-wall #f]
@@ -4378,7 +4392,8 @@
                    (and (not bypass-wall-depot1?)
                         (pt->aabb (hash-ref terran-ramp-wall 'barracks #f) 1.5 1.5 'wall-slot))
                    (pt->aabb (hash-ref terran-ramp-wall 'depot-2 #f) 1.0 1.0 'wall-slot)
-                   (pt->aabb (hash-ref terran-ramp-wall 'barracks-addon #f) 1.0 1.0 'terran-addon-pad)))]
+                   (and (not (depot-uses-barracks-pad? terran-ramp-wall))
+                        (pt->aabb (hash-ref terran-ramp-wall 'barracks-addon #f) 1.0 1.0 'terran-addon-pad))))]
     [(and (eq? race 'Protoss) (hash? protoss-matchup-wall))
      (filter values
              (list (and (not bypass-wall-pylon?)
@@ -6324,6 +6339,28 @@
                          (and (or d1? d2?) (occupied? 'barracks 'barracks)))
                      wall))))))
 
+;; Remove only the implicit future pad of the exact wall Barracks. Keep
+;; other pads, pending reservations and all physical footprints intact.
+(define (depot-wall-blockers wall buildings pads)
+  (define (addon-order? id)
+    (memq (sc2-canonical-order-ability id) '(build-reactor build-techlab)))
+  (or (and (pair? pads) (depot-uses-barracks-pad? wall)
+           (let ([rax (hash-ref wall 'barracks)])
+             (for/or ([b (in-list (filter-ally-structures-by-syms buildings '(barracks)))])
+               (and (eq? (hash-ref b 'type #f) 'barracks)
+                    (not (hash-ref b 'flying? #f))
+                    (not (hash-ref b 'is-flying #f))
+                    (equal? (hash-ref b 'x #f) (car rax))
+                    (equal? (hash-ref b 'y #f) (cdr rax))
+                    (not (hash-ref b 'has-addon? #f))
+                    (not (hash-ref b 'addon #f))
+                    (equal? (hash-ref b 'add-on-tag 0) 0)
+                    (not (addon-order? (hash-ref b 'order-ability-id #f)))
+                    (not (for/or ([o (in-list (hash-ref b 'orders '()))])
+                           (and (hash? o) (addon-order? (hash-ref o 'ability-id #f)))))
+                    (remove (terran-addon-pad-aabb (car rax) (cdr rax) (hash-ref b 'id 0)) pads)))))
+      pads))
+
 (define (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                   min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
@@ -6372,6 +6409,7 @@
   (define matrix-aabb (make-terran-matrix-exclusion-aabb mx0 my0 cd rd))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
   (define (first-valid cands [tgt-h main-h] [disallow '()] [req-terr? #t]
+                       #:pads [pads addon-aabbs]
                        #:min-gap [min-gap 0.0]
                        #:egress [egress '()]
                        #:egress-min-dist [egress-min-dist 3.0]
@@ -6379,7 +6417,7 @@
     (for/first ([pt (in-list cands)]
                 #:do [(define sx (snap-fn (car pt)))
                       (define sy (snap-fn (cdr pt)))]
-                #:when (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
+                #:when (simcity-site-valid? canon sx sy phys-aabbs pads res-aabbs exp-pads
                                             grids-ok? w h pref bref href tgt-h
                                             #:disallow-aabbs disallow
                                             #:excl-pts excl-pts
@@ -6390,7 +6428,7 @@
                                             #:min-bldg-gap min-gap
                                             #:require-terrain? req-terr?
                                             #:phys-grid phys-grid
-                                            #:addon-grid addon-grid
+                                            #:addon-grid (and (eq? pads addon-aabbs) addon-grid)
                                             #:res-grid res-grid))
       (cons sx sy)))
   (define picked
@@ -6577,17 +6615,17 @@
                               (if (pair? nd2) (list nd2) '()))])
                 (or (first-valid nat-wall-cands nat-h (list matrix-aabb))
                     (first-valid nat-wall-cands #f (list matrix-aabb) grids-ok?)))))
-       ;; Reserve the ramp seal before speculative production space. Actual
-       ;; structures, add-on pads and pending build orders still block a site.
+       ;; Keep the planned seal ahead of speculative production space.
        (define ramp-exclusions
          (if (and (hash? ramp-wall) (hash-ref ramp-wall 'grid-solved? #f))
              '()
              (list matrix-aabb)))
+       (define ramp-pads (depot-wall-blockers ramp-wall ally-bldgs addon-aabbs))
        (or (and (not (memq placement-dir '(natural-wall in-main-safe)))
-                (first-valid wall-depots main-h ramp-exclusions))
+                (first-valid wall-depots main-h ramp-exclusions #:pads ramp-pads))
            (pick-tvz-natural-wall-depot)
            (and (not (eq? placement-dir 'in-main-safe))
-                (first-valid wall-depots main-h ramp-exclusions))
+                (first-valid wall-depots main-h ramp-exclusions #:pads ramp-pads))
            (let ()
              (define existing-depots (filter-ally-structures-by-syms ally-bldgs '(supply-depot)))
              (define base-ang (atan away-uy away-ux))

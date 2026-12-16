@@ -198,6 +198,50 @@
                 (and (hash-ref tw 'addon-clear? #f)
                      (hash-ref tw 'addon-safe-inside? #f)))))
 
+;; Replay the opening through placement, including the lowered first Depot.
+;; This ramp needs the second Depot to overlap the optional future pad.
+(let ()
+  (define-values (mg bx by _nx _ny) (make-diag-ramp-map 1 -1))
+  (define nx 70.5)
+  (define ny 50.5)
+  (define wall (solve-terran-ramp-wall bx by nx ny #:map-grids mg))
+  (define (node id type pt)
+    (hash 'id id 'type type 'x (car pt) 'y (cdr pt) 'build-progress 1.0))
+  (define (place sym buildings [reserved '()])
+    (define-values (x y)
+      (solve-pro-simcity-layout-placement
+       sym 'Terran bx by nx ny #:enemy-x 115.5 #:enemy-y 5.5 #:enemy-race 'Zerg
+       #:map-grids mg #:ally-bldgs buildings #:reserved-sites reserved))
+    (cons x y))
+  (define home (list (node 1 'command-center (cons bx by))))
+  (define first (place 'supply-depot home))
+  (define start (cons (node 2 'supply-depot-lowered first) home))
+  (define rax (place 'barracks start))
+  (define bare (node 3 'barracks rax))
+  (define pad (hash-ref wall 'barracks-addon))
+  (define seal (hash-ref wall 'depot-2))
+  (define (finish b [extras '()] [reservations '()])
+    (place 'supply-depot (cons b (append extras start)) reservations))
+  (check-equal "ramp-first-depot" first (hash-ref wall 'depot-1))
+  (check-equal "ramp-first-barracks" rax (hash-ref wall 'barracks))
+  (check-true "ramp-no-add-on-space" (not (hash-ref wall 'addon-clear?)))
+  (check-equal "ramp-reserve-three-buildings-only"
+               (length (make-wall-reserved-aabbs 'Terran #:terran-ramp-wall wall)) 3)
+  (check-equal "ramp-depot-finishes-seal" (finish bare) seal)
+  (check-equal "ramp-marine-training-permits-seal" (finish (hash-set bare 'order-ability-id 560)) seal)
+  (check-true "ramp-reactor-order-protected"
+              (not (equal? (finish (hash-set bare 'order-ability-id 422)) seal)))
+  (check-true "ramp-queued-techlab-protected"
+              (not (equal? (finish (hash-set bare 'orders (list (hash 'ability-id 3682)))) seal)))
+  (check-true "ramp-attached-add-on-protected"
+              (not (equal? (finish (hash-set bare 'add-on-tag 9)) seal)))
+  (check-true "ramp-orphan-reactor-protected"
+              (not (equal? (finish bare (list (node 9 'reactor pad))) seal)))
+  (check-true "ramp-pending-build-protected"
+              (not (equal? (finish bare '() (list (node 10 'supply-depot seal))) seal)))
+  (check-true "ramp-explicit-pad-protected"
+              (not (equal? (finish bare '() (list (terran-addon-pad-aabb (car rax) (cdr rax) 3 900))) seal))))
+
 ;; =============================================================================
 ;; 2. Terran TvZ Natural Choke Wall (`solve-terran-natural-wall`)
 ;; =============================================================================
