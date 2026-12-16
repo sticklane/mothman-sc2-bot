@@ -12753,10 +12753,11 @@
                                         (memq (fast-canonical-structure-sym (unit-type-sym b))
                                               '(barracks factory starport gateway robotics-facility stargate
                                                 hatchery lair hive))
-                                        ;; Leave forward spawns at the Barracks for local squad orders.
-                                        (not (and (eq? (unit-type-sym b) 'barracks)
-                                                  (cheese-mode-active? rt)
+                                        ;; Let squads collect units at the playbook's forward producers.
+                                        (not (and (cheese-mode-active? rt)
                                                   (memq (rt-cheese-phase rt) '(build commit))
+                                                  (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                                        (cheese-build-spec-proxy-buildings (rt-cheese-active-spec rt)))
                                                   (ally-forward-or-proxy-structure?
                                                    b (cons base-x base-y) (cons nat-x nat-y) #f)))
                                         (let ([prev (hash-ref prod-rally-ht bid #f)])

@@ -6319,6 +6319,20 @@
                (flmax CONVOY-MIN-SUPPLY
                       (fl- 196.0 (fl- (exact->inexact sup-used-0) rsup)))) ; physics: supply-cap ceiling guard near 200/200
         CONVOY-MIN-SUPPLY))
+  ;; The proxy wave can already be beside its escort while the rest of
+  ;; the staging squad is at home. Count only arrivals at the vanguard.
+  (define cheese-wave-floor 4.0) ; pro-data: early cheese release size, one Immortal or two Stalkers
+  (define (forward-wave-arrived? arrived supply)
+    (and (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
+         (fl>= supply cheese-wave-floor)
+         (pair? base-pts)
+         (fl> (min-dist-to-own-bases mvx0 mvy0) 38.0) ; physics: outside home defense
+         (not (fp-active-enemy-combat-within? fp mvx0 mvy0 OFFBASE-MUSTER-ENEMY-CLEAR-DIST))
+         (for/and ([e (in-list arrived)])
+           (and (fl<= (dist2d (fp-entry-x e) (fp-entry-y e) mvx0 mvy0)
+                      CONVOY-ACTIVE-COMMIT-MERGE-DIST)
+                (not (fp-active-enemy-combat-within? fp (fp-entry-x e) (fp-entry-y e)
+                                                     OFFBASE-MUSTER-ENEMY-CLEAR-DIST))))))
   (define reinf-wave-floor-0
     (if (pair? main-entries0)
         (long-dist-wave-batch-floor rcx0 rcy0 mcx0 mcy0 rsup0)
@@ -6546,7 +6560,8 @@
        (for/fold ([as 0.0]) ([ee (in-list arrived-16)])
          (fl+ as (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
      (when (and (pair? arrived-16)
-                (or (and (= (length arrived-16) (length reinf-entries0))
+                (or (forward-wave-arrived? arrived-16 arrived-sup)
+                    (and (= (length arrived-16) (length reinf-entries0))
                          (fl>= rsup0 reinf-wave-floor-0)
                          (or (not offbase-main-under-fire-14t?)
                              (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0))))) ; physics: <=12t tight cohesive wave arrival
@@ -6597,7 +6612,8 @@
          (fl+ as (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
      (when (and (pair? arrived-ne)
                 (or (= (length arrived-ne) (length reinf-entries0))
-                    (fl>= arrived-sup-ne CONVOY-MIN-SUPPLY)))
+                    (fl>= arrived-sup-ne CONVOY-MIN-SUPPLY)
+                    (forward-wave-arrived? arrived-ne arrived-sup-ne)))
        (for ([ee (in-list arrived-ne)])
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [else (void)])
@@ -8523,7 +8539,7 @@
        (define sq-wave-min-sup
          (cond
            [(not (eq? sid 'reinforce-staging)) CONVOY-MIN-SUPPLY]
-           [(eq? posture 'cheese-commit) 4.0] ; pro-data: 4.0-supply early cheese reinforcement wave batch
+           [(eq? posture 'cheese-commit) cheese-wave-floor]
            [else (long-dist-wave-batch-floor cx cy mx my releasable-sup)]))
        (define main-cohort-retreat-now?
          (or main-cohort-retreat-latched?
