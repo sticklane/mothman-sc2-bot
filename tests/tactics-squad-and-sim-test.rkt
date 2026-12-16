@@ -120,6 +120,20 @@
   (check-true (< mean-ms max-rollout-ms)
               (format "expected < ~a ms per rollout, got ~a ms" max-rollout-ms mean-ms)))
 
+;; A large unseen army can veto a push without a visible enemy screen.
+(test-case "An unseen army vetoes a push without granting screen parity"
+  (define scouts (list (mk-unit 701 'stalker 46.0 48.0)))
+  (define (approach away?)
+    (simulate-squad-engagement scouts '() #:off-base-push? away?
+                               #:fog-upper-reserve-val 1200.0))
+  (define fog (approach #t))
+  (check-equal? (sim-verdict-recommended-action fog) 'standoff)
+  (check-equal? (sim-verdict-screen-parity fog) 0.0)
+  (check-true (< (sim-verdict-cvar-net-delta fog) 0.0))
+  (check-equal? (sim-verdict-cvar-trade-ratio fog) (sim-verdict-trade-ratio fog))
+  (check-equal? (sim-verdict-cvar-survive-frac fog) (sim-verdict-trade-ratio fog))
+  (check-equal? (sim-verdict-recommended-action (approach #f)) 'commit))
+
 (test-case "Closing-time attrition & Siege Tank standoff without unit-name lists"
   ;; 7 Roaches at x=48 facing 4 Sieged Tanks + 6 Marines at x=64 (16 tiles away, outside 15.0t danger ring -> 'standoff)
   (define roaches-standoff

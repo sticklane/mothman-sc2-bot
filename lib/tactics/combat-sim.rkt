@@ -2208,7 +2208,8 @@
              (sim-verdict 0.0 0.0 p80-empty-ratio 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'standoff 0)
              (fl- a-val-only precheck-p80-val)
              (clamp-fl p80-empty-ratio 0.0 1.0)
-             p80-empty-ratio)
+             p80-empty-ratio
+             0.0) ; No visible enemy screen to break through.
             (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0))]
        [(null? a-buckets)
         (sim-verdict -300.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
