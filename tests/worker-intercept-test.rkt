@@ -208,3 +208,57 @@
     (check-true (>= (hash-count engaged) 15))
     (check-equal? recalled engaged "Recall the actual pull, leaving any builder alone")
     (check-true reengaged?)))
+
+;; A wounded Probe leaves a pack just as the first defender arrives.
+;; Follow the issued commands through the transition on both spawn sides.
+(for* ([race '(Terran Protoss Zerg)] [side '(-1 1)])
+  (test-case (format "~a worker rush stays on the group after reinforcement, side ~a" race side)
+    (define rt (make-live-bot-runtime #:race race))
+    (define-values (worker hall guard hp)
+      (case race
+        [(Zerg) (values 'drone 'hatchery 'zergling 40)]
+        [(Terran) (values 'scv 'command-center 'marine 45)]
+        [(Protoss) (values 'probe 'nexus 'zealot 40)]))
+    (define (x dx) (+ 141.0 (* dx side)))
+    (define (point id type dx dy health)
+      (hash 'id id 'type type 'x (x dx) 'y (+ 137.0 dy) 'hp health 'max-hp health))
+    (define miners
+      (for/list ([i (in-range 16)])
+        (hash-set (point (+ 100 i) worker 4.0 (- (* i 0.28) 2.0) hp)
+                  'order-ability-id 23)))
+    (define patches
+      (for/list ([i (in-range 8)])
+        (hash-set* (point (+ 8000 i) 'mineral-field -6.0 (- i 3.5) 900)
+                   'minerals 1500 'mineral-contents 1500)))
+    (define workers-ordered? #f)
+    (define guard-ordered? #f)
+    (for ([f (in-range 400 548 4)])
+      (define joined? (>= f 444))
+      (define attackers
+        (for/list ([i (in-range 15)])
+          (point (+ i 300) 'probe (if (and (<= 444 f 516) (zero? i)) 10.3 5.0)
+                 (- (* 0.25 i) 2.0) (if (zero? i) 5 40))))
+      (define obs
+        (hash 'frame f 'race race 'actual-race race 'opponent-requested-race 'Protoss
+              'army-supply (if joined? 2 0) 'worker-supply 16 'ideal-mineral-harvesters 16
+              'supply-used 16 'supply-cap 23 'supply-left 7 'minerals 100 'gas 0
+              'base-x 141.0 'base-y 137.0 'enemy-x (x 65.0) 'enemy-y 40.0
+              'natural-x (x 26.0) 'natural-y 141.0 'map-width 260 'map-height 196
+              'mineral-patches patches
+              'ally-buildings (list (hash-set (point 200 hall 0.0 0.0 1500) 'build-progress 1.0))
+              'ally-units (if joined? (cons (point 400 guard 3.0 3.0 40) miners) miners)
+              'enemy-units attackers))
+      (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+      (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
+      (for ([c (in-list cmds)] #:when joined?)
+        (define tags (fairplay-unit-cmd-unit-tags c))
+        (define miners? (ormap (lambda (t) (<= 100 t 115)) tags))
+        (when (member 400 tags)
+          (check-false miners?)
+          (set! guard-ordered? #t))
+        (when (and miners? (= 23 (fairplay-unit-cmd-ability-id c)))
+          (check-equal? (fairplay-unit-cmd-target-unit-tag c) 0)
+          (check-= (fairplay-unit-cmd-target-x c) (x 5.0) 1.5)
+          (when (< f 520) (set! workers-ordered? #t)))))
+    (check-true workers-ordered?)
+    (check-true guard-ordered?)))

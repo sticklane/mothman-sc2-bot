@@ -40,6 +40,7 @@
                   plan-own-wall-integrity-defense
                   plan-counter-expansion-and-gas-blocks)
          "worker-intercept.rkt"
+         (only-in "mineral-line-defense.rkt" worker-rush-contact)
          "retreat-route.rkt"
          "order-ledger.rkt"
          "concave-positioning.rkt")
@@ -4841,11 +4842,51 @@
         (define sorted-crit (sort raw-crit fl< #:key w-ehp))
         (define crit-ws (take sorted-crit (min max-crit (length sorted-crit))))
         (define healthy-ws (append raw-healthy (drop sorted-crit (min max-crit (length sorted-crit)))))
-        (define merge-non-ws? (and (pair? non-ws) (< (length non-ws) 4) (andmap unit-can-hit-ground? non-ws))) ; pro-data: <4 FP8 merge
+        ;; The first Marine, Zealot or Zergling can join while a worker
+        ;; pack still surrounds the base. Keep the miners on the occupied
+        ;; point and let the combat units choose their own target.
+        (define pack
+          (and (eq? sid 'home-defense)
+               (pair? healthy-ws) (pair? (cdr healthy-ws))
+               (>= (length gnd-es) 3) ; physics: worker group, not a scout pair
+               (andmap fp-entry-true-worker? gnd-es)
+               (fp-grid-ormap-within
+                (frame-perception-ally-ground-grid fp) thx thy SC2-BASE-RESOURCE-RADIUS
+                (lambda (e _)
+                  (and (fp-entry-combat? e)
+                       (not (fp-entry-true-worker? e))
+                       (not (fp-entry-hallucination? e))
+                       (sc2-unit-can-attack-ground? (fp-entry-sym e))))
+                #:include-bldgs? #f)
+               (worker-rush-contact
+                fp (for/list ([e (in-list gnd-es)]
+                              #:when (and (not (fp-entry-hallucination? e))
+                                          (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                                          (fl<= (dist2d thx thy (fp-entry-x e) (fp-entry-y e))
+                                                SC2-BASE-RESOURCE-RADIUS)))
+                     (fp-entry-unit e)))))
+        ;; Keep directed focus on approach. Switch only when the pull
+        ;; has actually reached the group.
+        (define contact
+          (and pack
+               (for/or ([u (in-list healthy-ws)])
+                 (define-values (ux uy) (uh-xy u thx thy))
+                 (fl<= (dist2d ux uy (hash-ref pack 'x) (hash-ref pack 'y))
+                       2.25)) ; physics: same three worker diameters as worker-rush-contact
+               pack))
+        (define merge-non-ws? (and (not contact) (pair? non-ws) (< (length non-ws) 4)
+                                   (andmap unit-can-hit-ground? non-ws)))
         (define atk-cohort (if merge-non-ws? (append healthy-ws non-ws) healthy-ws))
         (when (and (> (rem-fn) 0) (pair? atk-cohort))
-          (define focus-ee (and (pair? gnd-es) (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es thx thy thz)))
+          (define focus-ee
+            (and (not contact) (pair? gnd-es)
+                 (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es thx thy thz)))
           (cond
+            [contact
+             (hash-remove! SQUAD-WORKER-RUSH-STICKY-TABLE sq)
+             (hash-remove! SQUAD-WORKER-RUSH-POCKET-TABLE sq)
+             (try-emit-point! 'batch-attack-pos 'attack (map uh-tag healthy-ws)
+                              (hash-ref contact 'x) (hash-ref contact 'y))]
             [focus-ee
              (hash-remove! SQUAD-WORKER-RUSH-POCKET-TABLE sq)
              ;; A direct order on a fast raider can drag the entire pull past

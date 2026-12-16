@@ -48,6 +48,7 @@
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
          rotating-defender?
+         worker-rush-contact
          step-cohesive-worker-rush-surround!
          step-mineral-line-defense!)
 
