@@ -4230,12 +4230,23 @@
        (if (eq? sid 'home-defense) (fp-own-structure-points fp) '()))
      (define th-18t-leash-off?
        (and (eq? sid 'home-defense) (pair? own-bldg-pts-off) (fp-threatened-townhall-18t-leash? fp)))
+     (define queens-off?
+       (and fp (for/or ([t (in-list tags)])
+                 (define u (fp-ally-unit-by-tag fp t))
+                 (and u (eq? (uh-sym u) 'queen)))))
      (define queen-spore-off
-       (and (eq? sid 'home-defense)
-            (for/or ([t (in-list tags)])
-              (define u0 (and fp (fp-ally-unit-by-tag fp t)))
-              (and u0 (eq? (uh-sym u0) 'queen)))
+       (and (eq? sid 'home-defense) queens-off?
             (fp-queen-spore-tether-info fp own-bldg-pts-off home-x home-y)))
+     (define queen-recall-off
+       (and queens-off? (not urgent-retreat-off?) (not cohort-retreat-off?)
+            (positive? (fp-enemy-count fp 'reaper))
+            (for/and ([t (in-list (or all-squad-tags tags))])
+              (define u (fp-ally-unit-by-tag fp t))
+              (and u (memq (uh-sym u) '(queen zergling baneling ultralisk broodling))))
+            (let ([x (squad-view-centroid-x sv)] [y (squad-view-centroid-y sv)])
+              (queen-reaper-recall-point
+               sid x y (cliff-reaper-th-hubs fp x y)
+               (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 28.0))))) ; physics: on-screen local contact radius
      ;; Keep the same leash on and off camera. A worker-only group can
      ;; defend the expansion even while the camera is at the other base.
      (define worker-contact
@@ -4257,6 +4268,7 @@
                  [dh (flmax 1.0 (flsqrt (fl+ (fl* dxh dxh) (fl* dyh dyh))))])
             (values (clamp-playable (fl+ home-x (fl* 8.4 (fl/ dxh dh))))
                     (clamp-playable (fl+ home-y (fl* 8.4 (fl/ dyh dh))))))]
+         [queen-recall-off (values (car queen-recall-off) (cdr queen-recall-off))]
          [queen-spore-off
           (clamp-target-to-structure-pts raw-tx raw-ty (car queen-spore-off) 6.8)] ; physics: 6.8t + <=2.12t grid snap <= 9.5t Spore zone
          [th-18t-leash-off?
@@ -4347,6 +4359,7 @@
                                                    (squad-record-objective-y sq))))))))
      (define force-pure-move?
        (or all-unarmed-or-pure-caster?
+           queen-recall-off
            approaching-miners?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
@@ -4572,6 +4585,32 @@
        (define mcy (if (> wcnt 0) (fl/ wsy (exact->inexact wcnt)) by))
        (cons (vector bx by bz mcx mcy) acc)])))
 
+(define (defending-near-hall? sid scx scy th-hubs)
+  (and (pair? th-hubs)
+       (or (eq? sid 'home-defense)
+           (for/or ([h (in-list th-hubs)])
+             (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 38.0))))) ; physics: <=38.0t home/natural defense zone
+
+;; A single visible Reaper can draw the Queens off creep while the rest
+;; of the raid is in fog. Use the same perimeter on and off camera. Keep
+;; covering either base if any target is within range of its defenders.
+(define (queen-reaper-recall-point sid scx scy th-hubs enemies)
+  (and (pair? enemies)
+       (memq sid '(home-defense main-army reinforce-staging))
+       (defending-near-hall? sid scx scy th-hubs)
+       (let ([reach (+ 13.5 ; physics: same base perimeter as the melee screen
+                       (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
+                       (unit-collision-radius 'queen) (unit-collision-radius 'reaper))])
+         (for/and ([ee (in-list enemies)])
+           (define x (fp-entry-x ee))
+           (define y (fp-entry-y ee))
+           (and (eq? (fp-entry-sym ee) 'reaper)
+                (for/and ([h (in-list th-hubs)])
+                  (and (> (dist2d x y (vector-ref h 0) (vector-ref h 1)) reach)
+                       (> (dist2d x y (vector-ref h 3) (vector-ref h 4)) reach))))))
+       (let ([h (argmin (lambda (h) (dist2d scx scy (vector-ref h 0) (vector-ref h 1))) th-hubs)])
+         (cons (vector-ref h 0) (vector-ref h 1)))))
+
 (define (resolve-cliff-reaper-melee-guard fp sid scx scy vis-units real-enemy-entries)
   (define nu (length vis-units))
   (define any-fly-c? (for/or ([u (in-list vis-units)]) (uh-flying? u)))
@@ -4606,11 +4645,7 @@
   (define rzs (filter real? (map (lambda (re) (hash-ref (fp-entry-unit re) 'z #f)) reapers)))
   (define rz-mean (and (pair? rzs) (fl/ (for/fold ([s 0.0]) ([z (in-list rzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length rzs)))))
   (define lone-offset? (and (= rcnt 1) (= (length combat-es) 1) mz rz-mean (fl>= (flabs (fl- rz-mean mz)) 0.45))) ; physics: check any lone height offset against the base before pursuit
-  (define defending-home-nat?
-    (and (pair? th-hubs)
-         (or (eq? sid 'home-defense)
-             (for/or ([h (in-list th-hubs)])
-               (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 38.0))))) ; physics: <=38.0t home/natural defense zone
+  (define defending-home-nat? (defending-near-hall? sid scx scy th-hubs))
   (define reaper-dom?
     (and (>= mcnt 1) (not any-fly-c?) (> rcnt 0) defending-home-nat?
          (fl>= (fl/ (exact->inexact mcnt) (exact->inexact non-q-nu)) 0.55) ; pro-data: >=0.55 melee squad share
@@ -4618,26 +4653,11 @@
              (and (>= g-rcnt 2) (fl>= g-rval (fl* 0.60 (flmax 1.0 g-eval)))
                   (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val))))
              lone-offset?)))
-  ;; Once the enemy leaves, home defenders can transfer to the main army
-  ;; and resume chasing. Queens can cover the perimeter from weapon range.
-  ;; Recall them with the melee screen if the whole pack has left that range.
-  (define recall-queens?
-    (and defending-home-nat? (memq sid '(home-defense main-army reinforce-staging))
-         (positive? qcnt) (= nu (+ qcnt mcnt))
-         (> rcnt qcnt) (= rcnt (length real-enemy-entries))
-         (let ([reach (+ 13.5 ; physics: same base perimeter as the melee screen
-                         (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
-                         (unit-collision-radius 'queen) (unit-collision-radius 'reaper))])
-           (for/and ([re (in-list reapers)])
-             (define x (fp-entry-x re))
-             (define y (fp-entry-y re))
-             (for/and ([h (in-list th-hubs)])
-               (and (> (dist2d x y (vector-ref h 0) (vector-ref h 1)) reach)
-                    (> (dist2d x y (vector-ref h 3) (vector-ref h 4)) reach)))))))
+  (define recall
+    (and (positive? qcnt) (= nu (+ qcnt mcnt))
+         (queen-reaper-recall-point sid scx scy th-hubs real-enemy-entries)))
   (cond
-    [recall-queens?
-     (define h (argmin (lambda (h) (dist2d scx scy (vector-ref h 0) (vector-ref h 1))) th-hubs))
-     (values '() (cons (vector-ref h 0) (vector-ref h 1)) #f)]
+    [recall (values '() recall #f)]
     [(not reaper-dom?)
      (values real-enemy-entries #f #f)]
     [else
