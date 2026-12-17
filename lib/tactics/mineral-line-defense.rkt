@@ -2429,7 +2429,7 @@
             ;; Only the workers without a matching move need a new route.
             ;; Keep the entire hazard penalty regardless of the group size.
             (define committed (if continuing (hash-ref continuing (cons ox oy) 0) 0))
-            (+ hazard (/ (* (dist2d thx thy ox oy) (- group-size committed)) group-size)))
+            (+ hazard (/ (* (dist2d sx sy ox oy) (- group-size committed)) group-size)))
           (define best-th (argmin score safe-adj-ths))
           (cons (safe-fl (hash-ref best-th 'x base-x) base-x)
                 (safe-fl (hash-ref best-th 'y base-y) base-y))]
@@ -2685,15 +2685,27 @@
                    (when (and retry? (zero? w-ab) (not in-danger-zone?)
                               (raid-point-has-enemy? wx wy danger-radius))
                      (set! stopped-ws (cons w stopped-ws)))
-                   (when (and retry? (zero? w-ab) (not due-cmd?)
+                   ;; A confirmed move can stop in transit, or lead to a
+                   ;; newly occupied hall long after leaving the source.
+                   ;; Resume only towards a clear, working mineral line.
+                   (when (and retry? (not due-cmd?)
                               (>= eff-cf 0) (>= (vector-length wv) 4)
                               (real? (vector-ref wv 2)) (real? (vector-ref wv 3))
-                              (not (hash-has-key? patches-by-hall (cons (vector-ref wv 2) (vector-ref wv 3))))
                               (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                               (not (set-member? safe-arrivals wid))
-                              (not (raid-point-has-enemy? wx wy danger-radius))
-                              (<= (dist2d wx wy (vector-ref wv 2) (vector-ref wv 3)) 4.0)) ; physics: confirmed arrival
-                     (set! sheltered (cons w sheltered)))
+                              (not (raid-point-has-enemy? wx wy danger-radius)))
+                     (define tx (vector-ref wv 2))
+                     (define ty (vector-ref wv 3))
+                     (define hall (cons tx ty))
+                     (define nearby? (<= (dist2d wx wy tx ty) 4.0)) ; physics: arrival radius
+                     (when (if (hash-has-key? patches-by-hall hall)
+                               (and (not in-danger-zone?)
+                                    (or (and (zero? w-ab) (not nearby?))
+                                        (and active
+                                             (or (not (member hall (force clear-halls)))
+                                                 (route-exposed? wx wy tx ty)))))
+                               (and (zero? w-ab) nearby?))
+                       (set! sheltered (cons w sheltered))))
                    (when due-cmd?
                      (define patch (and (>= eff-cf 0) (force walk-patch)))
                      (define (toward-patch?)

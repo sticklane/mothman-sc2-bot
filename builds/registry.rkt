@@ -69,6 +69,7 @@
          lookup-cheese-build-spec
          select-cheese-build-spec
          cheese-transport-timing?
+         cheese-combat-morph-timing?
          cheese-muster-producer
          cheese-followup-plan)
 
@@ -351,6 +352,15 @@
   (and (eq? (cheese-build-spec-proxy-kind spec) 'none)
        (memq (hash-ref (cheese-build-spec-hit-trigger spec) 'key-unit-req #f)
              '(warp-prism medivac overlord-transport))
+       #t))
+
+;; The opening needs its fighting units intact until the required morph
+;; finishes. An optional follow-up morph does not delay a normal attack.
+(define (cheese-combat-morph-timing? spec)
+  (and (cheese-build-spec? spec)
+       (eq? (cheese-build-spec-proxy-kind spec) 'none)
+       (memq (hash-ref (cheese-build-spec-hit-trigger spec) 'key-unit-req #f)
+             '(baneling ravager))
        #t))
 
 (define (cheese-muster-producer spec)

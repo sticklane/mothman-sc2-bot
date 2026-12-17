@@ -272,7 +272,9 @@
   (values (if (and decision (crossing-wait? decision)) '() candidates) decision))
 
 (define (worker-defense-candidates fp units buildings hostile? cannon-zone? patches engaged?)
-  (define us (filter hostile? units))
+  ;; Effects in the mineral line still matter for dodging. They cannot
+  ;; take a hit or justify pulling extra miners into a chase.
+  (define us (filter (lambda (u) (and (sc2-enemy-unit-targetable? u) (hostile? u))) units))
   (define bs (filter hostile? buildings))
   (define halls (frame-perception-ally-ths fp))
   (cond

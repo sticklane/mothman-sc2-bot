@@ -5496,7 +5496,14 @@
        [(fl> (dist2d wcx wcy thx thy) 22.0) rem-units] ; physics: <=22.0t owned TownHall worker-defense perimeter
        [else
         (define (w-ehp u) (fp-unit-total-hp u 40.0)) ; physics: default worker HP
-        (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) local-enemies))
+        ;; The squad has its own enemy view, including effects omitted
+        ;; from the pull. Exclude them before grouping and sticky focus.
+        (define gnd-es
+          (filter (lambda (ee)
+                    (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee))
+                         (not (fp-entry-hallucination? ee))
+                         (sc2-enemy-unit-targetable? (fp-entry-sym ee))))
+                  local-enemies))
         (define pure-wr-drone-surround?
           (and (pair? gnd-es)
                (andmap (lambda (u) (eq? (uh-sym u) 'drone)) pulled-ws)

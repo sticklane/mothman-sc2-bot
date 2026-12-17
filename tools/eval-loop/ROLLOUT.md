@@ -12,6 +12,21 @@ At the first 48 valid external pairs, compare both versions once. Count an impro
 
 Each completed trial batch and each release check refreshes runtime/release/decision.json. The dashboard also compares scheduled gas structures with observed starts and collection in regular games, including wins. All 12 entries need at least ten verified external games started after their respective uploads. The latest listing must be complete and at most 30 minutes old. A timestamp establishes activity only. An upload change, insufficient evidence or a broken read holds promotion.
 
+## Checking step latency
+
+The release worker sets PLT_CS_COMPILE_LIMIT=1000000 before compilation. Racket CS can otherwise interpret parts of the largest modules. To reproduce the check, use a fresh bytecode directory so an older build cannot supply the modules.
+
+```sh
+(
+    set -eu
+    cache=$(mktemp -d)
+    trap 'rm -rf -- "$cache"' EXIT
+    export PLTCOMPILEDROOTS="$cache:" PLT_CS_COMPILE_LIMIT=1000000
+    raco make -j 3 tests/w36-runtime-perf-and-creep-test.rkt
+    raco test --direct tests/w36-runtime-perf-and-creep-test.rkt
+)
+```
+
 ## What moves
 
 The release worker tests the frozen revision and attaches hashes and evidence in ladder/challenger.json. Only v2 changes on this push. Verification reads back all 12 checksums and active flags. After another exposure check, a negative external Elo change on any v2 entry keeps v1 unchanged. Otherwise the worker dispatches v1 with the same verified archives and checks all 12 again. A negative check ends that trial. Interrupted v1 dispatches require reconciliation against the recorded job to avoid a second upload.

@@ -61,6 +61,7 @@
                   cheese-build-spec-proxy-buildings
                   cheese-build-spec-hit-trigger
                   cheese-transport-timing?
+                  cheese-combat-morph-timing?
                   cheese-muster-producer
                   cheese-build-spec-pull-workers-at-hit
                   cheese-build-spec-fallback-macro-sec
@@ -657,7 +658,7 @@
              ;; Failsafe: never stall forever if research structure was sniped past hit-time + 50s
              (fl>= elapsed-sec (fl+ min-sec 50.0))))) ; pro-data: +50.0s sniped-research failsafe runway
   (cond
-    [(cheese-muster-producer cspec)
+    [(or (cheese-muster-producer cspec) (cheese-combat-morph-timing? cspec))
      (and base-hit? (opening-force-assembled? fp key-unit min-sup))]
     [base-hit? #t]
     [else
@@ -14687,7 +14688,8 @@
       [winning-endgame-sweep-active? 'counter-timing]
       [(and (cheese-mode-active? rt) (rt-cheese-committed? rt) (not cheese-followup-active?)) 'cheese-commit]
       [(and (cheese-mode-active? rt) (eq? (rt-cheese-phase rt) 'build)
-            (or muster-producer (cheese-transport-timing? vc-spec-step)))
+            (or muster-producer (cheese-combat-morph-timing? vc-spec-step)
+                (cheese-transport-timing? vc-spec-step)))
        'cheese-build]
       [(and (not cheese-followup-active?)
             (not vc-physical-home-breach-step?)

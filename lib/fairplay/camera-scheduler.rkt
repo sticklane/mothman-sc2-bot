@@ -451,7 +451,12 @@
   (define overdue-regs (make-hasheq))
   (define producer-sync-regs (make-hasheq))
   (define combat-glance-regs (make-hasheq))
-  (define wait-ht (camera-scheduler-offscreen-wait-since-ht sched))
+  ;; Rebuild this small table to keep repeated waits and cancellations from
+  ;; making the cleanup scan traverse slots deleted over the entire game.
+  (define wait-ht (make-hasheq))
+  (for ([(k v) (in-hash (camera-scheduler-offscreen-wait-since-ht sched))])
+    (hash-set! wait-ht k v))
+  (set-camera-scheduler-offscreen-wait-since-ht! sched wait-ht)
   (define visited-ht (camera-scheduler-base-last-visited-ht sched))
   (define seen-offscreen (make-hasheq))
   (define cx0 (camera-scheduler-cam-x sched))

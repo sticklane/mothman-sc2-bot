@@ -494,6 +494,51 @@
      ;; One remaining move cannot keep eleven workers on a longer route.
      (exercise (range 101 112) 'cannon #t)
      (exercise (range 100 112) 'cannon #t))
+   (test-case "An evacuation interrupted between bases can finish or take a safer route"
+     (define (exercise order hazard)
+       (define moved #f)
+       (define later '())
+       (define frame 0)
+       (define (observe rt f obs)
+         (set! frame f)
+         (define travelling? (and moved (>= (- frame moved) 128)))
+         (hash-set* obs
+                    'enemy-units
+                    (if (and travelling? (eq? hazard 'occupied))
+                        (cons (hash 'id 451 'type 'stalker 'x 90.0 'y 40.0 'hp 80)
+                              (hash-ref obs 'enemy-units))
+                        (hash-ref obs 'enemy-units))
+                    'enemy-buildings
+                    (if (and travelling? (eq? hazard 'crossing))
+                        (list (hash 'id 450 'type 'photon-cannon 'build-progress 1.0
+                                    'x 77.0 'y 40.0))
+                        '())
+                    'mineral-patches
+                    (append (hash-ref obs 'mineral-patches)
+                            (list (hash 'id 9001 'type 'mineral-field 'x 95.0 'y 40.0 'minerals 1500)
+                                  (hash 'id 9002 'type 'mineral-field 'x 35.0 'y 109.0 'minerals 1500)))
+                    'ally-units
+                    (for/list ([w (in-list (hash-ref obs 'ally-units))])
+                      (if moved
+                          (hash-set* w 'x (min 56.0 (+ 35.0 (* 0.17 (- frame moved))))
+                                     'order-ability-id (if (and travelling? (eq? order 'idle)) 0 16)
+                                     'order-target-x 90.0 'order-target-y 40.0)
+                          w))))
+       (define (wire cmd)
+         (when (member 100 (fairplay-unit-cmd-unit-tags cmd))
+           (define pt (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))
+           (cond
+             [(not moved) (check-true (near? pt 90.0 40.0)) (set! moved frame)]
+             [(>= (- frame moved) 128) (set! later (cons pt later))])))
+       (escape-orders 30.0 #:third? #t #:observe observe #:wire wire)
+       (check-not-false moved)
+       later)
+     (check-equal? (exercise 'moving #f) '())
+     (for ([order '(idle moving moving idle)] [hazard '(#f crossing occupied occupied)])
+       (define points (exercise order hazard))
+       (check-not-equal? points '() (symbol->string order))
+       (for ([pt (in-list points)])
+         (check-true (if hazard (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
    (test-case "Only active ground defenses intercept workers between bases"
      (for ([t '(photon-cannon photon-cannon missile-turret)] [progress '(1.0 0.5 1.0)]
            [blocked? '(#t #f #f)])
