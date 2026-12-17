@@ -579,6 +579,7 @@ def review_match(job):
                     bunker_retries=evidence.bunker_retries,
                     air_focus=evidence.air_focus,
                     brood_morphs=evidence.brood_morphs,
+                    worker_moves=evidence.worker_moves,
                 )
                 data["summary"].update(
                     shared_redirects=sum(
@@ -590,6 +591,7 @@ def review_match(job):
                         len(site["attempts"]) for site in evidence.bunker_retries
                     ),
                     air_focus=len(evidence.air_focus),
+                    delayed_workers=sum(len(m["waiting"]) for m in evidence.worker_moves),
                     contested_morphs=sum(
                         len(m["tags"]) for m in evidence.brood_morphs if m["enemy"]
                     ),

@@ -1,6 +1,7 @@
 import unittest
 
 from production_commands import (
+    FOLLOW_UP,
     ReplayCueError,
     Tracker,
     collect,
@@ -66,6 +67,51 @@ class ProductionCommandTests(unittest.TestCase):
                 {"tick": 13, "tags": [3], "remaining": 0, "enemy": {}},
             ],
         )
+
+    def test_group_moves_follow_survivors_once_and_require_a_resource(self):
+        facts = Tracker(2, last_tick=5000)
+        for tag in range(1, 9):
+            facts.history[tag] = [(0, 2, "Probe")]
+        facts.history[7].append((120, None, None))
+        facts.history[8].append((130, 1, "Probe"))
+        facts.history[9] = [(0, 0, "MineralField750")]
+        facts.history[10] = [(0, 2, "Nexus")]
+        facts.history[11] = [(0, 2, "Assimilator")]
+
+        def order(tick, tags, target, link=120):
+            return [
+                select(tick, tags),
+                event(
+                    "SCmdEvent",
+                    tick,
+                    m_abil={"m_abilLink": link, "m_abilCmdIndex": 0} if link else None,
+                    m_data={"TargetUnit": {"m_tag": target}},
+                ),
+            ]
+
+        tags = list(range(1, 9))
+        commands = [
+            select(80, tags[:4]),
+            move(80),
+            select(100, tags),
+            move(100),
+            select(110, tags),
+            move(110),
+            *order(130, [1, 2], 9),
+            *order(131, [2], 9),
+            *order(132, [3], 11, None),
+            *order(133, [4], 10, None),
+            *order(134, [5], 9, 45),
+            *order(100 + FOLLOW_UP, [6], 9),
+            *order(101 + FOLLOW_UP, [4], 9),
+            select(4900, tags[:6]),
+            move(4900),
+        ]
+        (row,) = collect(commands, 1, facts).worker_moves
+        self.assertEqual(row["tick"], 100)
+        self.assertEqual(row["workers"], 8)
+        self.assertEqual(row["waiting"], [4, 5])
+        self.assertEqual(row["gather"], {1: 130, 2: 130, 3: 132, 6: 100 + FOLLOW_UP})
 
     def test_worker_reconciliation_preserves_simultaneous_deaths(self):
         facts = Tracker(2, deaths=[(91, 1), (91, 2)])

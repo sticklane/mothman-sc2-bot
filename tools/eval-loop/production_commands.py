@@ -84,6 +84,7 @@ class OrderEvidence(NamedTuple):
     bunker_retries: list
     air_focus: list
     brood_morphs: list
+    worker_moves: list
 
 
 @dataclass
@@ -93,6 +94,7 @@ class Tracker:
     bunkers: list = field(default_factory=list)
     deaths: list = field(default_factory=list)
     illusions: set = field(default_factory=set)
+    last_tick: int = 0
 
     def unit_at(self, tag, tick):
         for time, owner, unit in reversed(self.history.get(tag, ())):
@@ -107,6 +109,7 @@ def read_tracker(events, side, unit_tag):
     units = {}
     facts = Tracker(side)
     for event in events:
+        facts.last_tick = event["_gameloop"]
         kind = event["_event"].rsplit(".", 1)[-1]
         if (
             kind == "SPlayerSetupEvent"
@@ -289,6 +292,77 @@ def changed_destinations(orders):
     return changes
 
 
+# Keep the follow-up horizon aligned with the dashboard's economy periods.
+FOLLOW_UP = round(30 * FPS)
+GATHER = {"SCV": (119, 0), "Probe": (120, 0), "Drone": (184, 0)}
+
+
+class WorkerMoves:
+    """Track each surviving worker once per group Move until Gather or timeout."""
+
+    def __init__(self, facts):
+        self.facts = facts
+        self.moves = []
+        self.waiting = {}
+
+    def observe(self, tick, selected, code, data):
+        facts = self.facts
+        if code == (42, 0) and "TargetPoint" in data and len(selected) >= 5:
+            workers = []
+            for tag in sorted(selected):
+                owner, unit = facts.unit_at(tag, tick)
+                if owner == facts.side and unit in WORKERS:
+                    workers.append(tag)
+            if len(workers) < 5 or tick + FOLLOW_UP > facts.last_tick:
+                return
+            point = data["TargetPoint"]
+            row = {
+                "tick": tick,
+                "target": [point["x"] / 4096, point["y"] / 4096],
+                "workers": len(workers),
+                "gather": {},
+                "waiting": [],
+            }
+            for tag in workers:
+                previous = self.waiting.get(tag)
+                if previous and tick <= previous["tick"] + FOLLOW_UP:
+                    continue
+                owner, unit = facts.unit_at(tag, tick + FOLLOW_UP)
+                if owner == facts.side and unit in WORKERS:
+                    row["waiting"].append(tag)
+                    self.waiting[tag] = row
+            if row["waiting"]:
+                self.moves.append(row)
+        elif (
+            self.waiting
+            and "TargetUnit" in data
+            and (code == (None, None) or code in GATHER.values())
+        ):
+            owner, target = facts.unit_at(data["TargetUnit"]["m_tag"], tick)
+            mineral = owner == 0 and "MineralField" in target
+            gas = owner == facts.side and target in {
+                "Extractor",
+                "Assimilator",
+                "Refinery",
+                "ExtractorRich",
+                "AssimilatorRich",
+                "RefineryRich",
+            }
+            if not (mineral or gas):
+                return
+            for tag in selected & self.waiting.keys():
+                row = self.waiting[tag]
+                player, unit = facts.unit_at(tag, tick)
+                if player != facts.side or unit not in WORKERS:
+                    continue
+                if code != (None, None) and code != GATHER.get(unit):
+                    continue
+                del self.waiting[tag]
+                if tick <= row["tick"] + FOLLOW_UP:
+                    row["waiting"].remove(tag)
+                    row["gather"][tag] = tick
+
+
 def collect(events, user, facts):
     windows = list(bursts(facts.deaths))
     rows = [
@@ -304,10 +378,12 @@ def collect(events, user, facts):
     }
     killed = {tag: tick for tick, tag in facts.deaths}
     attacks, attempts, air_focus = [], {}, []
+    transfers = WorkerMoves(facts)
     for tick, selected, event in selected_orders(events, user):
         ability = event.get("m_abil") or {}
         code = ability.get("m_abilLink"), ability.get("m_abilCmdIndex")
         data = event.get("m_data") or {}
+        transfers.observe(tick, selected, code, data)
         if code == (45, 0) and "TargetUnit" in data:
             tag = data["TargetUnit"]["m_tag"]
             owner, target = facts.unit_at(tag, tick)
@@ -377,6 +453,7 @@ def collect(events, user, facts):
         construction_retries(attempts, facts),
         air_focus,
         list(brood_morphs(facts)),
+        transfers.moves,
     )
 
 

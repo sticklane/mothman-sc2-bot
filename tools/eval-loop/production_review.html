@@ -43,6 +43,7 @@ if(data.games){
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
  '<label><input type="checkbox" id="morphs"> Brood Lord morphs against capital ships</label>'+
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
+ '<label><input type="checkbox" id="recovery"> No Gather within 30s of a group Move</label>'+
  '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
  '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><details id="compare"><summary>Compare recurring situations</summary>'+
@@ -124,6 +125,7 @@ if(data.games){
    &&(!document.querySelector('#redirects').checked||g.shared_redirects>0)
    &&(!document.querySelector('#morphs').checked||g.contested_morphs>0)
    &&(!document.querySelector('#air').checked||g.air_focus>0)
+   &&(!document.querySelector('#recovery').checked||g.delayed_workers>0)
    &&(!document.querySelector('#mining').checked||g.low_income>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
@@ -136,8 +138,8 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost / killed','Top worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost / killed','Top worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -170,6 +172,8 @@ if(data.games){
  '<p>Worker deaths count the owner’s casualties within 18 tiles of the loss during the 30 seconds before it and the 30 seconds starting on that loop. Windows can overlap and stop at game end. Open the time to see the preceding interval.</p>'+
  table(['Time','Owner','Town hall','Location','Killer','Worker / army gap','Nearby structures','Workers lost before / after'],data.hall_losses.map(h=>[
   '<a href="#t'+Math.max(0,Math.floor((h.tick-672)/672)*30)+'">'+time(h.tick/22.4)+'</a>',h.ours?'Ours':'Enemy',esc(h.unit)+' · '+esc(h.phase),h.at.join(', '),hallCredit(h.killer),h.gap?h.gap.join(' / '):'?',h.nearby?counts(h.nearby):'?',h.workers.join(' / ')]))+'</details>':'')+
+ (data.worker_moves?.length?'<details id="recovery"><summary>Group Moves · '+g.delayed_workers+' worker observations without Gather within 30s</summary><p>Moves with five or more workers and 30 seconds of follow-up. Count only survivors still owned as workers. Each tag waits for its first recorded Gather or Smart order on minerals or gas. Further Moves during that wait do not restart the clock. A missing order can reflect building, fighting or an incomplete selection. It does not prove idle time.</p>'+
+ table(['Time','Destination','Workers moved','Tracked survivors','Gather delays (s)','Tags without Gather'],data.worker_moves.map(m=>[time(m.tick/22.4),m.target.map(x=>x.toFixed(1)).join(', '),m.workers,Object.keys(m.gather).length+m.waiting.length,Object.values(m.gather).sort((a,b)=>a-b).map(t=>((t-m.tick)/22.4).toFixed(1)).join(', '),m.waiting.join(', ')]))+'</details>':'')+
  (g.low_income?'<details id="mining"><summary>Sustained low income per worker · '+g.low_income+'</summary><p>Each sample over at least 30 seconds shows 24 or more workers and less than 32 minerals plus gas per worker per minute. Check threats, transfers and depleted resources in playback. The tracker does not report idle orders.</p>'+
  '<p>Town halls include depleted and lifted bases. Completions show when additional halls finished during the interval.</p>'+
  table(['Start','End','Samples','Workers at start / end','Mean income per worker / min','Town halls ready / building at start','Completions','Workers lost','Bases lost'],data.low_income.map(r=>[
