@@ -109,6 +109,24 @@
   (for ([structure '(gateway hatchery)])
     (check-false (needs-walk? structure 30.0 #t))))
 
+(test-case "First Depot travel follows funding at short ramps and keeps the builder mining nearby"
+  ;; At 14.3 seconds in 5211044 the bank held 70 minerals and the
+  ;; first Depot lay 13.6 tiles from the Command Center.
+  (define (opening miners)
+    (mk-bo-step-input #:frame 320 #:race 'Terran #:enemy-race 'Zerg
+                      #:minerals 70 #:gas 0 #:supply-used 14 #:supply-cap 15
+                      #:mineral-harvesters miners #:gas-harvesters 0
+                      #:ready-bldgs (hasheq 'command-center 1)
+                      #:total-bldgs (hasheq 'command-center 1) #:units (hasheq 'scv 13)))
+  (define in (opening 13))
+  (define (step input) (step-macro-engine! (make-macro-engine-state) input))
+  (define out (step in))
+  (check-true (opening-supply-walk-due? in out 0.0 0.0 '(13.6 . 0.0)))
+  (check-false (opening-supply-walk-due? in out 0.0 0.0 '(4.0 . 0.0)))
+  (check-false (opening-supply-walk-due? (opening 6) (step (opening 6)) 0.0 0.0 '(13.6 . 0.0)))
+  (check-false (opening-supply-walk-due? in (struct-copy macro-step-output out [reservations '()]) 0.0 0.0 '(13.6 . 0.0)))
+  (check-false (opening-supply-walk-due? in (struct-copy macro-step-output out [posture 'defend-worker-rush]) 0.0 0.0 '(13.6 . 0.0))))
+
 (test-case "Hatch-first travel uses the head reservation, remaining miners and map distance"
   (define (opening minerals miners)
     (mk-bo-step-input #:race 'Zerg #:enemy-race 'Zerg #:frame 862 #:minerals minerals #:gas 0

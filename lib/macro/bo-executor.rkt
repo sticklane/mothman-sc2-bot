@@ -1296,11 +1296,18 @@
        (not (fp-enemy-hostile-near? fp (exact->inexact (car home)) (exact->inexact (cdr home))))
        (cons (+ x (* stand-off (/ dx distance))) (+ y (* stand-off (/ dy distance))))))
 
+(define (opening-funded-on-arrival? input reservation distance)
+  ;; The first worker to leave the mineral line stops contributing income.
+  (define miners (macro-step-input-mineral-harvesters input))
+  (define eta (ledger-reservation-eta-fund-sec reservation))
+  (and (> miners 1) (positive? eta)
+       (<= (* eta (/ miners (sub1 miners)))
+           (/ distance (race-worker-speed (macro-step-input-race input))))))
+
 (define (opening-hatchery-walk-due? input output distance)
   ;; Only stage a Drone for a Hatch-first natural the build order is
   ;; already saving for. A move leaves the reservation interruptible.
   (define counts (macro-step-input-total-bldg-counts input))
-  (define miners (macro-step-input-mineral-harvesters input))
   (define rs (macro-step-output-reservations output))
   (define fp (macro-step-input-perception input))
   (and (eq? (macro-step-input-race input) 'Zerg)
@@ -1309,31 +1316,33 @@
        (= (hash-ref (macro-step-input-ready-bldg-counts input) 'hatchery 0) 1)
        (zero? (hash-ref counts 'spawning-pool 0))
        (not (and (frame-perception? fp) (fp-enemy-near-th-14? fp)))
-       (> miners 1) ; physics: one Drone leaves the mineral line
        (pair? rs)
-       (let* ([r (car rs)] [req (ledger-reservation-req r)]
-              [eta (ledger-reservation-eta-fund-sec r)])
+       (let* ([r (car rs)] [req (ledger-reservation-req r)])
          (and (eq? (ledger-request-controller req) 'bo)
               (eq? (ledger-request-action-kind req) 'expand)
               (eq? (ledger-request-id req) 'hatchery)
-              (positive? eta)
-              ;; Discount one miner from the ledger forecast. Use the
-              ;; straight line as a lower bound on the walk from home.
-              (<= (* eta (/ miners (sub1 miners)))
-                  (/ distance 3.94)))) ; physics: Drone speed in tiles per second
+              (opening-funded-on-arrival? input r distance)))
        (not (for/or ([ord (in-list (macro-step-output-orders output))])
               (or (eq? (macro-order-kind ord) 'expand)
                   (eq? (macro-order-tier ord) 'T0-survival))))))
 
-(define (opening-supply-walk-due? provider output distance)
-  ;; A 13-supply timing can reserve the Pylon immediately after queuing
-  ;; Probe #13. Keep mining until the forecast fits this map's walk.
-  (and (> distance 18.0) ; physics: distant wall outside the Main
-       (or (not (eq? provider 'pylon))
-           (not (eq? (macro-step-output-posture output) 'cheese-commit))
-           (let ([r (opening-pylon-reservation output)])
-             (and r (<= (ledger-reservation-eta-fund-sec r)
-                        (/ distance 3.94))))))) ; physics: Probe speed in tiles per second
+(define (opening-supply-walk-due? input output home-x home-y pad)
+  (define distance (sqrt (+ (sqr (- (car pad) home-x)) (sqr (- (cdr pad) home-y)))))
+  (case (macro-step-input-race input)
+    [(Terran)
+     ;; A nearby ramp can still take longer to reach than to fund.
+     (define rs (macro-step-output-reservations output))
+     (and (pair? rs)
+          (not (eq? (macro-step-output-posture output) 'defend-worker-rush))
+          (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'supply-depot)
+          (opening-funded-on-arrival? input (car rs) distance))]
+    [(Protoss)
+     (and (> distance 18.0) ; physics: distant wall outside the Main
+          (or (not (eq? (macro-step-output-posture output) 'cheese-commit))
+              (let ([r (opening-pylon-reservation output)])
+                (and r (<= (ledger-reservation-eta-fund-sec r)
+                           (/ distance (race-worker-speed 'Protoss)))))))]
+    [else #f]))
 
 (define (opening-supply-walk-placement race frame supply minerals output override enemy-race)
   (and (memq race '(Terran Protoss))

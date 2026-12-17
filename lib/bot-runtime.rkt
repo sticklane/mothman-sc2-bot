@@ -9202,7 +9202,7 @@
                  (not (for/or ([crec (in-hash-values ctable)] #:when (vector? crec))
                         (eq? (vector-ref crec 1) provider))))
         (define d1-xy (resolve-structure-xy provider opening-dir #f))
-        (when (opening-supply-walk-due? provider m-out (fast-dist2d base-x base-y (car d1-xy) (cdr d1-xy)))
+        (when (opening-supply-walk-due? m-in m-out base-x base-y d1-xy)
           (define bw (pick-builder-worker (car d1-xy) (cdr d1-xy) #f))
           (when bw
             (define wid (hash-ref bw 'id 0)) ; physics: 0 null tag

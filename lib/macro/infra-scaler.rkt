@@ -64,6 +64,7 @@
          "worker-and-expand-governor.rkt")
 
 (provide perception-aware-total-bldgs
+         enemy-live-capital-ship-inbound?
          plan-terran-addons!
          detect-early-tvp-3gate-chargelot-rush?
          maxout-midgame-prod-accel-active?

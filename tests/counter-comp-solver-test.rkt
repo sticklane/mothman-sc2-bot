@@ -129,6 +129,56 @@
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
 (let ()
+  ;; An idle Reactor can start a Viking against the observed fleet before
+  ;; a future upgrade helps. Use a complete macro step to test competition.
+  (define (step #:ships [ships 1] #:vikings [vikings 1] #:slots [slots 2]
+                #:minerals [minerals 400] #:gas [gas 268] #:armory [armory 0])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define obs
+      (mk-owm-summary #:frame 7600 #:enemy-race 'Terran #:confirmed-bases 1 #:req-aa? #t
+                      #:believed-army-sup (* 6 ships) #:believed-army-val (* 700 ships)
+                      #:known-units (if (zero? ships) (hasheq) (hasheq 'battlecruiser ships))
+                      #:known-bldgs (hasheq 'starport 1 'starport-techlab 1 'fusion-core 1)))
+    (define in
+      (mk-step-input
+       #:frame 7600 #:race 'Terran #:enemy-race 'Terran
+       #:minerals minerals #:gas gas #:supply-used 46 #:supply-cap 70
+       #:mineral-harvesters 27 #:gas-harvesters 6
+       #:ready-bldgs (hasheq 'command-center 1 'orbital-command 1 'supply-depot 5
+                             'barracks 3 'barracks-techlab 1 'barracks-reactor 1
+                             'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                             'engineering-bay 1 'refinery 2 'missile-turret 1 'armory armory)
+       #:open-slots (hasheq 'barracks 4 'barracks-reactor 2 'barracks-techlab 1
+                            'barracks-naked 1 'factory 1 'factory-techlab 1
+                            'starport slots 'starport-reactor slots 'worker 33)
+       #:units (hasheq 'scv 33 'marine 3 'viking-fighter vikings 'siege-tank 2)
+       #:owm obs))
+    (step-macro-engine! st in))
+  (define (count-vikings out)
+    (for/sum ([o (in-list (macro-step-output-orders out))]
+              #:when (eq? (macro-order-sym o) 'viking-fighter))
+      (check-equal? (macro-order-producer-slot o) 'starport-reactor)
+      (macro-order-count o)))
+  (for ([slots '(1 2)])
+    (define tight (step #:slots slots))
+    (check-equal? (count-vikings tight) 1)
+    (check-false (orders-have-sym? (macro-step-output-orders tight) 'stimpack)))
+  (check-equal? (count-vikings (step #:gas 75)) 1)
+  (check-equal? (count-vikings (step #:gas 74)) 0)
+  (define funded (step #:ships 2 #:minerals 750))
+  (check-true (positive? (count-vikings funded)))
+  (check-true (orders-have-sym? (macro-step-output-orders funded) 'stimpack))
+  (define heavy (step #:ships 2 #:armory 1 #:minerals 750))
+  (check-true (orders-have-sym? (macro-step-output-orders heavy) 'thor))
+  (check-equal? (count-vikings (step #:ships 2 #:armory 1 #:gas 75)) 1)
+  ;; A Fusion Core alone, a covered threat or a busy Starport releases
+  ;; the minerals for research, even with the same AA warning.
+  (for ([released (list (step #:ships 0) (step #:vikings 4) (step #:slots 0))])
+    (check-equal? (count-vikings released) 0)
+    (check-true (orders-have-sym? (macro-step-output-orders released) 'stimpack))))
+
+(let ()
   ;; Hold the cached scores constant while fresh observations change.
   ;; An empty parent pool exercises seeding separately from morph orders.
   (define (plan observed lings)

@@ -39,6 +39,7 @@
          "worker-and-expand-governor.rkt"
          (only-in "infra-scaler.rkt"
                   perception-aware-total-bldgs
+                  enemy-live-capital-ship-inbound?
                   plan-terran-addons!
                   detect-early-tvp-3gate-chargelot-rush?))
 
@@ -8528,138 +8529,6 @@
          home-under-attack?
          (< ally-sup (* 0.85 (max 6.0 s-safe))))) ; governor-param: < 0.85 parity inside 26t suppresses fragile naked addon builds
 
-  ;; 1a. W53-P0-2 (#5186469): Ready Idle Upgrade-Bay +1 Weapons Fast-Start
-  ;; Whenever a Forge / Engineering Bay / Armory / Evolution Chamber is ALREADY ready and idle
-  ;; with >= 26 workers and >= 100M / 100G (not under acute Main breach), immediately commit +1 Weapons
-  ;; before Step 1b addons or Step 4 speculative tech can steal the 100M/100G and leave the bay idle!
-  (define live-workers-1a
-    (max workers
-         (count-equivalent-units
-          units
-          (case race
-            [(Zerg)    'drone]
-            [(Protoss) 'probe]
-            [else      'scv]))))
-  (define ling-defense-weapons? (pvz-forge-headroom ledger input))
-  (define foundational-unlock-pending-1a?
-    (case race
-      [(Protoss)
-       (and (not (tech-satisfied? 'warp-gate-research rdy tot units r-upgs p-upgs 1))
-            (tech-prereqs-ready? 'warp-gate-research rdy units r-upgs)
-            (> (ledger-open-slot-count ledger 'cybernetics-core) 0))]
-      [(Terran)
-       (and (not (tech-satisfied? 'stimpack rdy tot units r-upgs p-upgs 1))
-            (tech-prereqs-ready? 'stimpack rdy units r-upgs)
-            (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
-            (> (ht-fl upg-roi-ht 'stimpack -1000.0) 0.0))]
-      [(Zerg)
-       (and (not (tech-satisfied? 'metabolic-boost rdy tot units r-upgs p-upgs 1))
-            (tech-prereqs-ready? 'metabolic-boost rdy units r-upgs)
-            (> (ledger-open-slot-count ledger 'spawning-pool) 0)
-            (> (ht-fl upg-roi-ht 'metabolic-boost -1000.0) 0.0))]
-      [else #f]))
-  (when (and handoff-active?
-             (not (eq? posture 'defend-worker-rush))
-             (not early-tvp-3gate-chargelot-main?) ; physics: W62-P0-2D suppress early EBay/upgrades during < 5:00 3-Gate Chargelot rush (#5189896)
-             (not (and early-inner-breach? (< ally-sup 12.0))) ; physics: < 12.0 combat supply under Main breach holds upgrades
-             (not foundational-unlock-pending-1a?)
-             (= (count-equivalent-structures rdy 'hive) 0) ; physics: Hive late-game defers to Step 5 Ultralisk/Viper gas guards
-             (or (< live-workers-1a 34) (< frame 6048)) ; pro-data: covers early/midgame 26..33w or pre-4:30 idle ready bay before Step 5 schedule
-             (or ling-defense-weapons? (>= live-workers-1a 26)) ; pro-data: >= 26w starts +1 Weapons immediately on any ready idle upgrade bay
-             (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M +1 Weapons mineral cost
-             (>= (resource-ledger-avail-gas ledger) 100)) ; sc2-constant: 100G +1 Weapons Vespene cost
-    (define lvl1-wep-cands-1a
-      (case race
-        [(Protoss) '(protoss-ground-weapons-1)]
-        [(Terran)  '(terran-infantry-weapons-1 terran-vehicle-weapons-1)]
-        [(Zerg)    (if (or (tech-satisfied? 'zerg-missile-weapons-1 rdy tot units r-upgs p-upgs 1)
-                           (tech-satisfied? 'zerg-melee-weapons-1 rdy tot units r-upgs p-upgs 1))
-                       '() ; physics: already have +1 Ground Weapons; pair +1 Ground Armor next, never dual-weapons
-                       (if (zerg-missile-track-preferred? input comp-mix) ; physics: W58-P0-3C(v) + W60-P0-2C Missile dominance / ready Warren+HydraDen selects +1 Missile first
-                           '(zerg-missile-weapons-1)
-                           '(zerg-melee-weapons-1 zerg-missile-weapons-1)))]
-        [else      '()]))
-    (define-values (best-lvl1-1a _best-roi-1a)
-      (for/fold ([best #f] [best-roi 0.0]) ([up (in-list lvl1-wep-cands-1a)])
-        (define unode (lookup-sc2-tech-node up))
-        (define uslot (and unode (resolve-producer-slot-for-node ledger up)))
-        (define u-roi (ht-fl upg-roi-ht up -1000.0))
-        (if (and unode
-                 uslot
-                 ;; Current army value misses replacement Zealots between waves.
-                 (or (and ling-defense-weapons? (eq? up 'protoss-ground-weapons-1))
-                     (> u-roi best-roi))
-                 (> (ledger-open-slot-count ledger uslot) 0)
-                 (not (tech-satisfied? up rdy tot units r-upgs p-upgs 1))
-                 (not (upgrade-superseded-by-higher? up r-upgs p-upgs))
-                 (tech-prereqs-ready? up rdy units r-upgs))
-            (values (list up unode uslot) u-roi)
-            (values best best-roi))))
-    (when best-lvl1-1a
-      (define up (car best-lvl1-1a))
-      (define unode (cadr best-lvl1-1a))
-      (define uslot (caddr best-lvl1-1a))
-      ;; Commit the next defender before research so later infrastructure
-      ;; and Probe orders cannot spend the same minerals.
-      (define (cover-next-wave!)
-        (define slot (resolve-producer-slot-for-node ledger 'zealot))
-        (define guard (lookup-sc2-tech-node 'zealot))
-        (or (zero? (ledger-open-slot-count ledger slot))
-            (ledger-try-commit!
-             ledger
-             (ledger-request 'zealot 'counter-comp 'T0-survival (tech-node-action-kind guard)
-                             (sc2-tech-node-min-cost guard) (sc2-tech-node-gas-cost guard)
-                             (sc2-tech-node-supply-cost guard) slot
-                             (tech-node-slot-duration-sec guard) 1 #f 'ling-wave-zealot))))
-      (when (and (not (displaces-larva-defender? unode))
-                 (or (not ling-defense-weapons?) (cover-next-wave!)))
-        (ledger-try-commit!
-         ledger
-         (ledger-request up 'counter-comp 'T1-core 'research
-                         (sc2-tech-node-min-cost unode)
-                         (sc2-tech-node-gas-cost unode)
-                         0 uslot (tech-node-slot-duration-sec unode) 1 #f
-                         'idle-bay-lvl1-weapons)))))
-
-  ;; 1b. Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` + TvZ midgame `defend-rush` Tank continuity):
-  ;; Compute `desired-addons` from `comp-mix` BEFORE Stage 6 unit filler, committing or
-  ;; reserving missing TechLabs/Reactors at `'T1-core` on bare Terran facilities so naked
-  ;; filler units (`widow-mine` / `hellion`) never lock out required addons.
-  (define mature-terran-addons?
-    (or handoff-active?
-        (and (>= r-bases 2) (>= workers 24)))) ; pro-data: >= 2 bases & >= 24w attaches missing TechLabs/Reactors before filler
-  (define multi-rax-addon-backlog?
-    (and (eq? race 'Terran)
-         (>= r-bases 2)
-         (>= (count-equivalent-structures rdy 'barracks) 3) ; pro-data: >= 3 ready Barracks attaches/reserves Reactors/TechLabs on bare Rax #3+
-         (> (ledger-open-slot-count ledger 'barracks-bare) 0)))
-  (define pressure-addons-allowed?
-    (and mature-terran-addons?
-         (not (eq? posture 'defend-worker-rush))
-         (or multi-rax-addon-backlog?
-             (and (not early-inner-breach?)
-                  (or (not imminent-home-danger?)
-                      (and (>= r-bases 2) ; pro-data: >= 2 bases midgame defense attaches Factory/Starport TechLab/Reactor
-                           (>= (resource-ledger-avail-min ledger) 150))))))) ; physics: >= 150M leaves defender mineral liquidity
-  (define early-desired-addons
-    (if (eq? race 'Terran)
-        (let* ([open-ht-ea (resource-ledger-open-slots ledger)]
-               [saved-sp-bare (and (not handoff-active?)
-                                   (< (count-equivalent-structures tot 'starport) 2)
-                                   (hash-ref open-ht-ea 'starport-bare #f))])
-          (when (and saved-sp-bare (> saved-sp-bare 0))
-            (hash-set! open-ht-ea 'starport-bare 0)) ; physics: never attach unsolicited Starport addon pre-handoff
-          (define res-ea
-            (plan-terran-addons! ledger
-                                 input
-                                 comp-mix
-                                 pressure-addons-allowed?
-                                 #:allow-reserve? (or (not imminent-home-danger?) multi-rax-addon-backlog?)))
-          (when (and saved-sp-bare (> saved-sp-bare 0))
-            (hash-set! open-ht-ea 'starport-bare saved-sp-bare))
-          res-ea)
-        (hasheq)))
-
   ;; Detect enemy lifted/flying Terran structures (`VC #1` `FactoryFlying` / `StarportFlying`)
   ;; across both live `frame-perception` spatial grid/counts and `owm` known buildings!
   (define FLYING-ENEMY-STRUCT-SYMS
@@ -8952,6 +8821,237 @@
     (if terran-heavy-cap-air-main?
         (clamp-fl (* 1.50 enemy-cap-air-sup-main) 18.0 60.0) ; physics: smooth supply-proportional Thor target (~36-60 sup / 6-10 Thors at >= 24 cap-air sup)
         0.0))
+  (define eff-vis-air-val-for-sup
+    (if (or suspect-corner-float? enemy-ths-cleared?) fp-vis-air-val raw-fp-vis-air-val))
+  ;; W47-OPEN-2b + W48-OPEN-3: Continuous supply-proportional Terran Viking parity (ZERO hardcoded integer caps!)
+  (define-values (terran-vik-threat-sup-main tv-air-csup-main _tv-col-sup ally-viking-sup-main _tv-nonvik-aa
+                  terran-aa-parity-ratio-main viking-target-sup-cap-main)
+    (if (eq? race 'Terran)
+        (compute-terran-aa-parity-metrics
+         enemy-dist units rdy
+         #:extra-air-sup (if (or suspect-corner-float? flying-enemy-bldg?)
+                             (max 8.0 (/ eff-vis-air-val-for-sup 112.5)) ; physics: >= 8.0 supply mobile air hunters for lifted structures
+                             0.0)
+         #:ignore-ground-aa? (or suspect-corner-float? flying-enemy-bldg?))
+        (values 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+  (define terran-aa-parity-target-main
+    (if terran-heavy-cap-air-main?
+        (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-main 8.0) 16.0) 0.0 1.0))) ; physics: W57-P0-1 scales AA parity target smoothly from 1.39x to 1.80x vs heavy capital air
+        1.25)) ; physics: 1.25x baseline proportional AA parity target
+  (define terran-cap-air-vik-parity-sup-main
+    (+ (* 1.35 enemy-cap-air-sup-main) ; physics: W62-P0-2B 1.35x capital-air live Viking parity bound (#5188648)
+       (* 0.50 (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) ; physics: 0.50x Phoenix escort Viking parity allowance
+       (* 1.25 _tv-col-sup))) ; physics: 1.25x Colossus air-targetable allowance
+  (define terran-cap-air-vik-parity-met-main?
+    (and (eq? race 'Terran)
+         terran-heavy-cap-air-main?
+         (<= (- tv-air-csup-main enemy-cap-air-sup-main (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) 4.0) ; physics: no separate large non-capital air fleet
+         (>= ally-viking-sup-main terran-cap-air-vik-parity-sup-main)))
+  (define terran-aa-parity-met?
+    (and (eq? race 'Terran)
+         (>= terran-aa-parity-ratio-main terran-aa-parity-target-main) ; physics: proportional allied AA parity vs enemy air-combat + Colossus supply
+         (not (and (or suspect-corner-float? flying-enemy-bldg?) (< ally-flyer-aa-sup 8.0)))))
+  (define ally-thor-sup-main
+    (if (eq? race 'Terran)
+        (* 6.0 (exact->inexact (count-equivalent-units units 'thor))) ; sc2-constant: 6.0 supply per Thor
+        0.0))
+  (define (last-bc-slot?)
+    (and (eq? enemy-race 'Terran)
+         (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final Battlecruiser supply
+         (> (count-equivalent-structures rdy 'fusion-core) 0)
+         (> (ledger-open-slot-count ledger 'starport-techlab) 0)
+         (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08))) ; physics: preserve the planned Battlecruiser
+  (define (thor-slot-due?)
+    (and terran-heavy-cap-air-main?
+         (not (memq 'thor suppressed-units))
+         (not (last-bc-slot?))
+         (tech-prereqs-ready? 'thor rdy units r-upgs)
+         (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+         (< ally-thor-sup-main thor-target-sup-main))) ; physics: W57-P0-1 open FactoryTechLab + Armory keeps 11t HIP Thors building nonstop vs heavy capital air
+  (define (thor-before-viking?)
+    (and (thor-slot-due?)
+         (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))) ; physics: balance HIP Thors with flying AA
+
+  ;; Every pass spends against the same remaining Viking deficit. Include
+  ;; orders the ledger has already accepted this frame, even on other slots.
+  (define (remaining-viking-orders)
+    (if (or terran-aa-parity-met? terran-cap-air-vik-parity-met-main?)
+        0
+        (max 0 (- (inexact->exact (ceiling (/ (- viking-target-sup-cap-main ally-viking-sup-main)
+                                             2.0))) ; sc2-constant: Viking supply
+                  (ledger-committed-unit-count ledger 'viking-fighter)))))
+
+  (define (composition-candidate? u weight)
+    (and (> weight 0.02) (not (memq u suppressed-units)))) ; governor-param: Step 6 candidate floor
+
+  ;; A forecast can change the target mix. Only observed capital ships
+  ;; and an actual AA deficit justify buying one counter before optional
+  ;; upgrades. Try the preferred unit without reserving it if unaffordable.
+  (define (commit-air-counter! u)
+    (define node (lookup-sc2-tech-node u))
+    (and (composition-candidate? u (ht-fl comp-mix u 0.0))
+         (tech-prereqs-ready? u rdy units r-upgs)
+         (ledger-try-commit!
+          ledger (ledger-request u 'counter-comp 'T1-core (tech-node-action-kind node)
+                                 (step-cmd-min-cost u node) (step-cmd-gas-cost u node)
+                                 (step-cmd-supply-cost u node) (resolve-producer-slot-for-node ledger u)
+                                 (tech-node-slot-duration-sec node) 1 #f 'counter-comp-train))))
+  (define (yield-viking-to-thor?)
+    (and (thor-before-viking?)
+         (>= (resource-ledger-avail-gas ledger) 130))) ; physics: protect Thor from Viking drain at 65% of its gas cost
+  (define needs-addon-decision? #f)
+  (when (and (eq? race 'Terran)
+             (not (eq? posture 'defend-worker-rush))
+             (< terran-aa-parity-ratio-main 1.0) ; physics: effective AA below enemy air supply
+             (enemy-live-capital-ship-inbound? input)
+             (not (last-bc-slot?)))
+    (cond
+      ;; Secure the first heavy defender. Further Thors must compete with
+      ;; the additional production needed to match a large fleet.
+      [(yield-viking-to-thor?)
+       (when (zero? ally-thor-sup-main) (commit-air-counter! 'thor))]
+      [(positive? (remaining-viking-orders))
+       ;; An unattached Starport may need its Reactor first. Let the addon
+       ;; planner claim the pad, then resolve the remaining training slots.
+       (if (and (eq? (resolve-producer-slot-for-node ledger 'viking-fighter) 'starport-naked)
+                (positive? (ledger-open-slot-count ledger 'starport-bare)))
+           (set! needs-addon-decision? #t)
+           (commit-air-counter! 'viking-fighter))]))
+
+  ;; 1a. W53-P0-2 (#5186469): Ready Idle Upgrade-Bay +1 Weapons Fast-Start
+  ;; Whenever a Forge / Engineering Bay / Armory / Evolution Chamber is ALREADY ready and idle
+  ;; with >= 26 workers and >= 100M / 100G (not under acute Main breach), immediately commit +1 Weapons
+  ;; before Step 1b addons or Step 4 speculative tech can steal the 100M/100G and leave the bay idle!
+  (define live-workers-1a
+    (max workers
+         (count-equivalent-units
+          units
+          (case race
+            [(Zerg)    'drone]
+            [(Protoss) 'probe]
+            [else      'scv]))))
+  (define ling-defense-weapons? (pvz-forge-headroom ledger input))
+  (define foundational-unlock-pending-1a?
+    (case race
+      [(Protoss)
+       (and (not (tech-satisfied? 'warp-gate-research rdy tot units r-upgs p-upgs 1))
+            (tech-prereqs-ready? 'warp-gate-research rdy units r-upgs)
+            (> (ledger-open-slot-count ledger 'cybernetics-core) 0))]
+      [(Terran)
+       (and (not (tech-satisfied? 'stimpack rdy tot units r-upgs p-upgs 1))
+            (tech-prereqs-ready? 'stimpack rdy units r-upgs)
+            (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+            (> (ht-fl upg-roi-ht 'stimpack -1000.0) 0.0))]
+      [(Zerg)
+       (and (not (tech-satisfied? 'metabolic-boost rdy tot units r-upgs p-upgs 1))
+            (tech-prereqs-ready? 'metabolic-boost rdy units r-upgs)
+            (> (ledger-open-slot-count ledger 'spawning-pool) 0)
+            (> (ht-fl upg-roi-ht 'metabolic-boost -1000.0) 0.0))]
+      [else #f]))
+  (when (and handoff-active?
+             (not (eq? posture 'defend-worker-rush))
+             (not early-tvp-3gate-chargelot-main?) ; physics: W62-P0-2D suppress early EBay/upgrades during < 5:00 3-Gate Chargelot rush (#5189896)
+             (not (and early-inner-breach? (< ally-sup 12.0))) ; physics: < 12.0 combat supply under Main breach holds upgrades
+             (not foundational-unlock-pending-1a?)
+             (= (count-equivalent-structures rdy 'hive) 0) ; physics: Hive late-game defers to Step 5 Ultralisk/Viper gas guards
+             (or (< live-workers-1a 34) (< frame 6048)) ; pro-data: covers early/midgame 26..33w or pre-4:30 idle ready bay before Step 5 schedule
+             (or ling-defense-weapons? (>= live-workers-1a 26)) ; pro-data: >= 26w starts +1 Weapons immediately on any ready idle upgrade bay
+             (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M +1 Weapons mineral cost
+             (>= (resource-ledger-avail-gas ledger) 100)) ; sc2-constant: 100G +1 Weapons Vespene cost
+    (define lvl1-wep-cands-1a
+      (case race
+        [(Protoss) '(protoss-ground-weapons-1)]
+        [(Terran)  '(terran-infantry-weapons-1 terran-vehicle-weapons-1)]
+        [(Zerg)    (if (or (tech-satisfied? 'zerg-missile-weapons-1 rdy tot units r-upgs p-upgs 1)
+                           (tech-satisfied? 'zerg-melee-weapons-1 rdy tot units r-upgs p-upgs 1))
+                       '() ; physics: already have +1 Ground Weapons; pair +1 Ground Armor next, never dual-weapons
+                       (if (zerg-missile-track-preferred? input comp-mix) ; physics: W58-P0-3C(v) + W60-P0-2C Missile dominance / ready Warren+HydraDen selects +1 Missile first
+                           '(zerg-missile-weapons-1)
+                           '(zerg-melee-weapons-1 zerg-missile-weapons-1)))]
+        [else      '()]))
+    (define-values (best-lvl1-1a _best-roi-1a)
+      (for/fold ([best #f] [best-roi 0.0]) ([up (in-list lvl1-wep-cands-1a)])
+        (define unode (lookup-sc2-tech-node up))
+        (define uslot (and unode (resolve-producer-slot-for-node ledger up)))
+        (define u-roi (ht-fl upg-roi-ht up -1000.0))
+        (if (and unode
+                 uslot
+                 ;; Current army value misses replacement Zealots between waves.
+                 (or (and ling-defense-weapons? (eq? up 'protoss-ground-weapons-1))
+                     (> u-roi best-roi))
+                 (> (ledger-open-slot-count ledger uslot) 0)
+                 (not (tech-satisfied? up rdy tot units r-upgs p-upgs 1))
+                 (not (upgrade-superseded-by-higher? up r-upgs p-upgs))
+                 (tech-prereqs-ready? up rdy units r-upgs))
+            (values (list up unode uslot) u-roi)
+            (values best best-roi))))
+    (when best-lvl1-1a
+      (define up (car best-lvl1-1a))
+      (define unode (cadr best-lvl1-1a))
+      (define uslot (caddr best-lvl1-1a))
+      ;; Commit the next defender before research so later infrastructure
+      ;; and Probe orders cannot spend the same minerals.
+      (define (cover-next-wave!)
+        (define slot (resolve-producer-slot-for-node ledger 'zealot))
+        (define guard (lookup-sc2-tech-node 'zealot))
+        (or (zero? (ledger-open-slot-count ledger slot))
+            (ledger-try-commit!
+             ledger
+             (ledger-request 'zealot 'counter-comp 'T0-survival (tech-node-action-kind guard)
+                             (sc2-tech-node-min-cost guard) (sc2-tech-node-gas-cost guard)
+                             (sc2-tech-node-supply-cost guard) slot
+                             (tech-node-slot-duration-sec guard) 1 #f 'ling-wave-zealot))))
+      (when (and (not (displaces-larva-defender? unode))
+                 (or (not ling-defense-weapons?) (cover-next-wave!)))
+        (ledger-try-commit!
+         ledger
+         (ledger-request up 'counter-comp 'T1-core 'research
+                         (sc2-tech-node-min-cost unode)
+                         (sc2-tech-node-gas-cost unode)
+                         0 uslot (tech-node-slot-duration-sec unode) 1 #f
+                         'idle-bay-lvl1-weapons)))))
+
+  ;; 1b. Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` + TvZ midgame `defend-rush` Tank continuity):
+  ;; Compute `desired-addons` from `comp-mix` BEFORE Stage 6 unit filler, committing or
+  ;; reserving missing TechLabs/Reactors at `'T1-core` on bare Terran facilities so naked
+  ;; filler units (`widow-mine` / `hellion`) never lock out required addons.
+  (define mature-terran-addons?
+    (or handoff-active?
+        (and (>= r-bases 2) (>= workers 24)))) ; pro-data: >= 2 bases & >= 24w attaches missing TechLabs/Reactors before filler
+  (define multi-rax-addon-backlog?
+    (and (eq? race 'Terran)
+         (>= r-bases 2)
+         (>= (count-equivalent-structures rdy 'barracks) 3) ; pro-data: >= 3 ready Barracks attaches/reserves Reactors/TechLabs on bare Rax #3+
+         (> (ledger-open-slot-count ledger 'barracks-bare) 0)))
+  (define pressure-addons-allowed?
+    (and mature-terran-addons?
+         (not (eq? posture 'defend-worker-rush))
+         (or multi-rax-addon-backlog?
+             (and (not early-inner-breach?)
+                  (or (not imminent-home-danger?)
+                      (and (>= r-bases 2) ; pro-data: >= 2 bases midgame defense attaches Factory/Starport TechLab/Reactor
+                           (>= (resource-ledger-avail-min ledger) 150))))))) ; physics: >= 150M leaves defender mineral liquidity
+  (define early-desired-addons
+    (if (eq? race 'Terran)
+        (let* ([open-ht-ea (resource-ledger-open-slots ledger)]
+               [saved-sp-bare (and (not handoff-active?)
+                                   (< (count-equivalent-structures tot 'starport) 2)
+                                   (hash-ref open-ht-ea 'starport-bare #f))])
+          (when (and saved-sp-bare (> saved-sp-bare 0))
+            (hash-set! open-ht-ea 'starport-bare 0)) ; physics: never attach unsolicited Starport addon pre-handoff
+          (define res-ea
+            (plan-terran-addons! ledger
+                                 input
+                                 comp-mix
+                                 pressure-addons-allowed?
+                                 #:allow-reserve? (or (not imminent-home-danger?) multi-rax-addon-backlog?)))
+          (when (and saved-sp-bare (> saved-sp-bare 0))
+            (hash-set! open-ht-ea 'starport-bare saved-sp-bare))
+          res-ea)
+        (hasheq)))
+
+  (when needs-addon-decision? (commit-air-counter! 'viking-fighter))
+
   (define enemy-terran-cvw-mech-sup-main
     (if (eq? enemy-race 'Terran)
         (+ (* 3.0 (max (ht-fl enemy-dist 'cyclone 0.0) (obs-enemy-unit-cnt-pre 'cyclone))) ; sc2-constant: 3.0 supply per Cyclone
@@ -14950,9 +15050,6 @@
              (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))
     (commit-splash! (zvz-splash-step ledger input) 'counter-comp-train))
 
-  (define (composition-candidate? u weight)
-    (and (> weight 0.02) (not (memq u suppressed-units)))) ; governor-param: Step 6 candidate floor
-
   ;; An idle producer competes for the worker budget only if the current
   ;; composition can use it. Recheck after combat has consumed slots and gas.
   (define (heavy-order-ready?)
@@ -15323,8 +15420,6 @@
         (>= (ht-fl enemy-dist 'reaper 0.0) 2.0) ; pro-data: >= 2 Reapers unlocks continuous Marauder/Tank on 1 base
         (< (count-equivalent-units units 'marauder) 1))) ; physics: guarantee 1st Marauder on 1st TechLab even pre-handoff
 
-  (define eff-vis-air-val-for-sup
-    (if (or suspect-corner-float? enemy-ths-cleared?) fp-vis-air-val raw-fp-vis-air-val))
   (define enemy-air-sup-main
     (max (/ eff-vis-air-val-for-sup 112.5) ; physics: ~112.5 resource value per air supply fallback
          (for/fold ([as 0.0]) ([(e cnt) (in-hash enemy-dist)])
@@ -15360,49 +15455,7 @@
          (> (count-equivalent-structures rdy 'greater-spire) 0)
          (>= ally-aa-sup-main (* 0.85 enemy-air-sup-main)) ; physics: allied AA supply covers >= 0.85x enemy air supply
          (>= enemy-gnd-siege-val-main 800.0))) ; physics: >= 800 enemy ground siege value warrants Brood Lord morphs
-  ;; W47-OPEN-2b + W48-OPEN-3: Continuous supply-proportional Terran Viking parity (ZERO hardcoded integer caps!)
-  (define-values (terran-vik-threat-sup-main tv-air-csup-main _tv-col-sup ally-viking-sup-main _tv-nonvik-aa
-                  terran-aa-parity-ratio-main viking-target-sup-cap-main)
-    (if (eq? race 'Terran)
-        (compute-terran-aa-parity-metrics
-         enemy-dist units rdy
-         #:extra-air-sup (if (or suspect-corner-float? flying-enemy-bldg?)
-                             (max 8.0 (/ eff-vis-air-val-for-sup 112.5)) ; physics: >= 8.0 supply mobile air hunters for lifted structures
-                             0.0)
-         #:ignore-ground-aa? (or suspect-corner-float? flying-enemy-bldg?))
-        (values 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-  (define terran-aa-parity-target-main
-    (if terran-heavy-cap-air-main?
-        (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-main 8.0) 16.0) 0.0 1.0))) ; physics: W57-P0-1 scales AA parity target smoothly from 1.39x to 1.80x vs heavy capital air
-        1.25)) ; physics: 1.25x baseline proportional AA parity target
-  (define terran-cap-air-vik-parity-sup-main
-    (+ (* 1.35 enemy-cap-air-sup-main) ; physics: W62-P0-2B 1.35x capital-air live Viking parity bound (#5188648)
-       (* 0.50 (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) ; physics: 0.50x Phoenix escort Viking parity allowance
-       (* 1.25 _tv-col-sup))) ; physics: 1.25x Colossus air-targetable allowance
-  (define terran-cap-air-vik-parity-met-main?
-    (and (eq? race 'Terran)
-         terran-heavy-cap-air-main?
-         (<= (- tv-air-csup-main enemy-cap-air-sup-main (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) 4.0) ; physics: no separate large non-capital air fleet
-         (>= ally-viking-sup-main terran-cap-air-vik-parity-sup-main)))
-  (define terran-aa-parity-met?
-    (and (eq? race 'Terran)
-         (>= terran-aa-parity-ratio-main terran-aa-parity-target-main) ; physics: proportional allied AA parity vs enemy air-combat + Colossus supply
-         (not (and (or suspect-corner-float? flying-enemy-bldg?) (< ally-flyer-aa-sup 8.0)))))
-  (define ally-thor-sup-main
-    (if (eq? race 'Terran)
-        (* 6.0 (exact->inexact (count-equivalent-units units 'thor))) ; sc2-constant: 6.0 supply per Thor
-        0.0))
-  (define thor-needs-open-fac-tl?
-    (and terran-heavy-cap-air-main?
-         (not (memq 'thor suppressed-units))
-         (not (and (eq? enemy-race 'Terran)
-                   (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 Battlecruiser slot in TvT
-                   (> (count-equivalent-structures rdy 'fusion-core) 0)
-                   (> (ledger-open-slot-count ledger 'starport-techlab) 0)
-                   (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08))) ; physics: yield final 194/200 6-supply TvT BC slot when FusionCore+StarportTechLab ready
-         (tech-prereqs-ready? 'thor rdy units r-upgs)
-         (> (ledger-open-slot-count ledger 'factory-techlab) 0)
-         (< ally-thor-sup-main thor-target-sup-main))) ; physics: W57-P0-1 open FactoryTechLab + Armory keeps 11t HIP Thors building nonstop vs heavy capital air
+  (define thor-needs-open-fac-tl? (thor-slot-due?))
   (define enemy-tank-cnt-main
     (max e-tank-cnt-pre
          (+ (max (ht-fl enemy-dist 'siege-tank 0.0) (obs-enemy-unit-cnt-pre 'siege-tank))
@@ -16332,15 +16385,11 @@
                        [else
                         '(phoenix void-ray tempest stalker archon carrier)])]
           [else      (cond
-                       [(and (eq? enemy-race 'Terran)
-                             (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 Battlecruiser slot in TvT
-                             (> (count-equivalent-structures rdy 'fusion-core) 0)
-                             (> (ledger-open-slot-count ledger 'starport-techlab) 0)
-                             (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08)
+                       [(and (last-bc-slot?)
                              (>= (resource-ledger-avail-min ledger) 400) ; sc2-constant: 400M Battlecruiser cost
                              (>= (resource-ledger-avail-gas ledger) 300)) ; sc2-constant: 300G Battlecruiser cost
                         '(battlecruiser viking-fighter thor raven marine)]
-                       [(and thor-needs-open-fac-tl? (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))
+                       [(thor-before-viking?)
                         '(thor viking-fighter raven marine battlecruiser)] ; physics: W57-P0-1 keep 11t HIP Thors interleaved ahead of Viking drain on open FactoryTechLab
                        [prefer-armored-aa?
                         '(viking-fighter thor battlecruiser raven marine)]
@@ -16490,7 +16539,7 @@
                  (>= (resource-ledger-avail-gas ledger) 300)) ; sc2-constant: 300G Battlecruiser cost
             (append (filter (lambda (v) (eq? (vector-ref v 0) 'battlecruiser)) all-aa)
                     (filter (lambda (v) (not (eq? (vector-ref v 0) 'battlecruiser))) all-aa))]
-           [(and thor-needs-open-fac-tl? (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))
+           [(thor-before-viking?)
             (append (filter (lambda (v) (eq? (vector-ref v 0) 'thor)) all-aa)
                     (filter (lambda (v) (not (eq? (vector-ref v 0) 'thor))) all-aa))] ; physics: W57-P0-1 keep 11t HIP Thor ahead of Ghost/Viking when Thor comes from extra-aa
            [else all-aa]))
@@ -16734,16 +16783,13 @@
     (define high-bank-gas-wait?
       (and (>= (resource-ledger-avail-min ledger) 500) ; physics: >= 500M mineral bank spends into Barracks/Factory instead of Viking gas lock
            (< (resource-ledger-avail-gas ledger) 75))) ; sc2-constant: 75G Viking gas cost
-    (define yield-viking-escrow-to-thor?
-      (and thor-needs-open-fac-tl?
-           (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main))
-           (>= (resource-ledger-avail-gas ledger) 130))) ; physics: W57-P0-1 >= 130G (65% of 200G Thor) stops sav=viking-fighter from starving ready open FactoryTechLab Thor
     (and (eq? race 'Terran)
          open-sp-now?
+         (positive? (remaining-viking-orders))
          (>= (resource-ledger-avail-gas ledger) 50) ; physics: W54-P0-4B >= 50G (>= 65% of 75G Viking) prevents low-gas sav=viking-fighter lock
          (not low-air-ground-crisis?)
          (not high-bank-gas-wait?)
-         (not yield-viking-escrow-to-thor?)
+         (not (yield-viking-to-thor?))
          (or corner-float-hunt?
              (and (not terran-aa-parity-met?)
                   (not terran-cap-air-vik-parity-met-main?) ; physics: W62-P0-2B never hold Viking escrow past live 1.35x cap-air + 0.50x Phoenix parity
@@ -17338,10 +17384,6 @@
               lv)))
       (define enemy-light-gnd-share-cc
         (if (> enemy-tot-val 0.0) (/ enemy-light-gnd-val-cc enemy-tot-val) 0.0))
-      (define viking-rem-cap-cmds
-        (if (or terran-aa-parity-met? terran-cap-air-vik-parity-met-main? (<= viking-target-sup-cap-main 0.0))
-            0
-            (max 0 (inexact->exact (ceiling (/ (max 0.0 (- viking-target-sup-cap-main ally-viking-sup-main)) 2.0)))))) ; physics: continuous supply-proportional Viking slots
       (define oracle-rem-cum-slots
         (max 0 (- oracle-max-cum-cnt (+ prod-oracles-main (same-step-committed-unit-cnt ledger 'oracle)))))
       (define oracle-rem-cap-cmds
@@ -17517,7 +17559,7 @@
            (max 0 (min (quotient open-cnt units-per-cmd)
                        (- zerg-queen-target-cnt-main (count-equivalent-units units 'queen))))] ; physics: W53-P0-3 continuous active-base+creep+air Queen cap
           [(memq u '(viking viking-fighter))
-           (min (quotient open-cnt units-per-cmd) viking-rem-cap-cmds)]
+           (min (quotient open-cnt units-per-cmd) (remaining-viking-orders))]
           [(eq? u 'oracle)
            (min (quotient open-cnt units-per-cmd) oracle-rem-cap-cmds)]
           [(eq? u 'ghost)
@@ -18920,11 +18962,7 @@
           (cond
             [(eq? bu 'corruptor)
              (min max-s-cmds0 (max 0 (- corruptor-max-cnt (count-equivalent-units units 'corruptor))))]
-            [(memq bu '(viking viking-fighter))
-             (min max-s-cmds0
-                  (if (or terran-aa-parity-met? terran-cap-air-vik-parity-met-main?)
-                      0
-                      (max 0 (inexact->exact (ceiling (/ (max 0.0 (- viking-target-sup-cap-main ally-viking-sup-main)) 2.0))))))]
+            [(memq bu '(viking viking-fighter)) (min max-s-cmds0 (remaining-viking-orders))]
             [else max-s-cmds0]))
         (when (> max-s-cmds 0)
           (define bm (step-cmd-min-cost bu bn))
