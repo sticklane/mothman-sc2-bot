@@ -5,7 +5,7 @@
          (only-in "../sc2-ground-distance.rkt" sc2-ground-bfs?)
          "../sc2-game-constants.rkt")
 
-(provide worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
+(provide worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
          armed-cannon? cannon-worker-range air-only-weapons?)
 
 ;; A flight can threaten buildings or other aircraft without firing on
@@ -56,9 +56,30 @@
             (values wx wy d id)
             (values x y best tag)))))
 
+;; Each live circle supplies its center, damage radius and worker buffer.
+;; A worker already inside the buffer may leave along an outward segment.
+(define (worker-route-hazard circles sx sy tx ty #:within [within #f])
+  (define dx (- tx sx))
+  (define dy (- ty sy))
+  (define len2 (+ (* dx dx) (* dy dy)))
+  (for/or ([c (in-list circles)])
+    (define x (- (vector-ref c 0) sx))
+    (define y (- (vector-ref c 1) sy))
+    ;; Saturation receives compact patch circles with one clearance.
+    (define r (vector-ref c (if (= (vector-length c) 3) 2 3)))
+    (define dot (+ (* dx x) (* dy y)))
+    (define t (if (positive? len2) (min 1.0 (max 0.0 (/ dot len2))) 0.0))
+    (define ax (- x (* t dx)))
+    (define ay (- y (* t dy)))
+    (and (or (not within) (<= (+ (* x x) (* y y)) (* (+ r within) (+ r within))))
+         (<= (+ (* ax ax) (* ay ay)) (* r r))
+         (or (positive? dot)
+             (<= (+ (* (- x dx) (- x dx)) (* (- y dy) (- y dy))) (* r r)))
+         c)))
+
 ;; Re-evaluate live threats on every segment, even when both endpoints
 ;; are away from the starting base. Carry deployment time across turns.
-(define (make-worker-route-check fp home)
+(define (make-worker-route-check fp home #:circles [circles null] #:weapons? [weapons? #t])
   (define (hall? x y)
     (fp-grid-ormap-within
      (frame-perception-ally-all-grid fp) (+ x 0.5) (+ y 0.5) 0.75 ; physics: center of tile
@@ -75,12 +96,14 @@
          (define p (car pts))
          (define dx (- (car p) x))
          (define dy (- (cdr p) y))
-         (or (segment-exposed? fp x y (car p) (cdr p) remaining #t #f include-workers? (and escaping? (= x sx) (= y sy)))
+         (or (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
+             (and weapons? (segment-exposed? fp x y (car p) (cdr p) remaining #t #f include-workers? (and escaping? (= x sx) (= y sy))))
              (loop (car p) (cdr p) (cdr pts)
                    (if (positive? remaining)
                        (max 0.0 (- remaining (sqrt (+ (* dx dx) (* dy dy)))))
                        0.0)))]
-        [else (segment-exposed? fp x y tx ty remaining #f #f include-workers? (and escaping? (= x sx) (= y sy)))]))))
+        [else (or (and (pair? circles) (worker-route-hazard circles x y tx ty))
+                  (and weapons? (segment-exposed? fp x y tx ty remaining #f #f include-workers? (and escaping? (= x sx) (= y sy)))))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.

@@ -8,7 +8,8 @@
 (require racket/flonum
          racket/math)
 
-(provide FAIRPLAY-VIEWPORT-WIDTH
+(provide fairplay-minimap-coordinate
+         FAIRPLAY-VIEWPORT-WIDTH
          FAIRPLAY-VIEWPORT-HEIGHT
          FAIRPLAY-LOOPS-PER-SEC
          FAIRPLAY-LOOPS-PER-MIN
@@ -91,6 +92,9 @@
        (fl<= fx (fl+ fcx hw))
        (fl>= fy (fl- fcy hh))
        (fl<= fy (fl+ fcy hh))))
+
+(define (fairplay-minimap-coordinate v)
+  (quantize-fairplay-grid v FAIRPLAY-MINIMAP-GRID-TILES))
 
 (define (quantize-fairplay-grid v grid-tiles)
   (define g (exact->inexact grid-tiles))

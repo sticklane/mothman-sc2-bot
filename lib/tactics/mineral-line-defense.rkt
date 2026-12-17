@@ -34,6 +34,7 @@
          racket/set
          "../sc2-game-constants.rkt"
          "air-cover.rkt"
+         "worker-escape.rkt"
          (prefix-in placement: "../sc2-placement.rkt")
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt")
@@ -310,7 +311,10 @@
           [(and friendly? (or (= eid 6) (eq? etp 'scanner-sweep))) ; sc2-constant: EffectId 6 = ScannerSweep
            (define sr (if (> raw-r 1.0) raw-r 12.5)) ; physics: 13.0t Scanner Sweep detection radius
            (values haz (cons (vector ex ey sr) scans))]
-          ;; Bile can hit our own miners even if they enter after the cast.
+          ;; Both sides take damage from Storm and Bile.
+          [(or (= eid 1) (memq etp '(psi-storm psionic-storm)))
+           (define r (if (> raw-r 0.5) raw-r (sc2-spell-effect-radius 'psi-storm)))
+           (values (cons (vector ex ey r (+ r 0.85) (+ r 1.35)) haz) scans)] ; physics: body and patch clearance
           [(or (= eid 11) (eq? etp 'corrosive-bile))
            (define r (if (> raw-r 0.3) raw-r 1.0)) ; sc2-constant: Corrosive Bile impact zone
            (values (cons (vector ex ey r (+ r 0.95) (+ r 1.45)) haz) scans)] ; physics: +0.95t Bile dodge < +1.45t patch keep-out hysteresis
@@ -320,9 +324,6 @@
                   (memq etp '(liberator-defender-zone-setup liberator-defender-zone)))
               (define r (if (> raw-r 1.0) raw-r 5.0)) ; sc2-constant: 5.0t Liberator Defender Zone radius
               (values (cons (vector ex ey r (+ r 0.65) (+ r 1.15)) haz) scans)] ; physics: +0.65t worker dodge < +1.15t patch keep-out hysteresis
-             [(or (= eid 1) (eq? etp 'psi-storm))
-              (define r (if (> raw-r 0.5) raw-r 1.5)) ; sc2-constant: 1.5t Psi Storm radius
-              (values (cons (vector ex ey r (+ r 0.85) (+ r 1.35)) haz) scans)] ; physics: +0.85t worker dodge < +1.35t patch keep-out hysteresis
              [(or (= eid 12) (eq? etp 'lurker-spines))
               (define r (if (> raw-r 0.5) raw-r 1.5)) ; sc2-constant: Lurker Spines line burst
               (values (cons (vector ex ey r (+ r 0.85) (+ r 1.35)) haz) scans)] ; physics: +0.85t Spines dodge < +1.35t patch keep-out hysteresis
@@ -880,6 +881,7 @@
          #:base-y base-y
          #:perception step-fp
          #:effects [raw-effects '()]
+         #:minimap-coordinate [minimap-coordinate round]
          #:cannon-hazards [cannon-hazards (home-cannon-hazards step-fp)]
          #:l2s raid-evac-l2s
          #:cold-init-or-rewind? cold-init-or-rewind?
@@ -2270,7 +2272,7 @@
           (and (fp-entry-true-worker? e) (not (fp-entry-hallucination? e))
                (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))) ; physics: visible units
         #:include-bldgs? #f))
-     (define exposed? (make-worker-route-check step-fp home-grid))
+     (define exposed? (make-worker-route-check step-fp home-grid #:circles effects))
      (define (route-exposed? x y tx ty #:escaping? [escaping? #f])
        (exposed? x y tx ty #:include-workers? #t #:escaping? escaping?))
      ;; A cohort already crossing to a clear base should not turn back
@@ -2973,21 +2975,80 @@
                             out-intents))))]
            [else (release-raid-base-workers! tid)]))))
 
-     ;; Active Hostile `obs 'effects` Circle Lateral Patch-Dodge (1-Base & Multi-Base, `sc2-def-rd21`):
-     ;; Keeps `v2-raid-evac-state-ht` & `v2-raid-evac-worker-ht` untouched on 1 base (`W58-P0-1D` contract)
-     ;; while displacing any worker inside `r + 1.35t` of a Liberator Defender Zone / PsiStorm / Bile / Spines
-     ;; laterally onto safe unzoned patches or safe TownHall flank!
-     (cond
-       [(null? hostile-effect-circles)
-        (for ([wid (in-list (hash-keys effect-dodge-ht))])
-          (hash-remove! effect-dodge-ht wid)
-          (when (and (hash-has-key? workers-by-id wid)
-                     (not (set-member? raid-evac-active-wset wid))
-                     (not (set-member? claimed-builders wid))
-                     (not (set-member? leased-def-set wid)))
-            (hash-set! rel-def-ht wid frame)))]
-       [else
-        (define still-zoned-wids (mutable-seteqv))
+     ;; Resolve local escapes before dispatch. A worker can be outside
+     ;; every surviving base and still have a pending return to mining.
+     (define still-zoned-wids (mutable-seteqv))
+     (define (dispatch-dodge! tid dx-d dy-d due-dodge-ws)
+      (when (pair? due-dodge-ws)
+        (define on-vp-dws
+          (if vp-fix-raid?
+              (filter (lambda (w)
+                        (in-viewport-box? eff-cam-x eff-cam-y
+                                          (safe-fl (hash-ref w 'x dx-d) dx-d)
+                                          (safe-fl (hash-ref w 'y dy-d) dy-d)
+                                          22.0 15.0))
+                      due-dodge-ws)
+              '()))
+        (define ndw (exact->inexact (length due-dodge-ws)))
+        (define dwcx (/ (for/sum ([w (in-list due-dodge-ws)]) (safe-fl (hash-ref w 'x dx-d) dx-d)) ndw))
+        (define dwcy (/ (for/sum ([w (in-list due-dodge-ws)]) (safe-fl (hash-ref w 'y dy-d) dy-d)) ndw))
+        (cond
+          [(pair? on-vp-dws)
+           (define dtags (map (lambda (w) (hash-ref w 'id 0)) on-vp-dws))
+           (for ([dwid (in-list dtags)])
+             (set! out-effect-commits (cons (vector dwid tid dx-d dy-d) out-effect-commits)))
+           (set! out-intents
+                 (cons (make-mld-intent
+                        #:source 'macro-scout #:priority 0
+                        #:squad-or-group-id (string->symbol (format "effect-dodge-~a-~a-~a" tid dx-d dy-d))
+                        #:unit-tags dtags #:ability-id 16 #:target-kind 'point
+                        #:target-x dx-d #:target-y dy-d)
+                       out-intents))]
+          [else
+           (set! out-cam-bids
+                 (cons (mld-camera-spec 'raid-evac dwcx dwcy 1.24 #t 12)
+                       out-cam-bids))])))
+     (define (available? w)
+       (define id (hash-ref w 'id 0))
+       (and (> id 0) (not (set-member? claimed-builders id))
+            (not (set-member? leased-def-set id))
+            (not (set-member? proxy-wset-all id))
+            (not (eqv? id active-scout-wid-now))
+            (not (eqv? id pending-scout-wid))))
+     (when (and allow-raid-evac?
+                (or (pair? effects) (not (hash-empty? ret-wht))
+                    (positive? (fp-enemy-count step-fp 'high-templar))))
+       (define proposed
+         (for/hasheqv ([v (in-list out-raid-commits)])
+           (values (vector-ref v 0) (cons (vector-ref v 2) (vector-ref v 3)))))
+       (define escapes (worker-escapes step-fp map-grids workers effects ret-wht available? proposed
+                                       #:coordinate minimap-coordinate))
+       (unless (hash-empty? escapes)
+         ;; A competing proposal can claim a tag even when no click is
+         ;; admitted. Remove both that proposal and its pending commit.
+         (define (keep? tag) (not (hash-has-key? escapes tag)))
+         (set! out-intents
+               (for/list ([order (in-list out-intents)]
+                          #:do [(define ids (filter keep? (mld-intent-spec-unit-tags order)))]
+                          #:when (pair? ids))
+                 (struct-copy mld-intent-spec order [unit-tags ids])))
+         (set! out-raid-commits
+               (filter (lambda (v) (keep? (vector-ref v 0))) out-raid-commits))
+         (define batches (make-hash))
+         (for ([(wid pt) (in-hash escapes)])
+           (set-add! still-zoned-wids wid)
+           (set-add! raid-evac-active-wset wid)
+           (hash-remove! rel-def-ht wid)
+           (when pt
+             (define prior (hash-ref effect-dodge-ht wid #f))
+             (unless (and prior (evac-target? (car pt) (cdr pt) prior)
+                          (< (- frame (vector-ref prior 1)) (SC2-SECONDS->FRAMES 0.71))) ; governor-param: interrupted dodge retry
+               (hash-update! batches pt (lambda (ws) (cons (hash-ref workers-by-id wid) ws)) null))))
+         (for ([(pt ws) (in-hash batches)])
+           (dispatch-dodge! 0 (car pt) (cdr pt) ws))))
+
+     ;; Stationary miners can also be gathering toward a covered patch.
+     (when (pair? hostile-effect-circles)
         (for ([th (in-list ready-gnd-ths)]
               #:when (not (hash-has-key? raid-evac-state-ht (hash-ref th 'id 0))))
           (define tid (hash-ref th 'id 0))
@@ -3059,10 +3120,7 @@
             (define zoned-ws
               (filter (lambda (w)
                         (define wid (hash-ref w 'id 0))
-                        (and (> wid 0)
-                             (not (set-member? claimed-builders wid))
-                             (not (set-member? leased-def-set wid))
-                             (not (set-member? proxy-wset-all wid))
+                        (and (available? w) (not (set-member? still-zoned-wids wid))
                              (let ([wx (safe-fl (hash-ref w 'x 9999.0) 9999.0)]
                                    [wy (safe-fl (hash-ref w 'y 9999.0) 9999.0)])
                                (and (<= (dist2d wx wy thx thy) 13.5)
@@ -3079,7 +3137,6 @@
               (hash-remove! rel-def-ht wid)
               (define prev-dv (hash-ref effect-dodge-ht wid #f))
               (define prev-cf (if (and (vector? prev-dv) (= (vector-ref prev-dv 0) tid)) (vector-ref prev-dv 1) -1000))
-              (hash-set! effect-dodge-ht wid (vector tid prev-cf dx-d dy-d))
               (define eff-cf (if (< frame prev-cf) -1000 prev-cf))
               (define w-ab (safe-int (hash-ref w 'order-ability-id 0) 0))
               (when (and (or (gathering-into-danger? w)
@@ -3090,44 +3147,16 @@
                          (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 1.43)) ; governor-param: 32f (~1.43s) circle-dodge retry
                              (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 0.71)) (not (= w-ab 16)))))
                 (set! due-dodge-ws (cons w due-dodge-ws))))
-            (when (pair? due-dodge-ws)
-              (define on-vp-dws
-                (if vp-fix-raid?
-                    (filter (lambda (w)
-                              (in-viewport-box? eff-cam-x eff-cam-y
-                                                (safe-fl (hash-ref w 'x thx) thx)
-                                                (safe-fl (hash-ref w 'y thy) thy)
-                                                22.0 15.0))
-                            due-dodge-ws)
-                    '()))
-              (define ndw (exact->inexact (length due-dodge-ws)))
-              (define dwcx (/ (for/sum ([w (in-list due-dodge-ws)]) (safe-fl (hash-ref w 'x thx) thx)) ndw))
-              (define dwcy (/ (for/sum ([w (in-list due-dodge-ws)]) (safe-fl (hash-ref w 'y thy) thy)) ndw))
-              (cond
-                [(pair? on-vp-dws)
-                 (define dtags (map (lambda (w) (hash-ref w 'id 0)) on-vp-dws))
-                 (for ([dwid (in-list dtags)])
-                   (set! out-effect-commits (cons (vector dwid tid dx-d dy-d) out-effect-commits)))
-                 (set! out-intents
-                       (cons (make-mld-intent
-                              #:source 'macro-scout #:priority 0
-                              #:squad-or-group-id (string->symbol (format "effect-dodge-~a" tid))
-                              #:unit-tags dtags #:ability-id 16 #:target-kind 'point
-                              #:target-x dx-d #:target-y dy-d)
-                             out-intents))]
-                [else
-                 (set! out-cam-bids
-                       (cons (mld-camera-spec 'raid-evac dwcx dwcy 1.24 #t 12)
-                             out-cam-bids))]))))
-        ;; Release workers that have safely stepped outside all hostile effect circles so saturation resumes on safe patches!
-        (for ([wid (in-list (hash-keys effect-dodge-ht))])
-          (unless (set-member? still-zoned-wids wid)
-            (hash-remove! effect-dodge-ht wid)
-            (when (and (hash-has-key? workers-by-id wid)
-                       (not (set-member? raid-evac-active-wset wid))
-                       (not (set-member? claimed-builders wid))
-                       (not (set-member? leased-def-set wid)))
-              (hash-set! rel-def-ht wid frame))))]))
+            (dispatch-dodge! tid dx-d dy-d due-dodge-ws))))
+     ;; Release only after both the order and the worker are safe.
+     (for ([wid (in-list (hash-keys effect-dodge-ht))])
+       (unless (set-member? still-zoned-wids wid)
+         (hash-remove! effect-dodge-ht wid)
+         (when (and (hash-has-key? workers-by-id wid)
+                    (not (set-member? raid-evac-active-wset wid))
+                    (not (hash-has-key? ret-wht wid))
+                    (available? (hash-ref workers-by-id wid)))
+           (hash-set! rel-def-ht wid frame)))))
 
   (mineral-line-defense-result
    raid-evac-active-wset

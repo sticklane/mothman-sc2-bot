@@ -13790,6 +13790,7 @@
      #:base-y base-y
      #:perception step-fp
      #:effects (hash-ref obs 'effects '())
+     #:minimap-coordinate fp2:fairplay-minimap-coordinate
      #:cannon-hazards cannon-hazards
      #:l2s raid-evac-l2s
      #:cold-init-or-rewind? cold-init-or-rewind?
@@ -14323,7 +14324,8 @@
 
     (when (positive? (hash-count ret-wht))
       (set! pending-returns
-            (wsat:worker-return-batches sat-workers sat-bases ret-wht frame step-fp our-ground-bfs))
+            (wsat:worker-return-batches sat-workers sat-bases ret-wht frame step-fp our-ground-bfs
+                                        #:evacuating raid-evac-active-wset #:circles zoned-keepout-circles))
       (for ([batch (in-list pending-returns)])
         (define th (car batch))
         (define urgent?

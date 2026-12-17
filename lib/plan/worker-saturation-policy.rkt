@@ -538,19 +538,20 @@
 
 ;; A scout and workers displaced by different raids can be on opposite sides
 ;; of the same fight. Choose a route per worker before batching MOVE orders.
-(define (worker-return-batches workers bases returning frame fp home)
+(define (worker-return-batches workers bases returning frame fp home
+                               #:evacuating [evacuating (seteqv)] #:circles [circles null])
   (define anchors
     (for/list ([b (in-list bases)]
                #:when (and (sat-base-info-ready? b)
                            (not (base-is-flying? b))
                            (not (th-lethal-evac? b))))
       b))
-  (define exposed? (make-worker-route-check fp home))
+  (define exposed? (make-worker-route-check fp home #:circles circles))
   (define groups (make-hasheq))
   (for ([w (in-list workers)] #:when (pair? anchors))
     (define id (sat-worker-info-tag w))
     (define last-frame (hash-ref returning id #f))
-    (when (and last-frame
+    (when (and last-frame (not (set-member? evacuating id))
                (>= (- frame last-frame)
                    (if (zero? (worker-ab w))
                        (SC2-SECONDS->FRAMES 2.14) ; governor-param: idle recovery

@@ -1,0 +1,128 @@
+#lang racket/base
+(require racket/list racket/math
+         "../perception/frame-perception.rkt"
+         "../perception/worker-route.rkt"
+         "../sc2-game-constants.rkt"
+         (only-in "../sc2-placement.rkt" sc2-grid-pathable?))
+(provide worker-escapes)
+
+;; A stopped group can outlive its base. Judge current orders from the
+;; workers' positions, even if the next mining route is still blocked.
+(define (distance x y px py) (sqrt (+ (sqr (- x px)) (sqr (- y py)))))
+(define (visible? e)
+  (and (not (fp-entry-hallucination? e))
+       (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+
+(define (worker-escapes fp grids workers effects returning available? proposed
+                        #:coordinate [coordinate round])
+  (define home (and (hash? grids) (hash-ref grids 'our-ground-bfs #f)))
+  (define exposed? (make-worker-route-check fp home #:circles effects))
+  (define blocked? (make-worker-route-check fp home #:circles effects #:weapons? #f))
+  (define grid (frame-perception-enemy-all-grid fp))
+  (define ht? (positive? (fp-enemy-count fp 'high-templar)))
+  (define blast (sc2-spell-effect-radius 'psi-storm))
+  (define reach
+    (+ (sc2-spell-cast-range 'psi-storm) blast
+       (* 2.14 (hash-ref (sc2-unit-combat-stats 'high-templar) 'speed)))) ; physics: caster approach during group retry
+  (define stride (* 2.14 (hash-ref (sc2-unit-combat-stats 'drone) 'speed))) ; physics: travel before group retry
+  (define (caster? e)
+    (and (eq? (fp-entry-sym e) 'high-templar) (visible? e)
+         (>= (or (hash-ref (fp-entry-unit e) 'energy #f) 0) (sc2-spell-energy 'psi-storm))))
+  (define (armed? e)
+    (and (visible? e) (fp-entry-combat? e) (not (fp-entry-true-worker? e))
+         (sc2-unit-can-attack-ground? (fp-entry-sym e))))
+  (define groups (make-hash))
+  (define escapes (make-hasheqv))
+  (for ([w (in-list workers)] #:when (available? w))
+    (define tag (hash-ref w 'id))
+    (define x (hash-ref w 'x))
+    (define y (hash-ref w 'y))
+    (define ab (hash-ref w 'order-ability-id 0))
+    (define tx (and (eqv? ab 16) (hash-ref w 'order-target-x #f)))
+    (define ty (and (eqv? ab 16) (hash-ref w 'order-target-y #f)))
+    (define moving? (and (real? tx) (real? ty)))
+    (define next (hash-ref proposed tag #f))
+    ;; Distant closures are handled by the normal raid route planner,
+    ;; which can redirect the entire group to another working base.
+    (define (close-hit px py)
+      (worker-route-hazard effects x y px py #:within stride))
+    (define hit
+      (or (and moving? (close-hit tx ty))
+          (and next (or (close-hit (car next) (cdr next))
+                        (close-hit (coordinate (car next)) (coordinate (cdr next)))))
+          (worker-route-hazard effects x y x y)))
+    (define nearby (and ht? (or moving? (eqv? ab 0) next)
+                        (fp-grid-nearest grid x y reach #:pred caster?)))
+    (define caster
+      (and nearby
+           ;; Two workers within a spell diameter can be hit together.
+           (> (fp-grid-count-within (frame-perception-ally-ground-grid fp)
+                                    x y (* 2.0 blast) #:pred fp-entry-true-worker?) 1)
+           nearby))
+    (define threat
+      (or caster (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
+                      (fp-grid-nearest grid x y 16.0 #:pred armed?)))) ; physics: mineral defense breach perimeter
+    (when (or threat hit)
+      (define hx (if hit (vector-ref hit 0) (fp-entry-x threat)))
+      (define hy (if hit (vector-ref hit 1) (fp-entry-y threat)))
+      (define (outward? px py)
+        (and (>= (+ (* (- px x) (- x hx)) (* (- py y) (- y hy))) 0)
+             (> (distance px py hx hy) (+ (distance x y hx hy) (unit-collision-radius 'drone)))
+             (not (exposed? x y px py #:escaping? #t))))
+      (cond
+        ;; A clear flight keeps ownership until the danger passes.
+        [(and moving? (outward? tx ty)) (hash-set! escapes tag #f)]
+        [(and next (outward? (car next) (cdr next))
+              (outward? (coordinate (car next)) (coordinate (cdr next)))) (void)]
+        [else (hash-update! groups (cons hx hy) (lambda (ws) (cons w ws)) null)])))
+  (for ([(center ws) (in-hash groups)])
+    (define-values (cx cy) (worker-group-origin home ws))
+    (define ax (- cx (car center)))
+    (define ay (- cy (cdr center)))
+    (define angle (if (and (zero? ax) (zero? ay)) 0.0 (atan ay ax)))
+    ;; Both flanks can share destinations. At a cliff, try shorter
+    ;; steps and the other flank before abandoning a blocked direction.
+    ;; Use the same legal point before and after camera fixation.
+    (define (options sign)
+      (for*/list ([turn (in-list '(1 0 2 -1 -2 3 -3 4))]
+                  [r (in-list (list (* 4.0 blast) (* 3.0 blast) (* 2.0 blast)))]
+                  #:do [(define a (+ angle (* sign turn (/ pi 4))))
+                        (define px (coordinate (+ cx (* r (cos a)))))
+                        (define py (coordinate (+ cy (* r (sin a)))))]
+                  #:when (and (sc2-grid-pathable? grids px py)
+                              (or (not home) (rational? (home px py)))
+                              (not (worker-route-hazard effects px py px py))))
+        (cons px py)))
+    (define left (options 1))
+    (define right (options -1))
+    (for ([w (in-list ws)])
+      (define x (hash-ref w 'x))
+      (define y (hash-ref w 'y))
+      (define candidates (if (< (* ax (- y cy)) (* ay (- x cx))) right left))
+      (define (away? p)
+        (>= (+ (* (- (car p) x) (- x (car center)))
+               (* (- (cdr p) y) (- y (cdr center)))) 0))
+      (define dst
+        (for/or ([p (in-list candidates)])
+          (and (> (distance (car p) (cdr p) (car center) (cdr center))
+                  (distance x y (car center) (cdr center)))
+               (not (worker-route-hazard effects x y (car p) (cdr p)))
+               (not (exposed? x y (car p) (cdr p) #:escaping? #t)) p)))
+      ;; In a crossfire there may be no exit clear of all weapons.
+      ;; Prefer leaving live area damage over walking through its center.
+      (define exit
+        (or dst
+            (and (worker-route-hazard effects x y x y)
+                 (for/or ([p (in-list candidates)])
+                   (and (away? p)
+                        (not (worker-route-hazard effects x y (car p) (cdr p)))
+                        (not (blocked? x y (car p) (cdr p)))
+                        p)))))
+      ;; Never reinstate an unsafe group order for a trapped member.
+      (define tag (hash-ref w 'id))
+      (define next (hash-ref proposed tag #f))
+      (when (or exit (and next (or (worker-route-hazard effects x y (car next) (cdr next))
+                                   (worker-route-hazard effects x y (coordinate (car next))
+                                                        (coordinate (cdr next))))))
+        (hash-set! escapes tag exit))))
+  escapes)

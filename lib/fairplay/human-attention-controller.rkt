@@ -1952,8 +1952,8 @@
                   (selection-batcher-minimap-ready? sb mc-grp prof frame
                                                     #:urgent-retreat? is-urgent-retreat-it?
                                                     #:shift-queue-followup? is-shift-queue-route-it?))
-              (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
-              (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
+              (define qx (fairplay-minimap-coordinate tx))
+              (define qy (fairplay-minimap-coordinate ty))
               (define click
                 (struct-copy intent-cmd it-mc [target-x qx] [target-y qy] [allow-2box-split? #f]))
               (if is-shift-queue-route-it?

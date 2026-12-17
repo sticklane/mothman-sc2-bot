@@ -1,0 +1,116 @@
+#lang racket/base
+(require rackunit racket/list racket/set
+         "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/perception/worker-route.rkt"
+         "../lib/plan/worker-saturation-policy.rkt"
+         "../lib/tactics/worker-escape.rkt"
+         "../lib/tactics/mineral-line-defense.rkt")
+
+(define (unit tag sym x y)
+  (hash 'id tag 'type sym 'x x 'y y 'build-progress 1.0 'hp 40 'max-hp 40))
+(define workers
+  (for/list ([id (in-range 100 112)])
+    (hash-set (unit id 'drone 80.0 (+ 40.0 (* 0.3 (- id 105)))) 'order-ability-id 0)))
+(define ht (hash-set (unit 200 'high-templar 93.0 40.0) 'energy 75.0))
+(define storm (vector 83.0 40.0 1.5 2.35 2.85))
+(define (move w x y)
+  (hash-set* w 'order-ability-id 16 'order-target-x x 'order-target-y y))
+
+(define (plan ws enemies circles #:proposed [proposed (hasheqv)] #:path [path #f])
+  (worker-escapes (build-frame-perception 11000 ws null enemies null #:race 'Zerg)
+                  path ws circles (hasheqv) (lambda (w) #t) proposed))
+
+(test-case "Both armies take storm damage even when SC2 omits the radius"
+  (for* ([fields (list (hash 'effect-id 1) (hash 'type 'psi-storm) (hash 'type 'psionic-storm))]
+         [side '(1 4)])
+    (define ef (hash-set* fields 'alliance side 'radius 0.0 'x 83.0 'y 40.0))
+    (check-equal? (extract-hostile-keepout-circles (list ef)) (list (vector 83.0 40.0 2.85)))))
+
+(test-case "Interrupt a dangerous crossing, preserve an outward order and ignore a safe flank"
+  (define ws (list (move (car workers) 92.0 40.0)
+                   (move (unit 120 'drone 82.0 40.0) 75.0 40.0)
+                   (move (unit 121 'drone 82.0 51.0) 90.0 51.0)))
+  (define actions (plan ws null (list storm)))
+  (check-false (worker-route-hazard (list storm) 82.0 40.0 75.0 40.0))
+  (check-equal? (hash-ref actions 120) #f)
+  (check-false (hash-has-key? actions 121))
+  (define pt (hash-ref actions 100))
+  (check-false (worker-route-hazard (list storm) 80.0 38.5 (car pt) (cdr pt)))
+  (check-true (hash-empty? (plan ws null null)))
+  (check-true (pair? (hash-ref (plan workers null (list storm)
+                                    #:proposed (hasheqv 100 (cons 96.0 40.0))) 100))))
+
+(test-case "A visible charged caster threatens a clump even before a storm"
+  (define split (plan workers (list ht) null))
+  (check-equal? (hash-count split) (length workers))
+  (check-true (> (length (remove-duplicates (hash-values split))) 1))
+  (for ([pt (in-hash-values split)]) (check-true (< (car pt) 80.0)))
+  (for ([e (list (hash-set ht 'energy 74.0) (hash-set ht 'display-type 2)
+                 (hash-set ht 'is-hallucination #t) (hash-set ht 'x 115.0))])
+    (check-true (hash-empty? (plan workers (list e) null))))
+  (check-true (hash-empty? (plan (list (car workers)) (list ht) null)))
+  (define blocked (plan workers (list ht) null #:path (lambda (x y) (and (>= x 79) (< y 39)))))
+  (check-true (positive? (hash-count blocked)))
+  (for ([pt (in-hash-values blocked)]) (check-true (< (cdr pt) 39.0))))
+
+(test-case "Far from the remaining base, dodge an incoming cast through the live action budget"
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define obs
+    (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 40.0 'base-y 40.0 'natural-x 80.0 'natural-y 40.0
+          'enemy-x 130.0 'enemy-y 130.0 'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
+          'ally-buildings (list (unit 500 'hatchery 40.0 40.0))
+          'ally-units workers))
+  (define (step f enemies)
+    (define r (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units enemies)
+                                      #:skip-sexp-roundtrip? #t))
+    (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+  (step 12000 null)
+  (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x 80.0 #:initial-cam-y 40.0)
+  (define seen (mutable-seteqv))
+  (for ([f (in-range 12004 12044 4)])
+    (define cmds (step f (list ht)))
+    (define confirmed (hash-ref (rt-l2-scratch rt) 'v2-effect-circle-dodge-ht))
+    (for* ([c cmds] [id (fairplay-unit-cmd-unit-tags c)] #:when (<= 100 id 111))
+      (check-equal? (fairplay-unit-cmd-ability-id c) 16)
+      (check-true (> (fairplay-unit-cmd-target-x c) 60.0))
+      (check-true (< (fairplay-unit-cmd-target-x c) 80.0))
+      (check-equal? (vector-ref (hash-ref confirmed id) 1) f)
+      (set-add! seen id))
+    (for ([id (in-hash-keys confirmed)]) (check-true (set-member? seen id))))
+  (check-true (positive? (set-count seen)))
+  (step 12048 null)
+  (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-effect-circle-dodge-ht))))
+
+(test-case "A pending return waits for the dodge and a clear route"
+  (define fp (build-frame-perception 11000 workers null null null #:race 'Zerg))
+  (define hall (sat-base-info 1 'hatchery 120.0 40.0 #t #f 12 16 #f '(801)))
+  (define miner (sat-worker-info 101 'drone 80.0 40.0 0 0 #f #f #t #t))
+  (define (returning active circles)
+    (worker-return-batches (list miner) (list hall) (hasheqv 101 11000) 11112 fp #f
+                           #:evacuating active #:circles circles))
+  (check-equal? (returning (seteqv 101) null) null)
+  (check-equal? (returning (seteqv) (list (vector 98.0 40.0 2.85))) null)
+  (check-equal? (returning (seteqv) null) (list (list hall 101))))
+
+(test-case "An advancing army reaches idle evacuees after their hall disappears"
+  (define marine (unit 207 'marine 90.0 40.0))
+  (define fp (build-frame-perception 11112 workers null (list marine) null #:race 'Zerg))
+  (define plans (worker-escapes fp #f workers null (hasheqv 102 11000 103 11000)
+                                 (lambda (w) (not (= (hash-ref w 'id) 103))) (hasheqv)))
+  (check-equal? (hash-keys plans) '(102))
+  (check-true (< (car (hash-ref plans 102)) 80.0)))
+
+(test-case "Recheck the actual minimap click between overlapping storms"
+  (define w (move (unit 125 'drone 74.82 23.32) 78.0 27.0))
+  (define circles (list (vector 72.87 25.41 1.5 2.35 2.85)
+                        (vector 75.17 23.09 1.5 2.35 2.85)))
+  (define ws (list w))
+  (define fp (build-frame-perception 11000 ws null null null #:race 'Zerg))
+  (define pt (hash-ref (worker-escapes fp #f ws circles (hasheqv) (lambda (_) #t) (hasheqv)
+                                      #:coordinate fairplay-minimap-coordinate) 125))
+  (check-equal? (fairplay-minimap-coordinate (car pt)) (car pt))
+  (check-equal? (fairplay-minimap-coordinate (cdr pt)) (cdr pt))
+  (check-false (worker-route-hazard circles 74.82 23.32 (car pt) (cdr pt))))
