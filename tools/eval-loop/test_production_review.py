@@ -11,6 +11,7 @@ from production_review import (
     analyze,
     army_change,
     attach_orders,
+    attach_splash,
     cached_reports,
     defense_context,
     hall_losses,
@@ -29,6 +30,30 @@ from situations import WINDOW
 
 
 class ProductionReviewTests(unittest.TestCase):
+    def test_splash_stays_separate_across_sides_and_interval_boundaries(self):
+        # 5208077 had two distinct groups of Probe deaths in one interval.
+        report = [[], ["Disruptor"], [
+            [WINDOW - 1, 2, "Probe", 3, 4, "Disruptor", "9.2", "1.1", 0],
+            [WINDOW, 2, "Probe", 4, 5, "Disruptor", "9.2", "2.1", 2],
+            [WINDOW, 2, "Stalker", 5, 6, "Disruptor", "9.2", "3.1", 2],
+            [WINDOW, 2, "Probe", 5, 6, "Disruptor", "8.1", "4.2", 0],
+        ]]
+        data = {"summary": {"losses": 1}, "periods": [{"start": 0}, {"start": 30}]}
+        attach_splash(data, 2, report)
+        self.assertEqual(data["summary"]["losses"], 1)
+        self.assertEqual(data["summary"]["friendly_losses"], 4)
+        self.assertEqual(data["summary"]["friendly_workers"], 3)
+        self.assertEqual([(s["start"], len(s["casualties"]), s["enemy"])
+                          for s in data["splash"]], [(0, 1, 0), (30, 2, 2), (30, 1, 0)])
+        self.assertEqual(data["periods"][1]["friendly"], [{"Probe": 2, "Stalker": 1}, {}])
+        attach_splash(data, 1, report)
+        self.assertEqual(data["summary"]["friendly_workers"], 0)
+        self.assertEqual(data["splash"], [])
+        self.assertEqual(data["periods"][0]["friendly"], [{}, {"Probe": 1}])
+        report[2].append(report[2][0])
+        with self.assertRaisesRegex(ValueError, "Duplicate friendly casualty"):
+            attach_splash(data, 1, report)
+
     def test_relocated_orbital_anchors_defense_only_after_grounded_sighting(self):
         # 5207675. A CC built at (125,57) lifted at 5589. Tracker positions
         # confirm an Orbital at (95,50) before the expansion fell at 19040.
@@ -524,7 +549,9 @@ class ProductionReviewTests(unittest.TestCase):
             }
             protocol.decode_replay_tracker_events.return_value = events
             self.assertNotIn("uncredited_halls", parse("test"))
-            game = parse("test", include_uncredited_halls=True)
+            observed = []
+            game = parse("test", include_uncredited_halls=True, on_tracker_event=observed.append)
+            self.assertEqual(observed, events)
         self.assertEqual(game["uncredited_halls"], [[WINDOW, 1, "OrbitalCommandFlying", 95, 50, 3]])
         decisions = list(extract(game, full_game=True))
         for name, ours in (("A", True), ("B", False)):

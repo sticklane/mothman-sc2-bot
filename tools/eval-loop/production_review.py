@@ -10,6 +10,7 @@ from concurrent.futures import ProcessPoolExecutor
 from operator import itemgetter
 from pathlib import Path
 
+import friendly_fire
 from clips import WORKERS
 from decision_mining import contact_type, extract
 from play_review import FPS, HALLS, OMIT, encode, parse, profile, save
@@ -492,6 +493,36 @@ def analyze(row, game, decisions):
     }
 
 
+def attach_splash(data, side, report):
+    """Attribute friendly losses separately. A caster can kill several units at once."""
+    periods = data["periods"]
+    for period in periods:
+        period["friendly"] = [Counter(), Counter()]
+    victims = set()
+    groups = {}
+    workers = 0
+    for tick, owner, name, x, y, weapon, source, tag, enemy in report[2]:
+        if tag in victims:
+            raise ValueError(f"Duplicate friendly casualty {tag}")
+        victims.add(tag)
+        period = periods[min(tick // round(PERIOD * FPS), len(periods) - 1)]
+        period["friendly"][int(owner != side)][name] += 1
+        if owner != side:
+            continue
+        workers += name in WORKERS
+        group = groups.setdefault((tick, source), dict(
+            tick=tick, start=period["start"], source=source, weapon=weapon,
+            enemy=enemy, casualties=[],
+        ))
+        group["casualties"].append([name, tag, x, y])
+    data["splash"] = list(groups.values())
+    data["summary"].update(
+        splash_sources=report[side - 1],
+        friendly_losses=sum(len(g["casualties"]) for g in groups.values()),
+        friendly_workers=workers,
+    )
+
+
 def attach_orders(data, game, side, bursts):
     halls = [
         b
@@ -554,7 +585,10 @@ def review_match(job):
     match, path, players, stamp, folder, template = job
     reviewed, errors = [], []
     try:
-        game = parse(path, include_uncredited_halls=True)
+        tracker = friendly_fire.Tracker()
+        game = parse(path, include_uncredited_halls=True, on_tracker_event=tracker.observe)
+        splash = friendly_fire.report(tracker.result())
+        del tracker
         decisions = list(extract(game, full_game=True))
     except Exception as exc:  # noqa: BLE001 - isolate a malformed recording
         return [], [{"id": match, "name": name, "error": str(exc)} for name in players]
@@ -562,6 +596,7 @@ def review_match(job):
         try:
             data = analyze(row, game, decisions)
             side = game["names"].index(row["name"]) + 1
+            attach_splash(data, side, splash)
             key = f"{int(match)}-{side}"
             try:
                 expected_ticks = [
@@ -636,6 +671,7 @@ def publish(root):
     for module in (
         "production_review",
         "production_commands",
+        "friendly_fire",
         "decision_mining",
         "situations",
         "play_review",

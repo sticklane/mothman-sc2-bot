@@ -27,56 +27,67 @@ SOURCES = {
 }
 
 
-def track(events):
-    """Keep the last known owner and form for projectiles that outlive their caster."""
-    live, dead = {}, {}
-    seen = {1: set(), 2: set()}
-    friendly, enemy = [], Counter()
-    for event in events:
+class Tracker:
+    """Share one event stream with the game parser, including retired casters."""
+
+    def __init__(self):
+        self.live, self.dead = {}, {}
+        self.seen = {1: set(), 2: set()}
+        self.friendly, self.enemy = [], Counter()
+
+    def observe(self, event):
         if "m_unitTagIndex" not in event:
-            continue
+            return
         kind = event["_event"].rsplit(".", 1)[-1]
         tag = event["m_unitTagIndex"], event["m_unitTagRecycle"]
         if kind in ("SUnitInitEvent", "SUnitBornEvent"):
             if hallucinated(event):
-                continue
+                return
             owner = event["m_controlPlayerId"]
             name = event["m_unitTypeName"].decode("utf-8", "replace")
-            live[tag] = owner, name
-        elif tag not in live:
-            continue
+            self.live[tag] = owner, name
+        elif tag not in self.live:
+            return
         elif kind == "SUnitTypeChangeEvent":
-            owner = live[tag][0]
+            owner = self.live[tag][0]
             name = event["m_unitTypeName"].decode("utf-8", "replace")
-            live[tag] = owner, name
+            self.live[tag] = owner, name
         elif kind == "SUnitOwnerChangeEvent":
-            owner, name = event["m_controlPlayerId"], live[tag][1]
-            live[tag] = owner, name
+            owner, name = event["m_controlPlayerId"], self.live[tag][1]
+            self.live[tag] = owner, name
         elif kind == "SUnitDiedEvent":
-            dead[tag] = live.pop(tag)
-            owner, name = dead[tag]
+            self.dead[tag] = self.live.pop(tag)
+            owner, name = self.dead[tag]
             killer = event.get("m_killerPlayerId")
             source = event.get("m_killerUnitTagIndex"), event.get("m_killerUnitTagRecycle")
-            unit = live.get(source) or dead.get(source)
-            if (owner not in seen or killer not in seen or name in OMIT or tag == source
+            unit = self.live.get(source) or self.dead.get(source)
+            if (owner not in self.seen or killer not in self.seen or name in OMIT or tag == source
                     or not unit or unit[0] != killer or name.endswith("Dummy")):
-                continue
+                return
             t = event["_gameloop"]
             if owner == killer:
-                friendly.append([t, owner, name, event.get("m_x"), event.get("m_y"), unit[1],
+                self.friendly.append([t, owner, name, event.get("m_x"), event.get("m_y"), unit[1],
                                  f"{source[0]}.{source[1]}", f"{tag[0]}.{tag[1]}"])
             else:
-                enemy[t, killer, f"{source[0]}.{source[1]}"] += 1
-            continue
+                self.enemy[t, killer, f"{source[0]}.{source[1]}"] += 1
+            return
         else:
-            continue
-        if owner in seen:
-            seen[owner].add(name)
-    for row in friendly:
-        row.append(enemy[row[0], row[1], row[6]])
-    if not any(seen.values()):
-        raise ValueError("No player units in tracker")
-    return [sorted(seen[1]), sorted(seen[2]), friendly]
+            return
+        if owner in self.seen:
+            self.seen[owner].add(name)
+
+    def result(self):
+        if not any(self.seen.values()):
+            raise ValueError("No player units in tracker")
+        rows = [row + [self.enemy[row[0], row[1], row[6]]] for row in self.friendly]
+        return [sorted(self.seen[1]), sorted(self.seen[2]), rows]
+
+
+def track(events):
+    tracker = Tracker()
+    for event in events:
+        tracker.observe(event)
+    return tracker.result()
 
 
 @cache

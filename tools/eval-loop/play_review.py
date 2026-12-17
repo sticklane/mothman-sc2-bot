@@ -218,7 +218,7 @@ def peer_limit(ranked, build):
     return (exact if len(exact) >= 3 else ranked)[:8]
 
 
-def parse(path, *, include_uncredited_halls=False):
+def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     tools = _replay_tools()
     archive = tools.StdlibMPQArchive(str(path))
     protocol = tools.StdlibS2Protocol
@@ -262,6 +262,8 @@ def parse(path, *, include_uncredited_halls=False):
     for event in protocol.decode_replay_tracker_events(
         archive.read_file("replay.tracker.events")
     ):
+        if on_tracker_event is not None:
+            on_tracker_event(event)
         kind = event["_event"].split(".")[-1]
         tick = event["_gameloop"]
         if kind == "SUnitPositionsEvent":
