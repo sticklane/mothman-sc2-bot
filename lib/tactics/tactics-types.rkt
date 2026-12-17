@@ -5,6 +5,7 @@
 ;; =============================================================================
 
 (provide (struct-out macro-tactical-intent)
+         (struct-out muster-intent) make-opening-intent
          (struct-out fairplay-tactical-budget)
          (struct-out camera-salience-request)
          (struct-out sim-verdict)
@@ -28,6 +29,13 @@
    allow-orbital-scan?    ;; Boolean
    harass-enabled?)       ;; Boolean
   #:transparent)
+
+(struct muster-intent macro-tactical-intent (producer) #:transparent)
+
+(define (make-opening-intent producer posture ready? floor objective scout bases leases raid scan? harass?)
+  (if producer
+      (muster-intent posture ready? floor objective scout bases leases raid scan? harass? producer)
+      (macro-tactical-intent posture ready? floor objective scout bases leases raid scan? harass?)))
 
 (struct fairplay-tactical-budget
   (frame                   ;; Exact-Nonnegative-Integer

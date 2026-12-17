@@ -40,6 +40,7 @@
          "mirror-mind-predictor.rkt"
          "opponent-world-model.rkt"
          "plan/macro-ability-policy.rkt"
+         (only-in "plan/opening-muster.rkt" opening-force-assembled?)
          "engine/arbiter.rkt"
          (prefix-in gctx: "neural/goal-cortex.rkt")
          (except-in "tactics/concave-positioning.rkt"
@@ -60,6 +61,7 @@
                   cheese-build-spec-proxy-buildings
                   cheese-build-spec-hit-trigger
                   cheese-transport-timing?
+                  cheese-muster-producer
                   cheese-build-spec-pull-workers-at-hit
                   cheese-build-spec-fallback-macro-sec
                   cheese-build-spec-army-comp
@@ -637,7 +639,7 @@
                    (hasheq 'type 'pylon 'x wx 'y wy)
                    home-xy nat-xy proxy-xy))))))
 
-(define (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy [pxy #f])
+(define (cheese-hit-trigger-met? cspec obs fp elapsed-sec live-combat-sup #:proxy-xy [pxy #f])
   (define ht (cheese-build-spec-hit-trigger cspec))
   (define prof-id (cheese-build-spec-id cspec))
   (define min-sup (exact->inexact (hash-ref ht 'min-combat-supply 0))) ; physics: 0 supply floor
@@ -652,7 +654,11 @@
              (cheese-obs-has-upgrade? obs key-upg)
              ;; Failsafe: never stall forever if research structure was sniped past hit-time + 50s
              (fl>= elapsed-sec (fl+ min-sec 50.0))))) ; pro-data: +50.0s sniped-research failsafe runway
-  (or base-hit?
+  (cond
+    [(cheese-muster-producer cspec)
+     (and base-hit? (opening-force-assembled? fp key-unit min-sup))]
+    [base-hit? #t]
+    [else
       ;; Loop 87F (Track 2 #3): Broaden commit detection for trading proxy-gate/prism hits so
       ;; pvt-proxy-4gate & pvz-32p-8gate never stall in 'build -> 'fallback while actively attacking!
       (let* ([ally-us (let ([v (hash-ref obs 'ally-units '())]) (if (list? v) v '()))]
@@ -715,7 +721,7 @@
                  (>= live-zealot-cnt 6)) ; pro-data: >=6 chargelots with forward prism
             (and (fl>= elapsed-sec (fl+ min-sec 15.0)) ; pro-data: +15.0s active siege commit window
                  (fl>= live-combat-sup (flmax 6.0 (fl* 0.55 min-sup))) ; pro-data: >=6.0 supply or 55% hit threshold
-                 (>= combat-near-enemy-cnt 3)))))) ; pro-data: >=3 combat units engaging enemy base
+                 (>= combat-near-enemy-cnt 3))))])) ; pro-data: >=3 combat units engaging enemy base
 
 (define (cheese-normalize-known-race v)
   (cond
@@ -788,7 +794,7 @@
 
 ;; Synchronize Version C cheese state for the current step.
 ;; Fast `#f` path when `(not (rt-cheese-mode? rt))` (ZERO overhead on normal macro).
-(define (cheese-sync-state! rt obs [ctx-eff-er #f])
+(define (cheese-sync-state! rt obs fp [ctx-eff-er #f])
   (cond
     [(or (not (rt-cheese-mode? rt)) (rt-skip-build-order? rt)) #f]
     [else
@@ -1147,7 +1153,7 @@
        (hash-set! cst 'sig-unit-spawned? #t))
      (define sig-unit-ever-spawned? (hash-ref cst 'sig-unit-spawned? #f))
      (define hit-trigger-met-now?
-       (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy pxy))
+       (cheese-hit-trigger-met? cspec obs fp elapsed-sec live-combat-sup #:proxy-xy pxy))
      (when (or (> own-res-lost-sync 0)
                (> enemy-combat-or-struct-lost-sync 0)
                (> enemy-workers-killed 0)
@@ -14709,6 +14715,7 @@
             (hash-remove! sweep-st 'active-wp-since))
           #f)))
 
+  (define muster-producer (cheese-muster-producer vc-spec-step))
   (define t-posture
     (cond
       [skip-bo? 'counter-timing]
@@ -14717,7 +14724,7 @@
       [winning-endgame-sweep-active? 'counter-timing]
       [(and (cheese-mode-active? rt) (rt-cheese-committed? rt) (not cheese-followup-active?)) 'cheese-commit]
       [(and (cheese-mode-active? rt) (eq? (rt-cheese-phase rt) 'build)
-            (cheese-transport-timing? vc-spec-step))
+            (or muster-producer (cheese-transport-timing? vc-spec-step)))
        'cheese-build]
       [(and (not cheese-followup-active?)
             (not vc-physical-home-breach-step?)
@@ -14906,7 +14913,8 @@
              (> ready-oracle-cnt 0))))
 
   (define t-intent
-    (t2:macro-tactical-intent
+    (t2:make-opening-intent
+     (and (eq? t-posture 'cheese-build) muster-producer)
      t-posture
      timing-ready?
      safety-floor
@@ -17437,7 +17445,7 @@
   (step-layer1-perception! rt obs #:sanitized? #t #:skip-legacy-grid? use-v2?)
   (define step-fp (rt-build-frame-perception! rt obs))
   ;; Sync cheese mode state after L1 perception/OWM so bilateral attrition is same-frame fresh
-  (cheese-sync-state! rt obs)
+  (cheese-sync-state! rt obs step-fp)
   (define fap-score
     (let ([explicit-fap (hash-ref obs 'fap-score RUNTIME-MISSING)])
       (if (eq? explicit-fap RUNTIME-MISSING)

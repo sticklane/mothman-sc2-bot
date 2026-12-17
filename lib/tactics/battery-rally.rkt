@@ -2,38 +2,13 @@
 
 (require racket/math
          "../perception/frame-perception.rkt"
-         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
-         "retreat-route.rkt")
+         "rally-point.rkt")
 
 (provide battery-rally battery-line-outnumbered? ready-battery?)
 
 (define (ready-battery? u)
   (and (hash-ref u 'powered? (hash-ref u 'is-powered #t))
        (positive? (hash-ref u 'energy 0.0))))
-
-;; Pick the same ground for viewport and minimap orders. Keep the
-;; landing clear of structures even when the pathing grid is static.
-(define (landing fp bx by nx ny)
-  (define walk (frame-perception-pathing-ref fp))
-  (define grid (frame-perception-ally-all-grid fp))
-  (define (blocked? e d2)
-    (and (fp-entry-bldg? e) (not (fp-entry-air? e))
-         (< d2 (sqr (if (memq (fp-entry-sym e) '(shield-battery photon-cannon pylon))
-                        2.0 3.5))))) ; physics: building footprint plus room for a defender
-  (define snap-x (quantize-minimap bx))
-  (define snap-y (quantize-minimap by))
-  (for*/fold ([best #f] [score +inf.0] #:result best)
-             ([i (in-range -1 2)] [j (in-range -1 2)]) ; geometry: adjacent minimap cells
-    (define x (+ snap-x (* i OFFSCREEN-MINIMAP-GRID-TILES)))
-    (define y (+ snap-y (* j OFFSCREEN-MINIMAP-GRID-TILES)))
-    (define d (+ (sqr (- x nx)) (sqr (- y ny))))
-    (if (and (< d score)
-             (<= (+ (sqr (- x bx)) (sqr (- y by))) (sqr 5.0)) ; physics: inside battery range with room to spread
-             (or (not walk) (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
-             (not (fp-grid-ormap-within grid x y 3.5 blocked?)) ; physics: largest clearance above
-             (not (fp-active-enemy-combat-within? fp x y 14.0))) ; physics: rear muster clearance
-        (values (cons x y) d)
-        (values best score))))
 
 ;; Only keep a slow core already defending this line here. Count its
 ;; actual screen against the incoming wave, even if the squad also owns
@@ -61,7 +36,7 @@
          (define d (+ (sqr (- x nx)) (sqr (- y ny))))
          (define pt (and (< d dist)
                          (not (fp-active-enemy-combat-within? fp x y 10.0)) ; physics: contact at battery line
-                         (landing fp x y nx ny)))
+                         (rally-point fp x y nx ny)))
          (if pt (values pt d) (values best dist)))))
 
 (define (battery-line-outnumbered? fp natural)

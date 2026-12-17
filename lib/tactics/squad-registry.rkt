@@ -27,6 +27,8 @@
          "tactics-types.rkt"
          "reaper-height.rkt"
          "battery-rally.rkt"
+         "rally-point.rkt"
+         "../plan/opening-muster.rkt"
          (only-in "retreat-route.rkt" withdrawal-step)
          "combat-sim.rkt"
          (only-in "transport-drop-micro.rkt"
@@ -119,7 +121,6 @@
 (define SQUAD-RETREAT-DWELL-FRAMES 56)     ; governor-param: 2.50s minimum dwell in Retreat before Regroup
 (define OWN-TERRITORY-RADIUS-TILES 38.0)   ; physics: 38.0t own-base defense perimeter (non-retreat zone)
 (define CONVOY-LINK-DIST-TILES 14.0)       ; physics: 14.0t proximity at which ReinforceStaging merges
-(define CONVOY-ACTIVE-COMMIT-MERGE-DIST 16.0) ; physics: 16.0t max merge distance into active commit/engaged vanguard
 (define CONVOY-POCKET-RADIUS 9.0) ; physics: arrival radius around the rear staging point
 (define CONVOY-REAR-STAGING-OFFSET-TILES 23.0) ; physics: 23.0t safe convoy staging pocket (20..26t behind vanguard)
 (define ESCORT-PRISM-MIN-MAIN-SUPPLY 26.0) ; pro-data: >=26.0 combat supply unlocks 1st WarpPrism main-army escort
@@ -6345,6 +6346,25 @@
            (define sy (fl+ ry (fl* frac (fl- my ry))))
            (fp-active-enemy-combat-within? fp sx sy radius))))
 
+  ;; Keep the home retreat anchor separate. Never send the escort to a
+  ;; planned coordinate when the actual producer is missing or unsafe.
+  (define opening-rally
+    (and (muster-intent? intent)
+         (not (or home-breach? skirmish-mode? active-siege-xy))
+         (pair? base-pts)
+         (not home-recently-threatened?)
+         (for/or ([e (in-vector (spatial-grid-entries (frame-perception-ally-all-grid fp)))]
+                  #:when (and (eq? (fp-entry-sym e) (muster-intent-producer intent))
+                              (fp-entry-bldg? e) (not (fp-entry-air? e))))
+           (define b (fp-entry-unit e))
+           (define x (fp-entry-x e))
+           (define y (fp-entry-y e))
+           (and (hash-ref b 'powered? (hash-ref b 'is-powered #t))
+                (fl> (min-dist-to-own-bases x y) 38.0) ; physics: outside home defense
+                (not (fp-active-enemy-combat-within? fp x y OFFBASE-MUSTER-ENEMY-CLEAR-DIST))
+                (not (corridor-interdicted-3pt? (car home-xy) (cdr home-xy) x y))
+                (rally-point fp x y (car home-xy) (cdr home-xy))))))
+
   ;; W47-OPEN-6: Demote isolated rear main-army stragglers (>14.0t behind cluster vanguard, <6.0 local ally sup)
   ;; walking through contested territory or >24.0t trailing at home back into 'reinforce-staging convoy!
   (let* ([raw-main-es (entries-for 'main-army)])
@@ -6728,6 +6748,10 @@
             (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
        [(and (pair? reinf-entries0)
              (or already-forward-army?
+                 (and opening-rally (null? main-entries0)
+                      (not corridor-blocked?)
+                      (fl>= rsup0 CONVOY-MIN-SUPPLY)
+                      (fl<= rspread0 reinf-cohere-r))
                  (and home-breach? (fl>= rsup0 4.0)) ; pro-data: >=4.0 sup emergency home-breach promotion
                  (and (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
                       main-unbreached-22?
@@ -7106,6 +7130,7 @@
         (and (not skirmish-mode?)
              (if confirmed-door guard-confirmed-door? (not last-stand-breach?))
              (not main-pushing-out-now?)
+             (or confirmed-door (not opening-rally))
              (memq my-race '(Protoss protoss Zerg zerg))
              (or confirmed-door
                  (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y)))))
@@ -8984,6 +9009,11 @@
        ;; tile occupied by the squad, clear of the producer's footprint.
        (define proxy-stage
          (or bunker-stage
+             (and opening-rally (eq? sid 'reinforce-staging)
+                  (not (or corridor-blocked? main-cohort-retreat-now?))
+                  (fl>= releasable-sup CONVOY-MIN-SUPPLY)
+                  (fl<= sp80 reinf-cohere-r)
+                  opening-rally)
              (and (eq? sid 'reinforce-staging)
                   (eq? posture 'cheese-commit)
                   (not (or home-breach? skirmish-mode? main-cohort-retreat-now?
@@ -13533,7 +13563,9 @@
             (define dy (fl- cy ty))
             (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
             (cond
-              [staging-opening? (values (car stage-anchor) (cdr stage-anchor))]
+              [staging-opening?
+               (define anchor (or opening-rally stage-anchor))
+               (values (car anchor) (cdr anchor))]
               [is-caster-excursion-squad?
                (values (car caster-excursion-obj-xy) (cdr caster-excursion-obj-xy))]
               [(eq? sid 'reinforce-staging)

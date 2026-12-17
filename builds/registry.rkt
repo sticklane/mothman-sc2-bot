@@ -69,6 +69,7 @@
          lookup-cheese-build-spec
          select-cheese-build-spec
          cheese-transport-timing?
+         cheese-muster-producer
          cheese-followup-plan)
 
 ;; Exact 15-field ABI compatibility struct (`ABI = 19/35/14/15` in generality audit)
@@ -351,6 +352,12 @@
        (memq (hash-ref (cheese-build-spec-hit-trigger spec) 'key-unit-req #f)
              '(warp-prism medivac overlord-transport))
        #t))
+
+(define (cheese-muster-producer spec)
+  (and (cheese-build-spec? spec)
+       (eq? (hash-ref (cheese-build-spec-hit-trigger spec) 'key-unit-req #f) 'immortal)
+       (memq 'robotics-facility (cheese-build-spec-proxy-buildings spec))
+       'robotics-facility))
 
 (define (cheese-followup-plan id-or-spec [enemy-race 'Unknown])
   (define id
