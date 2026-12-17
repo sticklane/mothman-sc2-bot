@@ -467,6 +467,60 @@
      (and (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)
           (equal? (tactical-command-batch-unit-tags b) '(900001))))))
 
+(test-case "A forward Prism stays with the nearby ground wave through the follow-up attack"
+  (define (follow-up #:posture [posture 'counter-timing] #:cargo [cargo 0]
+                     #:tech [tech '(warp-gate-research)] #:x [x 83.0]
+                     #:count [count 4] #:enemy [enemy '()] #:extra [extra '()]
+                     #:second? [second? #f])
+    (define reg (make-squad-registry))
+    (define wave (append (mk-many 'stalker count 90.0 80.0 0.5) extra))
+    (define ths (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+    (define (step frame units mode)
+      (define fp (build-frame-perception frame units ths enemy '()
+                                         #:supply-used 42 #:supply-cap 70 #:race 'Protoss))
+      (define intent
+        (make-default-macro-tactical-intent
+         #:posture mode #:timing-attack-ready? #t #:harass-enabled? #t
+         #:primary-objective-xy '(125.0 . 80.0) #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+      (define-values (views _needs _breach)
+        (step-squad-registry! reg fp #f intent #:ally-upgrades tech))
+      (values fp (findf (lambda (v) (eq? (squad-view-id v) 'main-army)) views)))
+    (step 6000 wave 'cheese-commit)
+    (define prism (mk-unit 'warp-prism x 80.0 #:id 900001 #:flying? #t #:cargo cargo))
+    (define initial (cons prism wave))
+    (when second? (step 6020 initial posture))
+    (define units
+      (if second?
+          (cons (mk-unit 'warp-prism 83.0 81.0 #:id 900002 #:flying? #t) initial)
+          initial))
+    (define-values (fp main) (step 6040 units posture))
+    (when second?
+      (check-not-equal? (squad-registry-owner-of reg 900002) 'main-army))
+    (define owner (squad-registry-owner-of reg 900001))
+    (define budget (make-default-fairplay-tactical-budget #:frame 6040 #:cam-x 88.0 #:cam-y 80.0))
+    (define-values (bs _acted)
+      (if main
+          (step-squad-abilities! (make-squad-ability-state) fp main budget (make-order-ledger)
+                                 #:push-target-xy '(125.0 . 80.0)
+                                 #:owner-lookup (lambda (id) (squad-registry-owner-of reg id))
+                                 #:main-squad-view main)
+          (values '() #f)))
+    (list owner
+          (for/or ([b (in-list bs)])
+            (and (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)
+                 (equal? (tactical-command-batch-unit-tags b) '(900001))))))
+  (check-equal? (follow-up) '(main-army #t))
+  (check-equal? (follow-up #:second? #t) '(main-army #t))
+  (check-not-equal? (car (follow-up #:enemy (mk-many 'zergling 14 32.0 34.0))) 'main-army)
+  (check-not-equal? (car (follow-up #:cargo 2)) 'main-army)
+  (check-not-equal? (car (follow-up #:tech '())) 'main-army)
+  (check-equal? (follow-up #:x 72.0) '(main-army #f)
+                "A Prism behind the wave joins it before entering deployment range")
+  (check-not-equal? (car (follow-up #:x 63.0)) 'main-army)
+  (check-not-equal? (car (follow-up #:count 3 #:extra (mk-many 'stalker 2 35.0 35.0))) 'main-army)
+  (check-not-equal? (car (follow-up #:posture 'defend-rush)) 'main-army)
+  (check-equal? (follow-up #:enemy (mk-many 'stalker 2 78.0 80.0)) '(main-army #f)))
+
 (test-case "An escort Prism powers the whole batch before following the army"
   (define (unphase? focused? progress #:x [x 83.0] #:danger? [danger? #f]
                     #:other [other '()] #:state [st (make-squad-ability-state)] #:frame [f 11929])

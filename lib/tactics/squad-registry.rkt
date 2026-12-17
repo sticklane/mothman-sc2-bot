@@ -5214,11 +5214,10 @@
       (hash-remove! raid-tr-ht kt)))
   ;; A committed warp-in opening needs its first Prism in position before
   ;; reinforcements arrive. Count the ground escort separately from air units.
-  (define early-prism?
-    (and (eq? step-posture 'cheese-commit)
-         (or (memq 'warp-gate-research ally-upgrades)
-             (memq 'warpgate ally-upgrades)
-             (memq 'warp-gate ally-upgrades))))
+  (define warp-gates-ready?
+    (or (memq 'warp-gate-research ally-upgrades)
+        (memq 'warpgate ally-upgrades)
+        (memq 'warp-gate ally-upgrades)))
   (define (escort-supply entries owned-only?)
     (for/fold ([army 0.0] [ground 0.0] [available-ground 0.0])
               ([ee (in-list entries)]
@@ -5230,9 +5229,6 @@
       (if (or (not owned-only?) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
           (values (fl+ army sup) (fl+ ground ground-sup) available)
           (values army ground available))))
-  (define (escort-ready? army ground)
-    (or (fl>= army ESCORT-PRISM-MIN-MAIN-SUPPLY)
-        (and early-prism? (fl>= ground COMMIT-PRISM-GROUND-SUPPLY))))
   (define all-prism-entries
     (filter (lambda (ee)
               (and (not (recon-only-entry? ee))
@@ -5242,14 +5238,48 @@
     (if (pair? all-prism-entries)
         (escort-supply eligible-entries #t)
         (values 0.0 0.0 0.0)))
+  ;; A Prism can finish after the opening hands off to a timing attack.
+  ;; Let the Prism approach from the rear staging area. The ability
+  ;; planner still checks escort distance and anti-air before phasing.
+  (define (covered-forward-prism? prism)
+    (define x (fp-entry-x prism))
+    (define y (fp-entry-y prism))
+    (and (not (unit-has-cargo? (fp-entry-unit prism)))
+         (not (hash-has-key? raid-set (fp-entry-tag prism)))
+         (fl> (min-dist-to-own-bases x y) OWN-TERRITORY-RADIUS-TILES)
+         (let-values ([(_army ground _available)
+                       (escort-supply
+                        (fp-grid-query-radius (frame-perception-ally-ground-grid fp)
+                                              x y CONVOY-REAR-STAGING-OFFSET-TILES
+                                              #:include-bldgs? #f)
+                        #t)])
+           (fl>= ground COMMIT-PRISM-GROUND-SUPPLY))))
+  (define current-escort
+    (findf (lambda (ee) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
+           all-prism-entries))
+  (define follow-up-prism
+    (and (pair? all-prism-entries)
+         warp-gates-ready?
+         (eq? step-posture 'counter-timing)
+         (not (eq? (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)) 'retreat))
+         (fl>= owned-ground-sup COMMIT-PRISM-GROUND-SUPPLY)
+         (fl< owned-main-combat-sup ESCORT-PRISM-MIN-MAIN-SUPPLY)
+         (if current-escort
+             (and (covered-forward-prism? current-escort) current-escort)
+             (findf covered-forward-prism? all-prism-entries))))
+  (define (escort-ready? army ground)
+    (or (fl>= army ESCORT-PRISM-MIN-MAIN-SUPPLY)
+        (and warp-gates-ready?
+             (or (eq? step-posture 'cheese-commit) follow-up-prism)
+             (fl>= ground COMMIT-PRISM-GROUND-SUPPLY))))
   (define escort-prism-entry
     (and (not skirmish-mode?)
          (not last-stand-breach?)
          (not home-breach?)
          (pair? all-prism-entries)
          (escort-ready? (flmax owned-main-combat-sup total-combat-sup) available-ground-sup)
-         (or (findf (lambda (ee) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
-                    all-prism-entries)
+         (or current-escort
+             follow-up-prism
              (findf (lambda (ee)
                       (define t (fp-entry-tag ee))
                       (and (not (hash-has-key? raid-set t))
