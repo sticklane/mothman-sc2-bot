@@ -53,6 +53,7 @@ if(data.games){
  '<label><input type="checkbox" id="earlier"> Worker deaths after a group Move with at least one minute left</label>'+
  '<label><input type="checkbox" id="recovery"> No Gather within 30s of a group Move</label>'+
  '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
+ '<label><input type="checkbox" id="repairs"> At least five SCVs selected to repair one target in 10s</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
  '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><details id="compare"><summary>Compare recurring situations</summary>'+
  '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
@@ -160,6 +161,7 @@ if(data.games){
    &&(!document.querySelector('#friendly_workers').checked||g.friendly_workers>0)
    &&(!document.querySelector('#recovery').checked||g.delayed_workers>0)
    &&(!document.querySelector('#mining').checked||g.low_income>0)
+   &&(!document.querySelector('#repairs').checked||g.repair_peak>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
   compareSituations(rows)
@@ -171,8 +173,8 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -184,6 +186,16 @@ if(data.games){
  update()
 }else{
  const g=data.summary
+ function repairGroup(r){
+  const start=r.orders[0][0]/22.4
+  const period=Math.min(Math.floor(start/30)*30,data.periods.at(-1).start)
+  const selected=new Set(r.orders.flatMap(([tick,name,tags])=>tags))
+  const lost=Object.entries(r.lost).sort((a,b)=>a[1]-b[1])
+  return '<article><b><a href="#t'+period+'">'+time(start)+'</a> · '+esc(r.orders[0][1])+' #'+r.target+'</b><br>'+
+   r.orders.length+(r.orders.length===1?' order · ':' orders · ')+selected.size+' distinct SCVs · '+r.peak+' in the busiest 10s · '+lost.length+' lost to enemy'+
+   table(['Time','Loop','Target form','SCVs selected','SCV tags'],r.orders.map(([tick,name,tags])=>[time(tick/22.4),tick,esc(name),tags.length,tags.join(', ')]))+
+   (lost.length?'<p>Lost SCVs · '+lost.map(([tag,tick])=>tag+' at '+time(tick/22.4)).join(', ')+'</p>':'')+'</article>'
+ }
  function workerMove(m){
   const delay=t=>((t-m.tick)/22.4).toFixed(1)
   const coverage=c=>c?.first!=null?delay(c.first)+(c.known_at_start?'':'*'):c?.known_at_start?'Never':'Unknown'
@@ -273,6 +285,10 @@ if(data.games){
  (g.train_commands||g.larva_starts?'<details id="trains"><summary>Training · '+(g.matchup.startsWith('Z')?g.larva_starts+' Larvae became Eggs · ':'')+g.grouped_trains+' of '+g.train_commands+' replay events selected multiple producers</summary>'+
  '<p>We count Barracks and Larva commands with a full selection on the same loop. A Larva selection can include a whole hatchery’s group. The replay can show several commands for one group or multiple Eggs alongside one command. Selection size cannot tell us how many orders the bot sent.</p>'+
  '<p>Each row combines one producer type on one loop. Egg starts count our Larvae that changed into Eggs, even without a recorded selection. They do not establish which command caused a start or whether production finished.</p><div></div></details>':'')+
+ (g.repair_peak?'<details id="repairs"><summary>Group repairs · up to '+g.repair_peak+' SCVs selected for one target in 10s</summary>'+
+ '<p>We count distinct SCVs in full selections recorded on the same loop as a Repair command. Overlapping ten-second windows with at least five SCVs on the same target form one group. The peak counts selections across commands. The replay cannot confirm how many SCVs repaired at once.</p>'+
+ '<p>Losses count each SCV once per group if the enemy killed it within ten seconds after one of its repair orders. It could have received other orders before it died.</p>'+
+ data.repairs.map(repairGroup).join('')+'</details>':'')+
  (g.bunker_retries?'<details id="bunkers"><summary>SCVs lost after repeated Bunker requests · '+g.bunker_retries+'</summary><p>At least two SCVs received orders at the same site. Each was killed by the enemy within 45 seconds with no Bunker start there between its last request and death. Each SCV counts once. The orders alone cannot establish why it died.</p>'+
  table(['Site','SCV tag','Order','Game loop','Death','Game loop'],data.bunker_retries.flatMap(s=>s.attempts.map(a=>[s.x+', '+s.y,a.tag,time(a.tick/22.4),a.tick,time(a.death/22.4),a.death])))+'</details>':'')+
  (g.command_error?'<p class="LOSS">Could not read orders. '+esc(g.command_error)+'</p>':data.worker_orders.length?

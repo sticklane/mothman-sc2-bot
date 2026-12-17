@@ -20,6 +20,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 from replay_commands import COMMAND, expand_commands
 
 WINDOW = round(10 * FPS)
+WORKER_GROUP_SIZE = 5
 
 # Only count known ground forms. Tracker events do not reveal temporary
 # lifts, so these are review candidates. Colossi can take anti-air fire.
@@ -91,6 +92,7 @@ class OrderEvidence(NamedTuple):
     reversals: list
     combat_morphs: list
     larva_starts: list
+    repairs: list
 
 
 @dataclass
@@ -360,14 +362,14 @@ def camera_window(camera, target, start, end):
 
 
 def worker_group(facts, tick, selected, code, data):
-    if code != (42, 0) or "TargetPoint" not in data or len(selected) < 5:
+    if code != (42, 0) or "TargetPoint" not in data or len(selected) < WORKER_GROUP_SIZE:
         return None
     workers = set()
     for tag in selected - facts.illusions:
         owner, unit = facts.unit_at(tag, tick)
         if owner == facts.side and unit in WORKERS:
             workers.add(tag)
-    if len(workers) >= 5:
+    if len(workers) >= WORKER_GROUP_SIZE:
         point = data["TargetPoint"]
         return workers, [point["x"] / 4096, point["y"] / 4096]
 
@@ -557,6 +559,44 @@ def attach_move_losses(rows, facts, positions):
         burst["move_losses"] = sorted(losses, key=lambda r: (r["death"], r["tag"]))
 
 
+def repair_groups(by_target, facts):
+    """Merge overlapping ten-second windows of group Repair selections per target."""
+    groups = []
+    for target, orders in by_target.items():
+        # The same worker can appear on several commands. Remove its tag
+        # only after its last selection leaves the rolling window.
+        counts = Counter()
+        first = 0
+        spans = []
+        for i, (tick, _, tags) in enumerate(orders):
+            counts.update(tags)
+            while orders[first][0] < tick - WINDOW:
+                for tag in orders[first][2]:
+                    counts[tag] -= 1
+                    if not counts[tag]:
+                        del counts[tag]
+                first += 1
+            if len(counts) < WORKER_GROUP_SIZE:
+                continue
+            if spans and first <= spans[-1][1]:
+                start, _, peak = spans.pop()
+                spans.append((start, i, max(peak, len(counts))))
+            else:
+                spans.append((first, i, len(counts)))
+
+        for start, end, peak in spans:
+            batches = orders[start:end + 1]
+            lost = {
+                tag: death
+                for tick, _, tags in batches
+                for tag in tags
+                if (death := facts.enemy_kills.get(tag)) is not None
+                and tick < death <= tick + WINDOW
+            }
+            groups.append(dict(target=target, orders=batches, peak=peak, lost=lost))
+    return sorted(groups, key=lambda g: g["orders"][0][0])
+
+
 def collect(events, user, facts, positions=()):
     windows = list(bursts(facts.deaths))
     rows = [
@@ -573,6 +613,7 @@ def collect(events, user, facts, positions=()):
     killed = {tag: tick for tick, tag in facts.deaths}
     attacks, attempts, air_focus = [], {}, []
     trains = []
+    repairs = defaultdict(list)
     reversals = GroupMoves(facts)
     transfers = WorkerMoves(facts)
     camera = []
@@ -587,7 +628,19 @@ def collect(events, user, facts, positions=()):
         reversals.observe(tick, selected, code, data)
         group = worker_group(facts, tick, selected, code, data)
         transfers.observe(tick, selected, code, data, group)
-        if code == (45, 0) and "TargetUnit" in data:
+        # Replay ability links differ from the SC2 API ability IDs. Only
+        # explicit Repair orders give evidence of the selected repair crew.
+        if code == (128, 0) and "TargetUnit" in data:
+            target = data["TargetUnit"]["m_tag"]
+            owner, unit = facts.unit_at(target, tick)
+            if owner == facts.side and target not in facts.illusions:
+                tags = sorted(
+                    tag for tag in selected - facts.illusions
+                    if facts.unit_at(tag, tick) == (facts.side, "SCV")
+                )
+                if tags:
+                    repairs[target].append((tick, unit, tags))
+        elif code == (45, 0) and "TargetUnit" in data:
             tag = data["TargetUnit"]["m_tag"]
             owner, target = facts.unit_at(tag, tick)
             if owner == 3 - facts.side and target in GROUND_TARGETS:
@@ -671,6 +724,7 @@ def collect(events, user, facts, positions=()):
         reversals.rows,
         combat_morphs(facts),
         larva_starts(facts),
+        repair_groups(repairs, facts),
     )
 
 

@@ -83,6 +83,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Always couple gas demand to mineral-feasible burn (`eff-g-burn-H`) and non-additive `max` escrow floors so mineral-starved banks neither starve early tech nor spiral into gas-rich/mineral-starved (`GRM`) deadlocks.
 
 ### Layer 3: Unified Operation Controller
+- Check convoy cohesion before launch. Once the group is moving, recheck its observed destination and route before recalling a stretched column. Test crossing the launch threshold in both directions, a blocked route, split orders and a home breach.
 - When staging between bases, compare ground travel to both. A nearby third under construction can share coverage with the natural while the first two bases are staffed. Recheck staffing, actual foundations, occupancy and threats before reusing a route or squad order. Test emitted orders across arrival, cancellation, completion, a disconnected route, an emptied line and a new attack.
 - Recheck a regroup point against the current threat before reusing it. Preserve the original hold deadline when the point changes. Only count cover that can help now. Test lost power, spent energy, a second breach, and both camera paths.
 - Check the first ground approach to a retreat or regroup point under fire, even for reinforcements. Validate the rounded step against live terrain and nearby weapons. Test a cliff, a blocking army, a clear route and a changing front through issued orders.
@@ -108,6 +109,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Judge a worker charge by the approach to the nearest attacker. Test a screened melee unit, direct melee contact, and the transition between them through emitted commands.
   - When holding distance, use the same range and readiness checks to form the firing group and issue its volley. Test an escort already in range, one outside range and a mixed group on cooldown. For caster approaches, a reserved target can still fire at the next caster.
   - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.
+  - Count confirmed repair orders and pending crew assignments by worker and target across group and individual casts. Test workers still walking outside the camera, a changed order, evacuation, exposed structures and a free slot after a worker leaves.
   - Check the same weapon range and live hazards on both sides of the camera boundary. Test a retreat with only the escorts in view, an uncovered retreat, an expiring mode commitment and an immediate escape.
   - Plan pickups once per fleet. Honor the same passenger claims for approaches and loads across all rescue candidates. An idle ship does not trigger a second independent evaluation. Test two ships with one and two passengers.
   - Never make macro/economy spend decisions inside Layer 4.

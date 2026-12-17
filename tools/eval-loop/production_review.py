@@ -645,6 +645,7 @@ def review_match(job):
                 data.update(
                     obstacle_attacks=evidence.obstacle_attacks,
                     bunker_retries=evidence.bunker_retries,
+                    repairs=evidence.repairs,
                     air_focus=evidence.air_focus,
                     brood_morphs=evidence.brood_morphs,
                     combat_morphs=evidence.combat_morphs,
@@ -654,6 +655,7 @@ def review_match(job):
                     reversals=evidence.reversals,
                 )
                 data["summary"].update(
+                    repair_peak=max((r["peak"] for r in evidence.repairs), default=0),
                     reversals=len(evidence.reversals),
                     opposed=sum(r.get("sample", {}).get("opposed", False) for r in evidence.reversals),
                     train_commands=len(evidence.trains),

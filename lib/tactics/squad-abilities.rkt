@@ -1061,9 +1061,9 @@
            (>= d2 (sqr (+ radii 2.0)))) ; physics: deployed Tank minimum range
        (<= d2 (sqr (+ radii (hash-ref (sc2-unit-combat-stats attacker) 'ground-range))))))
 
-(define (siege-in-return-range? fp tank)
+(define (ground-attacker-in-return-range? fp enemy)
   (fp-grid-ormap-within
-   (frame-perception-ally-all-grid fp) (fp-entry-x tank) (fp-entry-y tank)
+   (frame-perception-ally-all-grid fp) (fp-entry-x enemy) (fp-entry-y enemy)
    16.0 ; physics: counter-siege range plus both Tank radii
    (lambda (a d2)
      (define sym (fp-entry-sym a))
@@ -1080,11 +1080,50 @@
                 (define ps (and (hash? p) (hash-ref p 'type #f)))
                 (and (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE ps)
                      (sc2-unit-can-attack-ground? ps))))
-          (ground-weapon-reaches? sym 'siege-tank-sieged d2)))))
+          (ground-weapon-reaches? sym (fp-entry-sym enemy) d2)))))
+
+(define (scv-repair-target u)
+  (define (target ab tag)
+    (and (memv ab '(168 316 3685)) (exact-positive-integer? tag) tag))
+  (or (target (hash-ref u 'order-ability-id 0) (hash-ref u 'order-target-id 0))
+      (let ([orders (hash-ref u 'orders #f)])
+        (and (list? orders)
+             (for/or ([o (in-list orders)] #:when (hash? o))
+               (target (hash-ref o 'ability-id 0)
+                       (or (hash-ref o 'target-unit-tag #f)
+                           (hash-ref o 'target-id #f) (hash-ref o 'target-tag #f))))))))
+
+;; Repair orders outlast the spell retry window. Share the same occupied
+;; slots across group pulls and individual casts, including offscreen SCVs.
+;; An observed order replaces its pending claim and lasts only this frame.
+(define (sync-repair-crews! fp claims frame evacuating-workers)
+  (define workers (make-hasheqv))
+  (define observed '())
+  (for ([u (in-list (frame-perception-ally-workers fp))]
+        #:when (eq? (uh-sym u) 'scv))
+    (define tag (uh-tag u))
+    (define target (scv-repair-target u))
+    (when (and target (> tag 0) (not (set-member? evacuating-workers tag)))
+      (hash-set! workers tag target)
+      (set! observed (cons (unit-claim 'repair target tag frame (add1 frame)) observed))))
+  (define retained
+    (for/list ([c (in-list (spell-claims-unit-claims claims))]
+               #:when
+               (or (not (eq? (unit-claim-ability c) 'repair))
+                   (let ([tag (unit-claim-caster-tag c)])
+                     (and (not (hash-has-key? workers tag))
+                          (not (set-member? evacuating-workers tag))
+                          (fp-ally-unit-by-tag fp tag)
+                          (fp-ally-unit-by-tag fp (unit-claim-target-tag c))
+                          (begin (hash-set! workers tag (unit-claim-target-tag c)) #t)))))
+      c))
+  (set-spell-claims-unit-claims! claims (append observed retained))
+  workers)
 
 ;; Fortifications still get emergency repairs against air and cannon pressure.
 ;; An uncontested siege can keep killing replacement crews at the same site.
 (define (exposed-repair-site? fp target x y)
+  (define structure? (sc2-unit-attr-has-any? (uh-sym target) SC2-UNIT-ATTR-STRUCTURE))
   (define fort? (memq (uh-sym target) '(bunker planetary-fortress missile-turret)))
   (fp-grid-ormap-within
    (frame-perception-enemy-all-grid fp) x y
@@ -1096,8 +1135,17 @@
         (and (not (fp-entry-hallucination? e))
              (enemy-hash-live-visible? (fp-entry-unit e))
              (ground-weapon-reaches? es 'scv d2)
-             (not (siege-in-return-range? fp e)))]
+             (not (ground-attacker-in-return-range? fp e)))]
        [fort? #f]
+       ;; Under direct fire, consider the whole building footprint and
+       ;; check whether an ally can cover the repairs.
+       [(and structure? (not (fp-entry-air? e)) (not (fp-entry-bldg? e)))
+        (and (fp-entry-combat? e) (not (fp-entry-hallucination? e))
+             (enemy-hash-live-visible? (fp-entry-unit e))
+             (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
+             (sc2-unit-can-attack-ground? es)
+             (ground-weapon-reaches? es (uh-sym target) d2)
+             (not (ground-attacker-in-return-range? fp e)))]
        [(eq? es 'photon-cannon)
         (and (<= d2 (sqr cannon-worker-range)) (armed-cannon? (fp-entry-unit e)))]
        [else
@@ -3589,6 +3637,10 @@
                    (and (not (fp-entry-bldg? ee))
                         (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed overlord observer))))))
              (cons (fp-entry-x ae) (fp-entry-y ae))))))
+  (define repair-crews
+    (if (memq (frame-perception-race fp) '(Zerg Protoss))
+        #hasheqv()
+        (sync-repair-crews! fp claims frame evacuating-workers)))
   (define onscreen-units
     (if (not repair-anchor-xy)
         caster-onscreen-units
@@ -3609,6 +3661,7 @@
             (if (and (< added 6) ; governor-param: up to 6 healthy on-screen mining SCVs
                      (> wid 0)
                      (not (hash-has-key? seen-onscreen wid))
+                     (not (hash-has-key? repair-crews wid))
                      (not (hash-has-key? acted-tags wid))
                      (not constructing?)
                      (fl>= (to-fl (hash-ref wu 'hp 45.0) 45.0) 25.0) ; physics: >=25 HP healthy SCV floor
@@ -4252,16 +4305,6 @@
                (values cnt val)
                (values (+ cnt 1)
                        (fl+ val (exact->inexact (+ (sc2-min-cost esym 50) (sc2-gas-cost esym 0))))))))
-       (define (scv-repairing-target? su tid)
-         (or (and (memv (hash-ref su 'order-ability-id 0) '(168 316 3685))
-                  (equal? (hash-ref su 'order-target-id 0) tid))
-             (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
-               (and (hash? o)
-                    (memv (hash-ref o 'ability-id 0) '(168 316 3685))
-                    (let ([tt (or (hash-ref o 'target-unit-tag #f)
-                                  (hash-ref o 'target-id #f)
-                                  (hash-ref o 'target-tag 0))])
-                      (and (exact-integer? tt) (= tt tid)))))))
        (define (scv-walking-to-pt? su px py)
          (or (and (equal? (hash-ref su 'order-ability-id 0) 16)
                   (real? (hash-ref su 'order-target-x #f))
@@ -4285,6 +4328,7 @@
               (not (hash-has-key? acted-tags sid0))
               (not (eq? (hash-ref su 'has-build-order? #f) #t))
               (not (<= 318 top-ab 333))
+              (not (hash-has-key? repair-crews sid0))
               (not (memv top-ab '(168 316 3685)))
               (fl>= (to-fl (hash-ref su 'hp 45.0) 45.0) 25.0) ; physics: >=25 HP healthy SCV floor
               (not (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
@@ -4357,12 +4401,7 @@
              (sort (fp-grid-query-radius ally-all-g rx ry pull-r)
                    <
                    #:key (lambda (ae) (dist2d rx ry (fp-entry-x ae) (fp-entry-y ae)))))
-           (define already-rep
-             (for/sum ([ae (in-list near-scv-entries)])
-               (if (and (eq? (fp-entry-sym ae) 'scv)
-                        (not (set-member? evacuating-workers (uh-tag (fp-entry-unit ae))))
-                        (scv-repairing-target? (fp-entry-unit ae) rtid))
-                   1 0)))
+           (define already-rep (spell-unit-claim-count claims 'repair rtid frame))
            (define need-rep (max 0 (- max-repairers already-rep)))
            (define repair-scvs
              (for/fold ([acc '()]) ([ae (in-list near-scv-entries)])
@@ -4371,17 +4410,19 @@
                (if (and (< (length acc) need-rep)
                         (eq? (fp-entry-sym ae) 'scv)
                         (scv-pullable? su sid0)
-                        (not (scv-repairing-target? su rtid))
                         (let-values ([(sx sy) (uh-xy su rx ry)])
                           (and (point-in-budget-viewport? budget sx sy)
                                (not (melee-blocks-repair? fp sx sy rsym rx ry)))))
                    (cons sid0 acc)
                    acc)))
-           (when (pair? repair-scvs)
-             (emit-batch!
-              (tactical-command-batch sid 'viewport-box #t
-                                      'cast-unit 'repair
-                                      (reverse repair-scvs) rtid rx ry #f))))
+           (when (and (pair? repair-scvs)
+                      (emit-batch!
+                       (tactical-command-batch sid 'viewport-box #t
+                                               'cast-unit 'repair
+                                               (reverse repair-scvs) rtid rx ry #f)))
+             (for ([tag (in-list repair-scvs)] #:when (hash-has-key? acted-tags tag))
+               (spell-claim-unit?! claims 'repair rtid frame 16 ; governor-param: same retry as single repairs
+                                   #:caster-tag tag #:max-casters max-repairers))))
          ;; Pre-stage Main SCVs via minimap move when an off-screen Bunker/PF <=34t lacks >=4 local SCVs
          (when (> rem-batches 0)
            (for ([b (in-list ally-bldgs)] #:when (and (> rem-batches 0) (hash? b)))
@@ -4403,7 +4444,7 @@
                               (not (set-member? evacuating-workers (uh-tag su)))
                               (or (and (fl<= (flabs (fl- (fp-entry-x ae) bx)) 8.5) ; physics: <=8.5t guaranteed co-screen x span around Bunker
                                        (fl<= (flabs (fl- (fp-entry-y ae) by)) 5.5)) ; physics: <=5.5t guaranteed co-screen y span around Bunker
-                                  (scv-repairing-target? su btag)
+                                  (eqv? (hash-ref repair-crews (uh-tag su) #f) btag)
                                   (scv-walking-to-pt? su bx by)))
                          1 0)))
                  (define need-stage (max 0 (- req-rep ready-or-walking)))
@@ -6327,7 +6368,7 @@
             #:enemy-base-x map-enemy-x
             #:enemy-base-y map-enemy-y
             #:inject-queen-tags inject-queen-tags
-            #:exclude-tags dedicated-excl-tags
+            #:exclude-tags (append (hash-keys repair-crews) dedicated-excl-tags)
             #:perception fp
             #:owm-tech-entropy owm-tech-entropy
             #:owm-enemy-staleness-sec eff-enemy-staleness-sec

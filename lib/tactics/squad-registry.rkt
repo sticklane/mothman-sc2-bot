@@ -120,6 +120,7 @@
 (define OWN-TERRITORY-RADIUS-TILES 38.0)   ; physics: 38.0t own-base defense perimeter (non-retreat zone)
 (define CONVOY-LINK-DIST-TILES 14.0)       ; physics: 14.0t proximity at which ReinforceStaging merges
 (define CONVOY-ACTIVE-COMMIT-MERGE-DIST 16.0) ; physics: 16.0t max merge distance into active commit/engaged vanguard
+(define CONVOY-POCKET-RADIUS 9.0) ; physics: arrival radius around the rear staging point
 (define CONVOY-REAR-STAGING-OFFSET-TILES 23.0) ; physics: 23.0t safe convoy staging pocket (20..26t behind vanguard)
 (define ESCORT-PRISM-MIN-MAIN-SUPPLY 26.0) ; pro-data: >=26.0 combat supply unlocks 1st WarpPrism main-army escort
 (define COMMIT-PRISM-GROUND-SUPPLY 8.0) ; governor-param: two 4-supply cheese waves can cover a reinforcement Prism
@@ -978,6 +979,18 @@
 ;; -----------------------------------------------------------------------------
 ;; 5. Spatial Metrics, Anchors & Schmitt-Trigger Transitions
 ;; -----------------------------------------------------------------------------
+
+(define (convoy-following-pocket? entries rx ry)
+  (define following
+    (for/sum ([e (in-list entries)])
+      (define u (fp-entry-unit e))
+      (define x (hash-ref u 'order-target-x #f))
+      (define y (hash-ref u 'order-target-y #f))
+      (if (and (eqv? (hash-ref u 'order-ability-id #f) 16)
+               (real? x) (real? y)
+               (fl<= (dist2d (exact->inexact x) (exact->inexact y) rx ry) CONVOY-POCKET-RADIUS))
+          1 0)))
+  (> following (quotient (length entries) 2)))
 
 (define (entries-centroid-and-supply entries fallback-x fallback-y)
   (cond
@@ -8779,7 +8792,7 @@
          (or (memq main-cur-order '(commit retreat)) main-engaged-now?))
        (define convoy-staged-at-rear-pocket?
          (and (fl<= sp80 cohere-r)
-              (fl<= (dist2d cx cy (car convoy-rear-stage-xy) (cdr convoy-rear-stage-xy)) 9.0))) ; physics: <=9.0t arrived at 23.0t rear pocket
+              (fl<= (dist2d cx cy (car convoy-rear-stage-xy) (cdr convoy-rear-stage-xy)) CONVOY-POCKET-RADIUS)))
        (define main-inner-home-def?
          (and (pair? base-pts) (fl<= (min-dist-to-own-bases mx my) 20.0))) ; physics: <=20.0t inner home defense perimeter
        (define convoy-corridor-blocked?
@@ -8809,22 +8822,32 @@
               (or main-inner-home-def?
                   (fl>= (fl+ mvsup releasable-sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
               (not convoy-corridor-blocked?)))
-       ;; A fight at the vanguard can block the last leg without making
-       ;; the rear staging point unsafe. Keep a cohesive wave there until
-       ;; it can reach merge distance without entering enemy range.
-       (define clear-rear-approach?
+       (define pocket-x (car convoy-rear-stage-xy))
+       (define pocket-y (cdr convoy-rear-stage-xy))
+       (define clear-pocket-route?
          (and (eq? sid 'reinforce-staging)
               (eq? main-cur-order 'commit)
               (pair? main-ents-now)
               (not (or home-breach? skirmish-mode? main-inner-home-def?))
-              (fl<= sp80 cohere-r)
               (fl>= releasable-sup (flmax sq-wave-min-sup CONVOY-MIN-SUPPLY))
               (not (fp-active-enemy-combat-within? fp cx cy CONVOY-INTERDICT-RADIUS))
-              (let ([rx (car convoy-rear-stage-xy)] [ry (cdr convoy-rear-stage-xy)])
-                (and (fl>= (dist2d mvx mvy rx ry) CONVOY-ACTIVE-COMMIT-MERGE-DIST)
-                     (not (point-in-own-territory? rx ry base-pts))
-                     (not (corridor-interdicted-3pt? cx cy rx ry))
-                     (not (fp-active-enemy-combat-within? fp rx ry CONVOY-INTERDICT-RADIUS))))))
+              (not (corridor-interdicted-3pt? cx cy pocket-x pocket-y))
+              (not (fp-active-enemy-combat-within? fp pocket-x pocket-y CONVOY-INTERDICT-RADIUS))))
+       ;; A column can stretch past its launch radius while rounding a
+       ;; corner. Keep it moving to the pocket while most orders agree and
+       ;; the spread stays within merge distance. Arrival still needs cohesion.
+       (define convoy-formed?
+         (or (fl<= sp80 cohere-r)
+             (and clear-pocket-route?
+                  (eq? (squad-record-state sq) 'stage)
+                  (fl<= sp80 CONVOY-ACTIVE-COMMIT-MERGE-DIST)
+                  (convoy-following-pocket? ents pocket-x pocket-y))))
+       ;; A fight at the vanguard can block the last leg without making
+       ;; the rear staging point unsafe.
+       (define clear-rear-approach?
+         (and convoy-formed? clear-pocket-route?
+              (fl>= (dist2d mvx mvy pocket-x pocket-y) CONVOY-ACTIVE-COMMIT-MERGE-DIST)
+              (not (point-in-own-territory? pocket-x pocket-y base-pts))))
        (define can-stage? (or clear-rear-approach? (not convoy-corridor-blocked?)))
        (define convoy-link-xy
          (and clear-rear-approach? convoy-staged-at-rear-pocket?
@@ -9073,7 +9096,7 @@
                (if (and (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                         (not (memq main-cur-order '(retreat regroup)))
                         can-stage?
-                        (fl<= sp80 cohere-r)
+                        convoy-formed?
                         (fl>= releasable-sup sq-wave-min-sup))
                    (or convoy-link-xy convoy-rear-stage-xy)
                    stage-anchor)]
@@ -9086,7 +9109,7 @@
                     (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                     (not (memq main-cur-order '(retreat regroup)))
                     can-stage?
-                    (fl<= sp80 cohere-r)
+                    convoy-formed?
                     (fl>= releasable-sup sq-wave-min-sup))
                (or convoy-link-xy convoy-rear-stage-xy)]
               [else stage-anchor])]
@@ -13068,7 +13091,7 @@
                      (not (memq main-cur-order '(retreat regroup)))
                      (not (eq? eff-rec 'retreat)))
                 'commit]
-               [(and (fl<= sp80 cohere-r)
+               [(and convoy-formed?
                      (fl>= releasable-sup sq-wave-min-sup)
                      can-stage?
                      (not (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?

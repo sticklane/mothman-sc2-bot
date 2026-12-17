@@ -924,6 +924,73 @@
        (check-eq? (squad-registry-owner-of reg (hash-ref u 'id)) 'main-army))
      (check-eq? (squad-registry-owner-of reg (hash-ref tail 'id)) 'reinforce-staging))
 
+   (test-case "A moving convoy can stretch without turning home on a clear approach"
+     (define (exercise mode)
+       (define state (make-tactics-engine-state))
+       (define reg (tactics-engine-state-registry state))
+       (define homes (list (mk-bldg 'hatchery 32 32) (mk-bldg 'hatchery 52 32)))
+       (define drones (mk-many 'drone 44 34 34 2.0))
+       (define main (mk-many 'roach 14 120 104 0.5))
+       (define rear (mk-many 'roach 20 66 68 1.0))
+       (define enemies (mk-many 'marine 12 131 104 1.5))
+       (define production (list (mk-bldg 'command-center 145 104)))
+       (define intent
+         (make-default-macro-tactical-intent
+          #:posture 'macro #:harass-enabled? #f
+          #:primary-objective-xy '(145.0 . 104.0)
+          #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+       (define sq (hash-ref (squad-registry-squads reg) 'reinforce-staging))
+       (define (step frame wave [attackers enemies])
+         (define result
+           (step-tactics-engine!
+            state
+            (build-frame-perception frame (append drones main wave)
+                                    homes attackers production
+                                    #:supply-used (+ 72 (* 2 (length wave)))
+                                    #:supply-cap 160 #:race 'Zerg)
+            (mk-owm-summary frame 'Terran 44.0 1900.0 (hasheq 'command-center 3) 3)
+            intent
+            (make-default-fairplay-tactical-budget
+             #:frame frame #:cam-x 120.0 #:cam-y 104.0
+             #:assigned-control-groups (hasheq 'main-army 1 'reinforce-staging 3))))
+         (for/list ([b (in-list (tactics-step-result-command-batches result))]
+                    #:when (eq? (tactical-command-batch-squad-id b) 'reinforce-staging))
+           (tactical-command-batch-target-x b)))
+       (step 9800 '())
+       (define first-targets (step 9820 rear))
+       (define x (squad-record-anchor-x sq))
+       (define y (squad-record-anchor-y sq))
+       (check-true (> x 90.0))
+       (check-not-equal? first-targets '())
+       ;; The two halves stretch just past the 7.7 tile launch radius.
+       (for ([f '(9840 9860 9880 9900)] [spread '(7.5 8.0 7.5 8.0)]
+             #:break (and (> f 9860) (not (eq? mode 'clear))))
+         (define wave
+           (for/list ([u (in-list rear)] [i (in-naturals)])
+             (hash-set* u 'x (+ 76.0 (if (even? i) spread (- spread)))
+                        'order-ability-id (if (< i (case mode [(withheld) 20] [(split) 10]
+                                                           [(clear) 2] [else 0])) 0 16)
+                        'order-target-x (if (eq? mode 'unrelated) 40.0 x)
+                        'order-target-y y)))
+         (define attackers
+           (case mode
+             [(blocked) (if (= f 9860) (append (mk-many 'marine 8 94 79 1.0) enemies) enemies)]
+             [(breach) (if (= f 9860) (append (mk-many 'marine 20 34 32 1.0) enemies) enemies)]
+             [else enemies]))
+         (define orders (step f wave attackers))
+         (cond
+           [(or (= f 9840) (eq? mode 'clear))
+            (check-true (> (squad-record-anchor-x sq) 90.0))
+            (for ([target (in-list orders)]) (check-true (> target 90.0)))]
+           [(eq? mode 'breach)
+            (for ([u (in-list wave)])
+              (check-eq? (squad-registry-owner-of reg (hash-ref u 'id)) 'home-defense))]
+           [else
+            (check-true (< (squad-record-anchor-x sq) 76.0))
+            (check-not-equal? orders '())
+            (for ([target (in-list orders)]) (check-true (< target 76.0)))])))
+     (for-each exercise '(clear withheld split unrelated blocked breach)))
+
    (test-case "An arriving convoy cannot pull a distant reinforcement into a fight"
      (define state (make-tactics-engine-state))
      (define reg (tactics-engine-state-registry state))

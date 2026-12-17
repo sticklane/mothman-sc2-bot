@@ -2,6 +2,7 @@ import unittest
 
 from production_commands import (
     FOLLOW_UP,
+    WINDOW,
     ReplayCueError,
     Tracker,
     attach_directions,
@@ -37,6 +38,64 @@ def move(tick, uid=1):
         m_abil={"m_abilLink": 42, "m_abilCmdIndex": 0},
         m_data={"TargetPoint": {"x": 245760, "y": 233472}},
     )
+
+
+class RepairTests(unittest.TestCase):
+    def setUp(self):
+        self.facts = Tracker(1)
+        for tag in range(1, 25):
+            self.facts.history[tag].append((0, 1, "SCV"))
+        for target in (100, 101):
+            self.facts.history[target].append((0, 1, "SupplyDepotLowered"))
+
+    def repair(self, tick, tags, target=100, ability=128):
+        return [select(tick, list(tags)), event(
+            "SCmdEvent", tick, m_abil={"m_abilLink": ability, "m_abilCmdIndex": 0},
+            m_data={"TargetUnit": {"m_tag": target}},
+        )]
+
+    def test_small_batches_can_select_an_entire_mineral_line(self):
+        # In 5210618 the first eight requests selected 20 different SCVs.
+        # A second selection of one worker must not inflate the count.
+        events = []
+        first = 1
+        for tick, size in zip((0, 12, 20, 28, 36, 44, 52, 56), (3, 2, 3, 2, 2, 2, 3, 3)):
+            events += self.repair(tick, range(first, first + size))
+            first += size
+        events += self.repair(64, [1])
+        self.facts.enemy_kills.update({1: 70, 2: WINDOW, 3: WINDOW + 1, 20: 56})
+        (row,) = collect(events, 1, self.facts).repairs
+        self.assertEqual(row["target"], 100)
+        self.assertEqual(row["peak"], 20)
+        self.assertEqual(len(row["orders"]), 9)
+        self.assertEqual(row["orders"][7], (56, "SupplyDepotLowered", [18, 19, 20]))
+        self.assertEqual(row["lost"], {1: 70, 2: WINDOW})
+
+    def test_overlapping_windows_preserve_peak_and_full_target_tags(self):
+        self.facts.history[100].append((WINDOW, 1, "SupplyDepot"))
+        events = (
+            self.repair(1, [1, 2, 3, 4]) + self.repair(2, [5], 101)
+            + self.repair(3, [1, 2, 3, 4]) + self.repair(4, [5])
+            + self.repair(WINDOW + 2, [6]) + self.repair(WINDOW + 4, [7, 8, 9])
+            + self.repair(3 * WINDOW, [1, 2, 3, 4, 5])
+        )
+        first, second = collect(events, 1, self.facts).repairs
+        self.assertEqual((first["peak"], second["peak"]), (6, 5))
+        self.assertEqual(first["orders"][-1], (WINDOW + 4, "SupplyDepot", [7, 8, 9]))
+        self.assertFalse(first["lost"])
+
+    def test_repair_requires_own_real_scvs_full_selections_and_friendly_targets(self):
+        self.facts.illusions.add(5)
+        self.facts.history[6].append((10, 2, "SCV"))
+        self.facts.history[7].append((10, 1, "Marine"))
+        self.facts.history[101].append((10, 2, "SupplyDepot"))
+        events = (
+            self.repair(10, range(1, 8)) + self.repair(11, [8], 101)
+            + self.repair(12, [9], ability=119)
+            + self.repair(13, [10])[:1] + self.repair(14, [10])[1:]
+            + self.repair(WINDOW + 11, [11])
+        )
+        self.assertEqual(collect(events, 1, self.facts).repairs, [])
 
 
 class ProductionCommandTests(unittest.TestCase):
