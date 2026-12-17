@@ -10235,6 +10235,54 @@
   (define anchors-5188423
     (hasheq 'main '(72.0 . 171.0) 'natural '(95.0 . 160.0)
             'proxy '(145.0 . 108.0) 'enemy-natural '(149.0 . 74.0) 'enemy-main '(175.0 . 76.0)))
+  (define (start-raid bank used #:bunker? [started? #f] #:ready? [ready? #t] #:bases [bases 1])
+    (define ready (hasheq 'command-center bases 'supply-depot 1 'barracks (if ready? 1 0)))
+    (define total (hasheq 'command-center bases 'supply-depot 2 'barracks 2 'bunker (if started? 1 0)))
+    (define fp
+      (build-frame-perception
+       2016
+       (list (mk-fp-unit 61101 'scv 145.0 109.0) (mk-fp-unit 61102 'scv 142.0 100.0))
+       (append (list (mk-fp-unit 61110 'command-center 72.0 171.0)
+                     (mk-fp-unit 61111 'supply-depot 85.0 166.0)
+                     (mk-fp-unit 61112 'barracks 145.0 108.0 #:build-progress (if ready? 1.0 0.9))
+                     (mk-fp-unit 61113 'barracks 142.0 99.0 #:build-progress 0.7)
+                     (mk-fp-unit 61114 'supply-depot 85.0 163.0 #:build-progress 0.6))
+               (if (= bases 2) (list (mk-fp-unit 61116 'command-center 95.0 160.0)) '())
+               (if started? (list (mk-fp-unit 61115 'bunker 148.0 82.0 #:build-progress 0.1)) '()))
+       '() (list (mk-fp-unit 61180 'hatchery 175.0 76.0)
+                 (mk-fp-unit 61181 'hatchery 149.0 74.0 #:build-progress 0.8))
+       #:race 'Terran #:minerals bank #:vespene 0 #:supply-used used #:supply-cap 23))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 2016 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals bank #:gas 0 #:supply-used used #:supply-cap 23
+                    #:mineral-harvesters 15 #:gas-harvesters 0
+                    #:ready-bldgs ready #:total-bldgs total
+                    #:open-slots (hasheq 'worker 15 'townhall-any bases 'townhall-bare bases
+                                         'barracks (if (and ready? (= used 17)) 1 0))
+                    #:units (hasheq 'scv 17 'marine (- used 17))
+                    #:perception fp #:anchors-xy anchors-5188423
+                    #:override-playbook pb-tvz-2rax)))
+  (define (symbols out) (map macro-order-sym (macro-step-output-orders out)))
+  (define (savings out)
+    (for/list ([rv (in-list (macro-step-output-reservations out))])
+      (ledger-request-id (ledger-reservation-req rv))))
+  ;; Dispatch the freed builder while the first Marine trains. The
+  ;; Command Center can morph at the same time if the bank covers both.
+  (define raid (start-raid 200 17))
+  (check-equal? (symbols raid) '(marine bunker))
+  (check-equal? (macro-order-placement-directive (cadr (macro-step-output-orders raid))) 'proxy)
+  (check-equal? (savings raid) '(orbital-command))
+  (check-equal? (symbols (start-raid 150 17)) '(marine bunker))
+  (check-equal? (symbols (start-raid 300 17)) '(marine bunker orbital-command))
+  (check-equal? (symbols (start-raid 200 17 #:bunker? #t)) '(marine orbital-command))
+  (check-false (memq 'bunker (symbols (start-raid 300 17 #:ready? #f))))
+  (define waiting (start-raid 149 17))
+  (check-equal? (symbols waiting) '(marine))
+  (check-equal? (savings waiting) '(bunker orbital-command))
+  ;; Saving for the first morph must still leave a second bare CC eligible.
+  (check-equal? (savings (start-raid 200 17 #:bases 2)) '(orbital-command orbital-command))
+  (check-equal? (symbols (start-raid 450 17 #:bases 2)) '(marine bunker orbital-command orbital-command))
   (define fp-tvz-bunker
     (build-frame-perception
      2550

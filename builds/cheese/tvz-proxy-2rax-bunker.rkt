@@ -13,8 +13,10 @@
    [15  barracks         #:placement proxy]
    [@rax marine 4]
    [17  supply-depot]
+   ;; The first builder can leave as soon as the Barracks finishes.
+   ;; Keep its Marine in production while the SCV crosses to the natural.
+   [@rax bunker          #:placement proxy]
    [17  orbital-command]
-   [18  bunker           #:placement proxy]
    [20  marine 12]
    [24  supply-depot]
    [25  refinery])

@@ -4534,7 +4534,13 @@
   ;; Pause greedy 150M Orbital morphs during active rush defense unless bank >= 350M (`econ-20..22`),
   ;; and avoid stealing minerals from an unplaced post-pressure Natural CC save!
   (when (and (eq? race 'Terran)
-             (> (ledger-open-slot-count ledger 'townhall-bare) 0)
+             ;; Committed morphs already consume a slot. Savings leave it
+             ;; open, but the same CC cannot morph twice.
+             (> (ledger-open-slot-count ledger 'townhall-bare)
+                (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                          #:when (eq? (ledger-request-producer-slot (ledger-reservation-req rv))
+                                      'townhall-bare))
+                  (ledger-request-count (ledger-reservation-req rv))))
              (not (and catchup-nat-urgent? (reservation-has-expand? ledger)))
              (or (not (memq posture '(defend-worker-rush defend-rush)))
                  (>= (resource-ledger-avail-min ledger) 350) ; physics: >= 350M covers defenders + Bunker + OC
