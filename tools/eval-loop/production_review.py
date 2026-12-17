@@ -485,6 +485,31 @@ def verify_combat_contacts(periods, game, side):
     return verify_evidence("Combat attribution", expected, actual)
 
 
+TRANSPORTS = {"Medivac", "WarpPrism", "WarpPrismPhasing", "OverlordTransport"}
+
+
+def transport_losses(game, side, periods):
+    """Match tracker evidence on one side without claiming to see passengers."""
+    ships = []
+    by_site = Counter()
+    for tick, owner, name, x, y, killer, _ in game["kills"]:
+        if owner == side and name in TRANSPORTS:
+            by_site[tick, x, y] += 1
+            ships.append((tick, name, x, y, killer))
+
+    nearby = defaultdict(Counter)
+    for tick, owner, name, x, y in game.get("untagged_losses", ()):
+        if owner == side and name not in TRANSPORTS and by_site[tick, x, y] == 1:
+            nearby[tick, x, y][name] += 1
+
+    losses = []
+    for tick, name, x, y, killer in ships:
+        index = min(int(tick // (FPS * PERIOD)), len(periods) - 1)
+        losses.append(dict(tick=tick, period=periods[index]["start"], unit=name, x=x, y=y,
+                           killer=killer, possible=nearby.get((tick, x, y), {})))
+    return losses
+
+
 def analyze(row, game, decisions, *, income=None):
     side = game["names"].index(row["name"]) + 1
     verified_losses = verify_losses(row, game, side)
@@ -540,10 +565,15 @@ def analyze(row, game, decisions, *, income=None):
         sum(h["ours"] == ours and h["killer"] is None for h in halls)
         for ours in (True, False)
     ]
+    transports = transport_losses(game, side, periods)
+    summary["transport_losses"] = len(transports)
+    summary["possible_cargo"] = sum(bool(s["possible"]) for s in transports)
+    summary["turret_losses"] = sum(s["killer"] == "MissileTurret" for s in transports)
     summary["quiet_losses"] = sum(h["ours"] and not any(h["workers"]) for h in halls)
     return {
         "summary": summary,
         "hall_losses": halls,
+        "transports": transports,
         "periods": periods,
         "shades": shade_raids(game, side),
         "low_income": runs,

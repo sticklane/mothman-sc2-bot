@@ -256,6 +256,7 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
         game["uncredited_halls"] = []
     units = {}
     retired = {}
+    untagged = []
     buildings = {}
     shades = {}
     illusions = {}
@@ -380,9 +381,10 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
                     )
                 if killer in (1, 2) and side == 3 - killer and name not in OMIT:
                     attacker = k[1] if k and k[2] not in illusions else ""
-                    game["kills"].append(
-                        [tick, side, name, x, y, attacker, tag in buildings]
-                    )
+                    death = [tick, side, name, x, y, attacker, tag in buildings]
+                    game["kills"].append(death)
+                    if killer_tag[0] is None:
+                        untagged.append(death)
                 elif (include_uncredited_halls and side in (1, 2) and name in HALLS
                       and tag in buildings and buildings[tag][5] is not None):
                     # A completed hall can die without enemy credit. Keep its
@@ -392,6 +394,8 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     if not game["born"] and not game["buildings"] and not game["positions"]:
         raise ValueError("No usable tracker data")
     separate_warp_ins(game)
+    # Warp-ins look like structures until the shared death records are normalized.
+    game["untagged_losses"] = [death[:5] for death in untagged if not death[-1]]
     return game
 
 

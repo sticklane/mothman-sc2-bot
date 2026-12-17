@@ -21,6 +21,7 @@ from production_review import (
     record_income,
     situation_index,
     timeline,
+    transport_losses,
     turning_points,
     verify_combat_contacts,
     verify_losses,
@@ -32,6 +33,59 @@ from situations import WINDOW
 
 
 class ProductionReviewTests(unittest.TestCase):
+    def test_warped_passengers_survive_structure_normalization(self):
+        events = []
+        for idx, name in enumerate((b"WarpPrism", b"HighTemplar", b"Pylon", b"Adept"), 1):
+            identity = dict(m_unitTagIndex=idx, m_unitTagRecycle=1, m_x=9, m_y=7)
+            start = "SUnitBornEvent" if idx == 1 else "SUnitInitEvent"
+            events.append(dict(_event=start, _gameloop=1, m_unitTypeName=name,
+                               m_controlPlayerId=1, **identity))
+            if idx != 1:
+                events.append(dict(_event="SUnitDoneEvent", _gameloop=3, **identity))
+            events.append(dict(_event="SUnitDiedEvent", _gameloop=50, m_killerPlayerId=2,
+                               m_killerUnitTagIndex=999 if idx in (1, 4) else None, **identity))
+        with patch("play_review._replay_tools") as tools:
+            tools.return_value.decode_versioned.return_value = ({}, 0)
+            protocol = tools.return_value.StdlibS2Protocol
+            protocol.decode_replay_header.return_value = {
+                "m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": WINDOW,
+            }
+            protocol.decode_replay_details.return_value = {
+                "m_title": b"Map", "m_playerList": [
+                    {"m_observe": 0, "m_name": name, "m_result": 0} for name in ("A", "B")
+                ],
+            }
+            protocol.decode_replay_tracker_events.return_value = sorted(
+                events, key=lambda e: e["_gameloop"])
+            game = parse("test")
+        losses = transport_losses(game, 1, [{"start": 0}])
+        self.assertEqual(losses[0]["possible"], {"HighTemplar": 1})
+
+    def test_transport_candidates_require_one_ship_same_side_loop_and_tile(self):
+        game = dict(
+            kills=[
+                [671, 1, "WarpPrism", 9, 7, "Stalker", False],
+                [671, 2, "Medivac", 9, 7, "VikingFighter", False],
+                [672, 1, "OverlordTransport", 9, 7, "", False],
+                [672, 1, "OverlordTransport", 9, 7, "", False],
+                [1344, 1, "Medivac", 8, 7, "MissileTurret", False],
+            ],
+            untagged_losses=[
+                [671, 1, "HighTemplar", 9, 7],
+                [671, 1, "HighTemplar", 9, 7],
+                [671, 1, "Probe", 9, 8],
+                [671, 2, "Marine", 9, 7],
+                [672, 1, "Drone", 9, 7],
+                [671, 1, "WarpPrism", 9, 7],
+            ],
+        )
+        periods = [{"start": 0}, {"start": 30}]
+        ours = transport_losses(game, 1, periods)
+        self.assertEqual([s["period"] for s in ours], [0, 30, 30, 30])
+        self.assertEqual([s["possible"] for s in ours], [{"HighTemplar": 2}, {}, {}, {}])
+        self.assertEqual(ours[-1]["killer"], "MissileTurret")
+        self.assertEqual(transport_losses(game, 2, periods)[0]["possible"], {"Marine": 1})
+
     def test_worst_worker_interval_uses_only_earlier_halls_and_known_scores(self):
         periods = [
             dict(start=t, end=min(t + 30, 164), before=[[t, 40, 100 + t], [t, 50, 200]],
