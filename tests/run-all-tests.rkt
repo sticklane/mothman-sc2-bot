@@ -62,6 +62,8 @@
     "fairplay-controller-test.rkt"
     "worker-transfer-attention-test.rkt"
     "construction-route-test.rkt"
+    "geyser-construction-test.rkt"
+    "gas-transfer-safety-test.rkt"
     "typed-commands-test.rkt"
     "worker-saturation-policy-test.rkt"
     "mineral-transfer-donors-test.rkt"

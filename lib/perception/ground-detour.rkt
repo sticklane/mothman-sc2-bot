@@ -39,9 +39,8 @@
     (bytes-set! walk (index i j) 1))
   (define (free? i j)
     (and (<= 0 i) (< i w) (<= 0 j) (< j h) (= 1 (bytes-ref walk (index i j)))))
-  ;; A mineral has a one-tile approach. The spawn pad under a town
-  ;; hall can block its entire 5x5 footprint in the initial pathing grid.
-  ;; Only a live hall justifies the larger contact ring.
+  ;; Check only the first perimeter of the known footprint. Trying
+  ;; successively larger rings could jump over an enclosing wall.
   (define (approach i j radius)
     (if (free? i j)
         (list (index i j))
@@ -75,7 +74,7 @@
            delta)))
   (define (in-bounds? x y) (and (<= 0 x) (< x w) (<= 0 y) (< y h)))
   (define (center i j) (cons (+ i 0.5) (+ j 0.5)))
-  (lambda (sx sy dx dy hall?)
+  (lambda (sx sy dx dy hall? gas-end)
     (define x (tile sx))
     (define y (tile sy))
     (define tx (tile dx))
@@ -83,20 +82,22 @@
     ;; A direct gather can end on a mineral cell. It still has to
     ;; cross every intervening tile, including the edge of any pad.
     (define (open? i j) (or (and (= i tx) (= j ty)) (free? i j)))
-    (define (radius i j)
-      (if (and (not (free? i j)) (hall? i j)) 3 1)) ; physics: 5x5 pad or mineral
+    (define (radius i j endpoint)
+      (cond [(eq? endpoint gas-end) 2] ; physics: blocked 3x3 geyser footprint
+            [(and (not (free? i j)) (hall? i j)) 3] ; physics: 5x5 town hall
+            [else 1])) ; physics: single tile or mineral
     (cond
       [(not (and (in-bounds? x y) (in-bounds? tx ty))) 'unreachable]
       [(and (free? x y) (clear-ray? open? x y tx ty)) #f]
       [else
-       (define query (field tx ty (radius tx ty)))
+       (define query (field tx ty (radius tx ty 'destination)))
        ;; A mining worker can overlap a blocked resource cell. Trace
        ;; from the closest connected approach, including for return trips.
        (define start
          (and query
               (or (and (free? x y) (cons x y))
                   (for/fold ([best #f] [cost +inf.0] #:result best)
-                            ([k (in-list (approach x y (radius x y)))])
+                            ([k (in-list (approach x y (radius x y 'source)))])
                     (define i (remainder k w))
                     (define j (quotient k w))
                     (define d ((query i j) i j))
@@ -123,5 +124,6 @@
 ;; without a connected approach cannot certify that segment.
 (define (make-ground-detour home [hall? (lambda (i j) #f)])
   (and (sc2-ground-bfs? home)
-       (lambda (sx sy tx ty)
-         ((hash-ref! terrain-cache home (lambda () (make-terrain home))) sx sy tx ty hall?))))
+       (lambda (sx sy tx ty #:gas-end [gas-end #f])
+         ((hash-ref! terrain-cache home (lambda () (make-terrain home)))
+          sx sy tx ty hall? gas-end))))

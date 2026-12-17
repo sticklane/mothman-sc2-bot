@@ -87,8 +87,9 @@
        (and (fp-entry-bldg? e) (not (fp-entry-air? e))
             (memq (fp-entry-sym e) SC2-TOWNHALL-STRUCTURE-SYMS)))))
   (define corners (and fp (make-ground-detour home hall?)))
-  (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f])
-    (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty))]
+  (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f]
+                       #:gas-end [gas-end #f])
+    (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty #:gas-end gas-end))]
                [remaining mine-deploy-distance])
       (cond
         [(eq? pts 'unreachable) #t]

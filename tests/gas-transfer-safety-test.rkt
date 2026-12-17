@@ -1,6 +1,8 @@
 #lang racket/base
 
 (require rackunit
+         (only-in "../lib/sc2-protobuf-ws.rkt" compute-ground-bfs-distances sc2-image-grid)
+         "../lib/perception/worker-route.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/plan/worker-saturation-policy.rkt")
 
@@ -8,7 +10,7 @@
 ;; town hall falls. Exercise ordinary fill and both low gas retry paths.
 (define (orders race #:hall [hall 'ready] #:threat [threat #f]
                 #:gas-threat [gas-threat #f] #:enemy [enemy #f] #:other? [other? #f]
-                #:other-threat [other-threat #f]
+                #:other-threat [other-threat #f] #:home [home #f]
                 #:from [from 'home] #:times [times '(10000)] #:state [st (make-worker-sat-state)])
   (define-values (worker base gas)
     (case race
@@ -32,7 +34,7 @@
     (define fp (build-frame-perception frame '() '() (if enemy (list enemy) '()) '() #:race race))
     (define dirs
       (evaluate-worker-saturation-policy!
-       st #:perception fp #:closed-loop? #t #:loop frame #:race race
+       st #:perception fp #:our-ground-bfs home #:closed-loop? #t #:loop frame #:race race
        #:minerals 400 #:gas 0 #:desired-gas-workers 3 #:workers ws #:bases bases
        #:gas-buildings gas-sites
        #:minerals-fields (list (sat-mineral-info 501 35.0 40.0 1500 1 #t)
@@ -77,3 +79,34 @@
   (define st (make-worker-sat-state))
   (check-equal? (sent (orders 'Protoss #:state st #:enemy marine) 101) '())
   (check-equal? (length (sent (orders 'Protoss #:state st #:times '(10008)) 101)) 3))
+
+;; The wire stamps the neutral geyser's 3x3 pad into the ground grid.
+;; It stays blocked after the gas building finishes.
+(define (gas-terrain radius)
+  (define cells (make-bytes (* 128 128) 1))
+  (for* ([x (in-range (- 90 radius) (+ 91 radius))]
+         [y (in-range (- 46 radius) (+ 47 radius))])
+    (bytes-set! cells (+ x (* y 128)) 0))
+  (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) 40.0 40.0))
+(define pad (gas-terrain 1))
+(define sealed (gas-terrain 2))
+(for ([race '(Protoss Terran Zerg)])
+  (test-case (format "~a staffs a geyser only through a connected, safe perimeter" race)
+    (check-equal? (length (sent (orders race #:home pad) 101)) 3)
+    (check-equal? (sent (orders race #:home sealed) 101) '())
+    (check-equal? (sent (orders race #:home pad #:enemy marine) 101) '())
+    (define (remote home)
+      (sent (orders race #:home home #:hall 'lost #:other? #t #:other-threat 6000.0) 101))
+    (check-equal? (length (remote pad)) 3)
+    (check-equal? (remote sealed) '())))
+
+(test-case "A geyser approach cannot make a blocked ordinary destination reachable"
+  (define fp (build-frame-perception 10000 '() '() '() '()))
+  (define route-blocked? (make-worker-route-check fp pad))
+  (define choose (make-builder-selector fp pad 40.0 40.0 (lambda (_) #f)))
+  (define workers (list (hash 'id 200 'x 36.0 'y 40.0 'hp 40)))
+  (check-true (route-blocked? 36.0 40.0 90.0 46.0))
+  (check-false (route-blocked? 90.0 46.0 36.0 40.0 #:gas-end 'source))
+  (check-true (route-blocked? 90.0 46.0 36.0 40.0))
+  (check-equal? (choose workers 90.0 46.0 'geyser) (car workers))
+  (check-false (choose workers 90.0 46.0 'construction)))

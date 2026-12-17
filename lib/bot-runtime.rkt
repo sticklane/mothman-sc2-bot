@@ -10027,7 +10027,7 @@
               (define gid (hash-ref g 'id 0)) ; physics: 0 null tag
               (define gx (exact->inexact (hash-ref g 'x base-x)))
               (define gy (exact->inexact (hash-ref g 'y base-y)))
-              (define bw (pick-builder-worker gx gy #f))
+              (define bw (pick-builder-worker gx gy #f #:mission 'geyser))
               (when bw
                 (dispatch-build-or-walk-to-reveal! ord 'build sym bw gid gx gy #f)))]
            [(and multi-base-simcity-cap?
