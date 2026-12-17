@@ -2057,7 +2057,7 @@
                                (grid-cell-positive? (pref ix iy))))
          (list dx0 dy0 (- ix win-x0) (- iy win-y0))))
      (define door-cands
-       (sort door-cands-raw <
+       (sort door-cands-raw < #:cache-keys? #t
              #:key (lambda (dc) (dist2d (first dc) (second dc) center-x center-y))))
 
      (define (find-door-shield-battery door-x door-y dlx dly pyl w-rects)
@@ -2408,7 +2408,7 @@
                                 slot3x3-cands))
                        door-cands)]
               [ordered
-               (sort filtered <
+               (sort filtered < #:cache-keys? #t
                      #:key (lambda (dc)
                              (define dx0 (first dc))
                              (define dy0 (second dc))
@@ -2418,8 +2418,17 @@
                                [(door-tucked-nexus? dx0 dy0) (- d 4.0)]
                                [(and (not main-ramp?) (door-tucked-cliff? dx0 dy0)) (- d 3.0)]
                                [(door-tucked-cliff? dx0 dy0) (- d 1.0)] ; physics: mild cliff bias after ramp-mouth doors on main-ramp
-                               [else d])))])
-         (if (> (length ordered) 40) (take ordered 40) ordered)))
+                               [else d])))]
+              [shortlist (if (> (length ordered) 40) (take ordered 40) ordered)])
+         ;; A search deadline can leave an interior gap as the only seal
+         ;; evaluated. Try doors flush with the cliff or Nexus first, while
+         ;; preserving the ramp order and the same fallback candidates.
+         (if main-ramp?
+             shortlist
+             (let-values ([(anchored interior)
+                           (partition (lambda (dc) (door-tucked-anchor? (first dc) (second dc)))
+                                      shortlist)])
+               (append anchored interior)))))
      (for ([dc (in-list door-cands-1a)]
            #:break (or (>= a1-pairs a1-pair-cap)
                        (>= (current-inexact-milliseconds) a1-deadline)
