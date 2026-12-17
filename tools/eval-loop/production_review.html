@@ -51,6 +51,8 @@ if(data.games){
  '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><details id="compare"><summary>Compare recurring situations</summary>'+
  '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
  '<input id="situation" type="search" aria-label="Find situations" placeholder="Role, site or unit"><div id="groups"></div></details>'+
+ '<details><summary>Worst interval for worker losses</summary><p>Each perspective contributes the earliest interval with the most workers killed by the enemy across all sites. Intervals are fixed at 30 seconds except the last, which can be shorter. Army values show ours minus theirs. Select a value to inspect the fights and spending at that time. Missing samples are excluded from comparisons.</p>'+
+ '<label>Minimum workers killed <input type="number" id="minimum" min="1" value="15"></label><div id="worst"></div></details>'+
  '<details><summary>Army value before worker losses</summary><p>First defense per site type in each filtered perspective where at least five of our workers died locally, including deaths on the first game loop of contact. The contact label uses only evidence available on that loop. Tracker kill credit identifies the finishing unit type. Matches include alternate unit modes. Unknown killers stay unassigned.</p><p>Columns show our total army value minus theirs at the start of that interval and earlier intervals. Open a value to inspect the economy and fights then. Missing samples are excluded.</p><div id="defenses"></div></details><div id="results"></div>'
  function defenseTrends(rows){
   function breakdown(change){
@@ -72,6 +74,19 @@ if(data.games){
    }
   }
   const offsets=[120,60,30,0]
+  const minimum=Math.max(1,document.querySelector('#minimum').valueAsNumber||1)
+  const worst=rows.filter(g=>g.worst_workers?.lost>=minimum).sort((a,b)=>b.worst_workers.lost-a.worst_workers.lost)
+  const trends=offsets.map(t=>{
+   const known=worst.filter(g=>Number.isFinite(g.worst_workers.gaps[t]))
+   return (t?t+'s earlier':'Interval start')+' · behind in '+known.filter(g=>g.worst_workers.gaps[t]<0).length+' of '+known.length
+  })
+  document.querySelector('#worst').innerHTML='<p>'+worst.length+' of '+rows.length+' perspectives · '+worst.filter(g=>g.worst_workers.prior_bases>0).length+' had already lost a town hall</p><p>'+trends.join('<br>')+'</p>'+
+   table(['Match','Bot','Outcome','Interval','Workers killed','Town halls lost earlier','120s earlier','60s earlier','30s earlier','Interval start'],worst.map(g=>{
+    const d=g.worst_workers
+    const link=(t,label)=>'<a href="'+esc(g.key)+'.html#t'+(d.start-t)+'">'+label+'</a>'
+    return [esc(g.id),esc(g.name),esc(g.outcome),link(0,time(d.start)+' to '+time(d.end)),d.lost,d.prior_bases,
+     ...offsets.map(t=>Number.isFinite(d.gaps[t])?link(t,d.gaps[t]):'?')]
+   }))
   document.querySelector('#defenses').innerHTML=[...sites].map(([site,entries])=>{
    const trend=offsets.map(t=>{
     const samples=entries.map(e=>e.d.gaps[t]).filter(Number.isFinite)
@@ -148,6 +163,7 @@ if(data.games){
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
  setInterval(checkAge,60000)
+ document.querySelector("#minimum").oninput=update
  compare.ontoggle=update
  search.oninput=update
  document.querySelector('nav').oninput=update
