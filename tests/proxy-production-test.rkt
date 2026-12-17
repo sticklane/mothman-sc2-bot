@@ -136,6 +136,27 @@
     (run race +inf.0)
     (run race 1440)))
 
+(test-case "A cliff cannot displace a shot at the Hatchery and the mineral line"
+  (define grids
+    (hash 'width 192 'height 192
+          'pathing-ref (lambda (x y) (if (>= x 114) 0 1))
+          'placement-ref (lambda (x y) (if (>= x 114) 0 1))
+          'creep-ref (lambda (x y) (if (and (<= 85 x 115) (<= 85 y 115)) 1 0))))
+  (define (choose patches allowed)
+    (proxy-spine-site grids '(100 . 100) '(70 . 80) '(22 . 22) patches
+                      (lambda (x y) (member (cons x y) allowed))))
+  (define cliff '(113.0 . 100.0))
+  (define hall '(92.0 . 100.0))
+  (define both '(107.0 . 105.0))
+  (define patches (list (hash 'x 108.0 'y 100.5)))
+  (check-equal? (choose patches (list cliff hall both)) both)
+  ;; Keep the protected mining-line shot when the shared site is reserved.
+  (check-equal? (choose patches (list cliff hall)) cliff)
+  (check-equal? (choose '() (list cliff hall)) hall)
+  (check-equal? (choose '() (list cliff)) cliff)
+  ;; An unrelated expansion's minerals must not influence this base.
+  (check-equal? (choose '((118 . 100)) (list cliff hall)) hall))
+
 (test-case "Three Spine foundations fit separately on the enemy natural"
   (define natural '(115.5 . 138.5))
   (define (on-creep? x y)

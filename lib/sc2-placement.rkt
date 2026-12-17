@@ -10592,8 +10592,19 @@
                  (set-member? res-tiles (cons tx ty))
                  (and (procedure? pref) (= (pref tx ty) 0)))
              1 0)))
+     ;; Range is edge to edge. A patch center estimates where a Drone
+     ;; might mine, without assuming the worker is on the near side.
+     (define mining-reach
+       (+ (hash-ref (sc2-unit-combat-stats 'spine-crawler) 'ground-range)
+          (unit-collision-radius 'spine-crawler)))
+     (define hall-reach (+ mining-reach (unit-collision-radius 'hatchery)))
      (define (scan-zone ref-x ref-y min-r max-r ideal-r)
+       (define line
+         (for/list ([m (in-list min-pts)]
+                    #:when (<= (dist-2d (car m) (cdr m) ref-x ref-y) SC2-BASE-RESOURCE-RADIUS))
+           m))
        (define best-pt #f)
+       (define best-coverage -1)
        (define best-sc -1e9)
        (define rx0 (exact-round ref-x))
        (define ry0 (exact-round ref-y))
@@ -10604,10 +10615,18 @@
          (define sy (+ ry0 dy))
          (define d (dist-2d sx sy ref-x ref-y))
          (when (and (>= d min-r) (<= d max-r) (spine-2x2-ok? sx sy))
+           ;; Prefer both targets, then either. Keep the backed approach
+           ;; as a fallback when only the edge of the creep is visible.
+           (define mining?
+             (for/or ([m (in-list line)])
+               (<= (dist-2d sx sy (car m) (cdr m)) mining-reach)))
+           (define coverage (+ (if (<= d hall-reach) 1 0) (if mining? 1 0)))
            (define sc (+ (* 4.0 (spine-backing sx sy))
                          (- (* 1.5 (abs (- d ideal-r))))))
-           (when (and (> sc best-sc)
+           (when (and (or (> coverage best-coverage)
+                          (and (= coverage best-coverage) (> sc best-sc)))
                       (or (not site-ok?) (site-ok? (exact->inexact sx) (exact->inexact sy))))
+             (set! best-coverage coverage)
              (set! best-sc sc)
              (set! best-pt (cons (exact->inexact sx) (exact->inexact sy))))))
        best-pt)
