@@ -12,13 +12,15 @@
 ;; for a minute before saturation asks to move the stranded workers.
 (define start 20184)
 (define groups '((101 102 103) (104 105 106) (107 108 109)))
-(define (run-transfer #:urgent? [urgent? #t] #:order [order 0] #:protect [protect #f])
+(define (run-transfer #:urgent? [urgent? #t] #:order [order 0] #:protect [protect #f]
+                      #:source [source '(175.0 79.0)] #:switch [switch #f]
+                      #:window [window 400])
   (define ctrl (make-human-attention-controller #:initial-cam-x 169.3 #:initial-cam-y 81.3))
   (define fp
     (build-frame-perception
      start
      (for/list ([tag (append* groups)])
-       (hasheq 'id tag 'type 'scv 'x 175.0 'y 79.0 'order-ability-id order))
+       (hasheq 'id tag 'type 'scv 'x (first source) 'y (second source) 'order-ability-id order))
      (list (hasheq 'id 1 'type 'orbital-command 'x 175.0 'y 76.0 'build-progress 1.0)
            (hasheq 'id 4 'type 'orbital-command 'x 149.0 'y 74.0 'build-progress 1.0)
            (hasheq 'id 5 'type 'orbital-command 'x 119.0 'y 69.0 'build-progress 1.0)
@@ -33,13 +35,23 @@
   (define combat (list (camera-bid 'main-army 140.0 87.0 1.10 #t 12)
                        (camera-bid 'home-defense 169.3 81.3 1.18 #t 12)))
   (define last-jump #f)
+  (define first-selection #f)
   (define sent '())
-  (for ([frame (in-range (- start 1344) (+ start 400) 4)])
+  (for ([frame (in-range (- start 1344) (+ start window) 4)])
+    (define age (- frame start))
+    (when (and (eq? switch 'patch) (= age 120))
+      (set! pending
+            (for/list ([it pending])
+              (struct-copy intent-cmd it [target-unit-tag (+ 100 (intent-cmd-target-unit-tag it))]))))
     (define r
       (step-human-attention-controller!
-       ctrl fp frame (if (< frame start) '() pending)
+       ctrl fp frame (if (or (< age 0) (and (eq? switch 'gap) (= age 120))) '() pending)
        (if (and protect (>= frame start)) (cons protect combat) combat)))
     (define fb (fairplay-step-result-feedback r))
+    (when (and (not first-selection) (>= age 0) (attention-feedback-fixation-ready? fb)
+               (in-fairplay-viewport? (attention-feedback-cam-x fb) (attention-feedback-cam-y fb)
+                                      (first source) (second source) 23.0 15.0))
+      (set! first-selection age))
     (define spm (attention-feedback-spm-rolling-60s fb))
     (when (= frame start) (check-true (> spm URGENT-ECON-GLANCE-MAX-SPM)))
     (check-true (<= spm (fairplay-profile-rolling-60s-spm-cap (attention-controller-profile ctrl))))
@@ -48,6 +60,7 @@
       (set! last-jump frame))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands r))])
       (check-true (attention-feedback-fixation-ready? fb))
+      (check-not-false first-selection)
       (check-equal? (attention-feedback-focused-region-id fb) 'base-5)
       (define patch (fairplay-unit-cmd-target-unit-tag cmd))
       (define requested (findf (lambda (it) (= patch (intent-cmd-target-unit-tag it))) pending))
@@ -55,6 +68,10 @@
       (check-equal? (fairplay-unit-cmd-unit-tags cmd) (intent-cmd-unit-tags requested))
       (set! pending (remq requested pending))
       (set! sent (cons (- frame start) sent))))
+  (when (equal? source '(119.0 69.0))
+    (if (and urgent? (zero? order) (not protect))
+        (check-true (>= first-selection URGENT-ECON-GLANCE-INTERVAL-LOOPS))
+        (check-false first-selection)))
   (reverse sent))
 
 (test-case "Staged idle transfers get spaced destination visits during sustained camera contention"
@@ -66,6 +83,24 @@
 (test-case "Routine saturation and workers with orders keep the regular glance budget"
   (check-equal? (run-transfer #:urgent? #f) '())
   (check-equal? (run-transfer #:order 295) '()))
+
+(test-case "An idle source outside both combat screens gets selected before the destination"
+  (define remote '(119.0 69.0))
+  (define sent (run-transfer #:source remote #:window 540))
+  (check-equal? (length sent) (length groups))
+  (check-true (>= (first sent) (* 2 URGENT-ECON-GLANCE-INTERVAL-LOOPS)))
+  (check-equal? (run-transfer #:source remote #:order 295) '())
+  (check-equal? (run-transfer #:source remote #:protect (camera-bid 'raid-evac 169.3 81.3 1.20 #t 12)) '())
+  (check-equal? (run-transfer #:source remote #:urgent? #f) '()))
+
+(test-case "Local idle recovery waits for the same worker and destination"
+  (define local '(154.0 104.0))
+  (for ([change '(#f patch gap)])
+    (define sent (run-transfer #:source local #:switch change #:window (if change 540 400)))
+    (check-equal? (length sent) (length groups))
+    (check-true (>= (first sent) (+ (if change 120 0) URGENT-ECON-GLANCE-INTERVAL-LOOPS))))
+  (check-equal? (run-transfer #:source local #:order 295) '())
+  (check-equal? (run-transfer #:source local #:urgent? #f) '()))
 
 (test-case "Evacuation and retreat retain priority over a staged worker transfer"
   (for ([region '(raid-evac nuke-evac urgent-retreat strategic-recall)])

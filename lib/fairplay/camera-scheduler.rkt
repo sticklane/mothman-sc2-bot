@@ -64,8 +64,8 @@
          high-stakes-battle-crisis-bid?
          active-urgent-retreat-or-battle-bid?)
 
-;; Only the controller can verify that the source selection was staged.
-;; Keep the destination bid distinct from unrelated tours of the same base.
+;; The controller verifies the idle worker and its pending gather order.
+;; Keep that visit distinct from unrelated tours of the same base.
 (struct staged-idle-transfer-bid camera-bid () #:transparent)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
@@ -560,7 +560,7 @@
   (define active-high-stakes-battle-hold?
     (and onscreen-high-stakes-battle?
          (< combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
-  ;; A long-waiting second click can use one combat glance, leaving room
+  ;; A long-waiting gather order can use one combat glance, leaving room
   ;; for the return jump. Never interrupt a safety task or a requested dwell.
   (define transfer-window?
     (and (ormap staged-idle-transfer-bid? bids)

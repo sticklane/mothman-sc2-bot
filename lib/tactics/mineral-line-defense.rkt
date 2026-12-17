@@ -1575,18 +1575,32 @@
 
        ;; A worker can finish its move while the origin is still under attack.
        ;; Evaluate the destination even if its enemy grid is empty.
+       (define (arrived? w)
+         (define ability (safe-int (hash-ref w 'order-ability-id 0)))
+         (define wx (hash-ref w 'x))
+         (define wy (hash-ref w 'y))
+         (define (close? x y)
+           (<= (dist2d wx wy x y) 4.0)) ; physics: evacuation arrival radius
+         (define (beside-live-patch? mp)
+           (and (close? (hash-ref mp 'x) (hash-ref mp 'y))
+                (positive? (safe-int (or (hash-ref mp 'mineral-contents #f)
+                                         (hash-ref mp 'minerals 0))))))
+         ;; A crowd can settle beside an outer patch without ever entering
+         ;; the center of the line. Ignore depleted patches and active moves.
+         (and (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
+              (cond
+                [(zero? ability)
+                 (or (close? thx thy) (close? mcx mcy)
+                     (ormap beside-live-patch? near-mps))]
+                [(memv ability '(166 295 298 1183 3666))
+                 (for/or ([mp (in-list near-mps)])
+                   (and (eqv? (hash-ref w 'order-target-id #f) (hash-ref mp 'id 0))
+                        (or (close? thx thy) (close? mcx mcy) (beside-live-patch? mp))))]
+                [else #f])))
        (define arrivals
          (if (or prev-st (null? near-mps) (hash-empty? raid-evac-worker-ht))
              '()
-             (for/list ([w (in-list local-ws)]
-                        #:when (and (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
-                                    (or (zero? (safe-int (hash-ref w 'order-ability-id 0)))
-                                        (and (memv (hash-ref w 'order-ability-id 0) '(166 295 298 1183 3666))
-                                             (for/or ([mp (in-list near-mps)])
-                                               (eqv? (hash-ref w 'order-target-id #f) (hash-ref mp 'id 0)))))
-                                    (<= (min (dist2d thx thy (hash-ref w 'x) (hash-ref w 'y))
-                                             (dist2d mcx mcy (hash-ref w 'x) (hash-ref w 'y)))
-                                        4.0))) ; physics: escape move arrival radius at hall or mineral line
+             (for/list ([w (in-list local-ws)] #:when (arrived? w))
                (hash-ref w 'id))))
        (when (or prev-st (pair? arrivals) (pair? local-e-units) base-mine-quarantined? critical-wall-bldg (pair? hostile-effect-circles))
          (define nuke-near-th?

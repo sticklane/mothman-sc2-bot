@@ -937,6 +937,8 @@
 (define STEP-RESULT-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-LAST-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-STAGED-XFER-WORKERS-HT (make-weak-hasheq))
+(define CTRL-IDLE-GATHER-WAITS (make-weak-hasheq))
+(struct idle-gather-wait (request since last) #:transparent)
 
 (define (ctrl-staged-xfer-ht ctrl)
   (hash-ref! CTRL-STAGED-XFER-WORKERS-HT ctrl (lambda () (make-hasheqv))))
@@ -991,6 +993,7 @@
   (define sb (attention-controller-sel-batcher ctrl))
   (hash-remove! CTRL-LAST-EMITTED-SIGS-HT ctrl)
   (hash-remove! CTRL-STAGED-XFER-WORKERS-HT ctrl)
+  (hash-remove! CTRL-IDLE-GATHER-WAITS ctrl)
   (reset-camera-scheduler! sched #:initial-x cam-x #:initial-y cam-y #:sync-wire-cam? sync-wire?)
   (reset-selection-batcher! sb)
   (set-attention-controller-offscreen-queued-count! ctrl 0) ; physics: 0 initial offscreen queue
@@ -1530,23 +1533,35 @@
        (>= frame sf)
        (<= (- frame sf) STAGED-XFER-EXPIRE-LOOPS)))
 
-;; Age the actual selection, not the base's tour timer. A worker that has
-;; since received an order no longer needs a special destination glance.
-(define (staged-idle-transfer? fp staged-ht frame it)
+;; A delayed visit may select a distant worker, complete a staged gather,
+;; or cover both clicks locally. Carry time only across consecutive bids
+;; for the same idle worker and order. Staging starts a new destination wait.
+(define (idle-gather-overdue? fp staged-ht previous current frame it ax ay)
   (and (eq? (intent-cmd-source it) 'macro-sat)
        (= (intent-cmd-priority it) 1) ; governor-param: urgent saturation only
        (harvest-gather-intent? it)
        (not (intent-cmd-queue? it))
-       (for/or ([tag (in-list (intent-cmd-unit-tags it))])
-         (define since (hash-ref staged-ht tag #f))
-         (and since
-              (>= (- frame since) URGENT-ECON-GLANCE-INTERVAL-LOOPS)
-              (let* ([e (hash-ref (frame-perception-ally-by-tag fp) tag #f)]
-                     [u (if (fp-entry? e) (fp-entry-unit e) e)])
-                (and (hash? u)
-                     (not (hash-ref u 'in-transit? #f))
-                     (zero? (hash-ref u 'order-ability-id 0)) ; physics: no active order
-                     (null? (hash-ref u 'orders '()))))))))
+       (let ([request (list (intent-cmd-ability-id it) (intent-cmd-target-unit-tag it)
+                            (intent-cmd-target-x it) (intent-cmd-target-y it))])
+         (for/fold ([ready? #f]) ([tag (in-list (intent-cmd-unit-tags it))]
+                                  #:do [(define u (fp-ally-unit-by-tag fp tag))]
+                                  #:when (and (hash? u)
+                                              (not (hash-ref u 'in-transit? #f))
+                                              (zero? (hash-ref u 'order-ability-id 0))
+                                              (null? (hash-ref u 'orders '()))))
+           (define old (hash-ref previous tag #f))
+           (define staged (hash-ref staged-ht tag #f))
+           (define since
+             (if (and old (equal? request (idle-gather-wait-request old))
+                      (<= (idle-gather-wait-last old) frame)
+                      (<= (- frame (idle-gather-wait-since old)) STAGED-XFER-EXPIRE-LOOPS))
+                 (max (idle-gather-wait-since old) (or staged 0))
+                 frame))
+           (hash-set! current tag (idle-gather-wait request since frame))
+           (define-values (ux uy ok?) (fp-rec-xy u))
+           (or ready?
+               (and ok? (>= (- frame since) URGENT-ECON-GLANCE-INTERVAL-LOOPS)
+                    (or staged (in-fairplay-viewport? ax ay ux uy 23.0 15.0)))))))) ; physics: worker selection inset
 
 (define (resolve-harvest-camera-bid-xy fp fp-live-units? staged-ht frame it ax ay)
   (cond
@@ -1632,6 +1647,9 @@
 
   ;; 2. Synthesize camera bids from viewport-requiring intents + unbound structures/producers + base tour
   (define staged-xfer-ht (ctrl-staged-xfer-ht ctrl))
+  (define previous-idle (hash-ref CTRL-IDLE-GATHER-WAITS ctrl #hasheqv()))
+  (define current-idle (make-hasheqv))
+  (hash-set! CTRL-IDLE-GATHER-WAITS ctrl current-idle)
   (for ([k (in-list (hash-keys staged-xfer-ht))])
     (define sf (hash-ref staged-xfer-ht k -1000)) ; governor-param: -1000 unseen sentinel
     (when (or (< frame sf) (> (- frame sf) STAGED-XFER-EXPIRE-LOOPS))
@@ -1703,8 +1721,8 @@
                         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS]
                        [else routine-dwell])])
                (define make-bid
-                 (if (and fp-live-units? (= ax ax0) (= ay ay0)
-                          (staged-idle-transfer? fp staged-xfer-ht frame it))
+                 (if (and fp-live-units?
+                          (idle-gather-overdue? fp staged-xfer-ht previous-idle current-idle frame it ax ay))
                      staged-idle-transfer-bid
                      camera-bid))
                (cons (make-bid reg ax ay bid-sal
@@ -2069,6 +2087,7 @@
         #:when (and (fairplay-unit-cmd? cmd)
                     (memv (fairplay-unit-cmd-ability-id cmd) '(166 295 298 1183 3666)))) ; physics: SC2 HARVEST_GATHER ability IDs
     (for ([utag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+      (hash-remove! current-idle utag)
       (hash-remove! staged-xfer-ht utag)))
 
   ;; 6b. Mark `base-sat` 48f cadence used ONLY for bases whose coalesced saturation

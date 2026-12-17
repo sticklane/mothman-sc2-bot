@@ -11,16 +11,24 @@
       (hash 'id id 'type 'nexus 'x x 'y 40.0 'hp 1000 'build-progress 1.0)))
   (define minerals
     (for*/list ([x (if (eq? mode 'empty) '(34.0) '(34.0 76.0))] [i (in-range 8)])
+      (define contents (if (and (eq? mode 'depleted-edge) (> x 70) (< i 3)) 0 1500))
       (hash 'id (+ (if (< x 40) 8000 9000) i) 'type 'mineral-field
-            'x x 'y (+ 36.5 i) 'minerals 1500 'mineral-contents 1500)))
+            'x x 'y (+ 36.5 i) 'minerals contents 'mineral-contents contents)))
   (define (oracle tag x)
     (hash 'id tag 'type 'oracle 'x x 'y 40.0 'hp 100 'flying? #t))
   (define (step frame arrived?)
     (define workers
       (for/list ([i (in-range 12)])
+        ;; A packed group spills past the first patch, outside both the
+        ;; Nexus and the centroid arrival circles. One Probe is still moving.
+        (define edge? (and arrived? (<= i 5) (memq mode '(edge depleted-edge second-raid))))
         (hash 'id (+ 100 i) 'type 'probe 'hp 40 'max-hp 40 'shield 20
-              'x (cond [(or (not arrived?) (> i 6)) 36.0] [(= i 6) 55.0] [(= i 4) 75.0] [else 68.0])
-              'y (+ 37.25 (* 0.5 i)) 'order-ability-id (cond [(not arrived?) 3666] [(= i 5) 16] [else 0]))))
+              'x (cond [edge? (+ 74.0 (* 0.6 i))]
+                       [(or (not arrived?) (> i 6)) 36.0] [(= i 6) 55.0] [(= i 4) 75.0] [else 68.0])
+              'y (if edge? 35.0 (+ 37.25 (* 0.5 i)))
+              'order-ability-id (cond [(not arrived?) 3666] [(= i 5) 16]
+                                      [(and edge? (= i 4)) 298] [else 0])
+              'order-target-id (if (and edge? (= i 4)) 9000 0))))
     (define attackers
       (cond [(or (= frame 9000) (and (eq? mode 'resume) (>= frame 9200))) '()]
             [(and arrived? (eq? mode 'second-raid)) (list (oracle 300 34.0) (oracle 301 75.0))]
@@ -55,7 +63,7 @@
      (check-true (hash-has-key? evac 106))
      (check-true (hash-has-key? evac 109))
      (case mode
-       [(clear)
+       [(clear edge)
         (for ([wid (in-range 100 105)]) (check-false (hash-has-key? evac wid)))
         (check-not-false
          (for*/or ([f (in-range 9200 9424 4)]
@@ -63,8 +71,10 @@
            (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
                 (>= (fairplay-unit-cmd-target-unit-tag cmd) 9000)
                 (for/or ([wid (in-list (fairplay-unit-cmd-unit-tags cmd))]) (<= 100 wid 104)))))]
-       [else (check-true (hash-has-key? evac 100))])]))
-(for-each exercise '(clear second-raid empty resume))
+       [else
+        (check-true (hash-has-key? evac 100))
+        (check-true (hash-has-key? evac 104))])]))
+(for-each exercise '(clear edge depleted-edge second-raid empty resume))
 
 ;; Keep the group at the exit after an accepted MOVE, as happens when
 ;; workers pile up against each other. The destination is off screen.

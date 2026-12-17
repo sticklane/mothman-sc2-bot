@@ -15,7 +15,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - **Zero hardcoded APM thresholds or tier ceilings** (`HARDCODED_APM_TIERS=0`). Action prioritization must use continuous value-per-event-cost scheduling and live EMA reserve, never fixed tier percentages or static token floors.
   - Keep wire-governor and translation hot paths `O(K log K)` or better (never `O(K^2)` selection loops over per-frame candidate lists).
   - Never place macro, build-order, or opponent/map-specific strategy logic in Layer 0.
-  - Test staged commands under sustained camera contention. Only a still-valid selection and destination can earn a delayed follow-up visit. Preserve fixation, dwell, emergency priorities and the budget for a return jump.
+  - Test local orders and both clicks of a remote transfer under sustained camera contention. Only a continuous request for the same idle worker and destination can earn a delayed visit. Restart the wait after selection and preserve fixation, dwell, emergency priorities and the budget for a return jump.
 
 ### Layer 1: Unified Frame Perception Layer
 - **Modules:** `lib/perception/frame-perception.rkt` (`#lang racket/base`, leaf module), `lib/perception/frame-perception-typed.rkt` (`#lang typed/racket/base`, zero-chaperone `#:opaque FramePerception` facade)
@@ -92,6 +92,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.
   - Never make macro/economy spend decisions inside Layer 4.
   - Rank evacuation destinations from current hazards and each worker's confirmed active order. A partial selection must not erase other workers' progress. Test interruptions at both ends of the selection, a fully interrupted group and a new threat on the active route.
+  - End evacuation per worker at the safe receiving line even while the origin is threatened. Test arrivals beside outer mineral patches, workers still moving and a second attack. Verify that saturation regains control through an emitted Gather order.
   - Always gate version-specific SC2 abilities (`4.10` vs. `5.0+`, e.g. Interference Matrix, Microbial Shroud) against live game data; never spam channeled/unload/toggle orders without channel-lock cooldowns.
 
 ### Thin Orchestration Shell (`lib/bot-runtime.rkt`)
