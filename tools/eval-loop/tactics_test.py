@@ -129,6 +129,17 @@ class TacticsTests(unittest.TestCase):
         self.assertEqual(row["baseline_provenance"]["commit_id"], "baseline")
         self.assertEqual(len(row["provenance"]["sha256"]), 64)
 
+    def test_mining_measurements_stay_with_their_arm(self):
+        base = scenario(minerals_gathered=450, max_idle_cargo_loops=0,
+                        idle_mineral_carriers_end=0, mining_uptime_basis="active-order")
+        candidate = dict(base, minerals_gathered=370, max_idle_cargo_loops=619,
+                         idle_mineral_carriers_end=4)
+        [row] = self.pair(report(candidate), report(base))
+        self.assertEqual(row["metrics"]["idle_mineral_carriers_end"], 4)
+        self.assertEqual(row["metrics"]["max_idle_cargo_loops"], 619)
+        self.assertEqual(row["baseline_metrics"]["minerals_gathered"], 450)
+        self.assertEqual(row["baseline_metrics"]["idle_mineral_carriers_end"], 0)
+
     def test_missing_fault_and_capped_combat(self):
         capped = scenario(
             scoring_mode="combat", win_type="points", end_reason="max_loops"

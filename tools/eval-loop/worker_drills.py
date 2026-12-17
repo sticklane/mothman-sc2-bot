@@ -60,8 +60,26 @@ def defenses(folder):
                 continue
             loss = matches[0]
         if 0 <= loss <= workers:
-            results[row["id"]] = workers, loss
+            results[row["id"]] = workers, loss, mining_summary(row)
     return results
+
+
+def mining_summary(row):
+    minerals = row.get("minerals_gathered")
+    if not isinstance(minerals, (int, float)):
+        return ""
+    parts = [f"{minerals:g} minerals gathered"]
+    if row.get("mining_uptime_basis") == "active-order":
+        uptime = row.get("mining_uptime_pct")
+        idle = row.get("idle_mineral_carriers_end")
+        longest = row.get("max_idle_cargo_loops")
+        if isinstance(uptime, (int, float)):
+            parts.append(f"{uptime:g}% mining orders")
+        if isinstance(idle, int):
+            parts.append(f"{idle} idle with minerals at end")
+        if isinstance(longest, int) and longest > 0:
+            parts.append(f"longest idle spell with minerals {longest} loops")
+    return "<br><small>" + " · ".join(parts) + "</small>"
 
 
 @lru_cache(maxsize=256)
@@ -72,9 +90,9 @@ def paired_losses(folder, stamp):
         name = pair["id"]
         if pair.get("delta") is None or name not in left or name not in right:
             continue
-        (size, a), (other, b) = left[name], right[name]
+        (size, a, income_a), (other, b, income_b) = left[name], right[name]
         if size == other:
-            rows.append((name, size, a, b, pair["baseline_result"], pair["result"]))
+            rows.append((name, size, a, b, pair["baseline_result"], pair["result"], income_a, income_b))
     return rows
 
 
@@ -82,7 +100,7 @@ def panel(rows):
     if not rows:
         return ""
     output = []
-    for name, n, a, b, before, after in sorted(
+    for name, n, a, b, before, after, income_a, income_b in sorted(
         rows, key=lambda r: (r[2] - r[3], -r[3])
     ):
         label = (
@@ -91,8 +109,8 @@ def panel(rows):
             .replace("12pool", "12 pool")
         )
         output.append(
-            f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost</td><td>{escape(after)} · {b} of {n} lost</td></tr>"
+            f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost{income_a}</td><td>{escape(after)} · {b} of {n} lost{income_b}</td></tr>"
         )
     return f"""<h3>What did it cost to defend the mineral line?</h3>
-    <p>A combat win can still wipe out the economy. These paired drills track worker deaths separately from the result.</p>
+    <p>Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce.</p>
     <table><thead><tr><th>Defense</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(output)}</tbody></table>"""

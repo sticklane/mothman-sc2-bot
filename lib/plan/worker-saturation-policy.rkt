@@ -1890,11 +1890,12 @@
               owned-base-minerals))
         (define sorted-cand-mins
           (sort candidate-mins fl< #:key (lambda (m) (hash-ref min-th-dist (sat-mineral-info-tag m) 999.0)))) ; physics: 999t unindexed mineral fallback
+        ;; An evacuation MOVE can end with cargo still on the worker.
+        ;; Only empty order queues reach this branch. Active returns,
+        ;; leases and tactical evacuees remain under their current orders.
         (define early-idle-ws
           (filter (lambda (w)
-                    (and (not (set-member? commanded-this-frame (sat-worker-info-tag w)))
-                         (not (worker-carrying-cargo? w))
-                         (not (worker-returning-cargo? w))))
+                    (not (set-member? commanded-this-frame (sat-worker-info-tag w))))
                   idle-workers))
         (define-values (locked-fp3-ws fresh-early-idle-ws)
           (if (<= cur-loop 336) ; physics: <=336f (15.0s) FP-3 opening close-patch lock returns post-build Probes to prior patch

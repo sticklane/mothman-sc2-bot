@@ -72,6 +72,10 @@ METRICS = (
     "pass_net_econ_min",
     "workers_lost",
     "mining_uptime_pct",
+    "mining_uptime_basis",
+    "minerals_gathered",
+    "idle_mineral_carriers_end",
+    "max_idle_cargo_loops",
     "runby_score",
     "enemy_workers_killed",
     "pass_workers_killed_min",
@@ -260,6 +264,9 @@ def summarize(path, baseline=None):
                 "comparison": comparison,
                 "metrics": {
                     key: row[key] for key in METRICS if row is not None and key in row
+                },
+                "baseline_metrics": {
+                    key: base_row[key] for key in METRICS if base_row is not None and key in base_row
                 },
                 "provenance": provenance,
                 "baseline_provenance": base_provenance,

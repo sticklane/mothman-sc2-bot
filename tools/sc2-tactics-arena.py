@@ -103,6 +103,8 @@ VALID_CATEGORIES = (
 VALID_RACES = ("Protoss", "Terran", "Zerg")
 VALID_P2_WORKER_MICROS = ("brawl", "cooldown-weave-kite")
 MINING_ORDER_ABILITY_IDS = {295, 296, 298, 299, 1183, 1184, 3666}
+# Include the generic return command alongside race-specific harvest orders.
+ACTIVE_MINING_ORDERS = MINING_ORDER_ABILITY_IDS | {3667}
 CARRYING_MINERAL_BUFF_IDS = {271, 272}
 
 # Canonical SC2 UnitTypeIds (Blizzard 4.10/5.0.14 — synced with add-arena-scenario skill)
@@ -1297,6 +1299,26 @@ def build_site_from_mineral_positions(
 # SC2 weapon range plus both collision radii. A patch counts if a
 # Banshee directly over it would be in range of the Missile Turret.
 TURRET_BANSHEE_REACH = 7.0 + 1.0 + 0.75
+
+
+def sample_mining(state, workers, loop):
+    """Measure active orders and consecutive observations of idle mineral carriers."""
+    previous = state["econ_idle_since"]
+    idle = {}
+    active = 0
+    for worker in workers:
+        if worker.orders:
+            # A queued gather behind a retreat is not yet active.
+            if worker.orders[0].ability_id in ACTIVE_MINING_ORDERS:
+                active += 1
+        elif any(buff in CARRYING_MINERAL_BUFF_IDS for buff in worker.buff_ids):
+            since = previous.get(worker.tag, loop)
+            idle[worker.tag] = since
+            state["max_idle_cargo_loops"] = max(state["max_idle_cargo_loops"], loop - since)
+    state["econ_idle_since"] = idle
+    slots = max(1, state["econ_start_workers"])
+    state["econ_worker_mining_ticks"] += min(active, slots)
+    state["econ_worker_total_ticks"] += slots
 
 
 def defending_units(units, state, want_workers, mineral_defense):
@@ -4654,6 +4676,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "econ_start_minerals": 0.0,
                         "econ_cur_minerals": 0.0,
                         "econ_start_workers": 0,
+                        "econ_idle_since": {},
+                        "max_idle_cargo_loops": 0,
                         "econ_seen_worker_tags": set(),
                         "econ_cur_worker_tags": set(),
                         "econ_worker_mining_ticks": 0,
@@ -5688,6 +5712,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             econ_extra = {
                                 "minerals_gathered": mins_gath,
                                 "mining_uptime_pct": up_pct,
+                                "mining_uptime_basis": "active-order",
+                                "idle_mineral_carriers_end": len(dstate["econ_idle_since"]),
+                                "max_idle_cargo_loops": dstate["max_idle_cargo_loops"],
                                 "workers_lost": w_lost,
                                 "enemy_killed_val": en_killed,
                                 "net_econ_score": net_econ,
@@ -7163,6 +7190,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["econ_start_minerals"] = 0.0
                                         dstate["econ_cur_minerals"] = 0.0
                                         dstate["econ_start_workers"] = 0
+                                        dstate["econ_idle_since"] = {}
+                                        dstate["max_idle_cargo_loops"] = 0
                                         dstate["econ_seen_worker_tags"] = set()
                                         dstate["econ_cur_worker_tags"] = set()
                                         dstate["econ_worker_mining_ticks"] = 0
@@ -7501,13 +7530,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 cur_wtags = {u.tag for u in cur_ws}
                                                 dstate["econ_seen_worker_tags"].update(cur_wtags)
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
-                                                mining_now = sum(
-                                                    1 for u in cur_ws
-                                                    if any(o.ability_id in MINING_ORDER_ABILITY_IDS for o in u.orders)
-                                                    or any(b in CARRYING_MINERAL_BUFF_IDS for b in u.buff_ids)
-                                                )
-                                                dstate["econ_worker_mining_ticks"] += min(mining_now, max(1, dstate["econ_start_workers"]))
-                                                dstate["econ_worker_total_ticks"] += max(1, dstate["econ_start_workers"])
+                                                sample_mining(dstate, cur_ws, gl)
                                             elif scen.scoring_mode == "non-combat" and isinstance(dstate.get("nc"), dict) and dstate["nc"]:
                                                 nc = dstate["nc"]
                                                 nc_obj = scen.non_combat_objective

@@ -16,7 +16,7 @@ from scorecard import (
     scorecard,
     summarize,
 )
-from worker_drills import replay_loss
+from worker_drills import paired_losses, panel, replay_loss
 
 
 class ReviewTest(unittest.TestCase):
@@ -97,6 +97,27 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(html.count("<video"), 2)
         self.assertIn("A &amp; B", html)
         self.assertIn("6 defenders and 2 attackers", html)
+
+    def test_worker_income_is_visible_even_on_a_tied_result(self):
+        pair = {"id": "raid", "delta": 0, "baseline_result": "win", "result": "win"}
+        (self.root / "comparison.json").write_text(json.dumps([pair]))
+        for arm in ("candidate", "baseline"):
+            row = {
+                "id": "raid", "terrain": "mineral-line-harass", "allow_macro": False,
+                "p1_start_types": {"drone": 16}, "workers_lost": 3,
+                "mining_uptime_pct": 81.2, "minerals_gathered": 450,
+            }
+            if arm == "candidate":
+                row.update(mining_uptime_basis="active-order", minerals_gathered=370,
+                           idle_mineral_carriers_end=4, max_idle_cargo_loops=619)
+            dest = self.root / arm
+            dest.mkdir()
+            (dest / "arena.json").write_text(json.dumps({"scenarios": [row]}))
+        html = panel(paired_losses(self.root, 1))
+        self.assertLess(html.index("450 minerals gathered"), html.index("370 minerals gathered"))
+        self.assertEqual(html.count("81.2% mining orders"), 1)
+        self.assertIn("4 idle with minerals at end", html)
+        self.assertIn("619 loops", html)
 
     def test_wave(self):
         row = {"start_loop": 120, "end_loop": 220, "p2_start_types": {"zergling": 1}}

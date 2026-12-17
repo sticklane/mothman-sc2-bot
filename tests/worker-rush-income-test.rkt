@@ -71,3 +71,55 @@
     (rush race 1 #:cap 16))
   (test-case (format "~a keeps its last six defenders together" race)
     (rush race 1 #:workers 6)))
+
+;; After fleeing the line, a worker can have an empty order queue and a
+;; mineral cargo. Exercise the full path through fairplay command selection.
+(define (recovery-orders race start)
+  (define-values (worker hall)
+    (case race
+      [(Terran) (values 'scv 'command-center)]
+      [(Protoss) (values 'probe 'nexus)]
+      [else (values 'drone 'hatchery)]))
+  (define rt (make-live-bot-runtime #:race race))
+  (define (unit id type x y)
+    (hash 'id id 'type type 'x x 'y y 'hp 40 'max-hp 40))
+  (define patches
+    (for/list ([i (in-range 8)])
+      (hash-set* (unit (+ 8000 i) 'mineral-field 38.0 (+ 36.5 i))
+                 'minerals 1500 'mineral-contents 1500)))
+  (define base (hash-set* (unit 200 hall 44.0 40.0)
+                          'hp 1500 'max-hp 1500 'build-progress 1.0))
+  (define recovered (make-hasheqv))
+  (for ([f (in-range start (+ start 100) 4)])
+    (define workers
+      (for/list ([i (in-range 13)])
+        (define id (+ i 100))
+        (define u (unit id worker 43.0 (+ 36.5 (* i 0.5))))
+        (cond
+          [(and (< i 4) (not (hash-has-key? recovered id)))
+           (hash-set* u 'y 54.0 'buffs '(271)
+                      'order-ability-id (if (= f start) 16 0))]
+          [(= i 4) (hash-set* u 'buffs '(271) 'order-ability-id 3667 'order-target-id 200)]
+          [else (hash-set* u 'order-ability-id 3666
+                           'order-target-id (hash-ref recovered id (+ 8000 (modulo i 8))))])))
+    (define obs
+      (hash 'frame f 'race race 'enemy-race 'Zerg
+            'base-x 44.0 'base-y 40.0 'enemy-x 144.0 'enemy-y 144.0
+            'natural-x 65.0 'natural-y 48.0 'minerals 0 'gas 0
+            'supply-used 13 'supply-cap 23 'worker-supply 13
+            'mineral-patches patches 'ally-buildings (list base)
+            'ally-units workers 'enemy-units '()))
+    (define result (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands result))]
+          #:when (= (fairplay-unit-cmd-ability-id cmd) 3666))
+      (for ([id (in-list (fairplay-unit-cmd-unit-tags cmd))])
+        (check-true (> f start))
+        (define target (fairplay-unit-cmd-target-unit-tag cmd))
+        (check-true (<= 8000 target 8007))
+        (hash-set! recovered id target))))
+  (sort (hash-keys recovered) <))
+
+(for ([race '(Terran Protoss Zerg)])
+  (test-case (format "~a resumes idle carriers while preserving active returns" race)
+    (for ([start '(560 2688 4000)])
+      (check-equal? (recovery-orders race start) '(100 101 102 103)))))

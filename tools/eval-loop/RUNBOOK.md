@@ -63,6 +63,12 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Mining after an evacuation
+
+For mineral-defense drills, compare minerals_gathered and workers_lost on both arms before interpreting the win or loss. With mining_uptime_basis set to active-order, mining_uptime_pct counts observations where the first order is a mining or return command, divided by observations of the starting number of workers. A move with cargo or a queued gather behind a move earns no credit. Older reports counted carrying minerals alone. Keep those percentages separate.
+
+idle_mineral_carriers_end counts workers with a mineral cargo and no orders at the last sample. max_idle_cargo_loops is the longest interval between the first and last consecutive such samples for one worker. A single sample has duration zero. Check the replay for a continuing attack before treating a pause as a mistake. Neither metric changes the pass threshold.
+
 ## Opponent map compatibility
 
 The local Mulebot package lacks Acropolis placement data. Its placement fallback crashes at 78 seconds. The map rule in policy.json keeps Mulebot in the rotation and uses Pylon for those games. Remove the rule once the package can play both Acropolis starts.

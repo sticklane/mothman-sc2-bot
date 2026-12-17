@@ -232,6 +232,32 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertAlmostEqual(cat_s["avg_concave_arc_width"], 7.0, places=2)
         self.assertAlmostEqual(cat_s["avg_role_inversion_pct"], 5.0, places=1)
 
+    def test_mining_after_evacuation_requires_an_active_order(self):
+        arena = self.arena
+        state = dict(econ_idle_since={}, max_idle_cargo_loops=0, econ_start_workers=5,
+                     econ_worker_mining_ticks=0, econ_worker_total_ticks=0)
+
+        def miner(tag, orders, buffs=(271,)):
+            u = _mk_proto_unit(arena.UNIT_IDS["drone"], 40, 40, order_abs=orders)
+            u.tag, u.buff_ids = tag, buffs
+            return u
+
+        workers = [miner(1, []), miner(2, [16, 3666]), miner(3, [3667]),
+                   miner(4, [1183], ()), miner(5, [], (273,))]
+        arena.sample_mining(state, workers, 200)
+        arena.sample_mining(state, workers, 232)
+        self.assertEqual(state["econ_idle_since"], {1: 200})
+        self.assertEqual(state["max_idle_cargo_loops"], 32)
+        self.assertEqual(state["econ_worker_mining_ticks"], 4)
+        self.assertEqual(state["econ_worker_total_ticks"], 10)
+        arena.sample_mining(state, [miner(1, [1184]), miner(2, [], (272,))], 244)
+        self.assertEqual(state["econ_idle_since"], {2: 244})
+        self.assertEqual(state["econ_worker_mining_ticks"], 5)
+        arena.sample_mining(state, [], 300)
+        arena.sample_mining(state, [miner(2, [])], 380)
+        self.assertEqual(state["econ_idle_since"], {2: 380})
+        self.assertEqual(state["max_idle_cargo_loops"], 32)
+
     def test_evacuated_workers_are_alive_outside_the_starting_area(self):
         arena = self.arena
         state = dict(arena_cx=40, arena_cy=40, orig_th_tags=set(),
