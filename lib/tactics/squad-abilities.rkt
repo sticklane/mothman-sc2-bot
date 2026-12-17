@@ -74,6 +74,7 @@
  reset-squad-ability-state!
  ensure-transport-tracker-synced!
  step-transport-safety!
+ screen-transport-routes
  fragile-flyer-aa-retreat-target
  squad-ability-overlord-scout-state
  squad-ability-kinematic-progress-ht
@@ -727,6 +728,39 @@
                             u)])
              (order-ledger-unit-in-attack-swing? oledger u-sec)))))
 
+;; Apply the same flight test to proposed destinations after camera clipping,
+;; minimap rounding and group splits. A denied flight costs no extra click.
+(define (screen-transport-routes fp routes batches)
+  (if (zero? (hash-count routes))
+      batches
+      (filter-map
+       (lambda (b)
+         (define (safe? tag)
+           (define route (hash-ref routes tag #f))
+           (cond
+             [(not route) #t]
+             [else
+              (define kind (tactical-command-batch-kind b))
+              (define target (tactical-command-batch-target-tag b))
+              (define enemy (and (eq? kind 'batch-attack-unit) (fp-enemy-unit-by-tag fp target)))
+              (define-values (tx ty)
+                (cond
+                  [enemy (uh-xy enemy #f #f)]
+                  [(or (memq kind '(batch-move batch-attack-pos))
+                       (and (eq? kind 'cast-point)
+                            (eq? (tactical-command-batch-ability-sym b)
+                                 (transport-unload-ability-sym (uh-sym (car route))))))
+                   (values (tactical-command-batch-target-x b) (tactical-command-batch-target-y b))]
+                  [else (values #f #f)]))
+              (not (and (real? tx) (real? ty)
+                        (transport-unsafe-route? (car route) (cdr route) (to-fl tx 0.0) (to-fl ty 0.0))))]))
+         (define tags (tactical-command-batch-unit-tags b))
+         (define safe (filter safe? tags))
+         (cond [(null? safe) #f]
+               [(equal? safe tags) b]
+               [else (struct-copy tactical-command-batch b [unit-tags safe])]))
+       batches)))
+
 ;; A mixed air group can receive a minimap attack even when no member
 ;; is in view. Reserve endangered transports before either camera path
 ;; can issue that attack or select them for a pickup.
@@ -736,6 +770,7 @@
   (define f (fairplay-tactical-budget-frame budget))
   (define tr (squad-ability-state-transport-tracker st))
   (define batches '())
+  (define routes (make-hasheqv))
   (for ([u (in-list (frame-perception-ally-transports fp))])
     (define tag (uh-tag u))
     (define sid (owner tag))
@@ -748,8 +783,8 @@
        (hash-set! acted tag #t)]
       [else
        (define foes
-         (if (fp-enemy-aa-within? fp x y 14.0) ; physics: maximum direct anti-air reach with hull radii
-             (map fp-entry-unit (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 22.0))
+         (if (fp-enemy-aa-within? fp x y 24.0) ; physics: Tempest reach, both radii and two seconds of Prism travel
+             (map fp-entry-unit (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 24.0))
              '())) ; physics: weapon reach plus escape step
        (define walk (frame-perception-pathing-ref fp))
        (define ship
@@ -759,6 +794,8 @@
        (define dir (and (pair? foes)
                         (transport-emergency-order ship foes tr f
                                                    (collect-active-danger-zones foes effects f))))
+       (when (and (pair? foes) (not dir))
+         (hash-set! routes tag (cons ship foes)))
        (when dir
          (hash-set! acted tag #t)
          (define visible? (and (> on 0) (fairplay-tactical-budget-camera-fixated? budget)
@@ -782,7 +819,7 @@
                  (tactical-command-batch sid (if local? 'single-caster 'control-group) local?
                                          'batch-move 'move (list tag) 0 mx my #f)))
            (set! batches (cons batch batches))))]))
-  (values (reverse batches) on off))
+  (values (reverse batches) on off routes))
 
 ;; W59-P0-3B: Ready unchanneled Ravager must NOT be excluded from Pass E2 Corrosive Bile
 ;; casts solely because its Plasma Discharge auto-attack is mid-swing!

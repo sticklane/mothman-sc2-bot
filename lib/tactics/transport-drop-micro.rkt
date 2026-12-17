@@ -151,6 +151,7 @@
  (struct-out danger-zone)
  (struct-out transport-directive)
  transport-emergency-order
+ transport-unsafe-route?
 
  ;; Tracker Management & Accessors
  transport-tracker?
@@ -1311,6 +1312,7 @@
    [aeff-r : Float]
    [aeff-r2 : Float]
    [static-aa? : Boolean]
+   [channel-damage : Float]
    [landing-aa-range : Float]))
 
 (struct tr-save-cand
@@ -1349,6 +1351,8 @@
                   (> gdps 0.0) grng (* grng grng)
                   (> adps 0.0) arng (* arng arng)
                   (and (static-aa-structure-sym? et) #t)
+                  (* adps (max flight-seconds
+                               (safe-finite-real (hash-ref stats 'weapon-period (lambda () 0.0)) 0.0)))
                   ;; The transport radius depends on which hull is landing.
                   (if (and (> adps 0.0) (u-completed? e)
                            (or (not (eq? et 'photon-cannon))
@@ -1367,22 +1371,72 @@
        (<= (+ (sqr (- x (tr-enemy-rec-x e))) (sqr (- y (tr-enemy-rec-y e))))
            (sqr (+ radius (tr-enemy-rec-landing-aa-range e))))))
 
-;; Under fire a damaged shuttle must disengage before claiming a passenger.
-;; Empty Medivacs have no drop to deliver through a fixed defense.
-(: transport-breakaway (-> Any (Listof Any) (Option point2d)))
+;; Estimate exposure during one unload channel. Count a slow weapon's
+;; first shot even when its firing period exceeds the channel duration.
+(define flight-seconds
+  (/ (->float TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES) (->float SC2-FRAMES-PER-SECOND-INT)))
+
+(: transport-loaded? (-> Any Boolean))
+(define (transport-loaded? u)
+  (or (positive? (u-cargo-space-taken u)) (pair? (extract-passenger-tags u))))
+
+(: flight-danger (-> Any (Listof tr-enemy-rec) (-> Float Float Float)))
+(define (flight-danger u threats)
+  (define sym (exact-unit-type u))
+  (define radius (unit-collision-radius sym))
+  (define loaded? (transport-loaded? u))
+  (define fragile? (<= (u-hp-ratio u) 0.50)) ; governor-param: raid evacuation threshold
+  (define health (u-total-ehp u))
+  (lambda ([x : Float] [y : Float])
+    (define-values (damage fixed?)
+      (for/fold ([total : Float 0.0] [fixed? : Boolean #f])
+                ([e (in-list threats)] #:when (covers-air? e x y radius))
+        (values (+ total (tr-enemy-rec-channel-damage e))
+                (or fixed? (tr-enemy-rec-static-aa? e)))))
+    (if (or fragile? (and loaded? (>= damage health))
+            (and fixed? (not loaded?) (eq? sym 'medivac)))
+        damage 0.0)))
+
+;; Recheck near-term flight, including a clipped or rounded destination.
+;; Do not cancel movement that takes a ship out of a firing arc.
+(: approaching-fire? (-> Any (-> Float Float Float) Float Float Float Boolean))
+(define (approaching-fire? u danger here tx ty)
+  (define x (u-x u))
+  (define y (u-y u))
+  (define d (dist-2d x y tx ty))
+  (define stats (cached-unit-combat-stats (exact-unit-type u)))
+  (define speed (safe-finite-real (hash-ref stats 'speed (lambda () 0.0)) 0.0))
+  (and (> d 0.0)
+       (for/or : Boolean ([s (in-list (list 1.0 flight-seconds))]) ; physics: first second and channel end
+         (define k (min 1.0 (/ (* speed s) d)))
+         (> (danger (+ x (* k (- tx x))) (+ y (* k (- ty y)))) here))))
+
+(: transport-unsafe-route? (-> Any (Listof Any) Float Float Boolean))
+(define (transport-unsafe-route? u enemies tx ty)
+  (define danger (flight-danger u (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemies))))
+  (approaching-fire? u danger (danger (u-x u) (u-y u)) tx ty))
+
+;; An in-range load does not require the transport to fly to its passenger.
+(: unsafe-pickup-approach? (-> Any (Listof Any) Float Float Boolean))
+(define (unsafe-pickup-approach? u enemies tx ty)
+  (and (> (dist-2d (u-x u) (u-y u) tx ty) (transport-pickup-range (exact-unit-type u)))
+       (transport-unsafe-route? u enemies tx ty)))
+
+(struct flight-escape ([destination : point2d] [under-fire? : Boolean]))
+(: transport-breakaway (-> Any (Listof Any) (Option flight-escape)))
 (define (transport-breakaway u enemies)
   (define sym (exact-unit-type u))
-  (define fragile? (<= (u-hp-ratio u) 0.50)) ; governor-param: raid evacuation threshold
-  (define empty-medivac? (and (eq? sym 'medivac) (zero? (u-cargo-space-taken u))
-                              (null? (extract-passenger-tags u))))
-  (and (or fragile? empty-medivac?)
-       (memq sym '(medivac warp-prism overlord-transport))
-       (let* ([x (u-x u)] [y (u-y u)] [radius (unit-collision-radius sym)]
+  (and (memq sym '(medivac warp-prism overlord-transport))
+       (let* ([x (u-x u)] [y (u-y u)]
               [threats (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemies))]
-              [active? (for/or : Boolean ([e (in-list threats)])
-                         (and (or fragile? (tr-enemy-rec-static-aa? e))
-                              (covers-air? e x y radius)))])
-         (and active?
+              [danger (flight-danger u threats)]
+              [here (danger x y)]
+              [tx (dyn-hash-ref u 'order-target-x #f)]
+              [ty (dyn-hash-ref u 'order-target-y #f)])
+         (and (or (> here 0.0)
+                  (and (memv (dyn-hash-ref u 'order-ability-id 0) '(16 19 23 3674 3794))
+                       (real? tx) (real? ty)
+                       (approaching-fire? u danger here (->float tx) (->float ty))))
               (let ()
                 ;; Check clearance at the first step and the destination.
                 ;; Include weapons just outside the current firing arc.
@@ -1391,7 +1445,7 @@
                                                   #:when (> (tr-enemy-rec-landing-aa-range e) 0.0))
                     (min d (- (dist-2d px py (tr-enemy-rec-x e) (tr-enemy-rec-y e))
                               (tr-enemy-rec-landing-aa-range e)))))
-                (for/fold ([best : (Option point2d) #f] [score : Float -inf.0] #:result best)
+                (for/fold ([best : (Option flight-escape) #f] [score : Float -inf.0] #:result best)
                           ([i (in-range 8)]) ; geometry: eight compass directions
                   (define rad (* i 0.7853981633974483)) ; geometry: pi / 4
                   (define pt (clamp-playable-pt (+ x (* 9.0 (cos rad))) ; physics: three minimap cells
@@ -1400,7 +1454,7 @@
                   (define py (point2d-y pt))
                   (define s (+ (clearance (+ x (/ (- px x) 3.0)) (+ y (/ (- py y) 3.0)))
                                (clearance px py))) ; geometry: first cell and final cell
-                  (if (> s score) (values pt s) (values best score))))))))
+                  (if (> s score) (values (flight-escape pt (> here 0.0)) s) (values best score))))))))
 
 ;; Resolve this before raid, ferry or rescue planners can reserve a passenger.
 ;; The fallback coordinates also let an offscreen ship escape until the
@@ -1415,10 +1469,10 @@
   (and escape
        (let* ([cargo (extract-passenger-tags u)]
               [loaded? (or (pair? cargo) (> (u-cargo-space-taken u) 0))]
-              [x (point2d-x escape)] [y (point2d-y escape)])
+              [pt (flight-escape-destination escape)] [x (point2d-x pt)] [y (point2d-y pt)])
          (cond
            [(and loaded? (transport-unload-channel-locked? u tr tag frame)) #f]
-           [(and loaded? (u-ground-safe? u)
+           [(and loaded? (flight-escape-under-fire? escape) (u-ground-safe? u)
                  (not (point-in-danger-zones? (u-x u) (u-y u) zones 0.35)) ; physics: normal drop margin
                  (or (not tr) (zero? (transport-tracker-unload-cooldown tr tag frame))))
             (transport-directive tag sym 'transport-drop-moving 'transport-drop-moving
@@ -1671,7 +1725,9 @@
                        [dy (- ty (tr-save-cand-y c))])
                    (if (and (<= (abs dx) TRANSPORT-SAVE-SEARCH-RADIUS)
                             (<= (abs dy) TRANSPORT-SAVE-SEARCH-RADIUS)
-                            (<= (+ (* dx dx) (* dy dy)) r2))
+                            (<= (+ (* dx dx) (* dy dy)) r2)
+                            (not (unsafe-pickup-approach? tr-u enemy-units
+                                                          (tr-save-cand-x c) (tr-save-cand-y c))))
                        (values (tr-save-cand-u c) sc (tr-save-cand-ut c) (tr-save-cand-in-aoe? c))
                        (values best best-sc best-ut best-aoe?)))
                  (values best best-sc best-ut best-aoe?)))))]
@@ -1707,7 +1763,7 @@
                      (> (dist-2d tx ty ax ay) TRANSPORT-SAVE-SEARCH-RADIUS))
                  (values best best-sc)
                  (let ([sc (save-pickup-candidate-priority tr-sym a enemy-units zones cargo-free)])
-                   (if (> sc best-sc)
+                   (if (and (> sc best-sc) (not (unsafe-pickup-approach? tr-u enemy-units ax ay)))
                        (values a sc)
                        (values best best-sc)))))))]))
 
@@ -4064,6 +4120,7 @@
                      #:when (let ([ut (exact-unit-type a)]
                                   [uz (cliff-unit-terrain-z a flyer-z-off)])
                               (and (<= (unit-cargo-size ut) cargo-free)
+                                   (not (unsafe-pickup-approach? tr-u enemy-units (u-x a) (u-y a)))
                                    uz
                                    (if explicit-dest?
                                        (>= (abs (- uz dz-f)) 1.5)
@@ -4256,7 +4313,8 @@
                  (and (pair? fits)
                       (argmin (lambda ([a : Any]) (dist-2d tx ty (u-x a) (u-y a))) fits)))))
          (cond
-           [(not pick-cand) #f]
+           [(or (not pick-cand) (unsafe-pickup-approach? tr-u enemy-units
+                                                           (u-x pick-cand) (u-y pick-cand))) #f]
            [(eq? tr-sym 'warp-prism-phasing)
             (if (and warping-under-tr? (>= (u-hp-ratio tr-u) 0.35))
                 #f

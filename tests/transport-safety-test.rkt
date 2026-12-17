@@ -46,14 +46,14 @@
     #:assigned-control-groups (hasheq 'main-army 1)
     #:max-onscreen-batches 6 #:max-offscreen-batches off)
    (make-order-ledger)))
-(define (wire u visible?)
+(define (wire u visible? [foes enemies])
   (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                 #:initial-cam-x (if visible? 66.0 135.0)
                                                 #:initial-cam-y (if visible? 56.0 125.0)))
   (define allies (append (list u tank) wing))
   (attention-controller-bind-control-group! ctrl 1 (map (lambda (a) (hash-ref a 'tag)) allies))
-  (define fp (build-frame-perception 200 allies '() enemies '() #:race 'Terran))
-  (define intents (map tactical-batch->intent-cmd (flight u #:visible? visible?)))
+  (define fp (build-frame-perception 200 allies '() foes '() #:race 'Terran))
+  (define intents (map tactical-batch->intent-cmd (flight u #:visible? visible? #:enemies foes)))
   (fairplay-step-result-wire-unit-commands (step-human-attention-controller! ctrl fp 200 intents)))
 
 (define (ship-orders bs)
@@ -122,3 +122,52 @@
               (first (ship-orders (flight ship #:state st #:frame 208)))) 'move)
   (define blocked (flight (hash-set loaded 'pathable-below? #f)))
   (check-eq? (tactical-command-batch-ability-sym (first (ship-orders blocked))) 'move))
+
+(define line
+  (for/list ([i (in-range 4)]) (unit (+ 70 i) 'stalker (+ 64.5 i) 48.0)))
+(define incoming
+  (hash-set* loaded 'hp 90.0 'order-ability-id 16 'order-target-x 66.0 'order-target-y 20.0))
+(define prism
+  (hash-set* incoming 'type 'warp-prism 'unit-type 'warp-prism 'hp 80.0 'max-hp 80.0
+             'shield 100.0 'max-shield 100.0 'passengers '(5 6 7 8)))
+(define battery (append line (for/list ([i (in-range 4)]) (unit (+ 80 i) 'stalker (+ 64.5 i) 46.0))))
+
+(test-case "A new firing line across the observed route requires a turn before damage"
+  (for ([u (list incoming prism)] [foes (list line battery)])
+    (for ([visible? '(#t #f)])
+      (define cmds (wire u visible? foes))
+      (define ours (filter (lambda (c) (member 1 (fairplay-unit-cmd-unit-tags c))) cmds))
+      (check-equal? (map fairplay-unit-cmd-ability-id ours) '(16))
+      (check-equal? (fairplay-unit-cmd-unit-tags (first ours)) '(1))
+      (check-true (> (fairplay-unit-cmd-target-y (first ours)) 57.0)))
+    (for ([safe (list (hash-set u 'order-target-y 80.0)
+                      (hash-set u 'order-target-y 56.9)
+                      (hash-set u 'order-ability-id 0))])
+      (check-false (transport-emergency-order safe foes #f 200 '())))
+    (check-false (transport-emergency-order u (take foes 1) #f 200 '()))
+    (check-false (transport-emergency-order u (map (lambda (e) (hash-set e 'snapshot? #t)) foes) #f 200 '()))
+    (check-false (transport-emergency-order u '() #f 204 '()))))
+
+(test-case "A proposed mixed attack leaves the loaded ship behind until the crossing clears"
+  (define idle (hash-set incoming 'order-ability-id 0))
+  (define bs (flight idle #:visible? #f #:enemies line))
+  (check-equal? (ship-orders bs) '())
+  (check-true (for/or ([b (in-list bs)])
+                (and (member 11 (tactical-command-batch-unit-tags b))
+                     (eq? (tactical-command-batch-ability-sym b) 'attack))))
+  (check-not-equal? (ship-orders (flight idle #:visible? #f #:enemies '())) '())
+  (define targets (hasheqv 1 (cons idle line)))
+  (define fp (build-frame-perception 200 (list idle) '() line '() #:race 'Terran))
+  (define (cast y)
+    (tactical-command-batch 'main-army 'single-caster #t 'cast-point 'medivac-unload-all-at '(1) 0 66.0 y #f))
+  (check-equal? (screen-transport-routes fp targets (list (cast 50.0) (cast 57.0))) (list (cast 57.0))))
+
+(test-case "An injured transport cannot claim a passenger across enemy fire"
+  (define wounded (hash-set* tank 'hp 10.0 'y 52.0))
+  (define helper (hash-set* ship 'tag 2 'id 2 'hp 150.0))
+  (define (rescue foes)
+    (for/list ([d (in-list (plan-transport-fleet-micro (list ship helper wounded) foes))]
+               #:when (= 3 (transport-directive-target-tag d)))
+      (transport-directive-transport-tag d)))
+  (check-equal? (rescue line) '(2))
+  (check-equal? (rescue (list (unit 95 'zealot 66.0 51.0))) '(1)))

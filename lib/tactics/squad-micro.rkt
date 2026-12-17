@@ -10569,11 +10569,13 @@
   (reset-w73-micro-tables-if-rollback! b-frame)
   (define all-batches '())
   (define global-acted-tags (make-hasheqv))
+  (define flight-routes #f)
   (when (and (squad-registry? reg) (squad-ability-state? ability-st)
              (frame-perception? fp) (pair? (frame-perception-ally-transports fp)))
-    (define-values (safety on off)
+    (define-values (safety on off routes)
       (step-transport-safety! ability-st fp (lambda (tag) (squad-registry-owner-of reg tag))
                               budget oledger effects global-acted-tags))
+    (set! flight-routes routes)
     (set! all-batches safety)
     (set! rem-on on)
     (set! rem-off off))
@@ -11772,7 +11774,9 @@
              (list primary hold)])]
          [else (list b)])]
       [else (list b)]))
-  (sanitize-disjoint-squad-batches reg (append-map split-defense all-batches)))
+  (define batches (append-map split-defense all-batches))
+  (sanitize-disjoint-squad-batches reg
+    (if flight-routes (screen-transport-routes fp flight-routes batches) batches)))
 
 ;; Permanent final O(N) disjoint-owner & duplicate-tag safety net before returning
 ;; tactical command batches to `assert-disjoint-squad-commands!`.
