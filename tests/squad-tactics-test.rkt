@@ -143,6 +143,55 @@
    ;; --------------------------------------------------------------------------
    ;; 2. Sieged Tank Melee Friendly-Fire Unsiege (390) + Nuke-Ghost +5000 Focus
    ;; --------------------------------------------------------------------------
+   (test-case "Light infantry split away from the approaching wave even with melee already in the line"
+     (define troops
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 201 i) 'marine 80.0 (+ 78.25 (* 0.5 i)) #:cd 12.0)))
+     (define tags (map (lambda (u) (hash-ref u 'tag)) troops))
+     (define (split enemies)
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (for ([tag (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) tag 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 2800)
+       (define fp (build-frame-perception 3000 troops '() enemies '() #:race 'Terran))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 3000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+          #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+       (define batches
+         (step-squad-micro! reg (make-squad-ability-state) fp
+                            (list (squad-view 'main-army 'commit tags #f 80.0 80.0 8.0 #f))
+                            budget (make-order-ledger)))
+       (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'aoe-dodge)) batches))
+     (for ([side '(-1.0 1.0)])
+       (define x (+ 80.0 (* side 5.0)))
+       (define wave (list (mk-unit 301 'baneling x 79.0)
+                          (mk-unit 302 'baneling x 81.0)))
+       (define ling (mk-unit 303 'zergling 80.0 80.0))
+       (define moves (split (cons ling wave)))
+       (check-equal? (length moves) 2)
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags moves) <) tags)
+       (for ([m (in-list moves)])
+         (check-true (< (* side (- (tactical-command-batch-target-x m) 80.0)) 0.0)
+                     "Do not advance toward the Banelings while splitting"))
+       (check-true (> (abs (- (tactical-command-batch-target-y (car moves))
+                              (tactical-command-batch-target-y (cadr moves)))) 4.4)
+                   "Keep both wings outside a shared Baneling blast"))
+     (for ([axis '((5.0 . 0.0) (0.0 . 5.0))])
+       (define flanks
+         (for/list ([sign '(-1 1)])
+           (mk-unit (+ 400 sign) 'baneling
+                    (+ 80.0 (* sign (car axis))) (+ 80.0 (* sign (cdr axis))))))
+       (define moves (split flanks))
+       (check-equal? moves (split (reverse flanks)) "Keep the same split if enemy order changes")
+       (check-equal? (length moves) 2)
+       (for* ([b (in-list flanks)] [m (in-list moves)])
+         (check-true (> (d2 (hash-ref b 'x) (hash-ref b 'y)
+                            (tactical-command-batch-target-x m) (tactical-command-batch-target-y m))
+                        2.2)
+                     "Avoid both blasts when the wave center coincides with our formation"))))
+
    (test-case "W41-2a: Sieged Tanks emit MORPH_UNSIEGE (390) when all in-range enemies hug friendly Bio or close <=5.5t"
      (define tanks-2
        (list (mk-unit 2001 'siege-tank-sieged 72.0 79.5 #:cd 42.0)
@@ -177,6 +226,29 @@
      (define unsiege-ic (tactical-batch->intent-cmd unsiege-b))
      (check-not-false unsiege-ic)
      (check-equal? (intent-cmd-ability-id unsiege-ic) 390 "unsiege batch resolves to SC2 MORPH_UNSIEGE (390)")
+
+     ;; One more melee unit is inside the approach margin but clear of blast.
+     ;; Only the gun that can fire before the next decision needs to move.
+     (define (unsiege-with extra)
+       (define fp-window
+         (build-frame-perception 3050 (append tanks-2 marines-6) '()
+                                 (append extra chargelots-4) '() #:race 'Terran))
+       (define res
+         (step-tactics-engine! (make-tactics-engine-state) fp-window #f #f
+                               (struct-copy fairplay-tactical-budget bud-ff [frame 3050])
+                               (make-order-ledger)))
+       (define bs (tactics-step-result-command-batches res))
+       (check-false (for/or ([b (in-list bs)])
+                      (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                           (member 2001 (tactical-command-batch-unit-tags b))))
+                    "Waiting for a clear shot never authorizes unsafe fire")
+       (sort (append-map tactical-command-batch-unit-tags
+                         (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs)) <))
+     (define trailing (mk-unit 2997 'zealot 81.3 80.0))
+     (check-equal? (unsiege-with (list trailing)) '(2002)
+                   "Reassess the trailing unit after another micro beat on the cooling gun")
+     (check-equal? (unsiege-with (list trailing (mk-unit 2998 'zergling 71.0 79.5))) '(2001 2002)
+                   "Do not wait if melee reaches the tank's blind spot")
 
      ;; Negative guard: when a splash-safe backline Stalker sits at 10.0t away from friendly Bio, Tank stays sieged & fires!
      (define safe-stalker (mk-unit 2999 'stalker 82.0 80.0))
