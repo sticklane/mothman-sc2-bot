@@ -1505,6 +1505,7 @@ class SkirmishSpec:
     non_combat_params: dict[str, Any] = field(default_factory=dict)  # rubric thresholds / wave timings / goal offsets
     allow_macro: bool = False            # True ONLY for explicit building/walling/lifecycle scenarios (omits --no-macro)
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
+    p2_feint_loops: int | None = None  # zero runs the direct attack control
 
 
 @dataclass
@@ -1569,6 +1570,66 @@ def build_site_from_mineral_positions(
 # SC2 weapon range plus both collision radii. A patch counts if a
 # Banshee directly over it would be in range of the Missile Turret.
 TURRET_BANSHEE_REACH = 7.0 + 1.0 + 0.75
+CANNON_LING_REACH = 7.0 + 1.0 + 0.375
+
+
+def start_feint(scen, site, ours, theirs, upgraded, dummy):
+    """Capture the setup before the first scripted order, independently of the outcome."""
+    home = (site.cx, site.cy)
+    target = (site.cx + 23 * site.ux, site.cy + 23 * site.uy)
+    towers = [u for u in ours if u.unit_type == UNIT_IDS["photon-cannon"]]
+    tower = (towers[0].pos.x, towers[0].pos.y) if towers else None
+    army = sorted((u.unit_type, u.pos.x, u.pos.y) for u in ours if u.unit_type not in WORKER_IDS)
+    lings = sorted((u.pos.x, u.pos.y) for u in theirs if u.unit_type == UNIT_IDS["zergling"])
+    valid = (
+        dummy and len(towers) == 1 and towers[0].is_powered
+        and all(UPGRADE_SPECS[name][1] in upgraded for name in scen.p2_upgrades)
+        and Counter(u.unit_type for u in ours) == Counter(
+            UNIT_IDS[name] for name, n, *_ in scen.p1_units for _ in range(n)
+        )
+        and len(lings) == len(theirs) == scen.p2_units[0][1]
+        and math.dist(tower, home) <= 12
+        and all(math.dist(tower, xy) > CANNON_LING_REACH and math.dist(home, xy) > 12 for xy in lings)
+        and all(math.dist(tower, (x, y)) <= CANNON_LING_REACH
+                for uid, x, y in army if uid == UNIT_IDS["zealot"])
+    )
+    return {
+        "feint_setup": {"home": home, "target": target, "cannon": tower, "army": army, "lings": lings},
+        "feint_valid": valid,
+        "feint": {"ling_start": min((math.dist(home, xy) for xy in lings), default=None),
+                  "ling_peak": None, "ling_return": None, "zealot_peak": None,
+                  "withdraw_orders": 0, "return_orders": 0},
+    }
+
+
+def feint_destination(state, elapsed, duration, lings, sees_workers):
+    """Use the attacker's own observation, even outside the defender's vision."""
+    if not lings:
+        return None
+    setup, stats = state["feint_setup"], state["feint"]
+    home = setup["home"]
+    nearest = min(math.dist(home, (u.pos.x, u.pos.y)) for u in lings)
+    if elapsed < duration:
+        stats["ling_peak"] = max(stats["ling_peak"] or 0, nearest)
+        stats["withdraw_orders"] += 1
+        return setup["target"]
+    previous = stats["ling_return"]
+    stats["ling_return"] = nearest if previous is None else min(previous, nearest)
+    # Run past the screen until Probes are visible, then use normal worker targeting.
+    if not sees_workers and nearest > 4:
+        stats["return_orders"] += 1
+        return home
+    return None
+
+
+def sample_feint_defenders(state, ours):
+    tower = state["feint_setup"]["cannon"]
+    if tower:
+        for u in ours:
+            if u.unit_type == UNIT_IDS["zealot"]:
+                distance = math.dist(tower, (u.pos.x, u.pos.y))
+                stats = state["feint"]
+                stats["zealot_peak"] = max(stats["zealot_peak"] or 0, distance)
 
 
 def sample_mining(state, workers, loop):
@@ -2075,6 +2136,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_pre_burrowed=p1_pre_b,
             p2_pre_burrowed=p2_pre_b,
             turret_cover=str(sc.get("turret_cover", "")),
+            p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
             pre_sieged=pre_s,
@@ -2138,6 +2200,14 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             or len(s.p2_units) != 1 or s.p2_units[0][0] != "banshee"
         ):
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
+        if s.p2_feint_loops is not None and (
+            not 0 <= s.p2_feint_loops < s.max_loops
+            or not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
+            or sum(n for name, n, _, _ in s.p1_units if name == "photon-cannon") != 1
+            or not {"zealot", "pylon", "probe"} <= {name for name, *_ in s.p1_units}
+            or len(s.p2_units) != 1 or s.p2_units[0][0] != "zergling"
+        ):
+            errs.append(f"{s.id}: p2_feint_loops requires a timed Zergling feint against a Cannon and Zealots at home")
         if s.p1_starter_buildings and not s.use_main_base:
             errs.append(f"{s.id}: p1_starter_buildings requires use_main_base=true")
         for sb_idx, sb in enumerate(s.p1_starter_buildings):
@@ -2539,6 +2609,9 @@ def format_stream_jsonl_record(
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):
             payload[key] = rec.get(key)
+    if "p2_feint_loops" in rec:
+        for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
+            payload[key] = rec.get(key)
     if rec.get("p1_blinks"):
         payload["p1_blinks"] = rec["p1_blinks"]
     if "spell_verified" in rec:
@@ -2601,6 +2674,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_vespene > 0
         or s.p1_starter_buildings
         or s.p2_worker_micro != "brawl"
+        or s.p2_feint_loops is not None
     )
 
 
@@ -5474,6 +5548,24 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if en_workers:
                                         en_targets = en_workers
                                 acts_p2: list[Any] = []
+                                scripted_move = False
+                                if scen_p2.p2_feint_loops is not None:
+                                    if not dstate["p1_start_cnt"]:
+                                        await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                                        continue
+                                    lings = [u for u in my_u if u.unit_type == UNIT_IDS["zergling"]]
+                                    dest = feint_destination(
+                                        dstate["feint_state"], obs.game_loop - dstate["fight_start_loop"],
+                                        scen_p2.p2_feint_loops, lings, any(u.unit_type in WORKER_IDS for u in en_u),
+                                    )
+                                    if dest:
+                                        scripted_move = True
+                                        acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                            unit_command=raw_pb2.ActionRawUnitCommand(
+                                                ability_id=16, target_world_space_pos=common_pb2.Point2D(x=dest[0], y=dest[1]),
+                                                unit_tags=[u.tag for u in lings],
+                                            )
+                                        )))
                                 # Planetary Fortress (`130`) SCV Repair (`316`) & structure handling:
                                 # never issue Move/point-attack-move to static structures (`130`/`23`);
                                 # keep SCVs near a live PF ready to repair (`316`) immediately once damaged!
@@ -5566,7 +5658,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=raw_pb2.ActionRawUnitCommand(
                                                         ability_id=3666, target_unit_tag=mtags_rb[(i_w // 2) % len(mtags_rb)], unit_tags=[wu.tag],
                                                     ))))
-                                if nc_p2_handled:
+                                if nc_p2_handled or scripted_move:
                                     if acts_p2:
                                         await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
                                     await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=args.step_size)))
@@ -6166,6 +6258,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_start_types": dstate["p1_start_types"],
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
+                            **({"p2_feint_loops": scen.p2_feint_loops, **dstate.get("feint_state", {})}
+                               if scen.p2_feint_loops is not None else {}),
                             "p2_start_types": dstate["p2_start_types"],
                             "p1_end_types": units_type_counts(dstate["last_forces"][0]),
                             "p2_end_types": units_type_counts(dstate["last_forces"][1]),
@@ -7602,6 +7696,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["cover_observation"] = observed_turret_cover(
                                                 scen, p1u, p2u, dstate["p1_main_mineral_positions"]
                                             )
+                                            if scen.p2_feint_loops is not None:
+                                                dstate["feint_state"] = start_feint(
+                                                    scen, _site_for_scen(scen), p1u, p2u,
+                                                    dstate["p2_upgrade_ids_obs"],
+                                                    opp_mode == "dummy" and dstate["p1_main_mineral_site"] is not None,
+                                                )
                                             dstate["p2_start_types"] = units_type_counts(p2u)
                                             dstate["p1_start_val"] = units_total_value(p1u)
                                             dstate["p2_start_val"] = units_total_value(p2u)
@@ -7975,6 +8075,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["prev_unit_hp_map"] = cur_hp
 
                                             fight_elapsed = gl - dstate["fight_start_loop"]
+                                            if scen.p2_feint_loops is not None and fight_elapsed <= (scen.p2_feint_loops or 48):
+                                                sample_feint_defenders(dstate["feint_state"], p1u)
                                             no_dmg_elapsed = gl - dstate["last_combat_event_loop"]
                                             end_reason: str | None = None
                                             ko_side = 0

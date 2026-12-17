@@ -378,13 +378,73 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertFalse(accepts(*analyzer.snap_buildable_footprint(145, 34, accepts=accepts, max_rad=1)))
         self.assertEqual(arena.observed_turret_cover(specs[0], [], [], []), {})
 
+    def test_feint_measures_withdrawal_then_releases_units_to_attack_probes(self):
+        a = self.arena
+        specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
+        drill, = [s for s in specs if s.p2_feint_loops]
+        control, = [s for s in specs if s.p2_feint_loops == 0]
+        self.assertEqual(drill.p1_units, control.p1_units)
+        self.assertEqual(drill.p2_units, control.p2_units)
+        self.assertEqual(drill.p2_upgrades, control.p2_upgrades)
+        self.assertTrue(a._needs_isolated_batch(control))
+        self.assertTrue(a._needs_isolated_batch(drill))
+        site = a.build_site_from_mineral_positions((100, 100), [(100, 106)])
+
+        def spawn(entries):
+            return [_mk_proto_unit(a.UNIT_IDS[name], 100 + dy, 100 - dx)
+                    for name, n, dx, dy in entries for _ in range(n)]
+
+        ours, lings = spawn(drill.p1_units), spawn(drill.p2_units)
+        cannon, = [u for u in ours if u.unit_type == a.UNIT_IDS["photon-cannon"]]
+        cannon.is_powered = True
+
+        def start(speed=True, dummy=True):
+            return a.start_feint(drill, site, ours, lings, [89] if speed else [], dummy)
+
+        state = start()
+        direct = start()
+        self.assertEqual(a.feint_destination(direct, 0, control.p2_feint_loops, lings, False), (100, 100))
+        self.assertEqual(direct["feint"]["withdraw_orders"], 0)
+        self.assertEqual(a.format_stream_jsonl_record(dict(direct, p2_feint_loops=0))["p2_feint_loops"], 0)
+        self.assertTrue(state["feint_valid"])
+        self.assertFalse(start(False)["feint_valid"])
+        self.assertFalse(start(dummy=False)["feint_valid"])
+        cannon.is_powered = False
+        self.assertFalse(start()["feint_valid"])
+        cannon.is_powered = True
+        lings[0].pos.y = 86
+        self.assertFalse(start()["feint_valid"])
+        lings[0].pos.y = 83
+        duration = drill.p2_feint_loops
+        self.assertEqual(a.feint_destination(state, 0, duration, lings, True), (100, 77))
+        for ling in lings:
+            ling.pos.y = 78
+        a.feint_destination(state, duration - 4, duration, lings, False)
+        self.assertEqual(a.feint_destination(state, duration, duration, lings, False), (100, 100))
+        lings[0].pos.y = 94
+        self.assertIsNone(a.feint_destination(state, duration + 80, duration, lings, True))
+        self.assertIsNone(a.feint_destination(state, duration + 84, duration, [], False))
+        a.sample_feint_defenders(state, ours)
+        zealot = next(u for u in ours if u.unit_type == a.UNIT_IDS["zealot"])
+        zealot.pos.y = 83
+        a.sample_feint_defenders(state, ours)
+        self.assertEqual(state["feint"], {
+            "ling_start": 17, "ling_peak": 22, "ling_return": 6, "zealot_peak": 11,
+            "withdraw_orders": 2, "return_orders": 1,
+        })
+        stream = a.format_stream_jsonl_record(dict(state, p2_feint_loops=duration))
+        self.assertEqual(stream["feint"], state["feint"])
+        self.assertEqual(stream["feint_setup"]["lings"][0], (100, 83))
+        drill.p2_feint_loops = drill.max_loops
+        self.assertTrue(a.validate_scenarios([drill]))
+
     def test_arena_scenarios_schema_fast_core_and_single_spawn_flanks(self) -> None:
         raw = json.loads(SCENARIOS_JSON.read_text(encoding="utf-8"))
         specs = self.arena.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 309)
+        self.assertEqual(len(specs), 311)
         near = next(s for s in specs if s.id == "sc2-def-rd32-tvt-banshee-mineral-cover")
         far = next(s for s in specs if s.id == "sc2-def-rd33-tvt-banshee-distant-cover")
         self.assertEqual(near.p2_units, far.p2_units)

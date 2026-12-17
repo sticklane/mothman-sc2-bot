@@ -55,6 +55,34 @@ class TacticsTests(unittest.TestCase):
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
 
+    def test_feint_checks_spawn_but_keeps_different_pursuit_and_outcomes(self):
+        stats = dict(withdraw_orders=8, ling_start=17, ling_peak=21, ling_return=4, zealot_peak=12)
+        row = scenario(p2_feint_loops=48, feint_setup={"cannon": [6, 0]}, feint_valid=True, feint=stats)
+        held = dict(row, feint=dict(stats, zealot_peak=6, ling_return=None),
+                    winner="Mothman", win_type="econ_pass", workers_lost=0, net_econ_score=560)
+        [pair] = self.pair(report(held), report(row))
+        self.assertEqual(pair["delta"], 1)
+        self.assertEqual(pair["baseline_metrics"]["feint"]["zealot_peak"], 12)
+        self.assertIn("6.0 tiles from Cannon", pair["diagnostic"])
+        self.assertIn("unseen", pair["diagnostic"])
+        self.assertIn("no return observed", pair["diagnostic"])
+        [stationary] = self.pair(report(dict(row, feint=dict(stats, ling_peak=17))), report(row))
+        self.assertIn("no retreat observed", stationary["diagnostic"])
+        direct = dict(row, p2_feint_loops=0, feint=dict(stats, withdraw_orders=0, ling_peak=None))
+        improved = dict(direct, feint=dict(direct["feint"], zealot_peak=6, ling_return=7), p1_lost_val=100)
+        [tie] = self.pair(report(improved), report(dict(direct, p1_lost_val=250)))
+        self.assertEqual(tie["delta"], 0)
+        from result_pages import drill_details
+
+        summary = drill_details([tie]).split('<h2 id="all-drills">')[0]
+        self.assertIn("Farthest Zealot from Cannon 12.0 to 6.0 tiles", summary)
+        self.assertIn("Closest Zergling to Nexus on approach 4.0 to 7.0 tiles", summary)
+        self.assertIn("Our losses in resources 250 to 100", summary)
+        for changed in (dict(feint_valid=False), dict(feint_setup={"cannon": [7, 0]}),
+                        dict(p2_feint_loops=64), dict(feint=dict(stats, withdraw_orders=0))):
+            [pair] = self.pair(report(dict(held, **changed)), report(row))
+            self.assertIsNone(pair["delta"])
+
     def test_only_allow_verified_empty_opposition(self):
         row = scenario(
             scoring_mode="non-combat",

@@ -124,10 +124,19 @@ def drill_changes(row):
         "combat": (("p1_lost_val", "Our losses in resources"), ("p2_lost_val", "Enemy losses in resources")),
     }
     changes = []
-    for key, title in fields.get(row.get("scoring_mode"), ()):
+    objectives = fields.get(row.get("scoring_mode"), ())
+    if before.get("feint") and after.get("feint"):
+        objectives += fields["combat"]
+    for key, title in objectives:
         old, new = before.get(key), after.get(key)
         if all(type(v) in (int, float) and isfinite(v) for v in (old, new)) and old != new:
             changes.append(f"{title} {old:g} to {new:g}")
+    if before.get("feint") and after.get("feint"):
+        for key, title in (("zealot_peak", "Farthest Zealot from Cannon"),
+                           ("ling_return", "Closest Zergling to Nexus on approach")):
+            old, new = before["feint"].get(key), after["feint"].get(key)
+            if all(type(v) in (int, float) and isfinite(v) for v in (old, new)) and f"{old:.1f}" != f"{new:.1f}":
+                changes.append(f"{title} {old:.1f} to {new:.1f} tiles")
     old, new = before.get("spell_verified"), after.get("spell_verified")
     if isinstance(old, bool) and isinstance(new, bool) and old != new:
         changes.append("Spell check now passes" if new else "Spell check now fails")

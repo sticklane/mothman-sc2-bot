@@ -17698,6 +17698,48 @@
       "p1_units": [["scv", 16, -3.2, 0], ["missile-turret", 1, -4, -16], ["command-center", 1, 3, -24]],
       "p2_units": [["banshee", 2, -4, 9.5]],
       "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd34-pvz-cannon-ling-feint",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "Speedlings pull away from two Zealots, an Adept and a Sentry, then turn back toward the Probes. Can the defenders keep Cannon cover and stop the runby?",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "aabbb0f16dd790219ee74e768cb5b1035c03580e7ee8b851caf376156e6ab5c1",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "cannon-cover"],
+      "p2_upgrades": ["MetabolicBoost"],
+      "p2_feint_loops": 48,
+      "p1_units": [["probe", 16, -3.2, 0], ["photon-cannon", 1, 6, 0], ["pylon", 1, 4, -3], ["zealot", 2, 11.5, 0], ["adept", 1, 9, 1], ["sentry", 1, 9, -1]],
+      "p2_units": [["zergling", 12, 17, 0]],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd35-pvz-cannon-ling-rush",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "The same Speedlings run straight for the Probes. Can the defenders engage immediately under Cannon cover?",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "origin_match_id": "aabbb0f16dd790219ee74e768cb5b1035c03580e7ee8b851caf376156e6ab5c1",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "cannon-cover"],
+      "p2_upgrades": ["MetabolicBoost"],
+      "p2_feint_loops": 0,
+      "p1_units": [["probe", 16, -3.2, 0], ["photon-cannon", 1, 6, 0], ["pylon", 1, 4, -3], ["zealot", 2, 11.5, 0], ["adept", 1, 9, 1], ["sentry", 1, 9, -1]],
+      "p2_units": [["zergling", 12, 17, 0]],
+      "max_loops": 960
     }
   ]
 }

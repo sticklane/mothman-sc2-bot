@@ -46,6 +46,8 @@ OPTIONAL_FIXTURE = (
     "p1_start_xy",
     "turret_cover",
     "turret_xy",
+    "p2_feint_loops",
+    "feint_setup",
     "arena_cx",
     "arena_cy",
     "p2_bot",
@@ -75,6 +77,7 @@ METRICS = (
     "net_econ_score",
     "pass_net_econ_min",
     "workers_lost",
+    "feint",
     "mining_uptime_pct",
     "mining_uptime_basis",
     "minerals_gathered",
@@ -176,6 +179,12 @@ def _verdict(report, row):
     ):
         # Keep the rest of the shard usable when no suitable site existed.
         return "excluded", "observed turret coverage did not match the requested setup"
+    if "p2_feint_loops" in row and (
+        row.get("feint_valid") is not True or not row.get("feint_setup")
+        or not row.get("feint")
+        or (row["p2_feint_loops"] and not row["feint"].get("withdraw_orders"))
+    ):
+        return "excluded", "missing powered Cannon, starting forces, upgrades or retreat orders"
     details = f"{result} by {win_type.replace('_', ' ')} ({ending.replace('_', ' ')})"
     score, minimum = row.get("net_econ_score"), row.get("pass_net_econ_min")
     if isinstance(score, (int, float)) and isinstance(minimum, (int, float)):
@@ -184,6 +193,24 @@ def _verdict(report, row):
             details += f", workers lost {row['workers_lost']}"
     elif isinstance(row.get("trade_ratio"), (int, float)):
         details += f", trade {row['trade_ratio']:g}x"
+    if "p2_feint_loops" in row:
+        stats = row["feint"]
+
+        def distance(key):
+            value = stats.get(key)
+            return "unseen" if value is None else f"{value:.1f}"
+
+        duration = row["p2_feint_loops"] or 48
+        details += f", farthest Zealot {distance('zealot_peak')} tiles from Cannon in first {duration} loops"
+        details += f", closest Zergling started {distance('ling_start')} tiles from Nexus"
+        if row["p2_feint_loops"]:
+            details += f", retreat peak {distance('ling_peak')}"
+            peak, start, end = (stats.get(k) for k in ("ling_peak", "ling_start", "ling_return"))
+            if peak is None or start is None or peak <= start:
+                details += " (no retreat observed)"
+            elif end is None or end >= peak:
+                details += " (no return observed)"
+        details += f", closest approach {distance('ling_return')}"
     return result, details
 
 
