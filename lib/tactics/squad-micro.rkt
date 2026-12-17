@@ -2007,6 +2007,9 @@
      (define (prefer-active? ee best)
        (and attacks best (eq? (fp-entry-sym ee) (fp-entry-sym best))
             (> (votes ee) (votes best))))
+     (define (mine? ee)
+       (memq (fp-entry-sym ee) '(widow-mine widow-mine-burrowed)))
+     (define mines? (ormap mine? enemy-entries))
      (define ready-vecs
        (for/list ([au (in-list ready-units)])
          (when (and (hash? au)
@@ -2021,7 +2024,8 @@
          ;; the current mode, which can differ for a landed Viking.
          (define mode (uh-mode-sym au))
          (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap)) ; physics: closing speed floor
-                 mode (lookup-sim-unit-profile mode))))
+                 mode (lookup-sim-unit-profile mode)
+                 (and mines? (unit-collision-radius mode)) (and mines? (uh-flying? au)))))
      ;; Each of the three target passes filters undetected enemies once.
      (define (focus-range rv ee ux uy)
        (attack-range-vs-visible (vector-ref rv 4) (vector-ref rv 5) ee ux uy))
@@ -2115,6 +2119,13 @@
                                      (fl+ eff-rng 4.0))]) ; physics: weapon_range + 4.0t real-unit priority window
                       (values #t (or w? (and parent-or-real? (fl<= (dist2d ux uy ex0 ey0) win-r))))))))
             (values (or any-rt? rt-here?) (or in-win? win-here?))])))
+     ;; Save the best immediate volley during the normal closing-time pass.
+     ;; Prefer it only when focusing a mine would pull shooters through guards.
+     (define guard #f)
+     (define guard-shots 0)
+     (define guard-score -1e9)
+     (define mine-shots #f)
+     (define chosen
      (for/fold ([best-entry #f] [best-score -1e9] #:result best-entry)
                ([ee (in-list enemy-entries)]
                 #:when (and (> (fp-entry-tag ee) 0)
@@ -2139,6 +2150,15 @@
          [else
           (define ex (fp-entry-x ee))
           (define ey (fp-entry-y ee))
+          (define mine-target? (and mines? (mine? ee)))
+          (define guard?
+            (and mines? (not mine-target?) (not (fp-entry-air? ee))
+                 (not (fp-entry-true-worker? ee)) (not (fp-entry-hallucination? ee))
+                 (eqv? 1 (hash-ref u-hash 'display-type 1))))
+          (define threatens-air? (and guard? any-ally-air-target? (unit-can-hit-air? u-hash)))
+          (define threatens-ground? (and guard? (unit-can-hit-ground? u-hash)))
+          (define radius (and mines? (unit-collision-radius (fp-entry-sym ee))))
+          (define shots 0)
           (define-values (capable-cnt sum-close-sec)
             (for/fold ([cap 0] [csec 0.0]) ([rv (in-list ready-vecs)])
               (define ux (vector-ref rv 1))
@@ -2149,6 +2169,10 @@
                   (let* ([spd (vector-ref rv 3)]
                          [gap (flmax 0.0 (fl- (dist2d ux uy ex ey) eff-rng))]
                          [dt-close (fl/ gap spd)])
+                    (when (and mines?
+                               (or mine-target? (if (vector-ref rv 7) threatens-air? threatens-ground?))
+                               (fl<= gap (fl+ radius (vector-ref rv 6))))
+                      (set! shots (add1 shots)))
                     (values (+ cap 1) (fl+ csec dt-close))))))
           (cond
             [(zero? capable-cnt)
@@ -2281,10 +2305,22 @@
                    900.0 ; governor-param: +900.0 top ranged focus-fire priority on revealed burrowed Widow Mine
                    0.0))
              (define sc (fl+ finish-score close-pen finish-bonus overkill-pen harass-worker-bonus nuke-ghost-bonus cap-injured-bonus tempest-hv-bonus revealed-mine-bonus))
-             (if (or (fl> sc best-score)
-                     (and (fl= sc best-score) (prefer-active? ee best-entry)))
-                 (values ee sc)
-                 (values best-entry best-score))])]))))]))
+             (when (and guard? (positive? shots)
+                        (or (> shots guard-shots)
+                            (and (= shots guard-shots)
+                                 (or (fl> sc guard-score)
+                                     (and (fl= sc guard-score) (prefer-active? ee guard))))))
+               (set! guard ee)
+               (set! guard-shots shots)
+               (set! guard-score sc))
+             (cond
+               [(or (fl> sc best-score)
+                    (and (fl= sc best-score) (prefer-active? ee best-entry)))
+                (set! mine-shots
+                      (and mine-target? (< shots (* FOCUS-FIRE-IN-RANGE-QUORUM capable-cnt)) shots))
+                (values ee sc)]
+               [else (values best-entry best-score)])])])))
+     (if (and mine-shots (> guard-shots mine-shots)) guard chosen)))]))
 
 (define (ground-aa-covers-air-target? ally target)
   (define sym (fp-entry-sym ally))
