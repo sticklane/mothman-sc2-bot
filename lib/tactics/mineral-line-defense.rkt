@@ -194,6 +194,33 @@
 (define (evac-target? x y prior)
   (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5)) ; physics: minimap MOVE snapping
 
+;; Require an attacker in melee contact. Count the rest of the surround
+;; only if their attack order is active and they can reach this fight
+;; within one worker move interval. A defense assignment alone can be
+;; on the other side of the ramp.
+(define (worker-screen? grid front leases workers rotating attackers retry-sec)
+  (define (distance w)
+    (define x (hash-ref w 'x))
+    (define y (hash-ref w 'y))
+    (define stats (sc2-unit-combat-stats (canon-unit-sym w)))
+    (define reach (+ melee-contact-radius (* retry-sec (hash-ref stats 'speed))))
+    (define near
+      (fp-grid-nearest grid x y reach #:include-bldgs? #f
+                       #:pred (lambda (e) (hash-ref front (fp-entry-tag e) #f))))
+    (and near (dist2d x y (fp-entry-x near) (fp-entry-y near))))
+  (define guards
+    (for/list ([id (in-set leases)]
+               #:do [(define w (hash-ref workers id #f))]
+               #:when (and w (not (wounded? w))
+                           (memv (hash-ref w 'order-ability-id 0) '(23 24 25 3674))) ; sc2-constant: attack
+               #:do [(define d (distance w))]
+               #:when d)
+      d))
+  (and (>= (length guards) 6) ; pro-data: standard worker surround
+       (> (length guards) rotating)
+       (>= (+ (length guards) rotating) attackers)
+       (ormap (lambda (d) (<= d melee-contact-radius)) guards)))
+
 ;; Don't replace escaping miners with a fresh wave from another base.
 ;; Only a whole-line evacuation with a confirmed MOVE in progress closes
 ;; a site. A second base sharing the contact can still defend itself.
@@ -2107,12 +2134,27 @@
                        [else (or (< any-def u-tot-val)
                                  (< gnd-def u-gnd-val)
                                  (< aa-def u-air-val))]))))
+            ;; The local mining list excludes leased fighters. Two wounded
+            ;; defenders can look like an entire undefended mineral line.
+            ;; Rotate them individually while their group holds contact.
+            (define (covered-rotation?)
+              (define (rotating? w)
+                (and (wounded? w)
+                     (or (recently-hit? w)
+                         (following-evacuation? w frame
+                           (hash-ref raid-evac-worker-ht (hash-ref w 'id) #f)))))
+              (and melee-breach? (not local-worker-died-48f?)
+                   (andmap rotating? local-ws)
+                   (andmap (lambda (e) (eq? (canon-unit-sym e) 'zergling)) hostile-raiders-16)
+                   (worker-screen? raid-enemy-grid front leased-def-set workers-by-id
+                                   (length local-ws) (length hostile-raiders-16) worker-retry-sec)))
             (define univ-enter?
               (and (pair? univ-raiders-10)
                    (pair? (safer-adj-ths-for tid thx thy))
                    (let ([u-sup (for/sum ([e (in-list univ-raiders-10)])
                                   (univ-raider-supply (canon-unit-sym e)))])
                      (and (>= u-sup 3.0)
+                          (not (covered-rotation?))
                           (or (hostile-list-beats-14t-def? univ-raiders-10)
                               ;; The first attackers can reach the workers while
                               ;; the rest of the wave is still crossing the perimeter.

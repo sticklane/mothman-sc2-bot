@@ -1,5 +1,5 @@
 #lang racket/base
-(require rackunit racket/set racket/promise
+(require rackunit racket/set racket/promise (only-in racket/list index-of take drop)
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/worker-retreat.rkt"
          "../lib/tactics/mineral-line-defense.rkt"
@@ -371,3 +371,89 @@
   (check-equal? (worker-defense-targets fp threats halls 3300 states pending) threats)
   (check-equal? (worker-defense-targets fp threats halls 3300 #hasheqv() active) threats)
   (check-equal? (worker-defense-targets fp threats halls 3300 states active) (list shared ranged)))
+
+;; External 66 and 70 both recalled eight Drones after two withdrew.
+;; Recreate the crossing with synthetic positions and damage. Feed back
+;; only issued orders. The other miners remain at the starting base.
+(define (crossing-melee race side mode)
+  (define rt (make-live-bot-runtime #:race race))
+  (define-values (worker hall hp)
+    (case race
+      [(Zerg) (values 'drone 'hatchery 40)]
+      [(Terran) (values 'scv 'command-center 45)]
+      [else (values 'probe 'nexus 40)]))
+  (define (x dx) (+ 141.0 (* side dx)))
+  (define (unit id type dx dy hp)
+    (hash 'id id 'type type 'x (x dx) 'y (+ 137.0 dy)
+          'hp hp 'max-hp hp 'build-progress 1.0))
+  (define bases
+    (list (unit 1 hall 0.0 0.0 1500) (unit 2 hall 26.0 4.0 695)))
+  (define patches
+    (for*/list ([b '(0 1)] [i (in-range 8)])
+      (hash-set (unit (+ 800 (* 10 b) i) 'mineral-field (if (zero? b) -6.0 32.0)
+                      (+ (* b 4) (- i 3.5)) 1500)
+                'mineral-contents 1500)))
+  (define orders (make-hasheqv))
+  (define sent '())
+  (define moved (mutable-seteqv))
+  (define (miner i f)
+    (define id (+ 100 i))
+    (define cmd (hash-ref orders id #f))
+    (define rank (index-of sent id))
+    (define back? (and rank (>= rank 2) (>= f 3028)))
+    (define dx
+      (cond [(not rank) -3.0]
+            [(and back? (eq? mode 'distant)) 11.0]
+            [(and back? (eq? mode 'approaching)) 20.0]
+            [else (min (- 22.0 (* 0.7 (quotient rank 5))) (+ -3.0 (* 0.17 (- f 2872))))]))
+    (define dy (if rank (+ 2.5 (* 0.65 (modulo rank 5))) (- (* i 0.35) 3.0)))
+    (define hurt? (and rank (< rank 2) (>= f (+ 3028 (* 4 rank)))))
+    (hash-set* (unit id worker dx dy hp)
+               'hp (if hurt? (- hp 15) hp)
+               'order-ability-id (cond [(and back? (eq? mode 'idle)) 0]
+                                       [cmd (fairplay-unit-cmd-ability-id cmd)]
+                                       [else 3666])
+               'order-target-x (if cmd (fairplay-unit-cmd-target-x cmd) 0.0)
+               'order-target-y (if cmd (fairplay-unit-cmd-target-y cmd) 0.0)))
+  (for ([f (in-range 2848 3092 4)])
+    (define n (cond [(< f 2872) 0] [(< f 2956) 8]
+                    [(and (eq? mode 'reinforce) (>= f 3048)) 14] [else 10]))
+    (define foes
+      (for/list ([i (in-range n)])
+        (unit (+ 300 i) (if (and (eq? mode 'mixed) (>= f 3028) (= i 9)) 'roach 'zergling)
+              (+ 22.8 (* 0.65 (quotient i 5))) (+ 2.5 (* 0.65 (modulo i 5))) 35)))
+    (define workers
+      (for/list ([i (in-range 19)]
+                 #:unless (and (eq? mode 'death) (>= f 3048) (= (+ i 100) (caddr sent))))
+        (miner i f)))
+    (define obs
+      (hash 'frame f 'race race 'enemy-race 'Zerg 'base-x (x 0) 'base-y 137.0
+            'natural-x (x 26) 'natural-y 141.0 'enemy-x (x 65) 'enemy-y 40.0
+            'map-width 280 'map-height 196 'minerals 50 'gas 30 'supply-used 19 'supply-cap 28
+            'mineral-patches patches 'ally-buildings bases 'ally-units workers 'enemy-units foes))
+    (define cmds
+      (fairplay-step-result-wire-unit-commands
+       (hash-ref (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t) 'fairplay-step-result)))
+    (for* ([c (in-list cmds)]
+           #:when (memv (fairplay-unit-cmd-ability-id c) '(16 23 3666))
+           [id (in-list (fairplay-unit-cmd-unit-tags c))] #:when (<= 100 id 118))
+      (define ability (fairplay-unit-cmd-ability-id c))
+      (when (and (= f 2872) (= ability 23)) (set! sent (cons id sent)))
+      (when (and (>= f 3028) (memv id sent) (memv ability '(16 3666))) (set-add! moved id))
+      (hash-set! orders id c))
+    (when (= f 2872) (check-equal? (length sent) 10))
+    (when (and (= f 3044) (memq mode '(hold death reinforce)))
+      (check-equal? (sort (set->list moved) <) (sort (take sent 2) <))))
+  (cond
+    [(eq? mode 'hold)
+     (check-equal? (sort (set->list moved) <) (sort (take sent 2) <))
+     (define defenders (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+     (for ([id (in-list (drop sent 2))]) (check-not-false (memv id defenders)))]
+    [else (check-true (> (set-count moved) 2))]))
+
+(for ([race '(Zerg Terran Protoss)] [side '(-1 1 -1)])
+  (test-case (format "~a rotates wounded defenders without recalling the whole group" race)
+    (crossing-melee race side 'hold)))
+(for ([mode '(distant approaching idle reinforce mixed death)])
+  (test-case (format "Recheck the Zergling fight before holding the line, ~a" mode)
+    (crossing-melee 'Zerg 1 mode)))
