@@ -292,7 +292,7 @@
 
 ;; Parse damage zones and friendly Scanner Sweep detection circles.
 ;; Each hostile circle is `#(cx cy base-radius worker-keepout-r patch-keepout-r)`.
-;; A Nova also carries its observed travel direction after the radii.
+;; A Nova also carries its observed travel direction and projectile tag.
 ;; Each friendly scan circle is `#(cx cy detect-r)`.
 (define (extract-mineral-effect-circles raw-effects fp)
   ;; Novas are units on the wire, including those fired by our side.
@@ -300,7 +300,7 @@
     (if fp
         (for/list ([hz (in-list (nova-hazards fp))])
           (define r (third hz))
-          (vector (first hz) (second hz) r (+ r 1.25) (+ r 1.75) (fifth hz))) ; physics: squad warning and patch margin
+          (vector (first hz) (second hz) r (+ r 1.25) (+ r 1.75) (fifth hz) (sixth hz))) ; physics: squad warning and patch margin
         '()))
   (if (not (list? raw-effects))
       (values novas '())

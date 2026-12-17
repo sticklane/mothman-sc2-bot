@@ -6,7 +6,7 @@
          (only-in "../sc2-game-constants.rkt" SC2-SECONDS->FRAMES
                   sc2-spell-effect-radius sc2-unit-combat-stats unit-collision-radius))
 
-(provide nova-hazards live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
+(provide nova-hazards incoming-nova-focus live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
          GROUND-ONLY-HAZARD-SYMS AIR-ONLY-HAZARD-SYMS)
 
 (define LIVE-HAZARD-EFFECT-SYMS
@@ -48,8 +48,9 @@
   (SC2-SECONDS->FRAMES (/ (+ nova-warning 1.25) ; physics: same clearance as the squad dodge
                           (hash-ref (sc2-unit-combat-stats 'marine) 'speed))))
 
-(define (nova-hazards fp)
-  (for/fold ([out '()]) ([n (in-hash-values (frame-perception-nova-tracks fp))])
+(define (nova-hazards fp #:enemy-only? [enemy-only? #f])
+  (for/fold ([out '()]) ([(tag n) (in-hash (frame-perception-nova-tracks fp))]
+                         #:when (or (not enemy-only?) (hash-has-key? (frame-perception-enemy-by-tag fp) tag)))
     (define vx (fp-nova-vx n))
     (define vy (fp-nova-vy n))
     (define speed (sqrt (+ (* vx vx) (* vy vy))))
@@ -62,8 +63,27 @@
     (for/fold ([zones out]) ([i (in-range (add1 steps))])
       (define dt (if direction (* (/ reach speed) (/ i steps)) 0.0))
       (cons (list (+ (fp-nova-x n) (* dt vx)) (+ (fp-nova-y n) (* dt vy))
-                  nova-warning 'purification-nova direction)
+                  nova-warning 'purification-nova direction tag)
             zones))))
+
+;; Focus the threatened group, which can be far from its base or squad
+;; centroid. Count each sample independently so the same unit along the
+;; flight does not increase the score of a longer path.
+(define (incoming-nova-focus fp)
+  (define (can-dodge? e)
+    (and (fp-entry-ready-ally? e)
+         (or (fp-entry-true-worker? e)
+             (and (fp-entry-combat? e) (not (disruptor-phased-fp-entry? e))
+                  (positive? (hash-ref (sc2-unit-combat-stats (fp-entry-sym e)) 'speed))))))
+  (for/fold ([best #f] [most 0] #:result best)
+            ([hz (in-list (nova-hazards fp #:enemy-only? #t))])
+    (define x (car hz))
+    (define y (cadr hz))
+    (define count
+      (fp-grid-count-within (frame-perception-ally-ground-grid fp) x y
+                            (+ (caddr hz) 1.25) ; physics: squad and worker dodge clearance
+                            #:include-bldgs? #f #:pred can-dodge?))
+    (if (> count most) (values (cons x y) count) (values best most))))
 
 (define (live-hazard-type ef)
   (define raw (hash-ref ef 'type (hash-ref ef 'name 'none)))

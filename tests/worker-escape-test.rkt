@@ -119,6 +119,52 @@
   (check-equal? (orders -1) null)
   (check-equal? (sort (remove-duplicates (orders 1)) <) (range 100 112)))
 
+(test-case "An offscreen Nova gets a camera visit before a legal worker dodge"
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define obs
+    (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 40.0 'base-y 40.0 'natural-x 80.0 'natural-y 40.0
+          'enemy-x 130.0 'enemy-y 130.0 'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
+          'ally-buildings (list (unit 500 'hatchery 40.0 40.0)) 'ally-units workers))
+  (define (step f foes)
+    (hash-ref (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units foes)
+                                     #:skip-sexp-roundtrip? #t) 'fairplay-step-result))
+  (step 12000 null)
+  (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x 40.0 #:initial-cam-y 40.0)
+  (define visit #f)
+  (define seen (mutable-seteqv))
+  (for ([f (in-range 12004 12036 4)])
+    (define r (step f (list (unit 210 'disruptor-phased 80.0 40.0)
+                           (unit 211 'zealot 45.0 40.0))))
+    (define fb (fairplay-step-result-feedback r))
+    (when (and (not visit) (eq? (attention-feedback-focused-region-id fb) 'nova-ball))
+      (set! visit f)
+      (check-= (attention-feedback-cam-x fb) 80.0 1.0)
+      (check-false (attention-feedback-fixation-ready? fb)))
+    (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands r))]
+           [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+           #:when (and (<= 100 tag 111) (= (fairplay-unit-cmd-ability-id cmd) 16)))
+      (check-true (and visit (>= (- f visit) 4)))
+      (check-true (attention-feedback-fixation-ready? fb))
+      (set-add! seen tag)))
+  (check-equal? (set-count seen) 12)
+  ;; The camera can stay put until another task asks for a visit.
+  (check-true
+   (for/or ([f (in-range 12036 12080 4)])
+     (define clear (step f (list (unit 211 'zealot 42.0 40.0))))
+     (< (attention-feedback-cam-x (fairplay-step-result-feedback clear)) 55.0))))
+
+(test-case "A trapped worker can cross a delayed Nova to escape, never another blast"
+  (define ws (list (unit 102 'probe 81.0 40.0)))
+  (define nova (vector 80.0 40.0 2.2 3.45 3.95 #f 1000))
+  (define (trapped effects)
+    (plan ws null effects #:path (lambda (x y) (and (< x 78.0) (= y 40.0)))))
+  (define p (hash-ref (trapped (list nova)) 102))
+  (check-true (< (car p) 76.55))
+  (define second (vector 79.0 40.0 2.2 3.45 3.95 #f 1001))
+  (check-true (hash-empty? (trapped (list nova second))))
+  (check-true (hash-empty? (trapped (list nova (vector 79.0 40.0 1.5 2.35 2.85)))))
+  (check-true (hash-empty? (trapped (list (vector 80.0 40.0 1.5 2.35 2.85))))))
+
 (test-case "A pending return waits for the dodge and a clear route"
   (define fp (build-frame-perception 11000 workers null null null #:race 'Zerg))
   (define hall (sat-base-info 1 'hatchery 120.0 40.0 #t #f 12 16 #f '(801)))

@@ -67,6 +67,25 @@
                   (exposed? x y px py #:gas-end (and gas 'destination)
                             #:threat? (lambda (e) (and (nearby? e) (found e))))
                   #f)))))
+  ;; A Nova only deals damage on detonation. If a wall rules out every
+  ;; outward exit for a worker already in the blast, let it cross that
+  ;; projectile's path. Keep all other spells and terrain in the route test.
+  ;; The candidate endpoints already clear every projected circle.
+  (define (nova-exit x y candidates)
+    (define (projectile c) (and (> (vector-length c) 6) (vector-ref c 6)))
+    (define tag
+      (for/or ([c (in-list effects)])
+        (and (projectile c)
+             (<= (distance x y (vector-ref c 0) (vector-ref c 1)) (vector-ref c 2))
+             (projectile c))))
+    (and tag
+         (let* ([others (filter (lambda (c) (not (eqv? tag (projectile c)))) effects)]
+                [guarded? (make-worker-route-check fp home #:circles others)])
+           (for/fold ([best #f] [cost +inf.0] #:result best) ([p (in-list candidates)])
+             (define d (distance x y (car p) (cdr p)))
+             (if (and (< d cost)
+                      (not (guarded? x y (car p) (cdr p) #:escaping? #t)))
+                 (values p d) (values best cost))))))
   (define groups (make-hash))
   (define escapes (make-hasheqv))
   (for ([w (in-list workers)] #:when (available? w))
@@ -160,7 +179,8 @@
                    (and (away? p)
                         (not (worker-route-hazard effects x y (car p) (cdr p)))
                         (not (blocked? x y (car p) (cdr p)))
-                        p)))))
+                        p)))
+            (nova-exit x y candidates)))
       ;; Never reinstate an unsafe group order for a trapped member.
       (define tag (hash-ref w 'id))
       (define next (hash-ref proposed tag #f))

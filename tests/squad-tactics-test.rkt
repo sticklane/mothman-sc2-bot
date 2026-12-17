@@ -186,6 +186,38 @@
                      (observe 2008 #f incoming) (observe 1996 73.0 incoming)
                      (observe 2044 73.0 (observe 2040 72.0 start)))])
        (check-equal? (dodge fp) null)))
+   (test-case "An incoming Nova requests the threatened ground group across the camera boundary"
+     (define workers
+       (for/list ([id (in-range 1 13)]) (mk-unit id 'probe 114.0 139.0)))
+     (define soldiers
+       (for/list ([id (in-range 21 29)]) (mk-unit id 'marine 75.0 54.0)))
+     (define group (append soldiers workers))
+     (define (nova x) (mk-unit 100 'disruptor-phased x 139.0))
+     (define (snapshot f units balls [previous #f])
+       (build-frame-perception f units null balls null #:previous previous))
+     (define (requests fp)
+       (filter (lambda (r) (eq? (camera-salience-request-squad-id r) 'nova-ball))
+               (compute-squad-camera-requests fp null #f)))
+     (define a (snapshot 2000 group (list (nova 105.0))))
+     (define b (snapshot 2004 group (list (nova 106.0)) a))
+     (check-equal? (requests a) null)
+     (define moves (requests b))
+     (check-equal? (length moves) 1)
+     (check-true (camera-salience-request-urgent-crisis? (car moves)))
+     (check-= (camera-salience-request-focus-x (car moves)) 114.0 3.45)
+     (define second (mk-unit 101 'disruptor-phased 75.0 54.0))
+     (define both (snapshot 2008 group (list second (nova 114.0)) b))
+     (check-equal? (length (requests both)) 1)
+     (check-= (camera-salience-request-focus-y (car (requests both))) 139.0 0.01)
+     (check-= (camera-salience-request-focus-y
+               (car (requests (snapshot 2012 soldiers (list second) both)))) 54.0 0.01)
+     (for ([fp (list (snapshot 2008 group null b)
+                     (snapshot 2008 group (list (nova 105.0)) b)
+                     (snapshot 2008 group (list (hash-set (nova 114.0) 'display-type 2)) b)
+                     (snapshot 2008 (list (mk-unit 1 'phoenix 114.0 139.0 #:flying? #t))
+                               (list (nova 114.0)) b))])
+       (check-equal? (requests fp) null)))
+
    (test-case "W41-1: extract-live-hazards includes allied disruptor-phased (2.2t) and cohorts dodge self-splash"
      (define zealots-8
        (for/list ([i (in-range 8)])
