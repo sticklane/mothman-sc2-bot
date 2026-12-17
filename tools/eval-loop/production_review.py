@@ -634,6 +634,7 @@ def review_match(job):
                     bunker_retries=evidence.bunker_retries,
                     air_focus=evidence.air_focus,
                     brood_morphs=evidence.brood_morphs,
+                    combat_morphs=evidence.combat_morphs,
                     worker_moves=evidence.worker_moves,
                     trains=evidence.trains,
                     reversals=evidence.reversals,
@@ -653,6 +654,10 @@ def review_match(job):
                     ),
                     air_focus=len(evidence.air_focus),
                     delayed_workers=sum(len(m["waiting"]) for m in evidence.worker_moves),
+                    morph_starts=len(evidence.combat_morphs),
+                    morph_deaths=sum(
+                        m["outcome"] == "Killed by enemy" for m in evidence.combat_morphs
+                    ),
                     contested_morphs=sum(
                         len(m["tags"]) for m in evidence.brood_morphs if m["enemy"]
                     ),

@@ -118,6 +118,26 @@ class ProductionCommandTests(unittest.TestCase):
             [(10, "Drone", [1, 2]), (13, "Roach", [2]), (14, "Marine", [4])],
         )
 
+    def test_morph_deaths_require_enemy_credit_during_the_actual_morph(self):
+        facts = Tracker(2)
+        facts.history.update({
+            1: [(5, 2, "LurkerMPEgg"), (8, 2, "LurkerMP"), (12, None, None)],
+            2: [(3, 2, "LurkerMPEgg"), (6, 2, "Hydralisk"),
+                (9, 2, "LurkerMPEgg"), (12, None, None)],
+            3: [(3, 2, "BroodLordCocoon"), (4, 2, "BroodLordCocoon"), (8, None, None)],
+            4: [(0, 1, "LurkerMPEgg")],
+            5: [(7, 2, "BroodLordCocoon")],
+            6: [(8, 2, "LurkerMPEgg")],
+        })
+        facts.illusions.add(6)
+        facts.enemy_kills.update({1: 12, 2: 12})
+        rows = collect([], 0, facts).combat_morphs
+        self.assertEqual(
+            [(r["tag"], r["end"], r["outcome"]) for r in rows],
+            [(2, 6, "Interrupted"), (3, 8, "Interrupted"), (1, 8, "Completed"),
+             (5, None, "Unresolved"), (2, 12, "Killed by enemy")],
+        )
+
     def test_brood_morphs_count_live_units_after_simultaneous_changes(self):
         facts = Tracker(2)
         facts.history.update(

@@ -89,6 +89,7 @@ class OrderEvidence(NamedTuple):
     worker_moves: list
     trains: list
     reversals: list
+    combat_morphs: list
 
 
 @dataclass
@@ -157,6 +158,36 @@ def read_tracker(events, side, unit_tag):
     if len(users) != 1:
         raise ReplayCueError(f"No unique replay user for player {side}")
     return users.pop(), facts
+
+
+def combat_morphs(facts):
+    """Follow each egg on its full unit tag until it changes type or dies."""
+    targets = {
+        "LurkerMPEgg": ("Lurker", "LurkerMP"),
+        "BroodLordCocoon": ("Brood Lord", "BroodLord"),
+    }
+    rows = []
+    for tag, history in facts.history.items():
+        if tag in facts.illusions:
+            continue
+        active = None
+        for tick, owner, unit in history:
+            if active:
+                if owner == facts.side and unit == active:
+                    continue
+                row["end"] = tick
+                if owner == facts.side and unit == targets[active][1]:
+                    row["outcome"] = "Completed"
+                elif owner is None and facts.enemy_kills.get(tag) == tick:
+                    row["outcome"] = "Killed by enemy"
+                else:
+                    row["outcome"] = "Interrupted"
+                active = None
+            if owner == facts.side and unit in targets:
+                active = unit
+                row = dict(tag=tag, tick=tick, end=None, target=targets[unit][0], outcome="Unresolved")
+                rows.append(row)
+    return sorted(rows, key=lambda r: (r["tick"], r["tag"]))
 
 
 def brood_morphs(facts):
@@ -556,6 +587,7 @@ def collect(events, user, facts):
         transfers.moves,
         trains,
         reversals.rows,
+        combat_morphs(facts),
     )
 
 
