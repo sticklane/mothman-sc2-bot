@@ -5741,14 +5741,17 @@
                         (or (memq (uh-sym eu) '(disruptor disruptor-phased))
                             (memv (or (hash-ref eu 'unit_type #f) (hash-ref eu 'unit-type 0)) '(694 733)))))
                  enemy-units))
-       (when (and (or (pair? dis-pool) (pair? ally-novas) (pair? enemy-novas))
-                  (pair? enemy-units))
+       ;; A live ball can still hit miners after the attackers disappear.
+       (when (or (pair? ally-novas)
+                 (and (pair? enemy-units) (or (pair? dis-pool) (pair? enemy-novas))))
          (define dis-tr (squad-ability-state-disruptor-tracker st))
          (define d-acts
            (step-disruptor-tactical-micro!
             dis-step-pool
             enemy-units
             #:tracker dis-tr
+            #:record-casts? #f
+            #:perception fp
             #:current-frame frame
             #:home-x map-home-x
             #:home-y map-home-y))
@@ -5765,6 +5768,21 @@
                         0]
                        [else 2]))
                    (< (d-rank a) (d-rank b)))))
+         ;; The planner scores the requested point. If the camera clips it,
+         ;; check the actual endpoint before issuing either a cast or a move.
+         ;; An in-flight Nova can still move out of an occupied mineral line.
+         (define (nova-clip-safe? tx ty x y [from-x #f] [from-y #f])
+           (or (and (fl= tx x) (fl= ty y))
+               (not
+                (fp-grid-nearest
+                 (frame-perception-ally-ground-grid fp) x y DISRUPTOR-NOVA-FF-CHECK-RADIUS
+                 #:pred
+                 (lambda (a)
+                   (and (or (fp-entry-true-worker? a) (memq (fp-entry-sym a) '(mule drone-burrowed)))
+                        (ground-nova-vulnerable-unit? (fp-entry-unit a))
+                        (or (not from-x)
+                            (fl<= (dist2d x y (fp-entry-x a) (fp-entry-y a))
+                                  (dist2d from-x from-y (fp-entry-x a) (fp-entry-y a))))))))))
          (define disruptor-caster-kite-rev '())
          (define anti-nova-scatter-rev '())
          (define nova-blink-rev '())
@@ -5782,13 +5800,17 @@
                       (not (hash-has-key? acted-tags uid)))
              (cond
                [(and (eq? head 'purification-nova) (>= (length da) 4))
-                (define-values (ntx nty) (clamp-d-vp (to-fl (third da) scx) (to-fl (fourth da) scy)))
+                (define raw-tx (to-fl (third da) scx))
+                (define raw-ty (to-fl (fourth da) scy))
+                (define-values (ntx nty) (clamp-d-vp raw-tx raw-ty))
                 (when (and (point-in-budget-viewport? budget ntx nty)
+                           (nova-clip-safe? raw-tx raw-ty ntx nty)
                            (disruptor-nova-stagger-ready? claims frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #f))
                   (when (emit-batch!
                          (tactical-command-batch dsid 'single-caster #t
                                                  'cast-point 'purification-nova
                                                  (list uid) 0 ntx nty #f))
+                    (record-disruptor-cooldown! dis-tr uid frame)
                     (record-disruptor-nova-cast! claims frame)
                     (define cast-v (vector frame ntx nty))
                     (hash-set! mode-ht-d 'last-nova-cast-rec cast-v)
@@ -5806,6 +5828,7 @@
                    (push-nova-cam-req! raw-tx raw-ty)
                    ;; Never emit a viewport-clamped Move that pulls the Nova ball backward away from raw-tx/raw-ty!
                    (when (and (point-in-budget-viewport? budget mtx mty)
+                              (nova-clip-safe? raw-tx raw-ty mtx mty nx0 ny0)
                               (or (fl<= (dist2d mtx mty raw-tx raw-ty) 0.35) ; physics: target already inside viewport clamp
                                   (fl< (dist2d mtx mty raw-tx raw-ty)
                                        (fl- (dist2d nx0 ny0 raw-tx raw-ty) 0.25)))) ; physics: clamped point strictly advances >=0.25t toward target

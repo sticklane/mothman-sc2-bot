@@ -13,12 +13,27 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <nav><a href="../dashboard.html">← Live evaluation</a><a id="decisions" href="decisions/index.html">Decisions in parallel</a><a href="#practice">Retrospective</a><a href="#maps">Positions</a><a href="#ledger">Builds and combat</a><a href="#method">Coverage</a></nav>
 <h1>What happened here?</h1>
 <p id="coverage"></p>
+<details id="firePanel"><summary>Friendly fire across games</summary>
+<p>Find losses to our own units, including in wins. Each row counts player views that fielded the selected unit, including games with no friendly kills. A unit can be present without firing. Enemy kills at the same instant count once per attacker and game loop.</p>
+<div class="row" id="fireFilters">
+<label>Source <select id="fireSource"><option value="Loop">Local player one</option><option value="Pro">Pro</option><option value="Mothman">Mothman archive</option><option>Drill</option><option>Archive</option></select></label>
+<label>Attacker <select id="fireWeapon"></select></label>
+<label>Result <select id="fireResult"><option value="">All</option><option>Win</option><option>Loss</option><option>Draw</option><option>Unknown</option></select></label>
+<label>Matchup <select id="fireRace"></select></label>
+<label>Group by <select id="firePeriod"><option value="arm">Player and matchup</option><option value="revision">Build and matchup</option></select></label>
+<label>Player, opponent or build <input id="fireQuery" type="search" placeholder="Search"></label>
+</div>
+<p id="fireCounts" aria-live="polite"></p><div id="fireGroups"></div>
+<p class="note">Most recent games first. Select a time to inspect the hit. A friendly death and an enemy kill on the same loop can be a trade. These records do not establish intent or spell use. Different patches and builds stay separate in the build view.</p>
+<div id="fireExamples"></div>
+</details>
 <details id="practice"><summary>Retrospective patterns, including wins</summary><p>Home means extra workers lost. Away means fewer workers killed. Field means a nonworker kill balance at least three below the pro median. Each game counts once per problem. The drill column shows the latest comparable reference and candidate outcomes. A related drill tests a skill, not an exact replay.</p><div id="queue"></div></details>
 <section><div class="row"><select id="group" aria-label="Source"><option>All</option><option>Loop</option><option>Mothman</option><option>Drill</option><option>Pro</option><option>Archive</option></select><input type="search" id="search" placeholder="Player, map, opening or version" aria-label="Find a game"><button id="wins">Review wins</button></div>
 <label id="found" for="game">Replay</label><select id="game"></select><div class="row"><button id="prev">Previous</button><button id="next">Next</button><span id="pager"></span></div></section>
 <div id="warn" role="alert"></div>
 <h2 id="title"></h2><p id="intro"></p>
 <div id="signals" class="focus"></div>
+<p id="fireSummary"></p>
 <section id="shadePanel" hidden>
 <h3>Adept raids near enemy bases</h3>
 <p>Each row follows one cast at one base. The first two counts show shades within 12 tiles at the start and when they disappeared. A shade can disappear after a cancel. Kills and losses count within 16 tiles until the next cast at that site, game end or ten seconds.</p>
@@ -29,7 +44,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p>Examples match the matchup, main or expansion, shade count, number starting within 12 tiles and nearby static defense count. We require a full ten seconds and show one cast per replay. Mobile defenders and upgrades may differ. Cross-patch examples are for review only.</p>
 <div id="shadePeers"></div></details>
 </section>
-<section><div class="row"><h3>Local situations</h3><select id="kind" aria-label="Window filter"><option>All situations</option><option>Unfavorable outcome</option><option>Home</option><option>Away</option><option>Field</option><option>Scout</option></select></div>
+<section><div class="row"><h3>Local situations</h3><select id="kind" aria-label="Window filter"><option>All situations</option><option>Friendly fire</option><option>Unfavorable outcome</option><option>Home</option><option>Away</option><option>Field</option><option>Scout</option></select></div>
 <p class="note">Separate places can overlap in time. Select one to compare it with pro play. Counts cover up to 30 seconds at that location.</p>
 <select id="scene" aria-label="Situation"></select><p id="facts"></p>
 <label for="peer">Professional comparison</label><select id="peer"></select><p id="explain"></p><div id="local"></div><div id="metrics"></div><details><summary>Construction timing and spacing</summary><p class="note">Same building type and build order within that type. Distances use tracker coordinates and the nearest earlier surviving site, including unfinished buildings. Tile rounding and terrain can change whether a gap is passable.</p><div id="spacing"></div></details></section>
@@ -41,7 +56,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p class="note">North is up. Coordinates are tracker map units. Building markers use initial sites, including unfinished structures. Positions come from the preceding 12 seconds. Sparse samples cannot prove a sealed wall, exact movement path, vision or attack orders.</p>
 <h2 id="ledger">Builds and combat</h2>
 <p class="note">Both sides of each game. Times use game speed Faster when available. A missing completion can mean a canceled building or missing data. Distance is measured from the original main.</p>
-<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="hallucinations">Hallucinations</button><button data-tab="kills">Combat losses</button><button data-tab="siege_fire">Siege Tank fire</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
+<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="hallucinations">Hallucinations</button><button data-tab="kills">Combat losses</button><button data-tab="friendly">Friendly fire</button><button data-tab="siege_fire">Siege Tank fire</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
 <div class="grid" id="tables"></div>
 <details id="method"><summary>Coverage and interpretation</summary>
 <p id="counts"></p>
@@ -52,6 +67,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p>Sources include named competitors from the local human replay archive and imports in the designated tournament inbox. See <a href="coverage.json">unreadable or unsupported recordings</a>, <a href="practice.json">suggested drills</a>, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
 </main>
 <script src="library.js"></script>
+<script src="friendly.js"></script>
 <script>
 const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]))
 const tm=t=>t==null?'—':Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
@@ -83,7 +99,56 @@ $('shadeCast').onchange=()=>{
  zoom='action'
  selectScenes(w.start,...w.at)
 }
-function storeGame(k,v){recordings[k]=v}
+const fire=window.FIRE, workerHit=row=>fire.workers.includes(row[2])
+const friendly=game=>game.fire?.[2]||[]
+function reviewFire(){
+ if(!fire){$('fireCounts').textContent='Friendly fire data is unavailable.';return}
+ const groups=new Map(),examples=[],weapon=$('fireWeapon').value,source=$('fireSource').value
+ const result=$('fireResult').value,match=$('fireRace').value,q=$('fireQuery').value.toLowerCase().trim()
+ let missing=0,fielded=0,hit=0,miners=0,deaths=0
+ for(const x of LIB){
+  const [key,p,player,opponent,race,map,outcome,,,group,tag,,,patch,snapshot]=x
+  if(source!==group||source==='Loop'&&p!==1||result&&result!==outcome||match&&match!==race)continue
+  if(q&&![player,opponent,tag,snapshot].some(v=>v&&v.toLowerCase().includes(q)))continue
+  const game=fire.games[key]
+  if(!game){missing++;continue}
+  if(!game[p-1].includes(weapon))continue
+  const arm=source==='Loop'?tag.split(' · ')[1]||'Unspecified':''
+  const build=$('firePeriod').value==='revision'?snapshot||tag:''
+  const label=[player,race,patch||'Unknown patch',arm,build].filter(Boolean).join(' · ')
+  if(!groups.has(label))groups.set(label,[0,0,0,0,0,0])
+  const stats=groups.get(label)
+  fielded++;stats[0]++
+  const shots=new Set()
+  let first=true
+  for(const row of game[2]){
+   if(row[1]!==p||row[5]!==weapon)continue
+   if(first){hit++;stats[1]++;if(outcome==='Win')stats[2]++;first=false}
+   deaths++;stats[3]++
+   if(workerHit(row)){miners++;stats[4]++}
+   const shot=row[0]+'/'+row[6]
+   if(!shots.has(shot)){stats[5]+=row[8];shots.add(shot)}
+   examples.push([x,row])
+  }
+ }
+ $('fireCounts').textContent=n(hit)+' of '+n(fielded)+' player views with friendly losses · '+n(deaths)+' deaths including '+n(miners)+' workers · '+n(missing)+' unreviewed views'
+ $('fireGroups').innerHTML=table(['Player, matchup and patch','Fielded','With losses','Of those, wins','Friendly deaths','Workers','Enemy kills on same loop'],[...groups].map(([label,row])=>[label,...row]))
+ $('fireExamples').innerHTML='<div class="scroll"><table><thead><tr><th>Time</th><th>Victim</th><th>Game</th><th>Result</th><th>Build</th></tr></thead><tbody>'+examples.map(([x,h])=>{
+  const link=h[3]==null||h[4]==null?x[0]+':'+x[1]:[x[0],x[1],h[0],h[3],h[4],'friendly'].join(':')
+  return '<tr><td><a href="#'+esc(link)+'">'+tm(h[0])+'</a></td><td>'+esc(h[2])+'</td><td>'+esc(x[2]+' vs '+x[3]+' · '+x[4])+'</td><td>'+esc(x[6])+'</td><td>'+esc(x[14]||x[13]||'Unknown')+'</td></tr>'
+ }).join('')+'</tbody></table></div>'
+}
+if(fire){
+ $('fireWeapon').innerHTML=Object.entries(fire.sources).map(([sym,label])=>opt(sym,label)).join('')
+ $('fireRace').innerHTML=opt('','All')+[...new Set(LIB.map(x=>x[4]))].sort().map(v=>opt(v,v)).join('')
+ $('fireFilters').onchange=reviewFire
+ $('fireQuery').oninput=reviewFire
+}
+$('firePanel').ontoggle=()=>{if($('firePanel').open)reviewFire()}
+function storeGame(k,v){
+ v.fire=fire?.games[k.replace(/^pro/,'')]
+ recordings[k]=v
+}
 function storeReview(k,v){reviews[k]=v}
 function load(k,suffix=''){
  if(!/^(pro)?[a-f0-9]{64}$/.test(k))throw Error('Invalid recording')
@@ -122,6 +187,13 @@ async function route(){
  let seq=++generation
  await Promise.all([load(x[0]),load(x[0],'.review')]);if(seq!==generation)return
  g=recordings[x[0]];r=reviews[x[0]][0].find(y=>y.side===x[1]);scenes=[...reviews[x[0]][1][x[1]]]
+ const hits=friendly(g).filter(h=>h[1]===r.side)
+ $('fireSummary').textContent=g.fire?
+  'Friendly fire from tracked units · '+n(hits.length)+' losses including '+n(hits.filter(workerHit).length)+' workers. Select a friendly fire event for details.':
+  'Friendly fire has not been reviewed for this game.'
+ for(const h of hits){
+  if(h[3]!=null&&h[4]!=null)scenes.push({t:h[0],x:h[3],y:h[4],area:'Friendly fire',kind:h[5]+' hit '+h[2],fire:h})
+ }
  for(const w of r.shade_raids||[])scenes.push({t:w.start,x:w.at[0],y:w.at[1],kind:'Adept raid',area:w.main?'Away main':'Away expansion',shade:w})
  scenes.sort((a,b)=>a.t-b.t)
  $('title').textContent=r.name+' vs '+r.opp+' · '+r.result
@@ -138,13 +210,17 @@ async function route(){
    scenes=[{t:+t,x:+cx,y:+cy,area:'Decision',kind:role==='loss'?'Attacker lost':'Contact',marker:true},...scenes]
   }
  }
+ if(role==='friendly'){
+  zoom='action';tab='friendly';$('firePanel').open=false
+  $('title').scrollIntoView()
+ }
  selectScenes(+t,+cx,+cy);if(/^[a-f0-9]{64}$/.test(k))$('practice').open=false
 }
 function selectScenes(t,cx,cy){
  const kind=$('kind').value
  const rows=scenes.map((s,i)=>[s,i]).filter(([s])=>kind==='All situations'||kind==='Unfavorable outcome'&&s.gap>0||s.area.startsWith(kind)||s.kind.startsWith(kind))
  $('scene').innerHTML=rows.map(([s,i])=>opt(i,[tm(s.t),s.area,s.kind,s.threat,s.gap>0?'Review':s.gap===0?'At median':s.gap<0?'Favorable':''].filter(Boolean).join(' · '))).join('')||opt('','No matching windows')
- const first=rows.find(([s])=>s.shade&&s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t)||rows[0]
+ const first=rows.find(([s])=>(s.shade||s.fire)&&s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t)||rows[0]
  $('scene').value=first?first[1]:''
  scene()
 }
@@ -159,7 +235,10 @@ function scene(){
   compare()
   return
  }
- if(a?.marker){
+ if(a?.fire){
+  const h=a.fire
+  $('facts').textContent=h[5]+' killed our '+h[2]+' at loop '+h[0]+'. Enemy kills by that unit on the same loop · '+h[8]+'.'
+ }else if(a?.marker){
   $('facts').textContent=a.kind==='Attacker lost'?'Isolated attacker loss. No raid or defense score.':'Showing the time and location selected in Decisions.'
  }else{
  $('facts').textContent=a?('Observed locally · '+a.ours.join(', ')+' vs '+a.theirs.join(', ')+'. Workers lost '+a.w+' · killed '+a.k+' · other units lost '+a.lost+' · killed '+a.took+' · structures lost '+a.build+' · destroyed '+a.destroyed+'. '+(a.metric?a.metric+' '+a.value+' vs pro median '+a.median+' across '+a.peers.length+' games.':!a.complete?'The replay ends inside this window.':'No reliable score for this window.')):'Explore the full replay below.'
@@ -182,7 +261,7 @@ async function compare(){
  pro=peerList[+$('peer').value];pg=null
  if(pro){await load(pro.key);if(seq!==generation)return;pg=recordings[pro.key]}
  offset=pro?.t!=null?pro.t-a.t:0
- $('stage').value=Math.ceil((a?.t??0)/22.4)+(a?.kind==='Attacker lost'?0:10)
+ $('stage').value=Math.ceil((a?.t??0)/22.4)+(a?.fire||a?.kind==='Attacker lost'?0:10)
  $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. Compare positioning and responses. Timings and trades may differ. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
  $('local').innerHTML=pro?.area&&a?table(['Local window',r.name,pro.name],[
  ['Place',a.area,pro.area],['Start',tm(a.t),tm(pro.t)],['Nearby defenses',a.def,pro.d],['Workers lost',a.w,pro.w],['Workers killed',a.k,pro.kills],['Other units lost',a.lost,pro.lost],['Other units killed',a.took,pro.took]]):''
@@ -233,7 +312,10 @@ function draw(){
   function mark(row,type){
    const [t,p,name,x,y]=row,px=X(x),py=Y(y),color=p===who.side?'#7ce3ba':'#ffab7c'
    ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=2
-   if(type==='site'){
+   if(type==='friendly'){
+    ctx.strokeStyle='#ffd67a'
+    ctx.beginPath();ctx.arc(px,py,10,0,Math.PI*2);ctx.stroke()
+   }else if(type==='site'){
     ctx.strokeRect(px-7,py-7,14,14)
     if(row[5]!=null&&row[5]<=tick)ctx.fillRect(px-4,py-4,8,8)
    }else if(type==='loss'){
@@ -246,6 +328,10 @@ function draw(){
   for(const b of game.buildings)if(b[0]<=tick&&(b[6]==null||b[6]>tick))mark(b,'site')
   for(const b of points)mark(b,'sample')
   for(const b of deaths)mark(b,'loss')
+  for(const h of friendly(game)){
+   if(h[0]<=tick&&h[0]>=tick-672&&h[3]!=null&&h[4]!=null)
+    mark([h[0],h[1],h[2]+' hit by '+h[5],h[3],h[4]],'friendly')
+  }
   for(const [start,p,unit,x,y,,end,ex,ey,enemy,path] of game.hallucinations||[]){
    if(start>tick)continue
    const label='Hallucinated '+unit
@@ -283,6 +369,13 @@ function ledger(){
  const cols={hallucinations:['Cast','Side','Hallucination','Start','End','Last location','Enemy kill'],buildings:['Start','Side','Building','X, Y','From main','Ready','Gone'],born:['Time','Side','Unit or form','X, Y'],kills:['Time','Side lost','Loss','X, Y','Killer'],positions:['Time','Side','Unit','X, Y','Tag index'],upgrades:['Time','Side','Upgrade or change']}
  cols.siege_fire=['Time','Side lost','Loss','X, Y','Fire','Tank tag']
  $('tables').innerHTML=pair().map(([game,who])=>{
+ if(tab==='friendly'){
+  const head='<section><h3>'+esc(who.name)+'</h3>'
+  if(!game.fire)return head+'<p>Awaiting tracker review.</p></section>'
+  return head+'<p>Gold rings mark losses to friendly splash units. Each row is one death. The last column can repeat for the same hit.</p>'+
+   table(['Time','Side','Victim','X, Y','Killer','Tag','Enemy kills on same loop'],friendly(game).map(([t,p,name,x,y,killer,tag,,count])=>
+    [tm(t),p===who.side?'Us':'Them',name,x==null?'Unknown':x+', '+y,killer,tag,count]))+'</section>'
+ }
  if(tab==='siege_fire'){
   const title='<section><h3>'+esc(who.name)+'</h3>'
   if(!game.siege_fire&&game.born.some(r=>r[2]==='SiegeTankSieged'))return title+'<p>Tank fire has not been reviewed yet.</p></section>'

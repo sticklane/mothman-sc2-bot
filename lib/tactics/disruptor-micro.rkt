@@ -37,6 +37,8 @@
          racket/fixnum
          typed/racket/unsafe
          "../sc2-types.rkt"
+         (only-in "../perception/frame-perception-typed.rkt"
+                  frame-perception? frame-perception-ally-workers)
          "../sc2-geometry.rkt"
          (except-in "../sc2-game-constants.rkt" aabb-overlaps?))
 
@@ -85,7 +87,7 @@
     (cond
       [(not (hash? u))
        (values #f 'unknown 0 0.0 0.0 0.0 0.0 0.0)]
-      [(or (eq? (hash-ref u 'hallucination #f) #t)
+      [(or (eq? (hash-ref u 'is-hallucination (hash-ref u 'hallucination #f)) #t)
            (eq? (hash-ref u 'flying #f) #t)
            (eq? (hash-ref u 'flying? #f) #t)
            (eq? (hash-ref u 'is-flying #f) #t)
@@ -211,7 +213,7 @@
     (define threat-cnt 0)
     (for ([e (in-list enemy-units)])
       (when (and (hash? e)
-                 (not (eq? (hash-ref e 'hallucination #f) #t)))
+                 (not (eq? (hash-ref e 'is-hallucination (hash-ref e 'hallucination #f)) #t)))
         (define t (hash-ref e 'type #f))
         (define is-nova?
           (or (eq? t 'disruptor-phased)
@@ -458,6 +460,7 @@
  disruptor-tracker-enemy-cooldown
  disruptor-tracker-enemy-active-nova-frames
  disruptor-tracker-friendly-cooldown
+ record-disruptor-cooldown!
  disruptor-tracker-stalker-blink-cooldown
  disruptor-tracker-nova-velocity
 
@@ -992,7 +995,7 @@
 (define (ground-nova-vulnerable-unit? u)
   (and (hash? u)
        (not (purification-nova-unit? u))
-       (not (eq? (dyn-hash-ref u 'hallucination #f) #t))
+       (not (eq? (dyn-hash-ref u 'is-hallucination (dyn-hash-ref u 'hallucination #f)) #t))
        (unit-alive? u)
        (let ([ut (resolved-unit-type u)])
          (and (not (memq ut SC2-UNTARGETABLE-OR-DECOY-UNIT-SYMS))
@@ -1561,6 +1564,12 @@
 ;; 1. Offensive Cast Planning (`plan-disruptor-nova-casts`)
 ;; =============================================================================
 
+;; Squad callers defer this until the order passes camera and budget checks.
+(: record-disruptor-cooldown! (-> disruptor-tactical-tracker Integer Integer Void))
+(define (record-disruptor-cooldown! tr cid frame)
+  (hash-set! (disruptor-tactical-tracker-friendly-casters tr)
+             cid (+ frame DISRUPTOR-NOVA-COOLDOWN-FRAMES)))
+
 (: caster-on-cooldown? (-> Any (Option disruptor-tactical-tracker) Integer Boolean))
 (define (caster-on-cooldown? u tr current-frame)
   (define uid (unit-tag-int u))
@@ -1597,13 +1606,13 @@
                                    #:max-reach [max-reach-arg DISRUPTOR-MAX-REACH-RANGE]
                                    #:deconflict-dist [deconflict-arg DISRUPTOR-VOLLEY-DECONFLICT-DIST])
   (plan-disruptor-nova-casts-core ally-units enemy-units tr current-frame
-                                  min-score-arg max-reach-arg deconflict-arg #t))
+                                  min-score-arg max-reach-arg deconflict-arg #t #t))
 
 (: plan-disruptor-nova-casts-core
    (-> (Listof Any) (Listof Any) (Option disruptor-tactical-tracker) Integer
-       Real Real Real Boolean (Listof nova-cast-plan)))
+       Real Real Real Boolean Boolean (Listof nova-cast-plan)))
 (define (plan-disruptor-nova-casts-core ally-units enemy-units tr current-frame
-                                        min-score-arg max-reach-arg deconflict-arg sync?)
+                                        min-score-arg max-reach-arg deconflict-arg sync? record-casts?)
   (when (and tr sync?)
     (sync-tracker-state! tr ally-units enemy-units current-frame))
   (define-values (ally-casters ally-novas)
@@ -1659,10 +1668,8 @@
                                                     (nova-impact-score-enemy-hits sc)
                                                     (nova-impact-score-ally-hits sc))
                                     plans))
-                  (when tr
-                    (hash-set! (disruptor-tactical-tracker-friendly-casters tr)
-                               cid
-                               (+ current-frame DISRUPTOR-NOVA-COOLDOWN-FRAMES)))))
+                  (when (and tr record-casts?)
+                    (record-disruptor-cooldown! tr cid current-frame))))
               (reverse plans))))))
 
 ;; =============================================================================
@@ -2534,12 +2541,16 @@
    (->* ((Listof Any) (Listof Any))
         (#:tracker (Option disruptor-tactical-tracker)
          #:current-frame Integer
+         #:perception Any
+         #:record-casts? Boolean
          #:blink-researched? Boolean
          #:home-x Real
          #:home-y Real)
         (Listof (Listof Any))))
 (define (step-disruptor-tactical-micro! ally-units enemy-units
                                         #:tracker [tr-arg #f]
+                                        #:perception [fp #f]
+                                        #:record-casts? [record-casts? #t]
                                         #:current-frame [current-frame 0]
                                         #:blink-researched? [blink-researched? #t]
                                         #:home-x [home-x 32.0]
@@ -2573,19 +2584,30 @@
        (define nova-active?
          (> (hash-count (disruptor-tactical-tracker-nova-table tr)) 0))
 
+       ;; Workers outside the squad contribute to splash risk. They remain
+       ;; under economy control for movement, kiting and defensive orders.
+       (define impact-allies : (Listof Any)
+         (if (and has-ally-d-or-n? (frame-perception? fp))
+             (let ([tags (list->seteqv (map unit-tag-int ally-units))])
+               (for/fold ([acc : (Listof Any) ally-units])
+                         ([w (in-list (frame-perception-ally-workers fp))]
+                          #:unless (set-member? tags (unit-tag-int w)))
+                 (cons w acc)))
+             ally-units))
+
        (define cast-plans : (Listof nova-cast-plan)
          (if has-ally-d-or-n?
-             (plan-disruptor-nova-casts-core ally-units enemy-units tr current-frame
+             (plan-disruptor-nova-casts-core impact-allies enemy-units tr current-frame
                                              DISRUPTOR-MIN-WORTHWHILE-SCORE
                                              DISRUPTOR-MAX-REACH-RANGE
                                              DISRUPTOR-VOLLEY-DECONFLICT-DIST
-                                             #f)
+                                             #f record-casts?)
              '()))
        (define cast-tags (map nova-cast-plan-caster-tag cast-plans))
 
        (define steer-orders : (Listof nova-steer-order)
          (if (or has-ally-d-or-n? nova-active?)
-             (steer-purification-novas-core ally-units enemy-units tr current-frame #f)
+             (steer-purification-novas-core impact-allies enemy-units tr current-frame #f)
              '()))
        (define kite-orders : (Listof disruptor-kite-order)
          (if has-ally-d-or-n?

@@ -27,6 +27,8 @@ FILES = (
     "host_replays.py",
     "coach.py",
     "replay_archive.py",
+    "friendly_fire.py",
+    "test_friendly_fire.py",
     "roach_review.py",
     "test_roach_review.py",
     "play_library.py",

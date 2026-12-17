@@ -24,6 +24,7 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
+         (only-in "../lib/tactics/disruptor-micro.rkt" disruptor-tracker-friendly-cooldown)
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
@@ -91,6 +92,63 @@
    ;; --------------------------------------------------------------------------
    ;; 1. Friendly Purification Nova (`disruptor-phased`) Self-Splash Dodge
    ;; --------------------------------------------------------------------------
+   (test-case "Disruptor planning accounts for miners outside the squad"
+     (define dis (mk-unit 1201 'disruptor 50.0 50.0))
+     (define nova (hash-set (mk-unit 1202 'disruptor-phased 56.0 50.0 #:hp 1) 'unit_type 733))
+     (define (pack x y)
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ (if (< x 56) 2100 2200) i) 'marine
+                  (+ x (* 0.7 (modulo i 2))) (+ y (* 0.7 (quotient i 2))))))
+     (define miners
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 3000 i) 'probe (+ 56.0 (* 0.7 (modulo i 4))) (+ 50.0 (* 0.7 (quotient i 4))))))
+     (define (orders workers enemies [ball? #f] [cam-x 54.0] [ball-x 56.0])
+       (define units (append (list dis) (if ball? (list (hash-set nova 'x ball-x)) '()) workers))
+       (define fp (build-frame-perception 8000 units '() enemies '() #:race 'Protoss))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 8000 #:cam-x cam-x #:cam-y 52.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+       (define st (make-squad-ability-state))
+       (define-values (batches _acted)
+         (step-squad-abilities! st fp
+                                (squad-view 'main-army 'commit '(1201) #f 50.0 50.0 3.0 #f)
+                                budget (make-order-ledger) #:max-batches 3))
+       ;; Only a cast that survived the final camera and budget checks spends cooldown.
+       (unless ball?
+         (check-equal?
+          (positive? (disruptor-tracker-friendly-cooldown
+                      (squad-ability-state-disruptor-tracker st) 1201 8001))
+          (for/or ([b (in-list batches)])
+            (eq? (tactical-command-batch-ability-sym b) 'purification-nova))))
+       (for* ([b (in-list batches)]
+              [tag (in-list (tactical-command-batch-unit-tags b))])
+         (check-false (<= 3000 tag 3007)))
+       (for/list ([b (in-list batches)]
+                  #:when (if ball?
+                             (member 1202 (tactical-command-batch-unit-tags b))
+                             (eq? (tactical-command-batch-ability-sym b) 'purification-nova)))
+         (list (tactical-command-batch-target-x b) (tactical-command-batch-target-y b))))
+     (define attack (pack 56.7 50.0))
+     (define clear (orders '() attack))
+     (check-equal? (length clear) 1)
+     (check-true (> (caar clear) 55.0))
+     (check-equal? (orders miners attack) '())
+     ;; Camera clipping can move the intended impact onto a mineral line.
+     (define edge-miners (for/list ([w (in-list miners)]) (hash-set w 'x 53.7)))
+     (check-equal? (orders '() attack #f 43.5) '((54.0 50.0)))
+     (check-equal? (orders edge-miners attack #f 43.5) '())
+     (define decoys (for/list ([w (in-list miners)]) (hash-set w 'is-hallucination #t)))
+     (check-equal? (orders decoys attack) clear)
+     (check-equal? (orders '() attack #t 43.5 50.0) '((54.0 50.0)))
+     (check-equal? (orders edge-miners attack #t 43.5 50.0) '())
+     (check-equal? (orders edge-miners attack #t 43.5 53.7) '((54.0 50.0)))
+     (define redirected (orders miners (append attack (pack 50.0 56.0))))
+     (check-equal? (length redirected) 1)
+     (check-true (> (cadar redirected) 55.0))
+     (define escape (orders miners '() #t))
+     (check-equal? (length escape) 1)
+     (check-true (< (caar escape) 55.0)))
+
    (test-case "W41-1: extract-live-hazards includes allied disruptor-phased (2.2t) and cohorts dodge self-splash"
      (define zealots-8
        (for/list ([i (in-range 8)])

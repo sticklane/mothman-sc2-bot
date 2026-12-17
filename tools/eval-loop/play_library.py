@@ -11,6 +11,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import friendly_fire
 from coach import run
 from play_review import TRACKER_VERSION, encode, parse, references, save
 from replay_archive import OUTPUT, connect, scan
@@ -175,13 +176,16 @@ def publish(out=OUTPUT):
         group = "Archive"
         tag = ""
         arm = ""
+        snapshot = ""
         if current:
             run_id = path.split("/runtime/runs/")[1].split("/")[0]
             side = path.split("/" + run_id + "/")[1].split("/")[0]
             meta = out.parent / "runs" / run_id / "job.json"
             tag = run_id.split("-", 1)[1] + " · " + side
             if meta.exists():
-                revision = json.loads(meta.read_text())["revision"][:8]
+                job = json.loads(meta.read_text())
+                revision = job["revision"][:8]
+                snapshot = job.get(side, "") if side in ("candidate", "baseline") else ""
                 tag += " · " + revision
                 arm = f"{side} {revision}"
         for r in json.loads(profiles):
@@ -215,6 +219,9 @@ def publish(out=OUTPUT):
                     tag,
                     mtime // 1000000000,
                     r["opening"],
+                    r.get("patch"),
+                    # The second player can be a packaged sparring opponent.
+                    snapshot if r["side"] == 1 else "",
                 ]
             )
             if (
@@ -295,6 +302,11 @@ def publish(out=OUTPUT):
         + encode(results)
         + ";",
     )
+    try:
+        friendly_fire.refresh(out)
+        friendly_fire.publish(out)
+    except Exception:
+        logging.getLogger(__name__).exception("Friendly fire report failed")
     save(out / "index.html", Path(__file__).with_name("play_review.html").read_text())
     publish_roaches(out, roach_games)
     print(stats, flush=True)
