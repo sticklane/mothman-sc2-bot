@@ -25,11 +25,43 @@ from production_review import (
     verify_losses,
     verify_periods,
     verify_worker_contacts,
+    worst_worker_interval,
 )
 from situations import WINDOW
 
 
 class ProductionReviewTests(unittest.TestCase):
+    def test_worst_worker_interval_uses_only_earlier_halls_and_known_scores(self):
+        periods = [
+            dict(start=t, end=min(t + 30, 164), before=[[t, 40, 100 + t], [t, 50, 200]],
+                 workers=[{}, {"Marine": 18}], bases=[[], ["Nexus"]])
+            for t in range(0, 165, 30)
+        ]
+        periods[0]["before"] = [None, None]
+        periods[0]["friendly"] = [{"Probe": 30}, {}]
+        self.assertIsNone(worst_worker_interval(periods))
+        periods[1]["bases"][0].append("Nexus")
+        periods[4]["bases"][0].append("Nexus")
+        periods[4]["workers"][0] = {"Thor": 7, "Ghost": 8}
+        periods[5]["workers"][0] = {"Marine": 15}
+        self.assertEqual(worst_worker_interval(periods), {
+            "start": 120, "end": 150, "lost": 15, "prior_bases": 1,
+            "gaps": {60: -40, 30: -10, 0: 20},
+        })
+        periods[5]["workers"][0]["Marine"] += 1
+        worst = worst_worker_interval(periods)
+        self.assertEqual((worst["end"], worst["prior_bases"], worst["gaps"][120]), (164, 2, -70))
+
+    def test_long_worker_history_preserves_early_army_lead(self):
+        periods = [
+            dict(start=t, end=t + 30, before=[[t, 40, 600 - t], [t, 50, 500]],
+                 workers=[{}, {}], bases=[[], []])
+            for t in range(0, 481, 30)
+        ]
+        periods[-1]["workers"][0] = {"Marine": 4}
+        self.assertEqual(worst_worker_interval(periods)["gaps"],
+                         {480: 100, 360: -20, 240: -140, 120: -260, 60: -320, 30: -350, 0: -380})
+
     def test_splash_stays_separate_across_sides_and_interval_boundaries(self):
         # 5208077 had two distinct groups of Probe deaths in one interval.
         report = [[], ["Disruptor"], [

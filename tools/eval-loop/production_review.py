@@ -208,6 +208,32 @@ def production_window(row, start, end):
     return changes
 
 
+def army_gaps(periods, n, offsets=(4, 2, 1, 0)):
+    """Compare the same pre-interval snapshots for contacts and whole-map losses."""
+    gaps = {}
+    for offset in offsets:
+        if n >= offset:
+            ours, theirs = periods[n - offset]["before"]
+            if ours and theirs:
+                gaps[offset * PERIOD] = ours[2] - theirs[2]
+    return gaps
+
+
+def worst_worker_interval(periods):
+    """Find the earliest interval with the most workers lost to the enemy."""
+    losses = [sum(p["workers"][0].values()) for p in periods]
+    if not any(losses):
+        return None
+    n = losses.index(max(losses))
+    return {
+        "start": periods[n]["start"],
+        "end": periods[n]["end"],
+        "lost": losses[n],
+        "prior_bases": sum(len(p["bases"][0]) for p in periods[:n]),
+        "gaps": army_gaps(periods, n, (16, 12, 8, 4, 2, 1, 0)),
+    }
+
+
 def defense_context(periods, row):
     """Compare army value before the first costly defense at each site type."""
     first = {}
@@ -239,13 +265,6 @@ def defense_context(periods, row):
                 for name, count in killers.items()
                 if name != "Unknown" and contact_type(name) == ctx["threat"]
             )
-            gaps = {}
-            for offset in (4, 2, 1, 0):
-                if n < offset:
-                    continue
-                ours, theirs = periods[n - offset]["before"]
-                if ours and theirs:
-                    gaps[offset * PERIOD] = ours[2] - theirs[2]
             first[site] = {
                 "start": period["start"],
                 "index": i,
@@ -257,7 +276,7 @@ def defense_context(periods, row):
                 "lost": lost,
                 "killers": killers,
                 "credited": credited,
-                "gaps": gaps,
+                "gaps": army_gaps(periods, n),
                 "change": production_window(
                     row, periods[n - 4]["start"], period["start"]
                 )
@@ -470,6 +489,7 @@ def analyze(row, game, decisions):
         roles=roles,
         verified_losses=verified_losses,
         points=turning_points(row, periods),
+        worst_workers=worst_worker_interval(periods),
         losses=sum(hits.values()),
         killers=hits,
         raids=sum(sum(p["workers"][1].values()) for p in periods),
