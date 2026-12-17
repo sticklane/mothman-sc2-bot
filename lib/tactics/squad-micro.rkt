@@ -10037,6 +10037,18 @@
           999.0))
     (cond
       [(zero? on-cnt) #f]
+      ;; A lone defender in view can use up the squad's turn while the
+      ;; larger group at the other base never gets an order. Use the
+      ;; minimap for the crossing and resume local micro on arrival.
+      [(and (eq? sid 'home-defense)
+            (< (* 2 on-cnt) (length stags))
+            (for/and ([t (in-list stags)])
+              (define u (fp-ally-unit-by-tag fp t))
+              (and u (memq (uh-sym u) '(scv probe drone))))
+            (let ([pt (worker-group-contact fp cx0 cy0 eff-home-x eff-home-y)])
+              (and pt (fl> (dist2d cx0 cy0 (car pt) (cdr pt))
+                           10.5)))) ; physics: outside the minimap worker leash
+       #f]
       [(< total-combat-cnt 4) #t] ; pro-data: <4 total combat units permits small early-game micro
       [(and (eq? sid 'reinforce-staging)
             (or (< on-cnt 2) ; pro-data: <2 visible reinforce tags holds so single_unit_combat_pct <= 10%

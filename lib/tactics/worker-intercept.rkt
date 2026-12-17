@@ -109,9 +109,11 @@
                (lambda (e _d2) (fp-entry-true-worker? e)) #:include-bldgs? #f)
               post))))
 
-(define (contacts grid x y)
+(define hall-melee-radius 4.5) ; physics: 5x5 town hall footprint plus melee reach
+
+(define (contacts grid x y [radius hall-melee-radius])
   (for/list ([ee (in-list (fp-grid-query-radius
-                            grid x y 4.5 ; physics: 5x5 town hall footprint plus melee reach
+                            grid x y radius
                             #:include-bldgs? #f))]
              #:when (and (memq (fp-entry-sym ee) '(zergling zealot))
                          (not (fp-entry-hallucination? ee))
@@ -282,6 +284,24 @@
         (values (cons x y) d)
         (values best distance))))
 
+;; A second group can lose the fight when the attackers turn from the
+;; town hall to its defenders. Keep the wider search tied to actual melee.
+(define (defense-contact? fp x y)
+  (define enemies (frame-perception-enemy-ground-grid fp))
+  (define nearby (contacts enemies x y mining-pocket-radius))
+  (and (multiple? nearby)
+       (or (multiple?
+            (filter (lambda (e)
+                      (<= (+ (sqr (- (fp-entry-x e) x)) (sqr (- (fp-entry-y e) y)))
+                          (sqr hall-melee-radius)))
+                    nearby))
+           (for/or ([e (in-list nearby)])
+             (fp-grid-ormap-within
+              (frame-perception-ally-ground-grid fp) (fp-entry-x e) (fp-entry-y e)
+              1.5 ; physics: melee reach between observations
+              (lambda (u _) (fp-entry-true-worker? u))
+              #:include-bldgs? #f)))))
+
 ;; A pull can start outside the squad's local scan. Aim at the nearest
 ;; threatened hall on the minimap, keeping defenders home in a split attack.
 (define (other-base-contact fp thx thy)
@@ -293,7 +313,7 @@
              (lambda (ee _d2) (or (fp-entry-combat? ee) (fp-entry-true-worker? ee)))
              #:include-bldgs? #f))
        (nearest-hall halls thx thy
-                     (lambda (x y) (multiple? (contacts grid x y))))))
+                     (lambda (x y) (defense-contact? fp x y)))))
 
 ;; The squad's home point can already be the expansion. Anchor the local
 ;; threat check to the workers just as we do when the camera is on them.
@@ -308,6 +328,6 @@
        (let ([x (car nearest)] [y (cdr nearest)])
          (if (and (> (+ (sqr (- x home-x)) (sqr (- y home-y)))
                      (sqr 10.5)) ; physics: minimap worker leash around the squad anchor
-                  (multiple? (contacts (frame-perception-enemy-ground-grid fp) x y)))
+                  (defense-contact? fp x y))
              nearest
              (other-base-contact fp x y)))))
