@@ -42,7 +42,11 @@
                        (list (hash-set* raid 'type 'overlord 'unit-type 'overlord))
                        (list (hash-set raid 'display-type 2)))])
     (check-equal? (assv 7 (pairs queen enemies)) '(7 . 2)))
-  (check-equal? (assv 7 (pairs (hash-set queen 'order-ability-id 0) (list raid))) '(7 . 2)))
+  (check-equal? (assv 7 (pairs (hash-set queen 'order-ability-id 0) (list raid))) '(7 . 2))
+  (check-equal? (assv 7 (pairs (hash-set queen 'order-target-id 9) (list raid))) '(7 . 2))
+  (check-equal? (assv 7 (pairs (hash-set queen 'order-target-x 146.0)
+                              (list (hash-set raid 'x 146.0))))
+                '(7 . 2)))
 
 (test-case "Inject releases after the attacker leaves through the live command path"
   (define rt (make-live-bot-runtime #:race 'Zerg))
