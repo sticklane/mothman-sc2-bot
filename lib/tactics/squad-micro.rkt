@@ -2014,8 +2014,22 @@
             (for/or ([ee (in-list enemy-entries)])
               (and (> (fp-entry-tag ee) 0)
                    (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))))
+     ;; Equivalent targets can trade places in the spatial query. Keep the
+     ;; current volley together on a tie. Only live first orders count.
+     (define attacks #f)
+     (define (votes ee)
+       (if attacks (hash-ref attacks (fp-entry-tag ee) 0) 0))
+     (define (prefer-active? ee best)
+       (and attacks best (eq? (fp-entry-sym ee) (fp-entry-sym best))
+            (> (votes ee) (votes best))))
      (define ready-vecs
        (for/list ([au (in-list ready-units)])
+         (when (and (hash? au)
+                    (memv (hash-ref au 'order-ability-id 0) '(23 3674))) ; physics: SC2 attack and generic attack
+           (define target (hash-ref au 'order-target-id 0))
+           (when (exact-positive-integer? target)
+             (unless attacks (set! attacks (make-hasheqv)))
+             (hash-update! attacks target add1 0)))
          (define-values (ux uy) (uh-xy au scx scy))
          (define ap (lookup-sim-unit-profile (uh-sym au)))
          ;; Speed uses the original unit profile. Weapon range follows
@@ -2078,7 +2092,10 @@
                                 (or (fl< ehp0 (fl- best-ehp 0.5))
                                     (and (fl<= (flabs (fl- ehp0 best-ehp)) 0.5)
                                          (or (> in-rng-cnt best-inrng)
-                                             (and (= in-rng-cnt best-inrng) (fl< d-cen best-dist))))))
+                                             (and (= in-rng-cnt best-inrng)
+                                                  (or (fl< d-cen best-dist)
+                                                      (and (fl= d-cen best-dist)
+                                                           (prefer-active? ee best-cap))))))))
                            (values ee ehp0 in-rng-cnt d-cen)
                            (values best-cap best-ehp best-inrng best-dist))))]))))
      (if injured-cap-in-range
@@ -2280,7 +2297,8 @@
                    900.0 ; governor-param: +900.0 top ranged focus-fire priority on revealed burrowed Widow Mine
                    0.0))
              (define sc (fl+ finish-score close-pen finish-bonus overkill-pen harass-worker-bonus nuke-ghost-bonus cap-injured-bonus tempest-hv-bonus revealed-mine-bonus))
-             (if (fl> sc best-score)
+             (if (or (fl> sc best-score)
+                     (and (fl= sc best-score) (prefer-active? ee best-entry)))
                  (values ee sc)
                  (values best-entry best-score))])]))))]))
 
