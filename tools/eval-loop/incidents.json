@@ -1,4 +1,5 @@
 [
+ {"id":"lurker-retreat","scenario":"sc2-real-p18-glaive-adept-oracle-revelation-vs-lurker-hydra","control":"sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra","origin":"Two paired losses against Lurkers and Hydralisks followed repeated reversals during retreat. Check both the Oracle and Disruptor armies.","status":"active"},
  {"id":"worker-rush-zerg","scenario":"sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Drones chased one retreating worker during a mass rush","status":"active"},
  {"id":"drone-stack-retention","scenario":"sc2-nc-06-drone-drill-stack-counter-vs-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Four Drones returned to mining with six enemy Probes still fighting","status":"active"},
  {"id":"worker-rush-terran","scenario":"sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush","origin":"All 16 SCVs lost against 15 kiting Probes","status":"active"},

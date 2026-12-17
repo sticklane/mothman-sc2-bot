@@ -450,7 +450,7 @@
 (define (effect-friendly-in-micro? ef)
   (or (eq? (hash-ref ef 'friendly? #f) #t)
       (let ([al (hash-ref ef 'alliance #f)])
-        (or (eqv? al 1) (eq? al 'self) (eq? al 'ally)
+        (or (eqv? al 1) (eqv? al 2) (eq? al 'self) (eq? al 'ally) ; physics: Alliance.Self and Alliance.Ally
             (equal? al "Self") (equal? al "Ally")))))
 
 (define (default-hazard-effect-radius et)
@@ -512,7 +512,7 @@
     (define ignore-effect?
       (or (eq? et 'guardian-shield) ; friendly/enemy Guardian Shield is an armor aura, never a flee hazard
           (and friendly?
-               (memq et '(blinding-cloud liberator-defender-zone liberator-defender-zone-setup parasitic-bomb)))))
+               (memq et '(blinding-cloud liberator-defender-zone liberator-defender-zone-setup parasitic-bomb lurker-spines)))))
     (when (and (hash-ref LIVE-HAZARD-EFFECT-SYMS et #f)
                (not ignore-effect?))
       (define ex (to-fl (hash-ref ef 'x cx) cx))
@@ -4079,6 +4079,7 @@
        (retreat-waypoint fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
                          tx ty VIEWPORT-EDGE-STEP-TILES snap)))
 
+(define LURKER-STANDOFF 12.5) ; physics: upgraded 10t range plus the squad's existing 2.5t clearance
 ;; Clamp any cohort retreat/muster destination strictly outside Tempest 14t (16.5t), Tank 13t (15.5t) & Lurker/Liberator 10t (12.5t) fire rings!
 (define (clamp-retreat-outside-siege-rings fp raw-tx raw-ty home-x home-y)
   (if (not (frame-perception? fp))
@@ -4092,7 +4093,8 @@
                           [(fp-entry-hallucination? ee) 0.0]
                           [(eq? es 'tempest) 16.5] ; physics: >=16.5t outside 14.0t Tempest Kinetic Overload fire ring
                           [(eq? es 'siege-tank-sieged) 15.5] ; physics: >=15.5t outside 13.0t Siege Tank fire ring
-                          [(memq es '(lurker-burrowed lurker-mp-burrowed liberator-ag)) 12.5] ; physics: >=12.5t outside 10.0t Lurker/Liberator fire ring
+                          [(memq es '(lurker-burrowed lurker-mp-burrowed)) LURKER-STANDOFF]
+                          [(eq? es 'liberator-ag) 12.5] ; physics: 10t fire ring plus clearance
                           [else 0.0]))
                       (if (and (fl> req-r 0.0)
                                (fl< (dist2d raw-tx raw-ty (fp-entry-x ee) (fp-entry-y ee)) req-r)
@@ -5381,6 +5383,29 @@
       (values x y (fl/ (fl- tx x) d) (fl/ (fl- ty y) d))
       (values x y 1.0 0.0)))
 
+;; A spine impact can be ahead of the retreating units. Anchor the split
+;; behind them, perpendicular to the shooter, even when a Hydra is closer.
+(define (retreat-spine-axis affected entries hx hy back)
+  (define-values (sx sy)
+    (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list affected)])
+      (define-values (x y) (uh-xy u hx hy))
+      (values (fl+ sx x) (fl+ sy y))))
+  (define n (exact->inexact (length affected)))
+  (define cx (fl/ sx n))
+  (define cy (fl/ sy n))
+  (define-values (shooter distance)
+    (for/fold ([best #f] [bound LURKER-STANDOFF]) ([e (in-list entries)]
+               #:when (and (memq (fp-entry-sym e) '(lurker-burrowed lurker-mp-burrowed))
+                           (not (fp-entry-hallucination? e))
+                           (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+      (define d (dist2d cx cy (fp-entry-x e) (fp-entry-y e)))
+      (if (fl< d bound) (values e d) (values best bound))))
+  (and shooter (fl> distance 0.0)
+       (let* ([dx (fl/ (fl- (fp-entry-x shooter) cx) distance)]
+              [dy (fl/ (fl- (fp-entry-y shooter) cy) distance)]
+              [depth (flmax back (fl- LURKER-STANDOFF distance))])
+         (vector cx cy dx dy depth))))
+
 ;; W56-P0-1: Shared Priority-0 Active AoE Hazard Dodge & Parasitic-Bomb Flyer Peel
 ;; Runs BEFORE step-squad-abilities! so units standing inside PsiStorm, Ravager Bile,
 ;; Liberator AG, Purification Nova, Nuke, or Parasitic Bomb always dodge first with
@@ -5611,11 +5636,18 @@
                [(> rem 0)
                 (define clear-d (fl+ hr HAZARD-CLEAR-MARGIN-TILES))
                 (define lat-d (flmin 6.2 clear-d)) ; physics: <=6.2t fits inside +/-7.0t vertical viewport half-height
-                (define back-d (if (fl>= hr 4.5) (flmin 8.5 (fl+ hr 0.5)) 1.5)) ; physics: 8.5t backward + 6.2t lateral = 10.5t > 8t Nuke
+                (define back (if (fl>= hr 4.5) (flmin 8.5 (fl+ hr 0.5)) 1.5)) ; physics: 8.5t backward + 6.2t lateral = 10.5t > 8t Nuke
+                (define spine-axis
+                  (and (eq? (squad-view-state sv) 'retreat)
+                       (for/and ([hz (in-list hit-hzs)]) (eq? (fourth hz) 'lurker-spines))
+                       (retreat-spine-axis affected eff-enemies hx hy back)))
+                (define back-d (if spine-axis (vector-ref spine-axis 4) back))
                 (define-values (ox oy dx dy)
-                  (if baneling-only?
-                      (baneling-split-axis affected incoming scx scy hx hy hr)
-                      (values hx hy fux fuy)))
+                  (cond
+                    [baneling-only? (baneling-split-axis affected incoming scx scy hx hy hr)]
+                    [spine-axis (values (vector-ref spine-axis 0) (vector-ref spine-axis 1)
+                                        (vector-ref spine-axis 2) (vector-ref spine-axis 3))]
+                    [else (values hx hy fux fuy)]))
                 (define lat-x (fl- 0.0 dy))
                 (define lat-y dx)
                 (define (u-haz-lat u)
@@ -5645,6 +5677,7 @@
                       (values (reverse raw-left) (reverse raw-right))))
                 (define-values (left-tags right-tags)
                   (if (and aoe-splash-haz?
+                           (not spine-axis)
                            (>= total-combat-cnt 8)
                            (>= (length affected) 4)
                            (or (< (length base-left-tags) 4) (< (length base-right-tags) 4)))
