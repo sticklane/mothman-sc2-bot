@@ -699,6 +699,17 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
 
 def arena_job(lane, snaps, out, n, plan, dry=False):
     arena_pair(lane, snaps, out, n, plan, dry)
+    if lane in ("target", "drill") and not dry and out.parent == HOME / "runtime/runs":
+        # Keep experimental orders out of the ladder, coaching, and promotion.
+        folder = HOME / "runtime/order-trials" / out.name
+        try:
+            from order_pairs import run
+
+            run(dict(snaps)["candidate"], ARENA, folder, n, arena_workers(True), lane=lane)
+        except Exception as exc:  # noqa: BLE001 - preserve the ordinary drill
+            print("Opening trial failed", exc, flush=True)
+            if folder.is_dir():
+                save(folder / "error.json", {"error": str(exc)})
     if lane in ("external", "screen") and not dry and out.parent == HOME / "runtime/runs":
         # Keep the existing SC2 worker slot. No second scheduler or nested lock.
         try:

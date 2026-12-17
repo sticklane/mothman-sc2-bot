@@ -3158,6 +3158,8 @@ def run_single_container(
     seed = getattr(args, "duel_seed", None)
     if seed is not None:
         inner_cmd.extend(["--duel-seed", str(seed)])
+        if getattr(args, "opening_trial", None):
+            inner_cmd.extend(["--opening-trial", args.opening_trial])
     if enemy_race:
         inner_cmd.extend(["--enemy-race", enemy_race])
     if custom_scenarios_in_container:
@@ -5105,6 +5107,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
     from aiohttp import web
     from s2clientprotocol import common_pb2, debug_pb2, raw_pb2, sc2api_pb2
 
+    if args.opening_trial:
+        sys.path.insert(0, "/mothman-repo/tools")
+        from opening_trial import OpeningTrial
     SC2_BASE = Path("/root/StarCraftII")
     SC2_BIN = SC2_BASE / "Versions" / "Base75689" / "SC2_x64"
     SC2_CWD = SC2_BASE / "Support64"
@@ -6675,6 +6680,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             )
                         if "fight_snapshots" in dstate:
                             rec["fight_snapshots"] = dstate["fight_snapshots"].report()
+                            if "opening_trial" in dstate:
+                                rec["opening_trial"] = dstate["opening_trial"].row
+                                for phase in ("start", "end"):
+                                    sample = rec["fight_snapshots"][phase]
+                                    if sample:
+                                        for unit in sample["p1"] + sample["p2"]:
+                                            unit["value"] = UNIT_VALUES.get(UNIT_IDS.get(unit["type"]))
                         dstate["results"].append(rec)
                         if getattr(args, "stream_jsonl", ""):
                             append_stream_jsonl_record(
@@ -6725,6 +6737,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         await bot_ws.send_bytes(dummy_resp.SerializeToString())
                                         continue
                                     if dstate["phase"] == "fighting":
+                                        if "opening_trial" in dstate:
+                                            dstate["opening_trial"].substitute(req.action.actions, dstate["analyzer"])
                                         for a in req.action.actions:
                                             if a.HasField("action_raw") and a.action_raw.HasField("unit_command"):
                                                 ab = int(a.action_raw.unit_command.ability_id)
@@ -6751,6 +6765,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if req.HasField("data") and resp.HasField("data") and req.data.upgrade_id:
                                     dstate["research_catalog"] = research_catalog(resp.data)
                                 if req.HasField("action"):
+                                    if "opening_trial" in dstate:
+                                        dstate["opening_trial"].receipt(resp.action.result)
                                     await dstate["order_evidence"].observe_results(
                                         dstate, req.action.actions, resp.action.result, rpc, sc2_ws, sc2api_pb2
                                     )
@@ -7889,6 +7905,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p1_hp_override_tags"] = []
                                         dstate["last_forces"] = ([], [])
                                         dstate.pop("fight_snapshots", None)
+                                        dstate.pop("opening_trial", None)
                                         dstate["cover_observation"] = {}
                                         dstate["p2_start_cnt"] = 0
                                         dstate["p1_start_val"] = 0.0
@@ -7981,6 +7998,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         )
                                         # Fog-immune P2 unit view from P2's own `sc2_ws2` observation (`alliance == 1`),
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
+                                        # The dummy samples on its own connection. Wait only in
+                                        # experimental games for the same simulation tick.
+                                        if args.opening_trial:
+                                            deadline = time.monotonic() + 0.05
+                                            while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
+                                                await asyncio.sleep(0.001)
                                         p2_obs_fresh = (
                                             dstate["p2_own_units"] is not None
                                             and dstate["p2_own_units_loop"] >= dstate["phase_start_loop"]
@@ -8119,6 +8142,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         )
                                                     )
                                                     dstate["prev_unit_hp_map"][u_h.tag] = tgt_hp + float(u_h.shield)
+                                            if args.opening_trial and scen.scoring_mode == "combat" and not init_val_cmds:
+                                                trial = OpeningTrial(args.opening_trial, gl, args.step_size)
+                                                trial.setup(p1u, p2u, p2_sample_loop)
+                                                dstate["opening_trial"] = trial
                                             if scen.scoring_mode == "combat":
                                                 dstate["fight_snapshots"] = FightSnapshots(
                                                     gl, args.step_size, (exp_p1, exp_p2),
@@ -8529,6 +8556,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
                                     dstate["order_evidence"].observe(resp.observation.observation)
+                                    if "opening_trial" in dstate:
+                                        dstate["opening_trial"].observe(resp.observation.observation, COMBAT_IDS)
                                     dstate["last_obs_sent_ts"] = time.monotonic()
                                 if dstate["done"].is_set():
                                     break
@@ -8832,6 +8861,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real-SC2_x64 RequestDebug Micro Skirmish Arena 3.0")
     parser.add_argument("--in-container", action="store_true")
+    parser.add_argument("--opening-trial", choices=("attack", "retreat"),
+                        help="Compare one opening order in isolated seeded dummy duels only")
     parser.add_argument("--duel-seed", type=int, help="SC2 seed for isolated paired duels")
     parser.add_argument("--start-file", help="First player spawn per scenario for paired duels")
     parser.add_argument("--expected-start", type=float, nargs=2, help=argparse.SUPPRESS)
@@ -8874,6 +8905,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.duel_seed is not None and (args.mode != "duel" or not 0 < args.duel_seed < 2**32):
         parser.error("--duel-seed requires a duel and a positive uint32")
+    if args.opening_trial and (not args.duel_seed or args.opponent != "dummy" or not args.scenario_ids):
+        parser.error("Opening trials require selected seeded dummy duels")
     if (args.start_file or args.expected_start) and args.duel_seed is None:
         parser.error("Spawn matching requires --duel-seed")
     if args.in_container:

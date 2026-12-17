@@ -241,6 +241,8 @@ def run(
         ]
         if "duel_seed" in manifest:
             command.extend(["--duel-seed", str(manifest["duel_seed"])])
+        if "opening_trial" in manifest:
+            command.extend(["--opening-trial", manifest["opening_trial"]])
         if reference:
             raw = reference.read_bytes()
             starts = paired_starts(json.loads(raw), manifest)
