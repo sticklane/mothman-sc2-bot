@@ -199,6 +199,7 @@ def plan(repo, arena, changes, block, policy, incidents):
         "block": block,
         "changes": sorted(set(changes)),
         "reasons": picks,
+        "practice_rotation": True,
         "replay_evidence": evidence,
     }
     return {

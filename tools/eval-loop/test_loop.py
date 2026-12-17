@@ -8,6 +8,46 @@ from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
 class LoopTests(unittest.TestCase):
+    def test_old_target_gets_one_recheck_frozen_for_both_arms(self):
+        from unittest.mock import patch
+
+        import pair
+        from loop import digest
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "job"
+            for folder in [out, root / "runtime/play/decisions", root / "tools"]:
+                folder.mkdir(parents=True)
+            catalog = [{"id": k} for k in "abcde"]
+            pair.save(root / "tools/arena-scenarios.json", {"scenarios": catalog})
+            pins = {"catalog": digest(catalog), "replay_evidence": {"a": {}}}
+            pair.save(root / "details.json", pins)
+            ids = root / "drills.json"
+            pair.save(ids, {"scenario_ids": ["a"]})
+            (root / "ready").touch()
+            picks = {k: {"games": 3 if k != "e" else 2} for k in "abcde"}
+            pair.save(root / "runtime/play/decisions/practice.json", picks)
+            reports = {
+                "b": {"last": "03", "retest": True},
+                "c": {"last": "02", "retest": True},
+                "d": {"last": "01", "retest": False},
+            }
+            with (
+                patch("pair.HOME", root),
+                patch(
+                    "situation_exposure.drill_progress", return_value=reports
+                ) as progress,
+            ):
+                selected = pair.target_ids(root, root, out)
+                self.assertEqual(set(progress.call_args.args[2]), set("bcd"))
+                self.assertEqual(read(selected)["scenario_ids"], ["a", "c"])
+                self.assertEqual(read(ids)["scenario_ids"], ["a"])
+                self.assertEqual(pair.target_ids(root, root, out), selected)
+                pair.save(root / "details.json", dict(pins, practice_rotation=True))
+                self.assertEqual(pair.target_ids(root, root, root), ids)
+                progress.assert_called_once()
+
     def test_retest_oldest_issue_without_starving_rotation(self):
         item = {"games": 4, "match": "PvT", "threat": "Reaper"}
         items = {k: dict(item, parallel=["field"]) for k in "abcdef"}

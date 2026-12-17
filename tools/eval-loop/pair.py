@@ -562,6 +562,46 @@ def review_legacy_plan(lane, base, candidate, plan, out, *, batch=None):
     return derived
 
 
+def target_ids(plan, candidate, out):
+    """Supplement pre-rotation plans once per job, before either arm launches."""
+    original = plan / "drills.json"
+    frozen = out / "practice-ids.json"
+    if frozen.exists():
+        return frozen
+    if not (plan / "ready").is_file():
+        return original
+    details = read(plan / "details.json")
+    if details.get("practice_rotation") or not details.get("replay_evidence"):
+        return original
+    runtime = HOME / "runtime"
+    path = runtime / "play/decisions/practice.json"
+    if not path.is_file():
+        return original
+    from situation_exposure import drill_progress
+
+    rows = read(candidate / "tools/arena-scenarios.json")["scenarios"]
+    require(digest(rows) == details["catalog"], "target catalog changed")
+    ids = read(original)["scenario_ids"]
+    eligible = {
+        k: v for k, v in read(path).items() if k not in ids and v.get("games", 0) >= 3
+    }
+    progress = drill_progress(runtime, {r["id"]: r for r in rows}, eligible)
+    overdue = sorted((r["last"], k) for k, r in progress.items() if r["retest"])
+    if not overdue:
+        return original
+    _, key = overdue[0]
+    save(
+        frozen,
+        {
+            "scenario_ids": [*ids, key],
+            "replay_evidence": {
+                key: dict(eligible[key], practice_history=progress[key])
+            },
+        },
+    )
+    return frozen
+
+
 def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
@@ -581,7 +621,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     paired = False
     retest = None
     if drill:
-        args = ["--ids", plan / "drills.json"] if lane == "target" else ["--shard", n]
+        args = ["--ids", target_ids(plan, cand, out)] if lane == "target" else ["--shard", n]
         args += [
             "--plan",
             plan / "shards.json",
