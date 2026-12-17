@@ -137,6 +137,18 @@ def drill_changes(row):
             old, new = before["feint"].get(key), after["feint"].get(key)
             if all(type(v) in (int, float) and isfinite(v) for v in (old, new)) and f"{old:.1f}" != f"{new:.1f}":
                 changes.append(f"{title} {old:.1f} to {new:.1f} tiles")
+    if before.get("focus") and after.get("focus"):
+        check = after["focus_check"]
+        for key, title in (("first_target", "First observed target"),
+                           ("before_loss", "Weapon cooldown rises before first loss"),
+                           ("cooldown_rises", "Total weapon cooldown rises"),
+                           ("survivors", "Surviving " + check["shooter"] + " units"),
+                           ("guards_lost", "Enemy " + check["guard"] + " units lost")):
+            old, new = before["focus"][key], after["focus"][key]
+            if old != new:
+                changes.append(f"{title} {old if old is not None else 'unknown'} to {new if new is not None else 'unknown'}")
+        if before["focus"]["cleared"] != after["focus"]["cleared"]:
+            changes.append(check["target"] + (" cleared" if after["focus"]["cleared"] else " survived"))
     old, new = before.get("spell_verified"), after.get("spell_verified")
     if isinstance(old, bool) and isinstance(new, bool) and old != new:
         changes.append("Spell check now passes" if new else "Spell check now fails")

@@ -48,6 +48,8 @@ OPTIONAL_FIXTURE = (
     "turret_xy",
     "p2_feint_loops",
     "feint_setup",
+    "focus_check",
+    "focus_setup",
     "arena_cx",
     "arena_cy",
     "p2_bot",
@@ -78,6 +80,8 @@ METRICS = (
     "pass_net_econ_min",
     "workers_lost",
     "feint",
+    "focus",
+    "focus_check",
     "mining_uptime_pct",
     "mining_uptime_basis",
     "minerals_gathered",
@@ -174,6 +178,11 @@ def _verdict(report, row):
         or (win_type.endswith("_fail") and result != "loss")
     ):
         return "fault", "contradictory arena verdict"
+    if "focus_check" in row and (
+        row.get("focus_valid") is not True or not row.get("focus_setup")
+        or not row.get("focus_check") or not row.get("focus")
+    ):
+        return "excluded", "could not verify target visibility, starting ranges or final enemy roster"
     if row.get("turret_cover") and (
         row.get("turret_cover_valid") is not True or not row.get("turret_xy")
     ):
@@ -193,6 +202,15 @@ def _verdict(report, row):
             details += f", workers lost {row['workers_lost']}"
     elif isinstance(row.get("trade_ratio"), (int, float)):
         details += f", trade {row['trade_ratio']:g}x"
+    if "focus_check" in row:
+        check, stats = row["focus_check"], row["focus"]
+        details += f", first observed target {stats['first_target'] or 'unknown'}"
+        details += f", {stats['survivors']} surviving {check['shooter']} units"
+        details += f", {stats['cooldown_rises']} weapon cooldown rises"
+        if stats["first_loss_loop"] is not None:
+            details += f" ({stats['before_loss']} before first loss at loop {stats['first_loss_loop']})"
+        details += f", {stats['guards_lost']} {check['guard']} units lost"
+        details += f", {check['target']} {'cleared' if stats['cleared'] else 'alive'}"
     if "p2_feint_loops" in row:
         stats = row["feint"]
 

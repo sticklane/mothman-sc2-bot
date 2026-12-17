@@ -55,6 +55,27 @@ class TacticsTests(unittest.TestCase):
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
 
+    def test_focus_requires_matching_positions_and_reports_changes_on_losses(self):
+        stats = dict(survivors=0, before_loss=1, cooldown_rises=3, first_target="widow-mine",
+                     first_loss_loop=40, guards_lost=0, cleared=False)
+        row = scenario(scoring_mode="combat", focus_check={"shooter": "queen", "guard": "marine",
+                       "target": "widow-mine"}, focus_setup={"ours": [[126, 1, 2]]},
+                       focus_valid=True, focus=stats, win_type="ko")
+        better = dict(row, focus=dict(stats, before_loss=4, first_target="marine", cleared=True))
+        [tie] = self.pair(report(better), report(row))
+        self.assertEqual(tie["delta"], 0)
+        self.assertIn("first observed target marine", tie["diagnostic"])
+        from result_pages import drill_details
+
+        page = drill_details([tie]).split('<h2 id="all-drills">')[0]
+        self.assertIn("Weapon cooldown rises before first loss 1 to 4", page)
+        self.assertIn("First observed target widow-mine to marine", page)
+        self.assertIn("widow-mine cleared", page)
+        for changed in (dict(focus_valid=False), dict(focus_setup={"ours": [[126, 1, 3]]}),
+                        dict(focus=None), dict(focus_check=None)):
+            [bad] = self.pair(report(dict(better, **changed)), report(row))
+            self.assertIsNone(bad["delta"])
+
     def test_feint_checks_spawn_but_keeps_different_pursuit_and_outcomes(self):
         stats = dict(withdraw_orders=8, ling_start=17, ling_peak=21, ling_return=4, zealot_peak=12)
         row = scenario(p2_feint_loops=48, feint_setup={"cannon": [6, 0]}, feint_valid=True, feint=stats)

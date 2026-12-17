@@ -378,6 +378,64 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertFalse(accepts(*analyzer.snap_buildable_footprint(145, 34, accepts=accepts, max_rad=1)))
         self.assertEqual(arena.observed_turret_cover(specs[0], [], [], []), {})
 
+    def test_focus_uses_observed_geometry_and_tracks_tags_across_burrow(self):
+        a = self.arena
+        specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
+        far, close = [s for s in specs if s.focus_check]
+        self.assertEqual(far.p1_units, close.p1_units)
+        self.assertEqual(far.p2_units[:-1], close.p2_units[:-1])
+        self.assertEqual(a.validate_scenarios([far, close]), [])
+        self.assertTrue(all(a._needs_isolated_batch(s) for s in (far, close)))
+
+        def spawn(entries, offset):
+            units = []
+            for name, count, x, y in entries:
+                for _ in range(count):
+                    u = _mk_proto_unit(a.UNIT_IDS[name], x, y)
+                    u.tag = offset + len(units)
+                    u.radius = 0.5
+                    u.health = 100
+                    u.shield = 0
+                    units.append(u)
+            return units
+
+        ours = spawn(far.p1_units, 10)
+        theirs = spawn(far.p2_units, 20)
+        visible = {u.tag for u in theirs}
+        def start(spec, enemies=theirs, tags=visible):
+            return a.FocusEvidence(spec, ours, enemies, tags)
+
+        self.assertTrue(start(close, spawn(close.p2_units, 20)).valid)
+        self.assertFalse(start(close).valid)
+        self.assertFalse(start(far, theirs[:-1]).valid)
+        self.assertFalse(start(far, tags=visible - {theirs[-1].tag}).valid)
+        ev = start(far)
+        self.assertTrue(ev.valid)
+        ev.observe(0, ours)
+        ours[0].orders = [types.SimpleNamespace(ability_id=23, target_unit_tag=20)]
+        ours[0].weapon_cooldown = 12
+        ev.observe(4, ours)
+        ev.observe(4, ours)
+        theirs[-1].unit_type = a.UNIT_IDS["widow-mine-burrowed"]
+        ours[1].weapon_cooldown = 8
+        ev.observe(8, ours[1:])
+        row = ev.report(theirs[1:])
+        stats = row["focus"]
+        self.assertEqual(stats["first_target"], "marine")
+        self.assertEqual(stats["first_loss_loop"], 8)
+        self.assertEqual(stats["before_loss"], 1)
+        self.assertEqual(stats["cooldown_rises"], 2)
+        self.assertEqual(stats["survivors"], 2)
+        self.assertEqual(stats["guards_lost"], 1)
+        self.assertFalse(stats["cleared"])
+        self.assertTrue(ev.report(theirs[:-1])["focus"]["cleared"])
+        ev.observe(12, ours[1:], [theirs[-1].tag])
+        self.assertTrue(ev.report(theirs)["focus"]["cleared"])
+        self.assertFalse(ev.report(None)["focus_valid"])
+        self.assertEqual(a.format_stream_jsonl_record(row)["focus"], stats)
+        far.focus_check["target_reach"] = 4
+        self.assertTrue(a.validate_scenarios([far]))
+
     def test_feint_measures_withdrawal_then_releases_units_to_attack_probes(self):
         a = self.arena
         specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
@@ -444,7 +502,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 311)
+        self.assertEqual(len(specs), 313)
         near = next(s for s in specs if s.id == "sc2-def-rd32-tvt-banshee-mineral-cover")
         far = next(s for s in specs if s.id == "sc2-def-rd33-tvt-banshee-distant-cover")
         self.assertEqual(near.p2_units, far.p2_units)

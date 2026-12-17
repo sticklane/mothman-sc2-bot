@@ -1505,6 +1505,7 @@ class SkirmishSpec:
     non_combat_params: dict[str, Any] = field(default_factory=dict)  # rubric thresholds / wave timings / goal offsets
     allow_macro: bool = False            # True ONLY for explicit building/walling/lifecycle scenarios (omits --no-macro)
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
+    focus_check: dict[str, Any] | None = None
     p2_feint_loops: int | None = None  # zero runs the direct attack control
 
 
@@ -1571,6 +1572,94 @@ def build_site_from_mineral_positions(
 # Banshee directly over it would be in range of the Missile Turret.
 TURRET_BANSHEE_REACH = 7.0 + 1.0 + 0.75
 CANNON_LING_REACH = 7.0 + 1.0 + 0.375
+
+
+def valid_focus_check(scen):
+    check = scen.focus_check
+    if not isinstance(check, dict) or scen.scoring_mode != "combat":
+        return False
+    ours = Counter(name for name, n, *_ in scen.p1_units for _ in range(n))
+    theirs = Counter(name for name, n, *_ in scen.p2_units for _ in range(n))
+    if not all(isinstance(check.get(k), str) for k in ("shooter", "guard", "target")):
+        return False
+    shooter, guard, target = (check[k] for k in ("shooter", "guard", "target"))
+    return (
+        ours[shooter] > 0 and UNIT_IDS[shooter] in POS_WEAPON_RANGES
+        and guard != target and theirs[guard] > 0 and theirs[target] == 1
+        and all(type(check.get(k)) is int and 0 <= check[k] <= ours[shooter]
+                for k in ("guard_reach", "target_reach"))
+    )
+
+
+class FocusEvidence:
+    """Measure targeting and weapon activity independently of the combat verdict."""
+
+    def __init__(self, scen, ours, theirs, visible):
+        self.check = check = scen.focus_check
+        shooters = [u for u in ours if u.unit_type == UNIT_IDS[check["shooter"]]]
+        self.shooters = {u.tag for u in shooters}
+        self.guards = {u.tag for u in theirs if u.unit_type == UNIT_IDS[check["guard"]]}
+        self.targets = {u.tag for u in theirs if u.unit_type == UNIT_IDS[check["target"]]}
+
+        def positions(units):
+            return sorted((u.unit_type, u.pos.x, u.pos.y, u.health, u.shield, u.weapon_cooldown)
+                          for u in units)
+
+        def reach(tags):
+            return sum(any(
+                e.tag in tags and math.hypot(u.pos.x - e.pos.x, u.pos.y - e.pos.y)
+                <= POS_WEAPON_RANGES[u.unit_type] + u.radius + e.radius
+                for e in theirs
+            ) for u in shooters)
+
+        self.setup = {"ours": positions(ours), "theirs": positions(theirs),
+                      "guard_reach": reach(self.guards), "target_reach": reach(self.targets)}
+        self.valid = (
+            (self.targets | self.guards) <= visible
+            and all(Counter(u.unit_type for u in units) ==
+                    Counter(UNIT_IDS[name] for name, n, *_ in entries for _ in range(n))
+                    for units, entries in ((ours, scen.p1_units), (theirs, scen.p2_units)))
+            and all(self.setup[k] == check[k] for k in ("guard_reach", "target_reach"))
+        )
+        self.last = -1
+        self.dead = set()
+        self.previous = {}
+        self.stats = dict(first_target=None, first_loss_loop=None, survivors=len(shooters),
+                          cooldown_rises=0, before_loss=0)
+
+    def observe(self, elapsed, ours, deaths=()):
+        if elapsed <= self.last:
+            return
+        self.last = elapsed
+        self.dead.update(deaths)
+        stats = self.stats
+        live = [u for u in ours if u.tag in self.shooters]
+        stats["survivors"] = len(live)
+        if len(live) < len(self.shooters) and stats["first_loss_loop"] is None:
+            stats["first_loss_loop"] = elapsed
+        # Exclude the loss frame itself. Within-step event order is unknown.
+        rises = sum(u.weapon_cooldown > self.previous.get(u.tag, u.weapon_cooldown) for u in live)
+        self.previous = {u.tag: u.weapon_cooldown for u in live}
+        stats["cooldown_rises"] += rises
+        if stats["first_loss_loop"] is None:
+            stats["before_loss"] += rises
+        if stats["first_target"] is None:
+            tags = {u.orders[0].target_unit_tag for u in live
+                    if u.orders and u.orders[0].ability_id in (23, 3674)}
+            names = [self.check[k] for k, group in (("guard", self.guards), ("target", self.targets))
+                     if tags & group]
+            if names:
+                stats["first_target"] = " + ".join(names)
+
+    def report(self, enemy_roster):
+        # Only the opponent's own roster distinguishes burrowing from death.
+        alive = {u.tag for u in enemy_roster or ()} - self.dead
+        return {
+            "focus_check": self.check, "focus_setup": self.setup,
+            "focus_valid": self.valid and self.last > 0 and enemy_roster is not None,
+            "focus": dict(self.stats, guards_lost=len(self.guards - alive),
+                          cleared=self.targets.isdisjoint(alive)) if enemy_roster is not None else None,
+        }
 
 
 def start_feint(scen, site, ours, theirs, upgraded, dummy):
@@ -2136,6 +2225,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_pre_burrowed=p1_pre_b,
             p2_pre_burrowed=p2_pre_b,
             turret_cover=str(sc.get("turret_cover", "")),
+            focus_check=sc.get("focus_check"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
@@ -2200,6 +2290,8 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             or len(s.p2_units) != 1 or s.p2_units[0][0] != "banshee"
         ):
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
+        if s.focus_check is not None and not valid_focus_check(s):
+            errs.append(f"{s.id}: focus_check needs a ranged shooter, guards, one target and valid reach counts")
         if s.p2_feint_loops is not None and (
             not 0 <= s.p2_feint_loops < s.max_loops
             or not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
@@ -2609,6 +2701,9 @@ def format_stream_jsonl_record(
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):
             payload[key] = rec.get(key)
+    if "focus_check" in rec:
+        for key in ("focus_check", "focus_setup", "focus_valid", "focus"):
+            payload[key] = rec.get(key)
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
             payload[key] = rec.get(key)
@@ -2674,6 +2769,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_vespene > 0
         or s.p1_starter_buildings
         or s.p2_worker_micro != "brawl"
+        or s.focus_check is not None
         or s.p2_feint_loops is not None
     )
 
@@ -6221,6 +6317,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             f"[combat {dstate['p2_combat_alive_cnt']}]; "
                             f"ATK={dstate['attack_cmds']}, MOV={dstate['move_cmds']}, Spells={dstate['spell_cmds']}{spell_ctx}{pos_ctx}{econ_ctx}{p2_ctx_extra})."
                         )
+                        focus = {}
+                        if scen.focus_check is not None:
+                            evidence = dstate.get("focus")
+                            focus = {"focus_check": scen.focus_check, "focus_valid": False}
+                            if evidence:
+                                roster_age = dstate["fight_start_loop"] + evidence.last - dstate["p2_own_units_loop"]
+                                focus = evidence.report(dstate["p2_own_units"] if abs(roster_age) <= args.step_size else None)
                         rec: dict[str, Any] = {
                             "id": scen.id,
                             "tier": scen.tier,
@@ -6258,6 +6361,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_start_types": dstate["p1_start_types"],
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
+                            **focus,
                             **({"p2_feint_loops": scen.p2_feint_loops, **dstate.get("feint_state", {})}
                                if scen.p2_feint_loops is not None else {}),
                             "p2_start_types": dstate["p2_start_types"],
@@ -7549,6 +7653,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["ability_accepted"] = {}
                                         dstate["ability_rejected"] = {}
                                         dstate["ability_reject_codes"] = {}
+                                        dstate["focus"] = None
                                         dstate["order_evidence"] = OrderEvidence()
                                         dstate["p2_attack_cmds"] = 0
                                         dstate["p2_move_cmds"] = 0
@@ -7696,6 +7801,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["cover_observation"] = observed_turret_cover(
                                                 scen, p1u, p2u, dstate["p1_main_mineral_positions"]
                                             )
+                                            if scen.focus_check is not None:
+                                                visible = {u.tag for u in obs.raw_data.units
+                                                           if u.alliance == 4 and u.display_type == 1}
+                                                dstate["focus"] = FocusEvidence(scen, p1u, p2u, visible)
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
@@ -8075,6 +8184,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["prev_unit_hp_map"] = cur_hp
 
                                             fight_elapsed = gl - dstate["fight_start_loop"]
+                                            if scen.focus_check is not None:
+                                                dstate["focus"].observe(fight_elapsed, p1u, obs.raw_data.event.dead_units)
                                             if scen.p2_feint_loops is not None and fight_elapsed <= (scen.p2_feint_loops or 48):
                                                 sample_feint_defenders(dstate["feint_state"], p1u)
                                             no_dmg_elapsed = gl - dstate["last_combat_event_loop"]
