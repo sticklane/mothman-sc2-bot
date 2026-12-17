@@ -157,14 +157,27 @@
                          (not (unrevealed? a ax ay (lambda (_x _y) #f)))
                          (<= (+ (sqr (- ax tx)) (sqr (- ay ty)))
                              (sqr (+ range (unit-collision-radius s) (unit-collision-radius sym)))))))
+                (define (try-pair ahead across)
+                  ;; Test both sides so the nearer safe one wins.
+                  (define left? (try-stop ahead across))
+                  (define right? (try-stop ahead (- across)))
+                  (or left? right?))
+                (define (try-outer-arc)
+                  ;; A hall can block the center while a diagonal cuts across
+                  ;; live fire. Keep the whole worker within the tower's reach.
+                  (define outer (- (+ range (unit-collision-radius s))
+                                   (unit-collision-radius 'drone)))
+                  (or (try-stop outer)
+                      (for/or ([angle (in-list (list (/ pi 16.0) (/ pi 8.0)))])
+                        (try-pair (* outer (cos angle)) (* outer (sin angle))))))
                 (unless (try-stop near)
                   (when (and (or (<= forward 0.0) (> (abs lateral) forward))
                              (<= deep range)
                              (all-in-range?))
-                    (unless (try-stop deep)
-                      ;; The TownHall often blocks the straight exit. Try
-                      ;; both diagonals at the same distance from the tower.
-                      (define leg (/ deep (sqrt 2.0))) ; physics: diagonal projection
-                      (try-stop leg leg)
-                      (try-stop leg (- leg)))))))))
+                    (define leg (/ deep (sqrt 2.0))) ; physics: diagonal projection
+                    (define half-angle (/ pi 8.0)) ; physics: bisect the diagonal
+                    (or (try-stop deep)
+                        (try-pair leg leg)
+                        (try-pair (* range (cos half-angle)) (* range (sin half-angle)))
+                        (try-outer-arc))))))))
          best)))

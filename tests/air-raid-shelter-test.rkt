@@ -116,7 +116,7 @@
 ;; The mineral line runs across the turret's firing arc. The nearer stop
 ;; leaves workers in range. The Command Center occupies the straight exit.
 (define (side-raid race worker hall tower #:progress [progress 1.0] #:angle [angle 1.0]
-                   #:hidden? [hidden? #f])
+                   #:hidden? [hidden? #f] #:advance [advance 0.0] #:crossing? [crossing? #f])
   (define rt (make-live-bot-runtime #:race race))
   (define (mx x) (+ 140.0 (* angle (- x 140.0))))
   (define (record id sym x y hp)
@@ -129,11 +129,11 @@
     (for/list ([pt '((142 28) (141 28) (143 27) (143 28) (144 28) (144 28) (147 29) (146 29)
                      (148 30) (147 30) (147 32) (147 31) (149 34) (148 32) (147 33) (147 33))]
                [i (in-naturals)])
-      (hash-set* (record (+ 100 i) worker (+ 0.5 (car pt)) (+ 0.5 (cadr pt)) 45)
+      (hash-set* (record (+ 100 i) worker (+ 0.5 (car pt)) (+ (if crossing? 0.0 0.5) (cadr pt)) 45)
                  'order-ability-id 3666 'order-target-tag (+ 8000 (quotient i 2)))))
   (define enemies
     (for/list ([y '(22.30 23.74)] [id '(501 502)])
-      (hash-set* (record id 'banshee 139.2 y 140) 'flying? #t 'cloak (if hidden? 1 2))))
+      (hash-set* (record id 'banshee (if crossing? 140.2 139.2) (+ y advance) 140) 'flying? #t 'cloak (if hidden? 1 2))))
   (define buildings
     (list (record 1 hall 142.5 33.5 1500) (record 2 hall 144.5 58.5 1500)
           (hash-set (record 3 tower 140.0 29.0 200) 'build-progress progress)))
@@ -155,6 +155,18 @@
                           (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))))
     (cons (mx (fairplay-unit-cmd-target-x cmd)) (fairplay-unit-cmd-target-y cmd))))
 
+(test-case "Closing aircraft leave a narrow safe angle between the hall and the firing arc"
+  (for ([angle '(1.0 -1.0)])
+    (define dst (side-raid 'Terran 'scv 'command-center 'missile-turret
+                           #:angle angle #:advance 2.26))
+    (define (distance x y)
+      (sqrt (+ (expt (- (car dst) x) 2) (expt (- (cdr dst) y) 2))))
+    (check-true (<= (distance 140.0 29.0) 7.01) (format "destination ~a" dst))
+    (check-true (> (distance 139.2 26.0) 7.125))
+    (check-true (> (max (abs (- (car dst) 142.5)) (abs (- (cdr dst) 33.5))) 2.875))
+    (check-true (> (cdr (side-raid 'Terran 'scv 'command-center 'missile-turret
+                                    #:angle angle #:advance 2.26 #:hidden? #t)) 50.0))))
+
 (for ([race '(Zerg Terran Protoss)] [worker '(drone scv probe)]
       [hall '(hatchery command-center nexus)] [tower '(spore-crawler missile-turret photon-cannon)])
   (for ([angle '(1.0 -1.0)])
@@ -167,4 +179,20 @@
       (check-true (> (distance 139.2 23.74) 7.125))
       (check-true (> (max (abs (- x 142.5)) (abs (- y 33.5))) 2.875))
       (check-true (> (cdr (side-raid race worker hall tower #:angle angle #:progress 0.8)) 50.0))
-      (check-true (> (cdr (side-raid race worker hall tower #:angle angle #:hidden? #t)) 50.0)))))
+      (check-true (> (cdr (side-raid race worker hall tower #:angle angle #:hidden? #t)) 50.0))))
+
+  (for ([angle '(1.0 -1.0)])
+    (test-case (format "~a miners still take cover when both Banshees advance, orientation ~a" race angle)
+      (define (target #:hidden? [hidden? #f] #:progress [progress 1.0])
+        (side-raid race worker hall tower #:angle angle #:advance 1.0 #:crossing? #t
+                   #:hidden? hidden? #:progress progress))
+      (define dst (target))
+      (define x (car dst))
+      (define y (cdr dst))
+      (define (distance a b) (sqrt (+ (expt (- x a) 2) (expt (- y b) 2))))
+      ;; Keep the worker inside the tower's reach and clear of both aircraft and the hall.
+      (check-true (<= (distance 140.0 29.0) (+ 7.625 1e-8)))
+      (check-true (> (distance 140.2 24.74) 7.125))
+      (check-true (> (max (abs (- x 142.5)) (abs (- y 33.5))) 2.875))
+      (check-true (> (cdr (target #:progress 0.8)) 50.0))
+      (check-true (> (cdr (target #:hidden? #t)) 50.0)))))
