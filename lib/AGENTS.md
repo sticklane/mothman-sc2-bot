@@ -15,6 +15,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - **Zero hardcoded APM thresholds or tier ceilings** (`HARDCODED_APM_TIERS=0`). Action prioritization must use continuous value-per-event-cost scheduling and live EMA reserve, never fixed tier percentages or static token floors.
   - Keep wire-governor and translation hot paths `O(K log K)` or better (never `O(K^2)` selection loops over per-frame candidate lists).
   - Never place macro, build-order, or opponent/map-specific strategy logic in Layer 0.
+  - Each funded train consumes one raw command per production slot, including one per Larva. Price each command before admission, including a Reactor follow-up. Test the wire output with limited events and a partly bound group. Offline action summaries can expand one selection into several rows.
   - Test local orders and both clicks of a remote transfer under sustained camera contention. Only a continuous request for the same idle worker and destination can earn a delayed visit. Restart the wait after selection and preserve fixation, dwell, emergency priorities and the budget for a return jump.
 
 ### Layer 1: Unified Frame Perception Layer
@@ -44,6 +45,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - **One response per situation.** When several controllers act on the same evidence, define one Layer 2 decision over the shared frame and OWM. Keep predicted threats distinct from observed units. Test both the trigger and the release of the response through the complete macro step.
   - Keep a pending gather target stable while the worker waits for camera access and the patch remains safe and competitive. Revalidate the route, vacancy and target each step. Only an admitted command starts the cooldown or changes a mining assignment. Test fluctuating patch occupancy and a lost target.
+  - Resolve training by physical slot across all orders in a frame. Respect observed occupancy, add-on readiness and exclusive building claims. Test full, partial and idle Reactors, a shared producer across requests, a stale observation and a budget that buys one unit.
   - Apply the same worker policy before and after combat purchases. Recheck remaining funds, queue availability and existing commitments in the ledger at each pass. Test repeated calls and the producer slots needed for morphs.
   - An idle heavy production queue can claim the next minerals only when the active composition has a unit with ready prerequisites, gas, supply and a usable slot. Test low gas with the same queue open and busy. Preserve the ability to save minerals when gas is ready.
   - When a unit can train on several producer types, apply the same affordability and priority checks on each pass. Test that opening another queue cannot reduce the filled deficit when the budget, reservations and competing orders stay the same.

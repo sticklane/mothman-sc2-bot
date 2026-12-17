@@ -479,6 +479,7 @@
 ;; Translates a `macro-order` (`lib/macro/macro-types.rkt`) plus resolved producer/builder
 ;; unit tags and optional placement/target coordinates into normalized `intent-cmd` structs.
 (define (macro-order->intent-cmds ord resolved-tags
+                                  #:second-slot? [second-slot? #f]
                                   #:target-xy [target-xy #f]
                                   #:target-unit-tag [target-unit-tag 0]
                                   #:warp-points [warp-points '()])
@@ -649,7 +650,9 @@
                     ;; Archon morph: 2 Templars per requested Archon
                     (take clean-tags (min (length clean-tags) (* 2 cap-n)))
                     (take clean-tags (min (length clean-tags) cap-n))))
-              (list (make-intent-cmd #:source 'macro-train
+              (define train? (eq? kind 'train-batch))
+              (list (make-intent-cmd #:source (if train? 'train-batch 'macro-train)
+                                     #:queue? (and train? second-slot?)
                                      #:priority prio
                                      #:squad-or-group-id 'cg-macro-prod
                                      #:unit-tags use-tags

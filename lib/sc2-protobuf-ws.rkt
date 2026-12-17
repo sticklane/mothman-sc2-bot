@@ -21524,12 +21524,10 @@
 ;; =============================================================================
 
 (define SC2-FASTER-LOOPS-PER-MINUTE 1344.0)
-;; Loop 73 Lane C: Include 11 Zerg Larva train IDs (`1342..1356`) so identical-ability 1-Larva
-;; train commands coalesce into one multi-Larva packet (`ev-cost = 2` vs `2K`), while keeping
-;; Terran Reactor building queues (`560..626`) strictly uncoalesced!
+;; A train command starts one job, even on a group of Larvae. Keep
+;; individual requests separate through event pricing and serialization.
 (define SC2-WIRE-COALESCABLE-ABILITIES
   (seteqv 16 17 18 23 42 76 171 316 380 388 390 403 405 556 558 1036 1042
-          1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356
           1442 1526 1692 1725 1727 1729 1731 1882 2095 2097 2108 2110 2244 2328 2338 2346 2375 2387 2393 2706
           3661 3662 3665 3666 3667 3674 3675 3680 3681 3685 3687 4109))
 
