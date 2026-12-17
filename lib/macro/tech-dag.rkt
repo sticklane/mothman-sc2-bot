@@ -70,6 +70,7 @@
          protoss-reaper-rush-expand-blocked?
          protoss-reaper-rush-suppressed-sym?
          enemy-active-drop-or-air-harass-threat?
+         staffed-mineral-line-count
          compute-per-base-anti-harass-static-target
          ZVT-MULTI-RAX-BIO-MIN-RAX
          ZVT-BIO-HEAVY-MIN-SUP
@@ -756,6 +757,14 @@
       (>= battlecruisers 1) ; physics: >= 1 enemy Battlecruiser threatens mineral lines via Tactical Jump
       (> cloak-or-air-tech-bldgs 0) ; physics: scouted StarportTechLab/DarkShrine/Spire/FusionCore/GhostAcademy
       (and cloaked-or-burrowed-vis? #t)))
+
+;; Scale precautionary coverage by the number of mineral lines the current
+;; workforce can staff. With no harvest report, retain coverage at ready bases.
+(define (staffed-mineral-line-count ready-bases mineral-harvesters)
+  (if (positive? mineral-harvesters)
+      (min ready-bases
+           (inexact->exact (ceiling (/ mineral-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE))))
+      ready-bases))
 
 ;; Scales 1 mineral-line detector/AA static defense per active base based strictly on active
 ;; base count and mineral income headroom (zero hardcoded arbitrary base count caps).

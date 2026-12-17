@@ -98,3 +98,9 @@
     (check-true (andmap (lambda (c) (= 1 (length (ws:sc2-raw-unit-command-unit-tags c)))) cmds))
     (check-equal? (length (remove-duplicates (append-map ws:sc2-raw-unit-command-unit-tags cmds))) cap)))
 
+
+(test-case "Limited events preserve producer preference through raw train commands"
+  (for* ([sym '(drone marine)] [cap '(1 2 3)])
+    (define r (dispatch sym (if (eq? sym 'drone) 'larva 'barracks) '(31 31 12 11) cap))
+    (define raws (filter ws:sc2-raw-unit-command? (ws:fairplay-step-result->sc2-raw-actions r)))
+    (check-equal? (map ws:sc2-raw-unit-command-unit-tags raws) (take '((31) (12) (11)) cap))))

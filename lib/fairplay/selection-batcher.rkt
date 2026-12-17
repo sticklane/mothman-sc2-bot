@@ -1121,7 +1121,12 @@
                                           (hash-ref claimed-queued-pt-by-tag t '()))))
               (hash-update! claimed-queued-pt-by-tag t (lambda (ps) (cons (cons itx ity) ps)) '())
               t))
-          (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
+          ;; Training is an ordered list of paid slots. If only a prefix
+          ;; fits, preserve the producer priority chosen by the planner.
+          ;; The claim set below deduplicates each train slot as we go.
+          (for/list ([t (in-list (if train? (intent-cmd-unit-tags it)
+                                     (canonical-sorted-tags (intent-cmd-unit-tags it))))]
+                     #:when (exact-positive-integer? t)
                      #:when (or (not train?) (not (set-member? claimed-tags t))
                                 (set-member? train-tags t) (set-member? second-train-tags t))
                      #:when (if post-build-queued-gather?

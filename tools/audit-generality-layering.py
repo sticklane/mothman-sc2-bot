@@ -204,6 +204,11 @@ RATCHET_RULES: Tuple[Tuple[str, re.Pattern[str], Tuple[str, ...]], ...] = (
         (),
     ),
     (
+        "gas-target-override",
+        re.compile(r"#:desired-gas-workers(?![\w-])|#:gas-starvation-boost\?"),
+        ("lib/plan/worker-saturation-policy.rkt", "lib/sc2-protobuf-ws.rkt"),
+    ),
+    (
         "duplicate-gas-valve",
         re.compile(
             r"\b(?:wd-gas-mode|terran-midgame-gas-pull-due\?|gas-pull-to-zero-now\?|"

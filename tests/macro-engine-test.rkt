@@ -1562,6 +1562,81 @@
                    #t)
               "econ-18b: Saturation policy assigns Drones onto live Extractors from 0G state"))
 
+;; The opening pulls two gas workers after speed, often one trip at a time.
+(for ([enemy '(Protoss Terran)])
+  (define engine (make-macro-engine-state))
+  (define sat (make-worker-sat-state))
+  (define (orders sec supply workers gas-workers available expected #:speed? [speed? #t]
+                  #:bank [bank 65] #:admit? [admit? #t])
+    (define frame (SC2-SECONDS->FRAMES sec))
+    (define out
+      (step-macro-engine!
+       engine
+       (mk-step-input #:race 'Zerg #:enemy-race enemy #:frame frame
+                      #:supply-used supply #:supply-cap 44 #:minerals bank #:gas 72
+                      #:mineral-harvesters (- workers gas-workers) #:gas-harvesters gas-workers
+                      #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+                      #:pending-upgrades (if speed? '(metabolic-boost) '())
+                      #:units (hasheq 'drone workers 'overlord 4 'zergling 4 'queen 2))))
+    (check-equal? (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out))
+                  expected (format "Opening against ~a at ~as" enemy sec))
+    (define ds
+      (evaluate-worker-saturation-policy!
+       sat #:macro-output out #:closed-loop? #t
+       #:loop frame #:race 'Zerg #:minerals bank #:gas 72
+       #:workers (for/list ([i (in-range workers)])
+                   (define on-gas? (< i gas-workers))
+                   (define returning? (and on-gas? (>= i available)))
+                   (sat-worker-info (+ 100 i) 'drone (if on-gas? 34.0 26.0) 32.0
+                                    (if returning? 1184 1183)
+                                    (cond [returning? 201] [on-gas? 301] [else 901])
+                                    #f returning? #f #f))
+       #:bases (list (sat-base-info 201 'hatchery 32.0 32.0 #t #f 12 16 #f '(901 902)))
+       #:gas-buildings (list (sat-gas-info 301 'extractor 37.0 32.0 #t 1800 gas-workers 3 201 #f))
+       #:minerals-fields (list (sat-mineral-info 901 26.0 32.0 1200 201 #t)
+                               (sat-mineral-info 902 26.0 33.0 1200 201 #t))))
+    (commit-worker-saturation-directives! sat (and admit? 'all))
+    (for/sum ([d (in-list ds)] #:when (eq? (sat-directive-kind d) 'harvest-gather))
+      (* (if (= (sat-directive-target-tag d) 301) -1 1) (length (sat-directive-unit-tags d)))))
+  (check-equal? (orders 130 26 19 3 3 3 #:speed? #f) 0)
+  (check-equal? (orders 150 27 21 3 1 1 #:admit? #f) 1 "One Drone between trips")
+  (check-equal? (orders 151 27 21 3 1 1) 1 "A withheld order costs no cooldown")
+  (check-equal? (orders 158 28 22 2 1 1) 1 "Complete the second transfer")
+  (check-equal? (orders 185 32 25 1 1 1 #:bank 1000) 0 "A low gas bank cannot undo the pull")
+  (check-equal? (orders 193 34 26 0 0 1) -1 "Restore only the missing miner")
+  (check-equal? (orders 198 36 27 1 1 3) -2 "Resume staffing when the build requests gas"))
+
+(let ()
+  ;; Three empty sites and one vacancy share the same plan. A stuck
+  ;; site can refresh its own jobs without claiming more mineral workers.
+  (define (rescue assigned target)
+    (define state (make-worker-sat-state))
+    (define (step frame)
+      (define orders
+        (evaluate-worker-saturation-policy!
+         state #:desired-gas-workers target #:closed-loop? #t
+         #:loop frame #:race 'Zerg #:minerals 1000 #:gas 0
+         #:workers (for/list ([i (in-range 16)])
+                     (sat-worker-info (+ 100 i) 'drone 26.0 32.0 1183
+                                      (if (< i assigned) 301 901) #f #f #f #f))
+         #:bases (list (sat-base-info 201 'hatchery 32.0 32.0 #t #f 12 16 #f '(901)))
+         #:gas-buildings (for/list ([tag '(301 302 303)])
+                           (sat-gas-info tag 'extractor 37.0 32.0 #t 1800
+                                         (if (= tag 301) assigned 0) 3 201 #f))
+         #:minerals-fields (list (sat-mineral-info 901 26.0 32.0 1200 201 #t))))
+      (commit-worker-saturation-directives! state #f)
+      (append* (for/list ([d (in-list orders)]
+                          #:when (and (eq? (sat-directive-kind d) 'harvest-gather)
+                                      (memv (sat-directive-target-tag d) '(301 302 303))))
+                 (sat-directive-unit-tags d))))
+    (step 3100)
+    (step 3120)
+    (step 3500)
+    (step 3680))
+  (check-equal? (rescue 0 0) '())
+  (check-equal? (length (rescue 0 1)) 1)
+  (check-equal? (sort (rescue 3 3) <) '(100 101 102)))
+
 ;; 19. econ-19: Post-gas-pull resaturation restores G* cleanly (`w18-tac-1`)
 (let ()
   (define inp

@@ -40,6 +40,13 @@
          racket/list
          racket/math
          racket/set
+         (only-in "../macro/macro-types.rkt"
+                  macro-step-output-flow-report macro-step-output-bo-front
+                  flow-stoichiometry-report-mineral-demand-rate
+                  flow-stoichiometry-report-gas-demand-rate
+                  flow-stoichiometry-report-target-gas-workers)
+         (only-in "../../builds/schema.rkt"
+                  bo-front-result? bo-front-result-active-gas-pull-count)
          (only-in "../sc2-game-constants.rkt"
                   SC2-SECONDS->FRAMES sc2-min-cost sc2-supply-cost sc2-unit-total-cost-pair
                   SC2-IDEAL-WORKERS-PER-MINERAL-LINE
@@ -717,12 +724,22 @@
          #:heavy-worker-rush-active? [heavy-rush? #f]
          #:gas-starvation-boost? [gas-starvation-boost? #f]
          #:apm-pressure-backoff? [apm-pressure-backoff? #f]
-         #:mineral-demand-rate [mineral-demand-rate #f]
-         #:gas-demand-rate [gas-demand-rate #f]
-         #:desired-gas-workers [desired-gas-workers #f]
+         #:macro-output [output #f]
+         #:mineral-demand-rate [fallback-m-rate #f]
+         #:gas-demand-rate [fallback-g-rate #f]
+         #:desired-gas-workers [fallback-target #f]
          #:closed-loop? [closed-loop? #f]
          #:th-rally-targets [th-rally-targets #f]
          #:enemy-base-coords [enemy-base-coords '()])
+  ;; Keep demand and the build instruction on the same macro step.
+  ;; Standalone callers without a plan can supply their own estimates.
+  (define flow (and output (macro-step-output-flow-report output)))
+  (define front (and output (macro-step-output-bo-front output)))
+  (define mineral-demand-rate (if flow (flow-stoichiometry-report-mineral-demand-rate flow) fallback-m-rate))
+  (define gas-demand-rate (if flow (flow-stoichiometry-report-gas-demand-rate flow) fallback-g-rate))
+  (define desired-gas-workers (if flow (flow-stoichiometry-report-target-gas-workers flow) fallback-target))
+  (define gas-pull-active?
+    (and flow (bo-front-result? front) (positive? (bo-front-result-active-gas-pull-count front))))
   (define cur-loop (safe-int cur-loop-raw 0)) ; physics: nonnegative game loop
   (define cur-min (safe-int cur-min-raw 0)) ; physics: nonnegative mineral count
   (define cur-gas (safe-int cur-gas-raw 0)) ; physics: nonnegative vespene count
@@ -790,7 +807,7 @@
                  (length safe-gas)
                  (if (list? min-infos) (length min-infos) 0) ; physics: 0 non-list mineral count
                  gas-starvation-boost?
-                 desired-gas-workers
+                 desired-gas-workers gas-pull-active?
                  (quotient cur-min 50) ; physics: 50M coarse bank bucket
                  (quotient cur-gas 50)))) ; physics: 50G coarse bank bucket
   (define wsat-prev-memo (and wsat-subtick-sig (hash-ref WSAT-SUBTICK-MEMO-HT st #f)))
@@ -1032,8 +1049,11 @@
     (threat-score (sat-gas-info-enemy-threat-near? gb)))
 
   ;; Zero-gas-freeze rescue state machine (300f streak -> latch until >= 150G; 224f rotate; 180f refresh)
+  (define explicit-des-gas-w?
+    (and (real? desired-gas-workers) (rational? desired-gas-workers)))
   (define zero-gas-monitor-active?
-    (and (< cur-gas 150)
+    (and (or (not explicit-des-gas-w?) (positive? desired-gas-workers))
+         (< cur-gas 150) ; governor-param: existing low-bank freeze recovery window
          (>= (length workers) 12)
          (pair? ready-gas-bldgs)
          (not heavy-rush?)))
@@ -1500,12 +1520,17 @@
   (define ready-rich-gas-cnt (count sat-gas-info-rich? ready-gas-bldgs))
   (define active-geyser-cnt (length ready-gas-bldgs))
   (define min-surplus-gas-starved?
-    (and (> cur-min 900) ; governor-param: >900M mineral surplus triggers symmetric gas refill
+    (and (not explicit-des-gas-w?)
+         (> cur-min 900) ; governor-param: >900M mineral surplus triggers symmetric gas refill
          (< cur-gas 200) ; governor-param: <200G low gas bank under mineral surplus
          (> active-geyser-cnt 0)
          (> (length workers) 10))) ; physics: >10 workers preserves minimum mineral line
   (define gas-boost-active?
-    (and (or gas-starvation-boost? min-surplus-gas-starved?)
+    ;; Priority can speed up an outstanding refill, never raise the target.
+    (and (or gas-starvation-boost? min-surplus-gas-starved?
+             (and flow (< eff-active-gas-workers desired-gas-workers)
+                  (or (< eff-active-gas-workers SC2-IDEAL-WORKERS-PER-GEYSER)
+                      (for/or ([g (in-list ready-gas-bldgs)]) (zero? (gas-eff-assigned g))))))
          (< cur-gas 300))) ; governor-param: <300G arbiter/surplus gas-boost window
   (define raw-flow-gas-target
     (compute-flow-balanced-gas-target
@@ -1519,8 +1544,6 @@
      #:gas-starvation-boost? gas-boost-active?
      #:owned-mineral-count (length owned-base-minerals)
      #:rich-gas-count ready-rich-gas-cnt))
-  (define explicit-des-gas-w?
-    (and (real? desired-gas-workers) (rational? desired-gas-workers)))
   (define min-starved-harv-cap (max SC2-MIN-STARVED-MIN-GAS-WORKERS active-geyser-cnt)) ; physics: 1w/geyser, min 3 total
   (define eff-saving-gas-cost
     (if (or gas-boost-active?
@@ -1614,10 +1637,11 @@
          (or (fl> (exact->inexact cur-gas)
                   (fl* 2.0 (flmax SC2-GAS-FLOW-PER-WORKER horizon-gas-demand)))
              mineral-paired-gas-overflow?)))
-  ;; Loop 88B/88D: Always honor +-1w hysteresis deadband (no hard `(= flow-gas-target 0)` bypass)
-  ;; unless local minerals are physically mined out or cur-gas genuinely overflows horizon demand!
+  ;; A timed build directive can take several trips to complete. Finish
+  ;; the last transfer even when just one donor is outside the geyser.
   (define gas-pull-needed?
     (or min-starved-surplus-pull?
+        (and gas-pull-active? (> eff-active-gas-workers flow-gas-target))
         (> eff-active-gas-workers (+ flow-gas-target 1))
         (and (= flow-gas-target 0)
              (> eff-active-gas-workers 0)
@@ -1658,6 +1682,10 @@
                                       zero-worker-8s-resat-bldgs))])
       (sat-gas-info-tag gb)))
 
+  ;; Share the shortfall across empty sites. A stalled full geyser can
+  ;; still refresh its assignments when the plan calls for that many.
+  (define gas-deficit (max 0 (- flow-gas-target eff-active-gas-workers)))
+  (define remaining-rescue (and explicit-des-gas-w? gas-deficit))
   (define rescue-issued-this-frame? #f)
   (define (assign-rescue-workers! rgb cap #:force-stuck-refresh? [force-stuck-refresh? #f])
     (when rgb
@@ -1667,7 +1695,16 @@
       (define target-w (min cap (max SC2-IDEAL-WORKERS-PER-GEYSER
                                      (safe-int (sat-gas-info-ideal-harvesters rgb) 0))))
       (define cur-assigned (gas-eff-assigned rgb))
-      (define need (if force-stuck-refresh? target-w (max 0 (- target-w cur-assigned))))
+      (define vacancy (max 0 (- target-w cur-assigned)))
+      ;; Reissue a stalled job to its actual miners. Recruiting replacements
+      ;; for a full site would take fresh workers outside the plan.
+      (define refresh-assigned? (and force-stuck-refresh? explicit-des-gas-w?))
+      (define need
+        (cond
+          [refresh-assigned? (if (>= flow-gas-target eff-active-gas-workers) target-w 0)]
+          [force-stuck-refresh? target-w]
+          [remaining-rescue (min remaining-rescue vacancy)]
+          [else vacancy]))
       (define last-res-loop (hash-ref gas-rescue-last-ht rtag -1000))
       (when (and (> need 0)
                  (or force-stuck-refresh?
@@ -1676,9 +1713,10 @@
           (filter (lambda (w)
                     (and (not (set-member? commanded-this-frame (sat-worker-info-tag w)))
                          (not (worker-carrying-gas? w))
-                         (not (if force-stuck-refresh?
-                                  (= (worker-tgt w) rtag)
-                                  (set-member? online-gas-tags (worker-tgt w))))
+                         (cond
+                           [refresh-assigned? (= (worker-tgt w) rtag)]
+                           [force-stuck-refresh? (not (= (worker-tgt w) rtag))]
+                           [else (not (set-member? online-gas-tags (worker-tgt w)))])
                          (can-reach-gas? w rgb)))
                   workers))
         (define ranked-rescue
@@ -1711,6 +1749,8 @@
              (hash-set! gas-rescue-last-ht rtag cur-loop)
              (when force-stuck-refresh?
                (set-box! zg-last-ref-box cur-loop))))
+          (when (and remaining-rescue (not refresh-assigned?))
+            (set! remaining-rescue (max 0 (- remaining-rescue (length rescue-wtags)))))
           (set! rescue-issued-this-frame? #t)
           (if closed-loop?
               (begin
@@ -2150,7 +2190,6 @@
   (define mined-out-gas-evac?
     (and mined-out-gas-starved?
          (pair? mined-out-safe-map-minerals)))
-  (define gas-deficit (max 0 (- flow-gas-target eff-active-gas-workers)))
   (define gas-resaturate-blocked?
     (or heavy-rush?
         mined-out-gas-starved?
@@ -2450,7 +2489,7 @@
   ;; Smooth pullback cap (<= 2 workers per 112f cooldown unless cur-gas genuinely
   ;; exceeds 2x horizon gas demand, mineral-starved pull is active, or local minerals are mined out).
   (define max-gas-pulls-this-step
-    (if (and (not gas-zero-freeze-rescue?)
+    (if (and (or gas-pull-active? (not gas-zero-freeze-rescue?))
              gas-pull-needed?)
         (let* ([base-cap (if (or genuine-gas-overflow? mined-out-gas-evac?)
                              (if (and (= flow-gas-target 0) (>= gas-surplus 4)) 4 3) ; governor-param: overflow pull batch

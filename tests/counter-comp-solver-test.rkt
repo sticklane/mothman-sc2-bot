@@ -129,6 +129,49 @@
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
 (let ()
+  ;; Opening with two established mineral lines and a new third Hatchery.
+  ;; Each extra Spore also consumes a Drone. Exercise both ledger outcomes.
+  (define (opening spores miners enemy #:bank [bank 100] #:pending [pending 0])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define hidden? (eq? enemy 'hidden))
+    (define ready (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 2 'spore-crawler spores))
+    (define summary
+      (mk-owm-summary #:frame 6400 #:enemy-race 'Protoss #:confirmed-bases (if hidden? 1 2)
+                      #:believed-army-sup 10 #:believed-army-val 500 #:imminent-sup 3
+                      #:req-det? (or hidden? (eq? enemy 'shrine)) #:hidden-gas-risk? hidden?
+                      #:unaccounted-gas (if hidden? 400 0) #:stopped-expanding? hidden?
+                      #:req-aa? (and (memq enemy '(oracle stargate)) #t)
+                      #:known-bldgs (case enemy
+                                      [(stargate oracle) (hasheq 'stargate 1)]
+                                      [(shrine) (hasheq 'dark-shrine 1)]
+                                      [else (hasheq)])
+                      #:known-units (if (eq? enemy 'oracle) (hasheq 'oracle 1) (hasheq 'stalker 2))))
+    (step-macro-engine!
+     st (mk-step-input #:frame 6400 #:race 'Zerg #:enemy-race 'Protoss
+                       #:minerals bank #:gas 40 #:supply-used (+ miners 24) #:supply-cap 68 #:larva-count 5
+                       #:mineral-harvesters miners #:gas-harvesters 6
+                       #:ready-bldgs ready #:total-bldgs (hash-set ready 'spore-crawler (+ spores pending))
+                       #:units (hasheq 'drone (+ miners 6) 'queen 4 'zergling 8 'roach 3 'overlord 7)
+                       #:owm summary)))
+  (define (claims-spore? out)
+    (or (orders-have-sym? (macro-step-output-orders out) 'spore-crawler)
+        (reservations-have-sym? (macro-step-output-reservations out) 'spore-crawler)))
+  (define limited (opening 2 21 'stargate #:bank 75))
+  (check-false (claims-spore? limited) "An unstaffed third line can wait for its Spore")
+  (check-true (orders-have-sym? (macro-step-output-orders limited) 'drone)
+              "Keep making Drones before spreading precautionary coverage")
+  (check-false (claims-spore? (opening 1 21 'stargate #:pending 1)))
+  (check-false (claims-spore? (opening 2 21 'hidden #:bank 45)))
+  (check-true (claims-spore? (opening 0 21 'hidden)))
+  (check-true (claims-spore? (opening 1 21 'stargate)))
+  (check-false (claims-spore? (opening 2 21 'stargate #:bank 225)))
+  (check-true (claims-spore? (opening 2 33 'stargate #:bank 225)))
+  (for ([enemy '(oracle shrine)])
+    (check-true (orders-have-sym? (macro-step-output-orders (opening 2 21 enemy)) 'spore-crawler)
+                (format "Protect a third line immediately against ~a" enemy))))
+
+(let ()
   ;; An idle Reactor can start a Viking against the observed fleet before
   ;; a future upgrade helps. Use a complete macro step to test competition.
   (define (step #:ships [ships 1] #:vikings [vikings 1] #:slots [slots 2]

@@ -5312,15 +5312,8 @@
             #:battlecruisers battlecruisers
             #:cloak-or-air-tech-bldgs cloak-or-air-tech-bldgs
             #:cloaked-or-burrowed-vis? cloaked-or-burrowed-vis?)))
-    ;; Active mineral-mining base count: scales 1 static anchor per active base (3rd/4th+ included)
-    ;; while excluding mined-out late-game husks (`min(r-bases, ceil(mineral_harvesters / 16))`, preserving w54-p0-4a3).
     (define active-mining-bases-sd
-      (let ([mh (macro-step-input-mineral-harvesters input)])
-        (if (> mh 0)
-            (min r-bases
-                 (max 1 (inexact->exact (ceiling (/ (exact->inexact mh)
-                                                    (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE))))))
-            r-bases)))
+      (staffed-mineral-line-count r-bases (macro-step-input-mineral-harvesters input)))
     (define protoss-many-open-combat-slots?
       (and (eq? race 'Protoss)
            (>= (+ (ledger-open-slot-count ledger 'warp-gate)

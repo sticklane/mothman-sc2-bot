@@ -15,6 +15,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - **Zero hardcoded APM thresholds or tier ceilings** (`HARDCODED_APM_TIERS=0`). Action prioritization must use continuous value-per-event-cost scheduling and live EMA reserve, never fixed tier percentages or static token floors.
   - Keep wire-governor and translation hot paths `O(K log K)` or better (never `O(K^2)` selection loops over per-frame candidate lists).
   - Never place macro, build-order, or opponent/map-specific strategy logic in Layer 0.
+  - Preserve producer preference when a budget admits only part of a training batch. Test repeated and out-of-order tags through raw commands. Choose safe local worker vacancies among equally accessible Larvae in Layer 2.
   - Each funded train consumes one raw command per production slot, including one per Larva. Price each command before admission, including a Reactor follow-up. Test the wire output with limited events and a partly bound group. Offline action summaries can expand one selection into several rows.
   - Test local orders and both clicks of a remote transfer under sustained camera contention. Only a continuous request for the same idle worker and destination can earn a delayed visit. Restart the wait after selection and preserve fixation, dwell, emergency priorities and the budget for a return jump.
 
@@ -45,6 +46,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Owns:** Declaring *what* we want (pro-backed matchup curves, target composition weights, tech DAG roots, game conditions) and letting the **Escrow Engine** decide *when* to spend, save, expand, or pull gas workers using time-horizon slack `(T_fund, M_slack, G_slack)` and flow-balanced gas (`G*`).
 - **Rules:**
   - **One response per situation.** When several controllers act on the same evidence, define one Layer 2 decision over the shared frame and OWM. Keep predicted threats distinct from observed units. Test both the trigger and the release of the response through the complete macro step.
+  - Pass the complete macro result to worker saturation. A refill can raise priority within the planned gas vacancy. It cannot raise the target. Test a partial gas pull across worker and time boundaries, a lost command, a stalled geyser and the return to full staffing.
   - Keep a pending gather target stable while the worker waits for camera access and the patch remains safe and competitive. Revalidate the route, vacancy and target each step. Only an admitted command starts the cooldown or changes a mining assignment. Test fluctuating patch occupancy and a lost target.
   - Resolve training by physical slot across all orders in a frame. Respect observed occupancy, add-on readiness and exclusive building claims. Test full, partial and idle Reactors, a shared producer across requests, a stale observation and a budget that buys one unit.
   - Time a builder’s departure against the first matching reservation at the head of the ledger. Discount the departing miner from forecast income. Test short and long walks with the same bank and reduced mining.

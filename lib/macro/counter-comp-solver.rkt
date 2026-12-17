@@ -6383,6 +6383,12 @@
 
 ;; Computes `P_cloak` in `[0.0, 1.0]`, explicitly ignoring enemy Creep Tumors (`w2-p0-2b`!).
 (define (compute-cloak-threat-posterior input)
+  (define-values (risk _observed?) (cloak-threat-assessment input))
+  risk)
+
+;; The OWM can request detection for unexplained gas spending. Preserve
+;; its urgency while distinguishing a sighting from an inference.
+(define (cloak-threat-assessment input)
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
@@ -6393,8 +6399,6 @@
 
   (define active-cloak-unit?
     (or (and ts (> (threat-summary-cloak-unit-cnt ts) 0))
-        (owm-control-signals-requires-detection? sig)
-        (and sum (opponent-world-summary-requires-detection? sum))
         (> (+ (ht-int e-units 'dark-templar)
               (ht-int e-units 'banshee)
               (ht-int e-units 'ghost)
@@ -6419,13 +6423,18 @@
         (owm-enemy-1base-double-gas? owm)))
   (define entropy (owm-tech-posterior-entropy owm))
 
-  (clamp-fl
-   (max (if active-cloak-unit? 0.95 0.0)
-        (if cloak-tech-bldg? 0.80 0.0)
-        (if (and hidden-gas? (>= entropy 1.15)) 0.55 0.0)
-        (min 0.55 (* 0.22 entropy))) ; governor-param: cap unverified fog entropy prior at 0.55 (< 0.65 static-AA threshold)
-   0.0
-   1.0))
+  (define detection-needed?
+    (or active-cloak-unit?
+        (owm-control-signals-requires-detection? sig)
+        (and sum (opponent-world-summary-requires-detection? sum))))
+  (values
+   (clamp-fl
+    (max (if detection-needed? 0.95 0.0)
+         (if cloak-tech-bldg? 0.80 0.0)
+         (if (and hidden-gas? (>= entropy 1.15)) 0.55 0.0)
+         (min 0.55 (* 0.22 entropy))) ; governor-param: cap unverified fog entropy prior below static AA threshold
+    0.0 1.0)
+   (or active-cloak-unit? cloak-tech-bldg?)))
 
 (define UNIT-MATCHING-UPGRADES
   (hasheq
@@ -9116,7 +9125,7 @@
                            (exact->inexact (enemy-bldg-cnt 'photon-cannon)))
                       1.0))))) ; physics: >= 1 proxy Photon Cannon triggers Factory -> SiegeTank fast-track
 
-  (define cloak-risk (compute-cloak-threat-posterior input))
+  (define-values (cloak-risk observed-cloak-threat?) (cloak-threat-assessment input))
   (define promoted-tech-rev '())
   (define STRICT-SINGLETON-TECH-BLDG-SET
     (hasheq 'spawning-pool #t 'roach-warren #t 'baneling-nest #t 'hydralisk-den #t
@@ -10873,18 +10882,20 @@
   (define scouted-cap-air-tech-aa?
     (and (>= frame 5376) ; pro-data: >= 4:00 (5376f) scouted Fusion Core triggers immediate anti-BC static AA
          (> (enemy-bldg-cnt 'fusion-core) 0)))
+  (define observed-air-unit-value
+    (for/fold ([v 0.0]) ([s (in-list '(oracle void-ray voidray phoenix banshee mutalisk liberator liberator-ag battlecruiser))])
+      (define phx-mult
+        (if (and (eq? s 'phoenix) lone-unverified-phoenix-discount?)
+            0.25 ; physics: discount a possible Sentry hallucination
+            1.0))
+      (+ v (* phx-mult
+              (obs-enemy-unit-cnt s)
+              (exact->inexact (max 100 (sc2-combat-unit-resource-value (if (eq? s 'voidray) 'void-ray s)))))))) ; physics: >= 100 air raider floor
   (define obs-air-harass-val
     (+ (if scouted-early-stargate? 150.0 0.0) ; physics: 150.0 scouted early Stargate triggers mineral-line Spore before 6:30
        (if scouted-zerg-fast-lair-or-spire? 250.0 0.0) ; physics: 250.0 fast 2-gas Lair/Spire triggers proactive EBay + Turrets
        (if scouted-cap-air-tech-aa? 400.0 0.0) ; physics: 400.0 scouted Fusion Core triggers immediate mineral-line Turret/Spore
-       (for/fold ([v 0.0]) ([s (in-list '(oracle void-ray voidray phoenix banshee mutalisk liberator liberator-ag battlecruiser))])
-         (define phx-mult
-           (if (and (eq? s 'phoenix) lone-unverified-phoenix-discount?)
-               0.25 ; physics: Bayesian 0.25x discount on lone unverified Protoss Phoenix with 0 Stargates & Sentry/Stalker present
-               1.0))
-         (+ v (* phx-mult
-                 (obs-enemy-unit-cnt s)
-                 (exact->inexact (max 100 (sc2-combat-unit-resource-value (if (eq? s 'voidray) 'void-ray s))))))))) ; physics: >= 100 air raider floor
+       observed-air-unit-value))
   (define cap-air-cnt-dist
     (+ (ht-fl enemy-dist 'battlecruiser 0.0)
        (ht-fl enemy-dist 'carrier 0.0)
@@ -11167,9 +11178,11 @@
                                   dark-templar ghost liberator liberator-ag battlecruiser))])
           (+ tc (max (ht-fl enemy-dist ts 0.0) (obs-enemy-unit-cnt ts))))
         0.0))
+  (define post-opening-spores?
+    (>= frame (SC2-SECONDS->FRAMES 360.0))) ; pro-data: six-minute post-opening Spore discipline (#5188649)
   (define zerg-post6m-spore-cap-active?
     (and (eq? race 'Zerg)
-         (>= frame 8064) ; pro-data: >= 6:00 (8064f @ 22.4fps) post-opening Spore Crawler discipline (#5188649)
+         post-opening-spores?
          (< zerg-post6m-air-cloak-threat-cnt 4.0))) ; physics: < 4 tracked air-harass/flyer/cloak threats caps Spores at <= 1/base
   (define raw-desired-static-aa
     (max (if zvz-muta-flock-main? zvz-sat-mineral-lines 0) ; physics: 1 Spore Crawler per saturated mineral line vs >= 4 ZvZ Mutalisks
@@ -11193,9 +11206,20 @@
             (min 4 r-bases)] ; pro-data: cap non-cloak anti-capital static AA at <= 4 unless cloak/harass active
            [else 0])))
   (define desired-static-aa
-    (if zerg-post6m-spore-cap-active?
-        (min raw-desired-static-aa (max 1 r-bases)) ; physics: W61-P0-2B cap post-6m Spores <= 1 per active Hatchery/Lair/Hive
-        raw-desired-static-aa))
+    (cond
+      ;; An early Stargate or inferred detection warning justifies initial
+      ;; protection. Match follow-up Spores to staffing until a real raid,
+      ;; stealth tech or a capital ship threat warrants wider coverage.
+      [(and (eq? race 'Zerg)
+            (not post-opening-spores?)
+            (not (or direct-air-harass-seen? observed-cloak-threat?
+                     confirmed-bc-static-aa? scouted-zerg-fast-lair-or-spire?
+                     (positive? observed-air-unit-value) (positive? cap-air-cnt-dist))))
+       (min raw-desired-static-aa
+            (staffed-mineral-line-count r-bases (macro-step-input-mineral-harvesters input)))]
+      [zerg-post6m-spore-cap-active?
+       (min raw-desired-static-aa (max 1 r-bases))]
+      [else raw-desired-static-aa]))
   (define terran-idle-mobile-defend-rush?
     (and (eq? race 'Terran)
          (eq? posture 'defend-rush)

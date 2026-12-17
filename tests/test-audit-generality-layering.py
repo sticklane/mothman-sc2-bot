@@ -326,6 +326,21 @@ class TestAuditGeneralityLayering(unittest.TestCase):
              ("lib/bot-runtime.rkt", "lib/tactics/squad-micro.rkt", "sim/runner.rkt")],
         )
 
+    def test_live_saturation_takes_the_whole_macro_result(self) -> None:
+        diff = """+++ b/lib/bot-runtime.rkt
+@@ -1,0 +1,4 @@
++  #:macro-output output
++  #:desired-gas-workers (max target floor)
++  #:gas-starvation-boost? refill?
++  ; #:desired-gas-workers
++++ b/lib/plan/worker-saturation-policy.rkt
+@@ -1,0 +1,1 @@
++  #:desired-gas-workers desired-gas-workers
+"""
+        violations, _ = AGL.audit_layering_ratchet(AGL.parse_unified_diff(diff))
+        self.assertEqual([(v["rule"], v["line"]) for v in violations],
+                         [("gas-target-override", 2), ("gas-target-override", 3)])
+
     def test_runtime_geometry_rejects_new_calls_only(self) -> None:
         diff = """+++ b/lib/bot-runtime.rkt
 @@ -2,1 +2,6 @@

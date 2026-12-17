@@ -1,7 +1,7 @@
 #lang racket/base
 
 (require racket/match
-         (only-in racket/promise force)
+         (only-in racket/promise delay force)
          racket/list
          racket/set
          racket/math
@@ -83,6 +83,7 @@
          "macro/expansion-cancel.rkt"
          "macro/terran-relocation.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
+         (only-in "plan/drone-larvae.rkt" make-drone-larva-picker)
          "tactics/expansion-recon.rkt"
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
@@ -7182,6 +7183,12 @@
                 #:cache-keys? #t)))
     (define larva-tags
       (map (lambda (lu) (hash-ref lu 'id 0)) sorted-larva-recs))
+    (define drone-larva-picker
+      (delay
+        (make-drone-larva-picker
+         step-fp larva-cg4-admissible-rank extract-record-order-aids combat-unit-record?
+         #:threat-until (hash-ref (rt-l2-scratch rt) 'v2-th-threat-schmitt-ht #hasheqv())
+         #:evacuations raid-evac-state-ht #:nukes active-nuke-pts)))
 
     (define larva-cnt
       (max (length larva-tags)
@@ -11039,6 +11046,8 @@
               (filter (lambda (lt) (not (set-member? claimed-producers lt))) larva-tags))
             (define use-l
               (cond
+                [(and (eq? sym 'drone) (pair? avail-l))
+                 ((force drone-larva-picker) avail-l cnt)]
                 [(pair? avail-l)
                  (take avail-l (min cnt (length avail-l)))]
                 ;; Synthetic unit-test fallback ONLY when `raw-obs` is not a live SC2 observation
@@ -14352,96 +14361,8 @@
                      #:target-x (wsat:sat-base-info-x th)
                      #:target-y (wsat:sat-base-info-y th))
                     macro-intents))))
-    (define fr-rep (and m-out (m2:macro-step-output-flow-report m-out)))
-    (define bo-front-sat (and m-out (m2:macro-step-output-bo-front m-out)))
     (define heavy-wr-sat?
       (or zerg-prepool-kite-preserve? (>= (length leased-def-worker-tags) 6))) ; physics: >=6 workers pulled or Zerg pre-Pool kite-preserve
-    (define early-wr-or-kite-sat?
-      (and (< frame 4032) ; pro-data: <3:00 (4032f) early worker-rush / pre-Pool kite window
-           (or heavy-wr-sat? pre-combat-worker-rush? active-worker-rush-hold?)))
-    (define early-bo-gas-pull-sat?
-      (and (< frame 4032) ; pro-data: <3:00 (4032f) opening Metabolic Boost / Fast-Factory gas-pull window
-           (< (length workers) 19) ; pro-data: <19 workers opening speed/CC pull window
-           (bo-schema:bo-front-result? bo-front-sat)
-           (> (bo-schema:bo-front-result-active-gas-pull-count bo-front-sat) 0))) ; physics: >0 explicit BO gas pull count
-    ;; W51-P1-3 / W54-P0-3C: Unconditional runtime gas-staffing floor + zero-gas-harvest freeze guard.
-    ;; Whenever workers >= 14, ready-non-depleted-gas >= 1, gas < 200, and outside < 3:00 early
-    ;; worker-rush/pre-Pool kite (or explicit < 3:00 BO gas pull), NEVER allow desired-gas-workers
-    ;; to drop below 3 (at least 1 full gas building), and never let post-3:00 defense worker pulls
-    ;; pass heavy-worker-rush-active?=#t to wsat and stall gas refill!
-    (define live-nonlethal-gases-sat
-      (filter (lambda (sg)
-                (and (wsat:sat-gas-info-ready? sg)
-                     (> (wsat:sat-gas-info-vespene-contents sg) 0) ; physics: >0G live vespene reserve
-                     (let ([thr (wsat:sat-gas-info-enemy-threat-near? sg)])
-                       (not (and (real? thr) (>= thr 5000.0)))))) ; physics: exclude >=5000.0 lethal siege/Nuke keep-out
-              sat-gases))
-    (define live-gas-tag-set-sat
-      (for/seteqv ([sg (in-list live-nonlethal-gases-sat)]) (wsat:sat-gas-info-tag sg)))
-    (define inflight-gas-by-tag-sat (make-hasheqv))
-    (for ([sw (in-list sat-workers)]
-          #:when (and (not (wsat:sat-worker-info-excluded? sw))
-                      (set-member? live-gas-tag-set-sat (wsat:sat-worker-info-order-target-tag sw))))
-      (define tt (wsat:sat-worker-info-order-target-tag sw))
-      (hash-set! inflight-gas-by-tag-sat tt (add1 (hash-ref inflight-gas-by-tag-sat tt 0)))) ; physics: +1 in-flight gas worker
-    (define (sg-eff-harv-sat sg)
-      (max (wsat:sat-gas-info-assigned-harvesters sg)
-           (hash-ref inflight-gas-by-tag-sat (wsat:sat-gas-info-tag sg) 0))) ; physics: 0 in-flight floor
-    (define total-live-gas-harv-sat
-      (for/sum ([sg (in-list live-nonlethal-gases-sat)]) (sg-eff-harv-sat sg)))
-    (define any-zero-harv-live-gas-sat?
-      (ormap (lambda (sg) (= (sg-eff-harv-sat sg) 0)) live-nonlethal-gases-sat))
-    (define raw-des-gas-w-sat
-      (and fr-rep (m2:flow-stoichiometry-report-target-gas-workers fr-rep)))
-    (define unconditional-gas-floor-sat?
-      (and (pair? live-nonlethal-gases-sat)
-           (< obs-gas-sat m2:MACRO-GAS-STAFFING-BANK)
-           (>= (length workers) 14) ; pro-data: >=14 workers sustains >=1 full gas geyser cleanly
-           (not early-wr-or-kite-sat?)
-           (not early-bo-gas-pull-sat?)))
-    (define zero-gas-freeze-guard-sat?
-      (and (pair? live-nonlethal-gases-sat)
-           any-zero-harv-live-gas-sat?
-           (< obs-gas-sat 400) ; pro-data: <400G low-bank gas staffing floor
-           (>= (length workers) 14) ; pro-data: >=14 workers sustains >=1 full gas geyser cleanly
-           (not early-wr-or-kite-sat?)
-           (not early-bo-gas-pull-sat?)))
-    (define max-live-gas-slots-sat
-      (min (* SC2-IDEAL-WORKERS-PER-GEYSER (length live-nonlethal-gases-sat))
-           (max 0 (- (length workers) 8)))) ; physics: preserve >=8 mineral backbone workers
-    (define min-gas-guard-w-sat
-      (cond
-        [(and (not zero-gas-freeze-guard-sat?) (not unconditional-gas-floor-sat?)) 0] ; physics: 0 when both guards inactive
-        [(or (= total-live-gas-harv-sat 0) unconditional-gas-floor-sat?)
-         (max (min max-live-gas-slots-sat SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: >=3 workers (1 full geyser) unconditional floor
-              (if (and zero-gas-freeze-guard-sat? (> total-live-gas-harv-sat 0) (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
-                  (min max-live-gas-slots-sat
-                       (min (* 2 SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: up to 2 saturated geysers (6 workers) floor
-                            (+ total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER)))
-                  0))] ; physics: 0 when 2nd-geyser boost inactive
-        [(and zero-gas-freeze-guard-sat? (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
-         (min max-live-gas-slots-sat
-              (min (* 2 SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: up to 2 saturated geysers (6 workers) floor
-                   (+ total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER)))]
-        [else 0])) ; physics: 0 floor otherwise
-    (define eff-desired-gas-workers-sat
-      (cond
-        [(and (real? raw-des-gas-w-sat) (rational? raw-des-gas-w-sat))
-         (max raw-des-gas-w-sat min-gas-guard-w-sat)]
-        [(> min-gas-guard-w-sat 0) min-gas-guard-w-sat]
-        [else #f]))
-    (define eff-gas-starvation-boost-sat?
-      (and (or zero-gas-freeze-guard-sat?
-               (and unconditional-gas-floor-sat?
-                    (< total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER))) ; physics: promote to P1 only when <3 gas harvesters or empty live geyser
-           (< obs-gas-sat 300) ; governor-param: <300G promotes empty live geyser refill to P1 & bypasses 112f pull->fill cooldown
-           (or (= total-live-gas-harv-sat 0)
-               (and (real? eff-desired-gas-workers-sat)
-                    (< total-live-gas-harv-sat eff-desired-gas-workers-sat)))))
-    (define eff-heavy-wr-sat?
-      (if (or unconditional-gas-floor-sat? zero-gas-freeze-guard-sat?)
-          early-wr-or-kite-sat?
-          heavy-wr-sat?))
     (define raw-sat-dirs
       (wsat:evaluate-worker-saturation-policy!
        (rt-worker-sat-state rt)
@@ -14456,12 +14377,8 @@
        #:gas-buildings sat-gases
        #:minerals-fields sat-mins
        #:mules sat-mules
-       #:heavy-worker-rush-active? eff-heavy-wr-sat?
-       #:gas-starvation-boost? eff-gas-starvation-boost-sat?
-       #:apm-pressure-backoff? #f
-       #:mineral-demand-rate (and fr-rep (m2:flow-stoichiometry-report-mineral-demand-rate fr-rep))
-       #:gas-demand-rate (and fr-rep (m2:flow-stoichiometry-report-gas-demand-rate fr-rep))
-       #:desired-gas-workers eff-desired-gas-workers-sat
+       #:heavy-worker-rush-active? heavy-wr-sat?
+       #:macro-output m-out
        #:closed-loop? #t
        #:th-rally-targets (and (> (hash-count th-rally-targets-ht) 0) th-rally-targets-ht) ; physics: >0 ground-truth rally records
        #:enemy-base-coords known-enemy-th-pts))
