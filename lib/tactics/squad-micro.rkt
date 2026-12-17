@@ -2628,36 +2628,31 @@
                (clamp-playable (fl+ ey0 (fl* r-kite uy)))))))
 
 (define (capital-air-threat-value eg vx vy tx ty seen #:pocket? pocket?)
-  ;; The Carrier profile already fires one shot per Interceptor. Charge
-  ;; separately only for fighters beyond the capacity of nearby hulls.
-  (define-values (value fighters slots)
-    (for/fold ([v 0.0] [n 0] [k 0])
+  (define-values (value balance)
+    (for/fold ([v 0.0] [n 0])
               ([ee (in-list (append (fp-grid-query-radius eg tx ty 14.0) ; physics: local AA around target
                                     (fp-grid-query-radius eg vx vy 14.0)))]) ; physics: local AA around attackers
       (define tag (fp-entry-tag ee))
       (define sym (fp-entry-sym ee))
       (cond
         [(or (and (> tag 0) (hash-has-key? seen tag))
+             (fp-entry-hallucination? ee)
              (hash-ref MICRO-ENDGAME-NOISE-SYMS sym #f))
-         (values v n k)]
+         (values v n)]
         [else
          (when (> tag 0) (hash-set! seen tag #t))
          (define profile (lookup-sim-unit-profile sym))
          (define hits (sim-unit-profile-air-hits profile))
          (cond
-           [(eq? sym 'interceptor) (values v (+ n 1) k)]
-           [(or (and pocket? (memq sym VIKING-PRIORITY-CAPITAL-AIR-SYMS))
+           [(or (eq? sym 'interceptor)
+                (and pocket? (memq sym VIKING-PRIORITY-CAPITAL-AIR-SYMS))
                 (and (fp-entry-air? ee) (entry-is-armed-or-tactical-threat? ee))
                 (and (> hits 0)
                      (or (not pocket?) (not (fp-entry-bldg? ee))
                          (fl>= (uh-progress (fp-entry-unit ee)) 0.999)))) ; physics: operational defenses
-            (values (fl+ v (sim-unit-profile-value profile)) n
-                    (if (eq? sym 'carrier) (+ k hits) k))]
-           [else (values v n k)])])))
-  (if (> fighters slots)
-      (fl+ value (fl* (to-fl (- fighters slots) 0.0)
-                      (sim-unit-profile-value (lookup-sim-unit-profile 'interceptor))))
-      value))
+            (add-force-member v n profile)]
+           [else (values v n)])])))
+  (fl+ value (excess-interceptor-value balance)))
 
 ;; W60-P1-4B (#5188742): Viking TvP Air Discipline outside 7.5t Photon Cannon + Phoenix kill pockets.
 ;; Returns #t when local allied Viking/BC/Thor AA value has >=1.0x parity to dive for priority capital air.

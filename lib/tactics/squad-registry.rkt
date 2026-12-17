@@ -39,6 +39,8 @@
                   compute-active-mining-spine-anchor))
 
 (provide
+ add-force-member
+ excess-interceptor-value
  raider-in-worker-range?
  SQUAD-TENURE-MIN-FRAMES
  HOME-CLEAR-MERGE-FRAMES
@@ -709,6 +711,22 @@
      (if (list? ts) (filter exact-positive-integer? ts) '())]
     [(list? raid) (filter exact-positive-integer? raid)]
     [else '()]))
+
+;; A Carrier already contributes one weapon hit per Interceptor. Track the
+;; difference in each engagement so fighters seen without their ship still
+;; count. Apply the floor only after the scan, regardless of sighting order.
+(define (add-force-member value balance profile)
+  (case (sim-unit-profile-sym profile)
+    [(interceptor) (values value (add1 balance))]
+    [(carrier) (values (fl+ value (sim-unit-profile-value profile))
+                       (- balance (sim-unit-profile-air-hits profile)))]
+    [else (values (fl+ value (sim-unit-profile-value profile)) balance)]))
+
+(define (excess-interceptor-value balance)
+  (if (positive? balance)
+      (fl* (exact->inexact balance)
+           (sim-unit-profile-value (lookup-sim-unit-profile 'interceptor)))
+      0.0))
 
 (define (entry-is-hallucination? ee)
   (fp-entry-hallucination? ee))
@@ -2753,14 +2771,18 @@
   (define sup-used-obj (frame-perception-supply-used fp))
   (define late-maxout-flank? (>= sup-used-obj 180)) ; pro-data: >=180 supply rewards exposed outer 4th/5th enemy bases
   (define ally-combat-val-obj
-    (for/fold ([av 0.0]) ([i (in-range ally-n)])
+    (for/fold ([av 0.0] [balance 0]
+               #:result (fl+ av (excess-interceptor-value balance)))
+              ([i (in-range ally-n)])
       (define ae (vector-ref ally-v i))
       (define asym (fp-entry-sym ae))
       (if (or (fp-entry-bldg? ae) (memq asym '(scv probe drone drone-burrowed mule overlord larva egg)))
-          av
-          (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym))))))
+          (values av balance)
+          (add-force-member av balance (lookup-sim-unit-profile asym)))))
   (define vis-enemy-combat-val-obj
-    (for/fold ([ev 0.0]) ([i (in-range enemy-n)])
+    (for/fold ([ev 0.0] [balance 0]
+               #:result (fl+ ev (excess-interceptor-value balance)))
+              ([i (in-range enemy-n)])
       (define ee (vector-ref enemy-v i))
       (define esym (fp-entry-sym ee))
       (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
@@ -2769,8 +2791,8 @@
               (and (entry-is-real-enemy-bldg? ee)
                    (not (memq esym '(planetary-fortress bunker photon-cannon shield-battery
                                      spine-crawler spore-crawler missile-turret)))))
-          ev
-          (fl+ ev (sim-unit-profile-value (lookup-sim-unit-profile esym))))))
+          (values ev balance)
+          (add-force-member ev balance (lookup-sim-unit-profile esym)))))
   (define est-enemy-val-obj
     (flmax vis-enemy-combat-val-obj
            (if owm-ctx (owm-tactical-context-believed-army-val owm-ctx) 0.0)))
@@ -4843,7 +4865,12 @@
   (define-values (vis-enemy-combat-sup vis-enemy-combat-val vis-enemy-mobile-sup vis-enemy-mobile-val)
     (let* ([eg0 (frame-perception-enemy-all-grid fp)]
            [ev0 (spatial-grid-entries eg0)])
-      (for/fold ([esup 0.0] [eval0 0.0] [msup 0.0] [mval 0.0]) ([i (in-range (spatial-grid-count eg0))])
+      (for/fold ([esup 0.0] [eval0 0.0] [msup 0.0] [mval 0.0] [balance 0]
+                 #:result
+                 (let ([v (excess-interceptor-value balance)]
+                       [sup (fl* 0.5 (exact->inexact (max 0 balance)))]) ; physics: minimum threat supply
+                   (values (fl+ esup sup) (fl+ eval0 v) (fl+ msup sup) (fl+ mval v))))
+                ([i (in-range (spatial-grid-count eg0))])
         (define ee (vector-ref ev0 i))
         (define esym (fp-entry-sym ee))
         (define bldg? (fp-entry-bldg? ee))
@@ -4855,20 +4882,23 @@
                  (or (not bldg?)
                      (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
                                   spore-crawler missile-turret auto-turret))))
-            (let* ([tr-cargo (if (and (not bldg?) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
-                                 (entry-transport-cargo-space ee)
-                                 0.0)]
-                   [usup (cond
-                           [bldg? 2.0] ; physics: 2.0 static defense supply equivalent
-                           [(fl> tr-cargo 0.0) (flmax tr-cargo (flmax 0.5 (fp-entry-sup ee)))] ; physics: loaded transport cargo supply
-                           [else (flmax 0.5 (fp-entry-sup ee))])] ; physics: >=0.5 minimum unit supply quantum
-                   [uval (fl+ (sim-unit-profile-value (lookup-sim-unit-profile esym))
-                              (if (fl> tr-cargo 0.0) (fl* 50.0 tr-cargo) 0.0))]) ; physics: ~50 res/cargo-slot loaded combat passenger value
-              (values (fl+ esup usup)
-                      (fl+ eval0 uval)
+            (let ()
+              (define-values (base next) (add-force-member 0.0 balance (lookup-sim-unit-profile esym)))
+              (define cargo
+                (if (and (not bldg?) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
+                    (entry-transport-cargo-space ee)
+                    0.0))
+              (define usup
+                (cond
+                  [(eq? esym 'interceptor) 0.0]
+                  [bldg? 2.0] ; physics: static defense supply equivalent
+                  [else (flmax cargo (flmax 0.5 (fp-entry-sup ee)))])) ; physics: minimum threat supply
+              (define uval (fl+ base (fl* 50.0 cargo))) ; physics: value per loaded cargo slot
+              (values (fl+ esup usup) (fl+ eval0 uval)
                       (if bldg? msup (fl+ msup usup))
-                      (if bldg? mval (fl+ mval uval))))
-            (values esup eval0 msup mval)))))
+                      (if bldg? mval (fl+ mval uval))
+                      next))
+            (values esup eval0 msup mval balance)))))
   (define zero-vis-enemy-frames
     (cond
       [(or any-vis-real-enemy? home-breach? skirmish-mode?)
@@ -9801,25 +9831,29 @@
               (define tr-c (if (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f) (entry-transport-cargo-space ee) 0.0))
               (fl+ ts (flmax tr-c (flmax 0.5 (fp-entry-sup ee))))]))) ; physics: >=0.5 minimum unit supply quantum
        (define-values (local-vis-enemy-val local-vis-air-val)
-         (for/fold ([vv 0.0] [av 0.0])
+         (for/fold ([vv 0.0] [av 0.0] [balance 0]
+                    #:result (let ([v (excess-interceptor-value balance)])
+                              (values (fl+ vv v) (fl+ av v))))
                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                        eval-x eval-y SIM-ENGAGE-HORIZON-TILES))])
            (define esym (fp-entry-sym ee))
            (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                   (entry-is-hallucination? ee)
                    (entry-unloaded-weaponless-transport-or-detector? ee)
                    (memq esym '(scv probe drone drone-burrowed))
                    (and (entry-is-real-enemy-bldg? ee)
                         (not (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
                                           spore-crawler missile-turret auto-turret
                                           nydus-canal nydus-worm pylon-overcharged)))))
-               (values vv av)
-               (let* ([tr-c (if (and (not (fp-entry-bldg? ee)) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
-                                (entry-transport-cargo-space ee)
-                                0.0)]
-                      [v0 (fl+ (sim-unit-profile-value (lookup-sim-unit-profile esym))
-                               (if (fl> tr-c 0.0) (fl* 50.0 tr-c) 0.0))]) ; physics: ~50 res/cargo-slot loaded transport cargo value
-                 (values (fl+ vv v0)
-                         (if (fp-entry-air? ee) (fl+ av v0) av))))))
+               (values vv av balance)
+               (let ()
+                 (define-values (base next) (add-force-member 0.0 balance (lookup-sim-unit-profile esym)))
+                 (define cargo
+                   (if (and (not (fp-entry-bldg? ee)) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
+                       (entry-transport-cargo-space ee)
+                       0.0))
+                 (define v0 (fl+ base (fl* 50.0 cargo))) ; physics: value per loaded cargo slot
+                 (values (fl+ vv v0) (if (fp-entry-air? ee) (fl+ av v0) av) next)))))
        (define vis-val (flmax vis-enemy-combat-val local-vis-enemy-val))
        (define vis-air-share
          (if (fl> local-vis-enemy-val 0.0)
