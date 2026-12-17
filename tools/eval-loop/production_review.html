@@ -24,6 +24,9 @@ if(data.games){
  const checked=[...losses.values()].reduce((total,n)=>total+n,0)
  const periods=games.reduce((total,g)=>total+g.roles.economy,0)
  const pending=c.pending.concat(errors)
+ const uploads=Object.values(c.bots).map(b=>Date.parse(b.uploaded_at))
+ const rollout=Math.max(...uploads)
+ const rolloutTime=Number.isFinite(rollout)?new Date(rollout).toISOString().slice(0,19).replace('T',' '):null
  const queued=pending.filter(r=>r.status==='queued').length
  const playing=pending.filter(r=>r.status==='in_progress').length
  const problems=gaps.concat(games.filter(g=>g.command_error).map(g=>({...g,status:'Command error '+g.command_error})))
@@ -36,6 +39,7 @@ if(data.games){
  '<label><input type="checkbox" id="halls"> Town hall lost without nearby worker deaths</label>'+
  '<label><input type="checkbox" id="uncredited"> Town hall lost by either side without enemy credit</label>'+
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
+ (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
  '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
@@ -111,6 +115,7 @@ if(data.games){
  function update(){
   const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
   const rows=games.filter(g=>(!document.querySelector('#shared').checked||g.shared_moves>0)
+   &&(!document.querySelector('#recent')?.checked||Date.parse(g.time)>rollout)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
    &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))

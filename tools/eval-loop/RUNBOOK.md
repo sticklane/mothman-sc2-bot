@@ -184,6 +184,8 @@ Check the job's retest-plan.json for requested starts and retest.json for observ
 
 ## Production replay review
 
+Use **Started after the latest upload across all entries** to compare games in a shared time window. This filter uses the newest upload time across the 12 entries, including when v1 stays unchanged. Games already underway during an upload stay in the full review. Start times cannot establish the package that the match runner loaded.
+
 Open `~/sc2-local-arena/replay-review-867078a6/situations/index.html`. The user timer checks AI Arena five minutes after each run. It covers all 12 bot entries in competition 38 since 2026-12-16 14:42 UTC. Each player has a separate review in games between Mothman bots. Version filters refer to bot entries. They cannot identify the exact uploaded build that played a given game.
 
 Install from the repository root with the existing arena Python dependencies in `~/sc2-local-arena/pylibs`. The service uses this checkout and writes only to the arena directory.
