@@ -1159,20 +1159,25 @@
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
 
-(define (main-only-gateway? fp anchors)
-  ;; After a Forge opening the Gateway may already be at home. A lone
-  ;; Pylon at the natural cannot power that defense.
+(define (ready-building? e)
+  (define u (fp-entry-unit e))
+  (>= (hash-ref u 'build-progress (hash-ref u 'build_progress 1.0))
+      SC2-BUILD-COMPLETE-PROGRESS))
+
+(define (main-without-natural? fp anchors main-types natural-types #:ready? [ready? #f])
+  ;; Check each side of the wall separately. A forward Pylon cannot
+  ;; support the first Gateway or keep the home defense powered.
   (define (near? key radius types)
     (define pt (hash-ref anchors key))
     (fp-grid-ormap-within
      (frame-perception-ally-all-grid fp) (car pt) (cdr pt) radius
      (lambda (entry _d2)
-       (and (fp-entry-bldg? entry) (memq (fp-entry-sym entry) types)))))
+       (and (fp-entry-bldg? entry) (memq (fp-entry-sym entry) types)
+            (or (not ready?) (ready-building? entry))))))
   (and (frame-perception? fp) (hash? anchors)
        (pair? (hash-ref anchors 'main #f)) (pair? (hash-ref anchors 'natural #f))
-       (near? 'main 18.0 '(gateway warp-gate)) ; physics: main placement radius
-       (not (near? 'natural 14.0 ; pro-data: PvZ opening wall zone
-                   '(nexus gateway warp-gate forge pylon cybernetics-core)))))
+       (near? 'main 18.0 main-types) ; physics: main placement radius
+       (not (near? 'natural 14.0 natural-types)))) ; pro-data: PvZ opening wall zone
 
 (define (opening-directives race enemy-race pb step)
   ;; The two-base timing is shared with PvT. Resolve the same wall for
@@ -2794,13 +2799,15 @@
                (not (memq raw-br '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))))
           'cheese-fallback-followup
           raw-br)))
-  (define defending-early-lings?
+  (define early-pool-defense?
     (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
          (eq? eff-forced-posture 'defend-rush)
          (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
          (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
-         (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
          (= (bo-eval-world-total-bases world) 1)))
+  (define defending-early-lings?
+    (and early-pool-defense?
+         (>= e-ling-grad 4))) ; pro-data: early Pool threshold used by the scout signals
   ;; The anti-proxy build calls for two Gateways before the natural. An
   ;; empty main alone also occurs against idle opponents. Require evidence
   ;; of SCV production, no observed gas, and a current missing-production
@@ -2887,7 +2894,20 @@
   (define hold-home-power?
     (and defending-early-lings?
          (positive? (count-equivalent-structures (bo-eval-world-total-buildings world) 'pylon))
-         (main-only-gateway? fp anchors-bo)))
+         (main-without-natural? fp anchors-bo '(gateway warp-gate)
+                                '(nexus gateway warp-gate forge pylon cybernetics-core))))
+  ;; Generic recovery would reserve the same Gateway again as a Core
+  ;; prerequisite. Let the defense choose the powered side of the wall.
+  (define defense-owns-gateway?
+    (and early-pool-defense? cheese-followup-active?
+         (zero? (count-equivalent-structures (bo-eval-world-total-buildings world) 'gateway))
+         (for/or ([step (in-list eff-frontier-steps)])
+           (and (eq? (bo-step-target-sym step) 'gateway)
+                (bo-step-trigger-ready? step world)
+                (bo-step-prereqs-ready? step world)))))
+  (define main-gateway?
+    (and defense-owns-gateway?
+         (main-without-natural? fp anchors-bo '(pylon) '(pylon) #:ready? #t)))
   ;; The supply governor can fund the Pylon before the build order does.
   (when (and hold-home-power? (positive? (ledger-committed-unit-count ledger 'pylon)))
     (hash-set! directives-ht 'pylon (bo-directives #f 0 #f 'main #f #t)))
@@ -2987,7 +3007,16 @@
   ;; first Zealot. Only use the Forge after switching to home defense.
   (define ready-home-gates
     (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway))
-  (define first-cannon? (and defending-early-lings? (zero? ready-home-gates)))
+  ;; The scout can see a finished Pool before the first Zerglings hatch.
+  ;; Once the attack has ended, reserve the home Cannon before gas and
+  ;; production. A second base or double gas still needs unit evidence.
+  (define first-cannon?
+    (and (zero? ready-home-gates)
+         (or defending-early-lings?
+             (and early-pool-defense? cheese-followup-active?
+                  (owm-control-signals-early-pool-latched? sig)
+                  (= conf-eb-grad 1)
+                  (< (owm-control-signals-confirmed-geysers sig) 2))))) ; physics: both main geysers
   (define check-followup?
     (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
          (positive? ready-home-gates)
@@ -3008,10 +3037,6 @@
             (frame-perception-ally-all-grid fp)
             (exact->inexact (car home)) (exact->inexact (cdr home))
             16.0 pred #:include-bldgs? #t))) ; physics: Main perimeter used for mineral-line defense
-    (define (ready-building? e)
-      (define u (fp-entry-unit e))
-      (>= (hash-ref u 'build-progress (hash-ref u 'build_progress 1.0))
-          SC2-BUILD-COMPLETE-PROGRESS))
     (define (ready-pylon? e _d2)
       (and (eq? (fp-entry-sym e) 'pylon) (ready-building? e)))
     ;; After the first guard arrives, reinforce a lone home Cannon only
@@ -3817,7 +3842,7 @@
            (for/or ([step (in-list eff-frontier-steps)])
              (eq? (bo-step-target-sym step) 'cybernetics-core))))
     (when (and (or cheese-followup-active? core-prereq-destroyed-mid-bo?)
-               (not core-prereqs-ok?) (not defense-owns-core?))
+               (not core-prereqs-ok?) (not defense-owns-core?) (not defense-owns-gateway?))
       (define core-seq
         (case race
           [(Protoss) '(gateway cybernetics-core assimilator warp-gate-research)]
@@ -4304,6 +4329,7 @@
               (define eff-dirs
                 (cond
                   [(or proxy-rax-capped-home? proxy-rax-stalled-home?
+                       (and main-gateway? (eq? eff-sym 'gateway))
                        (and needs-defense-gateway? (eq? step defense-gateway) (eq? eff-sym 'gateway)))
                    (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? proxy-pow-status 'fallback-home)

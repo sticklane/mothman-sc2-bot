@@ -2417,6 +2417,77 @@
     (check-true (expanding? (recover bank '(54.0 55.0))))
     (check-true (expanding? (recover bank '() #f)))))
 
+(test-case "After a Forge rush ends, use the scouted early Pool before the first Zerglings hatch"
+  (define pb (lookup-playbook-by-id 'pvz-cannon-rush))
+  (define (defend bank north? #:gas [gas 1] #:second? [second? #f]
+                  #:released? [released? #t] #:pool? [pool? #t] #:wall [wall #f])
+    (define st (make-macro-engine-state))
+    (define owm (make-opponent-world-model 'Zerg))
+    (define (y v) (if north? (- 207.0 v) v))
+    (define workers (for/list ([i (in-range 17)]) (mk-fp-unit (+ 10 i) 'probe 125.0 (y 47.0))))
+    (define buildings
+      (list (mk-fp-unit 1 'nexus 124.0 (y 48.0))
+            (mk-fp-unit 2 'pylon 121.0 (y 58.0))
+            (mk-fp-unit 3 'forge 126.0 (y 59.0))
+            (mk-fp-unit 4 'pylon 106.0 (y (if wall 58.0 161.0))
+                        #:bp (if (eq? wall 'ready) 1.0 0.9))))
+    (define scout
+      (append (list (mk-fp-unit 200 'hatchery 124.0 (y 159.0)))
+              (if pool? (list (mk-fp-unit 201 'spawning-pool 123.0 (y 165.0))) '())
+              (if second? (list (mk-fp-unit 202 'hatchery 105.0 (y 145.0) #:bp 0.2)) '())
+              (for/list ([i (in-range gas)])
+                (mk-fp-unit (+ 210 i) 'extractor (+ 119.0 (* i 12.0)) (y 166.0)))))
+    (define (tick frame seen override)
+      (define belief
+        (step-opponent-world-model!
+         owm (hasheq 'frame frame 'enemy-race 'Zerg 'base-x 124.0 'base-y (y 48.0)
+                     'enemy-x 124.0 'enemy-y (y 159.0) 'enemy-exp-x 105.0 'enemy-exp-y (y 145.0)
+                     'ally-units workers 'enemy-units '() 'enemy-buildings seen)))
+      (define fp (build-frame-perception frame workers buildings '() seen
+                                         #:race 'Protoss #:minerals bank #:vespene 0
+                                         #:supply-used 17 #:supply-cap 23))
+      (step-macro-engine!
+       st (mk-bo-step-input
+           #:frame frame #:enemy-race 'Zerg #:minerals bank #:gas 0 #:supply-used 17
+           #:mineral-harvesters 15 #:gas-harvesters 0
+           #:ready-bldgs (hasheq 'nexus 1 'pylon (if (eq? wall 'ready) 2 1) 'forge 1)
+           #:total-bldgs (hasheq 'nexus 1 'pylon 2 'forge 1)
+           #:open-slots (hasheq 'worker 15 'townhall-any 1)
+           #:units (hasheq 'probe 17) #:perception fp #:owm belief #:override-playbook override
+           #:anchors-xy (hasheq 'main (cons 124.0 (y 48.0)) 'natural (cons 105.0 (y 62.0))
+                                'proxy (cons 106.0 (y 161.0)) 'enemy (cons 124.0 (y 159.0))))))
+    (void (tick 1628 '() pb))
+    (tick 1652 scout (and (not released?) pb)))
+  (define (home-cannons out)
+    (for/list ([o (in-list (macro-step-output-orders out))]
+               #:when (and (eq? (macro-order-sym o) 'photon-cannon)
+                           (eq? (macro-order-placement-directive o) 'main)))
+      (macro-order-hint-xy o)))
+  (for ([north? '(#t #f)])
+    (define funded (defend 150 north?))
+    (check-equal? (home-cannons funded) (list (cons 124.0 (if north? 159.0 48.0))))
+    (check-false (orders-have-sym? (macro-step-output-orders funded) 'gateway))
+    (define tight (defend 149 north? #:gas 0))
+    (check-equal? (ledger-request-id (ledger-reservation-req (car (macro-step-output-reservations tight))))
+                  'photon-cannon)
+    (for ([out (list tight funded)])
+      (check-equal?
+       (for/sum ([rv (in-list (macro-step-output-reservations out))]
+                 #:when (eq? 'gateway (ledger-request-id (ledger-reservation-req rv))))
+         (ledger-request-min-cost (ledger-reservation-req rv)))
+       150))
+    (for ([wall '(#f warping ready)])
+      (define both (defend 300 north? #:wall wall))
+      (check-equal? (home-cannons both) (home-cannons funded))
+      (check-equal?
+       (for/list ([o (in-list (macro-step-output-orders both))] #:when (eq? (macro-order-sym o) 'gateway))
+         (macro-order-placement-directive o))
+       (list (if (eq? wall 'ready) 'natural-wall 'main))))
+    (check-equal? (macro-step-output-posture (defend 300 north? #:released? #f)) 'cheese-commit)
+    (for ([out (list (defend 300 north? #:gas 2) (defend 300 north? #:second? #t)
+                     (defend 300 north? #:pool? #f) (defend 300 north? #:released? #f))])
+      (check-equal? (home-cannons out) '()))))
+
 (test-case "A Forge opening can defend home against an early Zergling wave before a Gateway is ready"
   (define pb (lookup-playbook-by-id 'pvz-cannon-rush))
   (define main (cons 124.0 48.0))
