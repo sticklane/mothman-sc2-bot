@@ -13,6 +13,7 @@ from freeze import ARENA, ROOT, index
 from loop import HOME, compare, digest, read, require
 
 ATTACK_BATCH = 3
+DEFENSE_BATCH = 3
 
 
 def save(path, data):
@@ -393,13 +394,41 @@ def chunk(rows, n, size=4):
     return rows[start : start + size]
 
 
+def defense_recheck(pool, scheduled, number, candidate):
+    """Retry a regular defense once, pinning the opponent build and seed."""
+    if not number or not (candidate / "identity.json").is_file():
+        return None
+    for path in sorted((HOME / "runtime/runs").glob("*-defense"), reverse=True):
+        if not all((path / f"{k}.json").is_file() for k in ("job", "fixtures", "comparison")):
+            continue
+        job = read(path / "job.json")
+        if job["number"] != number - 1:
+            continue
+        prior = ROOT / job["candidate"] / "identity.json"
+        if not prior.is_file():
+            return None
+        # Never let a bonus game feed itself back into the next batch.
+        regular = read(path / "fixtures.json")["matches"][:DEFENSE_BATCH]
+        eligible = [r for r in regular if r in pool and r not in scheduled]
+        return paired_recheck(
+            path, read(prior), read(candidate / "identity.json"), eligible, DEFENSE_BATCH
+        )
+    return None
+
+
 def ladder_manifest(lane, plan, n, candidate):
     """Resolve map compatibility once, before either arm plays a game."""
     doc = read(plan / (lane + ".json"))
     rows = doc["matches"]
     if lane != "screen":
-        rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": 3}.get(lane, 4))
+        rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": DEFENSE_BATCH}.get(lane, 4))
     manifest = {"matches": rows}
+    if lane == "defense":
+        retry = defense_recheck(doc["matches"], rows, n, candidate)
+        if retry:
+            rows.append(retry["match"])
+            manifest["recheck"] = retry["run"]
+        return manifest
     rotation = doc.get("rotation", {})
     if lane in ("attack", "external") and n == rotation.get("next_batch"):
         slots = ("recheck", "shared_loss", "defense_recheck") if lane == "external" else ("recheck",)

@@ -347,6 +347,49 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(chunk(upcoming, 8, 3), rows[5:8])
             self.assertEqual(chunk(ordered, 7, 3), sweep[:3])
 
+    def test_defense_replays_only_a_regular_loss_after_gameplay_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidate = root / "current"
+            previous = root / "previous"
+            candidate.mkdir()
+            previous.mkdir()
+            save(previous / "identity.json", {"lib/econ.rkt": "old"})
+            save(candidate / "identity.json", {"lib/econ.rkt": "new"})
+            rows = [
+                dict(bot="Z", opponent="PC", map="arena", random_seed=i,
+                     p2_cheese_profile=f"opener-{i}")
+                for i in range(9)
+            ]
+            run = root / "runtime/runs/100-defense"
+            for arm in ("baseline", "candidate"):
+                (run / arm).mkdir(parents=True)
+                save(run / arm / "summary.json", {"matches": []})
+            save(run / "job.json", {"number": 0, "candidate": previous.name})
+            save(run / "fixtures.json", {"matches": rows[:3] + [rows[7]]})
+            save(run / "comparison.json", {"missing_or_invalid": [], "pairs": [
+                {"fixture": ["Z", "PC", "arena", i], "delta": -1}
+                for i in (7, 1)
+            ]})
+
+            def batch(pool, n=1, snap=candidate):
+                save(root / "defense.json", {"matches": pool})
+                with patch("pair.HOME", root), patch("pair.ROOT", root):
+                    return ladder_manifest("defense", root, n, snap)
+
+            retry = batch(rows)
+            self.assertEqual(retry["matches"], rows[3:6] + [rows[1]])
+            self.assertEqual(retry["recheck"], run.name)
+            self.assertEqual(batch(rows, 2), {"matches": rows[6:]})
+            self.assertEqual(batch(rows, snap=previous), {"matches": rows[3:6]})
+            changed = [rows[0], dict(rows[1], p2_cheese_profile="changed"), *rows[2:]]
+            self.assertEqual(batch(changed), {"matches": rows[3:6]})
+            self.assertEqual(batch(rows[:3]), {"matches": rows[:3]})
+            save(run / "candidate/summary.json", {"matches": [
+                dict(bot1="Z", bot2="PC", map="arena", random_seed=1, timed_out=True)
+            ]})
+            self.assertEqual(batch(rows), {"matches": rows[3:6]})
+
     def test_attack_retry_is_a_bonus_game_once_after_a_gameplay_edit(self):
         with tempfile.TemporaryDirectory() as tmp, patch("pair.HOME", Path(tmp)):
             root = Path(tmp)
