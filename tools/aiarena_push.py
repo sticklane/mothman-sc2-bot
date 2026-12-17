@@ -4,6 +4,20 @@ import re
 import subprocess
 
 
+def saved_upload(api_get, bot_id, expected_md5):
+    """A failed PATCH response can arrive after the server saved the package."""
+    bot = api_get(f"bots/{bot_id}/")
+    if (
+        isinstance(bot, dict)
+        and bot.get("id") == bot_id
+        and bot.get("bot_zip_updated")
+        and bot.get("bot_zip_md5hash") == expected_md5
+        and bot.get("bot_data_enabled") is True
+    ):
+        return bot
+    return None
+
+
 def push_targets(specs, before):
     if not re.fullmatch("[0-9a-f]{40}", before) or before == "0" * 40:
         raise ValueError("Expected the previous main commit from the push event")

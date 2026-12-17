@@ -8,7 +8,7 @@ from contextlib import chdir
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from aiarena_push import push_targets
+from aiarena_push import push_targets, saved_upload
 
 
 def git(*args):
@@ -16,6 +16,16 @@ def git(*args):
 
 
 class PushTests(unittest.TestCase):
+    def test_upload_readback_requires_the_requested_state(self):
+        current = dict(id=9, bot_zip_updated="2026-12-17T12:00:00Z",
+                       bot_zip_md5hash="c" * 32, bot_data_enabled=True)
+        for value in (None, [], {}, dict(current, id=8), dict(current, bot_zip_updated=None),
+                      dict(current, bot_data_enabled=False), dict(current, bot_zip_md5hash="a" * 32)):
+            self.assertIsNone(saved_upload(lambda path: value, 9, "c" * 32))
+        calls = []
+        self.assertEqual(saved_upload(lambda path: calls.append(path) or current, 9, "c" * 32), current)
+        self.assertEqual(calls, ["bots/9/"])
+
     def test_shallow_push_ending_with_tools_keeps_earlier_packages(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
             git("init", "-q", "-b", "main", "source")

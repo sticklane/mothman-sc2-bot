@@ -120,12 +120,19 @@ jobs:
               except Exception:
                   return "", None
 
-          def curl_json(args, timeout_s=None):
+          from tools.aiarena_push import push_targets, saved_upload
+
+          def curl_json(args, timeout_s=None, verify_upload=None):
               is_upload = any(isinstance(a, str) and a.startswith("bot_zip=@") for a in args)
               eff_timeout = str(timeout_s if timeout_s is not None else (180 if is_upload else 45))
               last_code, last_body = 0, ""
               for attempt in range(6):
                   if attempt > 0:
+                      if verify_upload and (last_code == 0 or last_code >= 500):
+                          saved = verify_upload()
+                          if saved is not None:
+                              print(f"Verified saved upload for bot #{saved['id']} after HTTP {last_code}")
+                              return 200, json.dumps(saved)
                       time.sleep(0.3)
                   res = subprocess.run(
                       ["curl", "-sS", "--max-time", eff_timeout, "-w", "\n%{http_code}", *args],
@@ -297,8 +304,6 @@ jobs:
                       or spec[4].split("-")[-1].lower() in wanted
                   ]
           else:
-              from tools.aiarena_push import push_targets
-
               targets = push_targets(BOT_SPECS, os.environ["PUSH_BEFORE"])
 
           if not targets:
@@ -325,13 +330,19 @@ jobs:
                   local_md5 = hashlib.md5(fh.read()).hexdigest()
 
               print(f"Deploying {bot_name} ({cohort}, ID {bot_id}, local_md5={local_md5}) from {upload_zip}...")
+              def read_upload():
+                  return saved_upload(api_get, bot_id, local_md5)
+
               code, body = curl_json([
                   "-X", "PATCH",
                   "-H", f"Authorization: Token {token}",
                   "-F", f"bot_zip=@{upload_zip}",
                   "-F", "bot_data_enabled=true",
                   f"https://aiarena.net/api/bots/{bot_id}/",
-              ])
+              ], verify_upload=read_upload)
+              if (code == 0 or code >= 500) and (saved := read_upload()) is not None:
+                  print(f"Verified saved upload for {bot_name} after HTTP {code}")
+                  code, body = 200, json.dumps(saved)
               if not (200 <= code < 300):
                   print(f"ERROR deploying {bot_name}: HTTP {code}\n{body}", file=sys.stderr)
                   sys.exit(1)
