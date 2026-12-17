@@ -453,21 +453,9 @@
   (define th-eta (ht-fl etas th-sym 50.0)) ; physics: > 20.5s default TownHall build remaining time
   (define th-sup-per
     (if (eq? race 'Zerg) SC2-HATCHERY-SUPPLY-PROVIDED SC2-TOWN-HALL-SUPPLY-PROVIDED))
-  (define pend-th-sup-total (* pend-ths th-sup-per))
-  ;; `bot-runtime` passes `pending-supply` strictly in provider supply points (`8` per Depot/Pylon/Overlord,
-  ;; `0` for TownHalls), whereas simulators (`headless-macro-sim`) may include `pend-th-sup-total` (`15`/`6`,
-  ;; non-multiples of `8` for 1-3 THs). Never wipe provider supply points to 0 when a TownHall starts!
-  (define pend-includes-th?
-    (and (> pend-ths 0)
-         (>= pend-sup pend-th-sup-total)
-         (or (not (= (modulo pend-sup SC2-SUPPLY-PER-PROVIDER) 0))
-             (and (>= sup-used sup-cap) (= bldg-pend-providers 0))) ; physics: discount 71s incomplete TH when hard-blocked
-         (or (eq? race 'Zerg)
-             (>= (- pend-sup pend-th-sup-total) bldg-prov-sup))))
-  (define prov-pend-sup
-    (if pend-includes-th?
-        (max bldg-prov-sup (- pend-sup pend-th-sup-total))
-        (max bldg-prov-sup pend-sup)))
+  ;; Pending providers and town halls are separate inputs. A supply block
+  ;; cannot reduce the capacity of an Overlord already morphing.
+  (define prov-pend-sup (max bldg-prov-sup pend-sup))
   (define pend-th-supply
     (if (and (< sup-used sup-cap) ; physics: pend-th-supply = 0 whenever sup-used >= sup-cap so 71s Nexus never suppresses 8s unblock Pylon
              (> pend-ths 0)

@@ -1082,26 +1082,47 @@
      (hash-set! memo 'mining-line-stage (cons key pt))
      pt]))
 
-;; With the main still mining, keep a resting army within a short ground
-;; march of both nearby expansions. A cliff can separate adjacent lines.
+;; Cover a third base while it builds. A walking builder cannot establish
+;; a new defense site. Once finished, the usual staffing check applies.
+(define (third-foundation fp)
+  (define halls (frame-perception-ally-ths fp))
+  (and (= (length halls) 3)
+       (for/or ([th (in-list halls)])
+         (define b (rec-hash th))
+         (and (memq (rec-sym th) '(nexus hatchery command-center))
+              (grounded-ally-th? th)
+              (not (hash-ref b 'in-transit? #f))
+              (< 0.0 (to-fl (hash-ref b 'build-progress 0.0) 0.0) SC2-BUILD-COMPLETE-PROGRESS)
+              (not (memq th (fp-dying-in-progress-bldgs fp)))
+              (cons (rec-x th) (rec-y th))))))
+
+;; Keep a resting army within a short ground march of both nearby
+;; expansions. A cliff can separate adjacent mineral lines.
 (define (mining-line-stage fp home-xy memo)
   (define walk (frame-perception-pathing-ref fp))
   (define halls (frame-perception-ally-completed-ths fp))
-  (and walk (>= (length halls) 3)
-       (let ([staffed
-              (sort-bases-from-home
-               (for/list ([th (in-list halls)]
-                          #:when (and (grounded-ally-th? th)
-                                      (>= (or (hash-ref (rec-hash th) 'assigned-harvesters #f) 0)
-                                          STAGE-SPINE-ACTIVE-HARVESTERS)))
-                 (cons (rec-x th) (rec-y th)))
-               home-xy)])
-         (and (>= (length staffed) 3)
-              (let* ([a (second staffed)] [b (third staffed)]
-                     [ax (car a)] [ay (cdr a)] [bx (car b)] [by (cdr b)])
+  (and walk (>= (length halls) 2)
+       (let* ([staffed
+               (sort-bases-from-home
+                (for/list ([th (in-list halls)]
+                           #:when (and (grounded-ally-th? th)
+                                       (>= (or (hash-ref (rec-hash th) 'assigned-harvesters #f) 0)
+                                           STAGE-SPINE-ACTIVE-HARVESTERS)))
+                  (cons (rec-x th) (rec-y th)))
+                home-xy)]
+              [outer (cond [(>= (length staffed) 3) (third staffed)]
+                           [(and (= (length staffed) 2) (= (length halls) 2))
+                            (third-foundation fp)]
+                           [else #f])])
+         (and outer
+              (let* ([a (second staffed)] [b outer]
+                     [ax (car a)] [ay (cdr a)] [bx (car b)] [by (cdr b)]
+                     [outer-distance (dist2d bx by (car home-xy) (cdr home-xy))])
                 (and (fl<= (dist2d (caar staffed) (cdar staffed) (car home-xy) (cdr home-xy))
                            4.0) ; physics: active starting town hall
-                     (fl<= (dist2d bx by (car home-xy) (cdr home-xy))
+                     (fl> outer-distance 18.0) ; physics: separate from the main
+                     (fl<= outer-distance OWN-TERRITORY-RADIUS-TILES)
+                     (fl<= (dist2d ax ay (car home-xy) (cdr home-xy))
                            OWN-TERRITORY-RADIUS-TILES)
                      (fl> (dist2d ax ay bx by) 18.0) ; physics: distinct local defense zones
                      (let ([pt (cached-mining-stage memo walk a b)])

@@ -82,7 +82,7 @@
    gas                  ;; Exact-Nonnegative-Integer
    supply-used          ;; Exact-Nonnegative-Integer
    supply-cap           ;; Exact-Nonnegative-Integer
-   pending-supply       ;; Exact-Nonnegative-Integer
+   pending-supply       ;; Supply points from pending providers only. Town halls use counts and ETAs.
    larva-count          ;; Exact-Nonnegative-Integer
    mineral-harvesters   ;; Exact-Nonnegative-Integer
    gas-harvesters       ;; Exact-Nonnegative-Integer

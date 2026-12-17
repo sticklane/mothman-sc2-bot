@@ -140,8 +140,10 @@
              (unit-list-identical? (frame-perception-ally-detectors fp1)
                                    (frame-perception-ally-detectors fp2))
              (or queens-same? unassigned-inject-queen-delta-ok?)
-             (unit-list-identical? (frame-perception-ally-ths fp1)
-                                   (frame-perception-ally-ths fp2))
+             ;; Construction, lift and staffing can change a staging route
+             ;; even when every fighter and town hall stays in place.
+             (eq? (frame-perception-pathing-ref fp1) (frame-perception-pathing-ref fp2))
+             (equal? (frame-perception-ally-ths fp1) (frame-perception-ally-ths fp2))
              (unit-list-identical? (frame-perception-ally-in-prog-bldgs fp1)
                                    (frame-perception-ally-in-prog-bldgs fp2))
              (unit-list-identical? (frame-perception-enemy-combat-units fp1)

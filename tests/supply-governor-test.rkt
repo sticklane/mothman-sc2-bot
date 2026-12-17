@@ -2,7 +2,7 @@
 
 (require rackunit racket/math
          "../lib/bot-runtime.rkt"
-         "../lib/macro/macro-types.rkt"
+         "../lib/macro/engine.rkt"
          "../lib/macro/resource-ledger.rkt"
          "../lib/macro/supply-governor.rkt"
          "../lib/perception/frame-perception.rkt"
@@ -96,3 +96,38 @@
   (check-false (near-third? (pylon-target 7100 #:used 78)))
   (check-false (near-third? (pylon-target 7100 #:raid? #t)))
   (check-true (near-third? (pylon-target 9800 #:raid? #t))))
+
+
+;; Replay 5207997 reached 28/28 with an Overlord egg and a third Hatchery
+;; under construction. Vary the cash, egg count and expansion independently.
+(define (hatch-supply pending #:used [used 28] #:cap [cap 28] #:cash [cash 115]
+                      #:extra [hatches 1] #:larvae [larvae 1] #:eta [eta 44.0])
+  (define ready (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1))
+  (macro-step-input
+   3828 'Zerg 'Terran cash 132 used cap pending larvae 18 3
+   ready (hash-set ready 'hatchery (+ 2 hatches))
+   (hasheq 'drone 21 'queen 1 'zergling 4 'larva larvae 'overlord 2)
+   #f '() '(metabolic-boost)
+   (hasheq 'worker 18 'larva larvae 'townhall-any 1 'hatchery 1)
+   (hasheq) (hasheq 'hatchery eta) #f #f #f #f
+   (hasheq 'main '(32.5 . 32.5) 'natural '(56.5 . 32.5) 'third '(52.5 . 60.5))))
+
+(define (supply-orders input)
+  (define st (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st #t)
+  (define out (step-macro-engine! st input))
+  (append (map macro-order-sym (macro-step-output-orders out))
+          (for/list ([r (in-list (macro-step-output-reservations out))])
+            (ledger-request-id (ledger-reservation-req r)))))
+
+(test-case "A pending Hatchery cannot consume supply from an Overlord egg"
+  (define (requests pending #:cash [cash 115] #:extra [extra 1] #:cap [cap 28])
+    (length (filter (lambda (s) (eq? s 'overlord))
+                    (supply-orders (hatch-supply pending #:cash cash #:extra extra #:cap cap)))))
+  (for ([cash '(15 115)])
+    (check-equal? (requests 8 #:cash cash #:extra 0) 0)
+    (check-equal? (requests 8 #:cash cash) 0)
+    (check-equal? (requests 16 #:cash cash #:extra 2) 0)
+    (check-equal? (requests 0 #:cash cash) 1))
+  ;; Losing six more points still calls for a second Overlord.
+  (check-equal? (requests 8 #:cap 22) 1))

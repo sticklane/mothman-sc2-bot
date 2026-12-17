@@ -23,6 +23,7 @@
          racket/math
          racket/runtime-path
          "sc2-common.rkt"
+         (only-in "sc2-game-constants.rkt" SC2-SUPPLY-PER-PROVIDER)
          "bot-runtime.rkt"
          "macro/engine.rkt"
          "mirror-mind-predictor.rkt"
@@ -1454,7 +1455,7 @@
        gas-v
        sup-u
        sup-c
-       (prng 8)
+       (* SC2-SUPPLY-PER-PROVIDER (prng 8))
        (add1 (prng 6))
        (+ 12 (prng 40))
        (* 3 (prng 4))

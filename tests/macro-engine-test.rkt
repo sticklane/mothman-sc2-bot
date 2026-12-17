@@ -829,7 +829,8 @@
       (define sym (vector-ref t 2))
       (define cnt (vector-ref t 3))
       (define tslot (vector-ref t 5))
-      (set! pend-sup (+ pend-sup (vector-ref t 4)))
+      (when (eq? sym (race-supply-sym race))
+        (set! pend-sup (+ pend-sup (vector-ref t 4))))
       (unless (memq tslot '(worker larva))
         (hash-set! busy-slots tslot (+ cnt (hash-ref busy-slots tslot 0))))
       (case k
@@ -2200,12 +2201,16 @@
   (check-equal? (* (length CANONICAL-MACRO-SIM-RACES) (length CANONICAL-MACRO-SIM-SCRIPTS))
                 33
                 "sim-01: Canonical matrix defines 33 trajectories (9 peaceful + 24 reactive)")
-  ;; Zerg peaceful opening verifies 2-per-larva Zergling spawn + <2% supply block + 0 failures
-  (define z-clean
-    (run-headless-macro-trajectory 'Zerg 'peaceful-macro-mirror
-                                   #:horizon-frames (SC2-SECONDS->FRAMES 260.0)))
-  (check-true (hms-trajectory-result-passed? z-clean)
-              "sim-02: Zerg ZvZ opening passes 2m/4m pro-curve and supply invariants")
+  ;; Starting the fourth on time must also leave enough for the army.
+  ;; Run past six minutes so the next simulator step checks the deadline.
+  (for ([script '(peaceful-macro-mirror peaceful-macro-cross)])
+    (define z-clean
+      (run-headless-macro-trajectory 'Zerg script
+                                     #:horizon-frames (+ (SC2-SECONDS->FRAMES 360.0)
+                                                         HMS-DEFAULT-DT-FRAMES)))
+    (check-true (hms-trajectory-result-passed? z-clean)
+                (format "sim-02: ~a through 6m: ~a" script
+                        (hms-trajectory-result-diagnostics z-clean))))
   ;; Reactive cloak trajectory verifies < 2.0s branch / 4:05 detection deadline
   (define p-cloak
     (run-headless-macro-trajectory 'Protoss 'cloaked-dt-3m50
@@ -3072,7 +3077,8 @@
       (define sym (vector-ref t 2))
       (define cnt (vector-ref t 3))
       (define tslot (vector-ref t 5))
-      (set! pend-sup (+ pend-sup (vector-ref t 4)))
+      (when (eq? sym (race-supply-sym race))
+        (set! pend-sup (+ pend-sup (vector-ref t 4))))
       (unless (memq tslot '(worker larva))
         (hash-set! busy-slots tslot (+ cnt (hash-ref busy-slots tslot 0))))
       (case k
@@ -7260,7 +7266,7 @@
   (define rep-reqs (ledger-committed-requests ldg-rep))
   (define inp-blk74
     (mk-step-input #:frame 9000 #:race 'Protoss #:minerals 250 #:gas 100
-                   #:supply-used 74 #:supply-cap 70 #:pending-supply 15
+                   #:supply-used 74 #:supply-cap 70 #:pending-supply 0
                    #:mineral-harvesters 30 #:gas-harvesters 6
                    #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'gateway 4)
                    #:total-bldgs (hasheq 'nexus 3 'pylon 6 'gateway 4)

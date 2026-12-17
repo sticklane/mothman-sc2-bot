@@ -1541,9 +1541,10 @@
                ht))
          (hash-update ht1 tid add1 0)]
         [else ht])))
-  ;; Exact pending supply points (`8` per depot/pylon/overlord, `15` per CC/Nexus, `6` per Hatchery)
+  ;; Match the live observation. Town halls contribute via their own ETA.
+  (define provider (race-supply-sym race))
   (define pend-sup-points
-    (for/sum ([t (in-list tasks)])
+    (for/sum ([t (in-list tasks)] #:when (eq? provider (hms-in-progress-id t)))
       (hms-in-progress-supply-provided t)))
 
   ;; Physical map pad & geyser caps

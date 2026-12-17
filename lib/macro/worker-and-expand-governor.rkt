@@ -1301,6 +1301,11 @@
        (hash-set! *geyser-base-history-table* st (list frame cur-live-ht tracked-deaths)))
      (compute-besieged-vents-from-deaths frame input fp dedup-ready-th-pts live-gs tracked-deaths)]))
 
+;; The unpressured fourth must be reachable when production switches
+;; from Drones to army. One extra egg replaces the Drone building it.
+(define (six-minute-drone-target enemy-race)
+  (if (eq? enemy-race 'Zerg) 42 50)) ; pro-data: ZvZ and ZvP/ZvT worker curves after morphs
+
 (define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -2929,7 +2934,9 @@
          (not under-attack?)
          (not active-base-perim-rush-threat?)
          (not (memq posture '(defend-rush defend-worker-rush cheese-commit)))
-         (>= workers (if (= t-bases 3) 44 52)) ; pro-data: >= 44w unlocks 4th Hatchery, >= 52w unlocks 5th Hatchery Larva production
+         (>= workers (if (= t-bases 3)
+                         (min 44 (six-minute-drone-target enemy-race)) ; pro-data: fourth Hatchery
+                         52)) ; pro-data: fifth Hatchery
          (or (>= b4-mobile-army-sup 10.0)      ; pro-data: >= 10.0 mobile combat supply on unpressured map
              (>= ally-army-sup 16.0))          ; pro-data: >= 16.0 total defender supply (Queens + mobile units)
          (or (<= owm-enemy-army-p50-we 0.0)
@@ -4011,11 +4018,11 @@
                (>= workers (if (eq? enemy-race 'Zerg) 56 65))) ; pro-data: 56w ZvZ vs 65w ZvT/ZvP 8m Drone target (accounts for morphs)
           (min 0.15 raw-goal-larva-frac)] ; governor-param: <= 0.15 Drone Larva share above 450M once 8m Drone target met
          [(and (<= frame 8064) ; pro-data: <= 6:00 (8064f) 6m army & 4th-base benchmark window
-               (>= workers (if (eq? enemy-race 'Zerg) 42 50)) ; pro-data: 42w ZvZ / 50w ZvP-ZvT 6m hatched Drone target met
+               (>= workers (six-minute-drone-target enemy-race))
                (< (resource-ledger-avail-min ledger) 220)) ; physics: < 220M preserves minerals for gas army & 300M 4th Hatchery
           0.0] ; physics: 0.0 breaks <220M Zeno Drone nibble while >= 220G Vespene awaits Roach/Hydra morphs
          [(and (<= frame 8064) ; pro-data: <= 6:00 (8064f) 6m army & 4th-base benchmark window
-               (>= workers (if (eq? enemy-race 'Zerg) 42 50))) ; pro-data: 42w ZvZ / 50w ZvP-ZvT 6m hatched Drone target met
+               (>= workers (six-minute-drone-target enemy-race)))
           (min 0.20 raw-goal-larva-frac)] ; governor-param: <= 0.20 Drone Larva share pours >= 80% Larvae into 6m gas army
          [(< (resource-ledger-avail-min ledger) 200) ; physics: < 200M mineral liquidity floor
           (min (if (<= frame 10800) 0.35 0.50) raw-goal-larva-frac)] ; governor-param: 0.35 blends Drones + gas army cleanly toward 8m
@@ -5016,7 +5023,7 @@
                   (< (resource-ledger-avail-min ledger) 450)) ; physics: < 450M routes Larvae + minerals to Roaches/Hydras
              (and (<= (macro-step-input-frame input) 8100) ; pro-data: <= 6:01 (8100f) 6m army & 4th-Hatchery benchmark window
                   (>= total-workers-inc-eggs
-                      (if (eq? (macro-step-input-enemy-race input) 'Zerg) 43 51)) ; pro-data: >= 43w ZvZ / >= 51w ZvP-ZvT (42-43 / 49-50 hatched net of morphs)
+                      (add1 (six-minute-drone-target (macro-step-input-enemy-race input))))
                   (>= (resource-ledger-avail-gas ledger) 200) ; physics: >= 200G unspent Vespene waiting on Larvae & minerals for Roaches/Hydras
                   (< (resource-ledger-avail-min ledger) 450)) ; physics: < 450M preserves 300M 4th Hatchery + 100-150M Roach/Hydralisk morphs
              (and (<= (macro-step-input-frame input) 10800) ; pro-data: <= 8:02 (10800f) 8m army & 5th-Hatchery benchmark window
@@ -5029,7 +5036,7 @@
          (or zerg-pre6m-gas-flush-hold?
              (and (not max-larva-quota) ; physics: post-Step-6 leftover Larva top-off pass
                   (or zerg-topoff-larva-resv-blocked?
-                      (and (>= workers (if (eq? (macro-step-input-enemy-race input) 'Zerg) 42 50)) ; pro-data: 42w ZvZ / 50w ZvP-ZvT 6m hatched Drone baseline reached
+                      (and (>= workers (six-minute-drone-target (macro-step-input-enemy-race input)))
                            (>= (resource-ledger-avail-gas ledger) 200) ; physics: >= 200G unspent Vespene waiting on minerals for gas army
                            (< (resource-ledger-avail-min ledger) 220))))))) ; physics: < 220M post-6m prevents 50M Zeno Drone nibbles
   (cond
