@@ -91,6 +91,20 @@
         (cons 160.0 160.0)                ; P12: enemy main
         (cons 143.0 151.0)))              ; near-duplicate of P11 (< 8t) -> must dedup!
 
+;; An enemy sweep over a fogged expansion supplies no scouting evidence.
+(let ([owm (make-opponent-world-model 'Terran)])
+  (define (observe frame alliance)
+    (step-opponent-world-model!
+     owm (mk-ring-obs frame 'Terran '() '() #:expansion-pads MAP-12-PADS
+                      #:effects (list (hasheq 'effect-id 6 'alliance alliance
+                                              'x 132.0 'y 150.0 'radius 13.0))))
+    (for/first ([pad (in-list (owm-expansion-ring-pad-entries owm))]
+                #:when (and (= (vector-ref pad 0) 142.0) (= (vector-ref pad 1) 150.0)))
+      (vector-ref pad 2)))
+  (check! (< (observe 7400 4) 7400) "Hostile scan preserves an unvisited expansion")
+  (check! (= (observe 7404 1) 7404) "Our scan visits a covered expansion")
+  (check! (= (observe 7408 4) 7404) "Enemy scan cannot renew our visit"))
+
 ;; T1.1 & T1.2: Ingestion, deduplication, own-base exclusion, visit rotation & scanner sweep
 (let* ([owm (make-opponent-world-model 'Terran)]
        [own-bases (list (cons 32.0 32.0) (cons 50.0 42.0) (cons 68.0 30.0))]
@@ -111,7 +125,7 @@
            (mk-ring-obs 7450 'Terran
                         (list (hasheq 'id 2 'type 'observer 'x 158.0 'y 158.0))
                         '()
-                        #:effects (list (hasheq 'type 'scanner-sweep 'x 142.0 'y 150.0))))]
+                        #:effects (list (hasheq 'type 'scanner-sweep 'alliance 1 'x 142.0 'y 150.0))))]
        [stale-cnt-1 (owm-stale-ring-pad-count owm 7450 #:own-base-pts own-bases #:min-stale-frames 1344)]
        ;; Next stalest closest to enemy main should rotate to enemy 3rd (125,155) (d=35.4t vs 40.3t for 4th)!
        [p-second (owm-next-stale-ring-pad owm 7450 #:own-base-pts own-bases #:min-stale-frames 1344)]

@@ -420,6 +420,12 @@
                    (sc2-player-common 1 minerals vespene 44 24 8 16 0 4 0 3)
                    units '() '() #f '() '() '() '() '() '()))
 
+(let* ([scan (sc2-effect 6 (list (sc2-point2d 81.4 99.7)) 4 2 0.0)]
+       [obs (struct-copy sc2-observation decoded-obs [effects (list scan)])]
+       [effect (car (hash-ref (sc2-observation->runtime-obs-hash obs) 'effects))])
+  (check-eqv "Zero-radius Scanner Sweep uses spell radius" (hash-ref effect 'radius) 13.0)
+  (check-eqv "Scanner Sweep preserves hostile alliance" (hash-ref effect 'alliance) 4))
+
 ;; Bug #8: Gas harvester near Extractor (`<= 3.5` tiles) or targeting Extractor is not re-ordered
 (define bug8-obs
   (make-test-obs

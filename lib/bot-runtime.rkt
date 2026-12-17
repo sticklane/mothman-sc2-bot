@@ -286,6 +286,7 @@
   (define fp
     (build-frame-perception
      fr au ab eu eb
+     #:effects (hash-ref obs 'effects '())
      #:map-grids (hash-ref obs 'map-grids #f)
      #:minerals (hash-ref obs 'minerals 0)
      #:vespene (hash-ref obs 'gas 0)
@@ -294,7 +295,7 @@
      #:race (if (and (symbol? r0) (not (eq? r0 'Unknown))) r0 (hash-ref obs 'race 'Unknown))
      #:skip-build-order? skip-bo?))
   (when (live-bot-runtime? rt)
-    (set-box! (rt-frame-perception-box rt) (vector fr au raw-ab eu eb skip-bo? fp)))
+    (set-box! (rt-frame-perception-box rt) (vector fr au raw-ab eu eb skip-bo? fp (hash-ref obs 'effects '()))))
   fp)
 
 (define (rt-ensure-frame-perception! rt obs)
@@ -311,7 +312,8 @@
            (eq? (vector-ref v 2) ab)
            (eq? (vector-ref v 3) eu)
            (eq? (vector-ref v 4) eb)
-           (eq? (vector-ref v 5) skip-bo?))
+           (eq? (vector-ref v 5) skip-bo?)
+           (eq? (vector-ref v 7) (hash-ref obs 'effects '())))
       (vector-ref v 6)
       (rt-build-frame-perception! rt obs)))
 
@@ -15474,6 +15476,7 @@
        (build-frame-perception
         frame (prepare-ally-units-for-tactics ally-units enemy-units enemy-bldgs tac-excl-tags)
         non-tumor-ally-bldgs enemy-units enemy-bldgs
+        #:effects (hash-ref obs 'effects '())
         #:map-grids map-grids
         #:minerals (hash-ref obs 'minerals 0) #:vespene (hash-ref obs 'gas 0)
         #:supply-used (hash-ref obs 'supply-used 0) #:supply-cap (hash-ref obs 'supply-cap 0)

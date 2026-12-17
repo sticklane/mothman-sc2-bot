@@ -4321,6 +4321,7 @@
            0.0
            (sim-verdict-trade-ratio
             (simulate-squad-engagement pooled-allies siege-e-units
+                                       #:revealed-tags (frame-perception-revealed-tags fp)
                                        #:ally-buildings (frame-perception-ally-static-def fp)
                                        #:enemy-buildings siege-e-bldgs
                                        #:ally-upgrades ally-upgrades
@@ -10135,6 +10136,7 @@
        (define sim-memo-sig
          (vector tags
                  (frame-perception-prismatic-alignment-tags fp)
+                 (frame-perception-revealed-tags fp)
                  (inexact->exact (round (* 2.0 cx))) ; physics: 0.5t squad centroid resolution
                  (inexact->exact (round (* 2.0 cy)))
                  (inexact->exact (round (* 2.0 eval-x))) ; physics: 0.5t eval target resolution

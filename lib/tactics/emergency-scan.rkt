@@ -36,14 +36,11 @@
        (lambda (a _)
          (and (memq (fp-entry-sym a) '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
               (let ([u (fp-entry-unit a)])
-                (or (eq? (hash-ref u 'detected? #f) #t)
-                    (eqv? (hash-ref u 'cloak 0) 2)))))) ; sc2-constant: CloakedDetected
+                (fp-explicitly-detected? u)))))
       (for/or ([e (in-list effects)])
-        (and (hash? e)
-             (or (eqv? (hash-ref e 'effect-id #f) 6) ; sc2-constant: Scanner Sweep
-                 (eq? (hash-ref e 'type #f) 'scanner-sweep))
-             (or (hash-ref e 'friendly? #f) (memq (hash-ref e 'alliance #f) '(1 2 self ally)))
-             (near? x y (hash-ref e 'x #f) (hash-ref e 'y #f) 12.5))))) ; physics: scan radius minus edge margin
+        (and (eq? (fp-scan-side e) 'ally)
+             (near? x y (hash-ref e 'x) (hash-ref e 'y)
+                    (max 0.0 (- (fp-scan-radius e) 0.5))))))) ; physics: half-tile edge margin
 
 (define (spine-scan-point fp effects frame state)
   (for/or ([e (in-list effects)] #:when (spine? e))

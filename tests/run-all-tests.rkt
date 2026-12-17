@@ -55,6 +55,7 @@
     "counter-comp-solver-test.rkt"
     "tactics-squad-and-sim-test.rkt"
     "prismatic-alignment-test.rkt"
+    "scan-coverage-test.rkt"
     "pro-spellcaster-micro-test.rkt"
     "squad-tactics-test.rkt"
     "fairplay-budget-test.rkt"
