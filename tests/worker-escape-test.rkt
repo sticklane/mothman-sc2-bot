@@ -220,6 +220,38 @@
                        (list (hash-set foe 'is-hallucination #t)))])
     (check-true (hash-empty? (orders enemies)))))
 
+(test-case "A remote Gather can enter siege range before leaving the source base"
+  (define halls (list (unit 500 'hatchery 40.0 40.0) (unit 501 'hatchery 80.0 40.0)))
+  (define patches (list (unit 600 'mineral-field 84.0 40.0)
+                        (unit 601 'mineral-field 45.0 40.0)))
+  (define remote (hash-set* (unit 100 'drone 42.0 40.0) 'order-ability-id 1183 'order-target-id 600))
+  (define ws (list remote (hash-set* remote 'id 101 'order-target-id 601)
+                   (move (unit 102 'drone 42.0 40.0) 80.0 40.0)))
+  (define (orders foe [halls halls] [patches patches])
+    (define fp (build-frame-perception 8500 ws halls (list foe) null #:race 'Zerg))
+    (worker-escapes fp #f ws null (hasheqv) (lambda (_) #t) (hasheqv)
+                    #:patches patches #:halls halls))
+  (define threat (unit 700 'tempest 61.0 40.0))
+  (define exits (orders threat))
+  (define (pending effects)
+    (define fp (build-frame-perception 8500 ws halls (list threat) null #:race 'Zerg))
+    (worker-escapes fp #f ws effects (hasheqv) (lambda (_) #t) (hasheqv)
+                    #:patches patches #:halls halls #:raid-pending? (lambda (id) (= id 100))))
+  (check-true (hash-empty? (pending null)))
+  (check-true (hash-has-key? (pending (list (vector 42.0 40.0 1.5 2.35 2.85))) 100))
+  (check-equal? (hash-keys exits) '(100))
+  (check-true (< (car (hash-ref exits 100)) 42.0))
+  ;; The same crossing matters between closer bases where the two
+  ;; resource radii overlap. If both are on one line, leave it alone.
+  (define closer (list (car halls) (unit 501 'hatchery 65.0 40.0)))
+  (define patch (unit 600 'mineral-field 64.0 40.0))
+  (check-equal? (hash-keys (orders threat closer (list patch))) '(100))
+  (check-true (hash-empty? (orders threat (cons (unit 502 'hatchery 53.0 40.0) closer) (list patch))))
+  (check-true (hash-empty? (orders (hash-set threat 'x 70.0))))
+  (check-true (hash-empty? (orders (hash-set threat 'type 'marine))))
+  (check-true (hash-empty? (orders (hash-set* threat 'type 'stalker 'x 54.0))))
+  (check-true (hash-empty? (orders (hash-set threat 'y 53.0)))))
+
 ;; A transfer can be safe on departure and intercepted outside the raid
 ;; perimeter of either base. Keep the original mining order until contact.
 (define cross-patches

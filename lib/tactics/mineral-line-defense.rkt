@@ -180,6 +180,8 @@
 (define (melee-raider? sym) (memq sym '(zergling zealot)))
 (define melee-contact-radius 1.5) ; physics: touching radii plus melee reach and movement between observations
 
+(define worker-retry-sec 1.07) ; governor-param: time between individual move attempts
+
 (define (recent-damage? w frame hits)
   (define last-hit (hash-ref hits (hash-ref w 'id 0) #f))
   (and last-hit (<= 0 (- frame last-hit) (SC2-SECONDS->FRAMES 2.14)))) ; physics: 48 loops of damage history
@@ -1115,7 +1117,6 @@
      (when (and allow-raid-evac? (not peaceful-mineral-lines?))
      (define grounded-th-cnt (length ready-gnd-ths))
      (define group-retry-sec 2.14) ; governor-param: reissue an active group move after 48 loops
-     (define worker-retry-sec 1.07) ; governor-param: time between individual move attempts
      (define single-line? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
      (define live-th-ids
        (for/seteqv ([th (in-list ready-gnd-ths)]) (hash-ref th 'id 0)))
@@ -3059,9 +3060,14 @@
        (define proposed
          (for/hasheqv ([v (in-list out-raid-commits)])
            (values (vector-ref v 0) (cons (vector-ref v 2) (vector-ref v 3)))))
+       (define (raid-pending? wid)
+         (define prior (hash-ref raid-evac-worker-ht wid #f))
+         (and prior (<= 0 (vector-ref prior 1) frame)
+              (< (- frame (vector-ref prior 1)) (SC2-SECONDS->FRAMES worker-retry-sec))))
        (define escapes (worker-escapes step-fp map-grids workers effects ret-wht available? proposed
                                        #:coordinate minimap-coordinate
-                                       #:patches step-mps #:halls ready-gnd-ths))
+                                       #:patches step-mps #:halls ready-gnd-ths
+                                       #:raid-pending? raid-pending?))
        (unless (hash-empty? escapes)
          ;; A competing proposal can claim a tag even when no click is
          ;; admitted. Remove both that proposal and its pending commit.

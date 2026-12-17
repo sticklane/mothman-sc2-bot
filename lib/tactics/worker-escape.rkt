@@ -15,7 +15,8 @@
 
 (define (worker-escapes fp grids workers effects returning available? proposed
                         #:coordinate [coordinate round]
-                        #:patches [patches null] #:halls [halls null])
+                        #:patches [patches null] #:halls [halls null]
+                        #:raid-pending? [raid-pending? (lambda (_) #f)])
   (define home (and (hash? grids) (hash-ref grids 'our-ground-bfs #f)))
   (define exposed? (make-worker-route-check fp home #:circles effects))
   (define blocked? (make-worker-route-check fp home #:circles effects #:weapons? #f))
@@ -42,30 +43,49 @@
     (and b (memq b (frame-perception-ally-gas-bldgs fp))
          (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
          b))
-  (define (near-hall? x y)
-    (for/or ([h (in-list halls)])
-      (<= (distance x y (hash-ref h 'x) (hash-ref h 'y)) SC2-BASE-RESOURCE-RADIUS)))
+  (define (near? h x y)
+    (<= (distance x y (hash-ref h 'x) (hash-ref h 'y)) SC2-BASE-RESOURCE-RADIUS))
+  (define breach-radius 16.0) ; physics: mineral defense breach perimeter
   (define (transfer-threat w ab x y tx ty)
-    (define (nearby? e)
+    (define (nearby? e leaving?)
+      ;; Long-range weapons can fire before the normal perimeter gives
+      ;; the camera a full group retry to turn the transfer around.
       (and (armed? e)
-           (<= (distance x y (fp-entry-x e) (fp-entry-y e)) 16.0))) ; physics: mineral defense breach perimeter
+           (let* ([stats (sc2-unit-combat-stats (fp-entry-sym e))]
+                  [contact (+ (unit-collision-radius 'drone) (hash-ref stats 'radius))]
+                  [warning (+ stride contact (hash-ref stats 'ground-range))])
+             ;; The local raid planner already protects departures
+             ;; against short-range fire. Do not compete for its camera.
+             (and (or (not leaving?) (> warning breach-radius))
+                  (<= (distance x y (fp-entry-x e) (fp-entry-y e))
+                      (max breach-radius warning))))))
     (and (pair? halls)
          (or (and (real? tx) (real? ty))
              (eq? (sc2-canonical-order-ability ab) 'harvest-gather))
-         (not (near-hall? x y))
          (let* ([tag (and (not tx) (hash-ref w 'order-target-id #f))]
                 [gas (and tag (gas-target tag))]
                 [resource (or gas (and tag (hash-ref (force by-tag) tag #f)))]
                 [px (or tx (and resource (hash-ref resource 'x #f)))]
                 [py (or ty (and resource (hash-ref resource 'y #f)))])
-           (and (real? px) (real? py) (near-hall? px py)
+           (and (real? px) (real? py)
+                (for/or ([h (in-list halls)]) (near? h px py))
+                ;; A Gather can still appear while an admitted raid
+                ;; order takes effect. Leave urgent spell dodges independent.
+                (not (raid-pending? (hash-ref w 'id)))
                 ;; Identify the guard on the actual path. A nearer
                 ;; enemy behind the worker can be off that path.
                 (let/ec found
+                  ;; A resource order identifies a remote transfer even
+                  ;; before departure. Keep local miners and unrelated
+                  ;; point moves under the line's existing command.
+                  (define leaving?
+                    (for/fold ([leaving? #f]) ([h (in-list halls)] #:when (near? h x y))
+                      (when (or (not resource) (near? h px py)) (found #f))
+                      #t))
                   ;; Match the approach to the blocked geyser footprint
                   ;; used when saturation issued the original order.
                   (exposed? x y px py #:gas-end (and gas 'destination)
-                            #:threat? (lambda (e) (and (nearby? e) (found e))))
+                            #:threat? (lambda (e) (and (nearby? e leaving?) (found e))))
                   #f)))))
   ;; A Nova only deals damage on detonation. If a wall rules out every
   ;; outward exit for a worker already in the blast, let it cross that
@@ -117,7 +137,7 @@
     (define threat
       (or caster (and (not hit) (not next) (transfer-threat w ab x y tx ty))
           (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
-               (fp-grid-nearest grid x y 16.0 #:pred armed?)))) ; physics: mineral defense breach perimeter
+               (fp-grid-nearest grid x y breach-radius #:pred armed?)))) ; physics: mineral defense breach perimeter
     (when (or threat hit)
       (define hx (if hit (vector-ref hit 0) (fp-entry-x threat)))
       (define hy (if hit (vector-ref hit 1) (fp-entry-y threat)))
