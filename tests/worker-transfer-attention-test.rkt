@@ -105,3 +105,34 @@
 (test-case "Evacuation and retreat retain priority over a staged worker transfer"
   (for ([region '(raid-evac nuke-evac urgent-retreat strategic-recall)])
     (check-equal? (run-transfer #:protect (camera-bid region 169.3 81.3 1.20 #t 12)) '())))
+
+(test-case "A withheld gather survives a one-miner shift, never a stale target"
+  (define state (make-worker-sat-state))
+  (define (request frame occupied [patches '(100 101)])
+    (define (worker tag target)
+      (sat-worker-info tag 'drone 66.0 153.0 (if (zero? target) 0 1183) target #f #f #f #f))
+    (define directives
+      (evaluate-worker-saturation-policy!
+       state #:loop frame #:race 'Zerg #:minerals 200 #:gas 100 #:gas-buildings '()
+       #:closed-loop? #t
+       #:workers (cons (worker 41 0)
+                       (for/list ([t (in-list occupied)] [i (in-naturals 50)]) (worker i t)))
+       #:bases (list (sat-base-info 1 'hatchery 65.5 149.5 #t #f (length occupied)
+                                    (* 2 (length patches)) #f patches))
+       #:minerals-fields
+       (for/list ([tag (in-list patches)])
+         (sat-mineral-info tag (+ 65.0 (- tag 100)) 154.5 900 1 #t))))
+    (for/first ([d (in-list directives)] #:when (eq? (sat-directive-reason d) 'idle-worker-recovery))
+      (sat-directive-target-tag d)))
+  (check-equal? (request start '(101)) 100)
+  (for ([age (in-range 4 160 4)])
+    (check-equal? (request (+ start age) (if (odd? (quotient age 32)) '(100) '(101))) 100))
+  (check-false (hash-has-key? (worker-sat-state-idle-last-loop state) 41))
+  (check-false (hash-has-key? (worker-sat-state-worker-patch-assignment state) 41))
+  (check-equal? (request (+ start 160) '(100 100)) 101)
+  (check-equal? (request (+ start 164) '() '(100)) 100)
+  (reset-worker-sat-state! state)
+  (check-equal? (request (+ start 168) '(100)) 101)
+  (commit-worker-saturation-directives! state (list (cons 41 3666)))
+  (check-equal? (hash-ref (worker-sat-state-worker-patch-assignment state) 41) 101)
+  (check-false (request (+ start 172) '(100))))

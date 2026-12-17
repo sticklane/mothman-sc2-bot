@@ -350,6 +350,8 @@
 
 (define PENDING-SAT-COMMITS-HT (make-weak-hasheq))
 (define MIN-STARVED-LATCH-HT (make-weak-hasheq))
+;; Unsent patch choices are neither cooldowns nor mining assignments.
+(define idle-proposals (make-weak-hasheq))
 
 (define (sat-sig-admitted? emitted-cmd-sigs actor-tag ability-id)
   (define ability-sym
@@ -393,6 +395,7 @@
 (define (reset-worker-sat-state! st)
   (hash-remove! PENDING-SAT-COMMITS-HT st)
   (hash-remove! MIN-STARVED-LATCH-HT st)
+  (hash-remove! idle-proposals st)
   (hash-remove! WSAT-SUBTICK-MEMO-HT st)
   (set-box! (worker-sat-state-last-loop st) 0) ; physics: frame 0 reset
   (hash-clear! (worker-sat-state-transfer-cooldown-until st))
@@ -731,6 +734,8 @@
     (reset-worker-sat-state! st))
   (set-box! (worker-sat-state-last-loop st) cur-loop)
   (hash-remove! PENDING-SAT-COMMITS-HT st)
+  (define previous-idle (hash-ref idle-proposals st #hasheqv()))
+  (hash-remove! idle-proposals st)
   (define pending-commits-rev '())
   (define (stage-commit! actor-tags ability-id commit-proc)
     (when (pair? actor-tags)
@@ -2041,6 +2046,8 @@
        [else
         (define idle-cd (if (> cur-loop 4032) 32 24)) ; governor-param: 32f post-3:00 vs 24f early idle retry cd
         (define idle-by-dst (make-hasheqv))
+        (define proposals (make-hasheqv))
+        (when closed-loop? (hash-set! idle-proposals st proposals))
         (define dst-cand-mins-ht (make-hasheqv))
         ;; After an evacuation a worker may be idle while still carrying
         ;; cargo. A gather order resumes mining. Never interrupt a return
@@ -2079,11 +2086,26 @@
               (when (pair? rem-ws)
                 (define k (min 3 (length rem-ws))) ; pro-data: <=3 workers per mineral patch prevents clumping
                 (define chunk (take rem-ws k))
-                (define best-min (pick-best-slot-patch (first chunk) cmins))
+                ;; Mining orders can alternate between patches more often
+                ;; than the camera can visit. Keep a pending choice within
+                ;; one miner of the best slot on this same safe line.
+                (define best (pick-best-slot-patch (first chunk) cmins))
+                (define old (hash-ref previous-idle (sat-worker-info-tag (first chunk)) #f))
+                (define best-min
+                  (or (and old (= (car old) dkey)
+                           (<= (hash-ref patch-worker-counts (cdr old) 0)
+                               (add1 (hash-ref patch-worker-counts (sat-mineral-info-tag best) 0)))
+                           (findf (lambda (m)
+                                    (and (= (sat-mineral-info-tag m) (cdr old))
+                                         (for/and ([w (in-list chunk)])
+                                           (can-reach-patch? w m))))
+                                  cmins))
+                      best))
                 (define bmtag (sat-mineral-info-tag best-min))
                 (define wtags
                   (for/list ([w (in-list chunk)] #:when (can-reach-patch? w best-min))
                     (define wtag (sat-worker-info-tag w))
+                    (when closed-loop? (hash-set! proposals wtag (cons dkey bmtag)))
                     (set-add! commanded-this-frame wtag)
                     (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
                     wtag))
@@ -2092,6 +2114,7 @@
                  3666 ; physics: AbilityId.HARVEST_GATHER = 3666
                  (lambda (admitted)
                    (for ([wtag (in-list admitted)])
+                     (hash-remove! proposals wtag)
                      (hash-set! idle-last-ht wtag cur-loop)
                      (hash-set! patch-assign-ht wtag bmtag))))
                 (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery)
