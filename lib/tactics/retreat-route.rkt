@@ -1,10 +1,21 @@
 #lang racket/base
 
 (require racket/math
+         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
+         racket/flonum
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide retreat-waypoint swarm-kite-waypoint)
+(provide withdrawal-step retreat-waypoint swarm-kite-waypoint
+         OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
+
+(define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
+(define VIEWPORT-EDGE-STEP-TILES 7.5)      ; physics: 7.5t in-viewport step vector when minimap cd is active
+(define (quantize-minimap v)
+  (flmax SC2-MAP-SAFE-MIN-COORD
+         (flmin SC2-MAP-SAFE-MAX-COORD
+                (fl* OFFSCREEN-MINIMAP-GRID-TILES
+                     (flround (fl/ v OFFSCREEN-MINIMAP-GRID-TILES))))))
 
 ;; Try the least deviation from the existing retreat direction first. A
 ;; head-on obstruction needs a lateral step, sometimes a little farther
@@ -48,6 +59,52 @@
               (if (and pursuit? (< 0.0 before stride2))
                   (min worst (/ (- dot) (sqrt (* len2 before))))
                   worst)))))
+
+;; During a breach, an apparently clear base can be on the far side of
+;; the attackers. Check the approach before the squad uses that anchor.
+;; A distant click across a cliff can send SC2 pathing back into the fight.
+(define (withdrawal-step fp x y tx ty)
+  (define walk (frame-perception-pathing-ref fp))
+  (define stride VIEWPORT-EDGE-STEP-TILES)
+  (define horizon (* 2.0 stride)) ; geometry: check the next two steps
+  (define dx (- tx x))
+  (define dy (- ty y))
+  (define distance (sqrt (+ (sqr dx) (sqr dy))))
+  (define snap quantize-minimap)
+  (and walk (>= distance stride)
+       (let ()
+         (define foes
+           (for/list ([e (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                       x y (+ horizon lane-radius)))]
+                      #:when (and (visible? e) (ground-threat? e)
+                                  (or (fp-entry-combat? e) (fp-entry-bldg? e))))
+             (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y))))
+         (define (clear? vx vy clearance2)
+           (and (opening-speed foes vx vy clearance2 #f)
+                (walkable-segment? walk x y vx vy)))
+         (define scale (min 1.0 (/ horizon distance)))
+         (and (>= (length foes) group-size)
+              (not (clear? (* scale dx) (* scale dy) (sqr lane-radius)))
+              ;; Keep the nearest safe heading, including a shorter step
+              ;; when the defenders are backed against a cliff.
+              (let ([ux (/ dx distance)] [uy (/ dy distance)]
+                    ;; A detour must preserve the nearest enemy's separation.
+                    [clearance2 (for/fold ([best (sqr horizon)]) ([p (in-list foes)])
+                                  (min best (+ (sqr (car p)) (sqr (cdr p)))))])
+                (for*/or ([radius (in-list (list stride (* 0.5 stride)))]
+                          [turn (in-list kite-turns)])
+                  (define px (snap (+ x (* radius (- (* ux (car turn)) (* uy (cdr turn)))))))
+                  (define py (snap (+ y (* radius (+ (* uy (car turn)) (* ux (cdr turn)))))))
+                  (and (clear? (- px x) (- py y) clearance2) (cons px py))))))))
+
+;; Sample the actual click after rounding, including the destination.
+(define (walkable-segment? walk x y dx dy)
+  (define n (max 1 (exact-ceiling (* 2.0 (max (abs dx) (abs dy)))))) ; geometry: half-tile steps
+  (for/and ([i (in-range 1 (add1 n))])
+    (define t (/ (exact->inexact i) n))
+    (define ix (exact-floor (+ x (* dx t))))
+    (define iy (exact-floor (+ y (* dy t))))
+    (and (>= ix 0) (>= iy 0) (grid-cell-positive? (walk ix iy)))))
 
 ;; Only the next movement step changes. Preserve the registry's rally point
 ;; so a squad resumes its planned route as soon as the lane opens.

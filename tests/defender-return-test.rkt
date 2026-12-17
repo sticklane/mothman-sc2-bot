@@ -77,6 +77,54 @@
   (check-equal? (respond '()) '(800))
   (check-equal? (respond threat) '()))
 
+(test-case "A last-base return waits for a clear approach after an escape"
+  ;; In 0b4554ff a Marine was at (173,74) one loop before two escaping
+  ;; Probes were sent to (175,70.5). The worker position is synthetic.
+  (define hall (at 1 'nexus 175.5 76.5 1000))
+  (define miner (at 100 'probe 178.0 73.0 20))
+  (define patch (at 800 'mineral-field 175.0 70.5 1500))
+  (define away (at 801 'mineral-field 182.0 72.5 1500))
+  (define (orders threats options)
+    (define fp (build-frame-perception 6721 (list miner) (list hall) threats '() #:race 'Protoss))
+    (define-values (intents _)
+      (released-worker-orders fp '(100) '(100) '((175.5 . 76.5))
+                              options (lambda (x y) 'base-1)
+                              179.0 74.0 in-fairplay-viewport?))
+    (map mld-intent-spec-target-unit-tag intents))
+  (for ([type '(marine banshee)])
+    (define threat (list (at 99 type 173.0 74.0 45)))
+    (check-equal? (orders threat (list patch)) '())
+    (check-equal? (orders threat (list patch away)) '(801)))
+  (check-equal? (orders '() (list patch)) '(800)))
+
+(test-case "The last Nexus can resume a pending return when the Marine leaves"
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define miner (hash-set* (at 100 'probe 178.0 73.0 20)
+                           'shield 20 'max-shield 20 'order-ability-id 16
+                           'order-target-x 184.0 'order-target-y 70.0))
+  (define patch (hash-set (at 800 'mineral-field 175.0 70.5 1500) 'mineral-contents 1500))
+  (define (tick frame threats)
+    (define obs
+      (hash 'frame frame 'race 'Protoss 'enemy-race 'Terran
+            'base-x 175.5 'base-y 76.5 'natural-x 149.5 'natural-y 74.5
+            'enemy-x 35.5 'enemy-y 156.5 'map-width 224 'map-height 224
+            'minerals 10 'gas 0 'supply-used 12 'supply-cap 15
+            'mineral-patches (list patch) 'neutral-units (list patch)
+            'ally-buildings (list (at 1 'nexus 175.5 76.5 1000))
+            'ally-units (list miner) 'enemy-units threats))
+    (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+    (for/or ([c (in-list (fairplay-step-result-wire-unit-commands step))])
+      (and (= (fairplay-unit-cmd-ability-id c) 3666)
+           (memv 100 (fairplay-unit-cmd-unit-tags c)))))
+  (tick 6681 '())
+  (define pending (hash-ref (rt-l2-scratch rt) 'v2-released-def-gather-ht))
+  (hash-set! pending 100 6681)
+  (define threat (list (at 99 'marine 173.0 74.0 45)))
+  (for ([f (in-range 6685 6741 4)]) (check-false (tick f threat)))
+  (check-true (hash-has-key? pending 100))
+  (check-not-false (for/or ([f (in-range 6741 6837 4)]) (tick f '())))
+  (check-false (hash-has-key? pending 100)))
+
 (test-case "A Zergling blocking one worker does not keep a nearby miner idle"
   (define units (list (at 100 'drone 33.0 138.0 25) (at 101 'drone 33.0 145.0 24)))
   (define fp

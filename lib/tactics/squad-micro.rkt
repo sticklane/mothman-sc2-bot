@@ -90,7 +90,6 @@
 
 (define OFFSCREEN-SQUAD-CADENCE-FRAMES 20) ; pro-data: 20f (0.89s) off-screen minimap command cadence
 (define OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES 16) ; physics: 16f (0.71s) urgent off-screen retreat minimap cadence
-(define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
 (define ONSCREEN-MICRO-BEAT-FRAMES 6)      ; physics: 6f (268ms) human micro beat > 3.74..5.5f SC2 weapon damage_point prevents cancelling active shots
 (define READY-COOLDOWN-MAX-FRAMES 5.5)     ; physics: <= 5.5f (0.25s) remaining weapon cooldown enters ready cohort
 (define VIKING-AIR-KITE-MIN-CD-FRAMES 6.0) ; physics: >= 6.0f remaining cooldown steps back (22.4f Viking air cycle)
@@ -192,7 +191,6 @@
 (define SALIENCE-HARASS-CONTACT 0.68)      ; governor-param: active harass prong contact salience
 (define SALIENCE-MAIN-STAGE 0.55)          ; governor-param: pre-contact concave/siege staging salience
 (define SALIENCE-TRANSIT 0.15)             ; governor-param: low salience for routine transit/regroup
-(define VIEWPORT-EDGE-STEP-TILES 7.5)      ; physics: 7.5t in-viewport step vector when minimap cd is active
 
 (define HAZARD-SPLIT-DEBOUNCE-FRAMES 8)    ; pro-data: 8f 2-box hazard split debounce aligned with FAIRPLAY-2BOX-SPLIT-CD-LOOPS
 (define HAZARD-NEW-AOE-RESPLIT-FRAMES 6)   ; pro-data: <=6f fast re-split when a distinct new AoE lands on units
@@ -234,11 +232,6 @@
   (define dx (fl- x1 x2))
   (define dy (fl- y1 y2))
   (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
-
-(define (quantize-minimap v)
-  (clamp-playable
-   (fl* OFFSCREEN-MINIMAP-GRID-TILES
-        (flround (fl/ v OFFSCREEN-MINIMAP-GRID-TILES)))))
 
 (define (uh-tag u)
   (if (hash? u)

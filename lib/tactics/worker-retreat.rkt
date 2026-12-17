@@ -93,7 +93,8 @@
       (when (pair? rest)
         (define-values (batch more) (split-at rest (min 4 (length rest)))) ; governor-param: four workers per click
         (define (destination tag)
-          (for/first ([mp (in-list choices)] #:when (or (not hall) (clear? tag mp))) mp))
+          ;; Check the approach even at the last remaining hall.
+          (for/first ([mp (in-list choices)] #:when (clear? tag mp)) mp))
         (define assignments (for/list ([tag (in-list batch)]) (cons tag (destination tag))))
         (for ([subset (in-list (group-by cdr assignments))])
           (define mp (cdar subset))

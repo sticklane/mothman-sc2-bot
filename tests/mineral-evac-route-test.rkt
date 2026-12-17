@@ -192,6 +192,12 @@
      (check-equal? (gather-targets stalker #:idle? #t) '()))
    (test-case "Idle workers at the destination can mine while the others wait"
      (check-equal? (gather-targets stalker #:idle? #t #:split? #t) (make-list 8 502)))
+   (test-case "Idle recovery checks the final few tiles of a local return"
+     (define state (make-worker-sat-state))
+     (define raider (hash-set* stalker 'type 'banshee 'x 98.0))
+     (check-equal? (gather-targets raider #:state state #:idle? #t #:split? #t) '())
+     (check-equal? (gather-targets #f #:state state #:loop 11004 #:idle? #t #:split? #t)
+                   (make-list 16 502)))
    (test-case "Transfer to another line when the preferred patch is cut off"
      (check-equal? (gather-targets stalker #:third? #t) (make-list 16 503)))
    (test-case "A mobile Widow Mine can deploy before a distant crossing"

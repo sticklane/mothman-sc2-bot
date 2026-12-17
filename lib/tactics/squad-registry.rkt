@@ -26,6 +26,7 @@
          "../neural/goal-cortex.rkt"
          "tactics-types.rkt"
          "reaper-height.rkt"
+         (only-in "retreat-route.rkt" withdrawal-step)
          "combat-sim.rkt"
          (only-in "transport-drop-micro.rkt"
                   COUNTER-DROP-DEFENSE-POWER-MULT
@@ -13583,6 +13584,17 @@
                                     (fl+ tk-cy (fl* 9.5 (fl/ dy dd)))))))))))
        (define commit-obj-x (if bio-tank-tether-xy (car bio-tank-tether-xy) raw-commit-obj-x))
        (define commit-obj-y (if bio-tank-tether-xy (cdr bio-tank-tether-xy) raw-commit-obj-y))
+       (define local-withdrawal
+         (and home-breach?
+              (memq sid '(main-army home-defense reinforce-staging))
+              (or (memq next-state '(retreat regroup))
+                  (and (eq? next-state 'stage)
+                       (or defend-outnumbered-disengage? inner-regroup-parity-hold?)))
+              (for/or ([e (in-list ents)]) (not (fp-entry-air? e)))
+              (withdrawal-step fp cx cy ax ay)))
+       (when local-withdrawal
+         (set! ax (car local-withdrawal))
+         (set! ay (cdr local-withdrawal)))
        (set-squad-record-anchor-x! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-x ax))
        (set-squad-record-anchor-y! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-y ay))
        (define eff-obj-xy

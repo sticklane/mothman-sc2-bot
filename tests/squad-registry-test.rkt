@@ -18,6 +18,7 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/retreat-route.rkt" withdrawal-step)
          (only-in "../lib/tactics/tactics-engine.rkt"
                   make-tactics-engine-state reset-tactics-engine-state!
                   tactics-engine-state-registry step-tactics-engine!)
@@ -100,6 +101,58 @@
 (define w63-squad-registry-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
+
+   (test-case "A rear base across an attacking force is not a safe rally point"
+     (define state (make-tactics-engine-state))
+     (define owm (make-opponent-world-model 'Terran))
+     (define intent
+       (make-default-macro-tactical-intent
+        #:posture 'defend-rush #:primary-objective-xy '(141.0 . 137.0)
+        #:defend-bases-xy '((42.0 . 46.0) (99.0 . 38.0))))
+     (define halls (list (mk-bldg 'orbital-command 42 46) (mk-bldg 'command-center 99 38)))
+     (define army (append (mk-many 'marine 9 38 44 2.0) (mk-many 'marauder 4 38 44 2.0)
+                          (mk-many 'viking-fighter 3 38 44 2.0) (mk-many 'hellion-tank 1 38 44 1.0)))
+     (define foes (append (mk-many 'marine 30 52 47 2.0) (mk-many 'marauder 12 52 47 2.0)
+                          (mk-many 'siege-tank-sieged 5 62 44 2.0)))
+     (define terrain (hasheq 'pathing-ref (lambda (x y) 1)))
+     ;; Move the same front one tile across the home perimeter while
+     ;; keeping both halls and the same defending squad alive.
+     (define moves
+       (for*/list ([f (in-range 33800 34280 48)]
+                   [b (in-list
+                       (let* ([dx (if (even? (quotient (- f 33800) 48)) 3.0 4.0)]
+                              [enemies (for/list ([e foes]) (hash-set e 'x (+ dx (hash-ref e 'x))))]
+                              [fp (build-frame-perception f army halls enemies '()
+                                                          #:race 'Terran #:map-grids terrain
+                                                          #:supply-used 88 #:supply-cap 94)])
+                         (tactics-step-result-command-batches
+                          (step-tactics-engine!
+                           state fp owm intent
+                           (make-default-fairplay-tactical-budget
+                            #:frame f #:cam-x 71.0 #:cam-y 48.0
+                            #:assigned-control-groups (hasheq 'main-army 1 'home-defense 2))))))]
+                   #:when (eq? (tactical-command-batch-kind b) 'batch-move))
+         (tactical-command-batch-target-x b)))
+     (check-true (pair? moves))
+     (check-true (andmap (lambda (x) (< x 50.0)) moves) (format "emitted X coordinates ~a" moves)))
+
+   (test-case "A distant rally across a cliff needs a walkable first step under fire"
+     (define enemies (append (mk-many 'stalker 8 46 40 2.0)
+                             (mk-many 'zealot 2 43 41 1.0)))
+     (define (step walk threats)
+       (define fp (build-frame-perception 10369 '() '() threats '()
+                                          #:map-grids (hasheq 'pathing-ref walk)))
+       (withdrawal-step fp 35.7 46.7 27.0 66.0))
+     (define (cliff x y) (if (and (<= 49 y 52) (< x 55)) 0 1))
+     (define pt (step cliff enemies))
+     (check-not-false pt)
+     (check-true (< (cdr pt) 49.0))
+     (check-true (< (car pt) 36.0))
+     (check-equal? (cliff (car pt) (cdr pt)) 1)
+     (check-false (step (lambda (x y) 1) enemies))
+     (check-false (step cliff '()))
+     (check-false (step cliff (mk-many 'observer 4 44 42 1.0)))
+     (check-false (step #f enemies)))
 
    (test-case "Resting army covers both staffed expansions around a ridge and yields to a raid"
      (define state (make-tactics-engine-state))

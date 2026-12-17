@@ -1449,21 +1449,16 @@
     (when eff-tgt
       (hash-set! patch-worker-counts eff-tgt (add1 (hash-ref patch-worker-counts eff-tgt 0)))))
 
-  ;; Preserve local mining under mineral-line defense. For a transfer,
-  ;; choose a patch from the lead worker's position, then check each worker
-  ;; before reserving slots. Idle groups can span multiple bases.
+  ;; A miner just outside weapon range can be only a few tiles from
+  ;; the patch it fled. Check every new approach, including local ones.
   (define (can-reach-gas? w g)
     (or (not fp)
         (not (exposed? (fl-num (sat-worker-info-x w)) (fl-num (sat-worker-info-y w))
                        (fl-num (sat-gas-info-x g)) (fl-num (sat-gas-info-y g))))))
   (define (can-reach-patch? w m)
     (or (not fp)
-        (let ([x (fl-num (sat-worker-info-x w))]
-              [y (fl-num (sat-worker-info-y w))]
-              [mx (fl-num (sat-mineral-info-x m))]
-              [my (fl-num (sat-mineral-info-y m))])
-          (or (fl<= (fl-dist x y mx my) SC2-BASE-RESOURCE-RADIUS)
-              (not (exposed? x y mx my))))))
+        (not (exposed? (fl-num (sat-worker-info-x w)) (fl-num (sat-worker-info-y w))
+                       (fl-num (sat-mineral-info-x m)) (fl-num (sat-mineral-info-y m))))))
   (define (reachable-patches w preferred [fallback '()])
     (define (clear? m) (can-reach-patch? w m))
     (cond
