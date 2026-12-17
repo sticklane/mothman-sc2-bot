@@ -831,6 +831,42 @@
        (define b (car bs))
        (check-equal? (length (tactical-command-batch-unit-tags b)) 12)
        (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+     ;; A tangential sidestep leaves the pack almost as close as before.
+     ;; Open distance even on the rounded minimap grid. On the next beat
+     ;; use the observed positions again, including a newly blocked flank.
+     (for* ([cam '(#t #f)] [latched? '(#t #f)] [kind '(zergling zealot)])
+       (define pack (retreat-blockers 84.0 88.0 kind))
+       (define (step foes #:center [c '(76.0 . 88.0)])
+         (move cam foes #:type 'marine #:latch latched? #:center c))
+       (define escape (step pack))
+       (define dx (- (car escape) 76.0))
+       (define dy (- (cdr escape) 88.0))
+       (check-true (< dx (- (abs dy))))
+       (define flanked
+         (step (cons (mk-unit 80100 'zergling (+ 76.0 (* dx 0.5)) (+ 88.0 (* dy 0.5))) pack)))
+       (check-true (<= (+ (* dx (- (car flanked) 76.0)) (* dy (- (cdr flanked) 88.0))) 0.0))
+       (check-true (> (car (step '() #:center escape)) (car escape))))
+     ;; Walk one tile along each issued order against a stationary pack.
+     ;; At the lane edge, a hard switch back to the anchor used to reverse
+     ;; the group by more than 120 degrees in these four approaches.
+     (for ([bearing '(7 12 13 14)] [gap '(4.0 4.0 6.0 8.0)]
+           [home '((33.5 . 138.5) (142.5 . 33.5) (142.5 . 33.5) (142.5 . 33.5))])
+       (define angle (* bearing (/ pi 8)))
+       (define pack (retreat-blockers (+ 76.0 (* gap (cos angle)))
+                                      (+ 88.0 (* gap (sin angle))) 'zergling))
+       (define (remaining c)
+         (+ (sqr (- (car home) (car c))) (sqr (- (cdr home) (cdr c)))))
+       (define start '(76.0 . 88.0))
+       (define end
+         (for/fold ([c start] [ux 0.0] [uy 0.0] #:result c) ([i (in-range 25)])
+           (define p (move #t pack #:center c #:anchor home #:latch #f #:type 'marine))
+           (define dx (- (car p) (car c)))
+           (define dy (- (cdr p) (cdr c)))
+           (define d (sqrt (+ (sqr dx) (sqr dy))))
+           (check-true (> d 0.0))
+           (check-true (>= (+ (* dx ux) (* dy uy)) (* -0.5 d)))
+           (values (cons (+ (car c) (/ dx d)) (+ (cdr c) (/ dy d))) (/ dx d) (/ dy d))))
+       (check-true (< (remaining end) (remaining start))))
      ;; Off camera a rounded sidestep can still leave the enemy in the
      ;; path of the next long minimap move. Finish going around first.
      (define (north c)

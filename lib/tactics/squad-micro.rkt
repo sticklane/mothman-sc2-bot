@@ -4233,7 +4233,7 @@
          (define u (fp-ally-unit-by-tag fp t))
          (and u (not (uh-flying? u)) (not (mobile-move-excluded-unit? u))))
        (retreat-waypoint fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
-                         tx ty VIEWPORT-EDGE-STEP-TILES snap)))
+                         tx ty VIEWPORT-EDGE-STEP-TILES snap melee-enemy-entry?)))
 
 (define LURKER-STANDOFF 12.5) ; physics: upgraded 10t range plus the squad's existing 2.5t clearance
 ;; Clamp any cohort retreat/muster destination strictly outside Tempest 14t (16.5t), Tank 13t (15.5t) & Lurker/Liberator 10t (12.5t) fire rings!

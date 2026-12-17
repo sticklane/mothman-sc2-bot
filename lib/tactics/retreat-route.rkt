@@ -28,51 +28,77 @@
   (and (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
        (sc2-unit-can-attack-ground? sym)))
 
+(define lane-radius 6.0) ; physics: Ravager range on either side of the route
+(define group-size 3) ; governor-param: ignore a scout or a pair
+
+(define (ahead p vx vy) (+ (* (car p) vx) (* (cdr p) vy)))
+
+;; Discard any snapped segment that cuts too close to a second group.
+;; Against melee, score the smallest fraction of our speed directed
+;; away from a nearby pursuer. A tangent scores zero.
+(define (opening-speed foes vx vy stride2 pursuit?)
+  (define len2 (+ (sqr vx) (sqr vy)))
+  (and (> len2 0.0)
+       (for/fold ([worst 1.0]) ([p (in-list foes)] #:break (not worst))
+         (define dot (ahead p vx vy))
+         (define t (min 1.0 (max 0.0 (/ dot len2))))
+         (define before (+ (sqr (car p)) (sqr (cdr p))))
+         (define closest (+ (sqr (- (car p) (* t vx))) (sqr (- (cdr p) (* t vy)))))
+         (and (>= closest (min before stride2))
+              (if (and pursuit? (< 0.0 before stride2))
+                  (min worst (/ (- dot) (sqrt (* len2 before))))
+                  worst)))))
+
 ;; Only the next movement step changes. Preserve the registry's rally point
 ;; so a squad resumes its planned route as soon as the lane opens.
-(define (retreat-waypoint fp x y tx ty stride snap)
+(define (retreat-waypoint fp x y tx ty stride snap [melee? #f])
   (define dx (- tx x))
   (define dy (- ty y))
   (define distance (sqrt (+ (sqr dx) (sqr dy))))
-  (and (>= distance stride)
-       (let* ([ux (/ dx distance)] [uy (/ dy distance)]
-              [nearby (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
-                                            x y (+ stride 10.0))] ; physics: local step plus Lurker range
-              [foes
-               (for/list ([e (in-list nearby)]
-                          #:when (and (visible? e) (not (fp-entry-air? e))
-                                      (fp-entry-combat? e)
-                                      (ground-threat? e)))
-                 (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y)))])
-         (define (ahead p vx vy) (+ (* (car p) vx) (* (cdr p) vy)))
-         (and
-          ;; Leave artillery and static-defense standoff to the existing
-          ;; siege logic. A lone scout must not turn the entire army.
-          (>= (for/sum ([p (in-list foes)])
-                (if (and (< 0.0 (ahead p ux uy) (+ stride 6.0)) ; physics: step plus Ravager range
-                         (<= (abs (- (* (car p) uy) (* (cdr p) ux))) 6.0)) ; physics: Ravager range across the route
-                    1 0))
-              3) ; governor-param: group obstruction
-          (not (for/or ([e (in-list nearby)])
-                 (and (visible? e)
-                      (or (memq (fp-entry-sym e)
-                                '(tempest siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
-                          (and (fp-entry-bldg? e) (ground-threat? e))))))
-          (for/or ([turn (in-list turns)])
-            (define px (snap (+ x (* stride (- (* ux (car turn)) (* uy (cdr turn)))))))
-            (define py (snap (+ y (* stride (+ (* uy (car turn)) (* ux (cdr turn)))))))
-            (define vx (- px x))
-            (define vy (- py y))
-            (define len2 (+ (sqr vx) (sqr vy)))
-            ;; Check the entire segment, including the off-camera grid snap.
-            ;; Do not cut closer to a second group while sidestepping the first.
-            (and (> len2 0.0)
-                 (for/and ([p (in-list foes)])
-                   (define t (min 1.0 (max 0.0 (/ (ahead p vx vy) len2))))
-                   (define before (+ (sqr (car p)) (sqr (cdr p))))
-                   (define closest (+ (sqr (- (car p) (* t vx))) (sqr (- (cdr p) (* t vy)))))
-                   (>= closest (min before (sqr stride))))
-                 (cons px py)))))))
+  (and
+   (>= distance stride)
+   (let ()
+     (define ux (/ dx distance))
+     (define uy (/ dy distance))
+     (define stride2 (sqr stride))
+     (define nearby (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                         x y (+ stride 10.0))) ; physics: step plus Lurker range
+     (define-values (foes blocked close all-melee? offset)
+       (for/fold ([foes '()] [blocked 0] [close 0] [all-melee? melee?] [offset lane-radius])
+                 ([e (in-list nearby)]
+                  #:when (and (visible? e) (not (fp-entry-air? e))
+                              (fp-entry-combat? e) (ground-threat? e)))
+         (define p (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y)))
+         (define forward (ahead p ux uy))
+         (define across (abs (- (* (car p) uy) (* (cdr p) ux))))
+         (values (cons p foes)
+                 (if (and (< 0.0 forward (+ stride lane-radius)) (<= across lane-radius))
+                     (add1 blocked) blocked)
+                 (if (<= (+ (sqr (car p)) (sqr (cdr p))) stride2) (add1 close) close)
+                 (and all-melee? (melee? e))
+                 (if (positive? forward) (min offset across) offset))))
+     (and
+      (>= blocked group-size)
+      ;; Leave artillery and static-defense standoff to the siege logic.
+      (not (for/or ([e (in-list nearby)])
+             (and (visible? e)
+                  (or (memq (fp-entry-sym e)
+                            '(tempest siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
+                      (and (fp-entry-bldg? e) (ground-threat? e))))))
+      (let ()
+        (define pursuit? (and all-melee? (>= close group-size)))
+        ;; Prefer a diagonal escape when blocked head on. Ease back toward
+        ;; the tangent at the lane edge to avoid a sharp turn on the next step.
+        (define goal (min (sqrt 0.5) (- 1.0 (sqr (/ offset lane-radius))))) ; geometry: 45 degrees
+        (for/fold ([best #f] [score -inf.0] #:result best)
+                  ([turn (in-list turns)]
+                   #:break (and best (or (not pursuit?) (>= score goal))))
+          (define px (snap (+ x (* stride (- (* ux (car turn)) (* uy (cdr turn)))))))
+          (define py (snap (+ y (* stride (+ (* uy (car turn)) (* ux (cdr turn)))))))
+          (define opening (opening-speed foes (- px x) (- py y) stride2 pursuit?))
+          (if (and opening (> opening (+ score 1e-9))) ; geometry: keep turn order on ties
+              (values (cons px py) opening)
+              (values best score))))))))
 
 (struct pursuer (x y contact2))
 
