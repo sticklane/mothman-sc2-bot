@@ -1140,7 +1140,7 @@
    owm-proxy-inc
    (mk-owm-obs 2782 'Protoss 'Terran
                (list (hasheq 'id 8001 'type 'nexus 'x 160.0 'y 32.0 'build-progress 1.0)
-                     (hasheq 'id 8002 'type 'nexus 'x 132.0 'y 32.0 'build-progress (/ 18.0 (/ 1590.0 22.4))))
+                     (hasheq 'id 8002 'type 'nexus 'x 132.0 'y 32.0 'build-progress (/ 18.0 (/ 1600.0 22.4))))
                '()
                #:ally-units nat-and-main-scouts))
   (define res-proxy-inc (owm-causal-timing-residuals owm-proxy-inc #:our-race 'Terran))
@@ -1175,7 +1175,7 @@
                    (hash-ref etas-proxy 'cloak-eta-sec)))
 
   ;; Exact physical `cloak-eta-sec` with observed 50%-complete Dark Shrine + 180G+ unspent gas:
-  ;; Remaining Dark Shrine = 0.50 * (1590 / 22.4) = 35.491s, DT warp-in = 3.60s, rush walk = 98.5 / 3.94 = 25.000s -> 64.091s!
+  ;; Remaining Dark Shrine = 0.50 * (1600 / 22.4) = 35.714s, DT warp-in = 3.60s, rush walk = 98.5 / 3.94 = 25.000s -> 64.314s!
   (define ds-50-hash
     (hasheq 'frame 3360
             'enemy-race 'Protoss
@@ -1192,8 +1192,8 @@
                   (hasheq 'type 'twilight-council 'build-progress 1.0)
                   (hasheq 'type 'dark-shrine 'build-progress 0.50))))
   (define etas-ds50 (owm-forward-threat-etas ds-50-hash #:our-race 'Terran))
-  (define expected-ds50-eta (+ (* 0.50 (/ 1590.0 22.4)) 3.60 (/ 98.5 3.94)))
-  (assert-approx! "w30-b-exact-physical-cloak-eta-sec-64.09s"
+  (define expected-ds50-eta (+ (* 0.50 (/ 1600.0 22.4)) 3.60 (/ 98.5 3.94)))
+  (assert-approx! "w30-b-exact-physical-cloak-eta-sec-64.31s"
                   (hash-ref etas-ds50 'cloak-eta-sec) expected-ds50-eta 0.08)
 
   ;; (c) Combat reset killing 10 workers re-anchors `combat-reset-offset-sec` without false hidden-tech panic!

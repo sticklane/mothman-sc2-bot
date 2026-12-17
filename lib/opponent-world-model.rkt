@@ -45,6 +45,8 @@
                   select-committed-scenario-regime
                   owm-detect-scenario-anomaly)
          (only-in "sc2-tech-graph.rkt"
+                  lookup-sc2-tech-node sc2-tech-node-build-frames
+                  SC2-TRANSITION-GRAPH sc2-transition-edge-build-frames
                   tracker-unit-str->canonical-sym
                   sc2-entity-incremental-cost
                   sc2-entity-cumulative-cost
@@ -826,21 +828,22 @@
     [(carrier tempest battlecruiser brood-lord mothership) 2.65]
     [else 3.8]))
 
-;; Approximate LotV structure build durations in game loops (22.4 loops/sec)
+;; A scout and the production planner see the same match data. Standalone
+;; add-ons have transition records even when they lack production nodes.
 (define (structure-build-frames canon-sym)
-  (case canon-sym
-    [(hatchery nexus command-center dark-shrine greater-spire) 1590] ; physics: 71.0s LotV Faster build loops
-    [(orbital-command) 560]                ; physics: 25.0s Orbital morph loops
-    [(lair lurker-den) 1277]               ; physics: 57.0s Lair / Lurker Den loops
-    [(hive) 1590]                          ; physics: 71.0s Hive morph loops
-    [(extractor assimilator refinery) 470] ; physics: 21.0s geyser structure loops
-    [(barracks-techlab factory-techlab starport-techlab tech-lab) 403] ; physics: 18.0s TechLab loops
-    [(hydralisk-den) 650]                  ; physics: 29.0s Hydralisk Den loops
-    [(spawning-pool barracks gateway) 1030]; physics: 46.0s primary prod loops
-    [(cybernetics-core roach-warren templar-archive ghost-academy) 806] ; physics: 36.0s tech loops
-    [(factory starport robotics-facility stargate twilight-council baneling-nest) 963] ; physics: 43.0s tech loops
-    [(spire robotics-bay fleet-beacon fusion-core infestation-pit) 1030] ; physics: 46.0s high-tech loops
-    [else 784])) ; physics: 35.0s fallback structure build loops
+  (define id (if (eq? canon-sym 'nydus-canal) 'nydus-worm canon-sym))
+  (define node (lookup-sc2-tech-node id))
+  (cond
+    [node (sc2-tech-node-build-frames node)]
+    [else
+     (define edge (hash-ref SC2-TRANSITION-GRAPH id #f))
+     (define fallback
+       (if edge (sc2-transition-edge-build-frames edge)
+           (SC2-SECONDS->FRAMES 35.0))) ; physics: previous estimate for unknown structures
+     (sc2-unit-build-frames id fallback)]))
+
+(define (remaining-build-frames sym progress)
+  (exact-round (* (- 1.0 progress) (structure-build-frames sym))))
 
 (define (implied-tech-prereqs sym)
   (case sym
@@ -1927,7 +1930,7 @@
     (define bx0 (exact->inexact (hash-ref b 'x enemy-x)))
     (define by0 (exact->inexact (hash-ref b 'y enemy-y)))
     (define bprog0 (max 0.0 (min 1.0 (exact->inexact (hash-ref b 'build-progress 1.0)))))
-    (define b-incomplete-snap? (and b-snapshot? (< bprog0 0.99))) ; physics: only incomplete fog snapshots lack completion confirmation
+    (define b-incomplete-snap? (and b-snapshot? (< bprog0 SC2-BUILD-COMPLETE-PROGRESS))) ; physics: only incomplete fog snapshots lack completion confirmation
     (define ctype0 (sc2-canonical-structure-sym btype))
     (define decayed-pts0 (hash-ref ring-st 'decayed-ghost-th-pts '()))
     (define decayed-ghost-snap?
@@ -1988,14 +1991,23 @@
               [else 0]))
           (define eff-seen-f
             (if b-incomplete-snap? (tracked-enemy-bldg-last-seen-frame prev-direct) frame))
+          ;; A stalled SCV can move completion later. Keep the original
+          ;; foundation time and never advance the clock on a fog snapshot.
+          (define old-progress (tracked-enemy-bldg-build-progress prev-direct))
+          (define progress (if b-incomplete-snap? old-progress (max bprog old-progress)))
+          (define old-ready (tracked-enemy-bldg-ready-frame prev-direct))
+          (define ready
+            (cond [b-incomplete-snap? old-ready]
+                  [(>= progress SC2-BUILD-COMPLETE-PROGRESS) (min frame old-ready)]
+                  [else (+ frame (remaining-build-frames ctype0 progress))]))
           (hash-set! known-bldgs tag
                      (tracked-enemy-bldg tag
                                          btype
                                          (tracked-enemy-bldg-canon-type prev-direct)
                                          bx by bhp
-                                         (max bprog (tracked-enemy-bldg-build-progress prev-direct))
+                                         progress
                                          (tracked-enemy-bldg-start-frame prev-direct)
-                                         (tracked-enemy-bldg-ready-frame prev-direct)
+                                         ready
                                          best-vcont
                                          act? prox? eff-seen-f
                                          (tracked-enemy-bldg-min-cost prev-direct)
@@ -2037,7 +2049,7 @@
            (if (pair? prior-recs)
                (apply min (map tracked-enemy-bldg-start-frame prior-recs))
                (cond
-                 [(< bprog 0.995)
+                 [(< bprog SC2-BUILD-COMPLETE-PROGRESS)
                   (max 0 (- frame (exact-round (* bprog b-frames))))]
                  [else
                   ;; Seen already completed: bound earliest start by pad `last-cleared-frame` if near a pad
@@ -2048,17 +2060,26 @@
                   (if (and near-pad (> (pad-belief-entry-last-cleared-frame near-pad) 0))
                       (pad-belief-entry-last-cleared-frame near-pad)
                       (max 0 (- frame b-frames)))])))
-         (define ready-f
-           (let ([rf (+ start-f b-frames)])
-             (for/fold ([best rf]) ([pr (in-list prior-recs)])
-               (if (eq? (tracked-enemy-bldg-canon-type pr) ctype)
-                   (min best (tracked-enemy-bldg-ready-frame pr))
-                   best))))
          (define best-bprog
            (for/fold ([bp bprog]) ([pr (in-list prior-recs)])
              (if (eq? (tracked-enemy-bldg-canon-type pr) ctype)
                  (max bp (tracked-enemy-bldg-build-progress pr))
                  bp)))
+         ;; A Hatchery retains its original expansion date during a Lair
+         ;; morph. The Lair itself cannot be ready before its morph ends.
+         (define same-ready
+           (for/fold ([rf #f]) ([pr (in-list prior-recs)]
+                                 #:when (eq? (tracked-enemy-bldg-canon-type pr) ctype))
+             (define old (tracked-enemy-bldg-ready-frame pr))
+             (if rf (min rf old) old)))
+         (define ready-f
+           (cond
+             [(and b-incomplete-snap? same-ready) same-ready]
+             [(< best-bprog SC2-BUILD-COMPLETE-PROGRESS)
+              (+ frame (exact-round (* (- 1.0 best-bprog) b-frames)))]
+             [same-ready (min frame same-ready)]
+             [(pair? prior-recs) frame]
+             [else (min frame (+ start-f b-frames))]))
          ;; Preserve lowest observed positive vespene-contents (`snapshot` buildings often report 0)
          (define best-vcont
            (let ([pos-vals
@@ -3563,7 +3584,9 @@
                             (hash-has-key? GEYSER-BLDG-SYM-SET (sc2-canonical-structure-sym (unit-type-sym b)))))
        (vector (exact->inexact (hash-ref b 'x enemy-x))
                (exact->inexact (hash-ref b 'y enemy-y))
-               (max 0 (- frame 470))
+               (+ frame (remaining-build-frames
+                         (sc2-canonical-structure-sym (unit-type-sym b))
+                         (max 0.0 (min 1.0 (hash-ref b 'build-progress 1.0)))))
                frame
                (let ([vc (hash-ref b 'vespene-contents 0)]) (if (exact-integer? vc) vc 0))))))
   (define dedup-geyser-vecs
@@ -5757,12 +5780,7 @@
   (for ([rec (in-hash-values known-bldgs)])
     (define ct (tracked-enemy-bldg-canon-type rec))
     (define sf (tracked-enemy-bldg-start-frame rec))
-    (define bp (tracked-enemy-bldg-build-progress rec))
-    (define lsf (tracked-enemy-bldg-last-seen-frame rec))
-    (define dyn-rf
-      (if (< bp 0.999) ; physics: incomplete structure projects remaining progress from last seen frame
-          (+ lsf (exact-round (* (- 1.0 bp) (structure-build-frames ct)))) ; physics: remaining build loops
-          (tracked-enemy-bldg-ready-frame rec)))
+    (define dyn-rf (tracked-enemy-bldg-ready-frame rec))
     (define prev-s (hash-ref bldg-start-mut ct #f))
     (when (or (not prev-s) (< sf prev-s))
       (hash-set! bldg-start-mut ct sf))
@@ -8495,10 +8513,12 @@
               0.0 ; physics: zero wait when gas already harvested
               (if (> eff-gas-rate-sec 0.1)
                   (/ deficit-g eff-gas-rate-sec) ; physics: active geyser harvest duration
-                  (+ 20.98 (/ deficit-g 2.61))))) ; physics: 20.98s geyser build (470f) + 2.61 G/s harvest
+                  (let ([gas-site (case erace [(Zerg) 'extractor] [(Protoss) 'assimilator] [else 'refinery])])
+                    (+ (/ (structure-build-frames gas-site) SC2-FASTER-FPS)
+                       (/ deficit-g 2.61)))))) ; physics: 2.61 G/s harvest per geyser
 
         ;; Evaluate exact physical arrival ETA from *now* along a sequential Tech-DAG chain:
-        ;; `steps` = list of `(list syms-list build-sec gas-cost)` starting from `anchor0-sec`.
+        ;; Each step names the required structure first, its alternatives and the gas cost.
         ;; Observed or tech-implied structures have already paid their gas cost!
         (define (eval-dag-chain-eta anchor0-sec steps unit-build-sec unit-gas travel-sec)
           (define-values (chain-ready-sec unseen-bldg-gas)
@@ -8506,8 +8526,8 @@
                        [u-gas 0.0])
                       ([st (in-list steps)])
               (define syms (car st))
-              (define dur-s (cadr st))
-              (define st-gas (caddr st))
+              (define dur-s (/ (structure-build-frames (car syms)) SC2-FASTER-FPS))
+              (define st-gas (cadr st))
               (define obs-ready
                 (for/fold ([best #f]) ([s (in-list syms)])
                   (define r1 (hash-ref bldg-ready-sec-ht s #f))
@@ -8552,41 +8572,41 @@
              (define dt-eta
                (eval-dag-chain-eta
                 38.0 ; pro-data: earliest Protoss Gateway start (~38s)
-                (list (list '(gateway warp-gate) 45.98 0.0) ; physics: 1030f Gateway (0G)
-                      (list '(cybernetics-core) 35.98 0.0) ; physics: 806f CyberCore (0G)
-                      (list '(twilight-council) 42.99 100.0) ; physics: 963f Twilight (100G)
-                      (list '(dark-shrine) 70.98 150.0)) ; physics: 1590f Dark Shrine (150G)
+                (list (list '(gateway warp-gate) 0.0)
+                      (list '(cybernetics-core) 0.0)
+                      (list '(twilight-council) 100.0)
+                      (list '(dark-shrine) 150.0))
                 3.60 125.0 (/ rush-d 3.94))) ; physics: 3.6s Warp-In DT (125G) + 3.94 t/s walk
              (define sg-air-eta
                (eval-dag-chain-eta
                 38.0 ; pro-data: earliest Gateway start
-                (list (list '(gateway warp-gate) 45.98 0.0)
-                      (list '(cybernetics-core) 35.98 0.0)
-                      (list '(stargate) 42.99 150.0)) ; physics: 963f Stargate (150G)
+                (list (list '(gateway warp-gate) 0.0)
+                      (list '(cybernetics-core) 0.0)
+                      (list '(stargate) 150.0))
                 37.0 150.0 (/ air-d 5.60))) ; physics: 37s Oracle (150G) + 5.60 t/s flight
              (define col-eta
                (eval-dag-chain-eta
                 38.0
-                (list (list '(gateway warp-gate) 45.98 0.0)
-                      (list '(cybernetics-core) 35.98 0.0)
-                      (list '(robotics-facility) 42.99 100.0) ; physics: Robo (100G)
-                      (list '(robotics-bay) 45.98 150.0)) ; physics: RoboBay (150G)
+                (list (list '(gateway warp-gate) 0.0)
+                      (list '(cybernetics-core) 0.0)
+                      (list '(robotics-facility) 100.0)
+                      (list '(robotics-bay) 150.0))
                 36.0 150.0 (/ rush-d 3.15))) ; physics: 36s Disruptor / 54s Colossus + 3.15 t/s walk
              (define ht-eta
                (eval-dag-chain-eta
                 38.0
-                (list (list '(gateway warp-gate) 45.98 0.0)
-                      (list '(cybernetics-core) 35.98 0.0)
-                      (list '(twilight-council) 42.99 100.0)
-                      (list '(templar-archive) 35.98 200.0)) ; physics: 806f Templar Archive (200G)
+                (list (list '(gateway warp-gate) 0.0)
+                      (list '(cybernetics-core) 0.0)
+                      (list '(twilight-council) 100.0)
+                      (list '(templar-archive) 200.0))
                 12.0 200.0 (/ rush-d 3.15))) ; physics: Archon merge (4s+8s, 2x100G+25G) + walk
              (define cap-eta
                (eval-dag-chain-eta
                 38.0
-                (list (list '(gateway warp-gate) 45.98 0.0)
-                      (list '(cybernetics-core) 35.98 0.0)
-                      (list '(stargate) 42.99 150.0)
-                      (list '(fleet-beacon) 45.98 200.0)) ; physics: Fleet Beacon (200G)
+                (list (list '(gateway warp-gate) 0.0)
+                      (list '(cybernetics-core) 0.0)
+                      (list '(stargate) 150.0)
+                      (list '(fleet-beacon) 200.0))
                 43.0 175.0 (/ air-d 3.15))) ; physics: 43s Tempest (175G) + 3.15 t/s flight
              (values dt-eta sg-air-eta (min col-eta ht-eta) cap-eta)]
 
@@ -8594,32 +8614,32 @@
              (define lurk-eta
                (eval-dag-chain-eta
                 44.0 ; pro-data: earliest macro Pool start (~44s; observed early pool overrides via ready-ht)
-                (list (list '(spawning-pool) 45.98 0.0) ; physics: 1030f Spawning Pool
-                      (list '(lair hive) 57.01 100.0) ; physics: 1277f Lair (100G)
-                      (list '(hydralisk-den) 29.02 100.0) ; physics: 650f Hydra Den (100G)
-                      (list '(lurker-den lurker-den-mp) 57.01 150.0)) ; physics: 1277f Lurker Den (150G)
+                (list (list '(spawning-pool) 0.0)
+                      (list '(lair hive) 100.0)
+                      (list '(hydralisk-den) 100.0)
+                      (list '(lurker-den lurker-den-mp) 150.0))
                 18.0 100.0 (/ rush-d 4.13))) ; physics: 18s Lurker morph (100G) + 4.13 t/s walk
              (define muta-eta
                (eval-dag-chain-eta
                 44.0
-                (list (list '(spawning-pool) 45.98 0.0)
-                      (list '(lair hive) 57.01 100.0)
-                      (list '(spire greater-spire) 45.98 200.0)) ; physics: Spire (200G)
+                (list (list '(spawning-pool) 0.0)
+                      (list '(lair hive) 100.0)
+                      (list '(spire greater-spire) 200.0))
                 24.0 100.0 (/ air-d 5.60))) ; physics: 24s Mutalisk (100G) + 5.60 t/s flight
              (define bane-eta
                (eval-dag-chain-eta
                 44.0
-                (list (list '(spawning-pool) 45.98 0.0)
-                      (list '(baneling-nest) 42.99 50.0)) ; physics: Baneling Nest (50G)
+                (list (list '(spawning-pool) 0.0)
+                      (list '(baneling-nest) 50.0))
                 14.0 25.0 (/ rush-d 4.13))) ; physics: 14s Baneling morph (25G) + 4.13 t/s run
              (define bl-eta
                (eval-dag-chain-eta
                 44.0
-                (list (list '(spawning-pool) 45.98 0.0)
-                      (list '(lair hive) 57.01 100.0)
-                      (list '(infestation-pit) 45.98 100.0) ; physics: Infestation Pit (100G)
-                      (list '(hive) 70.98 150.0) ; physics: Hive (150G)
-                      (list '(greater-spire) 70.98 150.0)) ; physics: Greater Spire (150G; +Spire)
+                (list (list '(spawning-pool) 0.0)
+                      (list '(lair hive) 100.0)
+                      (list '(infestation-pit) 100.0)
+                      (list '(hive) 150.0)
+                      (list '(greater-spire) 150.0))
                 24.0 150.0 (/ air-d 1.97))) ; physics: 24s Brood Lord morph + 1.97 t/s flight
              (values lurk-eta muta-eta (min bane-eta lurk-eta) bl-eta)]
 
@@ -8627,40 +8647,40 @@
              (define banshee-cloak-eta
                (eval-dag-chain-eta
                 39.0 ; pro-data: earliest Terran Barracks start (~39s)
-                (list (list '(barracks) 45.98 0.0) ; physics: 1030f Barracks (0G)
-                      (list '(factory) 42.99 100.0) ; physics: 963f Factory (100G)
-                      (list '(starport) 42.99 100.0) ; physics: 963f Starport (100G)
-                      (list '(starport-techlab) 17.99 25.0)) ; physics: 403f TechLab (25G)
+                (list (list '(barracks) 0.0)
+                      (list '(factory) 100.0)
+                      (list '(starport) 100.0)
+                      (list '(starport-techlab) 25.0))
                 43.0 200.0 (/ air-d 3.85))) ; physics: 43s Banshee + Cloak (200G) + 3.85 t/s flight
              (define ghost-cloak-eta
                (eval-dag-chain-eta
                 39.0
-                (list (list '(barracks) 45.98 0.0)
-                      (list '(barracks-techlab) 17.99 25.0)
-                      (list '(ghost-academy) 35.98 50.0)) ; physics: 806f Ghost Academy (50G)
+                (list (list '(barracks) 0.0)
+                      (list '(barracks-techlab) 25.0)
+                      (list '(ghost-academy) 50.0))
                 29.0 275.0 (/ rush-d 3.94))) ; physics: 29s Ghost (125G) + Cloak (150G) + walk
              (define sp-air-eta
                (eval-dag-chain-eta
                 39.0
-                (list (list '(barracks) 45.98 0.0)
-                      (list '(factory) 42.99 100.0)
-                      (list '(starport) 42.99 100.0))
+                (list (list '(barracks) 0.0)
+                      (list '(factory) 100.0)
+                      (list '(starport) 100.0))
                 30.0 100.0 (/ air-d 4.13))) ; physics: 30s Medivac/Viking/Liberator + flight
              (define tank-eta
                (eval-dag-chain-eta
                 39.0
-                (list (list '(barracks) 45.98 0.0)
-                      (list '(factory) 42.99 100.0)
-                      (list '(factory-techlab) 17.99 25.0))
+                (list (list '(barracks) 0.0)
+                      (list '(factory) 100.0)
+                      (list '(factory-techlab) 25.0))
                 32.0 125.0 (/ rush-d 3.15))) ; physics: 32s Siege Tank (125G) + 3.15 t/s march
              (define bc-eta
                (eval-dag-chain-eta
                 39.0
-                (list (list '(barracks) 45.98 0.0)
-                      (list '(factory) 42.99 100.0)
-                      (list '(starport) 42.99 100.0)
-                      (list '(starport-techlab) 17.99 25.0)
-                      (list '(fusion-core) 45.98 150.0)) ; physics: 1030f Fusion Core (150G)
+                (list (list '(barracks) 0.0)
+                      (list '(factory) 100.0)
+                      (list '(starport) 100.0)
+                      (list '(starport-techlab) 25.0)
+                      (list '(fusion-core) 150.0))
                 64.0 300.0 0.0)) ; physics: 64s Battlecruiser (300G) + 0.0s Tactical Jump!
              (values (min banshee-cloak-eta ghost-cloak-eta) sp-air-eta tank-eta bc-eta)]))
 
@@ -8686,7 +8706,7 @@
                          [(Protoss) '(gateway warp-gate)]
                          [(Zerg) '(spawning-pool)]
                          [else '(barracks)])
-                       45.98 0.0)) ; physics: 46.0s primary facility build
+                       0.0))
            (+ 18.0 min-def-wait) ; physics: 18s combat unit cycle + mineral funding wait
            0.0
            (/ eff-push-dist 4.13))) ; physics: 4.13 t/s ground rush speed

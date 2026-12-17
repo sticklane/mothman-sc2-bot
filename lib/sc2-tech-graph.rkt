@@ -92,7 +92,12 @@
 
 (define (sc2-tech-node-build-frames n)
   (if (unbox SC2-LIVE-DATA-ACTIVE?)
-      (let ([live (sc2-unit-build-frames (raw-sc2-tech-node-id n) 0)])
+      (let* ([id (raw-sc2-tech-node-id n)]
+             ;; The multiplayer Den can have a different duration in the
+             ;; same client version. Prefer its own data when available.
+             [live (if (eq? id 'lurker-den)
+                       (sc2-unit-build-frames 'lurker-den-mp (sc2-unit-build-frames id 0))
+                       (sc2-unit-build-frames id 0))])
         (if (> live 0) live (raw-sc2-tech-node-static-build-frames n)))
       (raw-sc2-tech-node-static-build-frames n)))
 
@@ -153,7 +158,7 @@
    (sc2-tech-node 'hyperflight-rotors 'Terran 'research 'tech-upgrade 150 150 0 0 2240 'starport-techlab '(starport-techlab) #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'cyclone-lock-on-damage 'Terran 'research 'tech-upgrade 100 100 0 0 1760 'factory-techlab '(factory-techlab) #t) ; physics: LotV tech cost/frames
    ;; ZERG
-   (sc2-tech-node 'hatchery               'Zerg 'expand   'expansion          275   0 0 6 1590 'worker            '()                                 #f) ; physics: LotV tech cost/frames
+   (sc2-tech-node 'hatchery               'Zerg 'expand   'expansion          275   0 0 6 1600 'worker            '()                                 #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'drone                  'Zerg 'train    'worker              50   0 1 0  270 'larva             '()                                 #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'overlord               'Zerg 'train    'supply             100   0 0 8  400 'larva             '()                                 #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'extractor              'Zerg 'build    'production-scaling  25   0 0 0  480 'worker            '()                                 #f) ; physics: LotV tech cost/frames
@@ -173,13 +178,13 @@
    (sc2-tech-node 'overlord-transport     'Zerg 'morph    'combat-unit         25  25 0 0  270 'overlord          '(lair)                             #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'hydralisk-den          'Zerg 'build    'counter-tech       100 100 0 0  640 'worker            '(lair)                             #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'hydralisk              'Zerg 'train    'combat-unit        100  50 2 0  540 'larva             '(hydralisk-den)                    #f) ; physics: LotV tech cost/frames
-   (sc2-tech-node 'lurker-den             'Zerg 'build    'counter-tech       100 150 0 0 1288 'worker            '(hydralisk-den lair)               #t) ; physics: LotV tech cost/frames
+   (sc2-tech-node 'lurker-den             'Zerg 'build    'counter-tech       100 150 0 0 1280 'worker            '(hydralisk-den lair)               #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'lurker                 'Zerg 'morph    'combat-unit         50 100 1 0  403 'hydralisk         '(lurker-den)                       #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'infestation-pit        'Zerg 'build    'tech-upgrade       100 100 0 0  800 'worker            '(lair)                             #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'infestor               'Zerg 'train    'combat-unit        100 150 2 0  670 'larva             '(infestation-pit)                  #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'swarm-host             'Zerg 'train    'combat-unit        100  75 3 0  640 'larva             '(infestation-pit)                  #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'nydus-network          'Zerg 'build    'tech-upgrade       150 150 0 0  800 'worker            '(lair)                             #f) ; physics: multi-instance Nydus Network
-   (sc2-tech-node 'nydus-worm             'Zerg 'build    'combat-unit         75  75 0 0  288 'nydus-network     '(nydus-network)                    #f) ; physics: Nydus Worm 75M/75G/12.9s
+   (sc2-tech-node 'nydus-worm             'Zerg 'build    'combat-unit         75  75 0 0  320 'nydus-network     '(nydus-network)                    #f) ; physics: Nydus Worm 75M/75G, 320 loops
    (sc2-tech-node 'hive                   'Zerg 'morph    'tech-upgrade       200 150 0 0 1600 'townhall          '(infestation-pit lair)             #t) ; physics: LotV tech cost/frames
    (sc2-tech-node 'viper                  'Zerg 'train    'combat-unit        100 200 3 0  640 'larva             '(hive)                             #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'ultralisk-cavern       'Zerg 'build    'tech-upgrade       150 200 0 0 1040 'worker            '(hive)                             #t) ; physics: LotV tech cost/frames
@@ -710,7 +715,7 @@
    ;; --------------------------------------------------------------------------
    ;; ZERG: Worker-Consuming Foundations ('((drone . 1))) & Nydus Worm
    ;; --------------------------------------------------------------------------
-   (sc2-transition-edge 'hatchery          'Zerg 'expand '((drone . 1)) 275   0 1590 'hatchery-group #f) ; physics: LotV Hatchery 275M + 1 Drone
+   (sc2-transition-edge 'hatchery          'Zerg 'expand '((drone . 1)) 275   0 1600 'hatchery-group #f) ; physics: LotV Hatchery 275M + 1 Drone
    (sc2-transition-edge 'extractor         'Zerg 'build  '((drone . 1))  25   0  480 #f              #f) ; physics: LotV Extractor 25M + 1 Drone
    (sc2-transition-edge 'extractor-rich    'Zerg 'build  '((drone . 1))  25   0  480 #f              #f) ; physics: Rich Extractor 25M + 1 Drone
    (sc2-transition-edge 'spawning-pool     'Zerg 'build  '((drone . 1)) 200   0 1040 #f              #f) ; physics: LotV Spawning Pool 200M + 1 Drone
@@ -718,14 +723,14 @@
    (sc2-transition-edge 'baneling-nest     'Zerg 'build  '((drone . 1)) 100  50  960 #f              #f) ; physics: LotV Baneling Nest 100M/50G + 1 Drone
    (sc2-transition-edge 'evolution-chamber 'Zerg 'build  '((drone . 1))  75   0  560 #f              #f) ; physics: LotV Evolution Chamber 75M + 1 Drone
    (sc2-transition-edge 'hydralisk-den     'Zerg 'build  '((drone . 1)) 100 100  640 #f              #f) ; physics: LotV Hydralisk Den 100M/100G + 1 Drone
-   (sc2-transition-edge 'lurker-den        'Zerg 'build  '((drone . 1)) 100 150 1288 #f              #f) ; physics: LotV Lurker Den 100M/150G + 1 Drone
+   (sc2-transition-edge 'lurker-den        'Zerg 'build  '((drone . 1)) 100 150 1280 #f              #f) ; physics: LotV Lurker Den 100M/150G + 1 Drone
    (sc2-transition-edge 'infestation-pit   'Zerg 'build  '((drone . 1)) 100 100  800 #f              #f) ; physics: LotV Infestation Pit 100M/100G + 1 Drone
    (sc2-transition-edge 'spire             'Zerg 'build  '((drone . 1)) 200 200 1600 'spire-group    #f) ; physics: LotV Spire 200M/200G + 1 Drone
    (sc2-transition-edge 'nydus-network     'Zerg 'build  '((drone . 1)) 150 150  800 #f              #f) ; physics: LotV Nydus Network 150M/150G + 1 Drone
    (sc2-transition-edge 'ultralisk-cavern  'Zerg 'build  '((drone . 1)) 150 200 1040 #f              #f) ; physics: LotV Ultralisk Cavern 150M/200G + 1 Drone
    (sc2-transition-edge 'spine-crawler     'Zerg 'build  '((drone . 1)) 100   0  800 'spine-group    #f) ; physics: LotV Spine Crawler 100M + 1 Drone
    (sc2-transition-edge 'spore-crawler     'Zerg 'build  '((drone . 1))  75   0  480 'spore-group    #f) ; physics: LotV Spore Crawler 75M + 1 Drone
-   (sc2-transition-edge 'nydus-worm        'Zerg 'build  '()             75  75  288 #f              #f) ; physics: Nydus Worm 75M/75G (no Drone consumed, not free)
+   (sc2-transition-edge 'nydus-worm        'Zerg 'build  '()             75  75  320 #f              #f) ; physics: Nydus Worm 75M/75G (no Drone consumed, not free)
 
    ;; --------------------------------------------------------------------------
    ;; ZERG: In-Place Structure Upgrades (0 new Drones consumed)
