@@ -28,11 +28,12 @@ invariants plus ABI & hygiene checks:
        - duplicate Runtime escrow predicates (`l2-non-combat-*`,
          `l2-holding-for-*`, `l2-can-spend-by-priority?`,
          `l2-saving-for-expansion-now?`, `l2-protoss-colossus-escrow-ok?`)
+       - runtime geometry and nested tactical unit distance scans
        - duplicate gas-pull valve outside `lib/plan/worker-saturation-policy.rkt`
          (`wd-gas-mode`, `terran-midgame-gas-pull-due?`, `gas-pull-to-zero-now?`)
        - ad-hoc Layer 3/4 hold booleans (`l34-.*hold?`, `l88-.*hold?`,
-         `combat-suppress-attack?` definitions) outside
-         `lib/tactics/operation-controller.rkt`.
+         `combat-suppress-attack?` definitions)
+       - raw squad membership and tenure table access outside the registry
      Also reports legacy deletion progress (how many legacy violations were
      removed in the diff).
   5. 7-Dim OWM End-to-End Wiring Check (full-tree across Layer 2 & Layer 4):
@@ -45,7 +46,7 @@ invariants plus ABI & hygiene checks:
      Verifies `lib/perception/frame-perception.rkt` exists, is built via
      `build-frame-perception` in `lib/bot-runtime.rkt`, and is consumed across
      L2 (`bot-runtime`/`priority-macro-brain`/`plan`/`econ`), L3
-     (`lib/tactics/operation-controller.rkt`), and L4 (`lib/tactics/*` micro)
+     (`lib/tactics/squad-registry.rkt`), and L4 (`lib/tactics/*` micro)
      (`PERCEPTION_WIRED=OK`, hard fail under `--require-perception`).
   7. Complexity & Deletion Budget + Hygiene & ABI:
      - Tracks LOC, `define` count, and `Loop/L##` patch comment count (total +
@@ -67,6 +68,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -173,6 +175,11 @@ APM_STATIC_LITERAL_RE = re.compile(
 
 # Layering ratchet patterns (hard FAIL when newly added to lib/**/*.rkt)
 RATCHET_RULES: Tuple[Tuple[str, re.Pattern[str], Tuple[str, ...]], ...] = (
+    (
+        "raw-squad-ownership",
+        re.compile(r"\bsquad-registry-tag-(?:owner|assigned-frame)\b"),
+        ("lib/tactics/squad-registry.rkt",),
+    ),
     (
         "bypass-escrow-flag",
         re.compile(r"#:bypass-escrow\?\s+#t"),
@@ -372,6 +379,7 @@ class DiffFileChange:
     path: str
     added: List[Tuple[int, str]] = field(default_factory=list)
     removed: List[Tuple[int, str]] = field(default_factory=list)
+    context: List[Tuple[int, str]] = field(default_factory=list)
 
 
 def strip_racket_comment(line: str) -> Tuple[str, str]:
@@ -444,6 +452,7 @@ def parse_unified_diff(diff_text: str) -> Dict[str, DiffFileChange]:
             cur_file.removed.append((old_ln, raw_line[1:]))
             old_ln += 1
         elif raw_line.startswith(" "):
+            cur_file.context.append((new_ln, raw_line[1:]))
             old_ln += 1
             new_ln += 1
     return changes
@@ -671,17 +680,123 @@ def audit_pro_data_constants(
     return flags
 
 
+# Only match operator calls. Delegation to policy and placement helpers is legal.
+GEOMETRY_OPS = frozenset({
+    "dist2d", "fast-dist2d", "distance", "distance-squared", "dist-sq",
+    "dist2", "hypot", "flsqrt", "sqrt", "atan", "flatan", "sin", "cos", "flsin", "flcos",
+})
+UNIT_LIST_RE = re.compile(
+    r"(?:[a-z0-9-]+-)?(?:units|workers|enemies|allies|shooters|raiders|"
+    r"enemy-entries|ally-entries|combatants|bane-u|light-es(?:-all)?)$"
+)
+FOR_RE = re.compile(r"for\*?(?:/[a-z-]+)?$")
+LIST_LOOPS = {"filter", "count", "ormap", "andmap", "map", "for-each", "argmax", "argmin"}
+# Skip strings, line comments and character constants before tracking delimiters.
+FORM_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|;.*|#\\.|[([{]\s*([^()\[\]{}\s";]*)|[)\]}]|([^()\[\]{}\s";]+)'
+)
+
+
+@dataclass
+class UnitLoop:
+    operator: str
+    line: int
+    sources: List[int] = field(default_factory=list)
+
+
+def audit_spatial_layering(ch: DiffFileChange, repo_root: Optional[Path]) -> List[Dict[str, object]]:
+    """Check added operators and unit loops, including loops enclosing a diff hunk."""
+    runtime = ch.path == "lib/bot-runtime.rkt"
+    if not ch.added or not (runtime or ch.path.startswith("lib/tactics/")):
+        return []
+    added = dict(ch.added)
+    # Reindentation or a comment edit alone does not introduce a new call.
+    removed = Counter(strip_racket_comment(line)[0].strip() for _, line in ch.removed)
+    changed = set()
+    for n, line in ch.added:
+        code = strip_racket_comment(line)[0].strip()
+        if removed[code]:
+            removed[code] -= 1
+        elif code:
+            changed.add(n)
+    if not changed:
+        return []
+    # Synthetic diffs and historical revsets may differ from the working tree.
+    lines = sorted(ch.context + ch.added)
+    path = repo_root / ch.path if repo_root else None
+    if path and path.is_file():
+        current = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if all(0 < n <= len(current) and current[n - 1] == line for n, line in lines):
+            lines = enumerate(current, 1)
+
+    # Track balanced scopes, not indentation. A normal for with parallel bindings
+    # counts once. A for* over two unit lists traverses their Cartesian product.
+    stack: List[str] = []
+    loops: List[UnitLoop] = []
+    calls = []
+    previous = 0
+    for n, line in lines:
+        if runtime and n not in changed:
+            continue
+        if n != previous + 1:
+            stack.clear()
+            loops.clear()
+        previous = n
+        for token in FORM_TOKEN_RE.finditer(line):
+            op, atom = token.groups()
+            if op is not None:
+                if runtime:
+                    if op in GEOMETRY_OPS:
+                        calls.append((n, op, ()))
+                    continue
+                if FOR_RE.fullmatch(op) or op in LIST_LOOPS:
+                    loops.append(UnitLoop(op, n))
+                elif (loops and stack and stack[-1] == "in-list"
+                      and op.startswith("frame-perception-") and UNIT_LIST_RE.fullmatch(op)):
+                    loops[-1].sources.append(n)
+                elif op in GEOMETRY_OPS and loops:
+                    # A filter's source follows its lambda, so resolve after traversal.
+                    calls.append((n, op, tuple(loops)))
+                stack.append(op)
+            elif atom and loops and (stack[-1] == "in-list" or stack[-1] in LIST_LOOPS):
+                if UNIT_LIST_RE.fullmatch(atom):
+                    loops[-1].sources.append(n)
+            elif token[0] in ")]}" and stack:
+                closed = stack.pop()
+                if FOR_RE.fullmatch(closed) or closed in LIST_LOOPS:
+                    loops.pop()
+
+    hits = []
+    for n, op, enclosing in calls:
+        scans = [loop for loop in enclosing if loop.sources]
+        if not runtime and sum(len(s.sources) if s.operator.startswith("for*") else 1 for s in scans) < 2:
+            continue
+        relevant = [n] + [i for s in scans for i in (s.line, *s.sources)]
+        location = next((i for i in relevant if i in changed), None)
+        if location is not None:
+            hits.append({
+                "rule": "runtime-geometry" if runtime else "tactical-nested-unit-scan",
+                "file": ch.path, "line": location, "match": op,
+                "snippet": added[location].strip()[:140],
+            })
+    return hits
+
+
 def audit_layering_ratchet(
-    diff_changes: Dict[str, DiffFileChange],
+    diff_changes: Dict[str, DiffFileChange], repo_root: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, object]], Dict[str, int]]:
     """Check 4: Single-Authority Layering Ratchet (hard fail on additions, count deletions)."""
     violations: List[Dict[str, object]] = []
     removed_counts: Dict[str, int] = {name: 0 for name, _, _ in RATCHET_RULES}
 
     for rel, ch in sorted(diff_changes.items()):
-        if not (rel.startswith("lib/") and rel.endswith(".rkt")):
+        if not (rel.startswith(("lib/", "bots/", "sim/")) and rel.endswith(".rkt")):
             continue
+        if rel.startswith("lib/"):
+            violations.extend(audit_spatial_layering(ch, repo_root))
         for rule_name, pat, exempt_files in RATCHET_RULES:
+            if not rel.startswith("lib/") and rule_name != "raw-squad-ownership":
+                continue
             if rel in exempt_files:
                 continue
             for lineno, line in ch.added:
@@ -1241,7 +1356,7 @@ def run_audit(
     generality_hits = audit_generality(repo_root, prod_files, diff_changes)
     apm_hits = audit_apm_hardcoded_tiers(repo_root, diff_changes, check_full_tree=check_apm_full)
     pro_flags = audit_pro_data_constants(diff_changes)
-    ratchet_violations, ratchet_removed = audit_layering_ratchet(diff_changes)
+    ratchet_violations, ratchet_removed = audit_layering_ratchet(diff_changes, repo_root)
     boundary_violations = audit_clean_module_boundaries(repo_root)
     ratchet_violations = ratchet_violations + boundary_violations
     pmb_post_preds = audit_pmb_post_pred_count(repo_root)

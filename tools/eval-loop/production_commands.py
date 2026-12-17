@@ -1,0 +1,359 @@
+"""Match recorded orders to unit histories and worker casualties in production replays.
+
+Selections establish neither successful execution nor what the bot saw.
+Only count full raw API selections recorded on the command's own game loop.
+"""
+
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple
+
+from clips import WORKERS, ReplayCueError, _streams
+from play_review import FPS, clean
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from replay_commands import COMMAND, expand_commands
+
+WINDOW = round(10 * FPS)
+
+# Only count known ground forms. Tracker events do not reveal temporary
+# lifts, so these are review candidates. Colossi can take anti-air fire.
+GROUND_TARGETS = frozenset(
+    [
+        "Marine",
+        "Marauder",
+        "Reaper",
+        "Ghost",
+        "Hellion",
+        "HellionTank",
+        "SiegeTank",
+        "SiegeTankSieged",
+        "Thor",
+        "ThorAP",
+        "Cyclone",
+        "WidowMine",
+        "WidowMineBurrowed",
+        "VikingAssault",
+        "SCV",
+        "Zealot",
+        "Stalker",
+        "Sentry",
+        "Adept",
+        "HighTemplar",
+        "DarkTemplar",
+        "Archon",
+        "Immortal",
+        "Disruptor",
+        "Probe",
+        "Zergling",
+        "Baneling",
+        "Roach",
+        "Ravager",
+        "Hydralisk",
+        "Queen",
+        "LurkerMP",
+        "LurkerMPBurrowed",
+        "Infestor",
+        "SwarmHostMP",
+        "Ultralisk",
+        "Drone",
+        "Nexus",
+        "CommandCenter",
+        "OrbitalCommand",
+        "PlanetaryFortress",
+        "Hatchery",
+        "Lair",
+        "Hive",
+        "Bunker",
+        "PhotonCannon",
+        "SpineCrawler",
+        "SporeCrawler",
+        "ShieldBattery",
+        "MissileTurret",
+    ]
+)
+AIR_ONLY = frozenset({"Corruptor", "VikingFighter", "Phoenix"})
+
+
+class OrderEvidence(NamedTuple):
+    worker_orders: list
+    obstacle_attacks: list
+    bunker_retries: list
+    air_focus: list
+
+
+@dataclass
+class Tracker:
+    side: int
+    history: dict = field(default_factory=lambda: defaultdict(list))
+    bunkers: list = field(default_factory=list)
+    deaths: list = field(default_factory=list)
+
+    def unit_at(self, tag, tick):
+        for time, owner, unit in reversed(self.history.get(tag, ())):
+            if time <= tick:
+                return owner, unit
+        return None, None
+
+
+def read_tracker(events, side, unit_tag):
+    """Use full recycled tags and the current owner and type at death."""
+    users = set()
+    units = {}
+    facts = Tracker(side)
+    for event in events:
+        kind = event["_event"].rsplit(".", 1)[-1]
+        if (
+            kind == "SPlayerSetupEvent"
+            and event["m_playerId"] == side
+            and type(event.get("m_userId")) is int
+        ):
+            users.add(event["m_userId"])
+        if "m_unitTagIndex" not in event:
+            continue
+        tag = unit_tag(event["m_unitTagIndex"], event["m_unitTagRecycle"])
+        owner, unit = units.get(tag, (None, None))
+        if kind == "SUnitDiedEvent":
+            units.pop(tag, None)
+            facts.history[tag].append((event["_gameloop"], None, None))
+            if (
+                owner == side
+                and unit in WORKERS
+                and event.get("m_killerPlayerId") == 3 - side
+            ):
+                facts.deaths.append((event["_gameloop"], tag))
+        elif kind in (
+            "SUnitBornEvent",
+            "SUnitInitEvent",
+            "SUnitTypeChangeEvent",
+            "SUnitOwnerChangeEvent",
+        ):
+            units[tag] = (
+                event.get("m_controlPlayerId", owner),
+                clean(event.get("m_unitTypeName", unit)),
+            )
+            facts.history[tag].append((event["_gameloop"], *units[tag]))
+            if kind in ("SUnitInitEvent", "SUnitBornEvent") and units[tag] == (
+                side,
+                "Bunker",
+            ):
+                facts.bunkers.append((event["_gameloop"], event["m_x"], event["m_y"]))
+    if len(users) != 1:
+        raise ReplayCueError(f"No unique replay user for player {side}")
+    return users.pop(), facts
+
+
+def bursts(deaths):
+    """Find disjoint ten-second windows with at least five worker kills."""
+    i = 0
+    while i + 4 < len(deaths):
+        tick = deaths[i][0]
+        if deaths[i + 4][0] > tick + WINDOW:
+            i += 1
+            continue
+        victims = {}
+        while i < len(deaths) and deaths[i][0] <= tick + WINDOW:
+            victims[deaths[i][1]] = deaths[i][0]
+            i += 1
+        yield tick, deaths[i - 1][0], victims
+
+
+def describe(event):
+    ability = event.get("m_abil")
+    name = "Smart"
+    if ability:
+        code = f"{ability['m_abilLink']}:{ability['m_abilCmdIndex']}"
+        name = {"42:0": "Move", "45:0": "Attack"}.get(code, code)
+    data = event["m_data"]
+    if "TargetPoint" in data:
+        p = data["TargetPoint"]
+        target = f"({p['x'] / 4096:.2f}, {p['y'] / 4096:.2f})"
+    elif "TargetUnit" in data:
+        target = f"Unit {data['TargetUnit']['m_tag']}"
+    else:
+        target = "No target"
+    return name, target
+
+
+def selected_orders(events, user):
+    """Share one selection decoder across all detectors for the full game."""
+    selected = set()
+    selection_tick = None
+    for event in expand_commands(events):
+        tick = event["_gameloop"]
+        if (event.get("_userid") or {}).get("m_userId") != user:
+            continue
+        kind = event["_event"].rsplit(".", 1)[-1]
+        if kind == "SSelectionDeltaEvent" and event["m_controlGroupId"] == 10:
+            selection_tick = tick
+            delta = event["m_delta"]
+            selected = (
+                set(delta["m_addUnitTags"])
+                if delta["m_removeMask"] == {"ZeroIndices": []}
+                else set()
+            )
+        elif kind == "SControlGroupUpdateEvent":
+            selected = set()
+        elif event["_event"] == COMMAND and tick == selection_tick and selected:
+            yield tick, selected, event
+
+
+def construction_retries(attempts, facts):
+    """Only the latest build request per killed SCV can count at a site."""
+    sites = defaultdict(list)
+    for tag, (tick, x, y, death) in attempts.items():
+        if any(
+            tick <= start <= death and abs(x - bx) <= 1 and abs(y - by) <= 1
+            for start, bx, by in facts.bunkers
+        ):
+            continue
+        sites[x, y].append({"tag": tag, "tick": tick, "death": death})
+    return [
+        {"x": x, "y": y, "attempts": sorted(rows, key=lambda r: r["tick"])}
+        for (x, y), rows in sites.items()
+        if len(rows) > 1
+    ]
+
+
+def changed_destinations(orders):
+    """Compare successive recorded point Moves for the same worker tags."""
+    last = {}
+    changes = []
+    for order in orders:
+        if order["ability"] != "Move" or not order["target"].startswith("("):
+            continue
+        current = order["tick"], order["target"]
+        groups = defaultdict(list)
+        for tag in order["victim_tags"]:
+            previous = last.get(tag)
+            if previous and previous[1] != current[1]:
+                groups[previous].append(tag)
+            last[tag] = current
+        for (tick, target), tags in groups.items():
+            changes.append(
+                {
+                    "from_tick": tick,
+                    "from_target": target,
+                    "tick": current[0],
+                    "target": current[1],
+                    "tags": tags,
+                }
+            )
+    return changes
+
+
+def collect(events, user, facts):
+    windows = list(bursts(facts.deaths))
+    rows = [
+        {"tick": tick, "end": end, "workers": len(tags), "orders": []}
+        for tick, end, tags in windows
+    ]
+    # An isolated earlier death may begin the window. Include orders issued
+    # during it only for workers that were still alive on that loop.
+    victims = {
+        tag: (i, death)
+        for i, (_, _, tags) in enumerate(windows)
+        for tag, death in tags.items()
+    }
+    killed = {tag: tick for tick, tag in facts.deaths}
+    attacks, attempts, air_focus = [], {}, []
+    for tick, selected, event in selected_orders(events, user):
+        ability = event.get("m_abil") or {}
+        code = ability.get("m_abilLink"), ability.get("m_abilCmdIndex")
+        data = event.get("m_data") or {}
+        if code == (45, 0) and "TargetUnit" in data:
+            tag = data["TargetUnit"]["m_tag"]
+            owner, target = facts.unit_at(tag, tick)
+            if owner == 3 - facts.side and target in GROUND_TARGETS:
+                shooters = defaultdict(list)
+                for unit_tag in sorted(selected):
+                    player, unit = facts.unit_at(unit_tag, tick)
+                    if player == facts.side and unit in AIR_ONLY:
+                        shooters[unit].append(unit_tag)
+                if shooters:
+                    air_focus.append(
+                        {
+                            "tick": tick,
+                            "target": target,
+                            "tag": tag,
+                            "selected": len(selected),
+                            "shooters": dict(shooters),
+                        }
+                    )
+            if owner == 0 and target.startswith(
+                ("Collapsible", "Destructible", "Rock", "Debris")
+            ):
+                tags = sorted(
+                    t
+                    for t in selected
+                    if facts.unit_at(t, tick) == (facts.side, "Baneling")
+                )
+                if tags:
+                    attacks.append(
+                        {"tick": tick, "target": target, "tag": tag, "banelings": tags}
+                    )
+        elif code == (129, 6) and "TargetPoint" in data:
+            point = data["TargetPoint"]
+            for tag in selected & killed.keys():
+                if tick < killed[tag] <= tick + round(45 * FPS) and facts.unit_at(
+                    tag, tick
+                ) == (facts.side, "SCV"):
+                    attempts[tag] = (
+                        tick,
+                        point["x"] / 4096,
+                        point["y"] / 4096,
+                        killed[tag],
+                    )
+        if victims:
+            hits = defaultdict(list)
+            for tag in selected & victims.keys():
+                i, death = victims[tag]
+                if death - WINDOW <= tick < death:
+                    hits[i].append(tag)
+            for i, tags in hits.items():
+                ability, target = describe(event)
+                rows[i]["orders"].append(
+                    {
+                        "tick": tick,
+                        "ability": ability,
+                        "target": target,
+                        "selected": len(selected),
+                        "victims": len(tags),
+                        "victim_tags": sorted(tags),
+                    }
+                )
+    for row in rows:
+        row["redirects"] = changed_destinations(row["orders"])
+    return OrderEvidence(
+        rows, attacks, construction_retries(attempts, facts), air_focus
+    )
+
+
+class WorkerEvidenceMismatch(ReplayCueError):
+    """The tracker used for selections disagrees with the imported timeline."""
+
+
+def verify_worker_deaths(facts, expected_ticks):
+    if [tick for tick, _ in facts.deaths] != expected_ticks:
+        raise WorkerEvidenceMismatch("Worker death loops disagree")
+
+
+def review_orders(path, side, expected_ticks):
+    arena_libs = str(Path.home() / "sc2-local-arena/pylibs")
+    if arena_libs not in sys.path:
+        sys.path.append(arena_libs)
+    with _streams(path) as (archive, _, protocol):
+        tracker = archive.read_file("replay.tracker.events")
+        if not tracker:
+            raise ReplayCueError("Missing tracker stream")
+        user, facts = read_tracker(
+            protocol.decode_replay_tracker_events(tracker), side, protocol.unit_tag
+        )
+        verify_worker_deaths(facts, expected_ticks)
+        game = archive.read_file("replay.game.events")
+        if not game:
+            raise ReplayCueError("Missing command stream")
+        return collect(protocol.decode_replay_game_events(game), user, facts)

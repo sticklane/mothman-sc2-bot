@@ -12,6 +12,7 @@
 ;; =============================================================================
 
 (require racket/flonum
+         racket/promise
          racket/set
          racket/list
          racket/math
@@ -21,6 +22,7 @@
          "tactics-types.rkt"
          "reaper-height.rkt"
          "combat-sim.rkt"
+         "obstacle-clearing.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
@@ -99,8 +101,9 @@
 (define TEMPEST-AIR-KITE-STANDOFF-MAX-TILES 14.0) ; physics: 14.0t Tempest Kinetic Overload air range
 (define TEMPEST-OUTNUMBERED-STANDOFF-TILES 16.0) ; physics: >= 15.5t rear muster standoff for outnumbered Tempests
 (define TANK-SIEGE-LINE-SCAN-RADIUS-TILES 16.5) ; physics: 16.5t approach scan (13.0t Sieged Tank splash + 3.5t formation hysteresis)
-(define TANK-SIEGE-LINE-STANDOFF-MIN-TILES 13.5) ; physics: >= 13.5t standoff outside overlapping 13.0t Tank splash
-(define TANK-SIEGE-LINE-STANDOFF-MAX-TILES 14.5) ; physics: <= 14.5t standoff staging band outside 13.0t Tank line
+(define TANK-SIEGE-REACH
+  (let ([stats (sc2-unit-combat-stats 'siege-tank-sieged)])
+    (+ (hash-ref stats 'ground-range) (hash-ref stats 'radius))))
 (define TANK-SIEGE-LINE-PARITY-BYPASS 1.8) ; governor-param: >= 1.8x local parity allows overwhelming wrap into Siege Tanks
 (define TANK-SIEGE-LINE-COVER-MIN-RATIO 0.45) ; governor-param: >= 0.45x allied out-ranging siege supply vs enemy Sieged Tanks
 (define TANK-SIEGE-LINE-COVER-SYMS
@@ -1540,6 +1543,22 @@
          (or (memq esym '(zealot zergling baneling ultralisk dark-templar broodling))
              (fl<= (sim-unit-profile-gnd-range (lookup-sim-unit-profile esym)) 1.5)))))
 
+(define (melee-in-mineral-line? fp ee)
+  (and (memq (fp-entry-sym ee) '(zealot zergling))
+       (not (fp-entry-hallucination? ee))
+       (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+       (fp-grid-ormap-within
+        (frame-perception-ally-ground-grid fp) (fp-entry-x ee) (fp-entry-y ee)
+        1.5 ; physics: melee contact including movement between observations
+        (lambda (w _)
+          (and (fp-entry-true-worker? w)
+               (for/or ([th (in-list (frame-perception-ally-ths fp))])
+                 (define-values (x y) (uh-xy th 0.0 0.0))
+                 (and (not (uh-flying? th))
+                      (fl<= (dist2d x y (fp-entry-x w) (fp-entry-y w))
+                            SC2-BASE-RESOURCE-RADIUS)))))
+        #:include-bldgs? #f)))
+
 (define (ordinary-melee-pursuit? enemies)
   ;; A charge or splash can close the gap faster than the walking
   ;; speed estimate. Keep moving under mixed or uncertain pressure.
@@ -2265,6 +2284,43 @@
                  (values ee sc)
                  (values best-entry best-score))])]))))]))
 
+(define (ground-aa-covers-air-target? ally target)
+  (define sym (fp-entry-sym ally))
+  (and (memq sym '(marine thor thor-ap cyclone ghost hydralisk queen spore-crawler))
+       (not (fp-entry-hallucination? ally))
+       (>= (uh-progress (fp-entry-unit ally)) SC2-BUILD-COMPLETE-PROGRESS)
+       (let ([stats (sc2-unit-combat-stats sym)])
+         (<= (dist2d (fp-entry-x ally) (fp-entry-y ally) (fp-entry-x target) (fp-entry-y target))
+             (+ (hash-ref stats 'air-range) (hash-ref stats 'radius)
+                (hash-ref (sc2-unit-combat-stats (fp-entry-sym target)) 'radius))))))
+
+;; Project the retreat ray past the firing line, even when focus fire
+;; selected a damaged ship behind it. Check both camera and minimap orders.
+(define (capital-air-retreat tx ty ux uy tempests cannons)
+  (define (project entries start reach)
+    (for/fold ([r start]) ([e (in-list entries)])
+      (define dx (fl- (fp-entry-x e) tx))
+      (define dy (fl- (fp-entry-y e) ty))
+      (define across (fl- (fl* dx uy) (fl* dy ux)))
+      (define along (fl+ (fl* dx ux) (fl* dy uy)))
+      (define chord2 (fl- (fl* reach reach) (fl* across across)))
+      (if (fl> chord2 0.0) (flmax r (fl+ along (flsqrt chord2))) r)))
+  (define (point margin)
+    (define air-r (project tempests 16.5 (fl+ 16.0 margin))) ; physics: Tempest AA plus both radii
+    (define r (project cannons air-r (fl+ 9.0 margin))) ; physics: Cannon AA plus both radii
+    (vector (clamp-playable (fl+ tx (fl* r ux)))
+            (clamp-playable (fl+ ty (fl* r uy))) #f cannons))
+  (define pt (point 0.5)) ; physics: half-tile buffer for direct movement
+  (define mx (quantize-minimap (vector-ref pt 0)))
+  (define my (quantize-minimap (vector-ref pt 1)))
+  (define (exposed? entries reach)
+    (for/or ([e (in-list entries)])
+      (fl<= (dist2d mx my (fp-entry-x e) (fp-entry-y e)) reach)))
+  (if (or (exposed? tempests 16.0) (exposed? cannons 9.0))
+      ;; Recompute with a full grid cell of clearance on either axis.
+      (point OFFSCREEN-MINIMAP-GRID-TILES)
+      pt))
+
 (define (viking-tempest-cannon-standoff-pt fp vx vy target-te [squad-state #f] #:unit-sym [unit-sym 'viking])
   (and (frame-perception? fp)
        (fp-entry? target-te)
@@ -2282,43 +2338,52 @@
                            (fp-grid-query-radius eg tx0 ty0 8.5)) ; physics: <=8.5t Cannon AA nest under Tempest
                    '())]
               [cannons-4? (>= (length cannons-85t) 4)]) ; pro-data: >=4 Photon Cannons under Tempest requires edge standoff
-         (let-values ([(cap-cnt cap-sup)
+         (let-values ([(cap-cnt cap-sup tempests)
                        (let ([seen-cap (make-hasheqv)])
-                         (for/fold ([cc 0] [cs 0.0])
+                         (for/fold ([cc 0] [cs 0.0] [tes '()])
                                    ([ee (in-list (append (fp-grid-query-radius eg tx0 ty0 20.0) ; physics: 20.0t enemy capital-air cluster
                                                          (fp-grid-query-radius eg vx vy 20.0)))]) ; physics: 20.0t local capital-air cluster
                            (define etag (fp-entry-tag ee))
                            (define es (fp-entry-sym ee))
                            (if (or (and (> etag 0) (hash-has-key? seen-cap etag))
                                    (not (memq es '(tempest battlecruiser carrier))))
-                               (values cc cs)
+                               (values cc cs tes)
                                (begin
                                  (when (> etag 0) (hash-set! seen-cap etag #t))
-                                 (values (+ cc 1) (fl+ cs (flmax 4.0 (fp-entry-sup ee))))))))]) ; physics: >=4.0 capital-air supply quantum
+                                 (values (+ cc 1) (fl+ cs (flmax 4.0 (fp-entry-sup ee)))
+                                         (if (eq? es 'tempest) (cons ee tes) tes))))))]) ; physics: >=4.0 capital-air supply quantum
            (define heavy-capital-air?
              (or (>= cap-cnt 3) ; pro-data: >=3 enemy Tempests/BCs/Carriers requires cohesive Viking/Corruptor mass
                  (fl>= cap-sup 16.0))) ; pro-data: >=16.0 enemy capital-air supply requires cohesive Viking/Corruptor mass
            (and (or cannons-4? heavy-capital-air?)
-                (let-values ([(ally-vbc-val ally-vbc-cnt near-thor-cnt near-gnd-aa-sup near-zerg-aa-sup near-zerg-aa-val)
-                              (for/fold ([av 0.0] [ac 0] [tc 0] [gas 0.0] [zas 0.0] [zav 0.0])
+                (let-values ([(ally-vbc-val ally-vbc-cnt near-thor-cnt near-gnd-aa-sup near-zerg-aa-sup near-zerg-aa-val close-vikings)
+                              (for/fold ([av 0.0] [ac 0] [tc 0] [gas 0.0] [zas 0.0] [zav 0.0] [vk 0])
                                         ([ae (in-list (fp-grid-query-radius ag vx vy 16.0))]) ; physics: 16.0t local air mass radius
                                 (define asym (fp-entry-sym ae))
                                 (define d-ae (dist2d vx vy (fp-entry-x ae) (fp-entry-y ae)))
                                 (define in-12? (fl<= d-ae 12.0)) ; physics: <=12.0t nearby ground AA cover radius
-                                (define next-tc (if (and in-12? (memq asym '(thor thor-ap))) (+ tc 1) tc))
+                                (define covering? (and in-12? (ground-aa-covers-air-target? ae target-te)))
+                                ;; A Thor can advance while the Vikings close. Requiring
+                                ;; an immediate shot split the force in paired SC2 drills.
+                                (define next-vk
+                                  (if (and (memq asym '(viking viking-fighter)) (fp-entry-air? ae)
+                                           (not (fp-entry-hallucination? ae))
+                                           (fl<= d-ae 9.0)) ; physics: one Viking weapon range from the group
+                                      (add1 vk) vk))
+                                (define next-tc (if (and in-12? (not (fp-entry-hallucination? ae)) (memq asym '(thor thor-ap))) (+ tc 1) tc))
                                 (define next-gas
-                                  (if (and in-12? (memq asym '(marine thor thor-ap cyclone ghost)))
+                                  (if (and covering? (memq asym '(marine thor thor-ap cyclone ghost)))
                                       (fl+ gas (flmax 1.0 (fp-entry-sup ae)))
                                       gas))
-                                (define is-zaa? (and in-12? (memq asym '(hydralisk queen spore-crawler))))
+                                (define is-zaa? (and covering? (memq asym '(hydralisk queen spore-crawler))))
                                 (define next-zas (if is-zaa? (fl+ zas (flmax 1.0 (fp-entry-sup ae))) zas))
                                 (define next-zav (if is-zaa? (fl+ zav (sim-unit-profile-value (lookup-sim-unit-profile asym))) zav))
                                 (if (or (memq asym '(battlecruiser corruptor))
                                         (and (fp-entry-air? ae) (memq asym '(viking viking-fighter))))
                                     (values (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym)))
                                             (+ ac 1)
-                                            next-tc next-gas next-zas next-zav)
-                                    (values av ac next-tc next-gas next-zas next-zav)))])
+                                            next-tc next-gas next-zas next-zav next-vk)
+                                    (values av ac next-tc next-gas next-zas next-zav next-vk)))])
                   (let* ([seen-e (make-hasheqv)]
                          [enemy-air-aa-val
                           (capital-air-threat-value eg vx vy tx0 ty0 seen-e #:pocket? #f)]
@@ -2329,6 +2394,17 @@
                                    (fl>= near-zerg-aa-sup 16.0) ; pro-data: >=16.0 Hydra/Queen/Spore AA supply covers Corruptors
                                    (fl>= (fl+ ally-vbc-val near-zerg-aa-val)
                                          (fl* 0.85 (flmax 1.0 enemy-air-aa-val)))))] ; governor-param: >=0.85x combined Zerg AA parity unlocks commit
+                         ;; Two volleys from seven Vikings deal 336 damage after
+                         ;; armor (2 missiles x 12 each), enough for a 300 HP Tempest.
+                         [clean-volley?
+                          (and (not is-corruptor?) (>= close-vikings 7)
+                               (= (length tempests) cap-cnt)
+                               (fl<= enemy-air-aa-val
+                                     (fl* (to-fl cap-cnt 0.0)
+                                          (sim-unit-profile-value (lookup-sim-unit-profile 'tempest))))
+                               (fl>= (fl* (to-fl close-vikings 0.0)
+                                          (sim-unit-profile-value (lookup-sim-unit-profile 'viking)))
+                                     (fl* 0.85 enemy-air-aa-val)))] ; governor-param: local AA parity
                          [critical-vbc-commit?
                           (if cannons-4?
                               (or (fl>= ally-vbc-val (fl* 1.15 (flmax 1.0 enemy-air-aa-val))) ; governor-param: >=1.15x Viking/BC/Corruptor value commits
@@ -2336,7 +2412,7 @@
                                        (>= ally-vbc-cnt 14))) ; pro-data: >=14 committed air AA focus-fire Tempests over Cannons
                               (or (>= ally-vbc-cnt 12) ; pro-data: >=12 Vikings/Corruptors cohesive volley mass vs heavy capital air
                                   (fl>= ally-vbc-val (fl* 1.15 (flmax 1.0 enemy-air-aa-val))) ; governor-param: >=1.15x local capital-air parity
-                                  has-ground-aa-cover?))])
+                                  clean-volley? has-ground-aa-cover?))])
                     (and (not critical-vbc-commit?)
                          (let* ([near-cannons
                                  (if cannons-4?
@@ -2346,14 +2422,11 @@
                                              (fp-grid-query-radius eg tx0 ty0 19.0)) ; physics: 19.0t front Cannon scan horizon
                                      '())]
                                 [dx (fl- vx tx0)] [dy (fl- vy ty0)]
-                                [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
-                                [ux0 (fl/ dx d)] [uy0 (fl/ dy d)])
+                                [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
+                                [ux0 (if (fl= d 0.0) 1.0 (fl/ dx d))]
+                                [uy0 (if (fl= d 0.0) 0.0 (fl/ dy d))])
                            (if (or is-corruptor? (and heavy-capital-air? (not cannons-4?)))
-                               ;; W57-P0-1 & W58-P0-2A: General outnumbered Viking/Corruptor standoff >=16.5t outside 14.0t Tempest range!
-                               (vector (clamp-playable (fl+ tx0 (fl* 16.5 ux0))) ; physics: 16.5t >= 16.0t safe staging outside 14.0t Tempest range
-                                       (clamp-playable (fl+ ty0 (fl* 16.5 uy0)))
-                                       #f
-                                       near-cannons)
+                               (capital-air-retreat tx0 ty0 ux0 uy0 tempests near-cannons)
                                (let loop ([r 8.9]) ; physics: 8.9t <= 9.0t max Viking AA edge standoff
                                  (define sx (clamp-playable (fl+ tx0 (fl* r ux0))))
                                  (define sy (clamp-playable (fl+ ty0 (fl* r uy0))))
@@ -2365,12 +2438,8 @@
                                     (vector sx sy #t near-cannons)]
                                    [(fl< r 9.0)
                                     (loop 9.0)] ; physics: test 9.0t max Viking AA edge before jumping outside Tempest range
-                                   [(fl<= r 9.05)
-                                    (loop 16.5)] ; physics: >=16.0t (>14.0t Tempest Kinetic Overload air range + grid cushion)
-                                   [(or clear-of-cannons? (fl>= r 21.0)) ; physics: 21.0t max retreat clamp outside Cannons + Tempest
-                                    (vector sx sy #f near-cannons)]
                                    [else
-                                    (loop (fl+ r 0.5))]))))))))))))
+                                    (capital-air-retreat tx0 ty0 ux0 uy0 tempests near-cannons)]))))))))))))
 
 ;; W57-P0-1: Clean 9.0t vs <=6.0t air-kiting step-back point for cooling Viking Fighters
 ;; against shorter-range enemy air (Battlecruiser 6t, VoidRay 6t, Mutalisk 3t, Corruptor 6t, Phoenix 5t, Banshee 6t).
@@ -2984,24 +3053,31 @@
                      [ady (if (fl>= d0 0.5) dy0 (fl- home-y tcy))]
                      [ad (flmax 1.0 (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))]
                      [ux (fl/ adx ad)] [uy (fl/ ady ad)])
-                ;; A minimap click can round toward the Tank line. Check the
-                ;; actual grid point, including when the camera clips the target.
-                (let loop ([r 14.0]) ; physics: 14.0t nominal standoff outside 13.0t Tank range
+                ;; Weapon range is edge to edge. A shared MOVE must clear
+                ;; the largest recipient even after minimap rounding.
+                (define clearance
+                  (fl+ TANK-SIEGE-REACH
+                       (for/fold ([radius 0.0]) ([u (in-list non-siege-gnd-u)])
+                         (flmax radius (hash-ref (sc2-unit-combat-stats (uh-sym u)) 'radius)))))
+                (define step 0.25) ; physics: quarter-tile margin and search resolution
+                (let loop ([r (fl+ clearance step)] [best #f] [best-d -1.0])
                   (define sx (clamp-playable (fl+ ntx (fl* r ux))))
                   (define sy (clamp-playable (fl+ nty (fl* r uy))))
                   (define visible? (point-visible? sx sy))
                   (define tx (if visible? sx (quantize-minimap sx)))
                   (define ty (if visible? sy (quantize-minimap sy)))
-                  (define limit
-                    (if visible? TANK-SIEGE-LINE-STANDOFF-MAX-TILES
-                        (fl+ TANK-SIEGE-LINE-STANDOFF-MAX-TILES OFFSCREEN-MINIMAP-GRID-TILES)))
-                  (if (or (fl>= r limit)
-                          (for/and ([te (in-list near-tanks)])
-                            (fl>= (dist2d tx ty (fp-entry-x te) (fp-entry-y te)) TANK-SIEGE-LINE-STANDOFF-MIN-TILES)))
-                      (vector non-siege-gnd-u other-u sx sy)
-                      (loop (fl+ r 0.25))))))))) ; physics: 0.25t standoff clearance step
+                  (define d
+                    (for/fold ([nearest +inf.0]) ([te (in-list near-tanks)])
+                      (flmin nearest (dist2d tx ty (fp-entry-x te) (fp-entry-y te)))))
+                  ;; At a map edge keep the best available separation.
+                  (define target
+                    (if (fl> d best-d) (vector non-siege-gnd-u other-u sx sy) best))
+                  (if (or (fl> d clearance)
+                          (fl>= r (fl+ TANK-SIEGE-LINE-SCAN-RADIUS-TILES OFFSCREEN-MINIMAP-GRID-TILES)))
+                      target
+                      (loop (fl+ r step) target (flmax d best-d)))))))))
 
-;; W59-P1-5B: Tank Siege-Line 13.5..14.5t Approach Standoff
+;; W59-P1-5B: Tank Siege-Line Approach Standoff
 ;; Holds ground non-siege squads (Bio, Roach/Hydra, Gateway) outside overlapping 13t Tank splash
 ;; when facing >=4 enemy siege-tank-sieged within 15.0t WITHOUT active siege cover AND local parity < 1.8x.
 (define (compute-tank-siege-line-standoff-pt fp sid st scx scy rem-units enemy-entries home-x home-y
@@ -4934,20 +5010,11 @@
   (and (hash? u)
        (> (uh-tag u) 0)
        (fl> (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health 100.0)) 100.0) 0.0)
-       (let* ([utid (let ([v (or (hash-ref u 'unit_type #f) (hash-ref u 'unit-type-id #f) (hash-ref u 'unit-type 0))])
-                      (if (exact-integer? v) v 0))]
-              [sym (uh-sym u)]
-              [sname (string-downcase (symbol->string sym))]
-              [al (hash-ref u 'alliance #f)])
-         (and (not (= utid 149)) ; physics: SC2 149 Xel'Naga Watchtower
-              (not (<= 472 utid 474)) ; physics: SC2 472..474 intact unbuildable plates/bricks
-              (not (regexp-match? #rx"unbuildable|mineral-field|vespene|geyser|xelnaga-tower" sname))
-              (not (and (regexp-match? #rx"plate|brick" sname)
-                        (not (regexp-match? #rx"destructible|collapsible|debris|rock" sname))))
-              (or (eq? (hash-ref u 'destructible? #f) #t)
-                  (regexp-match? #rx"destructible|rock|debris|collapsible" sname)
-                  (and (or (eqv? al 3) (eq? al 'neutral))
-                       (not (regexp-match? #rx"mineral|vespene|geyser|tower|critter" sname))))))))
+       (let ([id (or (hash-ref u 'unit-type-id #f) (hash-ref u 'unit_type #f)
+                     (hash-ref u 'unit-type 0))])
+         (eq? (neutral-obstacle-kind (if (exact-integer? id) id 0) (uh-sym u)
+                                     (eq? (hash-ref u 'destructible? #f) #t))
+              'blocker))))
 
 (define (select-idle-staging-destructible-rock fp scx scy obj-x obj-y budget neutral-units expansion-centers)
   (define cands
@@ -5916,11 +5983,25 @@
      (define (try-emit! b)
        (define b-sid (tactical-command-batch-squad-id b))
        (define raw-btags (tactical-command-batch-unit-tags b))
+       ;; A mixed cohort can pick a target only some of its members can hit.
+       ;; Filter before charging the budget or claiming tags in local-acted.
+       (define target
+         (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+              (fp-enemy-unit-by-tag fp (tactical-command-batch-target-tag b))))
+       (define incompatible?
+         (cond
+           [(or (not target) (eq? (uh-sym target) 'colossus)) #f]
+           [(uh-flying? target)
+            (lambda (u) (and (not (unit-can-hit-air? u)) (unit-can-hit-ground? u)))]
+           [else unit-air-only?]))
        (define btags
          (filter (lambda (t)
                    (and (tag-owned-by-squad? t b-sid)
                         (not (hash-has-key? acted-tags t))
-                        (not (hash-has-key? local-acted t))))
+                        (not (hash-has-key? local-acted t))
+                        (or (not incompatible?)
+                            (let ([u (fp-ally-unit-by-tag fp t)])
+                              (and u (not (incompatible? u)))))))
                  raw-btags))
        (define eff-b
          (if (= (length btags) (length raw-btags))
@@ -6117,6 +6198,28 @@
                 (not (eq? (hash-ref uh 'burrowed #f) #t))
                 (not (eq? (hash-ref uh 'is-burrowed #f) #t)))))
      (define own-bldg-pts-on (fp-own-structure-points fp))
+     ;; A visible squad keeps the assigned intercept. Let either side's
+     ;; weapon reach reopen a secondary contact for immediate combat.
+     (define secondary-raiders
+       (and (eq? sid 'home-defense) (eq? st 'commit) (hash? nav-meta)
+            (hash-ref nav-meta 'secondary-raiders #f)))
+     (define (in-contact? attacker target d2)
+       (define range
+         (can-unit-attack-entry? (fp-entry-unit attacker) target
+                                 (fp-entry-x attacker) (fp-entry-y attacker)))
+       (and range
+            (let ([r (fl+ range 2.0)]) ; physics: weapon clearance
+              (fl<= d2 (fl* r r)))))
+     (define (intercept-contact? ee)
+       (or (not secondary-raiders)
+           (not (hash-ref secondary-raiders (fp-entry-tag ee) #f))
+           (fp-grid-ormap-within
+            (frame-perception-ally-all-grid fp) (fp-entry-x ee) (fp-entry-y ee)
+            16.0 ; physics: Tempest anti-air range plus weapon clearance
+            (lambda (ae d2)
+              (and (hash-ref sv-tag-set (fp-entry-tag ae) #f)
+                   (or (in-contact? ae ee d2) (in-contact? ee ae d2))))
+            #:include-bldgs? #f)))
      (define th-18t-leash-active?
        (and (pair? own-bldg-pts-on) (fp-threatened-townhall-18t-leash? fp)))
      (define base-real-enemy-entries
@@ -6128,6 +6231,7 @@
                             (eq? (hash-ref uh 'alliance #f) 'neutral)
                             (eq? (hash-ref uh 'destructible? #f) #t))))
                  (and (not neutral-rock?)
+                      (intercept-contact? ee)
                       (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
                       (not (eqv? (and (hash? uh) (hash-ref uh 'cloak 0)) 1))
                       (or (not (entry-is-creep-tumor? ee))
@@ -6234,6 +6338,43 @@
                                   (fl+ dv (sim-unit-profile-value (lookup-sim-unit-profile es)))
                                   dv)))])
                   (fl< def-val (fl* 0.85 (flmax 1.0 raider-val))))))) ; pro-data: <0.85x local defenders prioritizes mineral-line workers
+
+     ;; A capital ship can be too far to pursue while its escort is
+     ;; already in weapon range. Use one target for both the readiness
+     ;; split and the final volley. No part of the wing should chase.
+     (define escort-target
+       (delay
+         (for/fold ([best #f] [distance +inf.0] #:result best)
+                   ([ee (in-list enemy-entries)]
+                    #:when (and (fp-entry-air? ee)
+                                (positive? (fp-entry-tag ee))
+                                (not (fp-entry-hallucination? ee))
+                                (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+                                (not (hash-ref (fp-entry-unit ee) 'snapshot? #f))
+                                (not (entry-is-spawned-submunition? ee))
+                                (not (memq (fp-entry-sym ee) HIGH-VALUE-CAPITAL-SHIP-SYMS))
+                                (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))))
+           (define d (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)))
+           (define reach (sim-unit-profile-air-range (lookup-sim-unit-profile (fp-entry-sym ee))))
+           (if (and (fl< d distance) (fl> reach 0.0)
+                    (fl< reach (sim-unit-profile-air-range (lookup-sim-unit-profile 'viking))))
+               (values ee d)
+               (values best distance)))))
+     (define (escort-shot? u)
+       (and (eq? (uh-mode-sym u) 'viking)
+            (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+            (let ([e (force escort-target)])
+              (and e
+                   (let-values ([(x y) (uh-xy u scx scy)])
+                     (define reach (can-unit-attack-entry? u e x y))
+                     (and reach (fl<= (dist2d x y (fp-entry-x e) (fp-entry-y e)) reach)))))))
+     (define (emit-capital-standoff! wing point)
+       (if (and (pair? wing) (andmap escort-shot? wing))
+           (try-emit!
+            (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                    (map uh-tag wing) (fp-entry-tag (force escort-target)) #f #f #f))
+           (try-emit-point! 'batch-move 'move (map uh-tag wing)
+                            (vector-ref point 0) (vector-ref point 1))))
 
      ;; Domain-safe ready-cohort attack emitter (never targets flying with ground-only, ground with air-only, or <2t with Sieged Tank)
      (define (emit-ready-attack-batches! raw-attackers [reserve-batches 0]) ; physics: 0 default reserved rear-leash/kite batches
@@ -6525,9 +6666,7 @@
                               (clamp-playable (fl/ ksy kn))))
            (cond
              [deep-cannon-hold-st
-              (try-emit-point! 'batch-move 'move (map uh-tag air-only-u)
-                               (vector-ref deep-cannon-hold-st 0)
-                               (vector-ref deep-cannon-hold-st 1))]
+              (emit-capital-standoff! air-only-u deep-cannon-hold-st)]
              [ao-full-kite?
               (emit-ao-kite-move! air-only-u ao-vk-kpts)]
              [ao-split-kite?
@@ -6711,16 +6850,27 @@
            (if (null? raw-bane-u)
                '()
                (filter (lambda (ee) (hash-ref LIGHT-GROUND-SYMS (fp-entry-sym ee) #f)) gnd-enemies)))
+         ;; Check contact across the whole formation. The first Baneling
+         ;; in the selection can be behind a different set of Marines.
+         (define closest-light #f)
+         (define closest-distance +inf.0)
          (define near-light-es
-           (if (null? light-es-all)
-               '()
-               (filter (lambda (le)
-                         (define lx0 (fp-entry-x le))
-                         (define ly0 (fp-entry-y le))
-                         (for/or ([bu (in-list raw-bane-u)])
-                           (define-values (bx0 by0) (uh-xy bu scx scy))
-                           (fl<= (dist2d bx0 by0 lx0 ly0) 14.0))) ; physics: <=14.0t Light-clump intercept horizon for Banelings
-                       light-es-all)))
+           (let ([bane-tags (for/hasheqv ([u (in-list raw-bane-u)]) (values (uh-tag u) #t))])
+             (for/list ([le (in-list light-es-all)]
+                        #:do [(define lx (fp-entry-x le))
+                              (define ly (fp-entry-y le))
+                              (define near
+                                (fp-grid-nearest
+                                 (frame-perception-ally-ground-grid fp) lx ly
+                                 14.0 ; physics: Light intercept horizon
+                                 #:include-bldgs? #f
+                                 #:pred (lambda (a) (hash-ref bane-tags (fp-entry-tag a) #f))))]
+                        #:when near)
+               (define d (dist2d (fp-entry-x near) (fp-entry-y near) lx ly))
+               (when (fl< d closest-distance)
+                 (set! closest-distance d)
+                 (set! closest-light le))
+               le)))
          (define peel-banes?
            (and (pair? raw-bane-u)
                 (or (null? raw-core-u)
@@ -6754,14 +6904,15 @@
              [(pair? eff-light-es)
               (define b0 (car bane-u))
               (define-values (b0x b0y) (uh-xy b0 scx scy))
-              ;; Pick densest Light splash cluster (maximizing Light targets within 2.2t splash radius)
+              (define light-set (list->seteq eff-light-es))
+              (define (eligible-light? ee) (set-member? light-set ee))
               (define best-le
                 (argmax (lambda (le)
                           (define lx0 (fp-entry-x le))
                           (define ly0 (fp-entry-y le))
                           (define clump-cnt
-                            (for/sum ([le2 (in-list eff-light-es)])
-                              (if (fl<= (dist2d lx0 ly0 (fp-entry-x le2) (fp-entry-y le2)) 2.5) 1 0))) ; physics: 2.5t Baneling splash clump
+                            (fp-grid-count-within (frame-perception-enemy-all-grid fp)
+                                                  lx0 ly0 2.5 #:pred eligible-light?)) ; physics: 2.5t Baneling splash clump
                           (fl- (exact->inexact clump-cnt)
                                (fl* 0.15 (dist2d b0x b0y lx0 ly0)))) ; governor-param: splash density vs travel distance
                         eff-light-es))
@@ -6777,14 +6928,9 @@
               (define lcx (fl/ lsx ln))
               (define lcy (fl/ lsy ln))
               ;; Move-roll onto Light clump centroid until <=2.2t splash contact, then attack Light unit
-              (define near-le
-                (argmin (lambda (le) (dist2d b0x b0y (fp-entry-x le) (fp-entry-y le))) eff-light-es))
-              (define near-ld
-                (for/fold ([md 999.0]) ([bu (in-list bane-u)])
-                  (define-values (bx0 by0) (uh-xy bu scx scy))
-                  (flmin md (dist2d bx0 by0 (fp-entry-x near-le) (fp-entry-y near-le)))))
+              (define near-le closest-light)
               (cond
-                [(fl> near-ld 2.2) ; physics: 2.2t SC2 Baneling splash detonation radius
+                [(fl> closest-distance 2.2) ; physics: 2.2t SC2 Baneling splash detonation radius
                  (try-emit-point! 'batch-move 'move (map uh-tag bane-u) lcx lcy)]
                 [(point-in-budget-viewport? budget (fp-entry-x near-le) (fp-entry-y near-le))
                  (try-emit!
@@ -6796,10 +6942,7 @@
              [else
               (try-emit-point! 'batch-attack-pos 'attack (map uh-tag bane-u) ex ey)]))
          (when (and (> rem 0) (pair? ling-bane-u))
-           (define b0 (car raw-bane-u))
-           (define-values (b0x b0y) (uh-xy b0 scx scy))
-           (define near-le
-             (argmin (lambda (le) (dist2d b0x b0y (fp-entry-x le) (fp-entry-y le))) near-light-es))
+           (define near-le closest-light)
            (if (point-in-budget-viewport? budget (fp-entry-x near-le) (fp-entry-y near-le))
                (try-emit!
                 (tactical-command-batch sid 'viewport-box #t
@@ -6964,8 +7107,7 @@
                      (viking-tempest-cannon-standoff-pt fp scx scy fe st)))
               (cond
                 [(and pure-vk-st (not (vector-ref pure-vk-st 2)))
-                 (try-emit-point! 'batch-move 'move (map uh-tag aa-u)
-                                  (vector-ref pure-vk-st 0) (vector-ref pure-vk-st 1))]
+                 (emit-capital-standoff! aa-u pure-vk-st)]
                 [(and (null? gnd-enemies) (pair? go-u) (< (length aa-u) 6)) ; pro-data: keep mixed squad box when <6 AA units + ground units and 0 ground enemies
                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag core-u)
                                   (fp-entry-x fe) (fp-entry-y fe))]
@@ -7458,6 +7600,29 @@
                                                #:enemy-fallback-x ex
                                                #:enemy-fallback-y ey)))
        (define air-enemies-st (filter fp-entry-air? enemy-entries))
+       ;; A single MOVE can pull the entire firing group off the line.
+       ;; Ignore a raider occupied with workers only while no ranged
+       ;; defender is within one micro beat of melee contact.
+       (define covered-raiders
+         (and (pair? (frame-perception-ally-ths fp))
+              (for/hasheq ([ee (in-list enemy-entries)]
+                           #:when (melee-in-mineral-line? fp ee)
+                           #:do [(define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                                 (define reach
+                                   (+ (sim-unit-profile-radius ep) (sim-unit-profile-gnd-range ep)
+                                      (* (sim-unit-profile-speed ep)
+                                         (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS))))]
+                           #:unless
+                           (fp-grid-ormap-within
+                            (frame-perception-ally-ground-grid fp) (fp-entry-x ee) (fp-entry-y ee)
+                            (+ reach 2.0) ; physics: includes large ground unit radii
+                            (lambda (a d2)
+                              (and (fp-entry-combat? a)
+                                   (not (fp-entry-true-worker? a))
+                                   (> (sim-unit-profile-gnd-range (lookup-sim-unit-profile (fp-entry-sym a))) 1.5)
+                                   (<= d2 (sqr (+ reach (unit-collision-radius (fp-entry-sym a)))))))
+                            #:include-bldgs? #f))
+                (values ee #t))))
        (define bio-melee-kite-urgent?
          (melee-swarm-closing-on-bio? pool enemy-entries scx scy))
        (define max-enemy-gnd-rng
@@ -7664,6 +7829,7 @@
                                                    fp ux uy te st
                                                    #:unit-sym (if (eq? sym 'corruptor) 'corruptor 'viking))))
                             (and vk-st
+                                 (not (and (not (vector-ref vk-st 2)) (escort-shot? u)))
                                  (begin
                                    (hash-set! viking-cannon-standoff-ht (uh-tag u) vk-st)
                                    (or (fl> cd READY-COOLDOWN-MAX-FRAMES)
@@ -7750,6 +7916,7 @@
                        (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                        (define outrange-margin (if u-stim-bio? 1.25 0.25)) ; physics: Stimmed Bio (4.725 tps) stutters vs 6t Stalkers/Marauders/Hydras, only holds vs >=7t artillery
                        (and (fl> e-rng 0.0) ; physics: only kite enemies that can actually attack this unit's domain
+                            (not (and covered-raiders (hash-ref covered-raiders ee #f)))
                             (if (fl> e-rng (fl+ rng outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
                                 (fl<= d (flmax 2.2 (fl- rng 1.2)))
                                 (fl<= d (fl+ rng 1.2))))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
@@ -8766,6 +8933,7 @@
        (define rock-attackers
          (filter (lambda (u)
                    (and (unit-can-hit-ground? u)
+                        (reusable-obstacle-attacker? (uh-sym u))
                         (not (eq? (uh-sym u) 'siege-tank-sieged))))
                  rem-units))
        (when (and (not any-enemy-20t?)
@@ -9031,6 +9199,14 @@
                            0 1)))))
              (define retreat-shooters '())
              (define retreat-movers '())
+             ;; The local grid also contains units excluded by the squad's
+             ;; detection and defense filters. Preserve those filters here.
+             (define retreat-targets (list->seteq enemy-entries))
+             (define (retreat-target-within? ux uy reach pred)
+               (fp-grid-ormap-within
+                (frame-perception-enemy-all-grid fp) ux uy reach
+                (lambda (ee d2) (and (set-member? retreat-targets ee) (pred ee d2)))
+                #:include-bldgs? #f))
              (for ([u (in-list rem-units)])
                (define usym (uh-sym u))
                (define cd (uh-weapon-cooldown-frames u))
@@ -9045,19 +9221,20 @@
                    [else
                     (and (not pure-summons-only?)
                          (not (unit-fragile-caster-leash? u))
-                         (for/or ([ee (in-list enemy-entries)]
-                                  #:when (not (fp-entry-bldg? ee)))
-                           (define eff-r (can-unit-attack-entry? u ee ux uy))
-                           (and eff-r
-                                (let* ([ed (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))]
-                                       [ep (lookup-sim-unit-profile (fp-entry-sym ee))]
-                                       [erng (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]
-                                       [outranged-by-artillery? (fl> erng (fl+ eff-r 1.0))]) ; physics: never step forward into out-ranging artillery
-                                  (or (and (fl<= eff-r 1.5) (fl<= ed 3.0)) ; physics: engaged melee within 3.0t fights back instead of turning back
-                                      (and (fl<= cd READY-COOLDOWN-MAX-FRAMES)
-                                           (if outranged-by-artillery?
-                                               (fl<= ed (fl+ eff-r 0.4)) ; physics: fire only if already inside own weapon range
-                                               (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5)))))))))])) ; physics: engaged melee <=5.5t & ready ranged <=rng+4.2t step-fire
+                         (retreat-target-within?
+                          ux uy (flmax 5.5 (fl+ (unit-max-range u) 4.2)) ; physics: melee and ranged step-fire limits
+                          (lambda (ee d2)
+                            (define eff-r (can-unit-attack-entry? u ee ux uy))
+                            (and eff-r
+                                 (let* ([ed (flsqrt d2)]
+                                        [ep (lookup-sim-unit-profile (fp-entry-sym ee))]
+                                        [erng (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]
+                                        [outranged-by-artillery? (fl> erng (fl+ eff-r 1.0))]) ; physics: do not step into artillery range
+                                   (or (and (fl<= eff-r 1.5) (fl<= ed 3.0)) ; physics: engaged melee
+                                       (and (fl<= cd READY-COOLDOWN-MAX-FRAMES)
+                                            (if outranged-by-artillery?
+                                                (fl<= ed (fl+ eff-r 0.4)) ; physics: fire only inside own weapon range
+                                                (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5))))))))))]))
                (define (ghost-safe-snipe-hold-at? u0 ux0 uy0)
                  (and (eq? (uh-sym u0) 'ghost)
                       (fl>= (to-fl (hash-ref u0 'energy 0.0) 0.0) 50.0) ; sc2-constant: 50.0e Steady Targeting Snipe cost
@@ -9090,11 +9267,25 @@
                       (eq? (uh-sym u) 'siege-tank-sieged))))
              (define minority-retreat-shooters? (< (* 2 (length retreat-shooters)) rem-n))
              (define fighting-retreat-beat?
-               (and (not hard-disengage?)
+               (and minority-retreat-shooters? (not hard-disengage?)
                     (fl<= retreat-vanguard-ed 6.5) ; physics: <=6.5t close pursuit fighting-retreat window
-                    (for/or ([u (in-list retreat-shooters)])
-                      (fl> (unit-max-range u) 1.5))
-                    (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999)) 8))) ; pro-data: 8f (357ms) fighting-retreat stutter cadence
+                    (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999)) 8) ; pro-data: 8f (357ms) fighting-retreat stutter cadence
+                    ;; A minority can turn the entire retreating group.
+                    ;; Require a shot from the current position, since the
+                    ;; next movement beat would cancel a step forward.
+                    (for/or ([u (in-list retreat-shooters)]
+                             #:when (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))
+                      (define-values (ux uy) (uh-xy u scx scy))
+                      (define radius (sim-unit-profile-radius (lookup-sim-unit-profile (uh-mode-sym u))))
+                      (retreat-target-within?
+                       ux uy (fl+ (fl+ radius (unit-max-range u)) 3.0) ; physics: includes capital ship radii
+                       (lambda (ee d2)
+                         (define reach (can-unit-attack-entry? u ee ux uy))
+                         (and reach (fl> reach 1.5) ; physics: ranged weapon
+                              (not (fp-entry-hallucination? ee))
+                              (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+                              (fl<= d2 (sqr (fl+ (fl+ radius reach)
+                                                 (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym ee))))))))))))
              (define has-hunted-cap-art-retreat?
                (and (>= (for/sum ([ee (in-list enemy-entries)])
                           (if (and (memq (fp-entry-sym ee) '(stalker viking viking-fighter corruptor))

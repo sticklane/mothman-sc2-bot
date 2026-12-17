@@ -20,6 +20,7 @@
          "fairplay-types.rkt")
 
 (provide camera-scheduler?
+         staged-idle-transfer-bid
          make-camera-scheduler
          reset-camera-scheduler!
          camera-scheduler-cam-x
@@ -62,6 +63,10 @@
          URGENT-RETREAT-BATTLE-MIN-SALIENCE
          high-stakes-battle-crisis-bid?
          active-urgent-retreat-or-battle-bid?)
+
+;; Only the controller can verify that the source selection was staged.
+;; Keep the destination bid distinct from unrelated tours of the same base.
+(struct staged-idle-transfer-bid camera-bid () #:transparent)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -438,9 +443,7 @@
 ;; rolling SPM <= 40.0 (allowing base-warp/expand/build glances during extended
 ;; home-defense once home-defense has dwelt >= 48 loops).
 (define (coalesce-camera-bids sched bids frame spm-now
-                              [last-townhall-dying? #f]
-                              [onscreen-high-stakes-kw? #f]
-                              [race-sym 'Unknown])
+                              last-townhall-dying? onscreen-high-stakes-kw? race-sym spm-cap)
   (define by-reg (make-hasheq))
   (define overdue-regs (make-hasheq))
   (define producer-sync-regs (make-hasheq))
@@ -557,6 +560,21 @@
   (define active-high-stakes-battle-hold?
     (and onscreen-high-stakes-battle?
          (< combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
+  ;; A long-waiting second click can use one combat glance, leaving room
+  ;; for the return jump. Never interrupt a safety task or a requested dwell.
+  (define transfer-window?
+    (and (ormap staged-idle-transfer-bid? bids)
+         (not eff-last-th-dying?)
+         (not active-high-stakes-battle-hold?)
+         (not offscreen-home-or-recall-crisis?)
+         (not (for/or ([b (in-list bids)])
+                (or (high-stakes-battle-crisis-bid? b)
+                    (memq (camera-bid-region-id b)
+                          '(nuke-evac raid-evac nova-ball strategic-recall urgent-retreat disengage-retreat)))))
+         (>= frame (camera-scheduler-dwell-until-frame sched))
+         (<= (+ spm-now 2) spm-cap) ; governor-param: one destination jump and one return
+         (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
+             URGENT-ECON-GLANCE-INTERVAL-LOOPS)))
   (define req-combat-dwell
     (cond
       [active-high-stakes-battle-hold? ACTIVE-BATTLE-CASTER-HOLD-LOOPS]
@@ -631,6 +649,9 @@
            (or (camera-bid-urgent-crisis? b)
                (>= (camera-bid-salience b) URGENT-ECON-GLANCE-MIN-SALIENCE)
                (<= (camera-bid-min-dwell-loops b) EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS))))
+    (define transfer-ready?
+      (and transfer-window? (staged-idle-transfer-bid? b)
+           urgent-econ-bid? (not onscreen?)))
     (define starved-unbound-sync-ready?
       (and (unbound-sync-region? reg)
            (not onscreen?)
@@ -691,6 +712,7 @@
         [else req-combat-dwell]))
     (define reg-cd-ready?
       (cond
+        [transfer-ready? #t]
         [starved-unbound-sync-ready? #t]
         [(unbound-sync-region? reg) unbound-sync-cd-ready?]
         [combat-expand-glance-ready? #t]
@@ -707,6 +729,7 @@
     (define combat-permits-reg?
       (cond
         [(or active-nova-focus-hold? offscreen-nova-crisis?) #f]
+        [transfer-ready? #t]
         [starved-unbound-sync-ready? #t]
         [combat-expand-glance-ready? #t]
         [active-combat-crisis?
@@ -756,7 +779,8 @@
                reg-cd-ready?
                combat-permits-reg?
                (home-macro-or-base-region? reg)
-               (or (>= wait-loops req-wait-loops)
+               (or transfer-ready?
+                   (>= wait-loops req-wait-loops)
                    (and (camera-bid-urgent-crisis? b)
                         (emergency-combat-glance-region? reg)
                         (>= wait-loops (if active-combat-crisis? reg-req-combat-dwell OVERDUE-BUILD-WAIT-LOOPS)))
@@ -799,14 +823,15 @@
         [overdue-macro? OVERDUE-MACRO-GLANCE-DWELL-LOOPS]
         [else (camera-bid-min-dwell-loops b)]))
     (define eff-bid
-      (camera-bid reg bx by eff-sal eff-crisis? eff-dwell))
+      ((if transfer-ready? staged-idle-transfer-bid camera-bid)
+       reg bx by eff-sal eff-crisis? eff-dwell))
     (define prev (hash-ref by-reg reg #f))
     (define prev-overdue? (hash-ref overdue-regs reg #f))
     (define cur-overdue? (and overdue-macro? #t))
     (define cur-combat-glance?
       (and cur-overdue?
            (not eff-last-th-dying?)
-           (or combat-expand-glance-ready?
+           (or transfer-ready? combat-expand-glance-ready?
                (and urgent-econ-bid?
                     (<= spm-now URGENT-ECON-GLANCE-MAX-SPM)))))
     (define replace-prev?
@@ -922,7 +947,8 @@
   (define-values (ranked overdue-regs combat-glance-regs)
     (coalesce-camera-bids sched (append all-bids perim-bids) frame spm-now
                           last-townhall-dying? onscreen-high-stakes-battle-kw?
-                          (fairplay-profile-race profile)))
+                          (fairplay-profile-race profile)
+                          (fairplay-profile-rolling-60s-spm-cap profile)))
   (define cam-mv
     (cond
       [(null? ranked) #f]
@@ -1109,7 +1135,8 @@
             (and (hash-ref combat-glance-regs best-reg #f)
                  (not eff-last-th-dying?)
                  (not onscreen-high-stakes-hold?)
-                 (<= spm-now COMBAT-EXPAND-GLANCE-MAX-SPM)))
+                 (or (staged-idle-transfer-bid? best-overall)
+                     (<= spm-now COMBAT-EXPAND-GLANCE-MAX-SPM))))
           (define unbound-sync-override-ok?
             (and (not onscreen-nova-hold?)
                  (not onscreen-high-stakes-hold?)

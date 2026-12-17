@@ -416,6 +416,42 @@
                     (ormap (lambda (t) (set-member? nat-pids t)) (fairplay-unit-cmd-unit-tags c))
                     (<= (dist2 (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 37.0 34.0) 8.0))
            (set! pre-breach-evac-hits (add1 pre-breach-evac-hits)))))
+     ;; Siege outside the usual raid radius can break the main's ramp.
+     (define (main-escape? shield guards tank-y [attackers #f])
+       (define rt (make-live-bot-runtime #:race 'Protoss))
+       (define (structures sh)
+         (list (first bldgs-healthy) (second bldgs-healthy)
+               (hash 'id 89604 'type 'forge 'x 37.0 'y 24.0 'hp 300 'max-hp 400
+                     'shield sh 'max-shield 400 'build-progress 1.0)))
+       (define start (hash-set* obs-w0 'ally-buildings (structures 400)
+                                'ally-units (append guards main-ps nat-ps)))
+       (void (step-live-bot-runtime! rt start))
+       (define siege
+         (for/list ([x '(36.0 38.0)] [i (in-naturals 89710)])
+           (hash 'id i 'type 'siege-tank-sieged 'x x 'y tank-y 'hp 175 'max-hp 175)))
+       (for*/or ([f (in-range 6408 6472 4)]
+                 [c (in-list
+                     (fairplay-step-result-wire-unit-commands
+                      (hash-ref (step-live-bot-runtime!
+                                 rt (hash-set* start 'frame f 'ally-buildings (structures shield)
+                                               'enemy-units (or attackers siege)))
+                                'fairplay-step-result)))])
+         (and (= (fairplay-unit-cmd-ability-id c) 16)
+              (>= (length (filter (lambda (id) (<= 89500 id 89513))
+                                  (fairplay-unit-cmd-unit-tags c))) 2)
+              (<= (dist2 (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 65.0 30.0) 8.0))))
+     (define guards
+       (for/list ([x '(35.0 37.0 39.0)] [i (in-naturals 89720)])
+         (hash 'id i 'type 'immortal 'x x 'y 29.0 'hp 200 'max-hp 200)))
+     (check-true (main-escape? 0 '() 16.0) "Unprotected main under siege")
+     (check-false (main-escape? 400 '() 16.0) "Intact Forge")
+     (check-false (main-escape? 0 guards 16.0) "Local defenders outweigh the siege")
+     (check-false (main-escape? 0 '() 7.0) "Tanks outside firing range of the Forge")
+     (define infantry
+       (for/list ([x '(36.0 37.0 38.0)] [i (in-naturals 89730)])
+         (hash 'id i 'type 'marine 'x x 'y 19.0 'hp 45 'max-hp 45)))
+     (check-true (main-escape? 0 '() 0 infantry) "Marines firing from outside the raid radius")
+     (check-false (main-escape? 0 '() 0 (take infantry 1)) "One Marine cannot empty the main")
      (check-true (>= pre-breach-evac-hits 1)
                  "W75-3b: #5197582 Dying <45% Natural wall under 8-Roach bust must pre-evacuate Natural Probes before breach"))
 

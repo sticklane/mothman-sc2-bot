@@ -59,7 +59,7 @@
  (struct-out sat-mineral-info)
  (struct-out sat-mule-info)
  (struct-out sat-directive)
- builder-candidates
+ builder-candidates make-builder-selector reachable-defense-anchor
  worker-return-batches
  compute-flow-balanced-gas-target
  evaluate-worker-saturation-policy!
@@ -103,6 +103,48 @@
       (let ([pw (filter (lambda (w) (set-member? proxy-wtags (hash-ref w 'id 0))) non-ret-avail)])
         (if (pair? pw) pw non-ret-avail))
       non-ret-avail))
+
+;; A map's natural stays in the plan even after its town hall falls.
+;; Defend the nearest remaining base if the approach is under fire.
+;; Final placement can move the site, so check the actual builder too.
+(define (reachable-defense-anchor fp bases target)
+  (cond
+    [(and (pair? bases) (pair? target) (real? (car target)) (real? (cdr target)))
+     (define x (fl-num (car target)))
+     (define y (fl-num (cdr target)))
+     (define (distance p) (fl-dist (fl-num (car p)) (fl-num (cdr p)) x y))
+     (define nearest (argmin distance bases))
+     (if (and (> (distance nearest) SC2-BASE-RESOURCE-RADIUS)
+              (worker-route-exposed? fp (car nearest) (cdr nearest) x y))
+         nearest
+         target)]
+    [else target]))
+
+;; Select before claiming a worker. A local construction site can also be
+;; under fire, even when the chosen town hall is still safe.
+;; Scouts and dedicated proxies have their own mission and abort rules.
+(define (make-builder-selector fp home base-x base-y carrying?)
+  (define exposed? (make-worker-route-check fp home))
+  (lambda (candidates tx ty mission)
+    (define x (fl-num tx))
+    (define y (fl-num ty))
+    (define (wx w) (fl-num (hash-ref w 'x base-x)))
+    (define (wy w) (fl-num (hash-ref w 'y base-y)))
+    (define (distance w) (fl-dist (wx w) (wy w) x y))
+    (define (cost w)
+      (+ (if (carrying? w) 18.0 0.0) ; physics: allow a worker to return cargo
+         (if (< (+ (hash-ref w 'hp 40.0) (hash-ref w 'shield 0.0)) 20.0) 60.0 0.0) ; physics: protect wounded builders
+         (distance w)))
+    (define (reachable? w)
+      (or (memq mission '(scout proxy))
+          (not (exposed? (wx w) (wy w) x y))))
+    (and (pair? candidates)
+         (let ([best (argmin cost candidates)])
+           (if (reachable? best)
+               best
+               (for/first ([w (in-list (sort candidates < #:key cost #:cache-keys? #t))]
+                           #:when (and (not (eq? best w)) (reachable? w)))
+                 w))))))
 
 (define (worker-rush-defender-cost race posture slots supply-left)
   ;; Use the macro engine's admissible slots. A busy or unpowered producer
@@ -1682,6 +1724,13 @@
   ;; ===========================================================================
   (define has-online-evac-base?
     (and (pair? owned-base-minerals) (pair? safe-online-townhalls)))
+  ;; Share proposed destinations across evacuation, idle recovery and
+  ;; ordinary transfers. Only admitted orders persist into the next frame.
+  (define vacancies (make-hasheqv))
+  (for ([th (in-list under-townhalls)])
+    (hash-set! vacancies (sat-base-info-tag th) (- (th-effective-ideal th) (th-effective-assigned th))))
+  (define (vacant? th)
+    (positive? (hash-ref vacancies (sat-base-info-tag th) 0)))
   (when (and (not heavy-rush?)
              (or has-online-evac-base?
                  (and (pair? depleted-gas-bldgs)
@@ -1837,22 +1886,31 @@
           (when (and (pair? min-evac-ws)
                      (or (pair? evac-cand-mins) (pair? safe-map-minerals)))
             (define use-ldm? (null? evac-cand-mins))
-            (define cand-pool
+            (define fallback-pool
               (if use-ldm?
                   (reachable-patches (first min-evac-ws) safe-map-minerals)
                   (reachable-patches (first min-evac-ws) evac-cand-mins owned-base-minerals)))
             (define per-patch-cap
               (cond
-                [(and (not closed-loop?) (<= (length cand-pool) 1))
+                [(and (not closed-loop?) (<= (length fallback-pool) 1))
                  (length min-evac-ws)]
-                [(and (<= (length cand-pool) 2) (<= (length min-evac-ws) 5)) ; physics: <=2 remnant patches with <=5 workers coalesce into 1 urgent gather
+                [(and (<= (length fallback-pool) 2) (<= (length min-evac-ws) 5)) ; physics: <=2 remnant patches with <=5 workers coalesce into 1 urgent gather
                  (length min-evac-ws)]
                 [else
                  3])) ; physics: <=3 workers per mineral patch batch prevents 6+-on-1 clumping
             (let split-evac ([rem-ws min-evac-ws])
+              ;; Prefer safe lines with space in the existing safety order.
+              ;; Evacuate even when every reachable line is already full.
+              (define destination
+                (and (pair? rem-ws) (not use-ldm?)
+                     (for/or ([th (in-list under-townhalls)] #:when (vacant? th))
+                       (define pool (reachable-patches (first rem-ws) (minerals-near-th th)))
+                       (and (pair? pool) (cons (sat-base-info-tag th) pool)))))
+              (define cand-pool (if destination (cdr destination) fallback-pool))
               (when (and (pair? cand-pool) (pair? rem-ws))
                 (define-values (batch-ws rest-ws)
-                  (split-at rem-ws (min per-patch-cap (length rem-ws))))
+                  (split-at rem-ws (min per-patch-cap (length rem-ws)
+                                        (if destination (hash-ref vacancies (car destination)) per-patch-cap))))
                 (define best-min
                   (if use-ldm?
                       (pick-nearest-safe-map-mineral (first batch-ws) cand-pool)
@@ -1865,6 +1923,8 @@
                     (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
                     wtag))
                 (when (pair? evac-wtags)
+                  (when destination
+                    (hash-update! vacancies (car destination) (lambda (n) (- n (length evac-wtags)))))
                   (stage-commit!
                    evac-wtags
                    3666 ; physics: AbilityId.HARVEST_GATHER = 3666
@@ -1941,19 +2001,13 @@
         ;; After an evacuation a worker may be idle while still carrying
         ;; cargo. A gather order resumes mining. Never interrupt a return
         ;; already in progress (idle-workers contains only empty orders).
-        (define vacancies (make-hasheqv))
-        (for ([th (in-list under-townhalls)])
-          (hash-set! vacancies (sat-base-info-tag th) (- (th-effective-ideal th) (th-effective-assigned th))))
         (for ([w (in-list idle-workers)]
               #:when (let ([wtag (sat-worker-info-tag w)])
                        (and (not (set-member? commanded-this-frame wtag))
                             (>= (- cur-loop (hash-ref idle-last-ht wtag -1000)) idle-cd)))) ; governor-param: -1000 never-issued sentinel
           ;; Fill the nearest safe line with space before crossing the map.
           ;; Count this frame's assignments without committing withheld orders.
-          (define available
-            (filter (lambda (th)
-                      (positive? (hash-ref vacancies (sat-base-info-tag th))))
-                    under-townhalls))
+          (define available (filter vacant? under-townhalls))
           (define choices (if (pair? available) available safe-online-townhalls))
           (define wx (fl-num (sat-worker-info-x w)))
           (define wy (fl-num (sat-worker-info-y w)))
@@ -2152,19 +2206,19 @@
   ;; Sec 3: Inter-Base Over-Saturated Mineral Transfer
   ;;   Loop 66: `apm-pressure-backoff?` doubles per-base cooldown (`48 -> 96f`)
   ;; ===========================================================================
+  (define vacant-townhalls (filter vacant? under-townhalls))
   (when (and (not heavy-rush?)
-             (pair? under-townhalls)
+             (pair? vacant-townhalls)
              (pair? owned-base-minerals))
     (define dst-th
       (argmin (lambda (th)
                 (fl+ (fl* 1000.0 (th-safety-score th))
                      (exact->inexact (th-effective-assigned th))))
-              under-townhalls))
+              vacant-townhalls))
     (define dx (fl-num (sat-base-info-x dst-th)))
     (define dy (fl-num (sat-base-info-y dst-th)))
     (define dst-tag (sat-base-info-tag dst-th))
-    (define dst-ih (th-effective-ideal dst-th))
-    (define dst-deficit (max 0 (- dst-ih (th-effective-assigned dst-th))))
+    (define dst-deficit (hash-ref vacancies dst-tag))
     (define dst-mins (minerals-near-th dst-th))
     (define dst-near-mins (hash-ref th-near-ht dst-tag '()))
     (define dst-min-tags (for/seteqv ([m (in-list dst-mins)]) (sat-mineral-info-tag m)))
@@ -2290,7 +2344,7 @@
                (fl+ (if (worker-idle? w) -5.0 0.0)
                     (fl* 0.1 (fl-dist dx dy wx wy)))))
         (define ranked-xfers (sort transferable fl< #:key xfer-worker-score))
-        (define chosen-xfers (take ranked-xfers (min transfer-limit (length ranked-xfers))))
+        (define chosen-xfers (take ranked-xfers (min dst-deficit transfer-limit (length ranked-xfers))))
         (define reachable-dst
           (and (pair? chosen-xfers) (reachable-patches (first chosen-xfers) dst-mins)))
         (when (pair? reachable-dst)

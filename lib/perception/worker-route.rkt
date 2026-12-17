@@ -10,6 +10,11 @@
 ;; Check each segment against the threats visible on this frame.
 (define worker-radius (hash-ref (sc2-unit-combat-stats 'drone) 'radius))
 
+;; Match the two-second deployment window in the combat simulator.
+;; Workers can pass a mobile mine before its weapon comes online.
+(define mine-deploy-distance
+  (* 2.0 (hash-ref (sc2-unit-combat-stats 'drone) 'speed))) ; physics: travel while burrowing
+
 (define cannon-worker-range
   (+ worker-radius (unit-collision-radius 'photon-cannon)
      (hash-ref (sc2-unit-combat-stats 'photon-cannon) 'ground-range)))
@@ -87,13 +92,19 @@
   (define routed? (and (procedure? home) (procedure-arity-includes? home 2)
                        (procedure-arity-includes? home 3)))
   (lambda (sx sy tx ty)
-    (let loop ([x sx] [y sy] [pts (and routed? (corners sx sy tx ty))])
+    (let loop ([x sx] [y sy] [pts (and routed? (corners sx sy tx ty))]
+               [remaining mine-deploy-distance])
       (cond
         [(pair? pts)
          (define p (car pts))
-         (or (worker-route-exposed? fp x y (car p) (cdr p))
-             (loop (car p) (cdr p) (cdr pts)))]
-        [else (worker-route-exposed? fp x y tx ty)]))))
+         (define dx (- (car p) x))
+         (define dy (- (cdr p) y))
+         (or (segment-exposed? fp x y (car p) (cdr p) remaining #t #f #f)
+             (loop (car p) (cdr p) (cdr pts)
+                   (if (positive? remaining)
+                       (max 0.0 (- remaining (sqrt (+ (* dx dx) (* dy dy)))))
+                       0.0)))]
+        [else (segment-exposed? fp x y tx ty remaining #f #f #f)]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.
@@ -116,20 +127,27 @@
 
 (define (worker-route-exposed? fp sx sy tx ty #:threat? [threat? #f]
                                #:include-workers? [include-workers? #f])
+  (segment-exposed? fp sx sy tx ty mine-deploy-distance #f threat? include-workers?))
+
+(define (segment-exposed? fp sx sy tx ty remaining corner? threat? include-workers?)
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
+  (define len (sqrt len2))
   (and (> len2 0.0)
        (fp-grid-ormap-within
         (frame-perception-enemy-all-grid fp)
         (* 0.5 (+ sx tx)) (* 0.5 (+ sy ty))
-        (+ (* 0.5 (sqrt len2)) 17.0) ; physics: long-range raid envelope including unit radii
+        (+ (* 0.5 len) 17.0) ; physics: long-range raid envelope including unit radii
         (lambda (entry _d2)
           (define ex (- (fp-entry-x entry) sx))
           (define ey (- (fp-entry-y entry) sy))
           (define dot (+ (* dx ex) (* dy ey)))
           (define sym (fp-entry-sym entry))
-          (define u (min 1.0 (/ dot len2)))
+          (define deploying? (eq? sym 'widow-mine))
+          ;; Project onto the portion still ahead when the mine deploys.
+          ;; The worker stops at a destination but passes through a corner.
+          (define u (min 1.0 (max (/ dot len2) (if deploying? (/ remaining len) 0.0))))
           (define rx (- ex (* u dx)))
           (define ry (- ey (* u dy)))
           (define separation2 (+ (* rx rx) (* ry ry)))
@@ -138,6 +156,9 @@
                (<= separation2 (* 17.0 17.0)) ; physics: same long-range envelope as grid query
                (not (fp-entry-hallucination? entry))
                (cond
+                 [deploying?
+                  (and (or (not corner?) (<= remaining len))
+                       (eqv? (hash-ref (fp-entry-unit entry) 'display-type 1) 1))]
                  [(fp-entry-true-worker? entry)
                   (and include-workers? (eqv? (hash-ref (fp-entry-unit entry) 'display-type 1) 1))]
                  [(fp-entry-bldg? entry)
@@ -148,11 +169,15 @@
                  [else (fp-entry-combat? entry)])
                ;; Unknown structures must not inherit default Marine stats.
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
-               (sc2-unit-can-attack-ground? sym)
+               (or deploying? (sc2-unit-can-attack-ground? sym))
                (or (not threat?) (threat? entry))
                (let* ([stats (sc2-unit-combat-stats sym)]
                       [contact (+ worker-radius (hash-ref stats 'radius))]
-                      [reach (+ contact (hash-ref stats 'ground-range))])
+                      ;; A Baneling can detonate beside a mineral walk
+                      ;; without ever reaching a worker in the group.
+                      [reach (if (memq sym '(baneling baneling-burrowed))
+                                 (+ worker-radius (hash-ref stats 'splash-radius))
+                                 (+ contact (hash-ref stats 'ground-range)))])
                  ;; A flier already directly overhead cannot body-block the
                  ;; exit. Allow the workers to run out from under it.
                  (and (<= separation2 (* reach reach))

@@ -1,0 +1,281 @@
+import unittest
+
+from production_commands import (
+    ReplayCueError,
+    Tracker,
+    collect,
+    read_tracker,
+    verify_worker_deaths,
+)
+
+
+def event(kind, tick, uid=1, **data):
+    return {
+        "_event": f"NNet.Game.{kind}",
+        "_gameloop": tick,
+        "_userid": {"m_userId": uid},
+        **data,
+    }
+
+
+def select(tick, tags, mask=None):
+    return event(
+        "SSelectionDeltaEvent",
+        tick,
+        m_controlGroupId=10,
+        m_delta={"m_removeMask": mask or {"ZeroIndices": []}, "m_addUnitTags": tags},
+    )
+
+
+def move(tick, uid=1):
+    return event(
+        "SCmdEvent",
+        tick,
+        uid,
+        m_abil={"m_abilLink": 42, "m_abilCmdIndex": 0},
+        m_data={"TargetPoint": {"x": 245760, "y": 233472}},
+    )
+
+
+class ProductionCommandTests(unittest.TestCase):
+    def test_worker_reconciliation_preserves_simultaneous_deaths(self):
+        facts = Tracker(2, deaths=[(91, 1), (91, 2)])
+        verify_worker_deaths(facts, [91, 91])
+        for ticks in [[91], [91, 92]]:
+            with self.assertRaisesRegex(ReplayCueError, "death loops disagree"):
+                verify_worker_deaths(facts, ticks)
+
+    def test_attack_resolves_both_actor_and_neutral_target_on_the_order_loop(self):
+        facts = Tracker(2)
+        facts.history.update(
+            {
+                1: [(0, 2, "Zergling"), (40, 2, "Baneling"), (70, None, None)],
+                2: [(0, 1, "Baneling")],
+                3: [(0, 0, "CollapsibleTower"), (50, 0, "CollapsibleTowerDebris")],
+                4: [(0, 1, "DestructibleRock")],
+                5: [(0, 0, "MineralField")],
+            }
+        )
+        events = []
+        for tick, tag in [(30, 3), (40, 3), (50, 3), (55, 4), (60, 5), (70, 3)]:
+            events.append(select(tick, [1, 2]))
+            if tick == 30:
+                events.append(
+                    event(
+                        "SCmdEvent",
+                        tick,
+                        m_abil={"m_abilLink": 45, "m_abilCmdIndex": 0},
+                        m_data={"TargetUnit": {"m_tag": tag}},
+                    )
+                )
+            else:
+                events.append(
+                    event("SCmdUpdateTargetUnitEvent", tick, m_target={"m_tag": tag})
+                )
+        evidence = collect(events, 1, facts)
+        self.assertEqual((evidence.worker_orders, evidence.bunker_retries), ([], []))
+        self.assertEqual(
+            [
+                (a["tick"], a["target"], a["banelings"])
+                for a in evidence.obstacle_attacks
+            ],
+            [(40, "CollapsibleTower", [1]), (50, "CollapsibleTowerDebris", [1])],
+        )
+
+    def test_air_focus_requires_current_forms_enemy_ground_and_direct_attack(self):
+        facts = Tracker(2)
+        facts.history.update(
+            {
+                1: [(0, 2, "VikingFighter"), (20, 2, "VikingAssault")],
+                2: [(0, 1, "Phoenix")],
+                3: [(0, 2, "Hydralisk")],
+                4: [(0, 2, "Corruptor"), (20, None, None)],
+                5: [(0, 1, "Immortal")],
+                6: [(0, 1, "Colossus")],
+                7: [(0, 1, "VoidRay")],
+            }
+        )
+        events = []
+        for tick, tag in [(5, 6), (7, 7), (8, 3), (9, 99), (10, 5), (20, 5)]:
+            events.extend(
+                [
+                    select(tick, [1, 2, 3, 4]),
+                    event(
+                        "SCmdEvent",
+                        tick,
+                        m_abil={"m_abilLink": 45, "m_abilCmdIndex": 0},
+                        m_data={"TargetUnit": {"m_tag": tag}},
+                    ),
+                ]
+            )
+        self.assertEqual(
+            collect(events, 1, facts).air_focus,
+            [
+                {
+                    "tick": 10,
+                    "target": "Immortal",
+                    "tag": 5,
+                    "selected": 4,
+                    "shooters": {"VikingFighter": [1], "Corruptor": [4]},
+                }
+            ],
+        )
+
+    def test_distinct_builders_at_same_site_without_a_start_before_death(self):
+        facts = Tracker(2, deaths=[(120, 1), (140, 2), (220, 3), (1600, 4)])
+        for tag in range(1, 5):
+            facts.history[tag] = [(0, 2, "SCV")]
+        events = []
+        for tick, tag in [(10, 1), (50, 1), (125, 2), (150, 3), (170, 4)]:
+            build = move(tick)
+            build["m_abil"] = {"m_abilLink": 129, "m_abilCmdIndex": 6}
+            events.extend([select(tick, [tag]), build])
+        facts.bunkers = [(180, 60, 57)]
+        (site,) = collect(events, 1, facts)[2]
+        self.assertEqual(
+            site["attempts"],
+            [
+                {"tick": 50, "tag": 1, "death": 120},
+                {"tick": 125, "tag": 2, "death": 140},
+            ],
+        )
+        facts.bunkers.append((140, 60, 57))
+        self.assertEqual(collect(events, 1, facts)[2], [])
+
+    def test_tracker_uses_setup_and_recycled_worker_tags(self):
+        setup = event("SPlayerSetupEvent", 0, m_playerId=1, m_userId=9)
+
+        def unit(kind, generation, **data):
+            return event(
+                kind, generation, m_unitTagIndex=42, m_unitTagRecycle=generation, **data
+            )
+
+        events = [
+            setup,
+            unit("SUnitBornEvent", 1, m_controlPlayerId=1, m_unitTypeName=b"Drone"),
+            unit("SUnitTypeChangeEvent", 1, m_unitTypeName=b"SpawningPool"),
+            unit("SUnitDiedEvent", 1, m_killerPlayerId=2),
+            unit("SUnitBornEvent", 2, m_controlPlayerId=1, m_unitTypeName=b"Drone"),
+            unit("SUnitTypeChangeEvent", 2, m_unitTypeName=b"DroneBurrowed"),
+            unit("SUnitDiedEvent", 2, m_killerPlayerId=2),
+            unit("SUnitBornEvent", 3, m_controlPlayerId=1, m_unitTypeName=b"Drone"),
+            unit("SUnitDiedEvent", 3, m_killerPlayerId=1),
+        ]
+
+        def tag(idx, generation):
+            return (idx << 18) + generation
+
+        user, facts = read_tracker(events, 1, tag)
+        self.assertEqual((user, facts.deaths), (9, [(2, tag(42, 2))]))
+        with self.assertRaises(ReplayCueError):
+            read_tracker(events[1:], 1, tag)
+
+    def test_mine_burst_with_an_earlier_death_and_compressed_move(self):
+        deaths = [(14358, 8), *((14528, i) for i in range(1, 8))]
+        events = [
+            select(14469, [*range(1, 7), *range(100, 121)]),
+            move(14469),
+            move(14470, uid=0),
+            select(14489, [7, *range(100, 106)]),
+            event(
+                "SCmdUpdateTargetPointEvent", 14489, m_target={"x": 245760, "y": 233472}
+            ),
+            select(14528, [1]),
+            move(14528),
+        ]
+        (row,) = collect(events, 1, Tracker(1, deaths=deaths))[0]
+        self.assertEqual((row["tick"], row["end"], row["workers"]), (14358, 14528, 8))
+        self.assertEqual(
+            row["orders"],
+            [
+                {
+                    "tick": 14469,
+                    "ability": "Move",
+                    "target": "(60.00, 57.00)",
+                    "selected": 27,
+                    "victims": 6,
+                    "victim_tags": [1, 2, 3, 4, 5, 6],
+                },
+                {
+                    "tick": 14489,
+                    "ability": "Move",
+                    "target": "(60.00, 57.00)",
+                    "selected": 7,
+                    "victims": 1,
+                    "victim_tags": [7],
+                },
+            ],
+        )
+
+    def test_repeated_bursts_count_each_worker_once_in_its_exact_window(self):
+        deaths = [
+            (1, 0),
+            (300, 1),
+            *((524, i) for i in range(2, 6)),
+            *((525, i) for i in range(6, 11)),
+        ]
+        events = [
+            select(75, [1]),
+            move(75),
+            select(76, [1, 2]),
+            move(76),
+            select(310, [2, 6]),
+            event("SCmdEvent", 310, m_abil=None, m_data={"TargetUnit": {"m_tag": 77}}),
+        ]
+        first, second = collect(events, 1, Tracker(1, deaths=deaths))[0]
+        self.assertEqual([r["workers"] for r in (first, second)], [5, 5])
+        self.assertEqual(
+            [(o["tick"], o["victims"]) for o in first["orders"]], [(76, 1), (310, 1)]
+        )
+        self.assertEqual(
+            second["orders"],
+            [
+                {
+                    "tick": 310,
+                    "ability": "Smart",
+                    "target": "Unit 77",
+                    "selected": 2,
+                    "victims": 1,
+                    "victim_tags": [6],
+                }
+            ],
+        )
+
+    def test_changed_destinations_follow_individual_workers_across_split_groups(self):
+        events = []
+        for tick, tags, x in [
+            (1, [1, 2, 3], 50),
+            (2, [1, 2], 50),
+            (3, [1, 2, 4], 70),
+            (4, [2, 3, 4], 50),
+        ]:
+            order = move(tick)
+            order["m_data"]["TargetPoint"]["x"] = x * 4096
+            events.extend([select(tick, tags), order])
+        facts = Tracker(1, deaths=[(100, i) for i in range(1, 6)])
+        (row,) = collect(events, 1, facts)[0]
+        self.assertEqual(
+            [(d["from_tick"], d["tick"], d["tags"]) for d in row["redirects"]],
+            [(2, 3, [1, 2]), (3, 4, [2, 4])],
+        )
+
+    def test_unreliable_selections_and_opponent_commands_are_excluded(self):
+        events = [
+            select(90, [1]),
+            move(90, uid=0),
+            move(91),
+            select(92, [1], {"OneIndices": [0]}),
+            move(92),
+            select(93, [1]),
+            event("SControlGroupUpdateEvent", 93),
+            move(93),
+            select(94, [1]),
+            event("SCommandManagerResetEvent", 94),
+            event("SCmdUpdateTargetUnitEvent", 94, m_target={"m_tag": 100}),
+        ]
+        (row,) = collect(events, 1, Tracker(1, deaths=[(100, i) for i in range(5)]))[0]
+        self.assertEqual(row["orders"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

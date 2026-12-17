@@ -99,10 +99,10 @@
 
 (define (has-train-sym? acts sym)
   (for/or ([a (in-list acts)])
-    (and (pair? a)
-         (memq (car a) '(train train-unit))
-         (>= (length a) 2)
-         (eq? (cadr a) sym))))
+    (match a
+      [(list 'train unit) (eq? unit sym)]
+      [(list 'train-unit _producer unit) (eq? unit sym)]
+      [_ #f])))
 
 (define (count-morph-sym acts sym)
   (for/sum ([a (in-list acts)])
@@ -175,7 +175,9 @@
        [res (step-live-bot-runtime! rt obs)]
        [acts (hash-ref res 'actions '())])
   (check-true "L37-T1b-tvt-100-to-150m-holds-scv-and-marine-for-tank"
-              (and (not (has-train-sym? acts 'scv))
+              (and (eq? (hash-ref (hash-ref res 'telemetry) 'saving-for) 'siege-tank)
+                   (null? (hash-ref (hash-ref (hash-ref res 'telemetry) 'priority-summary) 'scheduled-ids))
+                   (not (has-train-sym? acts 'scv))
                    (not (has-train-sym? acts 'marine))
                    (not (has-train-sym? acts 'marauder)))
               (format "acts=~a" acts)))
@@ -288,10 +290,21 @@
                          #:ally-units scvs #:ally-buildings bldgs
                          #:enemy-units (list (mk-u 901 'dark-templar 54.0 32.5 #:cloak 2)))]
        [res (step-live-bot-runtime! rt obs)]
-       [acts (hash-ref res 'actions '())])
+       [budget (hash-ref (hash-ref (hash-ref res 'telemetry) 'priority-summary) 'scheduled-ids)]
+       ;; The camera may need one observation to reach the attacked base.
+       [first (hash-ref res 'actions '())]
+       [acts (if (has-build-sym? first 'missile-turret)
+                 first
+                 (append first (run-acts! rt (hash-set obs 'frame 5804))))]
+       [purchase (for/first ([a (in-list acts)]
+                             #:when (memq (car a) '(build build-structure train train-unit)))
+                   a)])
   (check-true "L37-T2c-urgent-turret-beats-barracks-starport-reactor"
-              (has-build-sym? acts 'missile-turret)
-              (format "acts=~a" acts)))
+              (and (equal? budget '(missile-turret))
+                   purchase
+                   (has-build-sym? (list purchase) 'missile-turret)
+                   (<= (+ (sqr (- (caddr purchase) 56.5)) (sqr (- (cadddr purchase) 32.5))) 121.0))
+              (format "budget=~a acts=~a" budget acts)))
 
 ;; =============================================================================
 ;; 3. North-vs-South 4-Corner Rotation Symmetry (`NW / NE / SW / SE`, `#846`)
@@ -356,8 +369,12 @@
                    #:ally-units probes #:ally-buildings bldgs
                    #:base-x bx #:base-y by #:nat-x nx #:nat-y ny
                    #:enemy-x ex #:enemy-y ey #:mineral-patches mps))
-    (define acts (hash-ref (step-live-bot-runtime! rt obs) 'actions '()))
-    (define py-cmd (find-build-cmd acts 'pylon))
+    (define first (step-live-bot-runtime! rt obs))
+    (define planned (hash-ref (hash-ref (hash-ref first 'telemetry) 'priority-summary) 'scheduled-ids))
+    (define py-cmd
+      (and (memq 'pylon planned)
+           (or (find-build-cmd (hash-ref first 'actions) 'pylon)
+               (find-build-cmd (run-acts! rt (hash-set obs 'frame 2804)) 'pylon))))
     (unless (and py-cmd
                  (let* ([dx (- (caddr py-cmd) bx)]
                         [dy (- (cadddr py-cmd) by)]
@@ -484,7 +501,8 @@
 ;; 4. Zerg ZvT L2 Enforcement (`#25/#73` Banshees & `#34` Bio Banelings)
 ;; =============================================================================
 
-;; L37-T4a: Confirmed single Banshee rushes Lair ahead of RoachWarren/BanelingNest
+;; L37-T4a: A Banshee at an uncovered base needs immediate detection.
+;; With both mineral lines covered the same bank can fund a Lair.
 (let* ([rt (mk-rt 'Zerg)]
        [drones (for/list ([i (in-range 28)]) (mk-u (+ 10 i) 'drone 30.0 (+ 30.0 (* 0.3 i))))]
        [lings (for/list ([i (in-range 8)]) (mk-u (+ 100 i) 'zergling 44.0 (+ 32.0 (* 0.4 i))))]
@@ -497,7 +515,22 @@
                          #:ally-units (append drones lings)
                          #:ally-buildings bldgs
                          #:enemy-units (list (mk-u 901 'banshee 50.0 32.5 #:flying? #t)))]
-       [acts (hash-ref (step-live-bot-runtime! rt obs) 'actions '())])
+       [first (step-live-bot-runtime! rt obs)]
+       [budget (hash-ref (hash-ref first 'telemetry) 'priority-summary)]
+       [covered (hash-set* obs 'frame 4700
+                           'supply-used 46
+                           'ally-units
+                           (append drones lings
+                                   (for/list ([i (in-range 5)])
+                                     (mk-u (+ i 80) 'queen 40.0 (+ 30.0 i))))
+                           'ally-buildings
+                           (append bldgs (list (mk-u 205 'spore-crawler 29.0 29.0)
+                                              (mk-u 206 'spore-crawler 54.0 29.0))))]
+       [acts (run-acts! (mk-rt 'Zerg) covered)])
+  (check-true "L37-T4a-zvt-exposed-line-funds-spore-and-saves-for-queen"
+              (and (equal? (hash-ref budget 'scheduled-ids) '(spore-crawler))
+                   (eq? (hash-ref budget 'saving-for) 'queen))
+              (format "budget=~a" budget))
   (check-true "L37-T4a-zvt-banshee-rushes-lair-ahead-of-rw-bn"
               (and (> (count-morph-sym acts 'lair) 0)
                    (not (has-build-sym? acts 'roach-warren))

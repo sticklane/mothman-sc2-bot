@@ -1,7 +1,8 @@
 #lang racket/base
 (require racket/list rackunit
          "../lib/bot-runtime.rkt"
-         (only-in "../lib/macro/proxy-dispatch.rkt" proxy-spine-site)
+         (only-in "../lib/macro/proxy-dispatch.rkt" proxy-spine-site resume-builder-pool)
+         (only-in "../lib/perception/frame-perception.rkt" build-frame-perception)
          "../lib/fairplay/fairplay-types.rkt")
 
 (define (record tag type x y hp [bp 1.0])
@@ -178,3 +179,71 @@
     (for* ([dx '(-1 0)] [dy '(-1 0)])
       (check-true (on-creep? (+ (car pt) dx) (+ (cdr pt) dy))))
     (cons pt placed)))
+
+(test-case "A lost forward builder with no staging crew redirects the Bunker home"
+  (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t
+                                   #:cheese-profile 'tvt-1base-111-tank-bunker))
+  (define state (rt-cheese-state rt))
+  (define scvs
+    (for/list ([i (in-range 22)])
+      (hash-set (record (+ 100 i) 'scv (+ 29.0 (* 0.25 i)) 32.0 45) 'order-ability-id 3666)))
+  (define marines
+    (for/list ([i (in-range 5)]) (record (+ 200 i) 'marine (+ 45.0 (* 0.3 i)) 34.0 45)))
+  (define obs
+    (hash 'race 'Terran 'enemy-race 'Terran 'minerals 500 'gas 200 'supply-used 27 'supply-cap 47
+          'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+          'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 135.0 'enemy-exp-y 150.0
+          'ally-buildings
+          (list (record 1 'orbital-command 32.0 32.0 1500)
+                (record 2 'supply-depot 38.0 36.0 400)
+                (record 3 'supply-depot 40.0 36.0 400)
+                (record 4 'supply-depot 42.0 38.0 400)
+                (record 5 'barracks 42.0 34.0 1000)
+                (record 6 'barracks-reactor 44.5 33.5 400)
+                (record 7 'refinery 28.0 28.0 500)
+                (record 8 'refinery 28.0 36.0 500)
+                (record 9 'factory 36.0 40.0 1250)
+                (record 10 'factory-techlab 38.5 39.5 400)
+                (record 11 'starport 36.0 44.0 1300))
+          'mineral-patches (for/list ([i (in-range 8)])
+                             (hash 'id (+ 300 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i))
+                                   'y 32.0 'minerals 1500))))
+
+  (define (observe f crew)
+    (define result
+      (step-live-bot-runtime!
+       rt (hash-set* obs 'frame f 'ally-units (append marines crew))))
+    (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+  (define (builds f crew)
+    (for*/list ([t (in-range f (+ f 80) 4)] [c (in-list (observe t crew))]
+                #:when (= (fairplay-unit-cmd-ability-id c) 324))
+      c))
+  (define first-wave (builds 3584 scvs))
+  (check-true (pair? first-wave))
+  (define builder (car (fairplay-unit-cmd-unit-tags (car first-wave))))
+  (check-true (> (fairplay-unit-cmd-target-x (car first-wave)) 100.0))
+  (check-equal? (hash-ref state 'dispatched-proxy-builder-tags) (list builder))
+  (check-false (hash-ref state 'proxy-in-base-redirect? #f))
+  (define survivors (filter (lambda (s) (not (= builder (hash-ref s 'id)))) scvs))
+  (define recovery (builds 4120 survivors))
+  (check-equal? (hash-ref state 'proxy-builder-deaths) 1)
+  (check-true (hash-ref state 'proxy-in-base-redirect? #f))
+  (check-true (pair? recovery))
+  (for ([c (in-list recovery)])
+    (check-true (< (fairplay-unit-cmd-target-x c) 60.0)))
+  (check-equal? (hash-ref state 'dispatched-proxy-builder-tags) (list builder)))
+
+(test-case "A halted forward Bunker can still use its local crew after a failed approach"
+  (define home (record 11 'scv 32.0 32.0 45))
+  (define local (record 12 'scv 132.0 140.0 45))
+  (define workers (list home local))
+  (define fp
+    (build-frame-perception 4120 (cons (record 10 'marine 130.0 140.0 45) workers)
+                            '() '() '() #:race 'Terran))
+  (define (crew redirected? sym distance [by-id (hasheqv 11 home 12 local)])
+    (resume-builder-pool redirected? sym 130.0 140.0 distance fp workers by-id))
+  (check-equal? (crew #t 'bunker 140.0) (list local))
+  (check-equal? (crew #t 'bunker 140.0 (hasheqv 11 home)) '())
+  (check-equal? (crew #t 'command-center 140.0) workers)
+  (check-equal? (crew #t 'bunker 12.0) workers)
+  (check-equal? (crew #f 'bunker 140.0) workers))

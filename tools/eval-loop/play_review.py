@@ -12,8 +12,8 @@ from pro import DEFAULT_REFERENCE, _replay_tools
 
 ROOT = Path(__file__).resolve().parent / "runtime"
 FPS = 22.4
-# Earlier recordings omitted the ability that created a hallucination.
-TRACKER_VERSION = 4
+# Rebuild earlier recordings that dropped kill credit after detonation.
+TRACKER_VERSION = 5
 WARP_INS = {
     "Adept",
     "Archon",
@@ -24,6 +24,14 @@ WARP_INS = {
     "Zealot",
 }
 BASE = {"Nexus": "P", "CommandCenter": "T", "Hatchery": "Z"}
+HALLS = set(BASE) | {
+    "Lair",
+    "Hive",
+    "OrbitalCommand",
+    "PlanetaryFortress",
+    "CommandCenterFlying",
+    "OrbitalCommandFlying",
+}
 PROS = {
     "Bly",
     "Bunny",
@@ -139,7 +147,7 @@ def warp_arrivals(game, side):
             r for r in bases
             if r[5] is not None and r[5] <= tick and (r[6] is None or r[6] > tick)
         ]
-        def distance(r):
+        def distance(r, x=x, y=y):
             # Tracker cells for an odd-width building reference its center tile.
             return math.hypot(x - r[3] - 0.5, y - r[4] - 0.5)
 
@@ -209,7 +217,7 @@ def peer_limit(ranked, build):
     return (exact if len(exact) >= 3 else ranked)[:8]
 
 
-def parse(path):
+def parse(path, *, include_uncredited_halls=False):
     tools = _replay_tools()
     archive = tools.StdlibMPQArchive(str(path))
     protocol = tools.StdlibS2Protocol
@@ -243,7 +251,10 @@ def parse(path):
         "upgrades": [],
         "bases": {},
     }
+    if include_uncredited_halls:
+        game["uncredited_halls"] = []
     units = {}
+    retired = {}
     buildings = {}
     shades = {}
     illusions = {}
@@ -338,7 +349,12 @@ def parse(path):
                 if tag in shades:
                     shades.pop(tag)[4:] = [tick, x, y]
                 killer = event.get("m_killerPlayerId")
-                k = units.get(event.get("m_killerUnitTagIndex"))
+                killer_tag = (event.get("m_killerUnitTagIndex"), event.get("m_killerUnitTagRecycle"))
+                k = units.get(killer_tag[0])
+                # Detonations and projectiles can resolve after the attacker's
+                # death. Only live units may contribute positions or be victims.
+                if not k or k[2] != killer_tag:
+                    k = retired.get(killer_tag)
                 if tag in buildings:
                     buildings[tag][6] = tick
                 # Keep friendly splash out of enemy-kill scores. A cancelled
@@ -346,22 +362,22 @@ def parse(path):
                 if (
                     side in (1, 2) and killer in (1, 2) and name not in OMIT
                     and k and k[0] == killer and k[1] == "SiegeTankSieged"
-                    and k[2][1] == event.get("m_killerUnitTagRecycle")
                     and k[2] != tag and k[2] not in illusions
                 ):
                     game["siege_fire"].append(
                         [tick, side, name, x, y, killer, f"{k[2][0]}.{k[2][1]}"]
                     )
                 if killer in (1, 2) and side == 3 - killer and name not in OMIT:
-                    attacker = (
-                        k[1]
-                        if k and k[2][1] == event.get("m_killerUnitTagRecycle")
-                        else ""
-                    )
+                    attacker = k[1] if k and k[2] not in illusions else ""
                     game["kills"].append(
                         [tick, side, name, x, y, attacker, tag in buildings]
                     )
-                del units[idx]
+                elif (include_uncredited_halls and side in (1, 2) and name in HALLS
+                      and tag in buildings and buildings[tag][5] is not None):
+                    # A completed hall can die without enemy credit. Keep its
+                    # final form and location, excluding construction cancels.
+                    game["uncredited_halls"].append([tick, side, name, x, y, idx])
+                retired[tag] = units.pop(idx)
     if not game["born"] and not game["buildings"] and not game["positions"]:
         raise ValueError("No usable tracker data")
     separate_warp_ins(game)

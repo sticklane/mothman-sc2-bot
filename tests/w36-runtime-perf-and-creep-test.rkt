@@ -4,6 +4,7 @@
          racket/list
          racket/math
          racket/set
+         (only-in "../lib/perception/frame-perception.rkt" build-frame-perception)
          "../lib/bot-runtime.rkt"
          (prefix-in pl: "../lib/sc2-placement.rkt")
          (prefix-in wsat: "../lib/plan/worker-saturation-policy.rkt")
@@ -198,6 +199,23 @@
 ;; -----------------------------------------------------------------------------
 ;; (b) PROTOSS-SIMCITY-RAMP-CACHE Hit Across Fresh Grid Closures + 0 Outer Wall Calls
 ;; -----------------------------------------------------------------------------
+(test-case "Base crowding counts construction but excludes workers, tumors and distant structures"
+  (define (at id type x [progress 1.0])
+    (hasheq 'id id 'type type 'x x 'y 36.0 'build-progress progress))
+  (define sites (list (at 1 'nexus 36.0) (at 2 'creep-tumor-burrowed 35.0)
+                      (at 3 'gateway 50.1) (at 4 'pylon 50.0 0.5)))
+  (define (counts buildings)
+    (pl:make-base-structure-counter
+     (build-frame-perception 1 (list (at 5 'probe 36.0)) buildings '() '())))
+  (define grid-count (counts sites))
+  (define split-count (pl:make-base-structure-counter
+                       (build-frame-perception 1 '() (take sites 3) '() '())
+                       #:merged-buildings sites))
+  (for ([n (in-list (list grid-count split-count))])
+    (check-equal? (n 36.0 36.0) 2)
+    (check-equal? (n 37.0 36.0) 3))
+  (check-equal? ((counts (take sites 3)) 36.0 36.0) 1))
+
 (test-case "PROTOSS-SIMCITY-RAMP-CACHE hits across fresh grid closures and 0 outer-base wall calls"
   (hash-clear! pl:PROTOSS-SIMCITY-RAMP-CACHE)
   (hash-clear! pl:PROTOSS-MATCHUP-WALL-CACHE)

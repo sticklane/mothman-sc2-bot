@@ -8,7 +8,7 @@
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:offset-y [offset-y 0.0] #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
-                #:other-front? [other-front? #f]
+                #:other-front? [other-front? #f] #:flank? [flank? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
                 #:target [target 0] #:cooldown [cd 0.0] #:energy [energy 50]
@@ -35,7 +35,10 @@
     (for/list ([i (in-range count)])
       (define enemy-hp (case enemy [(reaper) 60] [(zealot) 100] [else 35]))
       (define enemy-shield (if (eq? enemy 'zealot) 50 0))
-      (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 offset-y (* 0.75 i))
+      (define side? (and flank? (zero? i)))
+      (hash 'id (+ 300 i) 'type enemy
+            'x (+ 35.0 (if side? 0.0 distance))
+            'y (if side? (- 40.0 distance) (+ 40.0 offset-y (* 0.75 i)))
             'shield enemy-shield 'max-shield enemy-shield
             'engaged-target-tag target
             'cloak cloak 'energy energy 'weapon-cooldown cd 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
@@ -315,6 +318,28 @@
        (check-equal? (moved (breach #:worker worker #:runtime? #t #:frame 9800
                                      #:enemy 'marine #:count 12 #:distance 5.0 #:damage 6))
                      '(100))))
+   (test-case "After a casualty, rotate only a miner facing lethal melee focus"
+     (define (orders #:count [count 2] #:age [age 0] #:target [target 0]
+                     #:cooldown [cd 0.0] #:offset [y -0.75] #:distance [d 0.9] #:guard [guard #f])
+       (define state (make-hasheq))
+       (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 40.0 (- 9800 age))))
+       (define r
+         (breach #:worker 'drone #:enemy 'zealot #:frame 9800 #:scratch state
+                 #:damage 0 #:hit? #f #:count count #:distance d #:offset-y y
+                 #:target target #:cooldown cd #:flank? #t #:army (if guard (list guard) '())))
+       (check-true (hash-empty? (hash-ref state 'v2-raid-evac-state-ht)))
+       (moved r))
+     (check-equal? (orders) '(100))
+     (check-equal? (orders #:target 100) '(100))
+     (check-equal? (orders #:target 500) '())
+     (define closer (hash 'id 500 'type 'zergling 'x 35.0 'y 38.3 'hp 35 'max-hp 35))
+     (check-equal? (orders #:guard closer) '() "A closer defender splits the inferred focus")
+     (check-equal? (orders #:guard closer #:target 100) '(100) "Observed targets take priority")
+     (check-equal? (orders #:count 1) '())
+     (check-equal? (orders #:offset 0.0) '() "Different nearest workers")
+     (check-equal? (orders #:distance 2.0) '())
+     (check-equal? (orders #:age 60) '())
+     (check-equal? (orders #:cooldown 0.8) '() "Only one volley each before retry"))
    (test-case "A casualty at the last base exposes only miners under concentrated ranged fire"
      (define (after-loss worker count distance #:age [age 0] #:y [y 40.0]
                          #:illusion? [illusion? #f] #:visible? [visible? #t])

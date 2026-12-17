@@ -28,6 +28,7 @@
          "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
          "../plan/endgame-supply-cycling.rkt"
+         (only-in "../plan/worker-saturation-policy.rkt" reachable-defense-anchor)
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
@@ -6989,16 +6990,15 @@
                  0.12)) ; physics: baseline armor/shield mitigation per tier
          0.0)]))
 
-;; W58-P0-3C(iv) (#5185242): Require >= 1 live or in-progress Battlecruiser before researching Yamato (weapon-refit).
-(define (has-live-or-building-battlecruiser? input units [ledger #f])
+;; A reservation is not a unit in production.
+(define (unit-live-or-building? input units sym ledger)
   (define etas (macro-step-input-in-progress-etas-sec input))
-  (or (> (count-equivalent-units units 'battlecruiser) 0)
-      (and (hash? etas)
-           (let ([v (hash-ref etas 'battlecruiser #f)])
-             (and (real? v) (> v 0.0))))
-      (and ledger
-           (for/or ([rq (in-list (ledger-committed-requests ledger))])
-             (eq? (ledger-request-id rq) 'battlecruiser)))))
+  (or (positive? (count-equivalent-units units sym))
+      (positive? (ht-fl etas sym 0.0))
+      (and ledger (positive? (ledger-committed-unit-count ledger sym)))))
+
+(define (has-live-or-building-battlecruiser? input units ledger)
+  (unit-live-or-building? input units 'battlecruiser ledger))
 
 ;; W58-P0-3C(v) (#5187318): Live Zerg Missile (Roach/Ravager/Hydralisk/Lurker) vs Melee (Zergling/Baneling/Ultralisk) supply.
 (define (zerg-live-missile-vs-melee-supply units)
@@ -7744,9 +7744,61 @@
                     (max best (min 300 u-min)) ; physics: <= 300M core tech-unit mineral headroom (Immortal 275M, Colossus 300M)
                     best)))))))
 
+;; Protect the first two pairs of Banelings against a Marine wave at a
+;; single base. Count visible Marines only. Leave half the Zerglings
+;; available to screen while their partners morph.
+(define (marine-splash-step ledger input)
+  (define fp (macro-step-input-perception input))
+  (define units (macro-step-input-unit-counts input))
+  (define need
+    (- 4 ; physics: two hits per Combat Shield Marine, two groups
+       (count-equivalent-units units 'baneling)
+       (ledger-committed-unit-count ledger 'baneling)))
+  ;; The ledger trims the request to the affordable count.
+  (define batch (min need (quotient (ledger-open-slot-count ledger 'zergling) 2)))
+  (and (positive? batch)
+       (frame-perception? fp)
+       (fp-enemy-near-th-26? fp)
+       (positive? (count-equivalent-structures (macro-step-input-ready-bldg-counts input) 'baneling-nest))
+       (for/or ([th (in-list (frame-perception-ally-ths fp))]
+                #:when (>= (hash-ref th 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
+         (>= (fp-grid-count-within
+              (frame-perception-enemy-ground-grid fp) (hash-ref th 'x) (hash-ref th 'y)
+              26.0 ; physics: base defense perimeter
+              #:include-bldgs? #f
+              #:pred (lambda (e)
+                       (and (eq? (fp-entry-sym e) 'marine)
+                            (not (fp-entry-hallucination? e))
+                            (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))))
+             8)) ; physics: one full Medivac load
+       (cons 'baneling batch)))
+
+;; Count a wave at one base. A Zealot can engage visible melee units,
+;; but trading into splash or chasing ranged units needs a different answer.
+(define (home-melee-wave? fp min-supply)
+  (for/or ([th (in-list (frame-perception-ally-completed-ths fp))]
+           #:when (and (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+    (define supply 0.0)
+    (fp-grid-ormap-within
+     (frame-perception-enemy-ground-grid fp)
+     (hash-ref th 'x) (hash-ref th 'y) 38.0 ; physics: outer home perimeter
+     (lambda (e _d2)
+       (define sym (fp-entry-sym e))
+       (and (fp-entry-combat? e)
+            (not (fp-entry-hallucination? e))
+            (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+            (positive? (unit-stat-fl sym 'ground-dps 0.0))
+            (<= (unit-stat-fl sym 'ground-range +inf.0) 1.0) ; physics: melee reach
+            (zero? (unit-stat-fl sym 'splash-radius 0.0))
+            (not (unit-stat-bool sym 'can-cloak?))
+            (begin
+              (set! supply (+ supply (fp-entry-sup e)))
+              (>= supply min-supply))))
+     #:include-bldgs? #f)))
+
 (define (run-counter-comp-solver! st ledger input bo-front we-plan
                                   #:suppressed-units [suppressed-units '()]
-                                  #:worker-train-thunk [worker-train-thunk #f]
+                                  #:worker-training-allowed? [worker-training-allowed? (lambda () #f)]
                                   #:safe-infra-proc [safe-infra-proc #f]
                                   #:comp-memo-box [comp-memo-box #f])
   (set-box! *cc-enemy-bldg-cnt-cache-box* #f)
@@ -8341,8 +8393,31 @@
                (values k v) ; physics: preserve Hive BroodLord/Viper/Ultralisk/Corruptor escalation share untouched
                (values k (if (> gnd-sum 1e-6) (* gnd-budget (/ v gnd-sum)) 0.0)))))]
       [else comp-mix0]))
+  ;; A slow Baneling takes three base Stalker shots. Two such volleys
+  ;; can remove a pair before contact. Count observed units only, so
+  ;; projected Stalkers cannot suppress splash against a Zealot wave.
+  (define (stalker-line-without-screen?)
+    (define known (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+    (define (seen sym)
+      (max (ht-int known sym 0) (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+    (define stalkers (seen 'stalker))
+    (and (>= stalkers 6) ; physics: two groups of three Stalkers
+         (>= stalkers (* 2 (+ (seen 'zealot) (seen 'adept) (seen 'sentry)
+                              (seen 'high-templar) (seen 'dark-templar)))))) ; governor-param: two ranged attackers per Light target
   (define comp-mix-unclamped
     (cond
+      [(and (eq? race 'Zerg) (eq? enemy-race 'Protoss)
+            (positive? (ht-fl comp-mix-pre 'baneling 0.0))
+            (positive? (count-equivalent-structures rdy 'roach-warren))
+            (not (or (memq 'centrifical-hooks r-upgs) (memq 'centrifugal-hooks r-upgs)))
+            (stalker-line-without-screen?))
+       ;; Remove the target before ranking so its parent orders stop too.
+       ;; Zerglings requested for their own combat role remain eligible.
+       (define rest (hash-remove comp-mix-pre 'baneling))
+       (define total (for/sum ([v (in-hash-values rest)]) v))
+       (if (positive? total)
+           (for/hasheq ([(k v) (in-hash rest)]) (values k (/ v total)))
+           (hasheq 'roach 1.0))]
       [(and terran-anti-turtle-pin-main?
             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist siegebreaker anti-turtle floor
        (if (eq? enemy-race 'Protoss)
@@ -8444,6 +8519,45 @@
         (and home-under-attack? (< ally-sup s-safe))))
   (define acute-home-siege?
     (acute-home-siege-active? input we-plan))
+  ;; The caller selects an open queue and a defender for the observed threat.
+  ;; Protect only a unit the combat pass can actually buy on this step.
+  (define (displaces-defender? purchase u node)
+    (and (not (memq u suppressed-units))
+         (not (refusal-active? (resource-ledger-physical-refusals ledger) u frame))
+         (tech-prereqs-ready? u rdy units r-upgs)
+         (<= (sc2-tech-node-supply-cost node) (resource-ledger-avail-supply ledger))
+         (let ([m (- (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost node))]
+               [g (- (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost node))])
+           (and (>= m 0) (>= g 0)
+                (or (< m (sc2-tech-node-min-cost purchase))
+                    (< g (sc2-tech-node-gas-cost purchase)))))))
+  ;; These facilities research upgrades for a single Larva unit. A
+  ;; composition target can justify advance research only if it leaves
+  ;; enough for the first unit. Preserve the upgrade after attrition.
+  (define (displaces-first-beneficiary? purchase)
+    (define u
+      (case (sc2-tech-node-producer-slot purchase)
+        [(hydralisk-den) 'hydralisk]
+        [(roach-warren) 'roach]
+        [else #f]))
+    (and u
+         (positive? (ht-fl comp-mix u 0.0))
+         (zero? (ht-int (macro-step-input-produced-unit-counts input) u 0))
+         (not (unit-live-or-building? input units u ledger))
+         (displaces-defender? purchase u (lookup-sc2-tech-node u))))
+  ;; During a breach the engine's crisis decision extends protection to
+  ;; any immediately trainable Larva defender in the target composition.
+  (define (displaces-larva-defender? purchase)
+    (and (eq? race 'Zerg)
+         (positive? (ledger-open-slot-count ledger 'larva))
+         (or (displaces-first-beneficiary? purchase)
+             (and home-under-attack?
+                  (ledger-crisis-preempt? ledger)
+                  (for/or ([(u share) (in-hash comp-mix)] #:when (positive? share))
+                    (define node (lookup-sc2-tech-node u))
+                    (and node
+                         (eq? (sc2-tech-node-producer-slot node) 'larva)
+                         (displaces-defender? purchase u node)))))))
   (define early-inner-breach?
     (and (frame-perception? fp)
          (if (or (> r-bases 3) (>= frame 13440)) ; pro-data: > 3 bases or >= 10:00 scopes inner breach to inner <=38t bases
@@ -8535,7 +8649,8 @@
                              (sc2-tech-node-min-cost guard) (sc2-tech-node-gas-cost guard)
                              (sc2-tech-node-supply-cost guard) slot
                              (tech-node-slot-duration-sec guard) 1 #f 'ling-wave-zealot))))
-      (when (or (not ling-defense-weapons?) (cover-next-wave!))
+      (when (and (not (displaces-larva-defender? unode))
+                 (or (not ling-defense-weapons?) (cover-next-wave!)))
         (ledger-try-commit!
          ledger
          (ledger-request up 'counter-comp 'T1-core 'research
@@ -9246,13 +9361,33 @@
                        (tech-node-slot-duration-sec nn-node-s4)
                        1 #f 'lair-nydus-bypass))))
 
+  (define splash-eligible?
+    (and (eq? race 'Zerg) handoff-active? (not (or req-aa? sig-air-threat?))
+         (> (ht-fl comp-mix 'baneling 0.0) 0.08) ; governor-param: existing Nest unlock share
+         (not (memq 'baneling suppressed-units))))
+  (define (commit-splash! step reason)
+    (when (and step (memq (car step) '(zergling baneling))
+               (not (memq (car step) suppressed-units))
+               (tech-prereqs-ready? (car step) rdy units r-upgs))
+      (define u (car step))
+      (define n (cdr step))
+      (define node (lookup-sc2-tech-node u))
+      (ledger-try-commit!
+       ledger (ledger-request u 'counter-comp 'T1-core (tech-node-action-kind node)
+                              (splash-step-minerals step) (* n (sc2-tech-node-gas-cost node))
+                              (* n (sc2-tech-node-supply-cost node))
+                              (resolve-producer-slot-for-node ledger u)
+                              (tech-node-slot-duration-sec node) n #f reason))))
+
+  ;; Spend the remaining budget after any emergency expansion. A visible
+  ;; Marine wave can reach the Hatchery before a new upgrade finishes.
+  (when (and splash-eligible? (eq? enemy-race 'Terran)
+             (< e-tank-cnt-pre 4.0)) ; physics: existing four Tank suppression threshold
+    (commit-splash! (marine-splash-step ledger input) 'marine-wave-defense))
+
   ;; If the Nest or its first morphs fit, avoid letting the optional
   ;; Warren reserve the same minerals first. Keep urgent tech independent.
-  (define opening-splash
-    (and handoff-active? (not (or req-aa? sig-air-threat?))
-         (> (ht-fl comp-mix 'baneling 0.0) 0.08) ; governor-param: existing Nest unlock share
-         (not (memq 'baneling suppressed-units))
-         (zvz-splash-step ledger input)))
+  (define opening-splash (and splash-eligible? (zvz-splash-step ledger input)))
   (define (warren-funded?)
     (or (not opening-splash)
         (>= (resource-ledger-avail-min ledger)
@@ -9270,7 +9405,10 @@
       ;; carries a Reactor (`tot_fac <= tot_rx + tot_tl` with `tot_tl == 0`), `'*-bare` has 0
       ;; slots forever until a 2nd parent facility is built! Promote the parent facility (`<= 3`).
       (define defer-ftl-reaper-cc?
-        (or (and (eq? raw-act-sym 'roach-warren)
+        (or (and (eq? raw-act-sym 'evolution-chamber)
+                 (eq? reason 'upgrade-tier-enabler)
+                 (displaces-larva-defender? (lookup-sc2-tech-node raw-act-sym)))
+            (and (eq? raw-act-sym 'roach-warren)
                  (not (eq? tier 'T0-survival))
                  (not (warren-funded?)))
             (protoss-early-tech-throttled?
@@ -9582,6 +9720,7 @@
           (when (and addon-slot-legal?
                      (or (not (eq? act-kind 'research))
                          (and (tech-prereqs-ready? act-sym rdy units r-upgs)
+                              (not (displaces-larva-defender? node))
                               (> (ledger-open-slot-count ledger slot) 0)))
                      (or (not unit-act?)
                          (tech-prereqs-ready? act-sym rdy units r-upgs))) ; physics: W54-P0-4B never commit/reserve unit whose prereq is still constructing
@@ -9651,13 +9790,7 @@
       (filter (lambda (rv) (not (memq (ledger-request-id (ledger-reservation-req rv)) block-syms)))
               (resource-ledger-reservations ledger)))
     (when (< (length kept-rs) (length (resource-ledger-reservations ledger)))
-      (define-values (_cm _cg rebuilt)
-        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
-          (define rq (ledger-reservation-req rv))
-          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-          (values ncm ncg (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-      (set-resource-ledger-reservations! ledger (reverse rebuilt)))
+      (rebuild-ledger-reservations! ledger kept-rs))
     (when early-mass-reaper-threat?
       (define rev-ords (reverse (resource-ledger-committed-orders ledger)))
       (define kept-ords
@@ -9665,11 +9798,9 @@
           (cond
             [(and (memq (ledger-request-id rq) block-syms)
                   (memq (ledger-request-action-kind rq) '(expand build)))
-             (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
-             (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
              acc]
             [else (cons rq acc)])))
-      (set-resource-ledger-committed-orders! ledger kept-ords)))
+      (ledger-retain-orders! ledger kept-ords)))
 
   ;; W57-P0-3 + W58-P0-3C(i) (#5185191/#5187322): Unconditional < 6:00 Anti-Mass-Reaper Response (>= 3 Reapers).
   (when (and early-mass-reaper-threat?
@@ -9832,24 +9963,16 @@
       (filter (lambda (rv) (not (memq (ledger-request-id (ledger-reservation-req rv)) block-muta-syms)))
               (resource-ledger-reservations ledger)))
     (when (< (length kept-rs-pm) (length (resource-ledger-reservations ledger)))
-      (define-values (_cm _cg rebuilt-pm)
-        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs-pm)])
-          (define rq (ledger-reservation-req rv))
-          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-          (values ncm ncg (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-      (set-resource-ledger-reservations! ledger (reverse rebuilt-pm)))
+      (rebuild-ledger-reservations! ledger kept-rs-pm))
     (define rev-ords-pm (reverse (resource-ledger-committed-orders ledger)))
     (define kept-ords-pm
       (for/fold ([acc '()]) ([rq (in-list rev-ords-pm)])
         (cond
           [(and (memq (ledger-request-id rq) block-muta-syms)
                 (memq (ledger-request-action-kind rq) '(expand build)))
-           (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
-           (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
            acc]
           [else (cons rq acc)])))
-    (set-resource-ledger-committed-orders! ledger kept-ords-pm)
+    (ledger-retain-orders! ledger kept-ords-pm)
     (define eff-tot-pm (live-total-bldg-counts))
     (cond
       [(= (count-equivalent-structures eff-tot-pm 'gateway) 0)
@@ -9901,31 +10024,9 @@
            (>= (count-equivalent-structures eff-tot-chg 'factory) 1) ; pro-data: >= 1 Factory for Widow Mines
            (>= (count-equivalent-structures eff-tot-chg 'bunker) 1))) ; physics: >= 1 front Bunker anchors Natural choke
     (unless tvp-3gate-def-floor-met?
-      (define kept-rs-chg
-        (filter (lambda (rv)
-                  (define rq (ledger-reservation-req rv))
-                  (not (and (eq? (ledger-request-id rq) 'command-center)
-                            (eq? (ledger-request-action-kind rq) 'expand))))
-                (resource-ledger-reservations ledger)))
-      (when (< (length kept-rs-chg) (length (resource-ledger-reservations ledger)))
-        (define-values (_cm _cg rebuilt-chg)
-          (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs-chg)])
-            (define rq (ledger-reservation-req rv))
-            (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-            (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-            (values ncm ncg (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-        (set-resource-ledger-reservations! ledger (reverse rebuilt-chg)))
-      (define rev-ords-chg (reverse (resource-ledger-committed-orders ledger)))
-      (define kept-ords-chg
-        (for/fold ([acc '()]) ([rq (in-list rev-ords-chg)])
-          (cond
-            [(and (eq? (ledger-request-id rq) 'command-center)
-                  (eq? (ledger-request-action-kind rq) 'expand))
-             (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
-             (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
-             acc]
-            [else (cons rq acc)])))
-      (set-resource-ledger-committed-orders! ledger kept-ords-chg)
+      (ledger-prune! ledger (lambda (rq)
+                              (and (eq? (ledger-request-id rq) 'command-center)
+                                   (eq? (ledger-request-action-kind rq) 'expand))))
       (when (and (= (count-equivalent-structures eff-tot-chg 'factory) 0)
                  (> (count-equivalent-structures rdy 'barracks) 0))
         (try-promote-tech! 'factory 'T1-core 'tvp-3gate-chargelot-factory))))
@@ -11257,6 +11358,10 @@
       (define wall-xy
         (and (hash? anchors)
              (or (hash-ref anchors 'wall #f) (hash-ref anchors 'natural #f))))
+      (define defense-xy (reachable-defense-anchor fp ready-landed-th-pts wall-xy))
+      (define defend-main?
+        (and defense-xy (not (equal? wall-xy defense-xy))
+             (equal? defense-xy (hash-ref anchors 'main #f))))
       (define greq
         (ledger-request static-gnd-sym
                         'counter-comp
@@ -11271,8 +11376,8 @@
                         'worker
                         0.0
                         1
-                        wall-xy
-                        'choke-static-anchor))
+                        defense-xy
+                        (if defend-main? 'home-static-anchor 'choke-static-anchor)))
       (ledger-try-commit! ledger greq)))
 
   ;; Outer-Base Static Defense Anchors (`>= 480s` & `r-bases >= 3`):
@@ -12915,6 +13020,7 @@
     (when (and (eq? race 'Zerg)
                (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
                (> (count-equivalent-structures rdy 'evolution-chamber) 0)
+               (not (displaces-larva-defender? (lookup-sc2-tech-node 'evolution-chamber)))
                (< (count-equivalent-structures tot 'evolution-chamber) 2) ; physics: 2nd parallel Evolution Chamber for <11m +2/+2
                (>= t-bases (if (and zerg-ground-war-evo2? (not (eq? enemy-race 'Zerg))) 2 3)) ; pro-data: >= 2 bases under ZvT/ZvP war or >= 3 Hatcheries sustains dual Evos
                (>= workers (cond
@@ -13475,20 +13581,36 @@
              (>= (ht-fl comp-mix 'zealot 0.0) 0.14)) ; governor-param: >= 0.14 Zealot share unlocks Charge
          (not (eq? enemy-race 'Protoss)) ; pro-data: PvP Stalker wars keep Blink priority
          (upg-not-started-or-higher? 'charge)))
-  (define ready-twilight-blink-core?
+  ;; In 5208622 the second melee wave was still outside the inner perimeter
+  ;; when Blink for one Stalker took the minerals for a charged Zealot.
+  ;; Check the approach only for speculative Blink, before scoring or saving.
+  (define (blink-displaces-guard?)
+    (and (frame-perception? fp)
+         (fp-enemy-near-th-38? fp)
+         (< eff-ally-def-sup 12.0) ; physics: same early defense floor as acute-main-breach-upg?
+         (memq 'charge r-upgs)
+         (positive? (ht-fl comp-mix 'zealot 0.0))
+         (positive? (ledger-open-slot-count ledger (resolve-producer-slot-for-node ledger 'zealot)))
+         (let ([guard (lookup-sc2-tech-node 'zealot)])
+           (and (displaces-defender? (lookup-sc2-tech-node 'blink) 'zealot guard)
+                (home-melee-wave? fp (sc2-tech-node-supply-cost guard))))))
+  (define blink-allowed?
     (and (eq? race 'Protoss)
+         (upg-not-started-or-higher? 'blink)
+         (or (>= (count-equivalent-units units 'stalker) 3) ; physics: three Stalkers immediately leverage Blink
+             (and (>= (ht-fl comp-mix 'stalker 0.0) 0.12) ; governor-param: planned Stalker share for Blink
+                  (not (blink-displaces-guard?))))))
+  (define ready-twilight-blink-core?
+    (and blink-allowed?
          (not (eq? posture 'defend-worker-rush))
          (not acute-main-breach-upg?)
          (> (count-equivalent-structures rdy 'twilight-council) 0)
          (> (ledger-open-slot-count ledger 'twilight-council) 0)
-         (or (>= (count-equivalent-units units 'stalker) 3) ; physics: >= 3 live Stalkers immediately leverage Blink
-             (>= (ht-fl comp-mix 'stalker 0.0) 0.12)) ; governor-param: >= 0.12 Stalker share unlocks Blink (preserves w43-6c3)
          (if pvt-charge-before-blink-req?
              (tech-satisfied? 'charge rdy tot units r-upgs p-upgs 1) ; pro-data: W71-P0-3A PvT Bio/Tank strictly researches Charge before Blink (#5191538)
              (or (tech-satisfied? 'charge rdy tot units r-upgs p-upgs 1)
                  (<= (ht-fl upg-roi-ht 'charge -1000.0) 0.0)
-                 (eq? enemy-race 'Protoss))) ; pro-data: PvP Stalker wars or post-Charge PvT/PvZ immediately promotes Blink
-         (upg-not-started-or-higher? 'blink)))
+                 (eq? enemy-race 'Protoss))))) ; pro-data: PvP Stalker wars or post-Charge PvT/PvZ immediately promotes Blink
   (define ready-glial-upg-core?
     (and (eq? race 'Zerg)
          (not (eq? posture 'defend-worker-rush))
@@ -13639,9 +13761,6 @@
     (define resonating-glaives-allowed?
       (or (>= (ht-fl comp-mix 'adept 0.0) 0.15) ; pro-data: >= 15% Adept composition share unlocks Glaives
           (>= (* 2.0 (exact->inexact (count-equivalent-units units 'adept))) 12.0))) ; physics: >= 12.0 Adept supply (6 Adepts)
-    (define blink-allowed?
-      (or (>= (count-equivalent-units units 'stalker) 3) ; physics: >= 3 live Stalkers immediately leverage Blink
-          (>= (ht-fl comp-mix 'stalker 0.0) 0.12))) ; governor-param: >= 0.12 Stalker share unlocks Blink research
     (define pu-step5 (macro-step-input-produced-unit-counts input))
     (define-values (cum-ling-s5 tot-cum-s5 live-ling-s5 tot-live-s5)
       (if (eq? race 'Zerg)
@@ -14565,6 +14684,7 @@
           (when (and prev-done?
                      (> open-uslot-cnt 0)
                      (not early-larva-starve?)
+                     (not (displaces-larva-defender? unode))
                      (not starving-open-first-splash-slot?))
             (define ureq
               (ledger-request up
@@ -14866,19 +14986,24 @@
   ;; ledger for the first splash response before spending on saturation.
   (when (and opening-splash zerg-unpressured-early-drone-phase?
              (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))
-    (define step (zvz-splash-step ledger input))
-    (when (and step (memq (car step) '(zergling baneling))
-               (not (memq (car step) suppressed-units))
-               (tech-prereqs-ready? (car step) rdy units r-upgs))
-      (define u (car step))
-      (define n (cdr step))
+    (commit-splash! (zvz-splash-step ledger input) 'counter-comp-train))
+
+  (define (composition-candidate? u weight)
+    (and (> weight 0.02) (not (memq u suppressed-units)))) ; governor-param: Step 6 candidate floor
+
+  ;; An idle producer competes for the worker budget only if the current
+  ;; composition can use it. Recheck after combat has consumed slots and gas.
+  (define (heavy-order-ready?)
+    (for/or ([(u weight) (in-hash comp-mix)]
+             #:when (composition-candidate? u weight))
       (define node (lookup-sc2-tech-node u))
-      (ledger-try-commit!
-       ledger (ledger-request u 'counter-comp 'T1-core (tech-node-action-kind node)
-                              (splash-step-minerals step) (* n (sc2-tech-node-gas-cost node))
-                              (* n (sc2-tech-node-supply-cost node))
-                              (resolve-producer-slot-for-node ledger u)
-                              (tech-node-slot-duration-sec node) n #f 'counter-comp-train))))
+      (and node
+           (eq? (sc2-tech-node-kind node) 'train)
+           (memq (sc2-tech-node-producer-slot node) '(robotics-facility stargate factory starport))
+           (tech-prereqs-ready? u rdy units r-upgs)
+           (ledger-ready-except-minerals?
+            ledger u (resolve-producer-slot-for-node ledger u)
+            (sc2-tech-node-gas-cost node) (sc2-tech-node-supply-cost node)))))
 
   (cond
     [(eq? race 'Zerg)
@@ -14969,7 +15094,7 @@
                                              (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases)))
                                         'T2-macro
                                         'T1-core)))]
-    [(and (procedure? worker-train-thunk)
+    [(and (worker-training-allowed?)
           (not (worker-expand-plan-pt-workers-committed? we-plan))
           (or (>= g-workers 0.35) ; governor-param: >= 0.35 neural worker activation floor
               (>= r-bases 5) ; pro-data: >= 5-base hyper-macro trains disjoint TownHall workers up to W*
@@ -14979,7 +15104,7 @@
             (or (= core-hm-pre-w 0)
                 (< (resource-ledger-avail-min ledger) core-hm-pre-w)
                 (>= (- (resource-ledger-avail-min ledger) 50) core-hm-pre-w)))) ; physics: 50M deferred worker never starves ready Robo/TechLab unit
-     (worker-train-thunk)]
+     (run-worker-training! ledger input we-plan #:heavy-order-ready? heavy-order-ready?)]
     [else (void)])
 
   (define open-aa-fac-slots
@@ -15871,8 +15996,11 @@
   (define deficit-ranked
     (sort
      (for/list ([(u w) (in-hash comp-mix-step6)]
-                #:when (and (> w 0.02)
-                            (not (memq u suppressed-units))
+                #:when (and (composition-candidate? u w)
+                            ;; A funded splash batch already used this frame's
+                            ;; share of the Zergling screen.
+                            (not (and (eq? u 'baneling)
+                                      (positive? (ledger-committed-unit-count ledger u))))
                             (unit-or-morph-parent-ready? u)))
        (define canon-u (if (eq? u 'viking-fighter) 'viking u))
        (define-values (_cm _cg u-sup) (unit-cumulative-cost-supply canon-u))
@@ -18121,12 +18249,13 @@
        (count-equivalent-units units 'marine)
        (same-step-committed-unit-cnt ledger 'marine))) ; sc2-constant: one supply per Marine
   (define (marine-slot)
+    ;; train-ranked! checks current specialist costs and reservations on
+    ;; every pass. The desired composition alone cannot lock a Tech Lab.
     (and marine-row
          (positive? (marine-shortfall))
          (let ([slot (resolve-producer-slot-for-node ledger 'marine)])
            (and (positive? (ledger-open-slot-count ledger slot))
                 (not (slot-has-active-reservation? ledger slot))
-                (not (hash-ref techlab-demanded-slots slot #f))
                 slot))))
   (define first-marine-slot #f)
   (for ([v (in-list candidate-vec-list)])
@@ -18908,10 +19037,10 @@
   ;; If P/T deferred worker training during an acute in-base rush, spend any post-defender/Bunker
   ;; mineral surplus (`>= 100M`) on disjoint TownHall worker training now!
   (when (and (memq race '(Terran Protoss))
-             (procedure? worker-train-thunk)
+             (worker-training-allowed?)
              (not (worker-expand-plan-pt-workers-committed? we-plan))
              (>= (resource-ledger-avail-min ledger) 100)) ; physics: >= 100M post-defender surplus funds SCV/Probe
-    (worker-train-thunk))
+    (run-worker-training! ledger input we-plan #:heavy-order-ready? heavy-order-ready?))
 
   (counter-comp-outcome
    comp-mix

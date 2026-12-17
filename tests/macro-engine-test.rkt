@@ -324,6 +324,35 @@
               reservations)
        #t))
 
+;; Replay 5208351 at 14:31. Isolate the gas-starved Starports from
+;; worker transfers by keeping the same saturation target in both cases.
+(let ()
+  (define (scv-input idle heavy)
+    (define frame (SC2-SECONDS->FRAMES 871))
+    (define rdy (hasheq 'orbital-command 3 'planetary-fortress 1 'command-center 1
+                        'barracks 6 'barracks-techlab 4 'barracks-reactor 2 'factory 2 'factory-techlab 1
+                        'starport 2 'starport-techlab 1 'starport-reactor 1 'engineering-bay 2 'armory 2
+                        'supply-depot 10 'refinery 6))
+    (mk-step-input #:frame frame #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 198 #:gas 24 #:supply-used 99 #:supply-cap 155
+                   #:mineral-harvesters 63 #:gas-harvesters 3
+                   #:ready-bldgs rdy
+                   #:open-slots (hasheq 'worker 48 'townhall-any idle 'townhall-bare 0
+                                        'barracks-reactor 0 'barracks-techlab 0 'factory-bare 0 'factory-naked 0
+                                        'factory-techlab 0 'starport-reactor (* 2 heavy) 'starport-techlab heavy)
+                   #:units (hasheq 'scv 66 'marine 2 'marauder 4 'hellion 4 'siege-tank 1)
+                   #:anchors-xy (hasheq 'optimal-mineral-slots 64 'live-mining-bases 5
+                                        'main '(32.0 . 32.0) 'natural '(52.0 . 32.0))))
+  (define (scv-count idle heavy)
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define out (step-macro-engine! st (scv-input idle heavy)))
+    (check-true (> (macro-step-output-worker-target out) 66))
+    (orders-count-for-sym (macro-step-output-orders out) 'scv))
+  (check-true (positive? (scv-count 4 0)))
+  (check-equal? (scv-count 4 1) 1 "Pace a worker while neither aircraft is affordable")
+  (check-equal? (scv-count 0 1) 0 "Busy town halls cannot train an SCV"))
+
 ;; Keep the army total fixed and move the same units across the map.
 ;; Both the build order and the expansion governor can fund this Nexus.
 (let ()
@@ -1377,6 +1406,62 @@
   (check-true (orders-have-sym? ords 'scv) "econ-14: SCV trains despite expand/barracks refusal")
   (check-true (orders-have-sym? ords 'marine) "econ-14: Marine trains despite expand/barracks refusal")
   (check-true (orders-have-sym? ords 'siege-tank) "econ-14: Siege Tank trains despite expand/barracks refusal"))
+
+;; In #5210684 a completed Orbital sat idle while the natural was still
+;; more than a worker cycle away. Three of the 18 workers staffed gas.
+(let ()
+  (define (opening bank #:miners [miners 15] #:bare? [bare? #f] #:idle [idle 1]
+                   #:pressure? [pressure? #f] #:protoss? [protoss? #f])
+    (define frame 2720)
+    (define ready
+      (if protoss?
+          (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1)
+          (hasheq (if bare? 'command-center 'orbital-command) 1
+                  'supply-depot 2 'barracks 1 'refinery 1)))
+    (define units
+      (if protoss? (hasheq 'probe (+ miners 3) 'zealot 1)
+          (hasheq 'scv (+ miners 3) 'marine 1 'mule (if bare? 0 1))))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input
+      #:frame frame #:race (if protoss? 'Protoss 'Terran) #:enemy-race 'Zerg
+      #:minerals bank #:gas 36 #:supply-used (+ miners 5) #:supply-cap 31
+      #:mineral-harvesters miners #:gas-harvesters 3 #:larva-count 0 #:units units
+      #:ready-bldgs ready
+      #:total-bldgs (if protoss? (hash-set ready 'cybernetics-core 1)
+                        (hash-set (hash-set ready 'bunker 1) 'factory 1))
+      #:in-progress-etas-sec (if protoss? (hasheq 'cybernetics-core 14 'zealot 2)
+                                 (hasheq 'bunker 14 'factory 29 'marine 2))
+      #:open-slots (hasheq 'townhall-any idle 'worker miners 'townhall-bare (if bare? 1 0)
+                           'gateway 0 'barracks 0 'barracks-bare 0)
+      #:owm (mk-owm-summary
+             #:frame frame #:enemy-race 'Zerg #:confirmed-bases (if pressure? 1 2)
+             #:happy-bases (if pressure? 1 2) #:prod-cnt 0
+             #:confirmed-geysers 1 #:est-workers 20 #:believed-army-sup (if pressure? 4 0)
+             #:believed-army-val (if pressure? 200 0) #:imminent-sup (if pressure? 4 0)
+             #:known-units (if pressure? (hasheq 'zergling 4 'queen 1) (hasheq)))
+      #:override-playbook (lookup-playbook-by-id (if protoss? 'PvZ-ANTI-EARLY-POOL 'TvZ-ANTI-EARLY-POOL)))))
+  (define (ordered? out sym) (orders-have-sym? (macro-step-output-orders out) sym))
+  (define (reserved? out sym)
+    (for/or ([res (in-list (macro-step-output-reservations out))])
+      (eq? sym (ledger-request-id (ledger-reservation-req res)))))
+  (define saving (opening 150))
+  (check-true (ordered? saving 'marine))
+  (check-true (ordered? saving 'scv))
+  (check-true (reserved? saving 'command-center))
+  (define p (opening 150 #:protoss? #t))
+  (check-true (ordered? p 'probe))
+  (check-true (reserved? p 'nexus))
+  (for ([out (list (opening 150 #:miners 16) (opening 150 #:idle 0)
+                   (opening 150 #:pressure? #t) (opening 365))])
+    (check-false (ordered? out 'scv))
+    (check-true (reserved? out 'command-center)))
+  (define funded (opening 450))
+  (check-true (ordered? funded 'command-center))
+  (check-false (ordered? funded 'scv))
+  (define morph (opening 230 #:bare? #t))
+  (check-true (ordered? morph 'orbital-command))
+  (check-false (ordered? morph 'scv)))
 
 ;; 15. econ-15: Peaceful midgame Terran with 2 Bunkers never freezes SCV/Marine/Tank/Starport (`w17-tac-1`)
 (let ()
@@ -9825,6 +9910,58 @@
   (check-not-false (regexp-match? #rx"expansion=expand-mined-out-recovery live=1/2 mineral_slots=16"
                                   (macro-step-output-telemetry-line (funded-step 660)))))
 
+;; Gas income can outlast minerals. The final patches must still cover
+;; the new base before the planner diverts money from normal production.
+(let ()
+  (define (mineral-recovery bank contents #:pending [pending 0] #:unsafe? [unsafe? #f]
+                            #:remote [remote 24] #:gates [gates 0])
+    (define frame (SC2-SECONDS->FRAMES 1400))
+    (define bases '(30 56 82 108))
+    (define buildings
+      (append (for/list ([x (in-list bases)]) (mk-fp-unit x 'nexus x 40))
+              (for/list ([x (in-list bases)])
+                (hash-set* (mk-fp-unit (+ 900 x) 'assimilator x 34)
+                           'ideal-harvesters 3 'vespene-contents 1300))
+              (for/list ([i (in-range gates)]) (mk-fp-unit (+ 120 i) 'gateway 32 (+ 42 i)))))
+    (define patches
+      (append (for/list ([x (in-list '(82 108))] #:when (positive? contents))
+                (hasheq 'id (+ 300 x) 'type 'mineral-field 'x x 'y 46 'mineral-contents contents))
+              (for/list ([i (in-range remote)])
+                (hasheq 'id (+ 500 i) 'type 'mineral-field 'x (+ 30 i) 'y 100 'mineral-contents 1500))))
+    (define fp (build-frame-perception
+                frame '() buildings
+                (if unsafe? (for/list ([i (in-range 12)]) (mk-fp-unit (+ 200 i) 'stalker 33 (+ 40 i))) '())
+                '() #:race 'Protoss #:minerals bank #:vespene 150 #:supply-used 141 #:supply-cap 200))
+    (define ready (hasheq 'nexus 4 'gateway gates 'assimilator 4 'cybernetics-core 1 'pylon 12))
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (step-macro-engine!
+     st (mk-step-input
+         #:frame frame #:race 'Protoss #:enemy-race 'Zerg
+         #:minerals bank #:gas 150 #:supply-used 141 #:supply-cap 200
+         #:mineral-harvesters 56 #:gas-harvesters 12
+         #:ready-bldgs ready #:total-bldgs (hash-set ready 'nexus (+ 4 pending))
+         #:open-slots (hasheq 'worker 68 'nexus 4 'townhall-any 4)
+         #:units (hasheq 'probe 68 'stalker 35)
+         #:perception fp #:owm (mk-owm-summary #:frame frame #:enemy-race 'Zerg
+                             #:confirmed-bases 6 #:happy-bases 6 #:est-workers 78
+                             #:believed-army-sup 80 #:believed-army-val 4800 #:imminent-sup 8 #:prod-cnt 5)
+         #:anchors-xy (hasheq 'main '(30.0 . 40.0) 'natural '(56.0 . 40.0)
+                              'third '(82.0 . 40.0) 'mineral-patches patches))))
+  (define (requested? out)
+    (or (orders-have-sym? (macro-step-output-orders out) 'nexus)
+        (reservations-have-sym? (macro-step-output-reservations out) 'nexus)))
+  (check-true (orders-have-sym? (macro-step-output-orders (mineral-recovery 400 0)) 'nexus)
+              "Gas alone cannot sustain mining after the last mineral line expires")
+  (for ([gates '(0 2)])
+    (define saving (mineral-recovery 275 220 #:gates gates))
+    (check-true (reservations-have-sym? (macro-step-output-reservations saving) 'nexus)
+                "Reserve the next Nexus while the last patches can cover the shortfall"))
+  (check-false (requested? (mineral-recovery 275 50)) "Remaining minerals cannot fund a replacement")
+  (check-false (requested? (mineral-recovery 400 0 #:pending 1)) "A replacement is already coming")
+  (check-false (requested? (mineral-recovery 400 0 #:unsafe? #t)) "Do not bypass defense during a breach")
+  (check-false (requested? (mineral-recovery 400 0 #:remote 1)) "A partial mineral sample is insufficient"))
+
 ;; =============================================================================
 ;; Wave 59 Lane 4 (`W59-P1-4A`, `W59-P1-4B`, `W59-P1-5A`):
 ;;   1. Post-10m `defend-rush` Economy Recovery Floor (`W* >= 42`, Larva >= 0.35, Gas recovery)
@@ -10576,6 +10713,66 @@
   (define ldg-p62 (make-resource-ledger inp-p62))
   (define bo-p62 (bo-front-result #f 'transient-scout-ping #t 'defend-rush '() 0 #f #f))
   (define goals-low-w (goal-activations 0.04 0.10 0.40 0.30 0.20 0.99 0.05 0.95 0.05 0.02))
+  ;; Low worker activation during a late worker top-off. Use the same
+  ;; worker count and available supply as the 8:41 PvP replay sample.
+  (define (worker-topoff bases gas-count [idle bases] #:lost [lost 0] #:workers [workers 55]
+                         #:terran? [terran? #f] #:army [army 44] #:bare [bare 0])
+    (define worker (if terran? 'scv 'probe))
+    (define input
+      (mk-step-input #:frame 11670 #:race (if terran? 'Terran 'Protoss) #:enemy-race 'Protoss
+                     #:minerals 405 #:gas 125 #:supply-used (+ workers army) #:supply-cap 125
+                     #:mineral-harvesters (- workers gas-count) #:gas-harvesters gas-count
+                     #:ready-bldgs
+                     (if terran?
+                         (hasheq 'orbital-command (- bases bare) 'command-center bare
+                                 'supply-depot 12 'refinery 6 'barracks 6)
+                         (hasheq 'nexus bases 'pylon 12 'assimilator 6
+                                 'warp-gate 6 'cybernetics-core 1))
+                     #:open-slots (hasheq 'worker (- workers gas-count) 'townhall-any idle 'townhall-bare bare)
+                     #:anchors-xy (hasheq 'bilateral-attrition (hasheq 'own-workers-lost lost))
+                     #:units (hasheq worker workers (if terran? 'marine 'stalker)
+                                     (if terran? army (quotient army 2)))))
+    (define ledger (make-resource-ledger input))
+    (define plan (plan-worker-and-expand! (make-macro-engine-state)
+                                          ledger input #f #:goals goals-low-w))
+    (when (zero? army)
+      (check-true (zero? (worker-expand-plan-ally-army-supply plan)))
+      (check-true (zero? (worker-expand-plan-army-safety-floor plan))))
+    (check-true (> (worker-expand-plan-worker-target plan) workers)
+                (format "Worker top-off requires a real deficit: ~a" plan))
+    (when (and (= bases 3) (zero? lost))
+      (check-equal? (run-worker-training! ledger input plan #:tier 'T1-core) 0
+                    "Keep the early army budget intact"))
+    (define early (ledger-committed-unit-count ledger worker))
+    (when (< workers 48)
+      (check-true (> early 0) "Safe raid recovery starts in the early pass"))
+    (define before (resource-ledger-avail-min ledger))
+    (define n (run-worker-training! ledger input plan))
+    (when (and (= bases 3) (zero? lost))
+      (check-equal? (run-worker-training! ledger input plan) 0
+                    "A second spending pass cannot double the catch-up order"))
+    (check-equal? (resource-ledger-avail-min ledger) (- before (* n 50)))
+    (+ early n))
+  (check-true (> (worker-topoff 5 18) 1) "Five ready Nexuses lift the neural pause")
+  (check-equal? (worker-topoff 3 18) 1 "Spare resources support one Probe on understaffed lines")
+  (check-equal? (worker-topoff 3 18 #:army 0) 0
+                "An unknown enemy and no army cannot lift the Probe pause")
+  (check-equal? (worker-topoff 3 18 2) 0 "A busy Nexus leaves the pause intact")
+  (check-equal? (worker-topoff 3 7) 0 "Full mineral lines respect the timing pause")
+  (check-true (> (worker-topoff 3 18 #:lost 9) 0)
+              "Safe raid recovery survives the late worker spending pass")
+  (check-true (> (worker-topoff 3 18 #:lost 9 #:workers 42) 0)
+              "Replace missing mineral workers before optional purchases")
+  (check-equal? (worker-topoff 3 18 #:terran? #t) 1
+                "Idle Orbitals can replace one missing miner after army purchases")
+  (check-equal? (worker-topoff 3 18 #:terran? #t #:army 0) 0
+                "Missing army cover keeps the SCV pause intact")
+  (check-equal? (worker-topoff 3 18 2 #:terran? #t) 0
+                "A busy Orbital leaves the timing pause intact")
+  (check-equal? (worker-topoff 3 7 #:terran? #t) 0
+                "Full mineral lines leave the SCV pause intact")
+  (check-equal? (worker-topoff 3 18 #:terran? #t #:bare 1) 0
+                "Keep the Command Center morph ahead of the SCV top-off")
   (define plan-p62 (plan-worker-and-expand! st-p62 ldg-p62 inp-p62 bo-p62 #:goals goals-low-w))
   (check-true (and (>= (worker-expand-plan-worker-target plan-p62) 38)
                    (worker-expand-plan-pt-workers-committed? plan-p62)

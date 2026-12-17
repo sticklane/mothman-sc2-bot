@@ -15,6 +15,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - **Zero hardcoded APM thresholds or tier ceilings** (`HARDCODED_APM_TIERS=0`). Action prioritization must use continuous value-per-event-cost scheduling and live EMA reserve, never fixed tier percentages or static token floors.
   - Keep wire-governor and translation hot paths `O(K log K)` or better (never `O(K^2)` selection loops over per-frame candidate lists).
   - Never place macro, build-order, or opponent/map-specific strategy logic in Layer 0.
+  - Test staged commands under sustained camera contention. Only a still-valid selection and destination can earn a delayed follow-up visit. Preserve fixation, dwell, emergency priorities and the budget for a return jump.
 
 ### Layer 1: Unified Frame Perception Layer
 - **Modules:** `lib/perception/frame-perception.rkt` (`#lang racket/base`, leaf module), `lib/perception/frame-perception-typed.rkt` (`#lang typed/racket/base`, zero-chaperone `#:opaque FramePerception` facade)
@@ -40,6 +41,22 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Modules:** `lib/plan/pro-curves.rkt`, `lib/plan/macro-game-plan.rkt`, `lib/econ/escrow-engine.rkt`, `lib/plan/worker-saturation-policy.rkt`, `lib/priority-macro-brain.rkt`, `lib/build-orders/cheese.rkt`
 - **Owns:** Declaring *what* we want (pro-backed matchup curves, target composition weights, tech DAG roots, game conditions) and letting the **Escrow Engine** decide *when* to spend, save, expand, or pull gas workers using time-horizon slack `(T_fund, M_slack, G_slack)` and flow-balanced gas (`G*`).
 - **Rules:**
+  - **One response per situation.** When several controllers act on the same evidence, define one Layer 2 decision over the shared frame and OWM. Keep predicted threats distinct from observed units. Test both the trigger and the release of the response through the complete macro step.
+  - Apply the same worker policy before and after combat purchases. Recheck remaining funds, queue availability and existing commitments in the ledger at each pass. Test repeated calls and the producer slots needed for morphs.
+  - An idle heavy production queue can claim the next minerals only when the active composition has a unit with ready prerequisites, gas, supply and a usable slot. Test low gas with the same queue open and busy. Preserve the ability to save minerals when gas is ready.
+  - When a unit can train on several producer types, apply the same affordability and priority checks on each pass. Test that opening another queue cannot reduce the filled deficit when the budget, reservations and competing orders stay the same.
+  - Research is unique per upgrade. Enforce this in the ledger for previews, commitments and reservations across all producers. Pruning a request releases its claim.
+  - When dividing contested production, calculate the available batch through the ledger. Extra slots or larvae alone cannot fund an order. Test the same threatened position with a single slot, surplus slots, and a competing reservation.
+  - Treat replacement of lost mineral capacity separately from discretionary base growth. Count mineral slots independently of live gas sites. Check the remaining mineable value, available funds, pending builds and home safety before giving a replacement priority.
+  - Construction and relocation must use the same expansion safety evidence. Scope sightings to the current game, update from visible units through the shared frame grid, and test both recent danger and expiry through emitted commands.
+  - Check the approach to a distant defense from a surviving base, then check the actual worker route after placement. Apply the same route check to fresh construction and replacements before claiming a builder. Test a covered crossing, a local crew and a route that clears.
+  - Share one relocation decision between depletion and evacuation. A structure can use its own landing reservation. Other claims still block it. Start the landing timeout on the first emitted order and recheck safety until touchdown.
+  - Share mineral line vacancies across evacuation, idle recovery and routine transfers within each frame. Reserve space as batches are proposed and persist only confirmed orders. Keep a safe evacuation option when no jobs remain.
+  - When a confirmed crisis puts research in competition with a defender, check that the defender can actually be trained. Cover both research and its optional prerequisite buildings. Keep research available when the defender lacks a producer or the budget covers both.
+  - Before promoting or reserving research for a planned composition, use the same production feasibility check at both entry points. Test a budget that funds the first beneficiary alone and one that funds both.
+  - Route optional power coverage through the existing supply request. Retain safe supply placement during a block or a recent raid. Test the issued build command before and after danger expires.
+  - **One composition target.** Apply eligibility before upgrade scoring, parent production and morph requests. Test both missing parents and available parents, plus a case where the unit remains desirable.
+  - **One owner for refunds.** Use `ledger-prune!` to drop requests and `ledger-retain-orders!` to reduce a funded batch. Keep balance, reservation and committed-order setters private to `lib/macro/resource-ledger.rkt`. Cancellation must restore coupled slots and preserve deadlines for unchanged reservations.
   - **Single spending authority:** All macro spending decisions flow through the declarative plan and `escrow-engine.rkt`.
   - **Forbidden:**
     - Do NOT add `#:bypass-escrow?` flags or `*-ignores-*-escrow?` overrides. If a priority item fails to fund on time, fix its declarative goal priority, tech prerequisite DAG, or escrow slack/flow math.
@@ -48,10 +65,16 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Always couple gas demand to mineral-feasible burn (`eff-g-burn-H`) and non-additive `max` escrow floors so mineral-starved banks neither starve early tech nor spiral into gas-rich/mineral-starved (`GRM`) deadlocks.
 
 ### Layer 3: Unified Operation Controller
-- **Modules:** `lib/tactics/operation-controller.rkt`, `lib/sc2-combat-eval.rkt`
+- When staging between staffed bases, compare ground travel to both. Cache terrain only. Check staffing, occupancy and threats on each frame. Test emitted orders with an impassable midpoint, a disconnected route, an emptied line and a new attack.
+- Rank simultaneous base attacks once. Carry the highest priority reachable attack through the force estimate and both camera paths. Micro may engage another attacker in weapon range. Test emitted commands with the squad on and off screen and after the primary wave clears.
+- **Live squad ownership** belongs to `lib/tactics/squad-registry.rkt`. Only the registry accesses the mutable ownership and assignment time tables in production. Use `squad-registry-owner-of` or `squad-registry-raiding?` to query a tag. Pass narrowly scoped predicates to lower layers.
+- Use the same per-unit arrival check when forming a forward squad and merging reinforcements into combat. Centroids and spread describe the group. Only fighters in range can count toward an arriving wave. Test a distant outlier, a partial wave and the eventual arrival of the same units.
+- When a threat invalidates a squad assignment, apply the same eligibility rule to existing members and new dispatches before evaluating the response. Exercise the transition in a running tactics engine, including release after the threat clears and a control where the unit cannot help.
+- **Modules:** `lib/tactics/tactics-engine.rkt`, `lib/tactics/squad-registry.rkt`, `lib/tactics/combat-sim.rkt`
 - **Owns:** Single authoritative army operational mode (`defend-home`, `pre-arc-hold`, `regroup-stage`, `flank-rotate`, `commit-push`, `retreat-regroup`), consuming Layer 1 `frame-perception`, Layer 1.5 `owm-control-signals`, and combat evaluation.
 - **Rules:**
-  - All runtime army posture signals (`eff-fap-posture`, `l34-defending-home?`, `l34-mass-staging?`) MUST derive directly from `tactical-op-plan`.
+  - Route army intent through `step-tactics-engine!` and its squad assignments. Keep the operation controller as the sole authority for runtime army posture. Telemetry must never decide posture.
+  - If a temporary combat effect changes a verdict, read it from the current perception frame for both sides and invalidate every cache that can reuse the verdict. Test activation, partial coverage and expiry with otherwise identical armies.
   - Do NOT introduce parallel ad-hoc hold/retreat booleans in `bot-runtime.rkt`.
   - Own-territory defense (`<= 38t` of any owned TownHall, with `112f` recent-home-threat holdover) must never emit `'retreat-regroup`. Keep `(pair? own-th-pts)` guards intact for isolated Arena drills.
 
@@ -59,8 +82,12 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Modules:** `lib/tactics/concave-positioning.rkt`, `lib/tactics/unit-mode-micro.rkt`, `lib/tactics/pro-spellcaster-micro.rkt`, `lib/tactics/transport-drop-micro.rkt`, `lib/tactics/mode-and-stealth-safety.rkt`, `lib/tactics/multiprong-coordinator.rkt`, `lib/plan/nydus.rkt`, `lib/plan/map-elements-and-experiments.rkt`
 - **Owns:** Pure tactical execution (concave/pre-arc/ramp positioning, unit modes, spellcasting, transport/Nydus drops, multiprong harass).
 - **Rules:**
-  - Consume Layer 1 `frame-perception` (via optional `#:perception [fp #f]` for backward-compatible standalone tests) and Layer 3 `tactical-op-plan`.
+  - Consume Layer 1 `frame-perception` (via optional `#:perception [fp #f]` for backward-compatible standalone tests) and the Layer 3 squad views.
+  - Check weapon eligibility per member before a direct attack consumes the squad's order budget. A mixed selection can contain units that cannot hit the chosen target. Preserve legal shots at targets vulnerable to both air and ground weapons.
+  - When holding distance, use the same range and readiness checks to form the firing group and issue its volley. Test an escort already in range, one outside range and a mixed group on cooldown. For caster approaches, a reserved target can still fire at the next caster.
+  - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.
   - Never make macro/economy spend decisions inside Layer 4.
+  - Rank evacuation destinations from current hazards and each worker's confirmed active order. A partial selection must not erase other workers' progress. Test interruptions at both ends of the selection, a fully interrupted group and a new threat on the active route.
   - Always gate version-specific SC2 abilities (`4.10` vs. `5.0+`, e.g. Interference Matrix, Microbial Shroud) against live game data; never spam channeled/unload/toggle orders without channel-lock cooldowns.
 
 ### Thin Orchestration Shell (`lib/bot-runtime.rkt`)

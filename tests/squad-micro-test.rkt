@@ -139,7 +139,8 @@
     (mk-unit (+ 70000 i) type (+ x (- (modulo i 4) 1.5)) (+ y (- (quotient i 4) 1)))))
 
 (define (bio-orders allies threats cd #:enemy [prepare values] #:state [state 'commit]
-                    #:budget [budget 3] #:race [race 'Terran])
+                    #:budget [budget 3] #:race [race 'Terran]
+                    #:workers [workers '()] #:bases [bases '()])
   (define frame 3400)
   (define army
     (for/list ([p allies] [i (in-naturals 1)])
@@ -158,7 +159,7 @@
   (define (avg get) (exact->inexact (/ (apply + (map get allies)) (length allies))))
   (define x (avg cadr))
   (define y (avg caddr))
-  (define fp (build-frame-perception frame army '() foes '() #:race race))
+  (define fp (build-frame-perception frame (append army workers) bases foes '() #:race race))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
    (list (squad-view 'main-army state tags #f x y (exact->inexact (length tags)) #f))
@@ -170,6 +171,36 @@
 (define w63-squad-micro-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
+
+   (test-case "Cooling Roaches protect miners while the Zealots are out of melee reach"
+     (define (orders #:workers [workers (list (mk-unit 500 'drone 81.0 88.0))]
+                     #:base [bx 86.0] #:enemy [enemy 'zealot] #:x [x 80.0] #:others [others '()]
+                     #:inspect [inspect tactical-command-batch-kind])
+       (map inspect
+            (bio-orders (for/list ([y '(85.5 86.5 87.5 88.5 89.5 90.5)]) (list 'roach 76.0 y))
+                        (cons (list enemy x 88.0) others) 20.0 #:race 'Zerg
+                        #:workers workers #:bases (list (mk-bldg 600 'hatchery bx 88.0)))))
+     (check-equal? (orders) '(batch-attack-unit))
+     (define flank
+       (for/list ([y '(85.8 86.9 89.1 90.2 91.3)]) (list 'zealot 80.0 y)))
+     (define line
+       (for/list ([y '(85.8 86.9 88.0 89.1 90.2 91.3)] [tag (in-naturals 500)])
+         (mk-unit tag 'drone 81.0 y)))
+     (define batches (orders #:others flank #:workers line #:inspect values))
+     (check-equal? (sort (append-map tactical-command-batch-unit-tags batches) <) (range 1 7))
+     (for ([b (in-list batches)])
+       (check-true (or (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                       (and (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+                            (> (tactical-command-batch-target-x b) 76.0)))
+                   (format "Keep firing toward the line: ~a" b)))
+     (check-equal? (orders #:enemy 'zergling) '(batch-attack-unit))
+     (check-equal? (orders #:others '((zealot 78.0 87.0))) '(batch-move))
+     (check-equal? (orders #:workers (list (mk-unit 500 'drone 85.0 88.0))) '(batch-move))
+     (check-equal? (orders #:workers '()) '(batch-move))
+     (check-equal? (orders #:base 120.0) '(batch-move))
+     (check-equal? (orders #:enemy 'stalker) (orders #:enemy 'stalker #:workers '()))
+     (check-equal? (orders #:x 77.0 #:workers (list (mk-unit 500 'drone 78.0 88.0)))
+                   '(batch-move)))
 
    (test-case "Detected wards on the approach get ranged fire before a melee wrap"
      (define lings (make-list 8 '(zergling 76 88)))
@@ -346,7 +377,7 @@
        (define x (tactical-command-batch-target-x move))
        (define y (tactical-command-batch-target-y move))
        (for ([tank tanks])
-         (check-true (>= (d2 x y (hash-ref tank 'x) (hash-ref tank 'y)) 13.5)))
+         (check-true (> (d2 x y (hash-ref tank 'x) (hash-ref tank 'y)) (+ 13.0 0.875 0.5))))
        (when (= cam 78.0)
          (check-true (for/or ([b bs])
                        (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)

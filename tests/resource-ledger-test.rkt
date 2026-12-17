@@ -59,6 +59,137 @@
   (hasheq 'id id 'type sym 'x x 'y y 'z 12.0
           'hp hp 'max-hp max-hp 'shield 0.0 'max-shield 0.0 'build-progress bp))
 
+(test-case "A producer can wait for minerals only when its other inputs are ready"
+  (for* ([gas '(99 100)] [supply '(1 2)] [slots '(0 1)] [refused? '(#t #f)])
+    (define input
+      (mk-ledger-input #:minerals 0 #:gas gas #:supply-used 24 #:supply-cap (+ 24 supply)
+                       #:open-slots (hasheq 'stargate slots)))
+    (define ledger
+      (make-resource-ledger
+       (struct-copy macro-step-input input [physical-refusals (hasheq 'phoenix refused?)])))
+    (check-equal? (ledger-ready-except-minerals? ledger 'phoenix 'stargate 100 2)
+                  (and (= gas 100) (= supply 2) (= slots 1) (not refused?)))
+    (check-false (ledger-try-commit! ledger (ledger-request 'phoenix 'counter-comp 'T1-core 'train
+                                                           150 100 2 'stargate 25 1 #f 'counter-comp-train)))))
+
+(test-case "Checking the affordable batch preserves funds, slots and reservations"
+  (for* ([bank '(35 125 250)] [supply '(0 1 5)] [slots '(1 4)] [reserve? '(#f #t)])
+    (define ledger
+      (make-resource-ledger
+       (mk-ledger-input #:race 'Zerg #:minerals bank #:larva slots
+                        #:supply-used 24 #:supply-cap (+ 24 supply)
+                        #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1)
+                        #:units (hasheq 'drone 22)
+                        #:open-slots (hasheq 'worker 22 'townhall-any 2 'larva slots))))
+    (when reserve?
+      (ledger-reserve! ledger (ledger-request 'queen 'bo 'T0-survival 'train 150 0 2
+                                              'townhall-any 36.0 1 #f 'defense)))
+    (define req (ledger-request 'drone 'worker-expand 'T1-core 'train 200 0 4
+                                'larva 12.0 4 #f 'worker-saturation))
+    (define (snapshot)
+      (list (resource-ledger-avail-min ledger) (resource-ledger-avail-gas ledger)
+            (resource-ledger-avail-supply ledger) (hash-copy (resource-ledger-open-slots ledger))
+            (ledger-committed-requests ledger)
+            (map ledger-reservation-eta-fund-sec (resource-ledger-reservations ledger))))
+    (define before (snapshot))
+    (define n (ledger-max-committable-count ledger req))
+    (check-equal? (ledger-max-committable-count ledger req) n)
+    (check-equal? (snapshot) before)
+    (define committed (ledger-try-commit! ledger req))
+    (check-equal? n (if committed (ledger-request-count committed) 0))
+    (unless reserve?
+      (check-equal? n (min (quotient bank 50) supply slots)))))
+
+(test-case "Research spends once per upgrade across controllers and parallel Tech Labs"
+  (define input
+    (mk-ledger-input #:race 'Terran #:minerals 207 #:gas 200
+                     #:ready-bldgs (hasheq 'barracks 4 'barracks-techlab 4)
+                     #:units (hasheq 'scv 22)))
+  (define slot 'barracks-techlab-research)
+  (define stim (ledger-request 'stimpack 'bo 'T1-core 'research 100 100 0 slot 100.0 1 #f 'test))
+  (define retry (struct-copy ledger-request stim [controller 'counter-comp] [tier 'T2-macro]))
+  (define shield (struct-copy ledger-request retry [id 'combat-shield] [slot-duration-sec 78.6]))
+  (define (check-blocked ledger req)
+    (check-false (ledger-can-commit-without-delay? ledger req))
+    (check-equal? (ledger-max-committable-count ledger req) 0)
+    (check-false (ledger-try-commit! ledger req))
+    (check-false (ledger-reserve! ledger req)))
+  (define ledger (make-resource-ledger input))
+  (check-blocked ledger (struct-copy ledger-request stim [count 2] [min-cost 200] [gas-cost 200]))
+  (check-not-false (ledger-reserve! ledger stim))
+  (check-blocked ledger retry)
+  (check-equal? (length (resource-ledger-reservations ledger)) 1)
+  (ledger-prune! ledger (lambda (req) (eq? (ledger-request-id req) 'stimpack)))
+  (check-equal? (ledger-try-commit! ledger retry) retry)
+  (check-blocked ledger stim)
+  (check-equal? (resource-ledger-reservations ledger) '())
+  (check-equal? (ledger-committed-requests ledger) (list retry))
+  (check-equal? (resource-ledger-avail-min ledger) 107)
+  (check-equal? (resource-ledger-avail-gas ledger) 100)
+  (check-equal? (ledger-open-slot-count ledger slot) 3)
+  (check-equal? (ledger-try-commit! ledger shield) shield)
+  (check-equal? (ledger-open-slot-count ledger slot) 2)
+  (for ([observed (list (struct-copy macro-step-input input [pending-upgrades '(stimpack)])
+                        (struct-copy macro-step-input input [researched-upgrades '(stimpack)]))]
+        [available '(3 4)])
+    (define fresh (make-resource-ledger observed))
+    (check-blocked fresh stim)
+    (check-equal? (ledger-open-slot-count fresh slot) available)
+    (check-equal? (ledger-try-commit! fresh shield) shield))
+  (define (with-open-bays n)
+    (make-resource-ledger (struct-copy macro-step-input input [open-slots (hasheq slot n)])))
+  (check-blocked (with-open-bays 0) stim)
+  (for ([n '(1 2)])
+    (define fresh (with-open-bays n))
+    (check-not-false (ledger-reserve! fresh stim))
+    (check-equal? (ledger-try-commit! fresh shield) (and (= n 2) shield))))
+
+(test-case "A cancelled building can fund workers without delaying the reserved Queen"
+  (define ledger
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Zerg #:minerals 175 #:larva 2
+                      #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1)
+                      #:units (hasheq 'drone 22)
+                      #:open-slots (hasheq 'worker 22 'townhall-any 2 'larva 2))))
+  (define nest (ledger-request 'baneling-nest 'bo 'T1-core 'build 100 50 0
+                               'worker 0.0 1 #f 'test))
+  (define queen (ledger-request 'queen 'bo 'T1-core 'train 150 0 2
+                                'townhall-any 36.0 1 #f 'test))
+  (define drones (ledger-request 'drone 'worker-expand 'T2-macro 'train 100 0 2
+                                 'larva 12.0 2 #f 'test))
+  (check-not-false (ledger-try-commit! ledger nest))
+  (check-not-false (ledger-reserve! ledger queen))
+  (define (deadline)
+    (ledger-reservation-eta-fund-sec (car (resource-ledger-reservations ledger))))
+  (define promised (deadline))
+  (ledger-prune! ledger (lambda (rq) (eq? (ledger-request-id rq) 'baneling-nest)))
+  (check-equal? (ledger-try-commit! ledger drones) drones)
+  (check-true (<= (deadline) promised)))
+
+(test-case "Removing a Factory add-on restores all linked production slots exactly once"
+  (define ledger
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Terran #:ready-bldgs (hasheq 'factory 1 'barracks 1)
+                      #:open-slots (hasheq 'factory-bare 1 'factory-naked 1 'factory 1
+                                           'barracks-naked 1 'barracks 1))))
+  (define lab (ledger-request 'factory-techlab 'bo 'T1-core 'addon 50 25 0
+                              'factory-bare 18.0 1 #f 'test))
+  (define marine (ledger-request 'marine 'bo 'T1-core 'train 50 0 1
+                                 'barracks-naked 18.0 1 #f 'test))
+  (check-not-false (ledger-try-commit! ledger marine))
+  (define before (hash-copy (resource-ledger-open-slots ledger)))
+  (check-not-false (ledger-try-commit! ledger lab))
+  (check-equal? (ledger-open-slot-count ledger 'factory-naked) 0)
+  (check-exn exn:fail? (lambda () (ledger-retain-orders! ledger (list marine marine))))
+  (for ([i (in-range 2)])
+    (ledger-prune! ledger (lambda (rq) (eq? (ledger-request-id rq) 'factory-techlab)))
+    (check-equal? (resource-ledger-open-slots ledger) before)
+    (check-equal? (resource-ledger-avail-min ledger) 150)
+    (check-equal? (resource-ledger-avail-gas ledger) 120)
+    (check-equal? (resource-ledger-avail-supply ledger) 14)
+    (check-equal? (resource-ledger-committed-orders ledger) (list marine)))
+  (check-not-false (ledger-try-commit! ledger lab)))
+
 ;; =============================================================================
 ;; 1. Single-Producer Per-Unit Escrow Cap (#5188737)
 ;; =============================================================================

@@ -57,6 +57,7 @@
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         "reaper-defense.rkt"
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt"
                   dedup-in-progress-th-morph-bldgs)
@@ -784,12 +785,6 @@
          (< (en-cnt-cal-addon 'battlecruiser) 1.0) ; physics: Mass BC uses capital-air Thor+BC+Viking balance, not Reactor-only TvT Viking war
          (or (>= enemy-air-control-sup-addon 4.0) ; sc2-constant: >= 4 supply of enemy Viking/Liberator/Banshee triggers TvT air-control war
              (>= enemy-sp-cnt-addon 2)))) ; pro-data: >= 2 enemy Starports triggers TvT air-control war
-  (define en-reaper-cnt (en-cnt-in 'reaper))
-  (define en-non-reaper-cnt
-    (for/fold ([acc 0]) ([(k v) (in-hash en-units-in)])
-      (if (or (memq k '(reaper scv probe drone mule overlord)) (not (real? v)))
-          acc
-          (+ acc (max 0 (inexact->exact (floor v)))))))
   (define-values (en-armored-gnd-val en-tot-combat-val)
     (for/fold ([agv 0.0] [tcv 0.0])
               ([sym (in-list '(marine marauder reaper ghost hellion hellbat widow-mine cyclone
@@ -810,37 +805,23 @@
             (values (if arm-gnd? (+ agv uval) agv) (+ tcv uval))))))
   (define enemy-armored-gnd-share
     (if (> en-tot-combat-val 0.0) (/ en-armored-gnd-val en-tot-combat-val) 0.0))
-  (define en-rax-cnt (owm-or-fp-enemy-count owm-in fp-in 'barracks))
-  (define en-rax-tl-cnt (owm-or-fp-enemy-count owm-in fp-in 'barracks-techlab))
-  (define en-rax-rx-cnt
-    (max (if sum-in (ht-int (opponent-world-summary-known-bldg-counts sum-in) 'barracks-reactor 0) 0)
-         (if (frame-perception? fp-in) (fp-enemy-count fp-in 'barracks-reactor) 0)))
-  (define terran-reaper-rush-addon-active?
-    (terran-defer-starport-vs-reaper-rush?
-     'Terran (macro-step-input-frame input) units-in
-     en-reaper-cnt en-rax-cnt en-rax-tl-cnt en-rax-rx-cnt (en-cnt-in 'marauder)))
+  (define reaper-response (terran-reaper-response input))
+  (define terran-reaper-rush-addon-active? (reaper-emergency? reaper-response))
   (define reaper-cyclone-tl-only?
     (and terran-reaper-rush-addon-active?
          (>= (ht-fl comp-mix 'cyclone 0.0) 0.25) ; governor-param: >= 0.25 explicit Cyclone share allows Cyclone-only FactoryTechLab
          (> (ht-fl comp-mix 'cyclone 0.0) (ht-fl comp-mix 'hellion 0.0))
          (= (count-equivalent-units units-in 'cyclone) 0)))
-  (define reaper-rush-addon-guard?
-    (or terran-reaper-rush-addon-active?
-        (and (or (>= en-reaper-cnt 2) ; pro-data: >= 2 enemy Reapers requires immediate Hellion response
-                 (and (>= en-rax-cnt 3) (= (en-cnt-in 'marauder) 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Factory for Hellions
-             (or (< (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS) 420.0) ; pro-data: < 420s Reaper rush window
-                 (>= (exact->inexact en-reaper-cnt)
-                     (* 0.40 (exact->inexact (+ en-reaper-cnt en-non-reaper-cnt))))))))
-  (define prod-in (macro-step-input-produced-unit-counts input))
-  (define prod-or-live-hellions
-    (max (count-equivalent-units units-in 'hellion)
-         (ht-int prod-in 'hellion 0)))
-  (define fac-hellion-tank-defenders
-    (+ (count-equivalent-units units-in 'hellion)
-       (count-equivalent-units units-in 'hellbat)
-       (count-equivalent-units units-in 'siege-tank)))
   (define committed-reqs (ledger-committed-requests ledger))
   (define active-resvs (resource-ledger-reservations ledger))
+  ;; A first Tech Lab can preempt an expansion. It must still respect
+  ;; training commitments on queues that are already open.
+  (define core-training-due?
+    (for/or ([rv (in-list active-resvs)])
+      (define req (ledger-reservation-req rv))
+      (and (eq? (ledger-request-tier req) 'T1-core)
+           (eq? (ledger-request-action-kind req) 'train)
+           (positive? (ledger-open-slot-count ledger (ledger-request-producer-slot req))))))
   (define out (make-hasheq))
 
   (for ([fac (in-list '(barracks factory starport))])
@@ -1046,7 +1027,7 @@
     (define marine-share (ht-fl comp-mix 'marine 0.0))
     (define reaper-fac-reactor-prio?
       (and (eq? fac 'factory)
-           terran-reaper-rush-addon-active?
+           (eq? reaper-response 'confirmed)
            (not reaper-cyclone-tl-only?)))
     (define reaper-sp-addon-defer?
       (and (eq? fac 'starport)
@@ -1055,11 +1036,7 @@
       (and (eq? fac 'factory)
            (<= n-rdy 1)
            (not reaper-cyclone-tl-only?)
-           reaper-rush-addon-guard?
-           (or terran-reaper-rush-addon-active?
-               (< (count-equivalent-units units-in 'hellion) 2) ; physics: >= 2 live completed Hellions before locking Factory #1
-               (< prod-or-live-hellions 2)
-               (< fac-hellion-tank-defenders 3)))) ; physics: train >= 2 Hellions and >= 3 Factory defenders before TechLab
+           reaper-response))
     (define ghost-academy-active?
       (> (count-equivalent-structures tot 'ghost-academy) 0))
     (define en-ht-archon-ta-addon
@@ -1325,7 +1302,7 @@
             (if (or reaper-priority-fac-rx?
                     reaper-priority-cyclone-tl?
                     (and (>= r-ths 2) ; pro-data: >= 2 bases unlocks 1st TechLab or TvT Starport Reactor ahead of 400M 3rd CC
-                         (or (and is-techlab? (= have-tl 0))
+                         (or (and is-techlab? (= have-tl 0) (not core-training-due?))
                              ghost-priority-rax-tl?
                              tvt-priority-sp-rx?
                              cap-air-priority-sp-rx?
@@ -1569,33 +1546,6 @@
 (define AIR-THREAT-TECH-BLDG-SYMS-INF
   '(spire greater-spire fleet-beacon fusion-core stargate starport-techlab))
 
-(define (rebuild-ledger-reservations! ledger kept-rs)
-  (define-values (_cm _cg rebuilt)
-    (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
-      (define rq (ledger-reservation-req rv))
-      (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-      (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-      (values ncm ncg
-              (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
-                    acc))))
-  (set-resource-ledger-reservations! ledger (reverse rebuilt))
-  (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
-
-(define (refund-ledger-pruned-build! ledger req)
-  (set-resource-ledger-avail-min!
-   ledger
-   (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost req)))
-  (set-resource-ledger-avail-gas!
-   ledger
-   (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost req)))
-  (set-resource-ledger-avail-supply!
-   ledger
-   (+ (resource-ledger-avail-supply ledger) (ledger-request-supply-cost req)))
-  (define slot (ledger-request-producer-slot req))
-  (when (symbol? slot)
-    (define slots (resource-ledger-open-slots ledger))
-    (hash-set! slots slot (+ (ht-int slots slot 0) (max 1 (ledger-request-count req))))))
-
 (define (compute-midgame-enemy-and-ally-val input fp owm sum sig units ally-sup frame race enemy-race)
   (define bv (exact->inexact (max (owm-control-signals-believed-army-value sig)
                                   (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
@@ -1745,10 +1695,9 @@
          (for/fold ([acc '()]) ([rq (in-list rev-orders)])
            (cond
              [(protoss-redundant-tech? rq)
-              (refund-ledger-pruned-build! ledger rq)
               acc]
              [else (cons rq acc)])))
-       (set-resource-ledger-committed-orders! ledger kept-orders)
+       (ledger-retain-orders! ledger kept-orders)
        (define kept-rs
          (filter (lambda (rv) (not (protoss-redundant-tech? (ledger-reservation-req rv))))
                  (resource-ledger-reservations ledger)))
@@ -1857,10 +1806,9 @@
          (cond
            [(and (is-non-exempt-ztech-req? rq)
                  (not (eq? rq chosen-order-ztech)))
-            (refund-ledger-pruned-build! ledger rq)
             acc]
            [else (cons rq acc)])))
-     (set-resource-ledger-committed-orders! ledger kept-orders)
+     (ledger-retain-orders! ledger kept-orders)
      (define inprog-after-orders
        (+ existing-inprog-zerg-tech (if chosen-order-ztech 1 0)))
      (define cur-resvs (resource-ledger-reservations ledger))
@@ -1898,10 +1846,9 @@
        (for/fold ([acc '()]) ([rq (in-list rev-orders-t)])
          (cond
            [(terran-premature-pre6m-bay? rq)
-            (refund-ledger-pruned-build! ledger rq)
             acc]
            [else (cons rq acc)])))
-     (set-resource-ledger-committed-orders! ledger kept-orders-t)
+     (ledger-retain-orders! ledger kept-orders-t)
      (define cur-resvs-t (resource-ledger-reservations ledger))
      (define kept-rs-t
        (filter (lambda (rv) (not (terran-premature-pre6m-bay? (ledger-reservation-req rv))))
@@ -1953,13 +1900,12 @@
       (for/fold ([acc '()] [ek 0]) ([rq (in-list rev-orders)])
         (cond
           [(prune-req? rq ek)
-           (refund-ledger-pruned-build! ledger rq)
            (values acc ek)]
           [else
            (values (cons rq acc)
                    (if (counts-tech? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
     (when (< (length kept-orders) (length rev-orders))
-      (set-resource-ledger-committed-orders! ledger kept-orders))
+      (ledger-retain-orders! ledger kept-orders))
     (define cur-resvs (resource-ledger-reservations ledger))
     (define-values (kept-rs-rev _ek2)
       (for/fold ([acc '()] [ek extra-after-orders]) ([rv (in-list cur-resvs)])
@@ -1997,13 +1943,12 @@
       (for/fold ([acc '()] [ek 0]) ([rq (in-list rev-orders)])
         (cond
           [(prune-req? rq ek)
-           (refund-ledger-pruned-build! ledger rq)
            (values acc ek)]
           [else
            (values (cons rq acc)
                    (if (counts-tech? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
     (when (< (length kept-orders) (length rev-orders))
-      (set-resource-ledger-committed-orders! ledger kept-orders))
+      (ledger-retain-orders! ledger kept-orders))
     (define cur-resvs (resource-ledger-reservations ledger))
     (define-values (kept-rs-rev _ek2)
       (for/fold ([acc '()] [ek extra-after-orders]) ([rv (in-list cur-resvs)])
@@ -2072,11 +2017,9 @@
             [(eq? (ledger-request-id rq) 'spore-crawler)
              (if (< scnt max-new-spores)
                  (values (cons rq acc) (+ scnt (ledger-request-count rq)))
-                 (begin
-                   (refund-ledger-pruned-build! ledger rq)
-                   (values acc scnt)))]
+                 (values acc scnt))]
             [else (values (cons rq acc) scnt)])))
-      (set-resource-ledger-committed-orders! ledger kept-orders)
+      (ledger-retain-orders! ledger kept-orders)
       (when (or (>= (+ existing-spores kept-spore-cnt) r-bases) want-3rd-hatch?)
         (define cur-resvs (resource-ledger-reservations ledger))
         (define kept-rs
@@ -2115,11 +2058,9 @@
             [(eq? (ledger-request-id rq) 'spore-crawler)
              (if (< scnt max-new-spores)
                  (values (cons rq acc) (+ scnt (ledger-request-count rq)))
-                 (begin
-                   (refund-ledger-pruned-build! ledger rq)
-                   (values acc scnt)))]
+                 (values acc scnt))]
             [else (values (cons rq acc) scnt)])))
-      (set-resource-ledger-committed-orders! ledger kept-orders)
+      (ledger-retain-orders! ledger kept-orders)
       (when (>= (+ existing-spores kept-spore-cnt) cap-spores)
         (define cur-resvs (resource-ledger-reservations ledger))
         (define kept-rs
@@ -2347,9 +2288,7 @@
   (define en-rax-rx-cnt-inf (en-b-inf-cnt 'barracks-reactor))
   (define terran-reaper-rush-inf?
     (and (not (eq? posture 'cheese-commit))
-         (terran-defer-starport-vs-reaper-rush?
-          race frame units en-reaper-cnt-inf en-rax-cnt-inf
-          en-rax-tl-cnt-inf en-rax-rx-cnt-inf en-marauder-cnt-inf)))
+         (reaper-emergency? (terran-reaper-response input))))
   (define protoss-reaper-rush-inf?
     (protoss-early-reaper-rush-active?
      race frame units en-reaper-cnt-inf en-rax-cnt-inf
@@ -2359,29 +2298,12 @@
       (define rid (ledger-request-id rq))
       (define rkind (ledger-request-action-kind rq))
       (or (and terran-reaper-rush-inf?
-               (or (memq rid '(starport starport-techlab starport-reactor
-                               viking-fighter viking medivac banshee liberator raven reaper))
-                   (and (eq? rid 'factory-techlab)
-                        (not (eq? (ledger-request-reason rq) 'reaper-cyclone-techlab)))))
+               (reaper-blocked-request? rq))
           (and protoss-reaper-rush-inf?
                (or (and (eq? rkind 'expand) (eq? rid 'nexus) (>= t-bases 1))
                    (and (not enemy-air-combat-or-tech-inf?)
                         (memq rid '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))))))
-    (define rev-orders-rr (reverse (resource-ledger-committed-orders ledger)))
-    (define kept-orders-rr
-      (for/fold ([acc '()]) ([rq (in-list rev-orders-rr)])
-        (cond
-          [(reaper-greed-req? rq)
-           (refund-ledger-pruned-build! ledger rq)
-           acc]
-          [else (cons rq acc)])))
-    (when (< (length kept-orders-rr) (length rev-orders-rr))
-      (set-resource-ledger-committed-orders! ledger kept-orders-rr))
-    (define cur-resvs-rr (resource-ledger-reservations ledger))
-    (define kept-rs-rr
-      (filter (lambda (rv) (not (reaper-greed-req? (ledger-reservation-req rv)))) cur-resvs-rr))
-    (when (< (length kept-rs-rr) (length cur-resvs-rr))
-      (rebuild-ledger-reservations! ledger kept-rs-rr)))
+    (ledger-prune! ledger reaper-greed-req?))
   ;; 0a2. W60-P0-3C (#5188705) & W61-P0-2B (#5188649): Zerg SporeCrawler Panic & Post-6m Cap Pruners
   (prune-zerg-pre3rd-spore-panic! ledger fp owm sum tot units race r-bases t-bases posture we-plan)
   (prune-zerg-post6m-spore-cap! ledger fp owm sum tot race frame r-bases)
@@ -2398,25 +2320,9 @@
              (not (and (>= (count-equivalent-structures tot 'barracks) 3) ; pro-data: >= 3 Barracks Bio backbone
                        (>= (count-equivalent-structures tot 'factory) 1) ; pro-data: >= 1 Factory for Widow Mines
                        (>= (count-equivalent-structures tot 'bunker) 1)))) ; physics: >= 1 front Bunker anchors Natural choke
-    (define rev-orders-cc (reverse (resource-ledger-committed-orders ledger)))
-    (define kept-orders-cc
-      (for/fold ([acc '()]) ([rq (in-list rev-orders-cc)])
-        (cond
-          [(and (eq? (ledger-request-id rq) 'command-center)
-                (eq? (ledger-request-action-kind rq) 'expand))
-           (refund-ledger-pruned-build! ledger rq)
-           acc]
-          [else (cons rq acc)])))
-    (set-resource-ledger-committed-orders! ledger kept-orders-cc)
-    (define cur-resvs-cc (resource-ledger-reservations ledger))
-    (define kept-rs-cc
-      (filter (lambda (rv)
-                (define rq (ledger-reservation-req rv))
-                (not (and (eq? (ledger-request-id rq) 'command-center)
-                          (eq? (ledger-request-action-kind rq) 'expand))))
-              cur-resvs-cc))
-    (when (< (length kept-rs-cc) (length cur-resvs-cc))
-      (rebuild-ledger-reservations! ledger kept-rs-cc)))
+    (ledger-prune! ledger (lambda (rq)
+                            (and (eq? (ledger-request-id rq) 'command-center)
+                                 (eq? (ledger-request-action-kind rq) 'expand)))))
   (define early-reaper-or-marauder-rush?
     (or terran-reaper-rush-inf?
         protoss-reaper-rush-inf?
@@ -4971,21 +4877,14 @@
           [(eq? (ledger-request-id rq) 'cybernetics-core)
            (cond
              [kept-cyber-seen?
-              (refund-ledger-pruned-build! ledger rq)
               acc]
              [else
               (set! kept-cyber-seen? #t)
               (if (> (ledger-request-count rq) 1)
-                  (let ([extra (sub1 (ledger-request-count rq))])
-                    (refund-ledger-pruned-build!
-                     ledger
-                     (struct-copy ledger-request rq
-                                  [min-cost (* extra 150)] ; sc2-constant: 150M per extra Cybernetics Core
-                                  [count extra]))
-                    (cons (struct-copy ledger-request rq [min-cost 150] [count 1]) acc))
+                  (cons (struct-copy ledger-request rq [min-cost 150] [count 1]) acc) ; sc2-constant: one Core
                   (cons rq acc))])]
           [else (cons rq acc)])))
-    (set-resource-ledger-committed-orders! ledger dedup-ords-c)
+    (ledger-retain-orders! ledger dedup-ords-c)
     (define dedup-rs-c
       (for/fold ([acc '()]) ([rv (in-list (resource-ledger-reservations ledger))])
         (define rq (ledger-reservation-req rv))

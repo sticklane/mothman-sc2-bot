@@ -1,0 +1,10 @@
+[Unit]
+Description=Review finished Mothman production replays
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/repos/mothman-sc2-bot
+ExecStart=/usr/bin/python3 -B tools/refresh-production-replays.py
+ExecStart=/usr/bin/python3 -B tools/eval-loop/production_review.py
+Nice=10
+UMask=0077

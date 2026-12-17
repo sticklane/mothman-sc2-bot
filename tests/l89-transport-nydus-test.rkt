@@ -339,6 +339,31 @@
   (check! (and (>= arena-rock-hits 4) (= live-rock-hits 0))
           (format "5a/5b. Arena anchor-TH rock clear vs live macro guard failed: arena=~a live=~a" arena-rock-hits live-rock-hits)))
 
+(let ()
+  (define tower (hasheq 'tag 50 'type 'unknown 'unit-type-id 882 'x 72.0 'y 70.0
+                        'hp 400.0 'max-hp 400.0))
+  (define bane (hasheq 'tag 51 'type 'baneling 'x 68.0 'y 70.0 'hp 30.0))
+  (define roach (hasheq 'tag 52 'type 'roach 'x 66.0 'y 70.0 'hp 145.0))
+  (define air-only (hasheq 'tag 53 'type 'corruptor 'x 65.0 'y 70.0 'hp 200.0))
+  (define enemies
+    (for/list ([i (in-range 3)])
+      (hasheq 'tag (+ 60 i) 'type 'marine 'x 73.0 'y (+ 69.5 (* i 0.5)) 'hp 45.0)))
+  (define (orders target wave)
+    (for/list ([d (in-list (plan-destructible-rocks-and-rockslides
+                            (list bane roach air-only) (list target) wave))])
+      (list (MapElementDirective-kind d) (MapElementDirective-actor-tag d))))
+  (check! (equal? (orders tower '()) '((pre-damage-rockslide-tower 52)))
+          "Only reusable ground attackers may prepare an intact tower")
+  (check! (equal? (orders tower enemies) '((trigger-rockslide-trap 52)))
+          "A real trap still fires without sacrificing a Baneling")
+  (check! (equal? (orders (hash-set tower 'unit-type-id 747) '()) '((clear-destructible-rocks 52)))
+          "Fallen tower debris can be cleared like ordinary rocks")
+  (check! (equal? (orders (hash-set tower 'unit-type-id 602) '()) '())
+          "Walkable bricks are never collapse targets")
+  (check! (equal? (orders (hash-set* tower 'x 69.0 'hp 5.0) '()) '((avoid-enemy-rockslide-zone 51)
+                                                                   (avoid-enemy-rockslide-zone 52)))
+          "Banelings remain eligible for rockslide evacuation"))
+
 (printf "l89-transport-nydus-test: ~a passed, ~a failed\n" pass-count fail-count)
 (unless (= fail-count 0)
   (exit 1))

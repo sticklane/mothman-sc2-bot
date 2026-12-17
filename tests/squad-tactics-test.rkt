@@ -1239,6 +1239,44 @@
      (check-true (> (vector-ref cp 2) 80.0) "Cluster-median anchor stays at forward (85,86), ignoring wedged home Tanks at (34,34)")
      (check-false (vector-ref cp 4) "Frontline at (89,89) is NOT overextended relative to forward cluster median (85,86)"))
 
+   (test-case "Retreating Roaches outside weapon range do not turn the Banelings around"
+     (define (group sym id n x y)
+       (for/list ([i (in-range n)])
+         (mk-unit (+ id i) sym (+ x (quotient i 3)) (+ y (modulo i 3)))))
+     (define allies (append (group 'baneling 100 3 74 76)
+                            (group 'baneling 110 3 77 82)
+                            (group 'roach 120 6 74 79)))
+     (define enemies (append (group 'marauder 200 3 82 79)
+                             (group 'marine 210 5 83 76)
+                             (group 'marine 220 5 84 82)))
+     (define tags (map (lambda (u) (hash-ref u 'id)) allies))
+     (define reg (make-squad-registry))
+     (for ([t (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+     (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+     (set-squad-record-state! sq 'retreat)
+     (define ledger (make-order-ledger))
+     (define ab (make-squad-ability-state))
+     (define sv (squad-view 'main-army 'retreat tags #f 75.0 80.0 15.0 #f))
+     (define (orders-against targets start)
+       (for*/list ([f (in-range start (+ start 24) 4)]
+                   [b (in-list
+                       (step-squad-micro!
+                        reg ab (build-frame-perception f allies (list (mk-bldg 11 'hatchery 33.5 138.5))
+                                                       targets '() #:race 'Zerg)
+                        (list sv)
+                        (make-default-fairplay-tactical-budget
+                         #:frame f #:cam-x 75.0 #:cam-y 80.0 #:camera-fixated? #t
+                         #:focused-squad-id 'main-army #:max-onscreen-batches 3)
+                        ledger))])
+         (tactical-command-batch-kind b)))
+     (define orders (orders-against enemies 144))
+     (check-not-false (memq 'batch-move orders))
+     (check-false (memq 'batch-attack-pos orders))
+     (define close-orders (orders-against (cons (mk-unit 299 'marine 79.5 80.0) enemies) 180))
+     (check-true (for/or ([order (in-list close-orders)])
+                   (or (eq? order 'batch-attack-pos) (eq? order 'batch-attack-unit)))
+                 "Return fire once a pursuer comes into range"))
+
    (test-case "W45-5b: Urgent 16f off-screen retreat, 0.96 salience, pure batch-move hard-disengage & co-located viewport coalescing"
      ;; 1. Urgent 16f off-screen retreat dispatches at dt=18f (< 45f) with ability-sym 'urgent-retreat & salience >= 0.96
      (define reg-ur (make-squad-registry))
@@ -2382,7 +2420,32 @@
      (check-equal? (tactical-command-batch-kind bn-b) 'batch-move
                    "W56-P1-5: Sub-4 Banelings >2.2t from Marines move-roll past Armored Marauders toward Light Marine clump")
      (check-true (> (tactical-command-batch-target-x bn-b) 103.5)
-                 "W56-P1-5: Sub-4 Baneling move-roll targets Light Marine clump @(104.5, 100), past front Marauders @(100.5, 100)"))
+                 "W56-P1-5: Sub-4 Baneling move-roll targets Light Marine clump @(104.5, 100), past front Marauders @(100.5, 100)")
+     ;; The rear Baneling sees a different Marine first. The leading
+     ;; Baneling is already in contact on the far side of the screen.
+     (define contact-units
+       (append (list (mk-unit 34001 'baneling 98.0 98.0)
+                     (mk-unit 34002 'baneling 103.5 102.0)) roach-8))
+     (define contact-fp
+       (build-frame-perception 15024 contact-units '()
+                               (list (mk-unit 34921 'marine 101.0 98.0)
+                                     (mk-unit 34922 'marine 104.5 102.0))
+                               '() #:race 'Zerg))
+     (for ([order (in-list (list bn-tags (reverse bn-tags)))])
+       (define contact-reg (make-squad-registry))
+       (for ([t (in-list order)]) (hash-set! (squad-registry-tag-owner contact-reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads contact-reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 15000)
+       (define batches
+         (step-squad-micro! contact-reg (make-squad-ability-state) contact-fp
+                            (list (squad-view 'main-army 'commit order #f 96.4 99.8 17.0 #f))
+                            bud-bn (make-order-ledger)))
+       (define hit (findf (lambda (b) (memv 34002 (tactical-command-batch-unit-tags b))) batches))
+       (check-not-false hit (format "~a" batches))
+       (check-equal? (tactical-command-batch-kind hit) 'batch-attack-unit)
+       (check-equal? (tactical-command-batch-target-tag hit) 34922
+                     "Either squad order should attack the Marine in contact")))
 
    ;; --------------------------------------------------------------------------
    ;; 19. Wave 57 Lane 4 (W57-P0-1): Viking 9t vs 6t Air-Kiting & General Capital-Air Standoff
@@ -2428,6 +2491,49 @@
      (check-equal? (length all-vk-issued) (length (remove-duplicates all-vk-issued =))
                    "W57-P0-1: Zero duplicate unit-tag commands across ready/cooling Viking cohorts")
 
+     ;; After losing the first Carrier, the opposing Void Rays pursue the
+     ;; Vikings. Keeping away from the remaining Carriers must still leave a
+     ;; shot at an escort already in range.
+     (define (escort-orders ready-count escort-range [n 11])
+       (define fighters
+         (for/list ([i (in-range n)])
+           (mk-unit (+ 100 i) 'viking-fighter 86.0 (+ 97.0 (* 0.2 i))
+                    #:cd (if (< i ready-count) 0.0 16.0) #:flying? #t)))
+       (define tags (map (lambda (u) (hash-ref u 'id)) fighters))
+       (define fleet
+         (append (for/list ([i (in-range 3)])
+                   (mk-unit (+ 220 i) 'void-ray (+ 86.0 escort-range) (+ 97.0 i) #:flying? #t))
+                 (for/list ([i (in-range 3)])
+                   (mk-unit (+ 223 i) 'carrier 98.0 (+ 97.0 i) #:flying? #t))))
+       (define reg (make-squad-registry))
+       (for ([tag (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) tag 'main-army))
+       (set-squad-record-state! (hash-ref (squad-registry-squads reg) 'main-army) 'commit)
+       (step-squad-micro!
+        reg (make-squad-ability-state)
+        (build-frame-perception 148 fighters '() fleet '() #:race 'Terran)
+        (list (squad-view 'main-army 'commit tags #f 86.0 98.0 (* 2.0 n) #f))
+        (struct-copy fairplay-tactical-budget bud-vk57 [frame 148] [cam-x 91.0] [cam-y 98.0])
+        (make-order-ledger)))
+     (define (escort-shot? b)
+       (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+            (<= 220 (tactical-command-batch-target-tag b) 222)))
+     (define volley (findf escort-shot? (escort-orders 11 6.5)))
+     (check-not-false volley "Ready Vikings can fire without chasing the Carriers")
+     (check-equal? (length (tactical-command-batch-unit-tags volley)) 11)
+     (define split (escort-orders 6 6.5))
+     (check-equal? (sort (tactical-command-batch-unit-tags (findf escort-shot? split)) <)
+                   '(100 101 102 103 104 105))
+     (check-equal? (sort (append-map tactical-command-batch-unit-tags split) <)
+                   (range 100 111) "Each Viking has one order across both batches")
+     (check-not-false
+      (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                              (<= 223 (tactical-command-batch-target-tag b) 225)))
+             (escort-orders 12 6.5 12))
+      "A full wing still commits to the Carrier")
+     (for ([orders (in-list (list (escort-orders 0 6.5) (escort-orders 11 13.0)))])
+       (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) orders))
+       (check-false (findf escort-shot? orders)))
+
      ;; Part B: General Capital-Air Viking Standoff Gate (0 Photon Cannons!)
      ;; 6 Vikings (<12 and <1.15x, 0 Thor/Marine cover) vs 4 Tempests (0 Cannons!) MUST hold >=16.0t standoff!
      (define tempests-4
@@ -2461,6 +2567,22 @@
      (check-true (>= (d2 90.0 80.0 (tactical-command-batch-target-x mv-vk6) (tactical-command-batch-target-y mv-vk6)) 16.0)
                  "W57-P0-1: 6 Vikings move target sits >=16.0t away from Tempests")
 
+     ;; A rear target can hide a closer firing line from the retreat calculation.
+     (define staggered
+       (cons (hash-set (car tempests-4) 'x 96.0) (cdr tempests-4)))
+     (define fp-staggered
+       (build-frame-perception 17004 vikings-6-sub '() staggered '() #:race 'Terran))
+     (define rear
+       (car (fp-grid-query-radius (frame-perception-enemy-all-grid fp-staggered) 96.0 78.5 1.0)))
+     (define back (viking-tempest-cannon-standoff-pt fp-staggered 81.0 80.0 rear 'commit))
+     (check-not-false back)
+     (for* ([te (in-list staggered)] [grid? '(#f #t)])
+       (define (coord i)
+         (define v (vector-ref back i))
+         (if grid? (* 3.0 (round (/ v 3.0))) v))
+       (check-true (>= (d2 (hash-ref te 'x) (hash-ref te 'y) (coord 0) (coord 1)) 16.0)
+                   "Retreat must clear the front Tempests even when targeting the rear"))
+
      ;; Part C: >=12 Vikings OR Thor-backed cover unlocks commit cleanly!
      (define vikings-12-mass
        (for/list ([i (in-range 12)])
@@ -2481,6 +2603,26 @@
      (define te-thor
        (findf (lambda (e) (= (fp-entry-tag e) 36901))
               (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk6-thor) 90.0 80.0 6.0)))
+     (define (with-ground units)
+       (define fp (build-frame-perception 17204 (append vikings-6-sub units) '() tempests-4 '() #:race 'Terran))
+       (viking-tempest-cannon-standoff-pt fp 81.0 80.0 te-thor 'commit))
+     (check-false (with-ground (list (mk-unit 36201 'thor 70.0 80.0)))
+                  "A nearby trailing Thor can advance with the Vikings")
+     (check-not-false (with-ground (list (mk-unit 36201 'thor 65.0 80.0)))
+                      "A distant Thor cannot join the attack")
+     (define seventh (mk-unit 36202 'viking-fighter 81.0 80.0 #:flying? #t))
+     (check-false (with-ground (list seventh)) "Two volleys can kill an isolated Tempest")
+     (check-not-false (with-ground (list (hash-set seventh 'x 68.0)))
+                      "A reinforcement outside the group cannot add to the volley")
+     (define fp-screened
+       (build-frame-perception 17208 (cons seventh vikings-6-sub) '()
+                               (cons (mk-unit 36910 'stalker 89.0 80.0) tempests-4) '() #:race 'Terran))
+     (check-not-false (viking-tempest-cannon-standoff-pt fp-screened 81.0 80.0 te-thor 'commit)
+                      "A Stalker screen prevents the early dive")
+     (define (marines x)
+       (for/list ([i (in-range 10)]) (mk-unit (+ 36301 i) 'marine x (+ 78.0 (* 0.4 i)))))
+     (check-not-false (with-ground (marines 79.0)) "Marines behind the Vikings cannot cover the dive")
+     (check-false (with-ground (marines 85.0)) "Marines in firing range can support the dive")
      (check-false (viking-tempest-cannon-standoff-pt fp-vk6-thor 81.0 80.0 te-thor 'commit)
                   "W57-P0-1: Nearby Thor AA cover within 12t unlocks Viking commit vs 4 Tempests"))
 
@@ -2489,6 +2631,37 @@
    ;;   - Corruptor capital-air muster standoff (>=16.0t rear muster when <12)
    ;;   - Tempest 14t cooldown kiting (13.5..14.0t) & outnumbered <0.85x standoff
    ;; --------------------------------------------------------------------------
+   (test-case "Direct fire checks each weapon when a small air wing merges with Hydralisks"
+     (define (focus-batches target)
+       (define allies
+         (cons (mk-unit 11 'corruptor 81.0 80.0 #:flying? #t)
+               (for/list ([i (in-range 7)]) (mk-unit (+ 1 i) 'hydralisk 81.0 (+ 78.5 (* 0.5 i))))))
+       (define enemies
+         (list (mk-unit 31 target 85.0 80.0 #:hp 30.0 #:shield 0.0)
+               (mk-unit 32 'warp-prism 90.0 80.0 #:flying? #t)))
+       (define fp (build-frame-perception 16500 allies (list (mk-bldg 30 'hive 32.0 32.0)) enemies '() #:race 'Zerg))
+       (define reg (make-squad-registry))
+       (define tags (map (lambda (u) (hash-ref u 'id)) allies))
+       (for ([t (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (set-squad-record-state! (hash-ref (squad-registry-squads reg) 'main-army) 'commit)
+       (step-squad-micro! reg (make-squad-ability-state) fp
+                          (list (squad-view 'main-army 'commit tags #f 81.0 80.0 10.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 16500 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (for ([target '(immortal stalker colossus void-ray)])
+       (define shots
+         (filter (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                  (= 31 (tactical-command-batch-target-tag b))))
+                 (focus-batches target)))
+       (check-equal? (length shots) 1)
+       (check-equal? (sort (tactical-command-batch-unit-tags (car shots)) <)
+                     (if (memq target '(colossus void-ray))
+                         '(1 2 3 4 5 6 7 11)
+                         '(1 2 3 4 5 6 7))
+                     (symbol->string target))))
+
    (test-case "W58-P0-2A (micro): Outnumbered Zerg Corruptors hold >=16.0t standoff vs BCs+Vikings; >=12 Corruptors unlocks commit"
      (define corrs-5
        (for/list ([i (in-range 5)])
@@ -2569,7 +2742,7 @@
      (check-true (>= (d2 89.5 79.8 (car st-tpo) (cdr st-tpo)) 15.5)
                  "W58-P0-2B: Outnumbered Tempest standoff target sits >=15.5t away from threat"))
 
-   (test-case "W59-P1-5B: Tank Siege-Line 13.5..14.5t approach standoff vs >=4 Sieged Tanks (bypassed on <0.48x retreat, >=1.8x parity, <4 Tanks, or allied siege cover)"
+   (test-case "W59-P1-5B: Keep the entire infantry target outside overlapping Tank ranges"
      (define bio-18 (for/list ([i (in-range 18)]) (mk-unit (+ 39001 i) 'marine (+ 79.5 (* 0.05 i)) (+ 77.0 (* 0.3 i)))))
      (define e-tanks-5 (for/list ([i (in-range 5)]) (mk-unit (+ 39901 i) 'siege-tank-sieged 91.0 (+ 78.0 (* 0.8 i)))))
      (define fp-ts1 (build-frame-perception 19000 bio-18 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
@@ -2587,8 +2760,26 @@
      (define mv-ts1 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-ts1))
      (check-not-false mv-ts1 "W59-P1-5B: Ground Bio vs >=4 Sieged Tanks without cover holds via batch-move")
      (define st-d1 (d2 91.0 79.6 (tactical-command-batch-target-x mv-ts1) (tactical-command-batch-target-y mv-ts1)))
-     (check-true (and (>= st-d1 13.4) (<= st-d1 15.0))
-                 (format "W59-P1-5B: Standoff target sits in 13.5..14.5t band outside 13t Tank fire (got ~a)" st-d1))
+     (check-true (and (> st-d1 (+ 13.0 0.875 0.375)) (<= st-d1 15.0))
+                 (format "Marine destination must clear the Tank weapon and both radii (got ~a)" st-d1))
+     ;; A minimap order at x=78 would put even the Marines in range.
+     (define mixed (cons (mk-unit 39800 'marauder 80.0 80.0) bio-18))
+     (define line (for/list ([t (in-list e-tanks-5)]) (hash-set t 'x 92.0)))
+     (define fp-line (build-frame-perception 19004 mixed '() line '() #:race 'Terran))
+     (for ([visible? '(#t #f)])
+       (define pt
+         (compute-tank-siege-line-standoff-pt
+          fp-line 'main-army 'commit 80.0 79.8 mixed
+          (fp-grid-query-radius (frame-perception-enemy-all-grid fp-line) 80.0 79.8 20.0)
+          32.0 32.0 #:point-visible? (lambda (_x _y) visible?)))
+       (check-not-false pt)
+       (define (click i)
+         (define v (vector-ref pt i))
+         (if visible? v (* 3.0 (round (/ v 3.0)))))
+       (for ([tank (in-list line)])
+         (check-true (> (d2 (click 2) (click 3) (hash-ref tank 'x) (hash-ref tank 'y))
+                        (+ 13.0 0.875 0.5625))
+                     "A shared destination must clear every Tank for the larger Marauder")))
      (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-ts1)
                   "W59-P1-5B: Bio must not march single-file via attack-move into 5 overlapping Sieged Tanks")
      (define e-tanks-3 (take e-tanks-5 3))

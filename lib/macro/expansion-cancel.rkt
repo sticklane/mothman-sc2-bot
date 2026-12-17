@@ -1,12 +1,37 @@
 #lang racket/base
 
 (require "../perception/frame-perception.rkt"
+         (only-in "../sc2-common.rkt" dist2d)
          (only-in "../sc2-game-constants.rkt"
                   SC2-DYING-BLDG-CANCEL-HP-PCT))
 
-(provide (struct-out expansion-alert) expansion-alerts)
+(provide (struct-out expansion-alert) expansion-alerts
+         stalled-expansion-order? prune-expired-expansions!)
 
 (struct expansion-alert (tag x y cancel?) #:transparent)
+
+;; Keep the expired order's identity until the engine accepts the recall.
+;; A different order or arrival at the pad restores normal build protection.
+(define (stalled-expansion-order? worker rec build-by-ability base-x base-y)
+  (define tx (hash-ref worker 'order-target-x #f))
+  (define ty (hash-ref worker 'order-target-y #f))
+  (and (eq? (vector-ref rec 1)
+            (hash-ref build-by-ability (hash-ref worker 'order-ability-id #f) #f))
+       (real? tx) (real? ty)
+       (< (dist2d tx ty (vector-ref rec 5) (vector-ref rec 6)) 1.0) ; physics: same placement tile
+       (> (dist2d tx ty (hash-ref worker 'x base-x) (hash-ref worker 'y base-y))
+          5.0))) ; physics: outside the foundation match radius
+
+(define (prune-expired-expansions! expired cooldowns workers build-by-ability base-x base-y frame)
+  (for ([wid (in-list (hash-keys cooldowns))])
+    (define expires (hash-ref cooldowns wid))
+    (when (or (<= expires frame) (> (- expires frame) 2000)) ; physics: expired or rewound stalled-builder cooldown
+      (hash-remove! cooldowns wid)))
+  (for ([wid (in-list (hash-keys expired))])
+    (define worker (hash-ref workers wid #f))
+    (unless (and worker (hash-has-key? cooldowns wid)
+                 (stalled-expansion-order? worker (hash-ref expired wid) build-by-ability base-x base-y))
+      (hash-remove! expired wid))))
 
 ;; Watch critically damaged foundations before they need a refund. Only
 ;; cancel on a fresh net HP loss. A rescued foundation can keep building.

@@ -32,6 +32,7 @@
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         "reaper-defense.rkt"
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt"
                   BO-HOME-THREAT-VAL-34
@@ -528,6 +529,14 @@
    imminent-home-threat  ;; Flonum in [0.0, 1.0]
    goals)                ;; #f or goal-activations
   #:transparent)
+
+(define (pt-worker-inhibited? input workers bases goals)
+  (and (memq (macro-step-input-race input) '(Terran Protoss))
+       (goal-activations? goals)
+       (>= workers 38) ; pro-data: two mineral lines and two geysers
+       (< bases 5) ; pro-data: five bases sustain continuous worker production
+       (< (macro-step-input-minerals input) 950) ; physics: a large bank supports both queues
+       (< (goal-activations-workers goals) 0.25))) ; governor-param: strong timing push
 
 ;; Weak metadata table attached to returned `worker-expand-plan` structs so callers
 ;; can read confirmation-scout priority and early survival deficit without altering struct arity.
@@ -1507,9 +1516,7 @@
              (>= raw-owm-rush-floor 0.78))))  ; pro-data: >= 0.78 calibrated Reaper rush floor
   (define terran-reaper-rush-hold-we?
     (and (not (eq? (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)) 'cheese-commit))
-         (terran-defer-starport-vs-reaper-rush?
-          race frame (macro-step-input-unit-counts input)
-          e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we)))
+         (reaper-emergency? (terran-reaper-response input))))
   (define protoss-reaper-rush-hold-we?
     (protoss-early-reaper-rush-active?
      race frame (macro-step-input-unit-counts input)
@@ -2451,13 +2458,31 @@
         (and under-attack? (>= home-val-18 100.0)))) ; physics: >= 100 inner-18t combat value fallback
   (define total-live-mineral-patches
     (quotient optimal-live-mineral-slots 2)) ; physics: 2 optimal mineral harvesters per live mineral patch
+  (define exp-sym (race-expand-sym race))
+  ;; A gas-only base still counts as live. When less than one mineral
+  ;; line remains, protect the replacement while we can still fund it.
+  (define replace-mineral-line?
+    (and check-depletion-horizon-we?
+         (>= r-bases 2)
+         (>= raw-grounded-th-cnt r-bases)
+         (>= map-mp-cnt-we 24) ; physics: full multi-base sample, as in the depletion forecast
+         (< optimal-live-mineral-slots SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
+         (> workers optimal-live-mineral-plus-gas-slots)
+         uncamped-exp-pad-available?
+         (not enemy-within-24t-of-th?)
+         (not active-base-perim-rush-threat?)
+         (not early-survival-deficit?)
+         (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+         (>= (+ (resource-ledger-avail-min ledger) tot-rem-min)
+             (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))))
   ;; A newly completed natural can have a partial mineral sample. Apply
   ;; the same post-opening check as the depletion forecast before giving
   ;; a replacement base survival priority over the first defenders.
   (define mined-out-emergency-expand?
     (and check-depletion-horizon-we?
          (>= r-bases 1)
-         (or (< live-mining-bases (min 2 t-bases)) ; physics: initial bases mined out (< 2 live mining bases)
+         (or replace-mineral-line?
+             (< live-mining-bases (min 2 t-bases)) ; physics: initial bases mined out (< 2 live mining bases)
              (and (>= r-bases 2)
                   (< total-live-mineral-patches WE-MINED-OUT-PATCH-MIN-CNT) ; physics: < 12 live patches (<= 1.5 mining bases left)
                   (>= (resource-ledger-avail-min ledger) 300) ; physics: >= 300M funds Hatchery/expand immediately
@@ -2867,7 +2892,8 @@
         2))
   (define protoss-home-gw-b3-ok? (>= protoss-home-gw-b3-cnt 2)) ; pro-data: >= 2 home-territory Gateways before Nexus #3
   (define b3-unlocked?
-    (or (and protoss-home-gw-b3-ok?
+    (or replace-mineral-line?
+        (and protoss-home-gw-b3-ok?
              (or b3-backbone-ok?
                  mined-out-emergency-expand?
                  depletion-horizon-expand-due?
@@ -3284,7 +3310,6 @@
     (hash-set! expansion-mining-samples ledger
                (vector live-mining-bases r-bases optimal-live-mineral-slots)))
   (define exp-active? (or (> pend-bases 0) want-expand-now? (reservation-has-expand? ledger)))
-  (define exp-sym (race-expand-sym race))
   (define th-build-sec
     (/ (exact->inexact (sc2-tech-node-build-frames (lookup-sc2-tech-node exp-sym)))
        SC2-FASTER-FPS))
@@ -4274,16 +4299,8 @@
                         (eq? (ledger-request-reason rreq) 'supply-unblock)))
                   (resource-ledger-reservations ledger)))
         (and (< (length kept-rs) (length (resource-ledger-reservations ledger)))
-             (let-values ([(_cm _cg rebuilt-rs)
-                           (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
-                             (define rq (ledger-reservation-req rv))
-                             (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-                             (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-                             (values ncm ncg
-                                     (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
-                                           acc)))])
-               (set-resource-ledger-reservations! ledger (reverse rebuilt-rs))
-               (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))
+             (begin
+               (rebuild-ledger-reservations! ledger kept-rs)
                #t)))
       (define committed-exp
         (and (not bay-defer-commit?)
@@ -4338,15 +4355,7 @@
                          (memq (ledger-request-id rq) '(command-center nexus hatchery)))))
               cur-exp-resvs))
     (when (< (length kept-non-exp-resvs) (length cur-exp-resvs))
-      (define-values (_cm-dr _cg-dr rebuilt-dr)
-        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-non-exp-resvs)])
-          (define rq (ledger-reservation-req rv))
-          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-          (values ncm ncg
-                  (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-      (set-resource-ledger-reservations! ledger (reverse rebuilt-dr))
-      (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))))
+      (rebuild-ledger-reservations! ledger kept-non-exp-resvs)))
 
   (define pt-unbreached-tempo-ok?
     (and unbreached-tempo-window?
@@ -4358,13 +4367,8 @@
                        (* 2 rich-geysers)
                        4)))) ; physics: 4-worker builder/transfer headroom on unbreached 2..3b mineral+gas lines
   (define neural-pt-worker-pause?
-    (and (goal-activations? eff-goals-we)
-         (>= workers 38) ; pro-data: >= 38w 2-base saturation backbone met; delegate extra P/T workers to goal-cortex
-         (< r-bases 5) ; pro-data: >= 5-base hyper-macro keeps disjoint TownHall worker production continuous up to W*
-         (< (macro-step-input-minerals input) 950) ; physics: >= 950M mineral bank keeps disjoint TownHall slots fed
-         (not worker-loss-recovery-active?)
-         (not (and greedy-macro-parity-active? (>= g-workers-raw 0.25))) ; governor-param: W69 greedy parity active unless workers head < 0.25
-         (< g-workers-raw 0.25))) ; governor-param: < 0.25 strong neural worker inhibition pauses extra P/T workers for timing spike
+    (and (not worker-loss-recovery-active?)
+         (pt-worker-inhibited? input workers r-bases eff-goals-we)))
   (define g-workers
     (if neural-pt-worker-pause?
         g-workers-raw
@@ -4387,8 +4391,29 @@
   (define pre-plan
     (worker-expand-plan posture w-star target-bases s-safe ally-army-sup
                         zerg-worker-frac #f imm-home-thr goals))
+  ;; Both spending passes must honor the same recovery decision.
+  (define (attach-worker-policy! plan catchup?)
+    (hash-set! *we-plan-meta-table* plan
+               (vector confirm-scout-due? confirm-scout-priority early-survival-deficit?
+                       hold-unconfirmed-catchup? catchup? worker-loss-recovery-active?)))
+  ;; Gas crews can leave the first mineral line short even at 16+ workers.
+  ;; If a miner can finish before the natural is funded, let the usual
+  ;; worker pass run before creating the expansion reservation.
+  (define train-before-natural-save?
+    (and (memq race '(Terran Protoss))
+         unbreached-early-nat-due?
+         (not under-attack?)
+         (not active-rush-threat?)
+         (< mw optimal-live-mineral-slots)
+         (< workers optimal-live-mineral-plus-gas-slots)
+         (let ([rate (resource-ledger-m-rate-sec ledger)]
+               [cycle (tech-node-slot-duration-sec (lookup-sc2-tech-node (race-worker-sym race)))]
+               [cost (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))])
+           (and (positive? rate)
+                (>= (- cost (resource-ledger-avail-min ledger)) (* rate cycle))))))
   (define expand-before-topoff?
     (and want-expand-now?
+         (not train-before-natural-save?)
          (or catchup-nat-urgent?
              one-base-stabilized-nat-due?
              (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due? depletion-horizon-expand-due?)
@@ -4440,22 +4465,11 @@
             (>= (en-u-we s) 1.0)) ; physics: >= 1 confirmed capital/mass-air unit unlocks urgent Spire
           (> (+ (en-b-we 'spire) (en-b-we 'greater-spire) (en-b-we 'fleet-beacon) (en-b-we 'fusion-core)) 0)
           (>= (en-b-we 'stargate) 2))) ; pro-data: >= 2 enemy Stargates unlocks urgent Spire
-    (define (refund-pruned-we! rq)
-      (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
-      (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
-      (set-resource-ledger-avail-supply! ledger (+ (resource-ledger-avail-supply ledger) (ledger-request-supply-cost rq)))
-      (define pslot-we (ledger-request-producer-slot rq))
-      (when (symbol? pslot-we)
-        (define slots-we (resource-ledger-open-slots ledger))
-        (hash-set! slots-we pslot-we (+ (ht-int slots-we pslot-we 0) (max 1 (ledger-request-count rq))))))
     (define (should-prune-req-we? rq extra-kept)
       (define rid (ledger-request-id rq))
       (define rkind (ledger-request-action-kind rq))
       (or (and terran-reaper-rush-hold-we?
-               (or (memq rid '(starport starport-techlab starport-reactor
-                               viking-fighter viking medivac banshee liberator raven reaper))
-                   (and (eq? rid 'factory-techlab)
-                        (not (eq? (ledger-request-reason rq) 'reaper-cyclone-techlab)))))
+               (reaper-blocked-request? rq))
           (and protoss-reaper-rush-hold-we?
                (or (and (eq? rkind 'expand) (eq? rid 'nexus) (>= t-bases 1))
                    (and (not confirmed-air-we?)
@@ -4482,39 +4496,14 @@
            (if (eq? race 'Protoss)
                (protoss-non-gw-tech-bldg? rid)
                (zerg-extra-tech-bldg? rid))))
-    (define rev-ords-we (reverse (resource-ledger-committed-orders ledger)))
-    (define-values (kept-ords-we extra-after-ords)
-      (for/fold ([acc '()] [ek 0]) ([rq (in-list rev-ords-we)])
-        (cond
-          [(should-prune-req-we? rq ek)
-           (refund-pruned-we! rq)
-           (values acc ek)]
-          [else
-           (values (cons rq acc)
-                   (if (counts-toward-tech-we? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
-    (when (< (length kept-ords-we) (length rev-ords-we))
-      (set-resource-ledger-committed-orders! ledger kept-ords-we))
-    (define cur-resvs-we (resource-ledger-reservations ledger))
-    (define-values (kept-resvs-rev _ek2)
-      (for/fold ([acc '()] [ek extra-after-ords]) ([rv (in-list cur-resvs-we)])
-        (define rq (ledger-reservation-req rv))
-        (cond
-          [(should-prune-req-we? rq ek)
-           (values acc ek)]
-          [else
-           (values (cons rv acc)
-                   (if (counts-toward-tech-we? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
-    (define kept-resvs-we (reverse kept-resvs-rev))
-    (when (< (length kept-resvs-we) (length cur-resvs-we))
-      (define-values (_cm _cg rebuilt-we)
-        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-resvs-we)])
-          (define rq (ledger-reservation-req rv))
-          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-          (values ncm ncg
-                  (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-      (set-resource-ledger-reservations! ledger (reverse rebuilt-we))
-      (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))))
+    (define extra-kept 0)
+    (ledger-prune!
+     ledger
+     (lambda (rq)
+       (define drop? (should-prune-req-we? rq extra-kept))
+       (when (and (not drop?) (counts-toward-tech-we? rq))
+         (set! extra-kept (+ extra-kept (max 1 (ledger-request-count rq)))))
+       drop?)))
 
   (when expand-before-topoff?
     (try-commit-or-reserve-expansion!))
@@ -4524,7 +4513,8 @@
   ;; defer gas-slot worker top-off (`48 -> W*`) to Stage 6 so urgent AA/splash/upgrade
   ;; bays never lose their last 100..150M while TownHalls still train continuously every tick.
   (define pt-early-mineral-priority?
-    (or (< workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (min 3 (max 1 r-bases))))
+    (or train-before-natural-save?
+        (< workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (min 3 (max 1 r-bases))))
         (and (<= r-bases 2)
              protoss-home-gw-b3-ok?
              (or (>= ally-army-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x safety parity & home GW backbone keeps 2-base top-off early
@@ -4538,6 +4528,8 @@
              (>= g-workers WE-GOAL-WORKER-FLOOR)
              (not pt-acute-survival-deficit?))
         (begin
+          (when worker-loss-recovery-active?
+            (attach-worker-policy! pre-plan #f))
           (run-worker-training! ledger input pre-plan #:tier 'T1-core #:preserve-bare-for-oc? #t)
           #t)
         #f))
@@ -4828,22 +4820,14 @@
            (loop-g (cdr rs) #t acc)]
           [else
            (loop-g (cdr rs) dropped? (cons (car rs) acc))])))
-    (define-values (_cmg _cgg rebuilt-g)
-      (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-no-dup-g)])
-        (define rq (ledger-reservation-req rv))
-        (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-        (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-        (values ncm ncg (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
-    (set-resource-ledger-reservations! ledger (reverse rebuilt-g))
-    (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))
+    (rebuild-ledger-reservations! ledger kept-no-dup-g)
     (define gnode-bo3 (or gnode-we (lookup-sc2-tech-node geyser-sym)))
     (define greq-bo3
       (ledger-request geyser-sym 'worker-expand 'T0-survival 'build
                       (sc2-tech-node-min-cost gnode-bo3) 0 0 'worker 0.0 1
                       (or safe-geyser-th-xy free-vent-th-xy) 'geyser-stoichiometry))
     (unless (ledger-try-commit! ledger greq-bo3)
-      (set-resource-ledger-reservations! ledger orig-resvs-bo3)
-      (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))))
+      (rebuild-ledger-reservations! ledger orig-resvs-bo3)))
 
   (when (and (or handoff-active?
                  (and post-pressure-catchup?
@@ -4939,14 +4923,24 @@
      pt-ran-early?
      imm-home-thr
      goals))
-  (hash-set! *we-plan-meta-table*
-             final-plan
-             (vector confirm-scout-due? confirm-scout-priority early-survival-deficit?
-                     hold-unconfirmed-catchup?))
+  ;; Let one idle TownHall replace a missing miner after army purchases.
+  ;; The neural pause still protects a timing push or a threatened line.
+  (define pt-catchup?
+    (and neural-pt-worker-pause?
+         (memq posture '(macro-expand anti-turtle))
+         unbreached-macro-sat? (not under-attack?) (not timing-hold-active?)
+         ;; An unknown enemy can leave the safety floor at zero.
+         (positive? ally-army-sup)
+         (>= ally-army-sup s-safe)
+         (>= active-mining-bases 3) ; pro-data: three-base saturation phase
+         (< mw optimal-live-mineral-slots)
+         (< workers optimal-live-mineral-plus-gas-slots)))
+  (attach-worker-policy! final-plan pt-catchup?)
   final-plan)
 
 ;; Commits batched worker training up to `worker-target` subject to safety, Larva quota, & ledger slack.
 (define (run-worker-training! ledger input plan
+                              #:heavy-order-ready? [heavy-order-ready? (lambda () #f)]
                               #:max-larva-quota [max-larva-quota #f]
                               #:tier [tier 'T2-macro]
                               #:preserve-bare-for-oc? [preserve-bare-for-oc? #f])
@@ -4967,14 +4961,24 @@
   ;; P/T disjoint-TownHall pause during acute in-base survival deficit (< 100M & ally-sup < s-safe)
   ;; OR post-38w neural timing-spike worker inhibition (`goal-activations-workers < 0.25`)
   (define plan-goals (worker-expand-plan-goals plan))
+  (define r-bases-any
+    (case race
+      [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+      [(Protoss) (count-equivalent-structures rdy 'nexus)]
+      [else      (count-equivalent-structures rdy 'command-center)]))
+  (define meta (hash-ref *we-plan-meta-table* plan #f))
+  (define pt-catchup?
+    (and meta (vector-ref meta 4) (eq? tier 'T2-macro)
+         (not home-under-attack?)
+         ;; A new Command Center still needs its morph slot.
+         (zero? (ledger-open-slot-count ledger 'townhall-bare))
+         (zero? committed-this-step)
+         (>= (ledger-open-slot-count ledger 'townhall-any) r-bases-any)))
   (define pt-neural-pause?
-    (and (not (eq? race 'Zerg))
-         (>= workers 38) ; pro-data: >= 38w 2-base saturation backbone met
-         (< (count-equivalent-structures rdy 'command-center) 5) ; pro-data: >= 5-base hyper-macro keeps disjoint TownHalls active
-         (< (macro-step-input-minerals input) 950) ; physics: >= 950M mineral bank keeps disjoint TownHalls active
+    (and (not pt-catchup?)
+         (not (and meta (vector-ref meta 5)))
          (not (eq? posture 'defend-rush))
-         (goal-activations? plan-goals)
-         (< (goal-activations-workers plan-goals) 0.25))) ; governor-param: < 0.25 neural worker inhibition yields minerals to timing push
+         (pt-worker-inhibited? input workers r-bases-any plan-goals)))
   (define pt-acute-pause?
     (and (not (eq? race 'Zerg))
          (or (eq? posture 'defend-worker-rush)
@@ -5105,11 +5109,6 @@
        (if (and max-larva-quota (eq? slot 'larva))
            (min open-cnt max-larva-quota zerg-gas-larva-blend-cap)
            (min open-cnt zerg-gas-larva-blend-cap)))
-     (define r-bases-any
-       (case race
-         [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
-         [(Protoss) (count-equivalent-structures rdy 'nexus)]
-         [else      (count-equivalent-structures rdy 'command-center)]))
      (define idle-combat-slots-w
        (+ (ledger-open-slot-count ledger 'robotics-facility)
           (ledger-open-slot-count ledger 'stargate)
@@ -5144,37 +5143,30 @@
             (>= (+ workers committed-this-step)
                 (if (eq? posture 'anti-turtle) 62 66)) ; pro-data: >= 62w anti-turtle / >= 66w macro fills idle heavy tech queues before extra workers
             (< (resource-ledger-avail-min ledger) 520) ; physics: < 520M preserves 300-400M Thor/BC/Colossus/Carrier + 50M TechLab
-            (> (+ (ledger-open-slot-count ledger 'robotics-facility)
-                  (ledger-open-slot-count ledger 'stargate)
-                  (ledger-open-slot-count ledger 'factory-techlab)
-                  (ledger-open-slot-count ledger 'starport-techlab)
-                  (ledger-open-slot-count ledger 'starport-reactor)
-                  (ledger-open-slot-count ledger 'factory-bare)
-                  (ledger-open-slot-count ledger 'starport-bare))
-               0)))
+            (heavy-order-ready?)))
+     (define (worker-request n)
+       (ledger-request w-sym 'worker-expand tier 'train
+                       (* n (sc2-tech-node-min-cost w-node)) 0
+                       (* n (sc2-tech-node-supply-cost w-node))
+                       slot (tech-node-slot-duration-sec w-node) n #f 'worker-saturation))
      (define batch
        (let ([raw-b (min deficit (max 0 capped-open))])
          (cond
            [(or terran-pre6m-combat-slot-yield? heavy-tech-slot-yield-above-66w?) 0]
-           [saturated-3b-idle-tech-throttle? (min 1 raw-b)]
+           [(or pt-catchup? saturated-3b-idle-tech-throttle?) (min 1 raw-b)]
+           ;; While below the defensive supply floor, split the affordable wave.
+           ;; An inject adds larvae without the minerals or supply to hatch them.
+           ;; The post-combat pass can still use any unspent budget.
+           [(and (eq? slot 'larva) max-larva-quota (positive? raw-b)
+                 (worker-expand-plan-early-survival-deficit? plan) (< ally-sup s-safe)
+                 (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
+            (define affordable (ledger-max-committable-count ledger (worker-request open-cnt)))
+            (min raw-b (inexact->exact (floor (* affordable (worker-expand-plan-zerg-worker-frac plan)))))]
            [else raw-b])))
      (cond
        [(<= batch 0) 0]
        [else
-        (define req
-          (ledger-request w-sym
-                          'worker-expand
-                          tier
-                          'train
-                          (* batch (sc2-tech-node-min-cost w-node))
-                          0
-                          (* batch (sc2-tech-node-supply-cost w-node))
-                          slot
-                          (tech-node-slot-duration-sec w-node)
-                          batch
-                          #f
-                          'worker-saturation))
-        (define committed (ledger-try-commit! ledger req))
+        (define committed (ledger-try-commit! ledger (worker-request batch)))
         (if committed (ledger-request-count committed) 0)])]))
 
 ;; A raid at a mineral line is time critical. Fund the first static detector

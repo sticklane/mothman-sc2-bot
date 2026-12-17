@@ -25,6 +25,7 @@
 (provide
  (struct-out combat-pos-ctx)
  compute-active-mining-spine-anchor
+ STAGE-SPINE-ACTIVE-HARVESTERS
  build-combat-positioning-context
  compute-local-cluster-axis
  compute-front-to-back-advance-pt

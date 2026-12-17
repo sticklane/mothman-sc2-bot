@@ -23,7 +23,12 @@
          "macro-types.rkt"
          "tech-dag.rkt")
 
-(provide (struct-out resource-ledger)
+(provide (except-out (struct-out resource-ledger)
+                     set-resource-ledger-avail-min!
+                     set-resource-ledger-avail-gas!
+                     set-resource-ledger-avail-supply!
+                     set-resource-ledger-committed-orders!
+                     set-resource-ledger-reservations!)
          MACRO-MINERAL-RATE-PER-WORKER-SEC
          MACRO-GAS-RATE-PER-WORKER-SEC
          MACRO-MULE-MINERAL-RATE-SEC
@@ -37,8 +42,13 @@
          ledger-open-slot-count
          slot-has-active-reservation?
          resolve-producer-slot-for-node
+         ledger-ready-except-minerals?
          ledger-can-commit-without-delay?
+         ledger-max-committable-count
          ledger-try-commit!
+         ledger-retain-orders!
+         ledger-prune!
+         rebuild-ledger-reservations!
          ledger-reserve!
          ledger-committed-requests
          ledger-committed-unit-count
@@ -638,6 +648,36 @@
                 (cons (ledger-reservation req cm cg eta (ledger-reservation-locks-slot? r))
                       acc))))))
 
+;; A spare research bay can start a different upgrade, never a second copy.
+;; Read current claims directly so pruning releases them with their escrow.
+(define (research-blocked? ledger req)
+  (and (eq? (ledger-request-action-kind req) 'research)
+       (let ([id (ledger-request-id req)]
+             [input (hash-ref *ledger-step-input-table* ledger #f)])
+         (define (same-upgrade? other)
+           (and (eq? (ledger-request-action-kind other) 'research)
+                (eq? (ledger-request-id other) id)))
+         (or (not (= (ledger-request-count req) 1))
+             (and input
+                  (tech-satisfied? id
+                                   (macro-step-input-ready-bldg-counts input)
+                                   (macro-step-input-total-bldg-counts input)
+                                   (macro-step-input-unit-counts input)
+                                   (macro-step-input-researched-upgrades input)
+                                   (macro-step-input-pending-upgrades input)))
+             (ormap same-upgrade? (resource-ledger-committed-orders ledger))
+             (for/or ([rv (in-list (resource-ledger-reservations ledger))])
+               (same-upgrade? (ledger-reservation-req rv)))))))
+
+;; Production can compete for the next minerals while the bank refills.
+;; Spending still requires the full commitment check, including reservations.
+(define (ledger-ready-except-minerals? ledger id slot gas supply [used-slots 1])
+  (and (not (refusal-active? (resource-ledger-physical-refusals ledger)
+                             id (resource-ledger-frame ledger)))
+       (<= gas (resource-ledger-avail-gas ledger))
+       (or (= supply 0) (<= supply (resource-ledger-avail-supply ledger)))
+       (<= used-slots (ledger-open-slot-count ledger slot))))
+
 ;; Exact Forward Feasibility Slack + Slot Duration Non-Interference check for batch size `k`.
 (define (can-commit-batch-without-delay? ledger req k)
   (define count-orig (max 1 (ledger-request-count req)))
@@ -658,13 +698,9 @@
   (define slots (resource-ledger-open-slots ledger))
   (define tier-b (ledger-request-tier req))
 
-  (and (not (refusal-active? (resource-ledger-physical-refusals ledger)
-                             (ledger-request-id req)
-                             (resource-ledger-frame ledger)))
+  (and (not (research-blocked? ledger req))
        (<= mb avail-m)
-       (<= gb avail-g)
-       (or (= sb 0) (<= sb avail-s))
-       (<= used-slots (ht-int slots slot-b 0))
+       (ledger-ready-except-minerals? ledger (ledger-request-id req) slot-b gb sb used-slots)
        (let ([m-after (exact->inexact (- avail-m mb))]
              [g-after (exact->inexact (- avail-g gb))]
              [locked-per-slot (make-hasheq)])
@@ -989,25 +1025,25 @@
                                     (if (eq? (macro-step-input-enemy-race inp) 'Zerg) 6 4)))))] ; pro-data: >= 6 Hydras in ZvZ / >= 4 non-ZvZ before Lurker Den
                   [else #f]))))))
 
-;; Attempts to commit `req` (trimming multi-unit batch size `count..1` when `action-kind`
-;; is batch-splittable). Deducts resources/supply/slots, updates reservation ETAs, and
-;; returns the committed `ledger-request` (or `#f` if even 1 item cannot commit).
+;; A read-only sizing pass and the actual commit share the same reservation checks.
+(define (ledger-max-committable-count ledger req)
+  (define max-k (max 1 (ledger-request-count req)))
+  (cond
+    [(premature-concurrent-tech-blocked? ledger req) 0]
+    [(and (> max-k 1) (memq (ledger-request-action-kind req) '(train morph-unit)))
+     (let loop ([k max-k])
+       (cond
+         [(<= k 0) 0]
+         [(can-commit-batch-without-delay? ledger req k) k]
+         [else (loop (sub1 k))]))]
+    [(can-commit-batch-without-delay? ledger req max-k) max-k]
+    [else 0]))
+
+;; Commit the largest feasible batch and update reservation ETAs.
 (define (ledger-try-commit! ledger req)
-  (if (premature-concurrent-tech-blocked? ledger req)
-      #f
-      (let* ([max-k (max 1 (ledger-request-count req))]
-             [splittable?
-              (and (> max-k 1)
-                   (memq (ledger-request-action-kind req) '(train morph-unit)))]
-             [chosen-k
-              (if splittable?
-                  (let loop ([k max-k])
-                    (cond
-                      [(<= k 0) 0]
-                      [(can-commit-batch-without-delay? ledger req k) k]
-                      [else (loop (sub1 k))]))
-                  (if (can-commit-batch-without-delay? ledger req max-k) max-k 0))])
-        (cond
+  (define max-k (max 1 (ledger-request-count req)))
+  (define chosen-k (ledger-max-committable-count ledger req))
+  (cond
     [(<= chosen-k 0) #f]
     [else
      (define unit-m (quotient (ledger-request-min-cost req) max-k))
@@ -1042,7 +1078,80 @@
       (cons committed-req (resource-ledger-committed-orders ledger)))
      (when (pair? (resource-ledger-reservations ledger))
        (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
-     committed-req]))))
+     committed-req]))
+
+(define (rebuild-ledger-reservations! ledger kept-rs)
+  (define-values (_cm _cg rebuilt)
+    (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
+      (define rq (ledger-reservation-req rv))
+      (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+      (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+      (values ncm ncg
+              (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
+                    acc))))
+  (set-resource-ledger-reservations! ledger (reverse rebuilt))
+  (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
+
+(define (ledger-prune! ledger drop?)
+  ;; Visit funded orders oldest first, then reservations in funding order.
+  ;; A policy can count retained work without handling refunds itself.
+  (define kept
+    (for/fold ([acc '()]) ([req (in-list (reverse (resource-ledger-committed-orders ledger)))])
+      (if (drop? req) acc (cons req acc))))
+  (ledger-retain-orders! ledger kept)
+  (define rs (resource-ledger-reservations ledger))
+  (define keep-rs (filter (lambda (rv) (not (drop? (ledger-reservation-req rv)))) rs))
+  (when (< (length keep-rs) (length rs))
+    (rebuild-ledger-reservations! ledger keep-rs)))
+
+;; Only allow deletion or proportional batch reduction. A new purchase
+;; must go through ledger-try-commit! even if it would cost less.
+(define (ledger-retain-orders! ledger kept)
+  (define old (resource-ledger-committed-orders ledger))
+  (unless (equal? old kept)
+    (define (reduced? a b)
+      (define n (ledger-request-count a))
+      (define k (ledger-request-count b))
+      (and (< 0 k n)
+           (equal? b (struct-copy ledger-request a
+                                  [count k]
+                                  [min-cost (* k (/ (ledger-request-min-cost a) n))]
+                                  [gas-cost (* k (/ (ledger-request-gas-cost a) n))]
+                                  [supply-cost (* k (/ (ledger-request-supply-cost a) n))]))))
+    (let check ([before old] [after kept])
+      (unless (null? after)
+        (when (null? before)
+          (error 'ledger-retain-orders! "expected an ordered subset of committed requests"))
+        (check (cdr before)
+               (if (or (eq? (car before) (car after)) (reduced? (car before) (car after)))
+                   (cdr after) after))))
+    ;; Sub-pools overlap. Replay both sets using the commit path and apply
+    ;; only the difference, preserving any unrelated physical slot holds.
+    (define initial (build-disjoint-open-slots (hash-ref *ledger-step-input-table* ledger)))
+    (define (remaining orders)
+      (define slots (hash-copy initial))
+      (for ([rq (in-list (reverse orders))])
+        (decrement-coupled-slots! slots (ledger-request-producer-slot rq)
+                                  (* (ledger-request-count rq) (slot-units-per-item rq))))
+      slots)
+    (define before (remaining old))
+    (define after (remaining kept))
+    (define slots (resource-ledger-open-slots ledger))
+    (for ([(slot n) (in-hash after)])
+      (define delta (- n (ht-int before slot 0)))
+      (when (positive? delta)
+        (hash-set! slots slot (+ delta (ht-int slots slot 0)))))
+    (define (refund cost)
+      (- (for/sum ([rq (in-list old)]) (cost rq))
+         (for/sum ([rq (in-list kept)]) (cost rq))))
+    (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (refund ledger-request-min-cost)))
+    (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (refund ledger-request-gas-cost)))
+    (set-resource-ledger-avail-supply! ledger (+ (resource-ledger-avail-supply ledger) (refund ledger-request-supply-cost)))
+    ;; Preserve funding deadlines for unchanged reservations. The refund
+    ;; is slack for a replacement order. Advancing deadlines here would
+    ;; starve that order when a speculative build is pruned every step.
+    ;; A purchase or a change to the reservation list recomputes the ETAs.
+    (set-resource-ledger-committed-orders! ledger kept)))
 
 ;; Places a time-horizon reservation when `req` is fundable within its tier horizon `H_max`.
 ;; Midgame expansions (`action-kind = 'expand`, `controller != 'bo`) require missing minerals
@@ -1050,6 +1159,7 @@
 ;; never imposes a 40-80s hard mineral freeze across combat and infrastructure queues.
 (define (ledger-reserve! ledger req)
   (cond
+    [(research-blocked? ledger req) #f]
     [(premature-concurrent-tech-blocked? ledger req) #f]
     [else
      (ledger-reserve-core! ledger req)]))

@@ -127,6 +127,46 @@
   (test-suite
    "Wave 41 Lane 4 Viper PBomb/Abduct/BCloud, Detector Tether, Nuke Scan/Keep-Out & 200/200 Staging"
 
+   (test-case "Vipers leave a covered firing arc while waiting to bomb the same flock again"
+     (define vip (mk-unit 'viper 75.0 88.0 #:energy 150.0))
+     (define front (mk-unit 'viking-fighter 82.5 88.0))
+     (define wing (mk-unit 'viking-fighter 82.5 89.0))
+     (define flock (list front wing))
+     (define rear (list (mk-unit 'banshee 85.0 92.5) (mk-unit 'banshee 85.0 93.5)))
+     (define claims (make-spell-claims))
+     (define (plan frame targets [casters (list vip)] [reservations claims])
+       (define fp (build-frame-perception frame casters '() targets '() #:race 'Zerg))
+       (plan-zerg-spellcaster-micro casters targets #:claims reservations
+                                    #:perception fp #:current-frame frame
+                                    #:home-x 135.0 #:home-y 34.0))
+     (define (check-peel d)
+       (check-equal? (spell-directive-ability d) 'move)
+       (check-true (< (spell-directive-target-x d) 75.0)
+                   "The reserve Viper must not fly through Vikings to reach the rear Banshees"))
+     (define first-wave
+       (plan 48 (append flock rear) (list vip (mk-unit 'viper 75.0 88.0 #:energy 150.0))))
+     (check-equal? (map spell-directive-ability first-wave) '(parasitic-bomb move))
+     (check-peel (second first-wave))
+     ;; The observed buff remains after the point reservation expires.
+     (define bombed (list (hash-set front 'buffs '(132)) wing))
+     (check-peel (first (plan 124 (append bombed rear))))
+     ;; Once clear, a new approach to the Banshees would cross the arc again.
+     (define waiting (list (mk-unit 'viper 71.5 88.0 #:energy 150.0)))
+     (define beyond (list (mk-unit 'banshee 83.0 92.5) (mk-unit 'banshee 83.0 93.5)))
+     (check-equal? (spell-directive-target-x (first (plan 125 (append bombed beyond) waiting))) 71.5)
+     (check-true (> (spell-directive-target-x (first (plan 126 (append flock beyond) waiting))) 71.5))
+     (check-equal? (spell-directive-ability (first (plan 128 flock))) 'parasitic-bomb)
+     ;; An independent target already in range does not require a dive.
+     (define flank (list (mk-unit 'viking-fighter 75.0 81.0)
+                         (mk-unit 'viking-fighter 75.0 80.0)))
+     (check-equal? (spell-directive-ability (first (plan 132 (append bombed flank))))
+                   'parasitic-bomb)
+     ;; Ground-only fliers cannot threaten the waiting caster.
+     (define harmless (list (hash-set (mk-unit 'banshee 82.5 88.0) 'buffs '(132))))
+     (check-true (> (spell-directive-target-x
+                     (first (plan 140 (append harmless rear) (list vip) (make-spell-claims))))
+                    75.0)))
+
    ;; --------------------------------------------------------------------------
    ;; 1. W41-P0-4: Viper >= 125e Skips AA-Screened Medivacs/WarpPrisms & Casts
    ;;              Abduct / Solo BlindingCloud on Sieged Tank

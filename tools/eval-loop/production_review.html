@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mothman production review</title>
+<style>
+body{margin:3% auto;width:min(1160px,94%);font:16px/1.55 system-ui;color:#e1edf3;background:#101820}
+a,summary,.WIN{color:#74e5c6}.LOSS{color:#ffac8f}h1{line-height:1.15}b{color:white}
+small{color:#adbed0}article,details{background:#192835;padding:.8em;margin:.45em 0;border-radius:.45em}
+summary{cursor:pointer}input,select{max-width:100%;padding:.55em;font:inherit;color:inherit;background:#243448;border:1px solid #567}
+section{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}td,th{padding:.55em;border-bottom:1px solid #354354}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:.6em;flex-wrap:wrap}p{max-width:85ch}
+</style>
+<body><small>MOTHMAN / PRODUCTION REVIEW</small><main></main>
+<script>
+const data=/*DATA*/;
+const main=document.querySelector('main')
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const time=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')
+const counts=c=>Object.entries(c).sort((a,b)=>b[1]-a[1]).map(([k,v])=>esc(k)+' × '+v).join(', ')||'0'
+const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></section>'
+const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
+if(data.games){
+ const {games,coverage:c,errors,gaps}=data
+ const losses=new Map(games.map(g=>[g.id,g.verified_losses]))
+ const checked=[...losses.values()].reduce((total,n)=>total+n,0)
+ const periods=games.reduce((total,g)=>total+g.roles.economy,0)
+ const pending=c.pending.concat(errors)
+ const queued=pending.filter(r=>r.status==='queued').length
+ const playing=pending.filter(r=>r.status==='in_progress').length
+ const problems=gaps.concat(games.filter(g=>g.command_error).map(g=>({...g,status:'Command error '+g.command_error})))
+ main.innerHTML='<h1>Production games</h1><p>'+new Set(games.map(g=>g.id)).size+' matches reviewed · '+games.length+' of '+c.expected.length+' expected perspectives · '+esc(c.updated_at.slice(0,16).replace('T',' '))+' UTC</p><p class="LOSS" id="stale" hidden>This review is over 15 minutes old. Reload to check for a newer report.</p>'+
+ (problems.length?'<article class="LOSS">Incomplete reviews'+table(['Match','Bot','Issue'],problems.map(r=>[esc(r.id),esc(r.name),esc(r.status)]))+'</article>':'')+
+ '<p>'+periods+' economy intervals across all perspectives · '+checked+' combat losses verified and assigned to encounters across both players, counted once per match.</p>'+
+ '<p>Since '+esc(c.since)+'. Each bot in a mirror match has its own review. Results cover the time window and may include multiple uploads.</p>'+
+ '<details><summary>Bot entries outside the review · '+queued+' queued · '+playing+' in progress · '+(pending.length-queued-playing)+' unavailable or failed</summary>'+table(['Match','Bot','Status','Reason'],pending.map(r=>[esc(r.id),esc(r.name),esc(r.status?.replaceAll('_',' ')||'analysis error'),esc(r.error||r.reason||'')]))+'</details>'+
+ '<nav><input type="search" aria-label="Filter games" placeholder="Bot, match, killer, opening">'+['version','matchup','outcome'].map(k=>'<select aria-label="'+k+'"><option value="">All '+k+'s</option>'+[...new Set(games.map(g=>g[k]))].sort().map(v=>'<option>'+esc(v)+'</option>').join('')+'</select>').join('')+'<label><input type="checkbox" id="shared"> Shared Move before worker losses</label>'+
+ '<label><input type="checkbox" id="halls"> Town hall lost without nearby worker deaths</label>'+
+ '<label><input type="checkbox" id="uncredited"> Town hall lost by either side without enemy credit</label>'+
+ '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
+ '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
+ '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
+ '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
+ '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
+ '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><details id="compare"><summary>Compare recurring situations</summary>'+
+ '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
+ '<input id="situation" type="search" aria-label="Find situations" placeholder="Role, site or unit"><div id="groups"></div></details>'+
+ '<details><summary>Army value before worker losses</summary><p>First defense per site type in each filtered perspective where at least five of our workers died locally, including deaths on the first game loop of contact. The contact label uses only evidence available on that loop. Tracker kill credit identifies the finishing unit type. Matches include alternate unit modes. Unknown killers stay unassigned.</p><p>Columns show our total army value minus theirs at the start of that interval and earlier intervals. Open a value to inspect the economy and fights then. Missing samples are excluded.</p><div id="defenses"></div></details><div id="results"></div>'
+ function defenseTrends(rows){
+  function breakdown(change){
+   if(!change)return '<br>Two-minute history unavailable'
+   const pair=k=>change.map(s=>s[k]).join(' / ')
+   const share=k=>change.map(s=>s[k]+' of '+s.samples).join(' / ')
+   return '<br>Army investment '+pair('investment')+' · Including queue change '+pair('committed')+' · Army losses '+pair('lost')+
+    '<br>Economy '+pair('economy')+' · Technology '+pair('technology')+' · Worker change '+pair('workers')+
+    '<br>Mean income per minute '+pair('income')+' · Mean minerals '+pair('minerals')+' · Mean gas '+pair('gas')+' · Bank change '+pair('bank_change')+
+    '<br>Army in production at cutoff '+pair('training')+' · Samples without army production '+share('empty')+' · Supply capped below 200 '+share('capped')
+  }
+  const sites=new Map()
+  for(const g of rows){
+   const defenses=Object.entries(g.defenses).sort((a,b)=>a[1].tick-b[1].tick)
+   if(!defenses.length)continue
+   for(const [site,d] of [['First across all bases',defenses[0][1]],...defenses]){
+    if(!sites.has(site))sites.set(site,[])
+    sites.get(site).push({g,d})
+   }
+  }
+  const offsets=[120,60,30,0]
+  document.querySelector('#defenses').innerHTML=[...sites].map(([site,entries])=>{
+   const trend=offsets.map(t=>{
+    const samples=entries.map(e=>e.d.gaps[t]).filter(Number.isFinite)
+    return (t?t+'s earlier':'Interval start')+' · behind in '+samples.filter(x=>x<0).length+' of '+samples.length
+   })
+   const samples=entries.map(e=>e.d.change).filter(Boolean)
+   const behind=samples.filter(([a,b])=>a.investment<b.investment).length
+   const losses=samples.filter(([a,b])=>a.lost>b.lost).length
+   const lower=samples.filter(([a,b])=>a.committed<b.committed)
+   const lowerIncome=lower.filter(([a,b])=>a.income<b.income).length
+   const credited=entries.reduce((n,{d})=>n+d.credited,0)
+   const initial=entries.reduce((n,{d})=>n+d.initial,0)
+   const lost=entries.reduce((n,{d})=>n+d.lost,0)
+   return '<details><summary>'+esc(site)+' · '+entries.length+' perspectives</summary><p>'+trend.join('<br>')+'</p>'+
+    '<p>Worker deaths at first contact · '+initial+'<br>Later worker deaths · '+lost+'<br>Later deaths credited to the initial contact type · '+credited+'</p>'+
+    '<p>Prior two minutes · Lower army investment in '+behind+' of '+samples.length+' · Higher army losses in '+losses+' of '+samples.length+'. These groups can overlap.</p>'+
+    '<p>Including queue changes, '+lower.length+' of '+samples.length+' committed less to army. Of those, '+lowerIncome+' had lower mean income.</p>'+
+    '<p>Pairs show ours / theirs. Army investment is the change in current army score plus losses. Commitments include changes in production. Economy and technology include queues and losses. Scores combine minerals and gas. Means use tracker samples during the two minutes before interval start. A supply cap or empty production sample does not establish a missed order.</p>'+
+    entries.map(({g,d})=>'<p>'+esc(g.name)+' · '+esc(g.id)+' · '+esc(g.outcome)+' · <a href="'+esc(g.key)+'.html#c'+d.start+'-'+d.index+'">'+time(d.tick/22.4)+' contact · '+esc(d.threat)+'</a><br>'+
+     'Worker deaths · '+d.total+' total<br>At first contact · '+d.initial+' ('+counts(d.initial_killers)+')<br>Later · '+d.lost+' ('+counts(d.killers)+')<br>'+
+     offsets.map(t=>(t?t+'s earlier':'Interval start')+' '+(Number.isFinite(d.gaps[t])?'<a href="'+esc(g.key)+'.html#t'+(d.start-t)+'">'+d.gaps[t]+'</a>':'?')).join(' · ')+breakdown(d.change)+'</p>').join('')+'</details>'
+  }).join('')||'<p>No qualifying defenses</p>'
+ }
+ const compare=document.querySelector('#compare')
+ const search=document.querySelector('#situation')
+ function compareSituations(rows){
+  if(!compare.open)return
+  const groups=new Map()
+  const terms=search.value.toLowerCase().split(/\s+/)
+  for(const g of rows)for(const s of g.situations){
+   const label=[s.role,s.site,s.threat].join(' · ')
+   if(!terms.every(t=>label.toLowerCase().includes(t)))continue
+   if(!groups.has(label))groups.set(label,[])
+   groups.get(label).push({g,visits:s.visits})
+  }
+  const sorted=[...groups].sort(([a,x],[b,y])=>y.length-x.length||a.localeCompare(b))
+  document.querySelector('#groups').innerHTML=sorted.map(([label,entries])=>{
+   const outcomes=counts(entries.reduce((c,{g})=>{c[g.outcome]=(c[g.outcome]||0)+1;return c},Object.create(null)))
+   const total=entries.reduce((n,e)=>n+e.visits.length,0)
+   return '<details><summary>'+esc(label)+' · '+total+' situations in '+entries.length+' perspectives · '+outcomes+'</summary>'+
+    entries.map(({g,visits})=>'<p>'+esc(g.name)+' · '+esc(g.id)+' · '+esc(g.outcome)+' · '+
+     visits.map(([start,i,tick])=>'<a href="'+esc(g.key)+'.html#c'+start+'-'+i+'">'+time(tick/22.4)+'</a>').join(' ')+'</p>').join('')+'</details>'
+  }).join('')||'<p>No matching situations</p>'
+ }
+ function update(){
+  const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
+  const rows=games.filter(g=>(!document.querySelector('#shared').checked||g.shared_moves>0)
+   &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
+   &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
+   &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))
+   &&(!document.querySelector('#obstacles').checked||g.obstacle_attacks>0)
+   &&(!document.querySelector('#redirects').checked||g.shared_redirects>0)
+   &&(!document.querySelector('#air').checked||g.air_focus>0)
+   &&(!document.querySelector('#mining').checked||g.low_income>0)
+   &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
+   &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
+  compareSituations(rows)
+  defenseTrends(rows)
+  document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
+  const link=(g,n,anchor)=>n?'<a href="'+esc(g.key)+'.html#'+anchor+'">'+n+'</a>':n??'?'
+  function bases(g){
+   const [ours,theirs]=g.uncredited_halls
+   return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
+    (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
+  }
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost / killed','Top worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air')]))
+ }
+ function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
+ checkAge()
+ setInterval(checkAge,60000)
+ compare.ontoggle=update
+ search.oninput=update
+ document.querySelector('nav').oninput=update
+ update()
+}else{
+ const g=data.summary
+ function encounter(c){
+  const events=[c.context,c.outcome].flatMap(part=>
+   (part.losses||[]).flatMap((losses,i)=>losses.map(([tick,unit,x,y,killer])=>
+    [tick,i?'Enemy':'Ours',esc(unit),x+', '+y,esc(killer||'Unknown')])))
+  events.sort((a,b)=>a[0]-b[0])
+  const casualties=events.length?table(['Time','Loop','When','Side lost','Unit','Location','Killer'],
+   events.map(([tick,...values])=>[time(tick/22.4),tick,tick===c.tick?'At contact':'Later',...values])):''
+  const details='<pre>'+esc(JSON.stringify({context:c.context,outcome:c.outcome},null,2))+'</pre>'
+  return events.length?casualties+'<details><summary>Contact evidence and outcomes</summary>'+details+'</details>':details
+ }
+ const state=s=>s?[s[1],s[2],s[3]+' / '+s[4],s[5]+' / '+s[6]]:['?','?','?','?']
+ main.innerHTML='<p><a href="index.html">All production games</a> · <a href="https://aiarena.net/matches/'+Number(g.id)+'/">Match '+esc(g.id)+'</a></p><h1>'+esc(g.name)+' vs '+esc(g.enemy)+'</h1>'+
+ '<p>'+esc(g.map)+' · '+esc(g.matchup)+' · '+esc(g.outcome)+' · '+time(g.sec)+' · '+esc(g.opening)+'</p><article>Worker losses by killer<br>'+counts(g.killers)+'<br>Recorded situations<br>'+counts(g.roles)+'</article>'+
+ '<p>Tracker data includes units outside our vision. Statistics use the latest sample at or before each boundary. Each interval lists our side first. Contact outcomes follow the encounter and can cross interval boundaries. Use interval totals for casualty counts.</p>'+
+ '<p>Jump to the largest 30-second changes in army value difference and the first five worker deaths within ten seconds on each side.</p>'+
+ g.points.map(pt=>'<a href="#t'+Math.min(Math.floor(pt.time/30)*30,data.periods.at(-1).start)+'">'+time(pt.time)+' '+esc(pt.kind)+'</a> '+(pt.sources?counts(pt.sources):pt.change)+'<br>').join('')+
+ (data.hall_losses.length?'<details id="bases"><summary>Town halls lost or destroyed · '+data.hall_losses.length+'</summary>'+
+ '<p>Completed town halls with no enemy credit count toward the owner’s bases lost. They are excluded from combat losses and the opponent’s destruction count. The tracker does not establish the cause.</p>'+
+ '<p>Gaps show our workers and army value minus theirs 30 seconds before each loss. Nearby structures include completed defenses and Pylons at that time, by construction site. They may have moved or lost power. Main and expansion refer to original build sites.</p>'+
+ '<p>Worker deaths count the owner’s casualties within 18 tiles of the loss during the 30 seconds before it and the 30 seconds starting on that loop. Windows can overlap and stop at game end. Open the time to see the preceding interval.</p>'+
+ table(['Time','Owner','Town hall','Location','Killer','Worker / army gap','Nearby structures','Workers lost before / after'],data.hall_losses.map(h=>[
+  '<a href="#t'+Math.max(0,Math.floor((h.tick-672)/672)*30)+'">'+time(h.tick/22.4)+'</a>',h.ours?'Ours':'Enemy',esc(h.unit)+' · '+esc(h.phase),h.at.join(', '),hallCredit(h.killer),h.gap?h.gap.join(' / '):'?',h.nearby?counts(h.nearby):'?',h.workers.join(' / ')]))+'</details>':'')+
+ (g.low_income?'<details id="mining"><summary>Sustained low income per worker · '+g.low_income+'</summary><p>Each sample over at least 30 seconds shows 24 or more workers and less than 32 minerals plus gas per worker per minute. Check threats, transfers and depleted resources in playback. The tracker does not report idle orders.</p>'+
+ '<p>Town halls include depleted and lifted bases. Completions show when additional halls finished during the interval.</p>'+
+ table(['Start','End','Samples','Workers at start / end','Mean income per worker / min','Town halls ready / building at start','Completions','Workers lost','Bases lost'],data.low_income.map(r=>[
+  '<a href="#t'+Math.floor(r.start/30)*30+'">'+time(r.start)+'</a>',time(r.end),r.samples,r.workers.join(' / '),r.rate,r.ready+' / '+r.pending,r.completed.map(time).join(', ')||'None',r.lost,r.bases]))+'</details>':'')+
+ (g.air_focus?'<details id="air"><summary>Air-only attackers targeting ground units · '+g.air_focus+'</summary><p>Each row is one direct Attack with a complete selection on that loop. Includes Corruptors, Phoenixes and fighter-mode Vikings against known ground forms. Excludes Colossi. Temporary lifts and command execution cannot be confirmed.</p>'+
+ table(['Time','Game loop','Target','Target tag','Units selected','Air-only unit tags'],data.air_focus.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.selected,Object.entries(a.shooters).map(([name,tags])=>esc(name)+' '+tags.join(', ')).join('<br>')]))+'</details>':'')+
+ (g.obstacle_attacks?'<details id="obstacles"><summary>Baneling orders against neutral obstacles · '+g.obstacle_attacks+'</summary><p>Each row counts one Attack. The same Baneling may appear more than once. Check the timeline for deaths.</p>'+
+ table(['Time','Game loop','Obstacle','Target tag','Baneling tags'],data.obstacle_attacks.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.banelings.join(', ')]))+'</details>':'')+
+ (g.bunker_retries?'<details id="bunkers"><summary>SCVs lost after repeated Bunker requests · '+g.bunker_retries+'</summary><p>At least two SCVs received orders at the same site. Each was killed by the enemy within 45 seconds with no Bunker start there between its last request and death. Each SCV counts once. The orders alone cannot establish why it died.</p>'+
+ table(['Site','SCV tag','Order','Game loop','Death','Game loop'],data.bunker_retries.flatMap(s=>s.attempts.map(a=>[s.x+', '+s.y,a.tag,time(a.tick/22.4),a.tick,time(a.death/22.4),a.death])))+'</details>':'')+
+ (g.command_error?'<p class="LOSS">Could not read orders. '+esc(g.command_error)+'</p>':data.worker_orders.length?
+ '<details id="orders"><summary>Orders before worker losses · '+data.worker_orders.length+' bursts · '+g.shared_redirects+' with shared destination changes</summary><p>Each burst includes at least five deaths in ten seconds. Orders show complete selections recorded on the same game loop in the ten seconds before each selected worker died. Destination changes compare successive recorded point Moves for the same worker tags. Other commands can occur between them. A worker can appear in several orders. The replay does not establish execution or visibility.</p>'+
+ data.worker_orders.map(b=>'<h3>'+time(b.tick/22.4)+' to '+time(b.end/22.4)+' · '+b.workers+' workers lost</h3>'+
+ (b.redirects.length?table(['Earlier loop','Earlier target','Later loop','Later target','Workers in both','Worker tags'],b.redirects.map(d=>[d.from_tick,esc(d.from_target),d.tick,esc(d.target),d.tags.length,d.tags.join(', ')])):'')+
+ (b.orders.length?table(['Time','Game loop','Ability','Target','Units selected','Later casualties','Town halls alive'],b.orders.map(o=>[time(o.tick/22.4),o.tick,esc(o.ability),esc(o.target),o.selected,o.victims,o.halls])):'No complete selection matched.')).join('')+'</details>':'')+
+ data.periods.map(p=>{
+  const losses=p.losses.map(c=>Object.values(c).reduce((a,b)=>a+b,0))
+  return '<details id="t'+p.start+'"><summary>'+time(p.start)+' to '+time(p.end)+' · '+p.contacts.length+' situations · Losses '+losses.join(' / ')+' · Workers lost to '+counts(p.workers[0])+'</summary>'+
+  table(['Side','Workers','Army value','Minerals / gas','Supply'],['before','after'].flatMap(k=>p[k].map((s,i)=>[(i?'Enemy ':'Ours ')+k,...state(s)])))+
+  (p.production?table(['Side','Army incl. queue change','Economy','Technology','Bank change','Mean income / min','Mean minerals / gas','No army training','Capped below 200'],p.production.map((s,i)=>[i?'Enemy':'Ours',s.committed,s.economy,s.technology,s.bank_change,s.income,s.minerals+' / '+s.gas,s.empty+' of '+s.samples,s.capped+' of '+s.samples])):'<p>Production comparison unavailable for this interval.</p>')+
+  table(['Side','Combat losses','Construction starts','Upgrades','Base losses'],['Ours','Enemy'].map((n,i)=>[n,counts(p.losses[i]),esc(p.starts[i].join(', ')),esc(p.upgrades[i].join(', ')),p.bases[i].map(([t,u,k,x,y])=>time(t)+' '+esc(u)+' at '+x+','+y+' · '+hallCredit(k)).join('<br>')]))+
+  p.contacts.map((c,i)=>'<details id="c'+p.start+'-'+i+'"><summary>'+time(c.tick/22.4)+' · '+esc(c.context.role)+' · '+esc(c.context.site)+' · '+esc(c.context.threat)+(c.x==null?'':' at '+c.x+','+c.y)+'</summary>'+encounter(c)+'</details>').join('')+'</details>'
+ }).join('')+'<p><a href="'+location.pathname.split('/').pop().replace(/[^0-9-].*$/,'')+'.json">Complete tracker analysis including shade raids</a></p>'
+ function jump(){
+  const item=document.getElementById(location.hash.slice(1))
+  if(item){const parent=item.parentElement.closest('details');if(parent)parent.open=true;item.open=true;item.scrollIntoView?.()}
+ }
+ window.onhashchange=jump
+ jump()
+}
+</script></body></html>

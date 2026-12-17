@@ -1,12 +1,45 @@
 #lang racket/base
 
 (require "../../builds/schema.rkt"
+         (only-in "../perception/frame-perception.rkt" frame-perception-ally-ground-grid
+                  fp-grid-query-radius fp-entry-tag)
          (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates solve-hidden-proxy-site
                   sc2-ground-bfs-dist-at gateway-proxy-site
                   solve-spine-creep-spot solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
 (provide proxy-spine-site prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
+         redirect-failed-proxy! resume-builder-pool
          cancel-unplaced-proxies! (struct-out proxy-move))
+
+;; Only wire-confirmed dispatches contribute to builder deaths. A build
+;; with no staging crew can still issue a forward construction order.
+;; It has no replacement budget, so losing that worker ends the attempt.
+;; Dedicated proxies retain their early replacement and foundation rules.
+(define (redirect-failed-proxy! state kind seconds
+                                #:home-safe? safe? #:placed? placed?
+                                #:active? active?)
+  (define dead (hash-ref state 'proxy-builder-deaths 0))
+  (when (and (positive? dead)
+             (or (eq? kind 'none)
+                 (and (not (memq kind '(close-cannon nydus-main)))
+                      (not placed?) safe?
+                      (or (>= dead 2) ; pro-data: replacement builder lost
+                          (and (>= seconds 105.0) ; pro-data: existing 1:45 proxy recovery deadline
+                               (not active?))))))
+    (hash-set! state 'proxy-in-base-redirect? #t))
+  (hash-ref state 'proxy-in-base-redirect? #f))
+
+;; Resuming a halted forward Bunker is also a builder dispatch. After the
+;; approach fails, leave repairs to SCVs already with the forward force.
+(define (resume-builder-pool redirected? sym x y home-distance fp workers by-id)
+  (if (and redirected? (eq? sym 'bunker)
+           (> home-distance 32.0)) ; physics: beyond the home construction perimeter
+      (for/list ([e (in-list (fp-grid-query-radius (frame-perception-ally-ground-grid fp)
+                                                   x y 18.0 ; physics: local Bunker repair radius
+                                                   #:include-bldgs? #f))]
+                 #:when (hash-has-key? by-id (fp-entry-tag e)))
+        (hash-ref by-id (fp-entry-tag e)))
+      workers))
 
 ;; Distance alone cannot distinguish an expansion from a proxy. Preserve
 ;; expansion orders and workers already constructing a real foundation.

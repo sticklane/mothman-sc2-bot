@@ -1789,6 +1789,35 @@
                         (hash-ref (hash-ref zc-audit 'metrics) 'avg_combat_batch_tags)))
     (check-true (hash-ref (hash-ref zc-audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
 
+  (test-case "A busy Gateway and three early Barracks trigger a powered main Battery without map grids"
+    (define (unit id sym x y [ability 0])
+      (hash 'id id 'type sym 'x x 'y y 'hp 100 'max-hp 100 'build-progress 1.0
+            'order-count (if (zero? ability) 0 1) 'order-ability-id ability 'order-progress 0.9))
+    (define buildings
+      (list (unit 1 'nexus 32.5 32.5 1006) (unit 2 'nexus 56.5 32.5 1006)
+            (unit 3 'pylon 36.0 32.0) (unit 4 'pylon 56.0 38.0)
+            (unit 5 'cybernetics-core 38.5 35.5 1568) (unit 6 'gateway 39.5 30.5 922)
+            (unit 7 'assimilator 28.5 28.5) (unit 8 'assimilator 36.5 28.5)))
+    (define obs
+      (hash 'frame (SC2-SECONDS->FRAMES 164) 'race 'Protoss 'enemy-race 'Terran
+            'minerals 160 'gas 101 'supply-used 28 'supply-cap 46
+            'base-x 32.5 'base-y 32.5 'natural-x 56.5 'natural-y 32.5 'enemy-x 128.5 'enemy-y 128.5
+            'ally-buildings buildings
+            'ally-units (for/list ([i (in-range 24)])
+                          (unit (+ 100 i) 'probe (+ 31.0 (modulo i 4)) (+ 34.0 (quotient i 4))))
+            'mineral-patches (for/list ([i (in-range 8)])
+                               (hash-set (unit (+ 200 i) 'mineral-field (+ 29.0 i) 39.5) 'mineral-contents 1000))
+            'enemy-buildings (cons (unit 300 'barracks-reactor 125.0 124.0)
+                                   (for/list ([i (in-range 3)])
+                                     (unit (+ 310 i) 'barracks (+ 122.5 (* 4 i)) 124.5)))))
+    (define result (step-live-bot-runtime! (make-live-bot-runtime #:race 'Protoss) obs))
+    (define commands (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+    (define battery (findf (lambda (cmd) (= (fairplay-unit-cmd-ability-id cmd) 895)) commands))
+    (check-not-false battery)
+    (check-true (placement:pylon-powers-point? (fairplay-unit-cmd-target-x battery)
+                                               (fairplay-unit-cmd-target-y battery)
+                                               buildings 6.45)))
+
   (test-case "Wave N.1 Pass 2: remote-build & same-region wait-ht isolation + multi-base auto build spillover"
     (check-equal? OVERDUE-BUILD-WAIT-LOOPS 32)
     ;; 1. Simultaneous on-screen Main ChronoBoost ('base-macro) + on-screen Main Pylon ('base-build)
@@ -2313,6 +2342,45 @@
     (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-fog) 'v2-failed-builder-cd-ht) first-builder)
                  "An advancing SCV must not be recalled at 20 seconds")
     (check-true build-cc-emitted? "Expected BUILD_COMMANDCENTER (318) once fog at pad transitions to visible")
+
+    ;; An accepted build can remain queued at home without a foundation.
+    (define (check-stalled-order changed?)
+      (define rt (make-live-bot-runtime #:race 'Terran))
+      (define builder #f)
+      (define walker #f)
+      (define recalled #f)
+      (for ([f (in-sequences (in-range 5600 5704 4) (in-range 6040 6372 4))])
+        (set-box! fog-vis-box (if (< f 6084) 0 2))
+        (define units
+          (for/list ([w (in-list scvs-22)])
+            (cond
+              [(equal? builder (hash-ref w 'id))
+               (hash-set* w 'order-ability-id 318
+                          'order-target-x (if changed? 92.5 59.5) 'order-target-y 48.5)]
+              [(equal? walker (hash-ref w 'id))
+               (hash-set* w 'x (cond [(< f 6040) 45.0] [(< f 6084) 49.0] [else 54.0])
+                          'y (if (< f 6084) 42.0 46.0) 'order-ability-id 16)]
+              [else w])))
+        (define result (fog-step rt f units))
+        (for ([cmd (in-list (fairplay-step-result-wire-unit-commands
+                             (hash-ref result 'fairplay-step-result)))])
+          (define ids (fairplay-unit-cmd-unit-tags cmd))
+          (case (fairplay-unit-cmd-ability-id cmd)
+            [(318) (unless builder (set! builder (car ids)))]
+            [(16) (when (< (abs (- (fairplay-unit-cmd-target-x cmd) 59.5)) 6.0)
+                    (set! walker (car ids)))
+                  (when (and (memv builder ids)
+                             (< (fairplay-dist2d (fairplay-unit-cmd-target-x cmd)
+                                                 (fairplay-unit-cmd-target-y cmd)
+                                                 32.5 32.5)
+                                3.0))
+                    (set! recalled f))])))
+      (check-not-false builder)
+      (if changed?
+          (check-false recalled "A new expansion order must keep its builder")
+          (check-not-false recalled "The old order must be interrupted even inside the main")))
+    (check-stalled-order #f)
+    (check-stalled-order #t)
 
     ;; A stationary worker at the same local site must rotate to another
     ;; pad. Repeating the same destination can tie up the entire economy.

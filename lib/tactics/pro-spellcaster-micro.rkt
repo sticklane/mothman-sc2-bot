@@ -4331,6 +4331,23 @@
                           (lambda ([e : Any]) : Boolean
                             (and (pbomb-unbombed-clump-unit? e)
                                  (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))))]
+                         [bombed-aa-at
+                          (lambda ([px : Float] [py : Float])
+                            (best-unit-target
+                             px py 16.0 enemy-units ; physics: Tempest AA range plus collision radii
+                             (lambda ([e : Any])
+                               (and (enemy-air-capital-or-ranged? e)
+                                    (or (uh-has-buff? e 'parasitic-bomb)
+                                        (spell-point-claimed? claims 'parasitic-bomb-zone
+                                                              (uh-x e) (uh-y e) 3.5 current-frame))
+                                    (sc2-unit-can-attack-air? (uh-type e))))
+                             (lambda ([e : Any])
+                               (define sym (uh-type e))
+                               (define stats (cached-unit-combat-stats sym))
+                               (- (+ (safe-fl (hash-ref stats 'air-range (lambda () 0.0)) 0.0)
+                                     (unit-collision-radius sym)
+                                     (unit-collision-radius 'viper))
+                                  (dist2 px py (uh-x e) (uh-y e))))))]
                          [pbomb-score-fn
                           (lambda ([e : Any]) : Float
                             (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
@@ -4360,6 +4377,15 @@
                                    (spell-claim-point?! claims 'parasitic-bomb-zone (uh-x tgt) (uh-y tgt) 3.5 current-frame 64)
                                    (spell-directive tag 'viper 'parasitic-bomb 'unit (uh-tag tgt)
                                                     (uh-x tgt) (uh-y tgt) 'viper-parasitic-bomb)))))
+                     ;; A claimed flock can still shoot. Keep reserve Vipers
+                     ;; outside its firing arc instead of chasing a second
+                     ;; cluster behind it. An in-range cast above still wins.
+                     (let-values ([(exposed? threat depth) (bombed-aa-at ux uy)])
+                       (and exposed?
+                            (let-values ([(ax ay)
+                                          (safe-retreat-point ux uy (list threat) home-x home-y
+                                                              (+ depth (unit-collision-radius 'viper)))])
+                              (spell-directive tag 'viper 'move 'kite 0 ax ay 'viper-wait-for-bomb))))
                      ;; 2b. Eliminate [8.51t .. 15.5t] deadzone at >=125e: either Abduct an in-range (<=9.0t)
                      ;;     capital ship/Colossus/Tank immediately OR approach toward 8.3t Parasitic Bomb range!
                      (and (>= en 125.0)
@@ -4406,7 +4432,11 @@
                                             [step (min d (max 0.6 (- d 8.2)))] ; physics: close inside 8.3t Parasitic Bomb range
                                             [ax (clamp-coord (+ ux (* step (/ dx d))))]
                                             [ay (clamp-coord (+ uy (* step (/ dy d))))])
-                                       (spell-directive tag 'viper 'move 'move 0 ax ay 'viper-approach-parasitic-bomb))))))
+                                       ;; Once clear, do not step back into the same firing arc.
+                                       (define-values (blocked? _enemy _depth) (bombed-aa-at ax ay))
+                                       (if blocked?
+                                           (spell-directive tag 'viper 'move 'kite 0 ux uy 'viper-wait-for-bomb)
+                                           (spell-directive tag 'viper 'move 'move 0 ax ay 'viper-approach-parasitic-bomb)))))))
                      ;; 3. Abduct into friendly combat units (`energy >= 75`, approach up to 14.5t vs entrenched
                      ;;    Siege Tanks/PFs when allies sit within 14.5t..22.0t excursion, even when `en >= 100`!).
                      ;;    Blinding Cloud (`<= 14.5t` siege clumps) and Parasitic Bomb (`<= 13.0t` air clumps)
