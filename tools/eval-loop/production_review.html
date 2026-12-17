@@ -41,7 +41,8 @@ if(data.games){
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="uploaded"> Updated entries only, started after this bot’s latest upload</label>'+
- '<label><input type="checkbox" id="reversals"> Rapid group Move reversals</label>'+
+ '<label><input type="checkbox" id="reversals"> Rapid returns to an earlier Move target</label>'+
+ '<label><input type="checkbox" id="opposed"> Both changes exceed 90° from a sampled position</label>'+
  '<label><input type="checkbox" id="trains"> Grouped Barracks or Larva train commands</label>'+
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
  '<label><input type="checkbox" id="morphs"> Brood Lord morphs against capital ships</label>'+
@@ -142,6 +143,7 @@ if(data.games){
    &&(!document.querySelector('#recent')?.checked||Date.parse(g.time)>rollout)
    &&(!document.querySelector('#uploaded').checked||(g.version!=='v1'&&Date.parse(g.time)>=Date.parse(c.bots[g.name]?.uploaded_at)))
    &&(!document.querySelector('#reversals').checked||g.reversals>0)
+   &&(!document.querySelector('#opposed').checked||g.opposed>0)
    &&(!document.querySelector('#trains').checked||g.grouped_trains>0)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
@@ -165,7 +167,7 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Move reversals','Grouped / observed trains','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Workers without Gather'],rows.map(g=>[
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Repeated targets','Grouped / observed trains','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Workers without Gather'],rows.map(g=>[
    '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.reversals,'reversals'),link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
@@ -228,9 +230,14 @@ if(data.games){
  table(['Time','Game loop','Target','Target tag','Units selected','Air-only unit tags'],data.air_focus.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.selected,Object.entries(a.shooters).map(([name,tags])=>esc(name)+' '+tags.join(', ')).join('<br>')]))+'</details>':'')+
  (g.obstacle_attacks?'<details id="obstacles"><summary>Baneling orders against neutral obstacles · '+g.obstacle_attacks+'</summary><p>Each row counts one Attack. The same Baneling may appear more than once. Check the timeline for deaths.</p>'+
  table(['Time','Game loop','Obstacle','Target tag','Baneling tags'],data.obstacle_attacks.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.banelings.join(', ')]))+'</details>':'')+
- (g.reversals?'<details id="reversals"><summary>Rapid group Move reversals · '+g.reversals+'</summary><p>At least four of the same nonworker units received three recorded Move destinations within two seconds. Each change was at least 12 tiles and the third target was within two tiles of the first. Windows may overlap. Orders do not establish actual movement or why a unit died.</p>'+
- table(['Time','Loops','Destinations','Units','Enemy kills within 10s','Unit tags'],data.reversals.map(r=>[
+ (data.shades?.length?'<details id="shades"><summary>Adept shade raids · '+data.shades.length+'</summary>'+
+ table(['Time','Base','Location','Shades','Ended nearby','Unresolved','Workers killed','Adepts lost','Window'],data.shades.map(w=>[
+ time(w.start/22.4),esc(w.base),w.at.join(', '),w.shades,w.ended_near,w.unresolved,w.worker_kills,w.adept_losses,(w.window/22.4).toFixed(1)+'s']))+'</details>':'')+
+ (g.reversals?'<details id="reversals"><summary>Rapid returns to an earlier Move target · '+g.reversals+'</summary><p>At least four of the same nonworker units received three recorded Move destinations within two seconds. Each change was at least 12 tiles and the third target was within two tiles of the first. Windows may overlap. Angles compare the three targets from one group center sampled in the three seconds up to the last order. We require at least half the group and at least three units. Short and long clicks can point the same way. The terrain may force a different route.</p>'+
+ table(['Time','Loops','Destinations','Sample center and loop','Changes in bearing','Units','Lost to enemy within 10s','Unit tags'],data.reversals.map(r=>[
  time(r.orders[0][0]/22.4),r.orders.map(o=>o[0]).join(' / '),r.orders.map(o=>o[1].map(n=>n.toFixed(1)).join(', ')).join(' → '),
+ r.sample?r.sample.center.join(', ')+' at '+r.sample.tick+' ('+r.sample.count+' units)':'Unknown',
+ r.sample?r.sample.angles.join('° / ')+'°':'Unknown',
  Object.entries(r.units).map(([u,n])=>n+' '+esc(u)).join(', '),r.lost.length+' / '+r.tags.length,r.tags.join(', ')]))+'</details>':'')+
  (g.train_commands?'<details id="trains"><summary>Grouped training commands · '+g.grouped_trains+' of '+g.train_commands+' observed Barracks or Larva commands</summary>'+
  '<p>Only full selections recorded on the command loop count. We check ownership and producer type one loop earlier. Each row below is one command. Selected tags do not establish how many units were funded or completed.</p>'+
@@ -250,7 +257,7 @@ if(data.games){
   (p.production?table(['Side','Army incl. queue change','Economy','Technology','Bank change','Mean income / min','Mean minerals / gas','No army training','Capped below 200'],p.production.map((s,i)=>[i?'Enemy':'Ours',s.committed,s.economy,s.technology,s.bank_change,s.income,s.minerals+' / '+s.gas,s.empty+' of '+s.samples,s.capped+' of '+s.samples])):'<p>Production comparison unavailable for this interval.</p>')+
   table(['Side','Losses to opponent','Friendly fire losses','Construction starts','Upgrades','Base losses'],['Ours','Enemy'].map((n,i)=>[n,counts(p.losses[i]),counts(p.friendly[i]),esc(p.starts[i].join(', ')),esc(p.upgrades[i].join(', ')),p.bases[i].map(([t,u,k,x,y])=>time(t)+' '+esc(u)+' at '+x+','+y+' · '+hallCredit(k)).join('<br>')]))+
   p.contacts.map((c,i)=>'<details id="c'+p.start+'-'+i+'"><summary>'+time(c.tick/22.4)+' · '+esc(c.context.role)+' · '+esc(c.context.site)+' · '+esc(c.context.threat)+(c.x==null?'':' at '+c.x+','+c.y)+'</summary>'+encounter(c)+'</details>').join('')+'</details>'
- }).join('')+'<p><a href="'+location.pathname.split('/').pop().replace(/[^0-9-].*$/,'')+'.json">Complete tracker analysis including shade raids</a></p>'
+ }).join('')
  function jump(){
   const item=document.getElementById(location.hash.slice(1))
   if(item){const parent=item.parentElement.closest('details');if(parent)parent.open=true;item.open=true;item.scrollIntoView?.()}

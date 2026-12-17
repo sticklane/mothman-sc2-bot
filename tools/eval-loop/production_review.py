@@ -624,7 +624,7 @@ def review_match(job):
                     for t, ours, unit, *_ in row["deaths"]
                     if ours and unit in WORKERS
                 ]
-                evidence = review_orders(path, side, expected_ticks)
+                evidence = review_orders(path, side, expected_ticks, game["positions"])
             except Exception as exc:  # noqa: BLE001 - keep tracker review and retry the decoder
                 data["summary"]["command_error"] = type(exc).__name__
             else:
@@ -640,6 +640,7 @@ def review_match(job):
                 )
                 data["summary"].update(
                     reversals=len(evidence.reversals),
+                    opposed=sum(r.get("sample", {}).get("opposed", False) for r in evidence.reversals),
                     train_commands=len(evidence.trains),
                     grouped_trains=sum(len(t["tags"]) > 1 for t in evidence.trains),
                     shared_redirects=sum(

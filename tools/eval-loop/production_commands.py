@@ -96,6 +96,7 @@ class Tracker:
     side: int
     history: dict = field(default_factory=lambda: defaultdict(list))
     bunkers: list = field(default_factory=list)
+    indices: dict = field(default_factory=dict)
     enemy_kills: dict = field(default_factory=dict)
     deaths: list = field(default_factory=list)
     illusions: set = field(default_factory=set)
@@ -125,6 +126,8 @@ def read_tracker(events, side, unit_tag):
         if "m_unitTagIndex" not in event:
             continue
         tag = unit_tag(event["m_unitTagIndex"], event["m_unitTagRecycle"])
+        if kind in ("SUnitBornEvent", "SUnitInitEvent"):
+            facts.indices[tag] = event["m_unitTagIndex"]
         if kind == "SUnitBornEvent" and hallucinated(event):
             facts.illusions.add(tag)
         owner, unit = units.get(tag, (None, None))
@@ -565,7 +568,47 @@ def verify_worker_deaths(facts, expected_ticks):
         raise WorkerEvidenceMismatch("Worker death loops disagree")
 
 
-def review_orders(path, side, expected_ticks):
+def attach_directions(rows, facts, positions):
+    """Compare orders from one sampled origin. Never infer a unit trajectory."""
+    if not rows:
+        return
+    samples = defaultdict(list)
+    for tick, side, _, x, y, index in positions:
+        if side == facts.side:
+            samples[index].append((tick, x, y))
+    for row in rows:
+        orders = row["orders"]
+        end = orders[-1][0]
+        groups = defaultdict(dict)
+        for tag in row["tags"]:
+            points = samples.get(facts.indices.get(tag), ())
+            start = max(facts.history[tag][0][0], end - round(3 * FPS))
+            i = bisect_right(points, (end, math.inf))
+            while i and points[i - 1][0] >= start:
+                i -= 1
+                tick, x, y = points[i]
+                if facts.unit_at(tag, tick)[0] == facts.side:
+                    groups[tick][tag] = (x, y)
+        if not groups:
+            continue
+        tick = max(groups, key=lambda t: (len(groups[t]), t))
+        seen = groups[tick]
+        if len(seen) < 3 or len(seen) * 2 < len(row["tags"]):
+            continue
+        x, y = (sum(axis) / len(seen) for axis in zip(*seen.values()))
+        vectors = [(a - x, b - y) for _, (a, b) in orders]
+        # A target within the tracker cell has no reliable bearing.
+        if min(math.hypot(*v) for v in vectors) < 1:
+            continue
+        angles = [
+            math.degrees(math.atan2(abs(a * d - b * c), a * c + b * d))
+            for (a, b), (c, d) in zip(vectors, vectors[1:])
+        ]
+        row["sample"] = dict(tick=tick, count=len(seen), center=[round(x, 1), round(y, 1)],
+                             angles=[round(a, 1) for a in angles], opposed=min(angles) > 90)
+
+
+def review_orders(path, side, expected_ticks, positions=()):
     arena_libs = str(Path.home() / "sc2-local-arena/pylibs")
     if arena_libs not in sys.path:
         sys.path.append(arena_libs)
@@ -580,4 +623,6 @@ def review_orders(path, side, expected_ticks):
         game = archive.read_file("replay.game.events")
         if not game:
             raise ReplayCueError("Missing command stream")
-        return collect(protocol.decode_replay_game_events(game), user, facts)
+        evidence = collect(protocol.decode_replay_game_events(game), user, facts)
+        attach_directions(evidence.reversals, facts, positions)
+        return evidence
