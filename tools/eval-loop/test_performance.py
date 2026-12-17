@@ -96,6 +96,26 @@ class EstimateTest(unittest.TestCase):
             self.assertNotIn("private", json.dumps(result))
             self.assertTrue((root / "performance.html").is_file())
             self.assertIn("1W / 0D / 1L · -1 net Elo", ladder(root))
+            self.assertNotIn("Review all production games", ladder(root))
+            reviews = folder / "situations"
+            reviews.mkdir()
+            (reviews / "index.html").touch()
+            (reviews / "1-2.html").touch()
+            (reviews / "2-1.html").touch()
+            (reviews / "index.json").write_text(json.dumps({"games": [
+                {"id": 1, "name": bot, "key": "1-2"},
+                {"id": 2, "name": "Mothman-X", "key": "2-1"},
+                {"id": 2, "name": bot, "key": "2-2"},
+                {"id": 2, "name": bot, "key": "../coverage"},
+            ]}))
+            performance.publish(root)
+            result = json.loads((root / "performance.json").read_text())
+            self.assertIn(f'href="{result["review"]}"', ladder(root))
+            self.assertTrue((root / result["review"]).samefile(reviews / "index.html"))
+            before_row, after_row = result["recent"]["games"]
+            self.assertNotIn("review", before_row)
+            self.assertTrue((root / after_row["review"]).samefile(reviews / "1-2.html"))
+            self.assertNotIn('href="performance.json"', (root / "performance.html").read_text())
             report["updated_at"] = "2026-12-17T14:00:00Z"
             (folder / "coverage.json").write_text(json.dumps(report))
             self.assertNotIn("net Elo", ladder(root))

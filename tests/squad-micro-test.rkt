@@ -141,6 +141,7 @@
 
 (define (bio-orders allies threats cd #:enemy [prepare values] #:state [state 'commit]
                     #:budget [budget 3] #:race [race 'Terran]
+                    #:sid [sid 'main-army] #:verdict [v #f] #:anchor [ax #f]
                     #:workers [workers '()] #:bases [bases '()])
   (define frame 3400)
   (define army
@@ -151,22 +152,26 @@
     (for/list ([p threats] [i (in-naturals 301)])
       (prepare (mk-unit i (car p) (cadr p) (caddr p)))))
   (define reg (make-squad-registry))
-  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
-  (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+  (define sq (hash-ref (squad-registry-squads reg) sid))
   (set-squad-record-state! sq state)
   (set-squad-record-state-entered-frame! sq (- frame 40))
   (set-squad-record-objective-x! sq 88.0)
   (set-squad-record-objective-y! sq 88.0)
+  (when v (set-squad-record-verdict! sq v))
+  (when ax
+    (set-squad-record-anchor-x! sq ax)
+    (set-squad-record-anchor-y! sq 88.0))
   (define (avg get) (exact->inexact (/ (apply + (map get allies)) (length allies))))
   (define x (avg cadr))
   (define y (avg caddr))
   (define fp (build-frame-perception frame (append army workers) bases foes '() #:race race))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
-   (list (squad-view 'main-army state tags #f x y (exact->inexact (length tags)) #f))
+   (list (squad-view sid state tags #f x y (exact->inexact (length tags)) v))
    (make-default-fairplay-tactical-budget
     #:frame frame #:cam-x x #:cam-y y #:camera-fixated? #t
-    #:focused-squad-id 'main-army #:max-onscreen-batches budget)
+    #:focused-squad-id sid #:max-onscreen-batches budget)
    (make-order-ledger)))
 
 (define w63-squad-micro-suite
@@ -240,6 +245,34 @@
      (check-equal? (orders #:enemy 'stalker) (orders #:enemy 'stalker #:workers '()))
      (check-equal? (orders #:x 77.0 #:workers (list (mk-unit 500 'drone 78.0 88.0)))
                    '(batch-move)))
+
+   (test-case "A defensive muster keeps melee out of a losing surround"
+     (define lings (make-list 12 '(zergling 76 88)))
+     (define (orders x #:state [state 'stage] #:units [army lings]
+                     #:cd [cd 0.0] #:budget [cap 3] #:anchor [anchor 69.0])
+       (bio-orders army (list (list 'marine x 88) (list 'marauder (+ x 1) 89)) cd
+                   #:race 'Zerg #:sid 'home-defense #:state state #:budget cap #:anchor anchor
+                   #:verdict (if (eq? state 'commit)
+                                 (sim-verdict 0.0 0.0 1.5 0.8 0.1 9.5 #f 'commit 0)
+                                 (sim-verdict 0.0 0.0 0.33 0.0 0.4 9.5 #f 'retreat 0))))
+     (define (pullback? b)
+       (and (eq? (tactical-command-batch-kind b) 'batch-move)
+            (< (tactical-command-batch-target-x b) 76.0)))
+     (define mixed (append (take lings 8) (make-list 4 '(hydralisk 76 88))))
+     (for ([bs (list (orders 80) (orders 83) (orders 80 #:budget 1)
+                     (orders 80 #:units mixed #:cd 12.0)
+                     (orders 80 #:units mixed #:budget 1)
+                     (orders 80 #:anchor 60.5))])
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags bs) <) (range 1 13))
+       (check-true (andmap pullback? bs) (format "~a" bs)))
+     (define fire (orders 80 #:units mixed))
+     (check-equal? (sort (tactical-command-batch-unit-tags (findf pullback? fire)) <) (range 1 9))
+     (check-equal? (sort (tactical-command-batch-unit-tags
+                          (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-hold)) fire)) <)
+                   (range 9 13))
+     (define attack (orders 80 #:state 'commit))
+     (check-true (for/or ([b attack])
+                   (and (tactical-command-batch-target-x b) (> (tactical-command-batch-target-x b) 76.0)))))
 
    (test-case "Detected wards on the approach get ranged fire before a melee wrap"
      (define lings (make-list 8 '(zergling 76 88)))

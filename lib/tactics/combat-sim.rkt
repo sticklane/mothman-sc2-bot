@@ -3003,6 +3003,7 @@
 
 (define (evaluate-perception-engagement fp squad-tags locus-x locus-y
                                         #:radius [radius SIM-ENGAGE-HORIZON-TILES]
+                                        #:recent-contacts [recent-contacts '()]
                                         #:ally-upgrades [ally-upgrades '()]
                                         #:enemy-upgrades [enemy-upgrades '()]
                                         #:chokes [chokes '()]
@@ -3089,7 +3090,7 @@
              (hash-ref CREEP-TUMOR-SYMS (fp-entry-sym ae) #f))))
      (define fp-sup-used (exact-round (to-fl (frame-perception-supply-used fp) 0.0)))
      (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
-                                enemy-units
+                                (append recent-contacts enemy-units)
                                 #:revealed-tags (frame-perception-revealed-tags fp)
                                 #:ally-buildings ally-sdef
                                 #:enemy-buildings enemy-bldgs

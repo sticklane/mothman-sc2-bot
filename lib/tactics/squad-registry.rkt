@@ -4166,6 +4166,24 @@
                                (home-breach-cluster-enemies primary-breach-cluster))
                        (car real-home-combat-enemies))])
            (cons (rec-x he (car home-xy)) (rec-y he (cdr home-xy))))))
+  ;; Use the same observed backup for raid sizing, muster and combat.
+  ;; Without a visible breach, the memory alone cannot summon defenders.
+  (define hidden-contacts (owm-recent-hidden-contacts owm frame))
+  (define (contacts-near x y)
+    (for/list ([u (in-list hidden-contacts)]
+               #:when (and (not (fp-enemy-unit-by-tag fp (hash-ref u 'id)))
+                           (fl<= (dist2d x y (rec-x u -999.0) (rec-y u -999.0))
+                                 SIM-ENGAGE-HORIZON-TILES)))
+      u))
+  (define (contact-value contacts)
+    (for/fold ([v 0.0]) ([u (in-list contacts)])
+      (fl+ v (sim-unit-profile-value (lookup-sim-unit-profile (rec-sym u))))))
+  (define breach-support
+    (if siege-locus-xy (contacts-near (car siege-locus-xy) (cdr siege-locus-xy)) '()))
+  (define support-value (contact-value breach-support))
+  (define support-supply
+    (for/fold ([s 0.0]) ([u (in-list breach-support)])
+      (fl+ s (to-fl (sc2-unit-on-field-supply (rec-sym u)) 0.0))))
   (define sup-used-pre (frame-perception-supply-used fp))
   (define pre-reinf-sup
     (for/fold ([rs 0.0]) ([ee (in-list eligible-entries)])
@@ -4185,7 +4203,7 @@
   (define-values (local-enemy-siege-sup local-heavy-anchor-cnt close-ground-count)
     (if (not (pair? siege-locus-xy))
         (values 0.0 0 0)
-        (for/fold ([es 0.0] [hc 0] [ground 0])
+        (for/fold ([es support-supply] [hc 0] [ground 0])
                   ([se (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                       (car siege-locus-xy) (cdr siege-locus-xy) 34.0))]) ; physics: 34.0t outer siege horizon
           (define esym (fp-entry-sym se))
@@ -4239,6 +4257,11 @@
   (define combined-breach-val
     (for/fold ([sv 0.0]) ([cl (in-list breach-clusters)])
       (fl+ sv (home-breach-cluster-threat-val cl))))
+  (define supported-breach-val (fl+ combined-breach-val support-value))
+  (define strongest-breach-val
+    (if primary-breach-cluster
+        (flmax largest-breach-val (fl+ (home-breach-cluster-threat-val primary-breach-cluster) support-value))
+        largest-breach-val))
   (define combined-breach-fly-val
     (for/fold ([fv 0.0]) ([cl (in-list breach-clusters)])
       (fl+ fv (home-breach-cluster-air-threat-val cl))))
@@ -4293,7 +4316,7 @@
         0.0
         (if (null? real-home-combat-enemies)
             (exact->inexact (length home-enemies))
-            (for/fold ([es 0.0]) ([he (in-list real-home-combat-enemies)])
+            (for/fold ([es support-supply]) ([he (in-list real-home-combat-enemies)])
               (define esym (rec-sym he))
               (define uh (rec-hash he))
               (define base-s
@@ -4319,9 +4342,9 @@
         (and home-breach?
              (pair? breach-clusters)
              (not threatens-last-2-ths?)
-             (fl<= largest-breach-val (fl* 0.45 (flmax 1.0 non-raid-def-val))) ; governor-param: <=0.45x total mobile combat value bounded raid
+             (fl<= strongest-breach-val (fl* 0.45 (flmax 1.0 non-raid-def-val))) ; governor-param: <=0.45x total mobile combat value bounded raid
              (or (fl<= eff-pre-main-val 0.0)
-                 (fl<= combined-breach-val (fl* 0.45 (flmax 1.0 eff-pre-main-val))))))) ; governor-param: <=0.45x main-army bounded multi-prong raid
+                 (fl<= supported-breach-val (fl* 0.45 (flmax 1.0 eff-pre-main-val))))))) ; governor-param: <=0.45x main-army bounded multi-prong raid
   ;; A raid assignment can predate a push by just one observation. Count
   ;; nearby fighters in the defense before evaluating how much help to send.
   ;; Keep the same eligibility rule when choosing a new raiding group below.
@@ -4358,7 +4381,7 @@
   (define local-enemy-siege-val-pre
     (if (not (pair? siege-locus-xy))
         0.0
-        (for/fold ([ev 0.0])
+        (for/fold ([ev support-value])
                   ([se (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                       (car siege-locus-xy) (cdr siege-locus-xy) 28.0))]) ; physics: 28.0t siege threat value radius
           (if (and (not (fp-entry-bldg? se)) (fp-entry-combat? se) (not (entry-is-hallucination? se)))
@@ -4410,7 +4433,7 @@
        (if (null? pooled-allies)
            0.0
            (sim-verdict-trade-ratio
-            (simulate-squad-engagement pooled-allies siege-e-units
+            (simulate-squad-engagement pooled-allies (append breach-support siege-e-units)
                                        #:revealed-tags (frame-perception-revealed-tags fp)
                                        #:ally-buildings (frame-perception-ally-static-def fp)
                                        #:enemy-buildings siege-e-bldgs
@@ -6008,21 +6031,7 @@
          (let* ([main-dcp (filter (lambda (ee) (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
                                   (entries-for 'main-army))]
                 [msup-dcp (for/fold ([ms 0.0]) ([ee (in-list main-dcp)]) (fl+ ms (flmax 0.5 (fp-entry-sup ee))))]
-                [enemy-home-poke-sup
-                 (if (null? real-home-combat-enemies)
-                     (exact->inexact (length home-enemies))
-                     (for/fold ([es 0.0]) ([he (in-list real-home-combat-enemies)])
-                       (define esym (rec-sym he))
-                       (define uh (rec-hash he))
-                       (define base-s
-                         (if (fp-entry? he)
-                             (flmax 0.5 (fp-entry-sup he))
-                             (flmax 0.5 (to-fl (sc2-supply-cost esym 1) 1.0)))) ; physics: >=0.5 min unit supply
-                       (define cargo-s
-                         (if (memq esym '(medivac warp-prism warp-prism-phasing overlord-transport))
-                             (to-fl (and (hash? uh) (hash-ref uh 'cargo-space-taken 0)) 0.0) ; physics: loaded drop supply
-                             0.0))
-                       (fl+ es (fl+ base-s cargo-s))))]
+                [enemy-home-poke-sup enemy-home-poke-sup-pre]
                 [unbreached-th-cnt-dcp
                  (for/sum ([th (in-list grounded-ally-ths-pre)])
                    (define tx0 (rec-x th (car home-xy)))
@@ -6104,8 +6113,8 @@
           (and (pair? main-pre0)
                (pair? breach-clusters)
                (not threatens-last-2-ths?)
-               (fl<= largest-breach-val (fl* 0.45 (flmax 1.0 tot-mobile-val-pre0))) ; governor-param: <=0.45x total mobile combat value bounded breach
-               (fl<= combined-breach-val (fl* 0.45 (flmax 1.0 eff-main-val-pre0))) ; governor-param: <=0.45x main-army combined breach
+               (fl<= strongest-breach-val (fl* 0.45 (flmax 1.0 tot-mobile-val-pre0))) ; governor-param: <=0.45x total mobile combat value bounded breach
+               (fl<= supported-breach-val (fl* 0.45 (flmax 1.0 eff-main-val-pre0))) ; governor-param: <=0.45x main-army combined breach
                (fl> main-dist-to-breach 22.0) ; physics: >22.0t main-army distance from breached base
                (fl> (min-dist-to-own-bases mcx-pre0 mcy-pre0) 22.0)))) ; physics: >22.0t forward outside all owned bases (never idle at Natural)
     (set! proportional-home-peel-active? proportional-home-peel?)
@@ -9859,7 +9868,13 @@
                        0.0))
                  (define v0 (fl+ base (fl* 50.0 cargo))) ; physics: value per loaded cargo slot
                  (values (fl+ vv v0) (if (fp-entry-air? ee) (fl+ av v0) av) next)))))
-       (define vis-val (flmax vis-enemy-combat-val local-vis-enemy-val))
+       ;; Observed fighters who just crossed the sight boundary count
+       ;; toward the local forecast, never toward target selection.
+       (define recent-contacts (contacts-near eval-x eval-y))
+       (define recent-val (contact-value recent-contacts))
+       (define local-contact-val (fl+ local-vis-enemy-val recent-val))
+       ;; Subtract these tags from the unseen reserve before extrapolating it.
+       (define vis-val (fl+ recent-val (flmax vis-enemy-combat-val local-vis-enemy-val)))
        (define vis-air-share
          (if (fl> local-vis-enemy-val 0.0)
              (clamp-fl (fl/ local-vis-air-val local-vis-enemy-val) 0.0 1.0)
@@ -10317,7 +10332,7 @@
        (define sim-memo-by-sid
          (hash-ref! *squad-sim-verdict-memo-ht* reg (lambda () (make-hasheq))))
        (define sim-memo-sig
-         (vector tags caster-key
+         (vector tags caster-key recent-contacts
                  (frame-perception-prismatic-alignment-tags fp)
                  (frame-perception-revealed-tags fp)
                  (inexact->exact (round (* 2.0 cx))) ; physics: 0.5t squad centroid resolution
@@ -10359,6 +10374,7 @@
                        (vector-ref sim-cache-hit 4)
                        (vector-ref sim-cache-hit 5)))
              (let* ([pv0 (evaluate-perception-engagement fp tags eval-x eval-y
+                                                         #:recent-contacts recent-contacts
                                                          #:ally-upgrades ally-upgrades
                                                          #:enemy-upgrades enemy-upgs
                                                          #:chokes chokes
@@ -10384,6 +10400,7 @@
                     [aps? (and raw-power-spike? sp-ok?)]
                     [v0 (if (and aps? (not pre-timing-commit?))
                             (evaluate-perception-engagement fp tags eval-x eval-y
+                                                            #:recent-contacts recent-contacts
                                                             #:ally-upgrades ally-upgrades
                                                             #:enemy-upgrades enemy-upgs
                                                             #:chokes chokes
@@ -10763,9 +10780,9 @@
                     (dist2d cx cy (fp-entry-x near-e) (fp-entry-y near-e))
                     (dist2d cx cy eval-x eval-y))))
        (define def-local-val-parity
-         (if (fl> local-vis-enemy-val 0.0)
-             (fl/ (flmax 1.0 raw-squad-val) local-vis-enemy-val)
-             9.9)) ; physics: 9.9 sentinel when 0 visible enemy value
+         (if (fl> local-contact-val 0.0)
+             (fl/ (flmax 1.0 raw-squad-val) local-contact-val)
+             9.9)) ; physics: 9.9 sentinel when 0 local enemy value
        (define dist-to-stage-anchor
          (dist2d cx cy (car stage-anchor) (cdr stage-anchor)))
        (define pure-weaponless-caster-squad?
@@ -10779,7 +10796,7 @@
                     (and (eq? s 'high-templar)
                          (fl< (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0) 75.0)))))) ; physics: <75e spent HT lacks Psi Storm
        ;; W59-P0-1C: Pooled 28.0t allied combat value parity suppresses 'main-army OWN_TERR_RETREAT oscillation
-       ;; when nearby home-defense / reinforce-staging allies already achieve >=0.85x vs visible local enemies.
+       ;; when nearby home-defense / reinforce-staging allies already achieve >=0.85x vs local contacts.
        (define (ally-combat-val-within-28t px py)
          (for/fold ([av 0.0])
                    ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) px py 28.0))]) ; physics: 28.0t pooled allied combat support radius
@@ -10799,7 +10816,7 @@
               (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym)))]
              [else av])))
        (define pooled-ally-val-28t
-         (if (and (eq? sid 'main-army) own-terr? (fl> local-vis-enemy-val 0.0))
+         (if (and (eq? sid 'main-army) own-terr? (fl> local-contact-val 0.0))
              (flmax raw-squad-val
                     (ally-combat-val-within-28t eval-x eval-y)
                     (if (fl<= (dist2d cx cy eval-x eval-y) 28.0) ; physics: <=28.0t combat locus includes nearby squad allies
@@ -10807,9 +10824,9 @@
                         0.0))
              raw-squad-val))
        (define pooled-28t-val-parity
-         (if (fl> local-vis-enemy-val 0.0)
-             (fl/ (flmax 1.0 pooled-ally-val-28t) local-vis-enemy-val)
-             9.9)) ; physics: 9.9 sentinel when 0 visible enemy value
+         (if (fl> local-contact-val 0.0)
+             (fl/ (flmax 1.0 pooled-ally-val-28t) local-contact-val)
+             9.9)) ; physics: 9.9 sentinel when 0 local enemy value
        ;; W72-P0-3.1A: Outer-Expansion Abandon & Regroup on friendly outer bases (grounded-th-cnt >= 3,
        ;; >26.0t from Main/Natural core, local parity < 0.72, 4s loss ratio > 1.55x, >= 40% surviving army).
        (define outer-base-negative-slope-breakoff?
@@ -12030,6 +12047,22 @@
               (fl< sim-trade-ratio COHORT-RETREAT-SIEGE-TRADE-MAX)
               (or (not fortified-redirect-xy)
                   (fl<= entrenched-min-dist entrenched-req-clear)))) ; physics: already inside fire ring retreats cleanly first
+       ;; Nominal parity can hide a wipe when the army must close through
+       ;; concentrated fire. A forecast for a minority screen cannot
+       ;; overrule the arrival of the rest of the army.
+       (define projected-defense-wipe?
+         (and (eq? sid 'home-defense)
+              (> grounded-th-cnt 1)
+              (not core-main-th-breached-10t?)
+              (not last-stand-breach?)
+              (not defend-outnumbered-disengage?)
+              (fl> (fl* 2.0 local-vanguard-sup) sup) ; physics: most squad supply at the engagement
+              (eq? raw-rec 'retreat)
+              (fl>= raw-squad-val EARLY-WIPE-MIN-START-VAL)
+              (fl< sim-trade-ratio EARLY-WIPE-MAX-EXCHANGE)
+              (fl<= (sim-verdict-surviving-value-frac verdict0) 0.0)
+              (fl> (sim-verdict-retreat-net-delta verdict0)
+                   (sim-verdict-commit-net-delta verdict0))))
        (define cohort-parity-collapse?
          (and (not global-army-dom-base?)
               (not fortified-redirect-xy)
@@ -12037,9 +12070,10 @@
               (fl>= local-vis-enemy-val 300.0) ; physics: >=300v real enemy combat force
               (or active-combat-contact?
                   (fl<= vanguard-enemy-dist 18.0)) ; physics: <=18.0t active combat collapse horizon
-              (fl< def-local-val-parity COHORT-RETREAT-PARITY-COLLAPSE)
-              (or (fl< def-local-val-parity 0.48) ; governor-param: <0.48x raw collapse overrides sim optimism
-                  (fl< sim-trade-ratio 0.78)))) ; governor-param: <0.78x losing trade confirms parity collapse
+              (or projected-defense-wipe?
+                  (and (fl< def-local-val-parity COHORT-RETREAT-PARITY-COLLAPSE)
+                       (or (fl< def-local-val-parity 0.48) ; governor-param: <0.48x raw collapse overrides sim optimism
+                           (fl< sim-trade-ratio 0.78)))))) ; governor-param: <0.78x losing trade confirms parity collapse
        (define any-negative-slope-breakoff?
          (or offbase-negative-slope-breakoff? outer-base-negative-slope-breakoff?))
        (define cohort-retreat-latched?
@@ -12055,7 +12089,8 @@
                       (fl> vanguard-enemy-dist (flmax 20.0 (fl+ prev-clear-r 4.0))) ; physics: >20t & >fire-ring+4t safely escaped at muster
                       (not def-under-lethal-fire?))]
                 [pooled-recovered?
-                 (and (not cohort-losing-siege-charge?)
+                 (and (not projected-defense-wipe?)
+                      (not cohort-losing-siege-charge?)
                       (not any-negative-slope-breakoff?)
                       (or (and home-breach? (pair? siege-locus-xy)
                                (>= frame prev-min-until)
@@ -12102,7 +12137,7 @@
                 (fp-ally-army-val fp)
                 pooled-def-val-pre))
        (define threat-denom-for-regroup
-         (flmax local-vis-enemy-val
+         (flmax local-contact-val
                 local-enemy-siege-val-pre
                 (if (fl< global-believed-parity 0.82) ; pro-data: <0.82x global believed parity informs post-retreat hold
                     (fl/ pooled-standing-ally-val (flmax 0.10 global-believed-parity)) ; physics: 0.10 min ratio guard

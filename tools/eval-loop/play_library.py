@@ -307,9 +307,14 @@ def publish(out=OUTPUT):
         friendly_fire.publish(out)
     except Exception:
         logging.getLogger(__name__).exception("Friendly fire report failed")
-    save(out / "index.html", Path(__file__).with_name("play_review.html").read_text())
+    publish_browser(out, errors)
     publish_roaches(out, roach_games)
     print(stats, flush=True)
+
+
+def publish_browser(out, errors):
+    template = Path(__file__).with_name("play_review.html").read_text()
+    save(out / "index.html", template.replace("/*ERRORS*/[]", encode(errors)))
 
 
 def refresh_dashboard():

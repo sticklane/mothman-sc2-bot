@@ -23,6 +23,25 @@ from situations import (
 
 
 class SituationTests(unittest.TestCase):
+    def test_review_pages_explain_issues_and_label_data_downloads(self):
+        from play_library import publish_browser
+        from report import render
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            publish_browser(folder, [["bad</script>.SC2Replay", "missing tracker"]])
+            browser = (folder / "index.html").read_text()
+            self.assertIn("missing tracker", browser)
+            self.assertNotIn("bad</script>", browser)
+            self.assertNotIn('href="coverage.json"', browser)
+            self.assertNotIn('href="practice.json"', browser)
+            self.assertIn('href="#practice">suggested drills', browser)
+            render(dict(runs=[], valid=0, expected=0, gained=0, lost=0,
+                        missing_or_invalid=[], faults=[], reviews=[], drills=[],
+                        library=[]), folder)
+            report = (folder / "index.html").read_text()
+            self.assertIn('<a download href="report.json">Download', report)
+
     def parse_events(self, events):
         from types import SimpleNamespace
 

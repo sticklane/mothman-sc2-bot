@@ -396,7 +396,7 @@ def render(data, out):
         for m in data["library"]:
             s += f'<article><video controls playsinline preload="none" poster="{m["poster"]}" src="{m["video"]}"></video><p>{esc(m["label"])}</p></article>'
         s += "</div></section>"
-    s += '<footer><a href="report.json">Results, sources and clip coordinates</a></footer></main>'
+    s += '<footer><a download href="report.json">Download results, sources and clip coordinates (JSON)</a></footer></main>'
     (out / "index.html").write_text("<!doctype html>" + s)
 
 

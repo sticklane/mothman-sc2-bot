@@ -91,7 +91,12 @@ class OutcomeTests(unittest.TestCase):
         html = contacts_panel(self.root)
         self.assertEqual(html.count("Target 45"), 1)
         self.assertIn("12345678</td><td>4</td><td>3</td>", html)
-        self.assertIn("runs/123-target/candidate/contacts.json", html)
+        self.assertIn("runs/123-target/candidate/contacts.html", html)
+        self.assertNotIn("contacts.json", html)
+        page = (arm / "contacts.html").read_text()
+        self.assertIn("3 of 4 contacts", page)
+        self.assertIn("Scripted health", page)
+        self.assertIn('download href="contacts.json"', page)
 
     def test_full_game_contacts_and_failed_input(self):
         from squad_outcomes import publish

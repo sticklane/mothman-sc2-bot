@@ -243,7 +243,7 @@
       }
     }
   </style>
-  <nav><a href="dashboard.html">← Local evaluation</a><a href="performance.json">Match data</a></nav>
+  <nav><a href="dashboard.html">← Local evaluation</a><a id="production" hidden>Production games</a></nav>
   <h1>Where do we lose ground?</h1>
   <div class="controls">
     <label>Entry or group<select id="who"></select></label>
@@ -579,11 +579,21 @@
       }
       for (const g of games.reverse()) {
         const tr = add(list, "tr", "");
-        for (const value of [utc(g.at), g.id, g.bot, g.mu, g.opp, g.result, signed(g.delta), g.after_upload ? "After" : "Before"])
+        add(tr, "td", utc(g.at));
+        const match = add(tr, "td", g.review ? "" : g.id);
+        if (g.review) add(match, "a", g.id).href = g.review;
+        for (const value of [g.bot, g.mu, g.opp, g.result, signed(g.delta), g.after_upload ? "After" : "Before"])
           add(tr, "td", value);
       }
     }
     function render() {
+      if (dataset.review) {
+        const bot = byId("who").value, selected = bot.startsWith("Mothman-");
+        const link = byId("production");
+        link.hidden = false;
+        link.href = dataset.review + (selected ? "?bot=" + encodeURIComponent(bot) : "");
+        link.textContent = selected ? bot + " production games" : "All production games";
+      }
       showRecent();
       const selected = all.filter(scope),
         total = estimate(selected),

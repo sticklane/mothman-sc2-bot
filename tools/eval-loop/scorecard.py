@@ -1,6 +1,7 @@
 """Show completed paired evidence for exactly one revision."""
 
 import json
+import os
 import re
 from collections import Counter
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from games import clock, document
 from ladder_worker import reviewed_pairs
 from loop import read
 from progress import LADDER
+from result_pages import contact_page
 from situations import RADIUS, WINDOW
 from worker_drills import paired_losses, panel
 
@@ -188,6 +190,14 @@ def replay_snapshot(arena):
     return best
 
 
+def production_index(root, source):
+    """The reviewer publishes its HTML after each replay import."""
+    if not re.fullmatch(r"replay-review-[a-zA-Z0-9_-]+", source):
+        return None
+    page = root.parent.parent / source / "situations/index.html"
+    return os.path.relpath(page, root) if page.is_file() else None
+
+
 def standings(root, snapshot=None):
     """Use dated competition standings, excluding inactive and unranked accounts."""
     latest = None
@@ -309,6 +319,9 @@ def latest_report(root, target):
     date = escape(latest["at"][:19].replace("T", " "))
     if "source" in latest:
         source = f"AI Arena competition 38 · Replay refresh on {date} UTC"
+        review = production_index(root, latest["source"])
+        if review:
+            source += f' · <a href="{escape(review)}">Review all production games</a>'
     else:
         url = f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
         source = f'<a href="{url}">Standings on {date} UTC</a>'
@@ -351,10 +364,12 @@ def contacts_panel(root):
                 continue
             valid = counts["independent"]
             opened = counts["independent_openings"]
-            name = escape(f"{job['lane'].title()} {job['number']}")
+            title = f"{job['lane'].title()} {job['number']}"
+            page = contact_page(folder / "candidate", title, job["revision"], counts)
+            name = escape(title)
             if counts.get("legacy_windows"):
                 name += " (setup unverified)"
-            link = escape(f"runs/{folder.name}/candidate/contacts.json")
+            link = escape(str(page.relative_to(root)))
             rows.append(
                 f'<tr><td><a href="{link}">{name}</a> · {escape(job["revision"][:8])}</td>'
                 f'<td>{int(counts["windows"])}</td><td>{int(valid)}</td>'

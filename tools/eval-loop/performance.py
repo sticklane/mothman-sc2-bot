@@ -270,14 +270,41 @@ def recent(snapshot):
     }
 
 
+def link_reviews(root, index, games):
+    """Join by match and player. Either participant can own a review."""
+    from games import document
+
+    rows = document((root / index).with_suffix(".json")).get("games")
+    if not isinstance(rows, list):
+        return
+    by_id = {g["id"]: g for g in games}
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("id")) is not int:
+            continue
+        game = by_id.get(row["id"])
+        if not game or game["bot"] != row.get("name"):
+            continue
+        key = row.get("key")
+        if key not in (f'{game["id"]}-1', f'{game["id"]}-2'):
+            continue
+        link = Path(index).with_name(key + ".html")
+        if (root / link).is_file():
+            game["review"] = str(link)
+
+
 def publish(root):
-    from scorecard import replay_snapshot, standings
+    from scorecard import production_index, replay_snapshot, standings
 
     root = root.resolve()
     data = collect(root.parent.parent)
     snapshot = replay_snapshot(root.parent.parent)
     if snapshot:
         data["recent"] = recent(snapshot)
+        index = production_index(root, snapshot[1].parent.name)
+        if index:
+            data["review"] = index
+            if data["recent"]:
+                link_reviews(root, index, data["recent"]["games"])
     report = standings(root, snapshot)
     if not data["games"] and not report and not data.get("recent"):
         return

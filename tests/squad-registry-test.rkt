@@ -102,6 +102,34 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "Equal army cost cannot overrule a projected wipe at an outer base"
+     (define (defense hp #:last? [last? #f] #:distance [d 12.0])
+       (define forces (for/list ([u (mk-many 'zergling 24 50.0 50.0 3.0)]) (hash-set* u 'hp hp 'health hp)))
+       (define attackers (mk-many 'marine 12 (+ 50.0 d) 50.0 3.0))
+       (define bases (if last? '((50.0 . 50.0)) '((23.0 . 50.0) (45.0 . 50.0))))
+       (define halls (for/list ([pt bases]) (mk-bldg 'hatchery (car pt) (cdr pt))))
+       (define reg (make-squad-registry))
+       (define-values (vs _a _b)
+         (step-squad-registry!
+          reg (build-frame-perception 13000 (append forces (mk-many 'drone 40 25.0 50.0 2.0)) halls attackers '()
+                                      #:supply-used 120 #:supply-cap 180 #:race 'Zerg)
+          (mk-owm-summary 13000 'Terran 12 600)
+          (make-default-macro-tactical-intent #:posture 'defend-rush #:harass-enabled? #f
+                                              #:primary-objective-xy '(146.0 . 126.0)
+                                              #:defend-bases-xy bases)))
+       (define sq (argmax (lambda (v) (length (squad-view-unit-tags v))) vs))
+       (define v (squad-view-verdict sq))
+       (check-equal? (squad-view-id sq) 'home-defense)
+       (check-equal? (length (squad-view-unit-tags sq)) 24)
+       (when (< hp 35.0)
+         (check-equal? (sim-verdict-surviving-value-frac v) 0.0)
+         (check-true (> (sim-verdict-retreat-net-delta v) (sim-verdict-commit-net-delta v))))
+       (squad-view-state sq))
+     (check-equal? (defense 18.0) 'retreat)
+     (check-equal? (defense 35.0) 'commit)
+     (check-equal? (defense 18.0 #:distance 9.0) 'commit)
+     (check-equal? (defense 18.0 #:last? #t) 'commit))
+
    (test-case "A rear base across an attacking force is not a safe rally point"
      (define state (make-tactics-engine-state))
      (define owm (make-opponent-world-model 'Terran))

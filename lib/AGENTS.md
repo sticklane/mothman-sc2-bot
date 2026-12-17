@@ -44,6 +44,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Modules:** `lib/opponent-world-model.rkt`
 - **Owns:** 7-dimensional fog-of-war opponent inference (bases, gases, workers, income/unaccounted spend, production/imminent supply, army/threat, upgrades) exposed via `owm-control-signals`.
 - **Rules:**
+  - Keep recent confirmed contacts separate from visible targets. Carry the same nearby support through breach sizing, muster, simulation and cache invalidation. Test a cleared sighting, expiry, a small raid and a direct base attack.
   - All 7 dimensions must remain actively wired into L2/L3/L4 control decisions (`OWM_WIRED=7/7`).
   - Do not duplicate opponent-economy or tech-timing inference ad-hoc inside macro or tactical modules; read `owm-control-signals`.
 
@@ -105,6 +106,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Modules:** `lib/tactics/tactics-engine.rkt`, `lib/tactics/squad-registry.rkt`, `lib/tactics/combat-sim.rkt`
 - **Owns:** Single authoritative army operational mode (`defend-home`, `pre-arc-hold`, `regroup-stage`, `flank-rotate`, `commit-push`, `retreat-regroup`), consuming Layer 1 `frame-perception`, Layer 1.5 `owm-control-signals`, and combat evaluation.
 - **Rules:**
+  - Compare projected survival and withdrawal losses before sending defenders back into contact. Nominal army cost alone cannot reopen a losing fight. Test equal cost with healthy and injured defenders, including a last stand.
   - Route army intent through `step-tactics-engine!` and its squad assignments. Keep the operation controller as the sole authority for runtime army posture. Telemetry must never decide posture.
   - If a temporary combat effect changes a verdict, read it from the current perception frame for both sides and invalidate every cache that can reuse the verdict. Test activation, partial coverage and expiry with otherwise identical armies.
   - Do NOT introduce parallel ad-hoc hold/retreat booleans in `bot-runtime.rkt`.
@@ -119,6 +121,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Carry a rooted unit's current squad objective through mode changes. Verify release with and without control groups, continued local fire, and a camera visit when repeated orders leave its observed mode unchanged.
   - Judge a worker charge by the approach to the nearest attacker. Test a screened melee unit, direct melee contact, and the transition between them through emitted commands.
   - Use the combat forecast's standoff distances and upgraded weapon ranges during staging. Test the smallest long-range standoff, mixed ranges, cooldowns and a single command slot. A nearby target cannot authorize the whole squad to pursue.
+  - Keep a defensive muster in force across camera changes. Contact permits ready defenders to fire in place. A single forward unit cannot start a surround or advance the reserves. Test both sides of weapon reach, a mixed line, a single order slot and an explicit commitment.
   - An engaged target can still be out of range. Check the current weapon and both unit radii before locking a windup. Test a mixed line, a fleeing target, lost vision, an incompatible weapon and post-shot protection through retreat orders.
   - When holding distance, use the same range and readiness checks to form the firing group and issue its volley. Test an escort already in range, one outside range and a mixed group on cooldown. For caster approaches, a reserved target can still fire at the next caster.
   - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.

@@ -121,6 +121,7 @@
          owm-calibrated-unit-counts
          owm-recent-unit-peak-count
          owm-hidden-siege-tanks
+         owm-recent-hidden-contacts
          owm-tech-posterior-entropy
          owm-offensive-map-pin?
          owm-scenario-weights
@@ -316,6 +317,7 @@
   (hash-set! ht 'turtle-breakdown DEFAULT-TURTLE-BREAKDOWN)
   (hash-set! ht 'raw-unit-types (make-hasheqv))
   (hash-set! ht 'deployed-tanks (make-hasheqv))
+  (hash-set! ht 'combat-sightings (make-hasheqv))
   (hash-set! ht 'transport-cargo-ht (make-hasheqv))
   (hash-set! ht 'estimated-enemy-bases 1)
   (hash-set! ht 'estimated-enemy-gases 0)
@@ -381,6 +383,14 @@
     [(opponent-world-model? x) (hash-ref owm-l86-ring-state-table x #f)]
     [(opponent-world-summary? x) (hash-ref owm-summary-l86-ring-state-table x #f)]
     [else #f]))
+
+(define (owm-recent-hidden-contacts model frame)
+  (define st (owm-l86-ring-state model))
+  (if (and st (equal? frame (hash-ref st 'frame #f)))
+      (hash-ref st 'hidden-contacts '())
+      '()))
+
+(define CONTACT-DEPTH 12.0) ; physics: one vanguard depth in tiles
 
 (define (owm-hidden-siege-tanks model)
   (define st (and (opponent-world-model? model) (owm-l86-ring-state model)))
@@ -1364,6 +1374,7 @@
 
   ;; Step A: Process explicit `dead-unit-tags` from wire
   (define deployed-tanks (hash-ref ring-st 'deployed-tanks))
+  (define combat-sightings (hash-ref ring-st 'combat-sightings))
   (define raw-unit-types
     (or (hash-ref ring-st 'raw-unit-types #f)
         (let ([ht (make-hasheqv)])
@@ -2473,6 +2484,7 @@
 
     (cond
       [(or halluc? (attrition-excluded-unit-hash? u utype))
+       (hash-remove! combat-sightings (hash-ref u 'id 0))
        (set! active-summon-cnt (add1 active-summon-cnt))
        ;; L43-P0-2a: Hallucinations NEVER imply real enemy tech or locust waves!
        (unless halluc?
@@ -2536,6 +2548,13 @@
               (values (tracked-enemy-unit-min-cost prev-u)
                       (tracked-enemy-unit-gas-cost prev-u))]
              [else (entity-cumulative-min-gas ctype)]))
+         (when (equal? (hash-ref u 'display-type 1) 1)
+           (if (or is-morph-cocoon? (hash-has-key? WORKER-SYM-SET ctype)
+                   (hash-has-key? NONCOMBAT-UNIT-SET ctype)
+                   (hash-has-key? FREE-SUMMON-SET ctype)
+                   (not (real? (hash-ref u 'x #f))) (not (real? (hash-ref u 'y #f))))
+               (hash-remove! combat-sightings tag)
+               (hash-set! combat-sightings tag (cons frame u))))
          (when (eq? utype 'siege-tank-sieged)
            (hash-set! deployed-tanks tag
                       (hasheq 'type utype 'id tag 'x ux 'y uy 'last-seen-frame frame
@@ -3037,6 +3056,25 @@
     (let ([vg (or (and obs-map-grids (hash-ref obs-map-grids 'visibility-grid #f))
                   (hash-ref obs 'visibility-grid #f))])
       (and vg (struct? vg) vg)))
+  ;; Capture just the unseen portion once per frame for the forecast.
+  ;; Clearing a location must survive losing vision again.
+  (define hidden-contacts
+    (for/fold ([contacts '()]) ([(tag pair) (in-hash combat-sightings)])
+      (define u (cdr pair))
+      (define age (- frame (car pair)))
+      (cond
+        [(zero? age) contacts]
+        [(or (not (hash-has-key? known-units tag))
+             (> (* age (tracked-enemy-unit-speed-tps (hash-ref known-units tag)))
+                (* CONTACT-DEPTH 22.4)) ; physics: 22.4 game loops per second
+             (and obs-vis-grid
+                  (= 2 (sc2-image-grid-vis-ref obs-vis-grid
+                                                (exact-floor (hash-ref u 'x))
+                                                (exact-floor (hash-ref u 'y))))))
+         (hash-remove! combat-sightings tag)
+         contacts]
+        [else (cons u contacts)])))
+  (hash-set! ring-st 'hidden-contacts hidden-contacts)
   ;; Preserve a stationary threat through fog. An empty visible tile
   ;; clears the position without writing off the unit's economic value.
   (for ([tag (in-list (hash-keys deployed-tanks))])
@@ -5878,6 +5916,7 @@
 
   (define ring-snapshot-ht
     (hasheq 'frame frame
+            'hidden-contacts hidden-contacts
             'enemy-race erace
             'our-race our-race-obs
             'ring-pads

@@ -4510,6 +4510,12 @@
                     (fl* (fl- ty uy) (fl- (cdr escape) uy)))
                0.0))]))
 
+(define (defensive-muster? sid verdict)
+  (and (eq? sid 'home-defense)
+       verdict
+       (not (eq? (sim-verdict-recommended-action verdict) 'commit))
+       (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
+
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
                                #:choke-door-tag [choke-door-tag #f]
                                #:ability-st [ability-st #f]
@@ -4828,12 +4834,9 @@
        (and (eq? sid 'home-defense) (eq? st 'stage) (hash? nav-meta)
             (hash-ref nav-meta 'battery-rally? #f)))
      (define home-def-muster-move-only?
-       (and (eq? sid 'home-defense)
-            (memq st '(retreat regroup stage))
+       (and (memq st '(retreat regroup stage))
             (not home-def-worker-rush-clamp?)
-            v-off
-            (not (eq? (sim-verdict-recommended-action v-off) 'commit))
-            (fl< (sim-verdict-trade-ratio v-off) 0.72))) ; governor-param: <0.72x outnumbered home-defense retreat/muster uses batch-move to rear pocket
+            (defensive-muster? sid v-off)))
      (define home-def-enemy-22t?
        (and (eq? sid 'home-defense)
             (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage enforces pure zero-fire batch-move!
@@ -8968,6 +8971,7 @@
             (>= (- frame (hash-ref SQUAD-MELEE-WRAP-TABLE sid -9999)) 6)) ; pro-data: 6f wrap micro cadence
           (define fast-melee
             (if (and (>= rem 2)
+                     (not force-move?)
                      wrap-cd-ready?
                      (not nav-muster-or-sync?)
                      (not reaper-breach-engage?)
@@ -10093,17 +10097,10 @@
           (define max-ally-rng-s
             (for/fold ([mr 0.0]) ([u (in-list rem-units)])
               (flmax mr (unit-max-range u))))
-          (define hd-muster-hold-s?
-            (and (eq? sid 'home-defense)
-                 v
-                 (not (eq? (sim-verdict-recommended-action v) 'commit))
-                 (fl< (sim-verdict-trade-ratio v) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster holds formation
           (define close-weapon-contact-s?
             (and near-enemy-e
                  (not stage-uncovered-wm-melee-hold?)
                  (cond
-                   [hd-muster-hold-s?
-                    (fl<= vanguard-ed (flmax 5.5 (fl+ max-ally-rng-s 1.0)))] ; physics: muster hold only fights point-blank breaches
                    [siege-regroup-hold-s?
                     (fl<= vanguard-ed 6.5)] ; physics: siege-approach regroup only fights <=6.5t point-blank contact, pulling out of 9..14t siege fire to group
                    [else
@@ -10205,7 +10202,7 @@
              (when (and (> rem 0) (pair? ts-other-s)
                         (or (< total-combat-cnt 4) (>= (length ts-other-s) 2))) ; pro-data: FP-8 avoid 1u remainder
                (emit-stutter-engage! ts-other-s pos-ctx))]
-            [holding-outranged-standoff?
+            [(or holding-outranged-standoff? (defensive-muster? sid v))
              ;; A forward scout or a single long weapon cannot commit the
              ;; rest of a staging squad. Hold lets each ready unit shoot
              ;; without chasing when a target moves out of reach.

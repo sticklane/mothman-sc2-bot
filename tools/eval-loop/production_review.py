@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -11,7 +12,7 @@ from operator import itemgetter
 from pathlib import Path
 
 import friendly_fire
-from clips import WORKERS
+from clips import WORKERS, _streams
 from decision_mining import contact_type, extract
 from play_review import FPS, HALLS, OMIT, encode, parse, profile, save
 from production_commands import bursts, review_orders
@@ -527,6 +528,34 @@ def transport_losses(game, side, periods):
     return losses
 
 
+def replay_build_tags(path, setup):
+    """Attribute recorded build tags by replay user, never by bot name or date."""
+    users = dict(setup)
+    if len(users) != 2 or len(setup) != 2 or set(users.values()) != {1, 2}:
+        return {}
+    tags = defaultdict(set)
+    try:
+        with _streams(path) as (archive, _, protocol):
+            messages = archive.read_file("replay.message.events")
+            if not messages:
+                return {}
+            for event in protocol.decode_replay_message_events(messages):
+                if event.get("_event") != "NNet.Game.SChatMessage":
+                    continue
+                uid = (event.get("_userid") or {}).get("m_userId")
+                if type(uid) is not int or uid not in users:
+                    continue
+                # Match make-bot-build-tag-chat-action. Never retain general chat.
+                text = event.get("m_string")
+                if isinstance(text, bytes):
+                    tag = re.fullmatch(rb"Tag:(v_[A-Za-z0-9._-]{1,32})", text)
+                    if tag:
+                        tags[users[uid]].add(tag[1].decode("ascii"))
+    except Exception:  # Optional metadata cannot invalidate otherwise usable game evidence.
+        return {}
+    return {side: next(iter(values)) for side, values in tags.items() if len(values) == 1}
+
+
 def analyze(row, game, decisions, *, income=None):
     side = game["names"].index(row["name"]) + 1
     verified_losses = verify_losses(row, game, side)
@@ -554,6 +583,8 @@ def analyze(row, game, decisions, *, income=None):
         )
     }
     summary.update(
+        build_tag=game.get("build_tags", {}).get(side),
+        enemy_build_tag=game.get("build_tags", {}).get(3 - side),
         sec=periods[-1]["end"],
         map=game["map"],
         opening=profile(game, side)["opening"],
@@ -704,12 +735,18 @@ def review_match(job):
     try:
         tracker = friendly_fire.Tracker()
         income = defaultdict(list)
+        setup = set()
 
         def observe(event):
+            if event["_event"].endswith(".SPlayerSetupEvent"):
+                uid, side = event.get("m_userId"), event.get("m_playerId")
+                if type(uid) is int and side in (1, 2):
+                    setup.add((uid, side))
             tracker.observe(event)
             record_income(event, income)
 
         game = parse(path, include_uncredited_halls=True, on_tracker_event=observe)
+        game["build_tags"] = replay_build_tags(path, setup)
         splash = friendly_fire.report(tracker.result())
         del tracker
         decisions = list(extract(game, full_game=True))

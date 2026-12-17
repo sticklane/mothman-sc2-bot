@@ -64,7 +64,8 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p>This retrospective view uses the whole encounter, including deaths, to select peers. Decisions in parallel matches on the first tick and measures subsequent damage separately.</p>
 <p>Local matches use the same matchup, home, away or field setting, situation category and prominent opposing or visiting unit. Start times must be within 45 seconds early, two minutes in midgame or five minutes later. Nearby static defense counts can differ by one. Shared unit types and similar timing rank examples. Each pro recording contributes once, up to eight examples. Opponent behavior, patches, army sizes and maps can still differ.</p>
 <p>We favor 2025 and 2026 among close matches and use 2024 for additional examples. Across builds, worker losses help choose drills. We skip field scores and opening benchmarks. Only complete windows with at least three examples receive a relative score. At home it compares workers lost, away it compares workers killed, and in the field it compares the difference in nonworker, nonbuilding kills. Units have different values. These comparisons flag decisions to investigate, not mistakes proven by the score. Scouts, missing evidence and small samples stay descriptive. The examples include pro losses. A full-game comparison can be selected separately and does not count toward a local score.</p>
-<p>Sources include named competitors from the local human replay archive and imports in the designated tournament inbox. See <a href="coverage.json">unreadable or unsupported recordings</a>, <a href="practice.json">suggested drills</a>, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
+<details><summary id="issue-count">Unreviewed recordings</summary><div id="issues"></div></details>
+<p>See <a href="#practice">suggested drills</a> for each recurring situation. Sources include the local human replay archive, tournament imports, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
 </main>
 <script src="library.js"></script>
 <script src="friendly.js"></script>
@@ -73,6 +74,9 @@ const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g
 const tm=t=>t==null?'—':Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
 const n=x=>x.toLocaleString(),opt=(v,label)=>'<option value="'+esc(v)+'">'+esc(label)+'</option>'
 const table=(cols,rows)=>'<div class="scroll"><table><thead><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+const issues=/*ERRORS*/[]
+$('issue-count').textContent='Unreviewed recordings ('+n(issues.length)+')'
+$('issues').innerHTML=table(['Recording','Reason'],issues)
 let recordings={},reviews={},page=0,filtered=[],onlyWins=false,g,r,scenes,a,pro,pg,peerList,zoom='action',tab='buildings',offset=0,generation=0
 function showShades(raids=[]){
  $('shadePanel').hidden=!raids.length
@@ -179,6 +183,7 @@ $('wins').onclick=()=>{onlyWins=!onlyWins;$('wins').textContent=onlyWins?'All ou
 $('game').onchange=choose
 async function route(){
  let [k,p,t,cx,cy,role]=location.hash.slice(1).split(':')
+ if(k==='practice'||k==='method')$(k).open=true
  if(k&&!/^[a-f0-9]{64}$/.test(k)&&g)return
  let x=LIB.find(x=>x[0]===k&&x[1]===+p)||LIB.find(x=>x[9]==='Loop'&&x[3]==='12PoolBot'&&x[10].includes('candidate'))||LIB[0]
  if(!x)return

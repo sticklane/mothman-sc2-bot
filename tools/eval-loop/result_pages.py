@@ -269,8 +269,50 @@ def result_page(folder, lane, title, outcome):
 <h1>{text(title)}</h1><small>Run {text(folder.name)} · Revision {text(job.get("revision", "unknown"))}</small>
 <p>Reference {text(job.get("baseline", "unknown"))} · Tested {text(job.get("candidate", "unknown"))}</p>
 <aside>{text(summary)}</aside>{details(folder, data)}</main></html>"""
+    write_page(path, body)
+    return path, summary
+
+
+def write_page(path, body):
     if not path.exists() or path.read_text() != body:
-        with NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
             tmp.write(body)
         Path(tmp.name).replace(path)
-    return path, summary
+
+
+def contact_page(folder, name, revision, counts):
+    """Give squad observations a readable destination alongside their downloads."""
+    path = folder / "contacts.html"
+    sections = []
+    for key, title in (
+        ("independent_openings", "First orders in scorable contacts"),
+        ("validation", "Tracking checks"),
+        ("actor_orders", "Orders by unit"),
+        ("worker_handoffs", "Worker releases"),
+        ("issues", "Recording issues"),
+    ):
+        rows = counts.get(key)
+        if isinstance(rows, dict) and rows:
+            sections.append(
+                f"<h2>{title}</h2>"
+                + table(("Measure", "Count"), [
+                    (label(k).capitalize(), v) for k, v in rows.items()
+                ])
+            )
+    caution = (
+        "<aside>Setup unverified. Scripted damage may affect these observations.</aside>"
+        if counts.get("legacy_windows") else ""
+    )
+    body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{text(name)} · Squad orders</title><style>{STYLE}</style><main>
+<nav><a href="../../../index.html">← Dashboard</a></nav>
+<h1>{text(name)} · Squad orders</h1><small>Revision {text(revision)}</small>
+<p>{int(counts["independent"])} of {int(counts["windows"])} contacts could be scored independently.
+{int(counts.get("overlap", 0))} overlapped with another observation.</p>{caution}
+<p>SC2 can accept an order for several units. The first table counts each contact once.
+The orders table counts each unit separately. Acceptance alone cannot tell us whether the choice helped.</p>
+{"".join(sections)}
+<a download href="contacts.json">Download counts (JSON)</a></main></html>"""
+    write_page(path, body)
+    return path

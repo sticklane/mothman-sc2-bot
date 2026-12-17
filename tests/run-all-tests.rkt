@@ -92,6 +92,7 @@
     "squad-abilities-test.rkt"
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"
+    "recent-contact-test.rkt"
     "mineral-melee-breach-test.rkt"
     "mineral-evac-route-test.rkt"
     "evac-arrival-test.rkt"
