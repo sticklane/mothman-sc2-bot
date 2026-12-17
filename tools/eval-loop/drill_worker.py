@@ -323,6 +323,21 @@ def run(
             )
             row["scenario_sha256"] = scenario_digest(manifest, spec)
         write_json(report, result)
+        # Both arms use the same frozen forecaster. Keep failures and model
+        # discrepancies out of game scoring and promotion decisions.
+        benchmark = runner.with_name("fight_benchmark.py")
+        if benchmark.is_file() and any(r.get("fight_snapshots") for r in result["scenarios"]):
+            try:
+                audit = subprocess.run(
+                    [sys.executable, str(benchmark), str(report)],
+                    capture_output=True, text=True, timeout=75, check=True,
+                )
+                write_json(out / "fight-forecast.json", json.loads(audit.stdout))
+                manifest["forecast"] = "fight-forecast.json"
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                manifest["forecast_error"] = str(error)
+                if isinstance(error, subprocess.CalledProcessError):
+                    manifest["forecast_error"] += " " + error.stderr[-500:]
         diagnostics = summarize(report)
         write_json(out / "diagnostics.json", diagnostics)
         manifest["missing_scenarios"] = sorted(

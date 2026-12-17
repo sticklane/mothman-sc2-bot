@@ -924,6 +924,92 @@ def units_total_count(units: list[Any]) -> int:
     return total
 
 
+class FightSnapshots:
+    """Pair observed forces across eight seconds without collecting a full trace."""
+
+    horizon_loops = math.ceil(8 * 22.4)
+
+    def __init__(self, loop, step, expected, *, health_override=False,
+                 energy_override=False, cargo=False):
+        self.initial_loop = loop
+        self.step = step
+        self.expected = expected
+        self.flags = set()
+        if health_override:
+            self.flags.add("health_override")
+        if energy_override:
+            self.flags.add("energy_override")
+        if cargo:
+            self.flags.add("cargo")
+        self.wait_for_debug = health_override or energy_override
+        self.start = self.end = self.last = None
+
+    def _unit(self, u):
+        if getattr(u, "passengers", ()) or getattr(u, "cargo_space_taken", 0):
+            # Passengers have no observed world position. Never count loading as death.
+            self.flags.add("cargo")
+        name = CANONICAL_UNIT_NAMES.get(int(u.unit_type))
+        if name is None:
+            self.flags.add("unknown_type")
+            name = str(u.unit_type)
+        return {
+            "tag": int(u.tag), "type": name,
+            "hp": round(u.health, 3), "hp_max": round(u.health_max, 3),
+            "shield": round(u.shield, 3), "shield_max": round(u.shield_max, 3),
+            "energy": round(u.energy, 3), "flying": bool(u.is_flying),
+            "x": round(u.pos.x, 3), "y": round(u.pos.y, 3),
+        }
+
+    def _sample(self, loop, p1, p2, p2_loop):
+        source = "owner"
+        if p2_loop is None:
+            source = "visible"
+            self.flags.add("p2_missing")
+        elif (abs(loop - p2_loop) > self.step or
+              ("energy_override" in self.flags and p2_loop <= self.initial_loop)):
+            source = "stale"
+            self.flags.add("p2_stale")
+        return {
+            "loop": loop, "p2_loop": p2_loop, "p2_source": source,
+            "p1": [self._unit(u) for u in p1], "p2": [self._unit(u) for u in p2],
+        }
+
+    def observe(self, loop, p1, p2, p2_loop):
+        if self.end is not None:
+            return
+        self.last = (loop, p1, p2, p2_loop)
+        if self.start is None:
+            # Commands to set life and energy take effect after the spawn observation.
+            if self.wait_for_debug and loop <= self.initial_loop:
+                return
+            if (units_total_count(p1), units_total_count(p2)) != self.expected:
+                self.flags.add("incomplete_start")
+            self.start = self._sample(*self.last)
+        elif (self.start["p2_source"] != "owner" and p2_loop is not None
+              and loop - self.start["loop"] <= self.step
+              and abs(loop - p2_loop) <= self.step and p2_loop > self.initial_loop
+              and (units_total_count(p1), units_total_count(p2)) == self.expected):
+            # The two clients can observe the setup one step apart. Retry
+            # once with an intact roster, before the first casualty.
+            self.flags.difference_update(("p2_missing", "p2_stale"))
+            self.start = self._sample(*self.last)
+        elif loop - self.start["loop"] >= self.horizon_loops:
+            self.end = self._sample(*self.last)
+            self.last = None
+
+    def report(self):
+        if self.start is None and self.last:
+            self.flags.add("pre_override")
+            self.start = self._sample(*self.last)
+        if self.end is None:
+            if self.start and self.last and self.last[0] > self.start["loop"]:
+                self.end = self._sample(*self.last)
+            else:
+                self.flags.add("missing_end")
+        return {"version": 1, "horizon_loops": self.horizon_loops,
+                "flags": sorted(self.flags), "start": self.start, "end": self.end}
+
+
 def units_type_counts(units: list[Any]) -> dict[str, int]:
     """Aggregate canonical unit name counts including loaded passengers."""
     counts: dict[str, int] = {}
@@ -6501,6 +6587,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["p2_ability_breakdown"] = dict(
                                 sorted(dstate["p2_ability_counts"].items(), key=lambda kv: -kv[1])[:10]
                             )
+                        if "fight_snapshots" in dstate:
+                            rec["fight_snapshots"] = dstate["fight_snapshots"].report()
                         dstate["results"].append(rec)
                         if getattr(args, "stream_jsonl", ""):
                             append_stream_jsonl_record(
@@ -7713,6 +7801,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
                                         dstate["last_forces"] = ([], [])
+                                        dstate.pop("fight_snapshots", None)
                                         dstate["cover_observation"] = {}
                                         dstate["p2_start_cnt"] = 0
                                         dstate["p1_start_val"] = 0.0
@@ -7825,6 +7914,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     )
                                                 )
                                             ]
+                                        p2_sample_loop = int(dstate["p2_own_units_loop"]) if p2_obs_fresh else None
                                         exp_p1 = sum(cnt for _, cnt, _, _ in scen.p1_units) + sum(
                                             1 + sum(cc for _, cc in lt["cargo"]) for lt in scen.p1_loaded_transports
                                         )
@@ -7926,6 +8016,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                             )
                                                         )
                                                     )
+                                            energy_commands = len(init_val_cmds)
                                             for u_h in p1u:
                                                 pct_h = _p1_hp_target_pct(u_h)
                                                 if pct_h is not None and pct_h < 0.999 and float(getattr(u_h, "health_max", 0.0)) > 0.0:
@@ -7940,6 +8031,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         )
                                                     )
                                                     dstate["prev_unit_hp_map"][u_h.tag] = tgt_hp + float(u_h.shield)
+                                            if scen.scoring_mode == "combat":
+                                                dstate["fight_snapshots"] = FightSnapshots(
+                                                    gl, args.step_size, (exp_p1, exp_p2),
+                                                    health_override=len(init_val_cmds) > energy_commands,
+                                                    energy_override=bool(energy_commands),
+                                                    cargo=bool(scen.p1_loaded_transports or scen.p2_loaded_transports),
+                                                )
                                             cur_gas_f = int(getattr(obs.player_common, "vespene", 0))
                                             dstate["p1_fight_start_vespene"] = cur_gas_f
                                             if scen.p1_vespene > 0 and cur_gas_f < int(scen.p1_vespene):
@@ -8070,6 +8168,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if dstate["p1_start_cnt"] > 0:
                                             p2_is_dummy = (opp_mode != "self")
                                             dstate["last_forces"] = (p1u, p2u)
+                                            if "fight_snapshots" in dstate:
+                                                dstate["fight_snapshots"].observe(gl, p1u, p2u, p2_sample_loop)
                                             dstate["p1_alive_cnt"] = p1_tot_c
                                             dstate["p2_alive_cnt"] = p2_tot_c
                                             dstate["p1_combat_alive_cnt"] = count_combat_capable(p1u, is_dummy=False)

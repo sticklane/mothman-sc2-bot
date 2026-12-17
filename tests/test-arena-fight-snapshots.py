@@ -1,0 +1,94 @@
+"""Observed combat pairs, independent of the SC2 client and protocol packages."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace as NS
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "arena_snapshots", Path(__file__).resolve().parents[1] / "tools/sc2-tactics-arena.py"
+)
+arena = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = arena
+spec.loader.exec_module(arena)
+
+
+def unit(tag, kind=33, hp=100.0):
+    return NS(tag=tag, unit_type=kind, health=hp, health_max=175.0, shield=12.0,
+              shield_max=20.0, energy=31.5, is_flying=kind == 499,
+              pos=NS(x=11.25, y=4.125))
+
+
+class FightSnapshotsTest(unittest.TestCase):
+    def test_first_observation_at_or_after_eight_seconds(self):
+        pair = arena.FightSnapshots(10, 8, (1, 1))
+        tank = unit(12)
+        vipers = [unit(99, 499)]
+        pair.observe(10, [tank], vipers, 10)
+        tank.health = 50.0
+        pair.observe(186, [tank], vipers, 186)
+        pair.observe(194, [tank], [], 186)
+        pair.observe(202, [], [], 202)
+        result = json.loads(json.dumps(pair.report()))
+        self.assertEqual(result["flags"], [])
+        self.assertEqual(result["horizon_loops"], 180)
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["start"]["p1"][0], {
+            "type": "siege-tank", "tag": 12, "hp": 100.0, "hp_max": 175.0,
+            "shield": 12.0, "shield_max": 20.0, "energy": 31.5, "flying": False,
+            "x": 11.25, "y": 4.125,
+        })
+        self.assertTrue(result["start"]["p2"][0]["flying"])
+        self.assertEqual(result["end"]["loop"], 194)
+        self.assertEqual(result["end"]["p2_loop"], 186)
+        self.assertEqual(result["end"]["p2_source"], "owner")
+        self.assertEqual(result["end"]["p1"][0]["hp"], 50.0)
+        self.assertEqual(result["end"]["p2"], [])
+
+    def test_debug_values_observed_and_early_end(self):
+        pair = arena.FightSnapshots(0, 4, (1, 1), health_override=True, energy_override=True)
+        pair.observe(0, [unit(11)], [unit(12)], 0)
+        pair.observe(4, [unit(11, hp=17.0)], [unit(12)], 0)
+        pair.observe(8, [], [unit(12)], 8)
+        result = pair.report()
+        self.assertEqual(result["flags"], ["energy_override", "health_override", "p2_stale"])
+        self.assertEqual(result["start"]["loop"], 4)
+        self.assertEqual(result["start"]["p1"][0]["hp"], 17.0)
+        self.assertEqual(result["start"]["p2_source"], "stale")
+        self.assertEqual(result["end"]["loop"], 8)
+        self.assertEqual(result["end"]["p1"], [])
+
+    def test_fog_cargo_and_partial_roster(self):
+        pair = arena.FightSnapshots(100, 4, (2, 2))
+        transport = unit(17, 54)
+        transport.passengers = [unit(34)]
+        pair.observe(100, [transport], [unit(21, 1000000)], None)
+        pair.observe(108, [transport], [], 100)
+        result = pair.report()
+        self.assertEqual(result["flags"], ["cargo", "incomplete_start", "p2_missing",
+                                           "p2_stale", "unknown_type"])
+        self.assertIsNone(result["start"]["p2_loop"])
+        self.assertEqual(result["start"]["p2_source"], "visible")
+        self.assertEqual(result["end"]["p2_source"], "stale")
+
+    def test_retry_owner_state_after_debug_without_skipping_casualty(self):
+        pair = arena.FightSnapshots(0, 4, (1, 1), energy_override=True)
+        pair.observe(4, [unit(1)], [unit(2)], 0)
+        pair.observe(8, [unit(1)], [unit(2)], 4)
+        pair.observe(188, [unit(1)], [], 188)
+        result = pair.report()
+        self.assertEqual(result["start"]["loop"], 8)
+        self.assertEqual(result["flags"], ["energy_override"])
+        self.assertEqual(result["end"]["loop"], 188)
+
+    def test_no_fabricated_second_sample(self):
+        pair = arena.FightSnapshots(1, 4, (1, 1), health_override=True)
+        pair.observe(1, [unit(11)], [unit(12)], 1)
+        result = pair.report()
+        self.assertEqual(result["flags"], ["health_override", "missing_end", "pre_override"])
+        self.assertIsNone(result["end"])
+
+
+if __name__ == "__main__":
+    unittest.main()
