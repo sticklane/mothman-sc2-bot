@@ -22,7 +22,8 @@
          "order-ledger.rkt"
          "air-cover.rkt"
          "live-hazards.rkt"
-         (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq)
+         (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq
+                  lookup-sim-unit-profile effective-weapon-range weapon-in-reach?)
          "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point)
          "concave-positioning.rkt"
@@ -718,7 +719,20 @@
                  (order-ledger-unit-in-attack-swing?
                   oledger (hash-set u 'weapon-cooldown 0.10) frame))))) ; physics: 0.10s mid-cd sentinel isolates ledger min-lock check
 
-(define (unit-channel-or-swing-locked? st oledger u frame)
+(define (unit-channel-or-swing-locked? st oledger u frame fp [upgrades '()])
+  (define (in-reach? tag)
+    (define target (fp-enemy-unit-by-tag fp tag))
+    (and target
+         (eqv? (hash-ref target 'display-type 1) 1)
+         (let-values ([(x y) (uh-xy u -999.0 -999.0)]
+                      [(tx ty) (uh-xy target 999.0 999.0)])
+           (define p (lookup-sim-unit-profile (uh-sym u)))
+           (define dx (fl- tx x))
+           (define dy (fl- ty y))
+           (weapon-in-reach? p (uh-sym target) (uh-flying? target)
+                             (fl+ (fl* dx dx) (fl* dy dy))
+                             (effective-weapon-range p #f upgrades)
+                             (effective-weapon-range p #t upgrades)))))
   (or (unit-channel-only-locked? st oledger u frame)
       (and (in-progress-order-ledger? oledger)
            (let ([u-sec (if (and (hash? u)
@@ -726,7 +740,7 @@
                                  (fl>= (to-fl (hash-ref u 'weapon-cooldown 0.0) 0.0) 1.9)) ; physics: >=1.9 raw cd without hull-hp is Faster frames (22.4 fps)
                             (hash-set u 'weapon-cooldown (fl/ (uh-weapon-cd-frames u) SC2-FASTER-FPS))
                             u)])
-             (order-ledger-unit-in-attack-swing? oledger u-sec)))))
+             (order-ledger-unit-in-attack-swing? oledger u-sec #:in-reach? in-reach?)))))
 
 ;; Apply the same flight test to proposed destinations after camera clipping,
 ;; minimap rounding and group splits. A denied flight costs no extra click.
@@ -819,7 +833,7 @@
          (define mx (if local? vx (quantize-minimap tx)))
          (define my (if local? vy (quantize-minimap ty)))
          (when (and (or local? (> off 0))
-                    (not (unit-channel-or-swing-locked? st ledger u f))
+                    (not (unit-channel-or-swing-locked? st ledger u f fp))
                     (or unload? (not (and (in-progress-order-ledger? ledger)
                                            (order-ledger-redundant-p2-reissue? ledger tag 'move 0 mx my f)))))
            (if local? (set! on (sub1 on)) (set! off (sub1 off)))
@@ -2850,7 +2864,7 @@
                    (hash-has-key? seen-tr-a0 tid)
                    (hash-has-key? acted-tags tid)
                    (not (memq (uh-sym raw-u) '(warp-prism warp-prism-phasing medivac overlord-transport)))
-                   (unit-channel-or-swing-locked? st oledger raw-u frame))
+                   (unit-channel-or-swing-locked? st oledger raw-u frame fp))
                acc]
               [else
                (hash-set! seen-tr-a0 tid #t)
@@ -3636,7 +3650,7 @@
         [(or (not u)
              (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t))
          acc]
-        [(unit-channel-or-swing-locked? st oledger u frame)
+        [(unit-channel-or-swing-locked? st oledger u frame fp ally-upgrades)
          (cond
            [(ravager-bile-ready-unchanneled? st oledger u frame)
             (define-values (ux uy) (uh-xy u cam-x cam-y))
@@ -3664,7 +3678,7 @@
              (hash-has-key? acted-tags qid)
              (fl< qen 50.0)) ; physics: 50.0e Queen Transfusion energy requirement
          acc]
-        [(unit-channel-or-swing-locked? st oledger qu frame)
+        [(unit-channel-or-swing-locked? st oledger qu frame fp ally-upgrades)
          (hash-set! acted-tags qid #t)
          acc]
         [else
@@ -3704,7 +3718,7 @@
                      (define-values (cx0 cy0) (uh-xy cu cam-x cam-y))
                      (if (point-in-budget-viewport? budget cx0 cy0)
                          (begin
-                           (when (unit-channel-or-swing-locked? st oledger cu frame)
+                           (when (unit-channel-or-swing-locked? st oledger cu frame fp ally-upgrades)
                              (hash-set! swing-locked-ravagers cid #t))
                            (hash-set! seen-onscreen cid #t)
                            (cons cu racc))
@@ -3720,7 +3734,7 @@
              (eq? (hash-ref cu 'hallucination? (hash-ref cu 'is-hallucination #f)) #t)
              (eq? (resolved-batch-owner cid sid) 'recon-scout))
          acc]
-        [(unit-channel-or-swing-locked? st oledger cu frame)
+        [(unit-channel-or-swing-locked? st oledger cu frame fp ally-upgrades)
          (hash-set! acted-tags cid #t)
          acc]
         [else
@@ -6874,7 +6888,7 @@
                    [(or (<= uid 0)
                         (not (pure-caster-standoff-sym? usym))
                         (hash-has-key? acted-tags uid)
-                        (unit-channel-or-swing-locked? st oledger u frame)
+                        (unit-channel-or-swing-locked? st oledger u frame fp ally-upgrades)
                         ;; >=125e spell-ready Viper inside 7.5..14.0t cast window (with 0 enemies <=6.8t) holds cast window!
                         (and (eq? usym 'viper)
                              (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 125.0) ; physics: >=125.0e PBomb/Abduct/Cloud ready Viper
@@ -6961,7 +6975,7 @@
                         (> rem-batches 0)
                         (not (hash-has-key? acted-tags uid))
                         (not (hash-has-key? support-set uid))
-                        (not (unit-channel-or-swing-locked? st oledger u frame)))
+                        (not (unit-channel-or-swing-locked? st oledger u frame fp ally-upgrades)))
                (define-values (ux0 uy0) (uh-xy u cam-x cam-y))
                (define-values (rtx rty)
                  (viewport-escape-point budget ux0 uy0 (car rpt) (cdr rpt)))

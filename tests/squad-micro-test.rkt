@@ -106,12 +106,13 @@
 
 (define (retreat-orders cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                         #:center [c '(76.0 . 88.0)] #:type [sym 'roach]
-                        #:ready [ready 0] #:bases [bases '()] #:budget [budget 4])
+                        #:ready [ready 0] #:bases [bases '()] #:budget [budget 4]
+                        #:prepare [prepare values])
   (define state 'retreat)
   (define army
     (for/list ([i (in-range 12)])
-      (mk-unit (+ i 68101) sym (+ (car c) (- (modulo i 4) 1.5)) (+ (cdr c) (- (quotient i 4) 1))
-               #:cd (if (< i ready) 0.0 15.0))))
+      (prepare (mk-unit (+ i 68101) sym (+ (car c) (- (modulo i 4) 1.5)) (+ (cdr c) (- (quotient i 4) 1))
+               #:cd (if (< i ready) 0.0 15.0)))))
   (define tags (map (lambda (u) (hash-ref u 'id)) army))
   (define reg (make-squad-registry))
   (hash-set! (squad-registry-tether-map reg) 0
@@ -371,6 +372,29 @@
      (check-equal? (tactical-command-batch-kind (car bs)) 'batch-move)
      (check-= (tactical-command-batch-target-x (car bs)) 64.0 0.01)
      (check-true (> (tactical-command-batch-target-y (car bs)) 66.0)))
+
+   (test-case "Engaged target tags survive pursuit, but only a real shot delays retreat"
+     (define (withdraw target [cooldown 0.0])
+       (define bs
+         (retreat-orders #t (if target (list target) '())
+                         #:type 'immortal #:ready 12
+                         #:prepare
+                         (lambda (u)
+                           (hash-set* u 'order-ability-id 23 'engaged-target-tag 71001
+                                      'order-target-id 71001 'weapon-cooldown cooldown
+                                      'weapon-cooldown-frames (* cooldown 22.4)))))
+       (sort (append-map tactical-command-batch-unit-tags
+                         (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs)) <))
+     (define all (range 68101 68113))
+     (define far (mk-unit 71001 'zealot 86 88))
+     (define near (mk-unit 71001 'zealot 81 88))
+     (check-equal? (withdraw far) all)
+     (check-equal? (withdraw near) '())
+     (check-equal? (withdraw (mk-unit 71001 'zealot 83 88))
+                   '(68101 68102 68105 68106 68109 68110))
+     (check-equal? (withdraw (mk-unit 71001 'phoenix 81 88)) all)
+     (check-equal? (withdraw #f) all)
+     (check-equal? (withdraw far 1.02) '()))
 
    (test-case "Flight altitude cannot create or reveal a ramp"
      (define (wing sym z)

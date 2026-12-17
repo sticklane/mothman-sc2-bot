@@ -6094,11 +6094,7 @@
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
-                 (let* ([weapon (cond [(fp-entry-air? ee) reach-a]
-                                      [(eq? (fp-entry-sym ee) 'colossus) (flmax reach-g reach-a)]
-                                      [else reach-g])]
-                        [reach (fl+ weapon (fl+ r (unit-collision-radius (fp-entry-sym ee))))])
-                   (fl<= d2 (fl* reach reach)))))))))
+                 (weapon-in-reach? p (fp-entry-sym ee) (fp-entry-air? ee) d2 reach-g reach-a)))))))
 
 (define (ground-spotted? ally-grid enemies)
   (for/or ([ee (in-list enemies)])

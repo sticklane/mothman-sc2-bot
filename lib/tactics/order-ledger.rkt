@@ -749,7 +749,8 @@
 
 ;; Returns #t if combat unit `u` is currently in its weapon attack-point / backswing lock
 ;; or within its minimum commitment window so a new order should NOT cancel its shot!
-(define (order-ledger-unit-in-attack-swing? ledger u [frame 0])
+(define (order-ledger-unit-in-attack-swing? ledger u [frame 0]
+                                           #:in-reach? [in-reach? #f])
   (define uid (hash-ref u 'id 0))
   (define step-issued (in-progress-order-ledger-step-issued-units ledger))
   (cond
@@ -766,7 +767,10 @@
            (fast-unit-combat-stats (hash-ref u 'type 'marine))
            #f))
      (or (and check-attack-point?
-              (> (hash-ref stats 'damage-point 0.10) 0.08))
+              (> (hash-ref stats 'damage-point 0.10) 0.08)
+              ;; SC2 keeps the engaged tag during pursuit. A range check
+              ;; applies only to windup. Preserve issued and post-shot locks.
+              (or (not in-reach?) (in-reach? (hash-ref u 'engaged-target-tag))))
          (and check-backswing?
               (let ([w-period (hash-ref stats 'weapon-period 1.0)])
                 (and (> w-period 0.3)

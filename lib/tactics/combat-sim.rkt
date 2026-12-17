@@ -50,6 +50,7 @@
  (struct-out sim-unit-profile)
  lookup-sim-unit-profile
  effective-weapon-range
+ weapon-in-reach?
  SIM-LONG-RANGE-STANDOFF-TILES
  bunker-manned?
  upgrade-levels-for-unit
@@ -928,6 +929,15 @@
     [(and (not vs-air?) (eq? sym 'lurker-burrowed) (has-upgrade-sym? upgs 'seismic-spines))
      (fl+ base-r 2.0)] ; physics: Seismic Spines Lurker range 8 -> 10
     [else base-r]))
+
+(define (weapon-in-reach? profile target-sym airborne? d2 ground-range air-range)
+  (define weapon
+    (cond [airborne? air-range]
+          [(eq? target-sym 'colossus) (flmax ground-range air-range)]
+          [else ground-range]))
+  (define reach (fl+ weapon (fl+ (sim-unit-profile-radius profile)
+                                  (unit-collision-radius target-sym))))
+  (and (fl> weapon 0.0) (fl<= d2 (fl* reach reach))))
 
 (define (bucket-single-unit-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
   (define atk-sym (sim-unit-profile-sym atk-prof))
