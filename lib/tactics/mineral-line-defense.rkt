@@ -386,18 +386,6 @@
 ;; -----------------------------------------------------------------------------
 ;; Cohesive 3-Race Worker-Rush Batched Surround & FP-4b Post-Gather Guard
 ;; -----------------------------------------------------------------------------
-(define (raider-speed e sym stats)
-  (define speed (hash-ref stats 'speed))
-  (define buffs (hash-ref e 'buffs '()))
-  ;; Only project Stim while the buff is visible on this unit.
-  (if (and (list? buffs)
-           (case sym
-             [(marine) (memq 'stimpack buffs)]
-             [(marauder) (memq 'stimpack-marauder buffs)]
-             [else #f]))
-      (* speed 1.5) ; physics: Stim increases movement speed by 50%
-      speed))
-
 (define (faster-ranged-raider? e)
   (define sym (canon-unit-sym e))
   (define stats (sc2-unit-combat-stats sym))
@@ -2299,6 +2287,14 @@
      (define exposed? (make-worker-route-check step-fp home-grid #:circles effects))
      (define (route-exposed? x y tx ty #:escaping? [escaping? #f])
        (exposed? x y tx ty #:include-workers? #t #:escaping? escaping?))
+     ;; The attention controller can issue an exact point or a minimap
+     ;; click. Rounding across a tile boundary can change the entire detour.
+     (define (move-exposed? x y tx ty #:escaping? [escaping? #f])
+       (define qx (minimap-coordinate tx))
+       (define qy (minimap-coordinate ty))
+       (or (route-exposed? x y tx ty #:escaping? escaping?)
+           (and (or (not (= tx qx)) (not (= ty qy)))
+                (route-exposed? x y qx qy #:escaping? escaping?))))
      ;; A cohort already crossing to a clear base should not turn back
      ;; just because a shorter route reopened. Ignore superseded orders.
      (define (active-destination w tid)
@@ -2353,7 +2349,7 @@
        (define (clear? x y)
          (and (not (and avoid (<= (dist2d x y (car avoid) (cdr avoid)) 2.5))) ; physics: minimap MOVE snapping
               (not (worker-pursuit? x y))
-              (not (route-exposed? sx sy x y))))
+              (not (move-exposed? sx sy x y))))
        (define pursuit?
          (and (pair? miners) (pair? (cdr miners))
               (make-intercept-check (canon-unit-sym (car miners)) pursuers sx sy group-retry-sec)))
@@ -2542,7 +2538,7 @@
                           (not (worker-pursuit? px py))
                           (cons px py)))
                    (values (or first pt)
-                           (and pt (not (route-exposed? sx sy px py #:escaping? #t)) pt)))
+                           (and pt (not (move-exposed? sx sy px py #:escaping? #t)) pt)))
                  (cons (+ rcx (* 14.5 (cos base-ang))) (+ rcy (* 14.5 (sin base-ang)))))])]))
 
      ;; Dispatch batched box-select MOVE (16) for each actively evacuated multi-base mineral line
@@ -2588,7 +2584,7 @@
                        (and (>= (+ (* dx (- x mx)) (* dy (- y my))) 0.0)
                             ;; Do not cut across the source TownHall.
                             (>= (+ (* dx (- x thx)) (* dy (- y thy))) 0.0)
-                            (not (route-exposed? x y px py))))
+                            (not (move-exposed? x y px py))))
                      (cons group (cons px py))))
               (and (pair? left) (pair? right)
                    (let ([a (exit left 1)] [b (exit right -1)])
@@ -2665,9 +2661,16 @@
                       (<= (dist2d wx wy mcx mcy) 12.0)
                       (and (pair? raiders-now)
                            (<= (dist2d wx wy rcx rcy) danger-radius))))
+                ;; A confirmed move into new fire cannot wait for the
+                ;; normal group retry, even when the new shelter is near.
+                (define active (and (not clearing?) (active-destination w tid)))
+                (define cut-off?
+                  (and active in-danger-zone?
+                       (route-exposed? wx wy (hash-ref w 'order-target-x) (hash-ref w 'order-target-y)
+                                       #:escaping? #t)))
                 (define retry?
                   (and (not clearing?)
-                       (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
+                       (or cut-off? (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec))
                                 (not (= w-ab 16))
                                 ;; After a confirmed group escape, a stopped
@@ -2679,9 +2682,8 @@
                                     (worker-pursuit? wx wy melee-contact-radius))))))
                 ;; Preserve a confirmed crossing while it remains clear, even
                 ;; when a tower is still closer than the receiving hall.
-                (define active (and retry? (active-destination w tid)))
                 (define crossing?
-                  (and active
+                  (and retry? active (not cut-off?)
                        (let ([x (hash-ref w 'order-target-x)] [y (hash-ref w 'order-target-y)])
                          (define (clear? x y) (not (or (worker-pursuit? x y) (route-exposed? wx wy x y))))
                          (if (hash-has-key? patches-by-hall active)
@@ -2694,7 +2696,7 @@
                   (and retry? in-danger-zone? (not crossing?)
                        ;; A nearby idle worker has arrived. A miner with an
                        ;; active shuttle can still walk back into the raid.
-                       (or (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
+                       (or cut-off? (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
                            (memv w-ab '(166 167 295 296 298 299 1183 1184 3666 3667)))))
                 ;; Return safe arrivals to normal saturation. Keep the source
                 ;; offline and retain workers that are still exposed or en route.
@@ -2772,21 +2774,19 @@
                   (or (same? (escape-attempt-order attempt)) (same? (escape-attempt-previous attempt)))))
            (define (clear? w pt)
              (and (not (stalled? w pt))
-                  (not (route-exposed? (hash-ref w 'x) (hash-ref w 'y) (car pt) (cdr pt)
+                  (not (move-exposed? (hash-ref w 'x) (hash-ref w 'y) (car pt) (cdr pt)
                                        #:escaping? #t))))
            (define occupied? (worker-pursuit? (car target) (cdr target)))
            (define-values (direct exposed)
              (if occupied? (values '() workers) (partition (lambda (w) (clear? w target)) workers)))
            (define alternate (and (pair? exposed) (escape-destination exposed target)))
-           (define-values (split trapped)
+           ;; A rejected member must not rejoin the original batch when
+           ;; the alternate fails too. Reconsider it on the next observation.
+           (define split
              (if (and alternate (not (equal? alternate target)))
-                 (partition (lambda (w) (clear? w alternate)) exposed)
-                 (values '() exposed)))
-           ;; Keep the emergency move if no route is clear, unless it leads
-           ;; into a melee or repeats an order that never moved the worker.
-           (define primary
-             (if occupied? '() (append direct (filter-not (lambda (w) (stalled? w target)) trapped))))
-           (append (if (pair? primary) (list (cons primary target)) '())
+                 (filter (lambda (w) (clear? w alternate)) exposed)
+                 '()))
+           (append (if (pair? direct) (list (cons direct target)) '())
                    (if (pair? split) (list (cons split alternate)) '())))
          (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
@@ -2973,7 +2973,9 @@
                                       (safe-fl (hash-ref w 'y thy) thy)
                                       dx-tgt dy-tgt)
                               3.5)
-                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)))
+                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec))
+                           (not (move-exposed? (hash-ref w 'x) (hash-ref w 'y)
+                                               dx-tgt dy-tgt #:escaping? #t)))
                   (set! due-w (cons w due-w))))
               (define on-vp-w
                 (if vp-fix-raid?

@@ -5,7 +5,7 @@
          (only-in "../sc2-ground-distance.rkt" sc2-ground-bfs?)
          "../sc2-game-constants.rkt")
 
-(provide worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
+(provide raider-speed worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
          armed-cannon? cannon-worker-range air-only-weapons?)
 
 ;; A flight can threaten buildings or other aircraft without firing on
@@ -17,10 +17,56 @@
 ;; Check each segment against the threats visible on this frame.
 (define worker-radius (hash-ref (sc2-unit-combat-stats 'drone) 'radius))
 
+(define (raider-speed e sym stats)
+  (define speed (hash-ref stats 'speed))
+  (define buffs (hash-ref e 'buffs '()))
+  ;; Only project Stim while the buff is visible on this unit.
+  (if (and (list? buffs)
+           (case sym
+             [(marine) (memq 'stimpack buffs)]
+             [(marauder) (memq 'stimpack-marauder buffs)]
+             [else #f]))
+      (* speed 1.5) ; physics: Stim increases movement speed by 50%
+      speed))
+
+(define worker-speed (hash-ref (sc2-unit-combat-stats 'drone) 'speed))
+(define forecast-sec 2.0) ; physics: short crossing before the next group move retry
+
+;; Test closest approach in relative coordinates. Carry elapsed travel
+;; through terrain corners. A miner and raider visiting a point at
+;; different times do not necessarily meet there.
+(define (intercept? fp entry stats ex ey dx dy len traveled reach)
+  (define start (/ traveled worker-speed))
+  (and (< start forecast-sec)
+       (not (fp-entry-bldg? entry))
+       (let ([motion (hash-ref (frame-perception-enemy-motion fp) (fp-entry-tag entry) #f)])
+         (and motion
+              (let* ([dt (/ (fp-motion-loops motion) SC2-FASTER-FPS)]
+                     [mx (fp-motion-dx motion)]
+                     [my (fp-motion-dy motion)]
+                     [dist (sqrt (+ (* mx mx) (* my my)))]
+                     [speed (raider-speed (fp-entry-unit entry) (fp-entry-sym entry) stats)])
+                ;; Discard stale samples and jumps. Allow small collision
+                ;; displacements but never extrapolate above movement speed.
+                (and (<= (* dt worker-speed) 1.0) ; physics: one worker tile between samples
+                     (> speed 0.0)
+                     (<= dist (+ (* speed dt) (hash-ref stats 'radius)))
+                     (let* ([scale (min (/ 1.0 dt) (/ speed dist))]
+                            [vx (* mx scale)] [vy (* my scale)]
+                            [x (+ ex (* vx start))] [y (+ ey (* vy start))]
+                            [rx (- vx (* worker-speed (/ dx len)))]
+                            [ry (- vy (* worker-speed (/ dy len)))]
+                            [v2 (+ (* rx rx) (* ry ry))]
+                            [t (if (zero? v2) 0.0
+                                   (min (- forecast-sec start) (/ len worker-speed)
+                                        (max 0.0 (/ (- (+ (* x rx) (* y ry))) v2))))]
+                            [px (+ x (* rx t))] [py (+ y (* ry t))])
+                       (<= (+ (* px px) (* py py)) (* reach reach)))))))))
+
 ;; Match the two-second deployment window in the combat simulator.
 ;; Workers can pass a mobile mine before its weapon comes online.
 (define mine-deploy-distance
-  (* 2.0 (hash-ref (sc2-unit-combat-stats 'drone) 'speed))) ; physics: travel while burrowing
+  (* 2.0 worker-speed)) ; physics: travel while burrowing
 
 (define cannon-worker-range
   (+ worker-radius (unit-collision-radius 'photon-cannon)
@@ -104,7 +150,7 @@
   (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f]
                        #:gas-end [gas-end #f] #:threat? [threat? #f])
     (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty #:gas-end gas-end))]
-               [remaining mine-deploy-distance])
+               [traveled 0.0])
       (cond
         [(eq? pts 'unreachable) #t]
         [(pair? pts)
@@ -112,13 +158,11 @@
          (define dx (- (car p) x))
          (define dy (- (cdr p) y))
          (or (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
-             (and weapons? (segment-exposed? fp x y (car p) (cdr p) remaining #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
+             (and weapons? (segment-exposed? fp x y (car p) (cdr p) traveled #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
              (loop (car p) (cdr p) (cdr pts)
-                   (if (positive? remaining)
-                       (max 0.0 (- remaining (sqrt (+ (* dx dx) (* dy dy)))))
-                       0.0)))]
+                   (+ traveled (sqrt (+ (* dx dx) (* dy dy))))))]
         [else (or (and (pair? circles) (worker-route-hazard circles x y tx ty))
-                  (and weapons? (segment-exposed? fp x y tx ty remaining #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
+                  (and weapons? (segment-exposed? fp x y tx ty traveled #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.
@@ -141,13 +185,14 @@
 
 (define (worker-route-exposed? fp sx sy tx ty #:threat? [threat? #f]
                                #:include-workers? [include-workers? #f])
-  (segment-exposed? fp sx sy tx ty mine-deploy-distance #f threat? include-workers?))
+  (segment-exposed? fp sx sy tx ty 0.0 #f threat? include-workers?))
 
-(define (segment-exposed? fp sx sy tx ty remaining corner? threat? include-workers? [escaping? #f])
+(define (segment-exposed? fp sx sy tx ty traveled corner? threat? include-workers? [escaping? #f])
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
   (define len (sqrt len2))
+  (define remaining (max 0.0 (- mine-deploy-distance traveled)))
   (and (> len2 0.0)
        (fp-grid-ormap-within
         (frame-perception-enemy-all-grid fp)
@@ -193,7 +238,9 @@
                                  (+ contact (hash-ref stats 'ground-range)))])
                  ;; A flier already directly overhead cannot body-block the
                  ;; exit. Allow the workers to run out from under it.
-                 (and (<= separation2 (* reach reach))
+                 (and (or (<= separation2 (* reach reach))
+                          (and (not deploying?)
+                               (intercept? fp entry stats ex ey dx dy len traveled reach)))
                       (not (and (fp-entry-air? entry)
                                 (> len2 (* reach reach))
                                 (or (<= (+ (* ex ex) (* ey ey)) (* contact contact))

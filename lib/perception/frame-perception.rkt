@@ -38,6 +38,7 @@
  (struct-out threat-summary)
  (struct-out frame-perception)
  (struct-out fp-nova)
+ (struct-out fp-motion)
  disruptor-phased-fp-entry?
 
  ;; Single-Pass Snapshot Builder
@@ -554,6 +555,7 @@
   #:transparent)
 
 ;; Unified Layer 1 per-frame perception snapshot.
+(struct fp-motion (dx dy loops) #:transparent)
 (struct fp-nova (x y first vx vy) #:transparent)
 
 (define (disruptor-phased-fp-entry? e)
@@ -608,6 +610,7 @@
    enemy-counts
    ally-by-tag
    enemy-by-tag
+   enemy-motion
    prismatic-alignment-tags
    revealed-tags
    nova-tracks
@@ -1329,6 +1332,29 @@
   (define enemy-counts (make-hasheq))
   (define ally-by-tag (make-hasheqv))
   (define enemy-by-tag (make-hasheqv))
+  ;; Retain only the displacement between consecutive sightings, never
+  ;; the previous snapshot or a hidden unit's order or facing.
+  (define enemy-motion (make-hasheqv))
+  (define elapsed (and previous (- fr (frame-perception-frame previous))))
+  (define (record-motion! e)
+    (define tag (fp-entry-tag e))
+    (when (and elapsed (>= elapsed 0) (> tag 0) (fp-entry-combat? e)
+               (not (fp-entry-hallucination? e))
+               (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))
+      (define old (hash-ref (frame-perception-enemy-by-tag previous) tag #f))
+      (when (and old (eqv? (hash-ref old 'display-type 1) 1)
+                 (not (unit-hallucination? old))
+                 (eq? (fp-entry-sym e) (fp-sym-meta-canon (extract-meta old)))
+                 (real? (hash-ref old 'x #f)) (real? (hash-ref old 'y #f)))
+        (define dx (- (fp-entry-x e) (hash-ref old 'x)))
+        (define dy (- (fp-entry-y e) (hash-ref old 'y)))
+        (define still? (and (zero? dx) (zero? dy)))
+        (cond
+          [(and (positive? elapsed) (not still?))
+           (hash-set! enemy-motion tag (fp-motion dx dy elapsed))]
+          [(and (zero? elapsed) still?)
+           (define prior (hash-ref (frame-perception-enemy-motion previous) tag #f))
+           (when prior (hash-set! enemy-motion tag prior))]))))
   ;; Tags distinguish changes to individual squads even if the total is unchanged.
   (define prismatic-alignment-tags '())
   ;; The engine reports constant facing even as a Nova turns. Measure
@@ -1629,6 +1655,7 @@
           (hash-inc! enemy-counts sym)
           (when has-xy?
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
+            (record-motion! entry)
             (record-nova! entry)
             (grid-insert! enemy-all-cells x y entry)
             (set! enemy-all-rev (cons entry enemy-all-rev))
@@ -1986,6 +2013,7 @@
    enemy-counts
    ally-by-tag
    enemy-by-tag
+   enemy-motion
    prismatic-alignment-tags
    revealed-tags
    nova-tracks

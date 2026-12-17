@@ -63,8 +63,8 @@
 ;; An offline line can also get a HARVEST_GATHER without any MOVE.
 (define (gather-targets blocker #:third? [third? #f] #:state [state (make-worker-sat-state)]
                         #:home [home #f]
-                        #:loop [frame 11000] #:idle? [idle? #f] #:split? [split? #f])
-  (define fp (build-frame-perception frame '() '() (if blocker (list blocker) '()) '() #:race 'Zerg))
+                        #:loop [frame 11000] #:previous [prev #f] #:idle? [idle? #f] #:split? [split? #f])
+  (define fp (build-frame-perception frame '() '() (if blocker (list blocker) '()) '() #:race 'Zerg #:previous prev))
   (define ws
     (for/list ([i (in-range 16)])
       (define x (cond [(and split? (even? i)) 91.0] [(and split? third?) 53.0] [else 35.0]))
@@ -336,6 +336,39 @@
      (for ([e (list (hash-set stalker 'hallucination? #t) (hash-set stalker 'type 'phoenix)
                     (hash-set stalker 'y 48.0))])
        (check-equal? (gather-targets e) (make-list 16 502))))
+   (test-case "Travel time to the second corner exposes a crossing to an advancing Marine"
+     (define cells (make-bytes (* 128 128) 1))
+     (for* ([i (in-range 35 50)] [j (in-range 26 38)])
+       (bytes-set! cells (+ i (* 128 j)) 0))
+     (define home (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) 40 40))
+     (define (scene x y [old #f])
+       (build-frame-perception
+        (if old 44 40) '() '()
+        (list (hash 'id 411 'type 'marine 'x x 'y y 'buffs '(stimpack))) '() #:previous old))
+     (define (blocked? fp [grid home])
+       ((make-worker-route-check fp grid) 40.5 40.5 40.5 15.5 #:escaping? #t))
+     (define moving (scene 28.0 45.0 (scene 27.2 45.25)))
+     (check-false (blocked? moving #f))
+     (check-false (blocked? (scene 28.0 45.0)))
+     (check-true (blocked? moving))
+     (check-true (blocked? (scene 28.0 45.0 moving)))
+     (check-false (blocked? (scene 28.0 45.0 (scene 28.8 44.75))))
+     (check-false (blocked? (scene 28.0 45.0 (scene 28.0 45.0))))
+     (check-false (blocked? (scene 28.0 45.0 (scene 12.0 50.0)))))
+   (test-case "Transfers respect observed motion only while both sightings remain reliable"
+     (define marine (hash 'id 401 'type 'marine 'x 41.0 'y 49.0))
+     (define approaching (hash-set marine 'y 49.55))
+     (define (seen u [f 10996])
+       (build-frame-perception f '() '() (list u) '() #:race 'Zerg))
+     (check-equal? (gather-targets marine #:previous (seen approaching)) '())
+     (for ([prev (list (seen (hash-set approaching 'id 402))
+                       (seen (hash-set approaching 'type 'stalker))
+                       (seen (hash-set approaching 'display-type 2))
+                       (seen (hash-set approaching 'is-hallucination #t))
+                       (seen approaching 11004)
+                       (seen (hash-set marine 'y 50.1) 10992)
+                       (seen (hash-set marine 'y 48.45)))])
+       (check-equal? (gather-targets marine #:previous prev) (make-list 16 502))))
    (test-case "Stim lets infantry cut off a crossing outside current attack range"
      (for ([sym '(marine marauder)] [buff '(stimpack stimpack-marauder)])
        (define (escape buffs support [wire void])
@@ -440,6 +473,54 @@
      (check-false (hash-has-key? moves 100))
      (check-true (near? (hash-ref moves 101) 35.0 104.0))
      (check-true (near? (hash-ref moves 111) 90.0 40.0)))
+   (test-case "A cannon beside the rounded minimap route rules out the distant hall"
+     (define pack
+       (cons (hash 'id 350 'type 'stalker 'x 65.0 'y 40.0 'hp 80)
+             (for/list ([i (in-range 5)])
+               (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 (* i 0.5))
+                     'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
+     (define cannon (hash 'id 450 'type 'photon-cannon 'x 43.7 'y 85.0 'build-progress 1.0))
+     (define fp (build-frame-perception 11000 '() '() pack (list cannon)))
+     (define exposed? (make-worker-route-check fp #f))
+     (check-false (exposed? 35.0 40.0 35.0 104.0))
+     (check-true (exposed? 35.0 40.0 36.0 105.0))
+     (for ([pt (in-list (escape-orders #f #:third? #t #:pack pack #:building cannon))])
+       (check-false (near? pt 35.0 104.0))))
+   (test-case "Trapped workers do not rejoin a rejected batch and move once an exit opens"
+     (define open? #f)
+     (define (observe rt f obs)
+       (set! open? (>= f 11080))
+       (if open? obs
+           (hash-set obs 'enemy-units
+                     (for/list ([pt '((30.0 . 40.0) (40.0 . 40.0) (35.0 . 35.0) (35.0 . 45.0))]
+                                [tag (in-naturals 300)])
+                       (hash 'id tag 'type 'stalker 'x (car pt) 'y (cdr pt)
+                             'hp 80 'max-hp 80 'shield 80 'max-shield 80)))))
+     (define pts (escape-orders 30.0 #:observe observe #:wire (lambda (_) (check-true open?))))
+     (check-true (near? (car pts) 90.0 40.0)))
+   (test-case "New fire across a confirmed escape triggers a turn before the group retry"
+     (define first-order #f)
+     (define turned #f)
+     (define (observe rt f obs)
+       (define table (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht #hasheqv()))
+       (define prior (hash-ref table 100 #f))
+       (when (and prior (>= (vector-ref prior 1) 0))
+         (unless first-order (set! first-order (vector-ref prior 1)))
+         (when (and (not turned) (= (vector-ref prior 3) 104.0))
+           (set! turned (vector-ref prior 1))))
+       (if (not first-order) obs
+           (hash-set* obs 'enemy-buildings
+                      (list (hash 'id 450 'type 'photon-cannon 'build-progress 1.0 'x 61.0 'y 40.0))
+                      'ally-units
+                      (for/list ([w (in-list (hash-ref obs 'ally-units))])
+                        (hash-set* w 'order-ability-id 16 'order-target-x 90.0 'order-target-y 40.0)))))
+     (define pack
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 (* i 0.5))
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (define pts (escape-orders 30.0 #:third? #t #:observe observe #:pack pack))
+     (check-true (near? (car pts) 90.0 40.0))
+     (check-true (and turned (< first-order turned (+ first-order 48)))))
    (test-case "A newly open shortcut must not turn back a group already escaping safely"
      (define (exercise interrupted-ids hazard expect-early?)
        (define sent #f)
