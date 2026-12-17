@@ -27,6 +27,7 @@
          (prefix-in placement: "sc2-placement.rkt")
          "sc2-logging.rkt"
          "perception/frame-perception.rkt"
+         "perception/impact-memory.rkt"
          "sc2-placement.rkt"
          "sc2-combat-eval.rkt"
          "tactics/order-ledger.rkt"
@@ -245,6 +246,7 @@
 (define-rt-weak-state rt-macro-demand-state (make-hasheq))
 ;; Single-pass Layer 1 per-frame perception snapshot cache (`#(frame au ab eu eb skip-bo? fp)`).
 (define-rt-weak-state rt-frame-perception-box (box #f))
+(define-rt-weak-state rt-impact-memory (make-impact-memory))
 
 ;; Clean-sheet v2 engine per-runtime weak states (preserving exact 19-field live-bot-runtime ABI).
 (define-values (rt-macro-engine-state reset-rt-macro-engine-state!)
@@ -2062,6 +2064,7 @@
     (set-box! (rt-enemy-race-box rt) 'Unknown)
     (set-box! (rt-initial-enemy-race-box rt) #f)
     (set-box! (rt-frame-perception-box rt) #f)
+    (reset-impact-memory! (rt-impact-memory rt))
     (reset-rt-macro-engine-state! rt)
     (reset-rt-tactics-engine-state! rt)
     (reset-rt-worker-sat-state! rt)
@@ -2932,7 +2935,10 @@
   (cond
     [(hash? eff)
      (define raw-t (hash-ref eff 'type 'none))
-     (define t (if (symbol? raw-t) raw-t 'none))
+     (define t
+       (cond [(eqv? (hash-ref eff 'effect-id (hash-ref eff 'effect_id #f)) 11) 'corrosive-bile] ; sc2-constant: Bile
+             [(symbol? raw-t) raw-t]
+             [else 'none]))
      (define alliance
        (safe-nonneg-int (hash-ref eff 'alliance (if (hash-ref eff 'friendly? #f) 1 0)) 0)) ; physics: 1 = Self alliance
      (define friendly?
@@ -17380,7 +17386,7 @@
        (with-handlers ([exn:fail? (lambda (_e) (hash))])
          (parse-frame-state-sexp (read (open-input-string obs-or-sexp))))]
       [else (hash)]))
-  (define obs (sanitize-obs-hash raw-obs))
+  (define observed (sanitize-obs-hash raw-obs))
 
   ;; Loop 83: Inter-scenario batch reset strictly gated on `(rt-skip-build-order? rt)`.
   ;; Triggers on (a) frame rewind, (b) pause gap > 24 game loops, or (c) 0 combat-tag overlap
@@ -17391,8 +17397,8 @@
                       [(prev-f) (vector-ref tr 0)]
                       [(prev-ctags) (vector-ref tr 1)]
                       [(prev-wtags) (vector-ref tr 2)]
-                      [(curr-f) (safe-nonneg-int (hash-ref obs 'frame 0) 0)]
-                      [(curr-ctags curr-wtags) (extract-alive-ally-unit-tag-sets obs)])
+                      [(curr-f) (safe-nonneg-int (hash-ref observed 'frame 0) 0)]
+                      [(curr-ctags curr-wtags) (extract-alive-ally-unit-tag-sets observed)])
           (define frame-rewind? (and (>= prev-f 0) (< curr-f prev-f)))
           (define batch-pause? (and (>= prev-f 0) (> (- curr-f prev-f) 24)))
           (define zero-combat-overlap?
@@ -17421,6 +17427,7 @@
           do-reset?)
         #f))
 
+  (define obs (with-pending-impacts! (rt-impact-memory rt) observed))
   (set-live-bot-runtime-step-count! rt (add1 (live-bot-runtime-step-count rt)))
   (set-box! (rt-wall-aabbs-box rt) '())
   (vector-set! (rt-valid-tags-cache rt) 0 #f) ; physics: 0 cache slot cleared

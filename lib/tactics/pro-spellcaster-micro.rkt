@@ -367,6 +367,7 @@
  CORROSIVE-BILE-COOLDOWN-FRAMES
  CORROSIVE-BILE-FF-CHECK-RADIUS
  bile-worker-at-risk?
+ bile-approach-at-risk?
  corrosive-bile-target-safe?
  ANTI-ARMOR-CLAIM-RADIUS
  ANTI-ARMOR-CLAIM-TTL
@@ -2750,6 +2751,50 @@
       (dyn-fp-any-within? (frame-perception-ally-all-grid fp) tx ty radius #f worker?)
       (any-unit-within? allies tx ty radius worker?)))
 
+;; Bile can land on the melee wave chasing the target. Use observed
+;; commands, including allies outside the caster's selection. A single
+;; scout or a nearby group fighting elsewhere should not veto the shot.
+(: bile-approach-at-risk? (-> Float Float Any (Listof Any) Boolean))
+(define (bile-approach-at-risk? tx ty fp allies)
+  (define flight (/ (->float (sc2-spell-duration-frames 'corrosive-bile)) SC2-FASTER-FPS))
+  (define splash (sc2-spell-effect-radius 'corrosive-bile))
+  ;; Bound arrival by upgraded running speed. A packed group can fill
+  ;; one more body width around a shared destination.
+  (define ling-run (* flight 6.58)) ; physics: Metabolic Boost
+  (define bane-run (* flight 4.13)) ; physics: Centrifugal Hooks
+  (define radius (unit-collision-radius 'zergling))
+  (define reach (+ splash radius))
+  (define search (+ ling-run reach))
+  (define (incoming? [a : Any]) : Boolean
+    (define sym (uh-type a))
+    (and (memq sym '(zergling baneling))
+         (live-bile-ally? a)
+         (memv (dyn-hash-ref a 'order-ability-id 0) '(16 23 3674)) ; physics: move and attack
+         (let* ([tag (safe-int (dyn-hash-ref a 'order-target-id 0) 0)]
+                [enemy (and (positive? tag) (frame-perception? fp) (fp-enemy-unit-by-tag fp tag))]
+                [px (if enemy (uh-x enemy) (dyn-hash-ref a 'order-target-x #f))]
+                [py (if enemy (uh-y enemy) (dyn-hash-ref a 'order-target-y #f))])
+           (and (real? px) (real? py)
+                (or (not enemy) (and (not (uh-flying? enemy))
+                                     (eqv? (dyn-hash-ref enemy 'display-type 1) 1)))
+                (let* ([x (uh-x a)] [y (uh-y a)]
+                       [dx (- (->float px) x)] [dy (- (->float py) y)]
+                       [length (flsqrt (+ (* dx dx) (* dy dy)))]
+                       [run (if (eq? sym 'zergling) ling-run bane-run)]
+                       [along (+ (* dx (- tx x)) (* dy (- ty y)))])
+                  (and (> along 0.0)
+                       (<= (dist2 x y tx ty) (+ run reach))
+                       ;; Keep the landing point near the end of the
+                       ;; approach, not a crossing passed long before impact.
+                       (<= (dist2 (->float px) (->float py) tx ty)
+                           (+ reach (* 2.0 radius) (if enemy (unit-collision-radius (uh-type enemy)) radius)))
+                       (let ([t (min 1.0 (/ along (* length length)))])
+                         (<= (dist2 (+ x (* t dx)) (+ y (* t dy)) tx ty)
+                             (+ reach radius)))))))))
+  (if (frame-perception? fp)
+      (not (dyn-fp-count-at-most? (frame-perception-ally-ground-grid fp) tx ty search 1 #f incoming?))
+      (>= (count-units-within allies tx ty search incoming?) 2)))
+
 (: corrosive-bile-target-safe?
    (->* (Float Float (Listof Any))
         (#:ignore-expendable-lings? Boolean)
@@ -2758,6 +2803,7 @@
   (define ctx (current-spell-fp-ctx))
   (cond
     [(bile-worker-at-risk? tx ty (and ctx (spell-fp-ctx-fp ctx)) allies) #f]
+    [(bile-approach-at-risk? tx ty (and ctx (spell-fp-ctx-fp ctx)) allies) #f]
     [(null? allies) #t]
     [else
      (let loop ([rem : (Listof Any) allies]

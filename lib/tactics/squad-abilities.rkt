@@ -6605,7 +6605,8 @@
                   (and (point-in-budget-viewport? budget ptx pty)
                        (not (and (eq? ab 'corrosive-bile)
                                  (or (not (fl= ptx raw-px)) (not (fl= pty raw-py)))
-                                 (bile-worker-at-risk? ptx pty fp onscreen-units)))
+                                 (or (bile-worker-at-risk? ptx pty fp onscreen-units)
+                                     (bile-approach-at-risk? ptx pty fp onscreen-units))))
                        (if (memq tmode '(move kite))
                            (begin
                              (set! caster-leash-rev (cons (list sd cid ptx pty) caster-leash-rev))

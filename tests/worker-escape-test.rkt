@@ -5,6 +5,8 @@
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/perception/worker-route.rkt"
+         "../lib/perception/impact-memory.rkt"
+         (only-in "../lib/tactics/squad-micro.rkt" extract-live-hazards)
          "../lib/plan/worker-saturation-policy.rkt"
          "../lib/tactics/worker-escape.rkt"
          "../lib/tactics/mineral-line-defense.rkt")
@@ -22,6 +24,34 @@
 (define (plan ws enemies circles #:proposed [proposed (hasheqv)] #:path [path #f])
   (worker-escapes (build-frame-perception 11000 ws null enemies null #:race 'Zerg)
                   path ws circles (hasheqv) (lambda (w) #t) proposed))
+
+(test-case "Both squads and workers remember Bile until impact, independent of ownership"
+  (define m (make-impact-memory))
+  (define own (hash 'x 83.0 'y 40.0 'type 'corrosive-bile 'alliance 1))
+  (define hostile
+    (car (hash-ref (parse-frame-state-sexp
+                    (list 'frame-state 'effects (list (hash 'x 87.0 'y 40.0 'effect-id 11 'alliance 4))))
+                   'effects)))
+  (check-eq? (hash-ref hostile 'type) 'corrosive-bile)
+  (define (step f . effects)
+    (hash-ref (with-pending-impacts! m (hash 'frame f 'effects effects)) 'effects))
+  (define (check-hazards effects n)
+    (check-equal? (length (extract-live-hazards #f 80.0 40.0 effects)) n)
+    (check-equal? (length (extract-hostile-keepout-circles effects)) n))
+  (check-equal? (step 100 own) (list own))
+  (check-equal? (step 104 own hostile) (list own hostile))
+  (check-equal? (step 108 hostile (hash-set own 'type 'psi-storm))
+                (list hostile (hash-set own 'type 'psi-storm) own))
+  (check-hazards (step 112) 2)
+  (check-hazards (step 122) 2)
+  (check-hazards (step 123) 1)
+  (check-hazards (step 126) 1)
+  (check-hazards (step 127) 0)
+  (step 128 own)
+  (check-hazards (step 127) 0)
+  (step 130 own)
+  (reset-impact-memory! m)
+  (check-hazards (step 131) 0))
 
 (test-case "Both armies take storm damage even when SC2 omits the radius"
   (for* ([fields (list (hash 'effect-id 1) (hash 'type 'psi-storm) (hash 'type 'psionic-storm))]

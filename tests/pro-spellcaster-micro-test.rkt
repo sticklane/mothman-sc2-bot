@@ -901,6 +901,54 @@
      (check-equal? (length dirs) 1)
      (check-equal? (spell-directive-target-y (car dirs)) 58.0))
 
+   (test-case "A melee wave chasing a unit can reach Bile before it lands"
+     (define rav (mk-unit 'ravager 50.0 50.0))
+     (define target (mk-unit 'roach 57.5 50.0))
+     (define alternate (mk-unit 'roach 50.0 58.0))
+     (define pack
+       (for/list ([y '(49.8 50.2)])
+         (hash-set* (mk-unit 'zergling 44.0 y)
+                    'order-ability-id 23 'order-target-id (hash-ref target 'id))))
+     (define (shots units targets [claims (make-spell-claims)] [f 6000])
+       (define fp (build-frame-perception f (cons rav units) '() targets '() #:race 'Zerg))
+       (for/list ([d (in-list (step-pro-spellcaster-micro! (list rav) targets
+                                   #:claims claims #:current-frame f #:perception fp))]
+                  #:when (eq? (spell-directive-ability d) 'corrosive-bile))
+         (spell-directive-target-y d)))
+     (define claims (make-spell-claims))
+     (check-equal? (shots pack (list target) claims) '())
+     (check-equal? (shots pack (list target alternate) claims 6004) '(58.0))
+     (check-equal? (shots (reverse pack) (list alternate target)) '(58.0))
+     (check-equal? (shots (cdr pack) (list target)) '(50.0))
+     (for ([change (list (cons 'x 30.0) (cons 'order-target-id 0)
+                         (cons 'is-hallucination #t) (cons 'order-ability-id 0))])
+       (check-equal? (shots (cons (hash-set (car pack) (car change) (cdr change)) (cdr pack))
+                            (list target))
+                     '(50.0))))
+
+   (test-case "Protect an approaching melee group on the final viewport click"
+     (define rav (mk-unit 'ravager 50.0 50.0 #:id 760097))
+     (define target (mk-unit 'roach 57.5 50.0))
+     (define state (make-squad-ability-state))
+     (define (shot frame x y)
+       (define approaching
+         (for/list ([py '(49.9 50.1)])
+           (hash-set* (mk-unit 'baneling 49.0 py)
+                      'order-ability-id 16 'order-target-x x 'order-target-y y)))
+       (define fp (build-frame-perception frame (cons rav approaching) '() (list target) '() #:race 'Zerg))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame frame #:cam-x 45.0 #:cam-y 50.0 #:viewport-w 24.0 #:camera-fixated? #t))
+       (define-values (batches _acted)
+         (step-squad-abilities! state fp (squad-view 'main-army 'commit '(760097) #f 50.0 50.0 3.0 #f)
+                                budget (make-order-ledger) #:max-batches 1))
+       (for/list ([b (in-list batches)]
+                  #:when (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile))
+         (tactical-command-batch-target-x b)))
+     (check-equal? (shot 6000 57.5 50.0) '())
+     (check-equal? (shot 6004 55.8 50.0) '())
+     (check-equal? (shot 6008 45.0 50.0) '(56.75)))
+
    (test-case "Moving a cast inside the camera must not move it onto a miner"
      (define rav (mk-unit 'ravager 50.0 50.0 #:id 760099))
      (define tgt (mk-unit 'roach 57.5 50.0))

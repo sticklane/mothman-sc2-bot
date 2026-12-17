@@ -36,6 +36,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - When a group's center is unwalkable, anchor the route at the nearest reachable member in Layer 1. Test the issued moves with a guarded crossing and again after it opens.
   - Use the same ground distances and corner rules for approaches between any two bases. Cache terrain by map and destination. Recheck weapons on every segment against the current frame. Test a guarded detour away from the starting base and a changed crossing.
   - Use grounded units for terrain height. Flying allies can provide vision. Flight altitude cannot establish a ramp or clear a hold. Test mixed defenders, actual high ground and airborne spotters through both staging and engagement orders.
+  - Track delayed impacts once in perception. Test the gap between the last marker and damage, overlapping impacts, expiry and scenario reset for both worker and squad consumers.
   - Normalize active buffs in Layer 1 for all consumers, including typed tactics. Check numeric IDs against live game data and test both symbols and raw IDs through activation, expiration and a different effect on the same target.
   - Track moving spells by tag across visible frames in Layer 1. Use observed displacement and bound projections by speed and remaining lifetime. Test first sight, turns, loss of vision and rewinds. Check that squad and worker exits survive selection and batching within the normal camera and action limits.
   - Attribute reveals by alliance and coverage in Layer 1. Use the live effect radius or spell specification. A hostile scan can expose our units but cannot confirm an enemy base is empty. Test both sides, partial coverage, movement and expiry, including reused squad verdicts.
@@ -120,6 +121,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Owns:** Pure tactical execution (concave/pre-arc/ramp positioning, unit modes, spellcasting, transport/Nydus drops, multiprong harass).
 - **Rules:**
   - Consume Layer 1 `frame-perception` (via optional `#:perception [fp #f]` for backward-compatible standalone tests) and the Layer 3 squad views.
+  - Check delayed area spells against allied approaches as well as current positions. Include issued point and unit orders from outside the caster group. Recheck adjusted clicks and test that a rejected shot leaves the caster free for a safe target.
   - Check weapon eligibility per member before a direct attack consumes the squad's order budget. A mixed selection can contain units that cannot hit the chosen target. Preserve legal shots at targets vulnerable to both air and ground weapons.
   - Carry a rooted unit's current squad objective through mode changes. Verify release with and without control groups, continued local fire, and a camera visit when repeated orders leave its observed mode unchanged.
   - Validate every worker in an escape batch against the exact and rounded clicks. Never reinsert rejected workers when a fallback fails. Recheck confirmed moves when a path becomes dangerous and test that a clear route restores movement.
