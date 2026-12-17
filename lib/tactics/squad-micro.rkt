@@ -1993,9 +1993,14 @@
        (if (boolean? allow-creep-tumors-arg)
            allow-creep-tumors-arg
            (zero-armed-enemies-in-weapon-window? ready-units enemy-entries scx scy)))
-     (define any-ally-air-target?
-       (for/or ([au (in-list ready-units)])
-         (or (uh-flying? au) (eq? (uh-sym au) 'colossus))))
+     ;; Value only weapons that can hit this group. A Colossus gives
+     ;; both air and ground weapons a legal target.
+     (define-values (any-ally-air-target? any-ally-ground-target?)
+       (for/fold ([air? #f] [ground? #f])
+                 ([au (in-list ready-units)] #:break (and air? ground?))
+         (define flying? (uh-flying? au))
+         (values (or air? flying? (eq? (uh-sym au) 'colossus))
+                 (or ground? (not flying?)))))
      (define any-ally-stealth?
        (for/or ([au (in-list ready-units)])
          (raid-detector-sensitive? (uh-sym au) au)))
@@ -2220,9 +2225,12 @@
                                     a-per)
                                0.0))
              (define max-dps
-               (if (and (raid-aa-tower? prof-sym) (not any-ally-air-target?) (not any-ally-stealth?))
-                   g-dps
-                   (flmax g-dps a-dps)))
+               (cond
+                 [(not any-ally-ground-target?) a-dps]
+                 ;; Keep detection pressure on a cloaked ground raid.
+                 [(or any-ally-air-target? (and any-ally-stealth? (raid-aa-tower? prof-sym)))
+                  (flmax g-dps a-dps)]
+                 [else g-dps]))
              (define has-cargo?
                (and ship-target? (not (micro-entry-unloaded-transport-or-detector? ee))))
              (define bldg-done? (or (not (fp-entry-bldg? ee)) (fl>= (uh-progress u-hash) 0.999))) ; physics: >=99.9% completed structure

@@ -52,6 +52,7 @@
  bunker-manned?
  upgrade-levels-for-unit
  compute-side-sustain-and-spells
+ add-caster-energy-key
  point-segment-dist-sq
  resolve-local-choke-width
  sim-verdict-cvar-net-delta
@@ -434,7 +435,7 @@
    spread
    flying?
    undetected?
-   energy-tot
+   energies                  ;; Positive observations, one per unit. Never pool cast costs.
    rep-tag
    min-ehp-frac)
   #:transparent)
@@ -513,6 +514,16 @@
        [(eq? sym 'shield-battery)
         50.0] ; physics: LotV Shield Battery 50.0 starting energy when energy field is omitted
        [else 0.0])]))
+
+;; The simulated spells have costs in multiples of 25. Keep each caster
+;; separate so two partial charges cannot look like one ready spell.
+(define (add-caster-energy-key key ee)
+  (define sym (if (fp-entry? ee) (fp-entry-sym ee) (u-sym ee)))
+  (case sym
+    [(queen sentry high-templar ghost infestor infestor-burrowed viper raven)
+     (define energy (u-energy ee sym))
+     (cons (vector (u-tag ee) sym (flfloor (fl/ energy 25.0))) key)] ; physics: spell energy quantum
+    [else key]))
 
 (define (u-hallucination? u)
   (define h (u-raw-hash u))
@@ -814,13 +825,14 @@
                   (vector-set! cur 4 (fl+ (vector-ref cur 4) ux))
                   (vector-set! cur 5 (fl+ (vector-ref cur 5) uy))
                   (vector-set! cur 6 (fl+ (vector-ref cur 6) z))
-                  (vector-set! cur 7 (fl+ (vector-ref cur 7) en))
+                  (when (fl> en 0.0) (vector-set! cur 7 (cons en (vector-ref cur 7))))
                   (vector-set! cur 8 (cons (cons ux uy) (vector-ref cur 8)))
                   (when aligned? (vector-set! cur 12 (add1 (vector-ref cur 12))))
                   (when (and (> tag 0) (fl< u-ehp-frac (vector-ref cur 11)))
                     (vector-set! cur 10 tag)
                     (vector-set! cur 11 u-ehp-frac)))
-                (let ([fresh (vector prof 1 hp sh ux uy z en (list (cons ux uy)) undet? tag u-ehp-frac
+                (let ([fresh (vector prof 1 hp sh ux uy z (if (fl> en 0.0) (list en) '())
+                                     (list (cons ux uy)) undet? tag u-ehp-frac
                                      (if aligned? 1 0))])
                   (hash-set! acc-ht key fresh)
                   (set! last-group fresh)))
@@ -988,7 +1000,7 @@
 (define (battery-bucket-sps b side-bldgs)
   (define cnt-i (sim-bucket-count0 b))
   (define cnt (exact->inexact cnt-i))
-  (define en (sim-bucket-energy-tot b))
+  (define en (for/fold ([total 0.0]) ([e (in-list (sim-bucket-energies b))]) (fl+ total e)))
   (define bx (sim-bucket-cx b))
   (define by (sim-bucket-cy b))
   (define r2-oc (fl* SIM-BATTERY-OVERCHARGE-RADIUS SIM-BATTERY-OVERCHARGE-RADIUS))
@@ -1060,47 +1072,71 @@
                  0))))
      (fl* (exact->inexact (min max-slots n-scvs)) SIM-SCV-REPAIR-HPS)]))
 
+;; The public summary has no opposing formation. Preserve its aggregate
+;; estimate while the rollout below assigns Bomb damage to aircraft only.
 (define (compute-side-sustain-and-spells buckets #:units [side-units '()] #:buildings [side-bldgs '()])
+  (define-values (heal burst area disables shield? bomb-hits)
+    (forecast-spells buckets side-units side-bldgs #t))
+  (values heal burst (fl+ area (fl* (exact->inexact bomb-hits) (sc2-spell-base-damage 'parasitic-bomb)))
+          disables shield?))
+
+(define (forecast-spells buckets side-units side-bldgs air-target?)
+  (define bomb-hits 0)
   (define heal-hps (adjacent-repair-scv-hps buckets side-units))
   (define burst-pool 0.0)
   (define untargeted-aoe-dmg 0.0)
   (define disable-siege-count 0)
   (define has-gs? #f)
+  (define (add-damage! amount)
+    (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg amount)))
   (for ([b (in-list buckets)])
     (define sym (sim-unit-profile-sym (sim-bucket-prof b)))
     (define cnt (exact->inexact (sim-bucket-count0 b)))
-    (define en (sim-bucket-energy-tot b))
     (case sym
       [(medivac)
        (set! heal-hps (fl+ heal-hps (fl* cnt SIM-MEDIVAC-HEAL-HPS)))]
       [(shield-battery)
        (set! heal-hps (fl+ heal-hps (battery-bucket-sps b side-bldgs)))]
-      [(queen)
-       (define casts (flfloor (fl/ en SIM-QUEEN-TRANSFUSE-COST)))
-       (set! burst-pool (fl+ burst-pool (fl* casts SIM-QUEEN-TRANSFUSE-HP)))]
-      [(sentry)
-       (when (fl>= en 75.0) (set! has-gs? #t))] ; physics: Guardian Shield 75 energy
-      [(high-templar)
-       (define storms (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0)))) ; physics: Psi Storm 75 energy
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* storms 180.0)))] ; physics: 80 dmg x ~2.25 avg targets
-      [(ghost)
-       (define casts (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* casts 160.0)))] ; physics: EMP/Snipe impulse
       [(ravager)
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* cnt 60.0)))] ; physics: Corrosive Bile 60 spell dmg
-      [(infestor infestor-burrowed)
-       (define fungals (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* fungals 110.0)))] ; physics: Fungal AoE impulse
-      [(viper)
-       (define casts (exact-floor (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))) ; physics: Abduct/BlindingCloud 75 energy
-       (define pbombs (flmin cnt (flfloor (fl/ en 125.0)))) ; physics: Parasitic Bomb 125 energy
-       (set! disable-siege-count (+ disable-siege-count casts))
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* pbombs 240.0)))] ; physics: 120 dmg x ~2.0 clumped air hulls
-      [(raven)
-       (define casts (exact-floor (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0)))))
-       (set! disable-siege-count (+ disable-siege-count casts))]
-      [else (void)]))
-  (values heal-hps burst-pool untargeted-aoe-dmg disable-siege-count has-gs?))
+       (add-damage! (fl* cnt 60.0))] ; physics: Corrosive Bile
+      [else
+       ;; Count only future casts. Missing or depleted observations do not
+       ;; establish a cast, and one charged caster cannot fund another.
+       (for ([en (in-list (sim-bucket-energies b))])
+         (case sym
+           [(queen)
+            (define casts (flfloor (fl/ en SIM-QUEEN-TRANSFUSE-COST)))
+            (set! burst-pool (fl+ burst-pool (fl* casts SIM-QUEEN-TRANSFUSE-HP)))]
+           [(sentry)
+            (when (fl>= en (sc2-spell-energy 'guardian-shield)) (set! has-gs? #t))]
+           [(high-templar)
+            (when (fl>= en (sc2-spell-energy 'psi-storm)) (add-damage! 180.0))] ; physics: Storm on a cluster
+           [(ghost)
+            (when (fl>= en (sc2-spell-energy 'emp-round)) (add-damage! 160.0))] ; physics: EMP impulse
+           [(infestor infestor-burrowed)
+            (when (fl>= en (sc2-spell-energy 'fungal-growth)) (add-damage! 110.0))] ; physics: Fungal on a cluster
+           [(viper)
+            (define bomb (sc2-spell-energy 'parasitic-bomb))
+            (define bomb? (and air-target? (fl>= en bomb)))
+            (when bomb? (set! bomb-hits (+ 2 bomb-hits))) ; physics: estimate two clumped aircraft per Bomb
+            (when (fl>= (if bomb? (fl- en bomb) en) (sc2-spell-energy 'abduct))
+              (set! disable-siege-count (add1 disable-siege-count)))]
+           [(raven)
+            (when (fl>= en (sc2-spell-energy 'interference-matrix))
+              (set! disable-siege-count (add1 disable-siege-count)))]))]))
+  (values heal-hps burst-pool untargeted-aoe-dmg disable-siege-count has-gs? bomb-hits))
+
+;; Buckets are ordered by value. Spend each estimated hit on a distinct
+;; living aircraft. Ground units cannot absorb surplus Bomb damage.
+(define (apply-bomb-hits! hits buckets hp damage)
+  (when (> hits 0)
+    (define per-unit (sc2-spell-base-damage 'parasitic-bomb))
+    (for/fold ([left hits]) ([b (in-vector buckets)] [i (in-naturals)]
+                             #:break (zero? left)
+                             #:when (and (sim-bucket-flying? b) (fl> (flvector-ref hp i) 0.0)))
+      (define n (min left (sim-bucket-count0 b)))
+      (flvector-set! damage i (fl+ (flvector-ref damage i) (fl* per-unit (exact->inexact n))))
+      (- left n))))
 
 (define (precompute-engagement-tables a-buckets e-buckets
                                        a-upgs e-upgs
@@ -1200,22 +1236,35 @@
       (set! e-gnd-cnt0 (fl+ e-gnd-cnt0 fcnt))))
 
   (define ally-has-anti-queen-spell?
-    (for/or ([b (in-list a-buckets)])
-      (define asym (sim-unit-profile-sym (sim-bucket-prof b)))
-      (define aen (sim-bucket-energy-tot b))
-      (and (memq asym '(ghost high-templar viper))
-           (or (fl<= aen 0.0) (fl>= aen 50.0))))) ; physics: EMP (75), Feedback (50), or Blinding Cloud (100) counters Transfuse
-  (when (and (>= n-e-queens 8) (not ally-has-anti-queen-spell?)) ; pro-data: >= 8 mass Queens sustain via chained Transfuse
+    (and (> n-e-queens 0)
+         (for/or ([b (in-list a-buckets)])
+           (case (sim-unit-profile-sym (sim-bucket-prof b))
+             [(ghost)
+              (for/or ([en (in-list (sim-bucket-energies b))])
+                (fl>= en (sc2-spell-energy 'emp-round)))]
+             [(high-templar)
+              ;; Reserve Storm first. Feedback can use the remainder.
+              (define storm (sc2-spell-energy 'psi-storm))
+              (for/or ([en (in-list (sim-bucket-energies b))])
+                (fl>= (if (fl>= en storm) (fl- en storm) en) (sc2-spell-energy 'feedback)))]
+             [else #f]))))
+  (define ready-queens
+    (if (>= n-e-queens 8) ; pro-data: mass Queen sustain threshold
+        (for*/sum ([b (in-list e-buckets)] #:when (eq? (sim-unit-profile-sym (sim-bucket-prof b)) 'queen)
+                   [en (in-list (sim-bucket-energies b))] #:when (fl>= en SIM-QUEEN-TRANSFUSE-COST))
+          1)
+        0))
+  (when (and (>= ready-queens 8) (not ally-has-anti-queen-spell?)) ; pro-data: mass Queens sustain via chained Transfuse
     (define queen-ehp-mult
-      (fl+ 1.0 (fl* 0.65 (clamp-fl (fl/ (fl- (exact->inexact n-e-queens) 6.0) 18.0) 0.0 1.0)))) ; physics: mass Queen EHP multiplier
+      (fl+ 1.0 (fl* 0.65 (clamp-fl (fl/ (fl- (exact->inexact ready-queens) 6.0) 18.0) 0.0 1.0)))) ; physics: mass Queen EHP multiplier
     (for ([j (in-range ne)])
       (when (eq? (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec j))) 'queen)
         (flvector-set! e-ehp0 j (fl* (flvector-ref e-ehp0 j) queen-ehp-mult)))))
 
-  (define-values (a-heal-hps a-burst a-aoe-imp a-disables a-gs?)
-    (compute-side-sustain-and-spells a-buckets #:units ally-units #:buildings ally-bldgs))
-  (define-values (e-heal-hps e-burst e-aoe-imp e-disables e-gs?)
-    (compute-side-sustain-and-spells e-buckets #:units enemy-units #:buildings enemy-bldgs))
+  (define-values (a-heal-hps a-burst a-aoe-imp a-disables a-gs? a-bomb-hits)
+    (forecast-spells a-buckets ally-units ally-bldgs (ormap sim-bucket-flying? e-buckets)))
+  (define-values (e-heal-hps e-burst e-aoe-imp e-disables e-gs? e-bomb-hits)
+    (forecast-spells e-buckets enemy-units enemy-bldgs (ormap sim-bucket-flying? a-buckets)))
   (void e-disables)
 
   (define eff-e-burst (if ally-has-anti-queen-spell? (fl* 0.25 e-burst) e-burst)) ; physics: EMP/Feedback drains Queen burst pool
@@ -1495,7 +1544,8 @@
           a-heal-hps a-aoe-imp a-disables
           e-heal-hps e-aoe-imp ally-escape-speed
           pair-dist-commit ae-prd ea-prd
-          frontal-siege-charge? max-ent-rng tempest-poke-bleed?))
+          frontal-siege-charge? max-ent-rng tempest-poke-bleed?
+          a-bomb-hits e-bomb-hits))
 
 (define (ground-melee-bucket? b)
   (define p (sim-bucket-prof b))
@@ -1562,6 +1612,8 @@
   (define frontal-siege-charge? (vector-ref pre 29))
   (define max-ent-rng (vector-ref pre 30))
   (define tempest-poke-bleed? (vector-ref pre 31))
+  (define a-bomb-hits (vector-ref pre 32))
+  (define e-bomb-hits (vector-ref pre 33))
 
   (define a-ehp (flvector-copy a-ehp0))
   (define e-ehp (flvector-copy e-ehp0))
@@ -1595,7 +1647,6 @@
 
   (define bucket-fired-vec (make-vector (max 1 na) #f))
   (define ally-lost-pre-first-shot 0.0)
-  (define aoe-applied? #f)
 
   (define dmg-to-e (make-flvector (max 1 ne) 0.0))
   (define dmg-to-a (make-flvector (max 1 na) 0.0))
@@ -1719,9 +1770,10 @@
                                        (melee-advance step-close d best-rng)
                                        step-close))
                     (close-row! i step-close))]))))
-      (when (and (not aoe-applied?) (= step 1) (fl> a-aoe-imp 0.0) (> ne 0))
-        (set! aoe-applied? #t)
-        (flvector-set! dmg-to-e 0 (fl+ (flvector-ref dmg-to-e 0) a-aoe-imp))))
+      (when (and (= step 1) (> ne 0))
+        (apply-bomb-hits! a-bomb-hits e-vec e-ehp dmg-to-e)
+        (when (fl> a-aoe-imp 0.0)
+          (flvector-set! dmg-to-e 0 (fl+ (flvector-ref dmg-to-e 0) a-aoe-imp)))))
 
     ;; 2. Enemy buckets act (unboxed flvector lookups only)
     (define enemy-siege-anchor-alive?
@@ -1849,13 +1901,14 @@
         (when (fl> movement 0.0)
           (close-row! i movement)
           (flvector-set! pending-close i 0.0))))
-    (when (and (= step 1) (fl> e-aoe-imp 0.0) (> na 0))
+    (when (and (= step 1) (or (fl> e-aoe-imp 0.0) (> e-bomb-hits 0)) (> na 0))
       (define any-close?
         (for/or ([i (in-range na)] #:when (fl> (flvector-ref a-ehp i) 0.0))
           (define row (* i ne))
           (for/or ([j (in-range ne)] #:when (fl> (flvector-ref e-ehp j) 0.0))
             (fl<= (flvector-ref pair-dist (+ row j)) 10.5)))) ; physics: Storm/EMP/Nova cast envelope
       (when any-close?
+        (apply-bomb-hits! e-bomb-hits a-vec a-ehp dmg-to-a)
         (flvector-set! dmg-to-a 0 (fl+ (flvector-ref dmg-to-a 0) e-aoe-imp))))
 
     ;; 3. Under Retreat mode, separation grows by escape velocity delta (accounting for turnaround under artillery)
@@ -1971,7 +2024,7 @@
        (define sh-tot (fl* fcnt (sim-unit-profile-max-shield prof)))
        (define spread (flmax (sim-unit-profile-radius prof) (fl* 0.55 (flsqrt fcnt)))) ; physics: 2D formation spread
        (cons (sim-bucket prof cnt hp-tot sh-tot fx fy fz spread
-                         (sim-unit-profile-flying? prof) #f 0.0 0 1.0)
+                         (sim-unit-profile-flying? prof) #f '() 0 1.0)
              acc))]))
 
 (define (compute-enemy-conflict-locus enemy-units enemy-buildings eval-x eval-y)
@@ -2986,7 +3039,8 @@
        (for/list ([ee (in-list enemy-entries)] #:when (fp-entry-bldg? ee))
          (fp-entry-unit ee)))
      (define ally-dets
-       (for/list ([ee (in-list (frame-perception-ally-detectors fp))])
+       (for/list ([ee (in-list (frame-perception-ally-detectors fp))]
+                  #:unless (hash-has-key? seen-squad-tags (u-tag ee)))
          (if (fp-entry? ee) (fp-entry-unit ee) ee)))
      (define ally-sdef
        (for/list ([ee (in-list (frame-perception-ally-static-def fp))])

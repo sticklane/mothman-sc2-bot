@@ -4862,6 +4862,10 @@
         (define ee (vector-ref ev0 i))
         (and (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
              (not (entry-is-fog-snapshot? ee))))))
+  ;; Include support casters even if a detector is assigned to another squad.
+  (define caster-key
+    (for/fold ([key '()]) ([u (in-list (frame-perception-ally-spellcasters fp))])
+      (add-caster-energy-key key u)))
   (define-values (vis-enemy-combat-sup vis-enemy-combat-val vis-enemy-mobile-sup vis-enemy-mobile-val)
     (let* ([eg0 (frame-perception-enemy-all-grid fp)]
            [ev0 (spatial-grid-entries eg0)])
@@ -4874,6 +4878,7 @@
         (define ee (vector-ref ev0 i))
         (define esym (fp-entry-sym ee))
         (define bldg? (fp-entry-bldg? ee))
+        (set! caster-key (add-caster-energy-key caster-key ee))
         (if (and (not (hash-ref ENDGAME-NOISE-SYMS esym #f))
                  (not (entry-is-fog-snapshot? ee))
                  (not (entry-is-hallucination? ee))
@@ -10312,7 +10317,7 @@
        (define sim-memo-by-sid
          (hash-ref! *squad-sim-verdict-memo-ht* reg (lambda () (make-hasheq))))
        (define sim-memo-sig
-         (vector tags
+         (vector tags caster-key
                  (frame-perception-prismatic-alignment-tags fp)
                  (frame-perception-revealed-tags fp)
                  (inexact->exact (round (* 2.0 cx))) ; physics: 0.5t squad centroid resolution
