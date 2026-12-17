@@ -93,10 +93,15 @@ else
     mapfile -t tests <"$state/suites"
     raco make -j 3 "${checks[@]}" "${tests[@]}"
     # Top-level RackUnit failures and custom runners must both stop packaging.
-    {
+    # The native smoke tests append match summaries even on failed runs.
+    # Preserve the pinned source tree for packaging and for the next attempt.
+    (
+        telemetry=data/racket_native_match_telemetry.jsonl
+        cp -p -- "$telemetry" "$zo/telemetry"
+        trap 'cp -p -- "$zo/telemetry" "$telemetry"' EXIT
         raco test --direct ++arg --full tests/run-all-tests.rkt &&
         raco test "${checks[@]}"
-    } 2>&1 | tee "$state/test.log"
+    ) 2>&1 | tee "$state/test.log"
     if grep -Eq '^FAILURE|^ERROR|^FAIL |[1-9][0-9]* failed|[1-9][0-9]* failure\(s\)' "$state/test.log"; then exit 1; fi
     show_release_step "Building $MOTHMAN_BUILD_VERSION and verifying SC2 startup"
     racket ladder/build-aiarena-zip.rkt --all-races
