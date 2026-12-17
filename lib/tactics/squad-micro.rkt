@@ -4611,6 +4611,9 @@
                      (squad-record-last-offscreen-y sq))
              OFFSCREEN-MINIMAP-GRID-TILES))
      (define v-off (squad-record-verdict sq))
+     (define battery-rally-off?
+       (and (eq? sid 'home-defense) (eq? st 'stage) (hash? nav-meta)
+            (hash-ref nav-meta 'battery-rally? #f)))
      (define home-def-muster-move-only?
        (and (eq? sid 'home-defense)
             (memq st '(retreat regroup stage))
@@ -4685,6 +4688,7 @@
            cohort-retreat-off?
            outer-wave-muster-off?
            home-def-muster-move-only?
+           battery-rally-off?
            burrowed-mine-melee-off?
            (and tank-standoff-off #t)
            (and harass-flank-wp #t)
@@ -8980,6 +8984,21 @@
      ;; Priority 2 & 3: State-Driven Group Micro
      (when (and (> rem 0) (pair? rem-units))
        (cond
+         [(and (eq? sid 'home-defense) (eq? st 'stage)
+               (hash? nav-meta) (hash-ref nav-meta 'battery-rally? #f))
+          ;; Hold lets units already in formation shoot without following a retreating target.
+          (define ax (squad-record-anchor-x sq))
+          (define ay (squad-record-anchor-y sq))
+          (define-values (settled moving)
+            (partition (lambda (u)
+                         (define-values (x y) (uh-xy u scx scy))
+                         (fl<= (dist2d x y ax ay) 2.5)) ; physics: formation around one minimap click
+                       rem-units))
+          (when (pair? moving)
+            (try-emit-point! 'batch-move 'move (map uh-tag moving) ax ay))
+          (when (and (> rem 0) (pair? settled))
+            (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-hold
+                                               'hold-position (map uh-tag settled) 0 #f #f #f)))]
          [(eq? sid 'recon-scout)
           (define recon-flee
             (for/or ([u (in-list rem-units)])

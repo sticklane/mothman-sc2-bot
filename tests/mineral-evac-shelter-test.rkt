@@ -112,3 +112,29 @@
   (for ([move routed])
     (check-true (shelf? (floor (car move)) (floor (cadr move))) (format "~a" move))
     (check-equal? (caddr move) 16)))
+
+(test-case "An isolated pursuer keeps stopped evacuees moving beyond the source line"
+  ;; 5211054-1. The bulk of the raid stayed at the Nexus. A few Marines
+  ;; followed workers past the point where the line and raid center were far away.
+  (define raid
+    (for/list ([i (in-range 16)])
+      (unit (+ 300 i) 'marine (+ 49.0 (* i 0.25)) 44.5 45)))
+  (define pursuit (cons (unit 399 'marine 43.0 42.0 45) raid))
+  (define (run foes order [walkable? (lambda (x y) #t)])
+    (define result
+      (escape 47.0 45.5 raid foes walkable? #:order order
+              #:targets '((21.5 . 49.5))))
+    (check-true (pair? (car result)))
+    (cadr result))
+  (check-equal? (run raid 'idle) '())
+  (check-equal? (run pursuit 'moving) '())
+  ;; With the receiving base cut off, all distant exits on this shelf
+  ;; would send workers back into the pursuer.
+  (define blocked
+    (list* (unit 399 'marine 39.5 39.5 45) (unit 398 'marine 29.5 43.5 45) raid))
+  (check-equal? (run blocked 'idle (lambda (x y) (>= x 40))) '())
+  (define moves (run pursuit 'idle))
+  (check-true (pair? moves))
+  (for ([move moves])
+    (check-true (< (car move) 27.0))
+    (check-equal? (caddr move) 16)))

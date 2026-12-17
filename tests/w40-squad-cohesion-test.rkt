@@ -1283,7 +1283,7 @@
   (define reg-bat (make-squad-registry))
   (define p-ths-bat (list (mk-bldg 'nexus 32.0 32.0)
                           (mk-bldg 'nexus 52.0 32.0)
-                          (mk-bldg 'shield-battery 58.0 36.0 #:hp 150.0 #:sh 150.0)))
+                          (hash-set (mk-bldg 'shield-battery 58.0 36.0 #:hp 150.0 #:sh 150.0) 'energy 100.0)))
   (define imm-solo (list (mk-unit 'immortal 57.0 35.5 #:id 980201)
                          (mk-unit 'stalker 56.5 35.0 #:id 980202))) ; escort = 2.0 < 8.0 sup
   (define far-roaches (mk-many 'roach 4 76.0 42.0 1.5)) ; 19t from ShieldBattery (58,36), <=38t from Natural (52,32)

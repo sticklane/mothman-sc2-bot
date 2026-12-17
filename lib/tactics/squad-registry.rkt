@@ -26,6 +26,7 @@
          "../neural/goal-cortex.rkt"
          "tactics-types.rkt"
          "reaper-height.rkt"
+         "battery-rally.rkt"
          (only-in "retreat-route.rkt" withdrawal-step)
          "combat-sim.rkt"
          (only-in "transport-drop-micro.rkt"
@@ -6265,7 +6266,7 @@
                       (cons (clamp-fl (fl+ bx (fl* 5.0 (fl/ vx vd))) 8.0 248.0) ; physics: 5.0t rear-of-base muster pocket
                             (clamp-fl (fl+ by (fl* 5.0 (fl/ vy vd))) 8.0 248.0))))])
           (clamp-muster-outside-enemy-14t raw-pt home-xy))))
-  (define rear-muster-anchor
+  (define shared-rear-muster-anchor
     (if (and (or home-def-trickle-muster-hold? outer-base-wave-muster-hold?
                  hd-early-wipe-latched? main-early-wipe-latched?
                  hd-def-outnumbered-latched? main-def-outnumbered-latched?
@@ -8933,6 +8934,15 @@
                                  (fl>= (to-fl (hash-ref b 'build-progress 1.0) 1.0) 0.999)))) ; physics: completed producer
                   (let ([e (argmin (lambda (u) (dist2d cx cy (fp-entry-x u) (fp-entry-y u))) ents)])
                     (cons (fp-entry-x e) (fp-entry-y e))))))
+       (define covered-natural
+         (and (eq? sid 'home-defense) has-distinct-nat? main-unbreached-22?
+              (not skirmish-mode?) (not last-stand-breach?) (not hd-has-leased-workers?)
+              (battery-rally fp nat-spine-xy ents)))
+       (define covered-rear
+         (and covered-natural safe-main-nat-unbreached?
+              (not (fp-active-enemy-combat-within? fp (car covered-natural) (cdr covered-natural) 18.0)) ; physics: rear muster clearance
+              covered-natural))
+       (define rear-muster-anchor (or covered-rear shared-rear-muster-anchor))
        (define defended-line #f)
        (define secondary-raiders #hasheqv())
        (define squad-obj
@@ -11315,7 +11325,8 @@
        ;; and exits 'retreat -> 'stage once arriving <=10t of muster with zero lethal fire OR after <=8.0s (180f) dwell,
        ;; or re-commits cleanly once pooled parity recovers >=0.72x!
        (define base-def-retreat-anchor
-         (compute-rear-muster-behind-intact-base (or siege-locus-xy (cons eval-x eval-y))))
+         (or covered-rear
+             (compute-rear-muster-behind-intact-base (or siege-locus-xy (cons eval-x eval-y)))))
        (define defend-outnumbered-disengage?
          (let* ([latch-k (cons 'defend-outnumbered-retreat sid)]
                 [prev-latched? (eq? (hash-ref v-sweep-ht latch-k #f) #t)]
@@ -11944,6 +11955,12 @@
                           (>= (vector-length prev-ir) 3) ; governor-param: 3-slot inner regroup latch
                           (>= frame (vector-ref prev-ir 0))
                           (<= frame (vector-ref prev-ir 1)))]
+                    [safe-prev-ir
+                     (and prev-ir-ok?
+                          (let ([pt (vector-ref prev-ir 2)])
+                            (if (fp-active-enemy-combat-within? fp (car pt) (cdr pt) OFFBASE-MUSTER-ENEMY-CLEAR-DIST)
+                                (vector (vector-ref prev-ir 0) (vector-ref prev-ir 1) cohort-retreat-anchor)
+                                prev-ir)))]
                     [emergency-release?
                      (or skirmish-mode?
                          last-th-existential-breach?
@@ -11972,15 +11989,15 @@
                  [(or cohort-retreat-latched? early-wipe-disengage-active? outer-base-negative-slope-breakoff?)
                   (define start-f (if prev-ir-ok? (vector-ref prev-ir 0) frame))
                   (define max-f (if prev-ir-ok? (vector-ref prev-ir 1) (+ frame INNER-REGROUP-PARITY-HOLD-MAX-FRAMES)))
-                  (define anc (if prev-ir-ok? (vector-ref prev-ir 2) cohort-retreat-anchor))
+                  (define anc (if safe-prev-ir (vector-ref safe-prev-ir 2) cohort-retreat-anchor))
                   (define latch-vec (vector start-f max-f anc))
                   (hash-set! v-sweep-ht ir-k latch-vec)
                   (when use-shared? (hash-set! v-sweep-ht shared-k latch-vec))
                   (values (not cohort-retreat-latched?) anc)]
-                 [(and prev-ir-ok? (not parity-restored?))
-                  (hash-set! v-sweep-ht ir-k prev-ir)
-                  (when use-shared? (hash-set! v-sweep-ht shared-k prev-ir))
-                  (values #t (vector-ref prev-ir 2))]
+                 [(and safe-prev-ir (not parity-restored?))
+                  (hash-set! v-sweep-ht ir-k safe-prev-ir)
+                  (when use-shared? (hash-set! v-sweep-ht shared-k safe-prev-ir))
+                  (values #t (vector-ref safe-prev-ir 2))]
                  [else
                   (hash-remove! v-sweep-ht ir-k)
                   (when use-shared? (hash-remove! v-sweep-ht shared-k))
@@ -12884,6 +12901,12 @@
                            (not (and (hash? ph) (eq? (hash-ref ph 'flying? #f) #t)))
                            (fl<= (dist2d cx cy (rec-x pe -999.0) (rec-y pe -999.0)) 18.0)))))) ; physics: 0 grounded producers within 18.0t
 
+        (define battery-hold
+          (and covered-natural (not outer-siege-regroup?)
+               (not tank-line-suicide-hold?) (not pf-melee-suicide-hold?)
+               (battery-line-outnumbered? fp nat-spine-xy)
+               covered-natural))
+
         ;; Battery-leashed home-defense anchor (W45-OPEN-2: under 'defend-rush with <8.0 ground escort sup,
         ;; leash slow anti-armor cores (immortal, siege-tank, colossus) within <=10.0t of front ShieldBattery/Bunker)
         (define-values (battery-leash-anchor-xy battery-leash-enemy-xy)
@@ -12908,7 +12931,8 @@
                         (define sh (if (fp-entry? sd) (fp-entry-unit sd) sd))
                         (define ssym (if (fp-entry? sd) (fp-entry-sym sd) (rec-sym sd)))
                         (define prog (if (hash? sh) (to-fl (or (hash-ref sh 'build-progress #f) (hash-ref sh 'progress 1.0)) 1.0) 1.0))
-                        (if (and (memq ssym '(shield-battery bunker))
+                        (if (and (or (eq? ssym 'bunker)
+                                     (and (eq? ssym 'shield-battery) (ready-battery? sh)))
                                  (fl>= prog 0.999)
                                  (fl<= (min-dist-to-own-bases (rec-x sd -999.0) (rec-y sd -999.0)) 36.0)) ; physics: <=36t owned-base battery/bunker
                             (cons (cons (rec-x sd (car stage-anchor)) (rec-y sd (cdr stage-anchor))) acc)
@@ -13025,6 +13049,7 @@
                 (if (and (fl<= enemy-dist 15.5) can-retreat-here?) ; physics: <=15.5t inside Tank/PF kill envelope pulls back
                     'retreat
                     'stage)]
+               [battery-hold 'stage]
                [battery-leash-anchor-xy
                 (if battery-leash-enemy-xy 'commit 'stage)]
                [(and (pair? squad-home-enemies)
@@ -13445,6 +13470,7 @@
                (values (car rear-muster-anchor) (cdr rear-muster-anchor))]
               [(and (eq? sid 'home-defense) queen-spore-home-pt)
                (values (car queen-spore-home-pt) (cdr queen-spore-home-pt))]
+              [battery-hold (values (car battery-hold) (cdr battery-hold))]
               [(and (eq? sid 'home-defense) battery-leash-anchor-xy)
                (values (car battery-leash-anchor-xy) (cdr battery-leash-anchor-xy))]
               [cliff-reaper-melee-anchor
@@ -13595,6 +13621,13 @@
        (when local-withdrawal
          (set! ax (car local-withdrawal))
          (set! ay (cdr local-withdrawal)))
+       (when (eq? sid 'home-defense)
+         (define tm (hash-ref (squad-registry-tether-map reg) 0 #f))
+         (when (hash? tm)
+           (hash-set! (squad-registry-tether-map reg) 0
+                      (hash-set tm 'battery-rally?
+                                (and covered-natural (eq? next-state 'stage)
+                                     (fl= ax (car covered-natural)) (fl= ay (cdr covered-natural)))))))
        (set-squad-record-anchor-x! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-x ax))
        (set-squad-record-anchor-y! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-y ay))
        (define eff-obj-xy

@@ -2353,10 +2353,10 @@
                (values mcx mcy)))
          ;; A siege unit can trigger evacuation alone. Include the full
          ;; perimeter when checking who can cut off the escaping workers.
-         (define dst-xy
-           (and (not clearing?)
-                (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws
-                                     #:raiders raiders-now #:pursuers (vector-ref bmeta 6))))
+         (define (escape-destination ws)
+           (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy ws
+                                #:raiders raiders-now #:pursuers (vector-ref bmeta 6)))
+         (define dst-xy (and (not clearing?) (escape-destination local-ws)))
          (define dx-tgt (and dst-xy (car dst-xy)))
          (define dy-tgt (and dst-xy (cdr dst-xy)))
          (for ([w (in-list local-ws)] #:unless clearing?)
@@ -2382,6 +2382,11 @@
                                             (> (dist2d x y (car p) (cdr p)) 13.0)))) ; physics: nuke keep-out
                     mp))))
          (define due-ws '())
+         (define stopped-ws '())
+         (define danger-radius
+           (if (ormap (lambda (e) (long-range-raid-sym? (canon-unit-sym e))) raiders-now)
+               14.5
+               10.5))
          (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
            (define wv (hash-ref raid-evac-worker-ht wid #f))
            (when (and (vector? wv) (= (vector-ref wv 0) tid))
@@ -2402,18 +2407,17 @@
                   (or (<= (dist2d wx wy thx thy) 12.0)
                       (<= (dist2d wx wy mcx mcy) 12.0)
                       (and (pair? raiders-now)
-                           (<= (dist2d wx wy rcx rcy)
-                               (if (ormap (lambda (e) (long-range-raid-sym? (canon-unit-sym e))) raiders-now)
-                                   14.5
-                                   10.5)))))
+                           (<= (dist2d wx wy rcx rcy) danger-radius))))
+                (define retry?
+                  (and (not clearing?)
+                       (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
+                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
                 (define due-cmd?
-                  (and (not clearing?) in-danger-zone?
+                  (and retry? in-danger-zone?
                        ;; A nearby idle worker has arrived. A miner with an
                        ;; active shuttle can still walk back into the raid.
                        (or (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
-                           (memv w-ab '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                       (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
-                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
+                           (memv w-ab '(166 167 295 296 298 299 1183 1184 3666 3667)))))
                 ;; Return safe arrivals to normal saturation. Keep the source
                 ;; offline and retain workers that are still exposed or en route.
                 (cond
@@ -2422,6 +2426,11 @@
                   [else
                    (set-add! raid-evac-active-wset wid)
                    (hash-remove! rel-def-ht wid)
+                   ;; The raid center can stay at the hall while a few enemies
+                   ;; pursue workers beyond the line. Leave active moves alone.
+                   (when (and retry? (zero? w-ab) (not in-danger-zone?)
+                              (raid-point-has-enemy? wx wy danger-radius))
+                     (set! stopped-ws (cons w stopped-ws)))
                    (when due-cmd?
                      (define patch (and (>= eff-cf 0) (force walk-patch)))
                      (define (toward-patch?)
@@ -2449,7 +2458,7 @@
                         #:target-x (hash-ref mp 'x) #:target-y (hash-ref mp 'y))
                        out-intents)))
 
-         (when (pair? due-ws)
+         (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
              (partition (lambda (w)
                           (and vp-fix-raid?
@@ -2493,8 +2502,8 @@
                       (cons (make-mld-intent
                              #:source 'macro-scout #:priority 0
                              #:squad-or-group-id
-                             (string->symbol (if (zero? index) (format "raid-evac-~a" tid)
-                                                 (format "raid-evac-~a-split" tid)))
+                             (string->symbol (format "raid-evac-~a~a~a" tid suffix
+                                                     (if (zero? index) "" "-split")))
                              #:unit-tags evac-tags
                              #:ability-id 16 #:target-kind 'point
                              #:target-x tx #:target-y ty)
@@ -2502,7 +2511,21 @@
              [else
               (set! out-cam-bids
                     (cons (mld-camera-spec 'raid-evac wcx wcy 1.24 #t 16)
-                          out-cam-bids))]))))
+                          out-cam-bids))]))
+         (when (pair? due-ws) (dispatch-escape! due-ws dst-xy ""))
+         ;; Recheck the path from the stopped workers. Their original line
+         ;; can be on the other side of the attackers by now.
+         (when (pair? stopped-ws)
+           (define target (escape-destination stopped-ws))
+           ;; The last resort for a trapped line may lead back through
+           ;; the pursuers for a worker already on the far side.
+           (define need-move
+             (for/list ([w (in-list stopped-ws)]
+                        #:do [(define x (hash-ref w 'x)) (define y (hash-ref w 'y))]
+                        #:when (> (dist2d x y (car target) (cdr target)) 4.0) ; physics: arrival radius
+                        #:unless (route-exposed? x y (car target) (cdr target)))
+               w))
+           (when (pair? need-move) (dispatch-escape! need-move target "-pursuit")))))
 
      ;; Individual rotations have no whole-base evacuation state. Release
      ;; their reservations when cover or the raider disappears.
