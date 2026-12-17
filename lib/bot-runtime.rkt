@@ -5263,7 +5263,7 @@
         now)
       t-prev))
 
-(define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? [skip-sexp? #f])
+(define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? [skip-sexp? #f] [observe-squads #f])
   (define stage-prof (current-step-stage-profiler))
   (define stage-t (if stage-prof (current-inexact-monotonic-milliseconds) 0.0))
   (define frame (safe-nonneg-int (hash-ref obs 'frame 0) 0))
@@ -16762,6 +16762,17 @@
                                                 #:auto-sweep-cg1-exclude-tags non-main-squad-tags)
           (fp2:step-human-attention-controller! ctrl step-fp frame all-intents all-cam-bids))))
 
+  (when observe-squads
+    (observe-squads frame arena-reset-triggered? step-fp (hash-ref obs 'dead-unit-tags '())
+                    (t2:tactics-step-result-squad-views t-out) leased-def-worker-tags
+                    all-intents (fp2:fairplay-step-result-wire-unit-commands fp-res)
+                    (hasheq 'hold (and active-worker-rush-hold? #t)
+                            'cleared (and rush-cleared? #t)
+                            'evacuate (and zerg-prepool-all-evac? #t)
+                            'surround (and wr-surround-handled? #t)
+                            'min_hp def-worker-min-hp-now
+                            'in_base (length eff-in-base-enemies))))
+
   ;; Closed-Loop Wire Confirmation: Commit tactics ledger, worker saturation latches,
   ;; construction lifecycle / mineral escrow, halted-resume debounce, scout latch, and
   ;; scan cooldown STRICTLY for `(actor-tag . ability-id)` pairs present in `emitted-sigs`!
@@ -17346,7 +17357,8 @@
           fp-res-out
           v2-tel))
 
-(define (step-live-bot-runtime! rt [obs-or-sexp (hash)] #:skip-sexp-roundtrip? [skip-sexp? #f])
+(define (step-live-bot-runtime! rt [obs-or-sexp (hash)] #:skip-sexp-roundtrip? [skip-sexp? #f]
+                                #:observe-squads [observe-squads #f])
   (define t0-step-ms (current-inexact-monotonic-milliseconds))
   (define raw-obs
     (cond
@@ -17453,7 +17465,7 @@
   (when rt-stage-prof
     (hash-set! rt-stage-prof 'stage0-perception (- (current-inexact-monotonic-milliseconds) t0-step-ms)))
   (define-values (econ-acts tactic-acts _vanguard-cnt _reserve-cnt accepted dropped spell-throttled pro-apm-acts step-fp-res v2-tel-overrides)
-    (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? skip-sexp?))
+    (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? skip-sexp? observe-squads))
   (define t-post-stage5 (if rt-stage-prof (current-inexact-monotonic-milliseconds) 0.0))
 
   (define cortex (live-bot-runtime-cortex rt))

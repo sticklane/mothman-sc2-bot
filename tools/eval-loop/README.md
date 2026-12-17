@@ -66,3 +66,17 @@ python3 -B scheduler.py status
 ```
 
 For a foreground session, run `python3 -B scheduler.py run` from that directory. Launch the scheduler and its workers from the installed arena directory. See the [runbook](RUNBOOK.md) for admission controls, log paths, and the monitor.
+
+## Check a local fight against the actual orders
+
+From the bot checkout, run the reader on a completed run directory, a player log, or a final arena.json file. Choose a new output path outside the repository.
+
+```sh
+python3 -B tools/eval-loop/squad_outcomes.py "$run" --jsonl "$run/contacts.jsonl"
+```
+
+Local source matches and drills enable MOTHMAN_TRACE_SQUADS. Older logs have no observations. Each opening records the squad, visible local enemies, forecast if available, and that frame's orders. The next observation at least eight seconds later measures how much of each original unit's starting HP remains. A missing unit needs a confirmed death before it can count as a loss. Transfers out of worker defense are attached to the original contact even if the fight ends before the follow-up.
+
+To investigate a loss, first check whether the proposed order passed the action budget and matched a command SC2 accepted for that actor and target. Acceptance alone cannot establish execution. Check the replay for subsequent orders and the local outcome. For workers, inspect the last defenders released with enemies in the base, their HP, and whether SC2 accepted a gather command.
+
+Use complete windows without shared units or ambiguous orders for comparisons. The independent flag screens for those conditions within one match. Still split by match and starting position, and hold out entire scenario families when evaluating a model. A forecast error alone cannot establish that choosing the opposite action would help. Test that change on paired starts in SC2 before giving it control.

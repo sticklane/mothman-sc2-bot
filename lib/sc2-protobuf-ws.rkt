@@ -2728,13 +2728,15 @@
           (log-wire-action-drop! act))
         #""])]))
 
-(define (make-request-action actions #:id [req-id #f])
+(define (make-request-action actions #:id [req-id #f] #:on-encoded [on-encoded #f])
   (define body
     (apply bytes-append
            (for/list ([a (in-list (if (list? actions) actions '()))])
              (define act-bs (encode-sc2-action a))
              (if (> (bytes-length act-bs) 0)
-                 (encode-submessage-field 1 act-bs)
+                 (begin
+                   (when on-encoded (on-encoded a))
+                   (encode-submessage-field 1 act-bs))
                  #""))))
   (if (> (bytes-length body) 0)
       (wrap-sc2-request 11 body req-id)

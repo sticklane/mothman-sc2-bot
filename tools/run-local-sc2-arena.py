@@ -1066,6 +1066,7 @@ def stage_mothman_cache(
         # CRITICAL: `exec` replaces the shell so `bot_controller`'s PID-to-TCP-port lookup sees `racket`!
         launcher.write_text(
             "#!/bin/sh\n"
+            "export MOTHMAN_TRACE_SQUADS=1\n"
             f"exec /usr/local/bin/racket -U -X /usr/share/racket/collects -G /etc/racket-portable "
             f"/mothman-repo/sim/racket-sc2-ladder-main.rkt --BotName {bot_name}{cheese_cli} \"$@\"\n",
             encoding="utf-8",

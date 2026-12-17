@@ -278,9 +278,13 @@
     [(or evacuating? (>= rushers 8)) floor] ; governor-param: full evacuation or mass all-in
     [else
      (define retain
-       (if (and worker-melee? (>= rushers 3)) ; governor-param: same worker rush threshold as the hold
-           (min previous (+ rushers 2)) ; governor-param: existing rushers plus two defense budget
-           0)) ; physics: no retained cohort outside an active melee
+       (cond
+         [(or (not worker-melee?) (zero? rushers)) 0]
+         ;; An ongoing melee can outlast the mass rush. Keep up to two
+         ;; defenders per remaining attacker while leaving a miner free.
+         [(< rushers 3) ; governor-param: below the worker rush threshold
+          (min previous (* 2 rushers) (max 0 (sub1 available)))]
+         [else (min previous (+ rushers 2))])) ; governor-param: rushers plus two defenders
      (max floor (min 6 (- available retain)))])) ; governor-param: restore up to six miners
 
 

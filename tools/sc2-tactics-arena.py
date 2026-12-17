@@ -409,6 +409,56 @@ def compute_macro_leak_metrics(ability_accepted: dict[str, int]) -> dict[str, An
     }
 
 
+def attach_squad_events(rounds: list[dict[str, Any]], side: str, path: Path) -> None:
+    """Route one duel bot's log by opening frame. Keep unfinished observations."""
+    key = f"{side}_squad_events"
+    # A process can span several drills. Only a close from the same drill
+    # can label an open, even when the bot emits it during the next fight.
+    windows: dict[int, tuple[dict[str, Any], int, int]] = {}
+
+    def reject_nonfinite(token: str) -> None:
+        raise ValueError(token)
+
+    for row in rounds:
+        row[key] = []
+    with path.open("rb") as log:
+        for line in log:
+            _, marker, payload = line.partition(b"[SCBOT_SQUAD] ")
+            if not marker:
+                continue
+            try:
+                event = json.loads(payload, parse_constant=reject_nonfinite)
+            except (ValueError, RecursionError):
+                # A bot can exit partway through its last log line.
+                continue
+            if not isinstance(event, dict):
+                continue
+            frame, ident = event.get("frame"), event.get("id")
+            if type(frame) is not int or type(ident) is not int:
+                continue
+            kind = event.get("event")
+            if kind == "open":
+                matches = [r for r in rounds if r["start_loop"] <= frame <= r["end_loop"]]
+                if len(matches) != 1:
+                    continue
+                owner = matches[0]
+                if ident in windows and windows[ident][0] is not owner:
+                    continue
+                windows[ident] = (owner, frame, owner["end_loop"])
+            elif kind in ("decision", "close") and ident in windows:
+                owner, opened, until = windows[ident]
+                if not opened <= frame <= owner["end_loop"]:
+                    continue
+                if kind == "close":
+                    windows[ident] = (owner, opened, frame)
+                elif frame > until:
+                    continue
+            else:
+                continue
+            # Preserve duplicate events within a drill for the outcome validator.
+            owner[key].append(event)
+
+
 @dataclass
 class OrderEvidence:
     """Keep one wire example per ability and result in the current round."""
@@ -8464,6 +8514,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                     batch_allow_macro = any(s.allow_macro for s in scenarios)
                     bot_env = dict(os.environ)
+                    bot_env["MOTHMAN_TRACE_SQUADS"] = "1"
                     if not batch_allow_macro:
                         bot_env["MOTHMAN_SKIP_BUILD_ORDER"] = "1"
 
@@ -8572,6 +8623,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         replay_bytes = len(save_resp.save_replay.data)
 
                     res = dstate["results"]
+                    # The compact progress stream precedes log closure. Persist
+                    # both sides in the final scenario records before aggregation.
+                    attach_squad_events(res, "p1", Path(bot_log1.name))
+                    if bot_log2 is not None:
+                        attach_squad_events(res, "p2", Path(bot_log2.name))
                     win_tag = "Mothman-P1" if opp_mode == "self" else "Mothman"
                     wins = sum(1 for s in res if s["winner"] == win_tag)
                     tot_p1 = sum(s["p1_lost_val"] for s in res)

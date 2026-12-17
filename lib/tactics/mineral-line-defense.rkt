@@ -720,7 +720,12 @@
   (define min-batch-n
     (cond
       [guard? 1] ; physics: send the available escort even with only one free miner
-      [prepool-pure-wr-surround-override? prepool-surround-min-batch-n]
+      [prepool-pure-wr-surround-override?
+       ;; As the rush thins, mining may reclaim part of the original
+       ;; surround. Send the entire remaining lease if it can still
+       ;; match the attackers. Keep the normal minimum for larger waves.
+       (min prepool-surround-min-batch-n
+            (max (length leased-def-worker-tags) (length eff-in-base-enemies)))]
       [forced-zerg-surround?
        (min 4 (max 1 (length leased-def-worker-tags)))] ; physics: >=4 (or all remaining) cornered Zerg Drones stand-and-fight cohesively (#5201866)
       [else 6])) ; pro-data: >=6 healthy defenders for a standard surround

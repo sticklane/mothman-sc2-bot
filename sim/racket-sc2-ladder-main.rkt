@@ -16,7 +16,8 @@
 ;;      Blizzard binary is not installed), connects with retry backoff, runs the match, sends `RequestQuit`,
 ;;      and cleans up the subprocess.
 
-(require racket/bytes
+(require "squad-trace.rkt"
+         racket/bytes
          racket/cmdline
          racket/file
          racket/list
@@ -997,6 +998,8 @@
       (define last-logged-saving-for #f)
       (define last-expansion #f)
       (define last-crossing #f)
+      (define trace (and (env-flag-enabled? "MOTHMAN_TRACE_SQUADS") (make-squad-trace)))
+      (define observe-squads (and trace (squad-observer trace)))
       (define last-chrono-plan #f)
       (define priority-logs-emitted 0)
       (define state-logs-emitted 0)
@@ -1222,7 +1225,8 @@
                      (values (reverse cmds) "" 'none "" #f now-ms now-ms)]
                     [else
                      ;; Step clean-sheet v2 cognitive architecture (skip dead S-exp roundtrip on 1:1 raw wire)
-                     (define step-res (step-live-bot-runtime! runtime obs-hash #:skip-sexp-roundtrip? #t))
+                     (define step-res (step-live-bot-runtime! runtime obs-hash #:skip-sexp-roundtrip? #t
+                                                             #:observe-squads observe-squads))
                      (when (and skip-build-order? (hash-ref step-res 'arena-reset? #f))
                        (set! wire-apm-gov (make-wire-apm-governor)))
                      (define rt1 (current-inexact-monotonic-milliseconds))
@@ -1303,9 +1307,18 @@
                            (round2 step-ms))
                   (flush-output (current-error-port)))
 
-                (when (not (null? raw-cmds))
-                  (sc2-ws-rpc! conn (make-request-action raw-cmds #:id (next-id!)))
+                (define sample? (and trace (trace-pending? trace)))
+                (define sent-rev '())
+                (define results '())
+                (when (pair? raw-cmds)
+                  (define request
+                    (make-request-action raw-cmds #:id (next-id!)
+                                         #:on-encoded
+                                         (and sample? (lambda (a) (set! sent-rev (cons a sent-rev))))))
+                  (define response (sc2-ws-rpc! conn request))
+                  (when sample? (set! results (sc2-response-action-results response)))
                   (set! total-raw-cmds-sent (+ total-raw-cmds-sent (length raw-cmds))))
+                (when sample? (finish-squad-frame! trace (reverse sent-rev) results))
 
                 (unless realtime?
                   (sc2-ws-rpc! conn (make-request-step step-size #:id (next-id!))))
