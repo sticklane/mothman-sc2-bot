@@ -150,6 +150,7 @@
  (struct-out transport-unit-input)
  (struct-out danger-zone)
  (struct-out transport-directive)
+ transport-emergency-order
 
  ;; Tracker Management & Accessors
  transport-tracker?
@@ -1309,6 +1310,7 @@
    [adps>0? : Boolean]
    [aeff-r : Float]
    [aeff-r2 : Float]
+   [static-aa? : Boolean]
    [landing-aa-range : Float]))
 
 (struct tr-save-cand
@@ -1346,8 +1348,11 @@
                   (not (memq et '(larva egg observer overlord changeling)))
                   (> gdps 0.0) grng (* grng grng)
                   (> adps 0.0) arng (* arng arng)
+                  (and (static-aa-structure-sym? et) #t)
                   ;; The transport radius depends on which hull is landing.
                   (if (and (> adps 0.0) (u-completed? e)
+                           (or (not (eq? et 'photon-cannon))
+                               (dyn-hash-ref e 'powered? (dyn-hash-ref e 'is-powered #t)))
                            (or (static-aa-structure-sym? et)
                                (and (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
                                     (equal? (dyn-hash-ref e 'display-type 1) 1)))
@@ -1355,6 +1360,71 @@
                       (+ (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)
                          (unit-collision-radius et))
                       0.0))))
+
+(: covers-air? (-> tr-enemy-rec Float Float Float Boolean))
+(define (covers-air? e x y radius)
+  (and (> (tr-enemy-rec-landing-aa-range e) 0.0)
+       (<= (+ (sqr (- x (tr-enemy-rec-x e))) (sqr (- y (tr-enemy-rec-y e))))
+           (sqr (+ radius (tr-enemy-rec-landing-aa-range e))))))
+
+;; Under fire a damaged shuttle must disengage before claiming a passenger.
+;; Empty Medivacs have no drop to deliver through a fixed defense.
+(: transport-breakaway (-> Any (Listof Any) (Option point2d)))
+(define (transport-breakaway u enemies)
+  (define sym (exact-unit-type u))
+  (define fragile? (<= (u-hp-ratio u) 0.50)) ; governor-param: raid evacuation threshold
+  (define empty-medivac? (and (eq? sym 'medivac) (zero? (u-cargo-space-taken u))
+                              (null? (extract-passenger-tags u))))
+  (and (or fragile? empty-medivac?)
+       (memq sym '(medivac warp-prism overlord-transport))
+       (let* ([x (u-x u)] [y (u-y u)] [radius (unit-collision-radius sym)]
+              [threats (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemies))]
+              [active? (for/or : Boolean ([e (in-list threats)])
+                         (and (or fragile? (tr-enemy-rec-static-aa? e))
+                              (covers-air? e x y radius)))])
+         (and active?
+              (let ()
+                ;; Check clearance at the first step and the destination.
+                ;; Include weapons just outside the current firing arc.
+                (define (clearance [px : Float] [py : Float]) : Float
+                  (for/fold ([d : Float +inf.0]) ([e (in-list threats)]
+                                                  #:when (> (tr-enemy-rec-landing-aa-range e) 0.0))
+                    (min d (- (dist-2d px py (tr-enemy-rec-x e) (tr-enemy-rec-y e))
+                              (tr-enemy-rec-landing-aa-range e)))))
+                (for/fold ([best : (Option point2d) #f] [score : Float -inf.0] #:result best)
+                          ([i (in-range 8)]) ; geometry: eight compass directions
+                  (define rad (* i 0.7853981633974483)) ; geometry: pi / 4
+                  (define pt (clamp-playable-pt (+ x (* 9.0 (cos rad))) ; physics: three minimap cells
+                                                (+ y (* 9.0 (sin rad)))))
+                  (define px (point2d-x pt))
+                  (define py (point2d-y pt))
+                  (define s (+ (clearance (+ x (/ (- px x) 3.0)) (+ y (/ (- py y) 3.0)))
+                               (clearance px py))) ; geometry: first cell and final cell
+                  (if (> s score) (values pt s) (values best score))))))))
+
+;; Resolve this before raid, ferry or rescue planners can reserve a passenger.
+;; The fallback coordinates also let an offscreen ship escape until the
+;; camera can issue a self-targeted unload.
+(: transport-emergency-order
+   (-> Any (Listof Any) (Option transport-tracker) Integer (Listof danger-zone)
+       (Option transport-directive)))
+(define (transport-emergency-order u enemies tr frame zones)
+  (define tag (u-tag u))
+  (define sym (exact-unit-type u))
+  (define escape (transport-breakaway u enemies))
+  (and escape
+       (let* ([cargo (extract-passenger-tags u)]
+              [loaded? (or (pair? cargo) (> (u-cargo-space-taken u) 0))]
+              [x (point2d-x escape)] [y (point2d-y escape)])
+         (cond
+           [(and loaded? (transport-unload-channel-locked? u tr tag frame)) #f]
+           [(and loaded? (u-ground-safe? u)
+                 (not (point-in-danger-zones? (u-x u) (u-y u) zones 0.35)) ; physics: normal drop margin
+                 (or (not tr) (zero? (transport-tracker-unload-cooldown tr tag frame))))
+            (transport-directive tag sym 'transport-drop-moving 'transport-drop-moving
+                                 (transport-unload-ability-id sym) tag cargo x y 'escape-anti-air)]
+           [else (transport-directive tag sym 'hold-and-reposition 'move 16
+                                      tag cargo x y 'escape-anti-air)]))))
 
 ;; Counts living enemy attackers currently within effective weapon reach of unit `u`.
 (: count-attackers-in-range (-> Any (Listof Any) Integer))
@@ -1566,7 +1636,9 @@
   (define cargo-free (max 0 (- TRANSPORT-MAX-CARGO-CAPACITY cargo-used)))
   (define pre-cands (current-fleet-save-cands))
   (cond
-    [(<= cargo-free 0) (values #f 'none)]
+    [(or (<= cargo-free 0)
+         (and (not (current-fleet-enemy-recs)) (transport-breakaway tr-u enemy-units)))
+     (values #f 'none)]
     [pre-cands
      (if (null? pre-cands)
          (values #f 'none)
@@ -3698,9 +3770,7 @@
   (define threats (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemy-units)))
   (define radius (unit-collision-radius tr-sym))
   (define (covered? [x : Float] [y : Float]) : Boolean
-    (for/or : Boolean ([e (in-list threats)] #:when (> (tr-enemy-rec-landing-aa-range e) 0.0))
-      (<= (+ (sqr (- x (tr-enemy-rec-x e))) (sqr (- y (tr-enemy-rec-y e))))
-          (sqr (+ radius (tr-enemy-rec-landing-aa-range e))))))
+    (for/or : Boolean ([e (in-list threats)]) (covers-air? e x y radius)))
   (cond
     ;; A loaded transport may be rescuing wounded units or executing a raid.
     ;; Continue only a ferry we started, while its landing site stays clear.
@@ -4175,7 +4245,8 @@
              (and (>= (dist-2d tx ty px py) 18.0) (cons px py)))))
     (define dir : (Option transport-directive)
       (cond
-        [(not danger-evac?) #f]
+        [(or (not danger-evac?)
+             (and (not (current-fleet-enemy-recs)) (transport-breakaway tr-u enemy-units))) #f]
         ;; Priority 1: Scoop surviving raiders if cargo space remains!
         [(and (or archon-evac-target (pair? local-raiders)) (> cargo-free 0))
          (define pick-cand : (Option Any)
@@ -4533,9 +4604,10 @@
     [(or (not (u-alive? tr-u)) (not (transport-unit-sym? tr-sym))) #f]
     [else
      (define zones (append explicit-zones (collect-active-danger-zones enemy-units effects current-frame)))
-     (evaluate-transport-micro/zones tr-u ally-units enemy-units tr current-frame
-                                     home-x home-y zones prefer-moving-drop?
-                                     warp-in-complete? warp-in-requested?)]))
+     (or (transport-emergency-order tr-u enemy-units tr current-frame zones)
+         (evaluate-transport-micro/zones tr-u ally-units enemy-units tr current-frame
+                                         home-x home-y zones prefer-moving-drop?
+                                         warp-in-complete? warp-in-requested?))]))
 
 (: plan-transport-fleet-micro/synced
    (-> (Listof Any) (Listof Any) transport-tracker Integer Real Real
@@ -4585,7 +4657,10 @@
                        [saves : (Listof tr-save-cand) s-cands]
                        [tr-idx : Integer 0]
                        #:result (reverse acc))
-                      ([a (in-list transports)])
+                      ([a (in-list transports)]
+                       #:unless (and (or (> (u-cargo-space-taken a) 0)
+                                         (pair? (extract-passenger-tags a)))
+                                     (transport-unload-channel-locked? a tr (u-tag a) current-frame)))
               (define ax (u-x a))
               (define ay (u-y a))
               (define at-sym (exact-unit-type a))
@@ -4594,25 +4669,26 @@
               ;; W73-L1: Proactive 3-race spotter-guided & uphill-rim cliff elevatoring (`z_upper - z_lower >= 1.5`,
               ;; `3.0..10.5t` horizontal to undefended/spotter-revealed upper cliff lip or uphill enemy cluster
               ;; where ground pathing detour is blocked or `>= 1.75x` Euclidean distance), plus mid-ferry latch!
-              (define cliff-dir : (Option transport-directive)
-                (let* ([unclaimed-pool
-                        (for/list : (Listof Any)
-                                  ([u (in-list available)]
-                                   #:when (and (u-alive? u)
-                                               (or (= (u-tag u) at-tag)
-                                                   (not (transport-unit-sym? (exact-unit-type u))))))
-                          u)]
-                       [ldirs (plan-cliff-ladder-shuttle
-                               unclaimed-pool enemy-units
-                               #:home-x home-x #:home-y home-y
-                               #:danger-zones zones
-                               #:tracker tr #:current-frame current-frame)])
-                  (for/or : (Option transport-directive) ([ld (in-list ldirs)])
-                    (and (= (transport-directive-transport-tag ld) at-tag) ld))))
+              (define priority-dir : (Option transport-directive)
+                (or (transport-emergency-order a enemy-units tr current-frame zones)
+                    (let* ([unclaimed-pool
+                            (for/list : (Listof Any)
+                                      ([u (in-list available)]
+                                       #:when (and (u-alive? u)
+                                                   (or (= (u-tag u) at-tag)
+                                                       (not (transport-unit-sym? (exact-unit-type u))))))
+                              u)]
+                           [ldirs (plan-cliff-ladder-shuttle
+                                   unclaimed-pool enemy-units
+                                   #:home-x home-x #:home-y home-y
+                                   #:danger-zones zones
+                                   #:tracker tr #:current-frame current-frame)])
+                      (for/or : (Option transport-directive) ([ld (in-list ldirs)])
+                        (and (= (transport-directive-transport-tag ld) at-tag) ld)))))
               ;; Only a Prism can need nearby Archons outside a worker raid.
               ;; A cliff shuttle already has priority over both missions.
               (define worker-raid? : Boolean
-                (and (not cliff-dir)
+                (and (not priority-dir)
                      (>= (for/sum : Integer ([e (in-list enemy-units)]
                                              #:when (and (u-alive? e)
                                                          (memq (exact-unit-type e) '(scv probe drone))
@@ -4620,7 +4696,7 @@
                            1)
                          3))) ; governor-param: minimum workers for a raid
               (define near-raiders : (Listof Any)
-                (if (and (not cliff-dir)
+                (if (and (not priority-dir)
                          (or worker-raid? (memq at-sym '(warp-prism warp-prism-phasing))))
                     (for/list : (Listof Any)
                               ([u (in-list available)]
@@ -4639,7 +4715,7 @@
                 (let ([last-l (hash-ref (transport-tracker-transport-last-load tr) at-tag (lambda () #f))])
                   (and last-l (<= (- current-frame last-l) 240))))
               (define storm-bus-dir : (Option transport-directive)
-                (if (and (not cliff-dir)
+                (if (and (not priority-dir)
                          (not emergency-dump-needed?)
                          (eq? at-sym 'warp-prism))
                     (let ([sb (plan-warp-prism-ht-storm-bus
@@ -4650,7 +4726,7 @@
                       (and sb (= (transport-directive-transport-tag sb) at-tag) sb))
                     #f))
               (define active-evac-dir : (Option transport-directive)
-                (if (and (not cliff-dir)
+                (if (and (not priority-dir)
                          (not storm-bus-dir)
                          (not emergency-dump-needed?)
                          (not (hash-has-key? (get-backswing-redrop-ht tr) at-tag))
@@ -4667,7 +4743,7 @@
                       (and (pair? edirs) (car edirs)))
                     #f))
               (define d
-                (or cliff-dir
+                (or priority-dir
                     storm-bus-dir
                     active-evac-dir
                     (parameterize ([current-fleet-save-cands saves])

@@ -1,0 +1,124 @@
+#lang racket/base
+(require rackunit racket/list
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/tactics/tactics-types.rkt"
+         "../lib/tactics/order-ledger.rkt"
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/squad-micro.rkt"
+         "../lib/tactics/squad-abilities.rkt"
+         "../lib/tactics/transport-drop-micro.rkt")
+
+(define (unit tag type x y [hp 150.0])
+  (hasheq 'tag tag 'id tag 'type type 'unit-type type 'x x 'y y
+          'hp hp 'max-hp 150.0 'build-progress 1.0
+          'flying? (and (memq type '(medivac viking-fighter warp-prism)) #t)))
+
+(define ship (unit 1 'medivac 66.0 57.0 45.0))
+(define loaded (hash-set* ship 'cargo-space-taken 8 'passengers '(5 6)))
+(define tank (unit 3 'siege-tank 66.0 56.0 100.0))
+(define infantry
+  (for/list ([i (in-range 7)]) (unit (+ 50 i) 'marine (+ 63.0 i) 53.0)))
+(define workers
+  (for/list ([i (in-range 5)]) (unit (+ 70 i) 'scv (+ 63.0 i) 46.0)))
+(define enemies (append infantry workers))
+(define turret (unit 95 'missile-turret 66.0 52.0))
+(define wing
+  (for/list ([i (in-range 5)]) (unit (+ 10 i) 'viking-fighter (+ 65.0 i) 58.0)))
+
+(define (flight u #:visible? [visible? #t] #:enemies [foes enemies] #:static [static '()]
+                #:off [off 3] #:state [st (make-squad-ability-state)] #:frame [f 200])
+  (define allies (append (list u tank) wing))
+  (define tags (map (lambda (a) (hash-ref a 'tag)) allies))
+  (define reg (make-squad-registry))
+  (for ([t (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+  (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (set-squad-record-state! sq 'commit)
+  (set-squad-record-objective-x! sq 66.0)
+  (set-squad-record-objective-y! sq 44.0)
+  (step-squad-micro!
+   reg st (build-frame-perception f allies '() foes static #:race 'Terran)
+   (list (squad-view 'main-army 'commit tags #f 66.0 57.0 14.0 #f))
+   (make-default-fairplay-tactical-budget
+    #:frame f #:cam-x (if visible? 66.0 135.0) #:cam-y (if visible? 56.0 125.0)
+    #:camera-fixated? #t #:focused-squad-id 'main-army
+    #:assigned-control-groups (hasheq 'main-army 1)
+    #:max-onscreen-batches 6 #:max-offscreen-batches off)
+   (make-order-ledger)))
+(define (wire u visible?)
+  (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                #:initial-cam-x (if visible? 66.0 135.0)
+                                                #:initial-cam-y (if visible? 56.0 125.0)))
+  (define allies (append (list u tank) wing))
+  (attention-controller-bind-control-group! ctrl 1 (map (lambda (a) (hash-ref a 'tag)) allies))
+  (define fp (build-frame-perception 200 allies '() enemies '() #:race 'Terran))
+  (define intents (map tactical-batch->intent-cmd (flight u #:visible? visible?)))
+  (fairplay-step-result-wire-unit-commands (step-human-attention-controller! ctrl fp 200 intents)))
+
+(define (ship-orders bs)
+  (filter (lambda (b) (member 1 (tactical-command-batch-unit-tags b))) bs))
+
+(test-case "A damaged Medivac cannot pick up the Tank it just dropped under fire"
+  (define tr (make-transport-tracker))
+  (define (step u frame)
+    (plan-transport-fleet-micro (list u tank) enemies #:tracker tr #:current-frame frame))
+  (step loaded 200)
+  (define d (first (step ship 224)))
+  (check-eq? (transport-directive-reason d) 'escape-anti-air)
+  (check-true (> (transport-directive-ty d) 57))
+  (check-equal? (transport-tracker-unload-cooldown tr 1 224) 0)
+  (check-equal? (plan-raid-evac-and-rotate (list ship tank) enemies) '())
+  (check-false (evaluate-save-pickup ship (list ship (hash-set tank 'hp 12.0)) infantry)))
+
+(test-case "The next eligible transport can claim the same passenger"
+  (define healthy (hash-set* ship 'tag 2 'id 2 'hp 150.0))
+  (for ([x '(66.0 69.0)])
+    (define passenger (hash-set* tank 'hp 15.0 'x x))
+    (define orders (plan-transport-fleet-micro (list ship healthy passenger) infantry))
+    (check-equal? (for/list ([d (in-list orders)] #:when (= 3 (transport-directive-target-tag d)))
+                    (transport-directive-transport-tag d)) '(2)))
+  (for ([e (list (unit 61 'zealot 66.0 55.0)
+                 (unit 61 'marine 66.0 46.0)
+                 (hash-set turret 'build-progress 0.50)
+                 (hash-set (unit 61 'marine 66.0 55.0) 'snapshot? #t)
+                 (hash-set (unit 61 'marine 66.0 55.0) 'hallucination? #t)
+                 (hash-set (unit 61 'photon-cannon 66.0 55.0) 'powered? #f))])
+    (define d (first (plan-transport-fleet-micro (list ship (hash-set tank 'hp 10.0)) (list e))))
+    (check-eq? (transport-directive-action d) 'load-unit)))
+
+(test-case "A hotkey march cannot take a threatened ship back into fire"
+  (for ([u (list ship loaded)])
+    (define bs (flight u #:visible? #f))
+    (define own (ship-orders bs))
+    (check-equal? (length own) 1)
+    (check-equal? (tactical-command-batch-unit-tags (first own)) '(1))
+    (check-true (for/or ([b (in-list bs)]) (eq? (tactical-command-batch-ability-sym b) 'attack)))
+    (check-equal? (ship-orders (flight u #:visible? #f #:off 0)) '())
+    (define cmds (wire u #f))
+    (check-equal? (map fairplay-unit-cmd-unit-tags cmds) '((1)))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(16))
+    (check-true (> (fairplay-unit-cmd-target-y (first cmds)) 57)))
+  (for ([visible? '(#t #f)])
+    (define full (hash-set ship 'hp 150.0))
+    (define orders (flight full #:visible? visible? #:enemies '() #:static (list turret)))
+    (define move (first (ship-orders orders)))
+    (check-eq? (tactical-command-batch-ability-sym move) 'move)
+    (check-true (> (tactical-command-batch-target-y move) 57))))
+
+(test-case "Save existing passengers in place, preserve the channel, then escape"
+  (define cmds (wire loaded #t))
+  (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(396))
+  (check-equal? (map fairplay-unit-cmd-target-unit-tag cmds) '(1))
+  (check-equal? (map fairplay-unit-cmd-ability-id (wire ship #t)) '(16))
+  (define locked (hash-set loaded 'orders (list (hasheq 'ability-id 396))))
+  (for ([visible? '(#t #f)])
+    (check-equal? (ship-orders (flight locked #:visible? visible?)) '()))
+  (define st (make-squad-ability-state))
+  (flight loaded #:state st)
+  (define partial (hash-set* loaded 'cargo-space-taken 4 'passengers '(6)))
+  (check-equal? (ship-orders (flight partial #:state st #:frame 204)) '())
+  (check-eq? (tactical-command-batch-ability-sym
+              (first (ship-orders (flight ship #:state st #:frame 208)))) 'move)
+  (define blocked (flight (hash-set loaded 'pathable-below? #f)))
+  (check-eq? (tactical-command-batch-ability-sym (first (ship-orders blocked))) 'move))

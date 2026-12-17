@@ -17,6 +17,7 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt"
+         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
@@ -72,6 +73,7 @@
  make-squad-ability-state
  reset-squad-ability-state!
  ensure-transport-tracker-synced!
+ step-transport-safety!
  fragile-flyer-aa-retreat-target
  squad-ability-overlord-scout-state
  squad-ability-kinematic-progress-ht
@@ -724,6 +726,63 @@
                             (hash-set u 'weapon-cooldown (fl/ (uh-weapon-cd-frames u) SC2-FASTER-FPS))
                             u)])
              (order-ledger-unit-in-attack-swing? oledger u-sec)))))
+
+;; A mixed air group can receive a minimap attack even when no member
+;; is in view. Reserve endangered transports before either camera path
+;; can issue that attack or select them for a pickup.
+(define (step-transport-safety! st fp owner budget ledger effects acted)
+  (define on (fairplay-tactical-budget-max-onscreen-batches budget))
+  (define off (fairplay-tactical-budget-max-offscreen-batches budget))
+  (define f (fairplay-tactical-budget-frame budget))
+  (define tr (squad-ability-state-transport-tracker st))
+  (define batches '())
+  (for ([u (in-list (frame-perception-ally-transports fp))])
+    (define tag (uh-tag u))
+    (define sid (owner tag))
+    (define-values (x y) (uh-xy u 0.0 0.0))
+    (define loaded? (or (positive? (to-fl (hash-ref u 'cargo-space-taken 0) 0.0))
+                        (pair? (hash-ref u 'passengers '()))))
+    (cond
+      [(or (not sid) (hash-ref acted tag #f)) (void)]
+      [(and loaded? (transport-unload-channel-locked? u tr tag f))
+       (hash-set! acted tag #t)]
+      [else
+       (define foes
+         (if (fp-enemy-aa-within? fp x y 14.0) ; physics: maximum direct anti-air reach with hull radii
+             (map fp-entry-unit (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 22.0))
+             '())) ; physics: weapon reach plus escape step
+       (define walk (frame-perception-pathing-ref fp))
+       (define ship
+         (if (and loaded? walk (not (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))))
+             (hash-set u 'ground-safe? #f)
+             u))
+       (define dir (and (pair? foes)
+                        (transport-emergency-order ship foes tr f
+                                                   (collect-active-danger-zones foes effects f))))
+       (when dir
+         (hash-set! acted tag #t)
+         (define visible? (and (> on 0) (fairplay-tactical-budget-camera-fixated? budget)
+                               (point-in-budget-viewport? budget x y)))
+         (define unload? (and visible? (eq? (transport-directive-action dir) 'transport-drop-moving)))
+         (define tx (transport-directive-tx dir))
+         (define ty (transport-directive-ty dir))
+         (define-values (vx vy) (viewport-escape-point budget x y tx ty))
+         (define local? (and visible? (or unload? (point-in-budget-viewport? budget vx vy))))
+         (define mx (if local? vx (quantize-minimap tx)))
+         (define my (if local? vy (quantize-minimap ty)))
+         (when (and (or local? (> off 0))
+                    (not (unit-channel-or-swing-locked? st ledger u f))
+                    (or unload? (not (and (in-progress-order-ledger? ledger)
+                                           (order-ledger-redundant-p2-reissue? ledger tag 'move 0 mx my f)))))
+           (if local? (set! on (sub1 on)) (set! off (sub1 off)))
+           (define batch
+             (if unload?
+                 (tactical-command-batch sid 'single-caster #t 'cast-unit
+                                         (transport-unload-ability-sym (uh-sym u)) (list tag) tag #f #f #f)
+                 (tactical-command-batch sid (if local? 'single-caster 'control-group) local?
+                                         'batch-move 'move (list tag) 0 mx my #f)))
+           (set! batches (cons batch batches))))]))
+  (values (reverse batches) on off))
 
 ;; W59-P0-3B: Ready unchanneled Ravager must NOT be excluded from Pass E2 Corrosive Bile
 ;; casts solely because its Plasma Discharge auto-attack is mid-swing!
@@ -7473,6 +7532,7 @@
                [(and (memq dkind '(approach-save-pickup move-to-drop hold-and-reposition))
                      (not (and (eq? (uh-sym tr-u) 'medivac)
                                (not (eq? dkind 'approach-save-pickup))
+                               (not (eq? dreason 'escape-anti-air))
                                (fl<= (+ (to-fl (hash-ref tr-u 'cargo-space-taken 0) 0.0)
                                         (if (pair? (hash-ref tr-u 'passengers #f)) 1.0 0.0))
                                      0.0))) ; physics: 0-cargo escort Medivac uses 1b Scan-Move (Attack 23) auto-heal tether

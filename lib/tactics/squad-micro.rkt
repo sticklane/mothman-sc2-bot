@@ -856,6 +856,13 @@
          (define hazards (extract-live-hazards fp cx cy effects #:units sv-live-units))
          (define near-e (fp-grid-nearest e-grid cx cy 28.0)) ; physics: 28t engagement & siege camera scan horizon
          (define edist (if near-e (dist2d cx cy (fp-entry-x near-e) (fp-entry-y near-e)) 999.0))
+         (define exposed-transport
+           (for/or ([u (in-list sv-live-units)])
+             (and (memq (uh-sym u) '(medivac warp-prism overlord-transport))
+                  (or (positive? (to-fl (hash-ref u 'cargo-space-taken 0) 0.0))
+                      (pair? (hash-ref u 'passengers '())))
+                  (let-values ([(x y) (uh-xy u cx cy)])
+                    (and (fp-enemy-aa-within? fp x y 10.0) (cons x y)))))) ; physics: anti-air approach horizon
          (define loaded-drop-near-enemy?
            (for/or ([t (in-list (squad-view-unit-tags sv))])
              (define u (fp-ally-unit-by-tag fp t))
@@ -1031,6 +1038,8 @@
                              (fl< local-armed-eval 1200.0)))))) ; pro-data: <1200.0 local raid stays below 1.08 active battle lock
          (define-values (req-x req-y salience crisis? dwell)
            (cond
+             [exposed-transport
+              (values (car exposed-transport) (cdr exposed-transport) 1.08 #t 20)] ; governor-param: live combat priority and dwell
              [(and (eq? sid 'home-defense) home-under-breach?)
               (cond
                 [(and (fl> edist 28.0) (null? hazards)) ; physics: >28.0t away marching home across empty map -- never lock 1.08 crisis camera on empty transit
@@ -10503,6 +10512,14 @@
   (reset-w73-micro-tables-if-rollback! b-frame)
   (define all-batches '())
   (define global-acted-tags (make-hasheqv))
+  (when (and (squad-registry? reg) (squad-ability-state? ability-st)
+             (frame-perception? fp) (pair? (frame-perception-ally-transports fp)))
+    (define-values (safety on off)
+      (step-transport-safety! ability-st fp (lambda (tag) (squad-registry-owner-of reg tag))
+                              budget oledger effects global-acted-tags))
+    (set! all-batches safety)
+    (set! rem-on on)
+    (set! rem-off off))
   (define vp-hw0 (flmax 4.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)) 0.5))) ; physics: 0.5t inner viewport margin
   (define vp-hh0 (flmax 3.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)) 0.5)))
   (define (clamp-in-vp-xy x0 y0)
