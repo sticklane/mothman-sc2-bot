@@ -95,6 +95,7 @@
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
+ preferred-geyser-sites
  pylon-powers-point? pylon-site-under-fire? home-pylon-order? recover-home-pylon
  emergency-inmain-supply-anchor
  select-pylon-power-anchor
@@ -4660,6 +4661,32 @@
                    (hash-ref u 'powered? (hash-ref u 'is-powered #t))))
           (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats sym) 'ground-range)
                          (unit-collision-radius sym) (unit-collision-radius structure))))))))
+
+;; The ledger decides whether to take gas. Choose among open foundations
+;; before camera priority, using the same ground weapon check as other builds.
+;; A recent loss breaks ties while the attacker is out of sight. An otherwise
+;; safe last vent remains available even if the last building was cancelled.
+(define (preferred-geyser-sites fp structure vents hint recent-losses frame)
+  (define (within? g x y radius)
+    (<= (+ (sqr (- (hash-ref g 'x) x)) (sqr (- (hash-ref g 'y) y))) (sqr radius)))
+  (define safe
+    (for/list ([g (in-list vents)]
+               #:unless (structure-site-under-fire? fp (hash-ref g 'x) (hash-ref g 'y) structure))
+      g))
+  (define fresh
+    (for/list ([g (in-list safe)]
+               #:unless
+               (for/or ([loss (in-list recent-losses)])
+                 (and (> (vector-ref loss 2) frame)
+                      (memq (vector-ref loss 3) '(assimilator refinery extractor))
+                      (within? g (vector-ref loss 0) (vector-ref loss 1)
+                               (unit-collision-radius structure)))))
+      g))
+  (define available (if (pair? fresh) fresh safe))
+  (define requested
+    (and (pair? hint) (real? (car hint)) (real? (cdr hint))
+         (filter (lambda (g) (within? g (car hint) (cdr hint) 12.5)) available))) ; physics: owned geyser ring
+  (if (pair? requested) requested available))
 
 (define (pylon-site-under-fire? fp x y)
   (structure-site-under-fire? fp x y 'pylon))

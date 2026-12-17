@@ -8518,7 +8518,7 @@
 
     ;; Helper: pick open Vespene Geyser tag + `(gx, gy)` near owned TownHalls
     (define claimed-geyser-tags (mutable-seteqv))
-    (define (pick-open-geyser)
+    (define (pick-open-geyser sym hint)
       (define th-pts
         (let ([ths (frame-perception-ally-ths step-fp)])
           (if (pair? ths)
@@ -8526,7 +8526,7 @@
                                      (exact->inexact (hash-ref b 'y base-y))))
                    ths)
               (list (cons base-x base-y)))))
-      (define open-gs
+      (define unclaimed-gs
         (filter (lambda (g)
                   (define gid (hash-ref g 'id 0))
                   (define gx (exact->inexact (hash-ref g 'x 0.0)))
@@ -8547,6 +8547,8 @@
                                               2.5))) ; physics: 3x3 gas structure footprint overlap
                                    (append non-tumor-ally-bldgs enemy-bldgs)))))
                 step-geysers))
+      (define open-gs
+        (placement:preferred-geyser-sites step-fp sym unclaimed-gs hint recent-bldg-death-sites frame))
       (and (pair? open-gs)
            (let* ([fix-g? (fp2:attention-feedback-fixation-ready? fb-pre)]
                   [on-gs
@@ -10024,7 +10026,7 @@
         [(build)
          (cond
            [(memq sym '(refinery assimilator extractor))
-            (define g (pick-open-geyser))
+            (define g (pick-open-geyser sym hint))
             (when g
               (define gid (hash-ref g 'id 0)) ; physics: 0 null tag
               (define gx (exact->inexact (hash-ref g 'x base-x)))
