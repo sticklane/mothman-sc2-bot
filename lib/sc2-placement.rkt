@@ -5289,6 +5289,35 @@
   (or (and seen (<= 0 (- frame seen) pad-sighting-lifetime))
       (for/or ([u (in-list owm-units)]) (combat-rec-recent-within-18t? u px py frame))))
 
+;; The current neutral inventory includes fog snapshots. SC2 hides the
+;; amount under fog, but a patch still marks a potential pair of mining
+;; slots. Use distinct positions so repeated records do not inflate a line.
+(define (expansion-line-size patches visibility-ref)
+  (and (list? patches)
+       (>= (length patches) (* 3 SC2-MINERAL-PATCHES-PER-BASE)) ; physics: multi-base sample as in the depletion forecast
+       (let ()
+         (define locations
+           (for/set ([m (in-list patches)] #:when (hash? m)
+                     #:do [(define-values (ok? x y) (simcity-record->xy m))
+                           (define amount (or (hash-ref m 'mineral-contents #f) (hash-ref m 'minerals #f)))]
+                     #:when (and ok? (real? amount)
+                                 (or (positive? amount) (not visibility-ref)
+                                     (not (equal? (visibility-ref (exact-floor x) (exact-floor y)) 2))))) ; physics: 2 = visible
+             (cons x y)))
+         (and (>= (set-count locations) (* 3 SC2-MINERAL-PATCHES-PER-BASE))
+              (let-values ([(_boxes _patches _gas grid)
+                            (collect-simcity-resource-geometry+grid (set->list locations) '())])
+                (define (cell x) (exact-floor (/ x 8.0))) ; physics: shared placement grid cell width
+                (define radius 11.0) ; physics: same mineral ring as hall relocation
+                (lambda (x y)
+                  ;; Each footprint can intersect several grid cells.
+                  (set-count
+                   (for*/seteq ([ix (in-range (cell (- x radius)) (add1 (cell (+ x radius))))]
+                                [iy (in-range (cell (- y radius)) (add1 (cell (+ y radius))))]
+                                [b (in-list (hash-ref grid (+ (* iy 1024) ix) '()))] ; physics: placement grid stride
+                                #:when (<= (dist2d x y (flvector-ref b 0) (flvector-ref b 1)) radius))
+                     b))))))))
+
 ;; Selects an unowned, uncamped expansion pad `(values x y)` avoiding proxy-blocked natural or enemy side.
 (define (select-uncamped-expansion-pad expansion-pads
                                        [prefer-natural? #f]
@@ -5305,6 +5334,8 @@
                                        #:enemy-bldgs [enemy-bldgs '()]
                                        #:ally-combat-units [ally-combat-units '()]
                                        #:natural-blocked? [obs-natural-blocked? #f]
+                                       #:map-minerals [map-minerals '()]
+                                       #:visibility-ref [visibility-ref #f]
                                        #:pad-available? [pad-available? (lambda (_x _y) #t)]
                                        #:live-obs? [live-obs? #f]
                                        #:active-bases [active-bases (if (list? townhalls) (length townhalls) 1)]
@@ -5492,22 +5523,29 @@
                 (>= (length nat-combat-blockers) 2)) ; physics: block only on enemy structure or >= 2 combat units
             (or (>= (camped-post nat-x nat-y) 0.55) ; governor-param: 0.55 Bayesian camp posterior threshold
                 (pad-threat-rejected? nat-x nat-y)))))
+  (define line-size (expansion-line-size map-minerals visibility-ref))
+  (define (intact? x y)
+    (or (not line-size) (> (line-size x y) (quotient SC2-MINERAL-PATCHES-PER-BASE 2))))
   (cond
     [(and prefer-natural?
           (not natural-blocked?)
+          (intact? nat-x nat-y)
           (not (pad-already-owned? nat-x nat-y base-x base-y ths)))
      (values nat-x nat-y)]
     [else
      (define cand-pts
        (append (filter-map (lambda (p) (pad->xy p third-x third-y))
                            (if (list? expansion-pads) expansion-pads '()))
-               (list (cons third-x third-y))))
+               (if (and prefer-natural? (not natural-blocked?))
+                   (list (cons nat-x nat-y) (cons third-x third-y))
+                   (list (cons third-x third-y)))))
      (define valid-pts
        (filter (lambda (pt)
                  (define px (car pt))
                  (define py (cdr pt))
                  (and (not (pad-already-owned? px py base-x base-y ths))
                       (pad-available? px py)
+                      (or (not line-size) (positive? (line-size px py)))
                       (not (destroyed-outer-pad-blocked? px py))
                       (not (pad-threat-rejected? px py))
                       (or (not natural-blocked?)
@@ -5558,7 +5596,10 @@
        (+ res-bonus (if attack-escorted? 20.0 0.0) (- prox-risk) (- death-pen)))
      (define low-camp-pts (filter (lambda (pt) (< (camped-post (car pt) (cdr pt)) 0.30)) valid-pts))
      (define rank-pool (if (pair? low-camp-pts) low-camp-pts valid-pts))
-     (define chosen (and (pair? rank-pool) (argmax pad-rank-score rank-pool)))
+     ;; Within the same safety tier, prefer more than half a line. Keep
+     ;; small sites available if they are all that remains.
+     (define intact (filter (lambda (pt) (intact? (car pt) (cdr pt))) rank-pool))
+     (define chosen (and (pair? rank-pool) (argmax pad-rank-score (if (pair? intact) intact rank-pool))))
      (if chosen
          (values (car chosen) (cdr chosen))
          (values #f #f))]))

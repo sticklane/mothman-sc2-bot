@@ -70,6 +70,8 @@
  ;; Entry Flag Predicates
  fp-entry-combat?
  fp-entry-ready-ally?
+ fp-entry-ready-dropoff?
+ fp-rich-geyser?
  fp-entry-true-worker?
  fp-entry-anti-air?
  fp-entry-non-combat-scout?
@@ -901,6 +903,11 @@
 
 (define (fp-entry-ready-ally? e)
   (fx= (fxand (fp-entry-flags e) (fxior FLAG-HALLUCINATION FLAG-IN-PROGRESS)) 0))
+
+(define (fp-entry-ready-dropoff? e)
+  (and (fx> (fxand (fp-entry-flags e) FLAG-TH) 0)
+       (not (fp-entry-air? e))
+       (fp-entry-ready-ally? e)))
 
 (define (fp-entry-true-worker? e)
   (and (not (fp-entry-bldg? e))
@@ -2052,6 +2059,12 @@
 
 ;; Count completed ally Rich Vespene geyser structures (`extractor-rich`,
 ;; `assimilator-rich`, `refinery-rich`, plus `is-rich?` / `tid=344` metadata).
+(define (fp-rich-geyser? g)
+  (and (hash? g)
+       (or (memq (hash-ref g 'type #f) '(extractor-rich assimilator-rich refinery-rich))
+           (memv (hash-ref g 'unit-type-id #f) '(1943 1994 1995 344))
+           (eq? (hash-ref g 'rich-vespene? #f) #t))))
+
 (define (fp-ally-rich-geyser-count fp)
   (if (not (frame-perception? fp))
       0
@@ -2065,12 +2078,7 @@
                 [(null? gs) c]
                 [else
                  (define g (car gs))
-                 (define rich?
-                   (and (hash? g)
-                        (or (memq (hash-ref g 'type #f) '(extractor-rich assimilator-rich refinery-rich))
-                            (memv (hash-ref g 'unit-type-id #f) '(1943 1994 1995 344))
-                            (eq? (hash-ref g 'rich-vespene? #f) #t))))
-                 (loop (cdr gs) (if rich? (fx+ c 1) c))]))))))
+                 (loop (cdr gs) (if (fp-rich-geyser? g) (fx+ c 1) c))]))))))
 
 ;; =============================================================================
 ;; 8. Base Patch-Halving Depletion Horizon & Remaining-Resource Defense Spine

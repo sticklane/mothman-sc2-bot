@@ -9969,6 +9969,7 @@
       (placement:select-uncamped-expansion-pad
        expansion-pads
        (< active-th-cnt 2) ; physics: prefer natural pad on 1st expansion
+       #:map-minerals step-mps #:visibility-ref vis-ref-fn
        #:base-x base-x #:base-y base-y
        #:nat-x nat-x #:nat-y nat-y
        #:third-x third-x #:third-y third-y

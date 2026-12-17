@@ -333,10 +333,25 @@ def hall_losses(row, game, side):
         }
 
 
-def low_income_runs(row, game, side):
+def record_income(event, streams):
+    """Keep the mineral split from the same tracker pass as combat."""
+    if not event["_event"].endswith("SPlayerStatsEvent"):
+        return
+    scores = event["m_stats"]
+    streams[event["m_playerId"]].append((
+        event["_gameloop"] * 5 / 112,
+        scores["m_scoreValueWorkersActiveCount"],
+        scores["m_scoreValueMineralsCollectionRate"],
+        scores["m_scoreValueVespeneCollectionRate"],
+    ))
+
+
+def low_income_runs(row, game, side, *, mineral_samples=None):
     """Flag sustained low collection, including runs across period boundaries."""
     run = []
     halls = [b for b in game["buildings"] if b[1] == side and b[2] in HALLS]
+
+    minerals = mineral_samples is not None
 
     def summarize():
         if not run or run[-1][0] - run[0][0] < PERIOD:
@@ -354,12 +369,16 @@ def low_income_runs(row, game, side):
             "start": start,
             "end": end,
             "samples": len(run),
-            "zero_samples": sum(s[8]["rate"] == 0 for s in run),
+            "zero_samples": sum(s[2] == 0 for s in run),
             "workers": [run[0][1], run[-1][1]],
             "ready": ready,
             "pending": len(live) - ready,
             "completed": sorted(b[5] / FPS for b in halls if b[5] is not None and first < b[5] <= last),
-            "rate": round(sum(s[8]["rate"] for s in run) / sum(s[1] for s in run), 1),
+            "rate": round(sum(s[2] for s in run) / sum(s[1] for s in run), 1),
+            **({
+                "minerals": round(sum(s[2] for s in run) / len(run)),
+                "gas": round(sum(s[3] for s in run) / len(run)),
+            } if minerals else {}),
             "lost": sum(casualties[k] for k in WORKERS),
             "bases": sum(casualties[k] for k in HALLS) + sum(
                 owner == side and first <= tick <= last
@@ -367,15 +386,23 @@ def low_income_runs(row, game, side):
             ),
         }
 
-    for sample in row["us"]:
+    if minerals:
+        # The final tracker record can repeat the last regular sample.
+        samples = list(dict.fromkeys(mineral_samples))
+    else:
+        samples = ((s[0], s[1], s[8].get("rate", -1) if len(s) > 8 else -1) for s in row["us"])
+    for sample in samples:
         # Regular tracker samples are 160 loops apart. A missing observation
         # breaks the run even if the two surrounding scores are low.
         # An evacuation can leave a small surviving group with no income.
         # Keep the workforce floor for partial slowdowns during expansion.
-        rate = sample[8].get("rate", -1) if len(sample) > 8 else -1
-        low = (rate == 0 and sample[1] > 0) or (
-            rate > 0 and sample[1] >= 24 and rate < 32 * sample[1]
-        )
+        _, workers, rate = sample[:3]
+        if minerals:
+            # Only 12 of 1,439 pro checkpoints fell below 24 minerals per
+            # worker (reference.jsonl, minutes 4/6/8/10, 24+ workers, 60s left).
+            low = workers >= 24 and 0 <= rate < 24 * workers
+        else:
+            low = (rate == 0 and workers > 0) or (workers >= 24 and 0 < rate < 32 * workers)
         if run and (not low or round((sample[0] - run[-1][0]) * FPS) > 160):
             yield from summarize()
             run.clear()
@@ -458,7 +485,7 @@ def verify_combat_contacts(periods, game, side):
     return verify_evidence("Combat attribution", expected, actual)
 
 
-def analyze(row, game, decisions):
+def analyze(row, game, decisions, *, income=None):
     side = game["names"].index(row["name"]) + 1
     verified_losses = verify_losses(row, game, side)
     periods = timeline(row, game, side, decisions)
@@ -499,6 +526,14 @@ def analyze(row, game, decisions):
     )
     runs = list(low_income_runs(row, game, side))
     summary["low_income"] = len(runs)
+    mineral_runs = []
+    if income is not None:
+        samples = income[side]
+        for (t, workers, minerals, gas), s in zip(samples, row["us"], strict=True):
+            if (t, workers, minerals + gas) != (s[0], s[1], s[8]["rate"]):
+                raise ValueError(f"Tracker income mismatch for player {side} at {t}s")
+        mineral_runs = list(low_income_runs(row, game, side, mineral_samples=samples))
+    summary["low_minerals"] = len(mineral_runs)
     halls = list(hall_losses(row, game, side))
     summary["halls_destroyed"] = sum(not h["ours"] and h["killer"] is not None for h in halls)
     summary["uncredited_halls"] = [
@@ -512,6 +547,7 @@ def analyze(row, game, decisions):
         "periods": periods,
         "shades": shade_raids(game, side),
         "low_income": runs,
+        "low_minerals": mineral_runs,
     }
 
 
@@ -619,7 +655,13 @@ def review_match(job):
     reviewed, errors = [], []
     try:
         tracker = friendly_fire.Tracker()
-        game = parse(path, include_uncredited_halls=True, on_tracker_event=tracker.observe)
+        income = defaultdict(list)
+
+        def observe(event):
+            tracker.observe(event)
+            record_income(event, income)
+
+        game = parse(path, include_uncredited_halls=True, on_tracker_event=observe)
         splash = friendly_fire.report(tracker.result())
         del tracker
         decisions = list(extract(game, full_game=True))
@@ -627,7 +669,7 @@ def review_match(job):
         return [], [{"id": match, "name": name, "error": str(exc)} for name in players]
     for row in players.values():
         try:
-            data = analyze(row, game, decisions)
+            data = analyze(row, game, decisions, income=income)
             side = game["names"].index(row["name"]) + 1
             attach_splash(data, side, splash)
             key = f"{int(match)}-{side}"

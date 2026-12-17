@@ -18,6 +18,7 @@ from production_review import (
     low_income_runs,
     production_window,
     reconcile,
+    record_income,
     situation_index,
     timeline,
     turning_points,
@@ -184,6 +185,33 @@ class ProductionReviewTests(unittest.TestCase):
                 verify_losses(row, {"kills": records}, 2)
         with self.assertRaisesRegex(ValueError, "Combat evidence mismatch"):
             verify_losses(row, {"kills": [enemy, loss, loss]}, 1)
+
+    def test_mineral_slowdown_hidden_by_gas_and_separate_by_player(self):
+        streams = {1: [], 2: []}
+        record_income({"_event": "SUnitBornEvent"}, streams)
+        for t in range(21, 57, 7):
+            for side, minerals in ((1, 600), (2, 720)):
+                record_income({
+                    "_event": "NNet.Replay.Tracker.SPlayerStatsEvent",
+                    "_gameloop": round(t * 22.4),
+                    "m_playerId": side,
+                    "m_stats": {
+                        "m_scoreValueWorkersActiveCount": 30,
+                        "m_scoreValueMineralsCollectionRate": minerals,
+                        "m_scoreValueVespeneCollectionRate": 450,
+                    },
+                }, streams)
+        row = {"us": [[t, w, 0, 0, 0, 0, 0, 0, {"rate": m + g}]
+                      for t, w, m, g in streams[1]], "deaths": []}
+        game = {"buildings": []}
+        self.assertFalse(list(low_income_runs(row, game, 1)))
+        self.assertFalse(list(low_income_runs(row, game, 2, mineral_samples=streams[2])))
+        samples = streams[1]
+        run, = low_income_runs(row, game, 1, mineral_samples=samples + [samples[-1]])
+        self.assertEqual((run["samples"], run["rate"], run["minerals"], run["gas"]), (6, 20, 600, 450))
+        for middle in ([], [streams[2][2]], [(samples[2][0], 23, 0, 400)]):
+            broken = samples[:2] + middle + samples[3:]
+            self.assertFalse(list(low_income_runs(row, game, 1, mineral_samples=broken)))
 
     def test_zero_income_after_evacuation_survives_a_drop_below_24_workers(self):
         def sample(t, workers, rate):

@@ -1128,12 +1128,12 @@
                    acc (cons rec acc)))))
   (cond
     [(or (not (frame-perception? fp)) (null? dedup-ths) (< (length raw-ths) r-bases))
-     (max 1 r-bases)]
+     (values (max 1 r-bases) #f)]
     [else
      (define egrid (frame-perception-enemy-all-grid fp))
      (define agrid (frame-perception-ally-all-grid fp))
-     (define cnt
-       (for/sum ([rec (in-list dedup-ths)])
+     (define-values (cnt slots)
+       (for/fold ([n 0] [slots 0]) ([rec (in-list dedup-ths)])
          (define th (first rec)) (define tx (second rec)) (define ty (third rec))
          (define has-mins?
            (cond
@@ -1158,8 +1158,11 @@
                               (or (not (fp-entry-bldg? a))
                                   (memq (fp-entry-sym a) '(photon-cannon bunker spine-crawler planetary-fortress)))))
                        #:include-bldgs? #t))))
-         (if (and has-mins? (not doomed-under-siege?)) 1 0)))
-     (if (and (= cnt 0) exp-recovering?) (max 1 r-bases) cnt)]))
+         (define ideal (hash-ref th 'ideal-harvesters #f))
+         (values (if (and has-mins? (not doomed-under-siege?)) (add1 n) n)
+                 (and slots (exact-nonnegative-integer? ideal) (+ slots ideal)))))
+     (values (if (and (= cnt 0) exp-recovering?) (max 1 r-bases) cnt)
+             (and (= (length dedup-ths) r-bases) slots))]))
 
 (define (count-protoss-home-gateways input fp n-gw)
   (cond
@@ -1338,13 +1341,9 @@
   (define pend-bases (max 0 (- t-bases r-bases)))
 
   (define geyser-sym (race-geyser-sym race))
-  (define-values (r-geysers pend-geysers occ-geyser-vents)
-    (active-geyser-counts-for-input input))
+  (define-values (r-geysers pend-geysers occ-geyser-vents rich-geysers)
+    (mining-geyser-counts input))
   (define active-t-geysers (+ r-geysers pend-geysers))
-  (define rich-geysers
-    (min r-geysers
-         (+ (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0)
-            (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich"))))))
 
   ;; 0b. Canonical Layer-3 -> Layer-4 Neural Directive (`goal-flow-simplex` + `goal-posture-simplex` + `nabla Phi_theta`)
   (define (build-fallback-we-goal-features)
@@ -3353,7 +3352,7 @@
       [else
        (prog->pretrain 0.55)])) ; physics: 55% progress fallback for 1 completing TH when perception is omitted
   (define std-g (max 0 (- r-geysers rich-geysers)))
-  (define active-mining-bases
+  (define-values (active-mining-bases confirmed-slots)
     (count-wstar-living-mineral-ths input fp r-bases (or mined-out-emergency-expand? exp-active?)))
   (define ready-safe-bases active-mining-bases)
   (define w-phys
@@ -3811,16 +3810,23 @@
       [zerg-2base-allin-drone-brake?
        zerg-2base-allin-w-cap]
       [else race-macro-cap]))
+  ;; A partial patch sample is insufficient to veto training. Require the
+  ;; grounded halls themselves to confirm depletion. Allow a third worker
+  ;; per patch plus local gas crews and the normal construction lead.
+  (define capacity-limit
+    (if (and confirmed-slots
+             (< confirmed-slots (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases)))
+        (max 1 ; physics: keep a builder for the replacement base
+             (+ confirmed-slots (quotient confirmed-slots 2) ; physics: one extra miner per pair of optimal jobs
+                (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
+                (* 2 rich-geysers) pretrain-pend)) ; physics: two workers per rich geyser
+        race-macro-cap))
+  (define worker-limit
+    (min (or bo-w-cap race-macro-cap)
+         besieged-w-cap zerg-defend-rush-outgunned-w-cap zerg-allin-brake-w-cap
+         early-survival-w-cap end-w-cap capacity-limit (+ w-phys w-buf)))
   (define raw-w-star
-    (max SC2-STARTING-WORKERS
-         (min (or bo-w-cap race-macro-cap)
-              besieged-w-cap
-              zerg-defend-rush-outgunned-w-cap
-              zerg-allin-brake-w-cap
-              early-survival-w-cap
-              end-w-cap
-              eff-pro-ceil
-              (+ w-phys w-buf))))
+    (max (min capacity-limit SC2-STARTING-WORKERS) (min worker-limit eff-pro-ceil)))
   ;; W70-P0-2: Layer-3 -> Layer-4 Neural Worker Target Delegation (`workers` head + `w-workers` simplex + `nabla Phi_theta`):
   ;; Above the 38-worker 2-base safety backbone (preserving W62's <38..42w transient scout-ping protection and W69's
   ;; greedy-macro parity floor unless workers head is strongly suppressed < 0.25), continuously modulate `W*` by `-6..+3`.
@@ -3853,13 +3859,7 @@
   (define w-star
     (if (= neural-w-star-delta 0)
         raw-w-star
-        (min (or bo-w-cap race-macro-cap)
-             besieged-w-cap
-             zerg-defend-rush-outgunned-w-cap
-             zerg-allin-brake-w-cap
-             early-survival-w-cap
-             end-w-cap
-             (+ w-phys w-buf)
+        (min worker-limit
              (max neural-w-star-floor (+ raw-w-star neural-w-star-delta)))))
 
   ;; Continuous Neural Larva Split (`zerg-worker-frac` in [0.0, 1.0])

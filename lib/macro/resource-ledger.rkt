@@ -37,6 +37,7 @@
          MACRO-FLOW-HORIZON-SEC
          MACRO-GAS-STAFFING-BANK
          active-geyser-counts-for-input
+         mining-geyser-counts
          compute-live-income-rates
          refusal-active?
          make-resource-ledger
@@ -276,6 +277,12 @@
 ;;   - `occupied-vents`: total geyser vents already occupied (including depleted early geysers).
 ;; Falls back to `ready-bldg-counts` / `total-bldg-counts` when `frame-perception` omits `ally-gas-bldgs`.
 (define (active-geyser-counts-for-input input)
+  (define-values (ready pending occupied _rich) (mining-geyser-counts input))
+  (values ready pending occupied))
+
+;; A surviving refinery occupies its vent even if its dropoff was lost.
+;; Count routine jobs only, leaving emergency transfers to saturation policy.
+(define (mining-geyser-counts input [rich-hint 0])
   (define race (macro-step-input-race input))
   (define rdy (macro-step-input-ready-bldg-counts input))
   (define tot (macro-step-input-total-bldg-counts input))
@@ -283,6 +290,21 @@
   (define raw-tot (max raw-rdy (ready-geysers-for-race race tot)))
   (define fp (macro-step-input-perception input))
   (define gas-bldgs (and (frame-perception? fp) (frame-perception-ally-gas-bldgs fp)))
+  (define halls (and (frame-perception? fp) (frame-perception-ally-completed-ths fp)))
+  (define (located? b)
+    (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+  (define complete?
+    (and halls (>= (length halls) (ready-bases-for-race race rdy)) (andmap located? halls)))
+  (define (accessible? b)
+    (or (not complete?) (not (located? b))
+        (fp-grid-ormap-within (frame-perception-ally-all-grid fp)
+                              (exact->inexact (hash-ref b 'x)) (exact->inexact (hash-ref b 'y))
+                              SC2-BASE-RESOURCE-RADIUS
+                              (lambda (e _d2) (fp-entry-ready-dropoff? e)))))
+  (define fallback-rich
+    (min raw-rdy (max rich-hint (+ (ht-int rdy 'extractor-rich)
+                                   (ht-int rdy 'assimilator-rich)
+                                   (ht-int rdy 'refinery-rich)))))
   (if (pair? gas-bldgs)
       (let ()
         (define any-live-vespene?
@@ -293,8 +315,8 @@
                                       (hash-ref b 'vespene #f))])
                           (and (real? vr) (> (exact->inexact vr) 0.5))))) ; physics: > 0.5G marks explicit live reserve
                  gas-bldgs))
-        (let-values ([(act-rdy in-p tot-v)
-                      (for/fold ([ar 0] [ip 0] [tv 0]) ([b (in-list gas-bldgs)] #:when (hash? b))
+        (let-values ([(act-rdy in-p tot-v rich)
+                      (for/fold ([ar 0] [ip 0] [tv 0] [rg 0]) ([b (in-list gas-bldgs)] #:when (hash? b))
                         (define bp-raw (or (hash-ref b 'build-progress #f) (hash-ref b 'build_progress 1.0)))
                         (define bp (if (real? bp-raw) (exact->inexact bp-raw) 1.0))
                         (define done?
@@ -314,13 +336,16 @@
                               (and (not any-live-vespene?)
                                    (real? ih-raw)
                                    (> ih-raw 0)))) ; physics: SC2 raw.proto sets ideal_harvesters=0 on depletion
-                        (values (if (and done? non-depleted?) (add1 ar) ar)
+                        (define active? (and done? non-depleted? (accessible? b)))
+                        (values (if active? (add1 ar) ar)
                                 (if done? ip (add1 ip))
-                                (add1 tv)))])
+                                (add1 tv)
+                                (if (and active? (fp-rich-geyser? b)) (add1 rg) rg)))])
           (values act-rdy
                   (max in-p (max 0 (- raw-tot raw-rdy)))
-                  (max tot-v raw-tot))))
-      (values raw-rdy (max 0 (- raw-tot raw-rdy)) raw-tot)))
+                  (max tot-v raw-tot)
+                  (if complete? rich (min act-rdy (max rich fallback-rich))))))
+      (values raw-rdy (max 0 (- raw-tot raw-rdy)) raw-tot fallback-rich)))
 
 ;; Populates canonical disjoint producer slots from `macro-step-input`.
 (define (build-disjoint-open-slots input)
@@ -483,14 +508,8 @@
   (define units (macro-step-input-unit-counts input))
   (define mules (max active-mules (ht-int units 'mule)))
   (define r-bases (max 1 (ready-bases-for-race race rdy)))
-  (define-values (r-geysers _pend-geysers _occ-vents)
-    (active-geyser-counts-for-input input))
-  (define r-rich
-    (min r-geysers
-         (max rich-geysers
-              (+ (ht-int rdy 'extractor-rich)
-                 (ht-int rdy 'assimilator-rich)
-                 (ht-int rdy 'refinery-rich)))))
+  (define-values (r-geysers _pend-geysers _occ-vents r-rich)
+    (mining-geyser-counts input rich-geysers))
   (define-values (m-rate g-rate)
     (compute-live-income-rates (macro-step-input-mineral-harvesters input)
                                (macro-step-input-gas-harvesters input)
@@ -1491,14 +1510,8 @@
   (define gw (max 0 (macro-step-input-gas-harvesters input)))
   (define w-alive (+ mw gw))
   (define r-bases (max 1 (ready-bases-for-race race rdy)))
-  (define-values (r-geysers _pend-geysers _occ-vents)
-    (active-geyser-counts-for-input input))
-  (define r-rich
-    (min r-geysers
-         (max rich-geysers
-              (+ (ht-int rdy 'extractor-rich)
-                 (ht-int rdy 'assimilator-rich)
-                 (ht-int rdy 'refinery-rich)))))
+  (define-values (r-geysers _pend-geysers _occ-vents r-rich)
+    (mining-geyser-counts input rich-geysers))
 
   (define (default-half-eta sym fallback-sec)
     (define nd (lookup-sc2-tech-node sym))

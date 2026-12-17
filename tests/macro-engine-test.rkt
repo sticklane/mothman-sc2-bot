@@ -9991,6 +9991,68 @@
   (check-not-false (regexp-match? #rx"expansion=expand-mined-out-recovery live=1/2 mineral_slots=16"
                                   (macro-step-output-telemetry-line (funded-step 660)))))
 
+;; Rebuild gas access and limit Probe replacements when the old line dries up.
+(let ()
+  (define frame (SC2-SECONDS->FRAMES 620))
+  (define (economy slots #:progress [bp #f] #:gas-x [gx 52] #:flying? [flying? #f]
+                    #:workers [workers 16] #:ready [n 1])
+    (define halls
+      (cons (hash-set (mk-fp-unit 1 'nexus 32 32) 'ideal-harvesters slots)
+            (if bp
+                (list (hash-set (mk-fp-unit 2 'nexus 52 32 #:build-progress bp #:flying? flying?)
+                                'ideal-harvesters 16))
+                '())))
+    (define gas
+      (for/list ([y '(27 37)])
+        (hash-set* (mk-fp-unit y 'assimilator gx y) 'vespene-contents 1200 'ideal-harvesters 3)))
+    (define fp (build-frame-perception frame '() (append halls gas) '() '()
+                                       #:race 'Protoss #:minerals 350 #:vespene 0
+                                       #:supply-used 60 #:supply-cap 100))
+    (define ready (hasheq 'nexus (if (equal? bp 1.0) 2 n) 'assimilator 2
+                          'gateway 2 'cybernetics-core 1 'pylon 6))
+    (mk-step-input #:frame frame #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 350 #:gas 0 #:supply-used 60 #:supply-cap 100
+                   #:mineral-harvesters workers #:gas-harvesters 0
+                   #:ready-bldgs ready #:total-bldgs (if bp (hash-set ready 'nexus 2) ready)
+                   #:open-slots (hasheq 'worker workers 'nexus 1 'townhall-any 1)
+                   #:units (hasheq 'probe workers 'stalker 22)
+                   #:perception fp))
+  (define (counts input)
+    (call-with-values (lambda () (active-geyser-counts-for-input input)) list))
+  (define (play input)
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (step-macro-engine! st input))
+  (define dry (economy 8))
+  (check-equal? (counts dry) '(0 0 2) "Orphan gas buildings still occupy their vents")
+  (check-equal? (counts (economy 8 #:progress 0.95)) '(0 0 2))
+  (check-equal? (counts (economy 8 #:progress 1.0)) '(2 0 2))
+  (check-equal? (counts (economy 8 #:progress 1.0 #:flying? #t)) '(0 0 2))
+  (check-equal? (counts (economy 8 #:ready 2)) '(2 0 2) "Incomplete observation preserves estimates")
+  (define out (play dry))
+  (check-equal? (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out)) 0)
+  (check-true (reservations-have-sym? (macro-step-output-reservations out) 'assimilator)
+              "Keep gas behind the Nexus reservation when funds are tight")
+  (define (funded input)
+    (play (struct-copy macro-step-input input [minerals 475]))) ; physics: Nexus plus Assimilator
+  (define orders (macro-step-output-orders (funded dry)))
+  (check-true (orders-have-sym? orders 'nexus))
+  (check-true (orders-have-sym? orders 'assimilator) "Fund gas at the surviving Nexus")
+  (check-false (orders-have-sym? orders 'probe))
+  (check-true (orders-have-sym? (macro-step-output-orders (funded (economy 16))) 'probe)
+              "A full line can still train with the same bank")
+  (check-equal? (macro-step-output-worker-target (play (economy 0))) 1
+                "Retain one builder on a fully depleted map")
+  (check-equal? (macro-step-output-worker-target (play (economy 4))) 6)
+  (check-true (> (macro-step-output-worker-target (play (economy 8 #:ready 2))) 12))
+  (check-true (<= (macro-step-output-worker-target out) 12)
+              "Four patches can employ at most twelve mineral workers")
+  (check-false (orders-have-sym? (macro-step-output-orders out) 'probe))
+  (check-true (> (macro-step-output-worker-target (play (economy 8 #:progress 0.95))) 12)
+              "Allow advance training as the new Nexus nears completion")
+  (for ([input (list (economy 16) (economy 8 #:progress 1.0) (economy 8 #:gas-x 32))])
+    (check-true (> (macro-step-output-worker-target (play input)) 12))))
+
 ;; Gas income can outlast minerals. The final patches must still cover
 ;; the new base before the planner diverts money from normal production.
 (let ()
