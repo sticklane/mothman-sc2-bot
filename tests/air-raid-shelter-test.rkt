@@ -6,7 +6,7 @@
 ;; A flying raider trails a group of workers. The spare base lies much
 ;; farther east than the detector. Compare actual group MOVE destinations.
 (define (retreat race tower #:x [x 49.0] #:progress [progress 1.0]
-                  #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
+                  #:two-raiders? [two-raiders? #f] #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
                   #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
@@ -20,7 +20,9 @@
                  'order-ability-id 3666 'order-target-tag 8000)))
   (define enemies
     (append (list (hash-set* (point 501 'banshee 34.0 40.0 140)
-                             'flying? #t 'cloak 1))
+                             'flying? #t 'cloak (if two-raiders? 2 1)))
+            (if two-raiders? (list (hash-set* (point 503 'banshee 35.5 40.0 140)
+                                        'flying? #t 'cloak 2)) '())
             (if crossfire? (list (point 502 'marine 51.0 45.0 45)) '())))
   (define minerals
     (for/list ([i (in-range 8)])
@@ -100,3 +102,13 @@
                              (retreat 'Zerg 'spore-crawler #:chase 42.0 #:hidden? #t)))])
     (check-= (caar path) 51.0 1.0)
     (check-not-false (for/or ([p (in-list (cdr path))]) (> (car p) 60.0)))))
+
+(test-case "Cross a firing tower when the first stop is still in Banshee range"
+  ;; Miners are on the exposed side. The nearer Banshee can hit the usual
+  ;; stop at x=42. A deeper stop is still within the tower's coverage.
+  (for ([race '(Terran Protoss Zerg)] [tower '(missile-turret photon-cannon spore-crawler)])
+    (define path (retreat race tower #:x 40.0 #:two-raiders? #t))
+    (for ([p (in-list path)])
+      (check-true (< 42.625 (car p) 48.0)))
+    (for ([p (in-list (retreat race tower #:x 40.0 #:two-raiders? #t #:progress 0.9))])
+      (check-= (car p) 90.0 1.0))))

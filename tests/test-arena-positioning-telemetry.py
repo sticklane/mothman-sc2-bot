@@ -232,6 +232,30 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertAlmostEqual(cat_s["avg_concave_arc_width"], 7.0, places=2)
         self.assertAlmostEqual(cat_s["avg_role_inversion_pct"], 5.0, places=1)
 
+    def test_evacuated_workers_are_alive_outside_the_starting_area(self):
+        arena = self.arena
+        state = dict(arena_cx=40, arena_cy=40, orig_th_tags=set(),
+                     p1_starter_bldg_tags=set(), econ_seen_worker_tags=set())
+
+        def worker(tag, y):
+            unit = _mk_proto_unit(arena.UNIT_IDS["scv"], 40, y)
+            unit.tag, unit.alliance, unit.display_type = tag, 1, 1
+            return unit
+
+        group = [worker(i, 41) for i in range(16)]
+        seen = state["econ_seen_worker_tags"]
+        seen.update(u.tag for u in arena.defending_units(group, state, True, True))
+        survivors = [worker(i, 82) for i in range(7, 16)]
+        units = survivors + [worker(99, 82)]
+        live = arena.defending_units(units, state, True, True)
+        self.assertEqual(live, survivors)
+        self.assertEqual(len(seen - {u.tag for u in live}), 7)
+        self.assertEqual(arena.units_total_value(group) - arena.units_total_value(live), 350)
+        self.assertEqual(arena.defending_units(units, state, True, False), [])
+        self.assertEqual(arena.defending_units(units, state, False, True), [])
+        seen.clear()
+        self.assertEqual(arena.defending_units(units, state, True, True), [])
+
     def test_mineral_cover_survives_snapping_and_checks_observed_units(self):
         arena = self.arena
         specs = arena.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)

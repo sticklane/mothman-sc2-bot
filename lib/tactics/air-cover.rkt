@@ -113,12 +113,23 @@
               (define dy (- ty ry))
               (define d (sqrt (+ (sqr dx) (sqr dy))))
               (when (positive? d)
-                ;; Two tiles clear the footprint and leave room for workers.
-                (define x (+ tx (* 2.0 (/ dx d)))) ; physics: far side of a 2x2 building
-                (define y (+ ty (* 2.0 (/ dy d))))
-                (define d2 (+ (sqr (- x sx)) (sqr (- y sy))))
-                (when (and (< d2 best-d2)
-                           (safe? x y e))
-                  (set! best (cons x y))
-                  (set! best-d2 d2))))))
+                (define (try-stop offset)
+                  (define x (+ tx (* offset (/ dx d))))
+                  (define y (+ ty (* offset (/ dy d))))
+                  (define d2 (+ (sqr (- x sx)) (sqr (- y sy))))
+                  (and (< d2 best-d2)
+                       (safe? x y e)
+                       (begin
+                         (set! best (cons x y))
+                         (set! best-d2 d2)
+                         #t)))
+                ;; When the near stop is exposed, give a fleeing group
+                ;; one MOVE arrival radius more room behind the tower.
+                ;; Never hold a group already past the tower in a chase.
+                (define near 2.0) ; physics: clearance behind a 2x2 building
+                (define deep (+ near 4.0)) ; physics: group MOVE arrival radius
+                (unless (try-stop near)
+                  (when (and (<= (+ (* dx (- sx tx)) (* dy (- sy ty))) 0.0)
+                             (<= deep (hash-ref (sc2-unit-combat-stats s) 'air-range)))
+                    (try-stop deep)))))))
          best)))

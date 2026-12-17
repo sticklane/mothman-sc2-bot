@@ -1299,6 +1299,22 @@ def build_site_from_mineral_positions(
 TURRET_BANSHEE_REACH = 7.0 + 1.0 + 0.75
 
 
+def defending_units(units, state, want_workers, mineral_defense):
+    """Admit local workers, then follow evacuees even outside the starting area."""
+    cx, cy = state["arena_cx"], state["arena_cy"]
+    tracked = state["econ_seen_worker_tags"] if mineral_defense else ()
+    return [
+        u for u in units
+        if u.display_type == 1 and u.alliance == 1
+        and u.tag not in state["orig_th_tags"]
+        and u.tag not in state["p1_starter_bldg_tags"]
+        and (u.unit_type in COMBAT_IDS or (
+            want_workers and u.unit_type in WORKER_IDS
+            and (u.tag in tracked or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
+        ))
+    ]
+
+
 def turret_covers(
     mode: str, tower: tuple[float, float], aircraft: list[tuple[float, float]],
     patches: list[tuple[float, float]],
@@ -7209,13 +7225,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for u_sb in obs.raw_data.units:
                                                 if u_sb.alliance == 1 and u_sb.tag not in dstate["orig_th_tags"] and u_sb.unit_type in STARTER_BUILDING_UIDS:
                                                     dstate["p1_starter_bldg_tags"].add(u_sb.tag)
-                                        p1u = [
-                                            u for u in obs.raw_data.units
-                                            if u.display_type == 1 and u.alliance == 1
-                                            and u.tag not in dstate["orig_th_tags"]
-                                            and u.tag not in dstate["p1_starter_bldg_tags"]
-                                            and (u.unit_type in COMBAT_IDS or (want_workers and u.unit_type in WORKER_IDS and math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0))
-                                        ]
+                                        p1u = defending_units(
+                                            obs.raw_data.units, dstate, want_workers,
+                                            scen.scoring_mode == "mineral-defense",
+                                        )
                                         # Fog-immune P2 unit view from P2's own `sc2_ws2` observation (`alliance == 1`),
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         p2_obs_fresh = (
