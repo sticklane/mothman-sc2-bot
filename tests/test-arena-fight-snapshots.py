@@ -1,10 +1,10 @@
 """Observed combat pairs, independent of the SC2 client and protocol packages."""
 import importlib.util
 import json
-from pathlib import Path
 import sys
-from types import SimpleNamespace as NS
 import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
 
 spec = importlib.util.spec_from_file_location(
     "arena_snapshots", Path(__file__).resolve().parents[1] / "tools/sc2-tactics-arena.py"
@@ -18,6 +18,23 @@ def unit(tag, kind=33, hp=100.0):
     return NS(tag=tag, unit_type=kind, health=hp, health_max=175.0, shield=12.0,
               shield_max=20.0, energy=31.5, is_flying=kind == 499,
               pos=NS(x=11.25, y=4.125))
+
+
+class OpeningSiteTest(unittest.TestCase):
+    def test_trial_reserves_retreat_lane_without_moving_regular_drills(self):
+        terrain = arena.MapTerrainAnalyzer.__new__(arena.MapTerrainAnalyzer)
+        terrain.w, terrain.h, terrain.start_locs = 160, 176, []
+        # The initial eight-tile half-width is open, but the trial's
+        # reflected move from (76, 88) to (67, 88) would cross a cliff.
+        terrain.is_pathable = lambda x, y, margin: x != 71
+        standard = terrain._find_open_site(8, 5)
+        self.assertEqual((standard.cx, standard.cy), (80, 88))
+        trial = terrain._find_open_site(8, 5, retreat_room=10, fallback=standard)
+        self.assertEqual(trial.terrain, "open")
+        self.assertGreater(trial.cx - 18, 71)
+        self.assertEqual(terrain._find_open_site(8, 5), standard)
+        terrain.is_pathable = lambda x, y, margin: False
+        self.assertIs(terrain._find_open_site(8, 5, retreat_room=10, fallback=standard), standard)
 
 
 class FightSnapshotsTest(unittest.TestCase):

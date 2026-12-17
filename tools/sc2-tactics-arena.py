@@ -4263,9 +4263,12 @@ class MapTerrainAnalyzer:
         ry: int,
         fallback: ArenaSite | None = None,
         min_start_dist: float = 28.0,
+        *,
+        retreat_room: int = 0,
     ) -> ArenaSite:
         cx0, cy0 = self.w // 2, self.h // 2
         site_kind = "open" if rx <= 8 else "flank-surround"
+        stride = 1 if retreat_room else 2
         for req_dist in ((min_start_dist, 0.0) if min_start_dist > 0.0 else (0.0,)):
             for rad in range(0, 56, 2):
                 for dx in range(-rad, rad + 1, 2):
@@ -4275,8 +4278,8 @@ class MapTerrainAnalyzer:
                             continue
                         if all(
                             self.is_pathable(tx + ox, ty + oy, margin=14)
-                            for ox in range(-rx, rx + 1, 2)
-                            for oy in range(-ry, ry + 1, 2)
+                            for ox in range(-rx - retreat_room, rx + 1, stride)
+                            for oy in range(-ry, ry + 1, stride)
                         ):
                             return ArenaSite(terrain=site_kind, cx=float(tx), cy=float(ty))
         return fallback or ArenaSite(terrain=site_kind, cx=float(cx0), cy=float(cy0))
@@ -6772,6 +6775,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     )
                                 if req.HasField("game_info") and resp.HasField("game_info"):
                                     an = MapTerrainAnalyzer(resp.game_info)
+                                    if args.opening_trial:
+                                        # The two formations start up to 5.5 tiles from centre.
+                                        # Allow for a reflected order plus formation spread on
+                                        # the bot's side, in both arms, before spawning units.
+                                        an.sites["open"] = an._find_open_site(
+                                            rx=8, ry=5, retreat_room=10, fallback=an.sites["open"]
+                                        )
                                     dstate["analyzer"] = an
                                     dstate["arena_cx"], dstate["arena_cy"] = an.sites["open"].cx, an.sites["open"].cy
 

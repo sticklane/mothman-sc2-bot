@@ -109,6 +109,29 @@ class OpeningTest(unittest.TestCase):
                 self.assertEqual(len(trial.row["inputs"]["visible"]), 1)
                 self.assertNotIn("enemy", trial.row["inputs"])
 
+    def test_reject_mismatched_start_and_existing_orders(self):
+        _, obs, actions, cmd = self.game("attack")
+        original = cmd.SerializeToString()
+        obs.raw_data.units[2].orders.add(ability_id=16)
+        trial = OpeningTrial("attack", 20, 4)
+        trial.setup(obs.raw_data.units[:2], obs.raw_data.units[2:], 16)
+        trial.observe(obs, {48})
+        trial.substitute(actions, self.terrain)
+        self.assertEqual(trial.row["opponent_loop"], 16)
+        self.assertIn("opponent observation loop mismatch", trial.row["skipped"])
+        self.assertIn("existing enemy orders", trial.row["skipped"])
+        self.assertEqual(original, cmd.SerializeToString())
+
+    def test_check_both_routes_before_assignment(self):
+        for arm in ("attack", "retreat"):
+            for blocked, direction in ((35, "retreat"), (43, "attack")):
+                trial, _, actions, cmd = self.game(arm)
+                original = cmd.SerializeToString()
+                trial.substitute(actions, SimpleNamespace(is_pathable=lambda x, y, margin, wall=blocked: x != wall))
+                self.assertEqual(trial.row["skipped"], f"blocked {direction} path")
+                self.assertEqual(trial.row["blocked_cell"], (blocked, 40))
+                self.assertEqual(original, cmd.SerializeToString())
+
     def test_skip_conflicts_stale_observations_and_obstacles(self):
         for reason in ("spell", "queue", "delayed", "conflict", "blocked"):
             trial, obs, actions, cmd = self.game("retreat")
@@ -127,6 +150,8 @@ class OpeningTest(unittest.TestCase):
             original = cmd.SerializeToString()
             trial.substitute(actions, terrain)
             self.assertIn("skipped", trial.row)
+            if reason == "delayed":
+                self.assertEqual(trial.row["offset"], 4)
             self.assertEqual(original, cmd.SerializeToString())
 
 

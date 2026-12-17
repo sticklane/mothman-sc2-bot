@@ -51,15 +51,25 @@ class OpeningTrial:
         # below receives exactly the units visible on the bot's own connection.
         self.tags = []
         self.roster = {u.tag for u in owner}
-        self.valid = opponent_loop == self.loop
+        self.setup_errors = []
+        if opponent_loop != self.loop:
+            self.setup_errors.append("opponent observation loop mismatch")
+            self.row.update(owner_loop=self.loop, opponent_loop=opponent_loop)
         for name, units in (("own", owner), ("enemy", opponent)):
             ordered = sorted(units, key=self.key)
             keys = [self.key(u) for u in ordered]
-            if not keys or len(set(keys)) != len(keys) or any(u.orders for u in units):
-                self.valid = False
+            if not keys:
+                self.setup_errors.append(f"empty {name} roster")
+            if len(set(keys)) != len(keys):
+                self.setup_errors.append(f"ambiguous {name} unit states")
+            if any(u.orders for u in ordered):
+                self.setup_errors.append(f"existing {name} orders")
             self.state[name] = keys
             self.tags.extend(u.tag for u in ordered)
-        self.valid &= len(set(self.tags)) == len(self.tags)
+        if len(set(self.tags)) != len(self.tags):
+            self.setup_errors.append("duplicate starting tags")
+        if self.setup_errors:
+            self.row["skipped"] = ", ".join(self.setup_errors)
 
     def observe(self, obs, combat_ids):
         if not self.attempted:
@@ -124,10 +134,10 @@ class OpeningTrial:
                 self.superseded.update(command.unit_tags)
             return
         self.attempted = True
-        if not self.valid:
-            self.row["skipped"] = (
-                "missing simultaneous owner rosters or ambiguous start"
-            )
+        if self.setup_errors:
+            return
+        if self.tick != self.loop:
+            self.row.update(skipped="delayed opening order", offset=self.tick - self.loop)
             return
         self.row["skipped"] = "not an isolated opening combat order"
         i, cmd = commands[0]
@@ -139,17 +149,17 @@ class OpeningTrial:
             or len(set(tags)) != len(tags)
             or not set(tags) <= self.units.keys()
             or self.units.keys() != self.roster
-            or self.tick != self.loop
             or any(set(tags).intersection(other.unit_tags) for _, other in commands[1:])
         ):
             return
-        self.row["skipped"] = "no visible front or clear retreat path"
+        self.row["skipped"] = "no visible combat units"
         if not self.enemies:
             return
         group = [self.units[tag] for tag in tags]
         x, y = centre(group)
         ex, ey = centre(self.enemies)
         distance = math.hypot(ex - x, ey - y)
+        self.row["skipped"] = "no single visible front"
         if not distance:
             return
         self.dx, self.dy = (ex - x) / distance, (ey - y) / distance
@@ -165,12 +175,15 @@ class OpeningTrial:
             for sign in (-1, 1):
                 for n in range(1, math.ceil(distance) + 1):
                     d = sign * min(distance, n)
-                    if not terrain.is_pathable(
-                        int(x + self.dx * d), int(y + self.dy * d), margin=0
-                    ):
+                    cell = (math.floor(x + self.dx * d), math.floor(y + self.dy * d))
+                    if not terrain.is_pathable(*cell, margin=0):
+                        side = "retreat" if sign < 0 else "attack"
+                        self.row.update(skipped=f"blocked {side} path", blocked_cell=cell)
                         return
         if not (0 <= retreat[0] < terrain.w and 0 <= retreat[1] < terrain.h):
+            self.row["skipped"] = "retreat outside map"
             return
+        self.row["skipped"] = "unmatched unit or target in opening commands"
         # Normalize generated tags only for comparison. Never mutate another
         # command or move a unit the bot did not select.
         self.state["orders"] = []
