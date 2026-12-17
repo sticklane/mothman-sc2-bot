@@ -294,7 +294,7 @@
    (sc2-tech-node 'assimilator               'Protoss 'build    'production-scaling  75   0 0  0  480 'worker            '()                                 #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'gateway                   'Protoss 'build    'production-scaling 150   0 0  0 1040 'worker            '(pylon)                            #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'cybernetics-core          'Protoss 'build    'production-scaling 150   0 0  0  800 'worker            '(pylon gateway)                    #f) ; physics: multi-instance air upgrade bay
-   (sc2-tech-node 'shield-battery            'Protoss 'build    'counter-tech       100   0 0  0  400 'worker            '(pylon cybernetics-core)           #f) ; physics: LotV tech cost/frames
+   (sc2-tech-node 'shield-battery            'Protoss 'build    'counter-tech       100   0 0  0  640 'worker            '(pylon cybernetics-core)           #f) ; physics: 640 loops from foundation to completion in both 4.10 and 5.0 replays
    (sc2-tech-node 'zealot                    'Protoss 'train    'combat-unit        100   0 2  0  600 'gateway           '(gateway)                          #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'stalker                   'Protoss 'train    'combat-unit        125  50 2  0  670 'gateway           '(gateway cybernetics-core)         #f) ; physics: LotV tech cost/frames
    (sc2-tech-node 'sentry                    'Protoss 'train    'combat-unit         50 100 2  0  580 'gateway           '(gateway cybernetics-core)         #f) ; physics: LotV tech cost/frames
@@ -861,7 +861,7 @@
    (sc2-transition-edge 'cybernetics-core  'Protoss 'build  '() 150   0  800 #f             #f) ; physics: LotV Cybernetics Core 150M/0G
    (sc2-transition-edge 'forge             'Protoss 'build  '() 150   0  720 #f             #f) ; physics: LotV Forge 150M/0G
    (sc2-transition-edge 'photon-cannon     'Protoss 'build  '() 150   0  640 #f             #f) ; physics: LotV Photon Cannon 150M/0G
-   (sc2-transition-edge 'shield-battery    'Protoss 'build  '() 100   0  400 #f             #f) ; physics: LotV Shield Battery 100M/0G
+   (sc2-transition-edge 'shield-battery    'Protoss 'build  '() 100   0  640 #f             #f) ; physics: 640 loops from foundation to completion in both 4.10 and 5.0 replays
    (sc2-transition-edge 'twilight-council  'Protoss 'build  '() 150 100  800 #f             #f) ; physics: LotV Twilight Council 150M/100G
    (sc2-transition-edge 'templar-archive   'Protoss 'build  '() 150 200  800 #f             #f) ; physics: LotV Templar Archive 150M/200G
    (sc2-transition-edge 'dark-shrine       'Protoss 'build  '() 150 150 1600 #f             #f) ; physics: LotV Dark Shrine 150M/150G

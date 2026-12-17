@@ -16,6 +16,7 @@
                   frame-perception-enemy-all-grid frame-perception-ally-all-grid
                   fp-grid-ormap-within fp-grid-for-each-within fp-grid-count-within fp-entry-unit fp-entry-sym
                   fp-entry-hallucination? fp-entry-true-worker? fp-entry-bldg? fp-entry-air?
+                  fp-entry-combat? fp-entry-ready-ally? fp-active-enemy-combat-within?
                   fp-entry-x fp-entry-y)
          "sc2-types.rkt"
          (except-in "sc2-geometry.rkt" aabb-overlaps?)
@@ -4619,7 +4620,7 @@
 
 ;; Placement checks the foundation, including the radii of both objects.
 ;; A hostile Bunker's passengers can be hidden from the builder.
-(define (pylon-site-under-fire? fp x y)
+(define (structure-site-under-fire? fp x y structure)
   (fp-grid-ormap-within
    (frame-perception-enemy-all-grid fp) x y 18.0 ; physics: siege range plus collision radii
    (lambda (e d2)
@@ -4634,7 +4635,10 @@
                    (not (fp-entry-air? e))
                    (hash-ref u 'powered? (hash-ref u 'is-powered #t))))
           (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats sym) 'ground-range)
-                         (unit-collision-radius sym) (unit-collision-radius 'pylon))))))))
+                         (unit-collision-radius sym) (unit-collision-radius structure))))))))
+
+(define (pylon-site-under-fire? fp x y)
+  (structure-site-under-fire? fp x y 'pylon))
 
 ;; Keep the planned site unless the enemy can already shoot it or it
 ;; repeats a recent loss. Try to restore production from the safe side.
@@ -7142,6 +7146,47 @@
 (define (main-battery-order? canon placement-dir)
   (and (eq? canon 'shield-battery) (eq? placement-dir 'main)))
 
+;; A Battery needs a living builder and a defender in recharge range.
+;; If the wall is contested, search the home side of the door before
+;; sending a Probe into melee. A lost Probe alone can be a scout.
+(define (protect-wall-battery site door fp losses home one-base? main-site valid-site)
+  (define (distance a b) (dist2d (car a) (cdr a) (car b) (cdr b)))
+  (define (exposed? p) (structure-site-under-fire? fp (car p) (cdr p) 'shield-battery))
+  (define reach 6.0) ; physics: Shield Battery restore range
+  (define (ally-near? center radius combat?)
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) (car center) (cdr center) radius
+     (lambda (e _)
+       (and (not (fp-entry-air? e)) (not (fp-entry-hallucination? e))
+            (or (not combat?) (and (fp-entry-ready-ally? e) (fp-entry-combat? e)))))
+     #:include-bldgs? #f))
+  (define (main-retreat)
+    (and one-base?
+         (for/or ([loss (in-list losses)])
+           (<= (dist2d (car site) (cdr site) (vector-ref loss 0) (vector-ref loss 1)) reach))
+         (not (ally-near? door reach #t))
+         (let ([p (main-site)])
+           (and p (not (exposed? p))
+                (not (fp-active-enemy-combat-within? fp (car p) (cdr p) reach))
+                p))))
+  (define (rear-site)
+    (define base-dist (distance site home))
+    (define candidates
+      (for*/list ([x (in-range (ceiling (- (car door) reach)) (+ (car door) reach 1))]
+                  [y (in-range (ceiling (- (cdr door) reach)) (+ (cdr door) reach 1))]
+                  #:do [(define p (cons x y))]
+                  #:when (and (<= 2.0 (distance p door) reach) ; physics: leave room for a 2x2 footprint and the door unit
+                              (< (distance p home) base-dist)))
+        p))
+    (for/or ([pt (in-list (sort candidates < #:key (lambda (p) (distance p home)) #:cache-keys? #t))])
+      (and (valid-site pt)
+           (not (exposed? pt))
+           (not (ally-near? pt 1.5 #f)) ; physics: a fighter can obstruct the 2x2 foundation
+           pt)))
+  (if (and fp site door (<= (distance site door) reach) (exposed? site))
+      (or (main-retreat) (rear-site) site)
+      site))
+
 ;; Protoss Pro SimCity (`Dual-Pylon` power matrix, Natural/Third 1-tile anti-runby wedge, rear mineral shadow tech).
 ;; Enforces open-plateau spine anchoring (never clinging to main-ramp wall Pylons), >= 2.0t non-wall building
 ;; egress lanes (Immortal-safe), and >= 3.0t main-Nexus-to-ramp-top egress corridor clearance.
@@ -7150,6 +7195,7 @@
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                    [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
                                    [allow-choke-wall? #t] [cannon-walls #f]
+                                   #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                    #:wall-state [wall-state #f]
                                    #:wall-nat-x [wall-nx nx-f] #:wall-nat-y [wall-ny ny-f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
@@ -7812,23 +7858,23 @@
        (define existing-defs (filter-ally-structures-by-syms ally-bldgs (list canon)))
        (define def-pts (simcity-point-list existing-defs bx-f by-f))
        (define-values (raw-choke-cands exp-h _nat-def-cnt is-3rd-def?) (resolve-protoss-choke-context canon))
+       (define battery-wall
+         (and allow-choke-wall?
+              (eq? canon 'shield-battery)
+              (or (eq? placement-dir 'natural-wall)
+                  (< (length existing-defs) 3)) ; pro-data: opening natural/ramp wall battery applies to 1st-3rd ShieldBattery
+              (not is-3rd-def?)
+              (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+              (not (memq placement-dir '(main in-main-safe proxy)))
+              (solve-protoss-matchup-wall
+               bx-f by-f nx-f ny-f
+               (if (or (eq? placement-dir 'natural-wall) (memq enemy-race '(Zerg zerg))) 'Zerg enemy-race)
+               #:map-grids map-grids
+               #:enemy-x ex-f #:enemy-y ey-f
+               #:force-natural-choke? (or (eq? placement-dir 'natural-wall)
+                                          (memq enemy-race '(Zerg zerg))))))
        (define wall-sb-cands
-         (if (and allow-choke-wall?
-                  (eq? canon 'shield-battery)
-                  (or (eq? placement-dir 'natural-wall)
-                      (< (length existing-defs) 3)) ; pro-data: opening natural/ramp wall battery applies to 1st-3rd ShieldBattery
-                  (not is-3rd-def?)
-                  (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
-                  (not (memq placement-dir '(main in-main-safe proxy))))
-             (let ([pw-sb (solve-protoss-matchup-wall
-                           bx-f by-f nx-f ny-f
-                           (if (or (eq? placement-dir 'natural-wall) (memq enemy-race '(Zerg zerg))) 'Zerg enemy-race)
-                           #:map-grids map-grids
-                           #:enemy-x ex-f #:enemy-y ey-f
-                           #:force-natural-choke? (or (eq? placement-dir 'natural-wall)
-                                                      (memq enemy-race '(Zerg zerg))))])
-               (filter pair? (list (and (hash? pw-sb) (hash-ref pw-sb 'shield-battery #f)))))
-             '()))
+         (filter pair? (list (and battery-wall (hash-ref battery-wall 'shield-battery #f)))))
        (define choke-cands (append wall-sb-cands raw-choke-cands))
        (define (only-powered cands)
          (filter (lambda (pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))) cands))
@@ -7966,36 +8012,43 @@
                         (force main-h-pylon-ring-p))
                 < #:key route-distance #:cache-keys? #t)
           main-h))
-       (cond
-         [(main-battery-order? canon placement-dir) (pick-main-battery)]
-         [front-battery-no-main-fallback?
-           (or (first-def-valid powered-choke-cands exp-h)
-               (first-def-valid (force front-powered-choke-ring-p) exp-h)
-               (first-def-valid powered-choke-cands #f grids-ok?)
-               (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)
-               (first-def-valid (force outer-nexus-power-cands-p) exp-h)
-               (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))]
-         [else
-           (or (pick-main-cannon)
-               (and choke-needs-this?
-                    (or (first-def-valid powered-choke-cands exp-h)
-                        (and (or (eq? canon 'shield-battery)
-                                 (memq placement-dir '(natural natural-wall)))
-                             (or (first-def-valid (force front-powered-choke-ring-p) exp-h)
-                                 (first-def-valid powered-choke-cands #f grids-ok?)
-                                 (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)))))
-               (pick-mineral-line)
-               (and (eq? canon 'photon-cannon)
-                    (pick-mineral-aa-gap canon base-loci min-pts def-pts
-                                         (lambda (sites height)
-                                           (first-def-valid (only-powered sites) height))))
-               (pick-infra)
-               (first-def-valid powered-choke-cands exp-h)
-               (let ([prc (force pylon-ring-cands-p)])
-                 (and (pair? prc)
-                      (or (first-def-valid prc exp-h)
-                          (first-def-valid prc main-h)
-                          (first-def-valid prc #f grids-ok?)))))])]
+       (define (planned-site)
+         (cond
+           [(main-battery-order? canon placement-dir) (pick-main-battery)]
+           [front-battery-no-main-fallback?
+             (or (first-def-valid powered-choke-cands exp-h)
+                 (first-def-valid (force front-powered-choke-ring-p) exp-h)
+                 (first-def-valid powered-choke-cands #f grids-ok?)
+                 (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)
+                 (first-def-valid (force outer-nexus-power-cands-p) exp-h)
+                 (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))]
+           [else
+             (or (pick-main-cannon)
+                 (and choke-needs-this?
+                      (or (first-def-valid powered-choke-cands exp-h)
+                          (and (or (eq? canon 'shield-battery)
+                                   (memq placement-dir '(natural natural-wall)))
+                               (or (first-def-valid (force front-powered-choke-ring-p) exp-h)
+                                   (first-def-valid powered-choke-cands #f grids-ok?)
+                                   (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)))))
+                 (pick-mineral-line)
+                 (and (eq? canon 'photon-cannon)
+                      (pick-mineral-aa-gap canon base-loci min-pts def-pts
+                                           (lambda (sites height)
+                                             (first-def-valid (only-powered sites) height))))
+                 (pick-infra)
+                 (first-def-valid powered-choke-cands exp-h)
+                 (let ([prc (force pylon-ring-cands-p)])
+                   (and (pair? prc)
+                        (or (first-def-valid prc exp-h)
+                            (first-def-valid prc main-h)
+                            (first-def-valid prc #f grids-ok?)))))]))
+       (protect-wall-battery
+        (planned-site) (and battery-wall (hash-ref battery-wall 'door #f))
+        fp worker-deaths (cons bx-f by-f) (= (length ally-nexuses) 1) pick-main-battery
+        (lambda (pt)
+          (and (point-powered? (car pt) (cdr pt))
+               (first-def-valid (list pt) exp-h))))]
       ;; 4. Gateway, CyberneticsCore, Forge, RoboticsFacility, TwilightCouncil:
       ;;    Dual-Pylon Matrix (`>= 2` pylons, `>= 2.0`-tile Immortal-safe avenues).
       ;;    Strictly exclude `robotics-facility`, `twilight-council`, and non-wall `forge` from `want-flank?` / `anchor-wedged`
@@ -9136,6 +9189,7 @@
                                             #:frame [frame 0]
                                             #:enemy-race [enemy-race 'Unknown]
                                             #:placement-dir [placement-dir 'auto]
+                                            #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                             #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                             #:allow-choke-wall? [allow-choke-wall? #t])
   (parameterize ([current-simcity-creep-ref (extract-simcity-creep-ref map-grids)])
@@ -9146,6 +9200,7 @@
      #:reserved-sites reserved-sites #:reserved-aabbs reserved-aabbs
      #:expansion-pads expansion-pads #:map-grids map-grids
      #:frame frame #:enemy-race enemy-race
+     #:perception fp #:worker-deaths worker-deaths
      #:wall-state wall-state #:cannon-walls cannon-walls
      #:placement-dir placement-dir #:allow-choke-wall? allow-choke-wall?)))
 
@@ -9162,6 +9217,7 @@
                                                   #:frame [frame 0]
                                                   #:enemy-race [enemy-race 'Unknown]
                                                   #:placement-dir [placement-dir 'auto]
+                                                  #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                                   #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                                   #:allow-choke-wall? [allow-choke-wall? #t])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
@@ -9291,6 +9347,7 @@
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                      map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls
+                                     #:perception fp #:worker-deaths worker-deaths
                                      #:wall-state wall-state
                                      #:wall-nat-x raw-nx-f #:wall-nat-y raw-ny-f)]
          [else

@@ -8283,7 +8283,9 @@
                  (exact-round (* 2.0 sim-ny)) ; physics: 0.5t lattice key
                  local-bldg-cnt local-rdy-pylon-cnt local-bldg-xor
                  local-reserved-pts))
-         (define cached-sxy (hash-ref simcity-memo-ht memo-key #f))
+         ;; Enemy weapon coverage can change with the same building layout.
+         (define cached-sxy
+           (and (not (eq? canon-b0 'shield-battery)) (hash-ref simcity-memo-ht memo-key #f)))
          (define-values (sx sy)
            (if cached-sxy
                (values (car cached-sxy) (cdr cached-sxy))
@@ -8394,6 +8396,7 @@
                                       #:ally-bldgs local-ally-bldgs
                                       #:mineral-patches local-mps
                                       #:geysers local-geysers
+                                      #:perception step-fp #:worker-deaths recent-worker-death-sites
                                       #:reserved-sites (make-rsites)
                                       #:reserved-aabbs '()
                                       #:expansion-pads expansion-pads
