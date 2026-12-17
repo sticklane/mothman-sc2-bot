@@ -157,6 +157,8 @@ def publish(summary):
 
 
 def panel(root):
+    from result_pages import gas_page
+
     rows = []
     for path in sorted(
         (root / "runs").glob("*/candidate/gas-evidence.json"), reverse=True
@@ -176,8 +178,10 @@ def panel(root):
             ]
             wins = sum(game["result"] == "Player1Win" for game in failed)
             win_label = "win" if wins == 1 else "wins"
-            name = escape(f"{job['lane'].title()} {job['number']}")
-            detail = escape(str(path.relative_to(root)))
+            title = f"{job['lane'].title()} {job['number']}"
+            name = escape(title)
+            report = gas_page(path.parent, title, job["revision"], games)
+            detail = escape(str(report.relative_to(root)))
             comparison = escape(str((folder / "comparison.html").relative_to(root)))
             if (folder / "comparison.html").is_file():
                 name = f'<a href="{comparison}">{name}</a>'
@@ -185,7 +189,7 @@ def panel(root):
                 f"<tr><td>{name} · {escape(job['revision'][:8])}</td>"
                 f"<td>{collected}/{len(games) - missing}</td><td>{len(failed)} ({wins} {win_label})</td>"
                 f"<td>{int(counts.get('started_without_observed_income', 0))}</td>"
-                f'<td>{missing}</td><td><a href="{detail}">Game data</a></td></tr>'
+                f'<td>{missing}</td><td><a href="{detail}">Review games</a></td></tr>'
             )
             if len(rows) == 5:
                 break

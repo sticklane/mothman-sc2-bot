@@ -157,6 +157,7 @@ class ReportTests(unittest.TestCase):
             )
             row = {
                 "bot1": "Mothman-Z2",
+                "bot2": "<opponent>",
                 "replay_path": "r.SC2Replay",
                 "our_log_path": "bot.log",
                 "raw_result": "Player1Win",
@@ -174,7 +175,7 @@ class ReportTests(unittest.TestCase):
                     zero,
                     zero,
                     dict(zero, structures=1),
-                    dict(zero, income=True),
+                    dict(zero, income=True, first_loop=1344, first_income_loop=2016),
                     ValueError("bad"),
                 ],
             ):
@@ -187,3 +188,13 @@ class ReportTests(unittest.TestCase):
             self.assertIn("1 (1 win)", html)
             self.assertIn("&lt;rev&gt;", html)
             self.assertEqual(json.loads((arm / "gas-evidence.json").read_text()), data)
+
+            self.assertNotIn(".json", html)
+            self.assertIn('href="runs/12-external/candidate/gas-evidence.html"', html)
+            page = (arm / "gas-evidence.html").read_text()
+            self.assertIn("Mothman-Z2 vs &lt;opponent&gt;", page)
+            self.assertIn("Planned without a start", page)
+            self.assertIn("Unverified · bad", page)
+            self.assertIn("1:00", page)
+            self.assertIn("1:30", page)
+            self.assertIn('download href="gas-evidence.json"', page)

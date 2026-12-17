@@ -316,3 +316,51 @@ The orders table counts each unit separately. Acceptance alone cannot tell us wh
 <a download href="contacts.json">Download counts (JSON)</a></main></html>"""
     write_page(path, body)
     return path
+
+
+def gas_page(folder, name, revision, games):
+    """Show replay observations even when the command log is missing."""
+    def clock(loop):
+        if loop is None:
+            return "Unobserved"
+        minutes, seconds = divmod(int(loop / 22.4), 60)
+        return f"{minutes}:{seconds:02d}"
+
+    statuses = {
+        "collected": "Gas collected",
+        "started_without_observed_income": "Started without observed income",
+        "scheduled_without_start": "Planned without a start",
+        "no_observed_plan_or_start": "No plan or start observed",
+        "unverified": "Unverified",
+    }
+    rows = []
+    for game in games:
+        frames = game.get("scheduled_frames")
+        result = game.get("result")
+        status = game["status"]
+        note = statuses.get(status, label(status))
+        if game.get("error"):
+            note += f" · {game['error']}"
+        rows.append((
+            f"{game.get('entry') or '?'} vs {game.get('enemy') or '?'}",
+            game.get("map") or "Unknown",
+            RESULTS.get(result, result or "Unknown"),
+            frames if frames is not None else "Unknown",
+            clock(game.get("first_loop")),
+            clock(game.get("first_income_loop")),
+            note,
+        ))
+    headers = ("Match", "Map", "Result", "Planned frames", "First start", "First income", "Evidence")
+    path = folder / "gas-evidence.html"
+    body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{text(name)} · Gas collection</title><style>{STYLE}</style><main>
+<nav><a href="../../../index.html">← Dashboard</a></nav>
+<h1>{text(name)} · Gas collection</h1><small>Candidate · {text(revision)}</small>
+<p>Planned frames count distinct logged frames with a gas building scheduled.
+Times show the first construction start and first positive collection rate observed in the replay.
+A game can end before the next sample.</p>
+{table(headers, rows) or "<p>No games recorded.</p>"}
+<a download href="gas-evidence.json">Download observations (JSON)</a></main></html>"""
+    write_page(path, body)
+    return path
