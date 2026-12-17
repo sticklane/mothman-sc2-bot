@@ -17,6 +17,7 @@
                   pro-bo-goal?
                   pro-bo-goal-target-sym)
          "sc2-tech-graph.rkt"
+         (only-in "macro/tech-dag.rkt" race-worker-speed)
          (except-in "sc2-common.rkt" unit-type-sym)
          "sc2-bayesian.rkt"
          "sc2-game-constants.rkt"
@@ -1726,7 +1727,7 @@
              (define walk-sec
                (if (eq? (cheese-build-spec-proxy-kind cspec) 'nydus-main)
                    18.0 ; physics: 18.0s Nydus Worm emergence duration
-                   (flmin 42.0 (flmax 28.0 (fl/ walk-d 2.8125))))) ; physics: 2.8125 tiles/s worker walk clamped to [28s, 42s]
+                   (flmin 42.0 (flmax 28.0 (fl/ walk-d (race-worker-speed our-race)))))) ; physics: worker walk clamped to [28s, 42s]
              (define tech-prereq-floor
                (if (and (fl>= t-disp 40.0)
                         (or (= dead-proxy-builders-sync 0)
@@ -6896,8 +6897,7 @@
           (if w-rec
               (/ (fast-dist2d (exact->inexact (hash-ref w-rec 'x base-x))
                               (exact->inexact (hash-ref w-rec 'y base-y))
-                              c-tx c-ty)
-                 2.8125) ; physics: 2.8125 tiles/sec LotV SCV/Probe/Drone movement speed
+                              c-tx c-ty) (race-worker-speed race))
               6.0)) ; physics: 6.0s fallback walk duration
         (record-min-eta! in-progress-etas-ht c-sym (+ (tech-build-sec c-sym 30.0) walk-sec)) ; physics: build_sec + walk_sec
         (define covered-in-transit?

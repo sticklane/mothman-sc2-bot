@@ -29,7 +29,7 @@
          resolve-prereq-chain
          race-combat-unit-syms
          race-upgrade-syms
-         race-worker-sym
+         race-worker-sym race-worker-speed
          race-supply-sym
          race-expand-sym
          race-geyser-sym
@@ -492,6 +492,10 @@
     [(Zerg)    'drone]
     [(Protoss) 'probe]
     [else      'scv]))
+
+;; Builder travel estimates share the same Faster clock as production.
+(define (race-worker-speed race)
+  (hash-ref (sc2-unit-combat-stats (race-worker-sym race)) 'speed))
 
 (define (race-supply-sym race)
   (case race

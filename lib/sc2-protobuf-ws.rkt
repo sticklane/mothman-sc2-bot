@@ -3754,6 +3754,11 @@
    'widowmine                            '(widow-mine-splash)
    'forcefield                           '(force-field)))
 
+;; ResponseData uses Normal seconds for movement speed and attack
+;; periods. Convert once on registration. Build times and observed
+;; weapon cooldowns already use game loops and must not be scaled.
+(define normal-to-faster (/ SC2-FASTER-FPS 16.0)) ; physics: 16 loops per Normal second
+
 (define (sc2-weapon-data->weapon-spec wd static-spec)
   (define hits (max 1 (sc2-weapon-data-attacks wd)))
   (define base (exact->inexact (sc2-weapon-data-damage wd)))
@@ -3765,7 +3770,8 @@
         (values 0 0.0)))
   (define upg-base (if (sc2-weapon-spec? static-spec) (sc2-weapon-spec-upg-base static-spec) 0.0))
   (define upg-bonus (if (sc2-weapon-spec? static-spec) (sc2-weapon-spec-upg-bonus static-spec) 0.0))
-  (define period (let ([s (exact->inexact (sc2-weapon-data-speed wd))]) (if (> s 0.0) s 1.0)))
+  (define raw-period (sc2-weapon-data-speed wd))
+  (define period (if (> raw-period 0.0) (/ raw-period normal-to-faster) 1.0))
   (define ranged? (>= (sc2-weapon-data-range wd) 2.0))
   (sc2-weapon-spec hits base upg-base bonus-mask bonus-val upg-bonus period ranged?))
 
@@ -3858,7 +3864,7 @@
            (inexact->exact (round (max 0.0 (sc2-unit-data-entry-build-time e))))
            (proto-attrs->bitmask (sc2-unit-data-entry-attributes e))
            (and (sc2-unit-data-entry-require-attached? e) #t)
-           (exact->inexact (sc2-unit-data-entry-movement-speed e))
+           (* (sc2-unit-data-entry-movement-speed e) normal-to-faster)
            (exact->inexact (sc2-unit-data-entry-armor e))
            g-range
            a-range
