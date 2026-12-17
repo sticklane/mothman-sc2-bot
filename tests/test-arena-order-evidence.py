@@ -1,0 +1,79 @@
+"""Protocol accounting and spell comparisons in the local SC2 arena."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace as NS
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "arena_evidence", Path(__file__).resolve().parents[1] / "tools/sc2-tactics-arena.py"
+)
+arena = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = arena
+spec.loader.exec_module(arena)
+
+
+def order(ability, *tags):
+    cmd = NS(unit_tags=tags, ability_id=ability, queue_command=False,
+             WhichOneof=lambda _: "target_unit_tag", target_unit_tag=92)
+    raw = NS(HasField=lambda _: True, unit_command=cmd)
+    return NS(HasField=lambda _: True, action_raw=raw)
+
+
+class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = dict(ability_accepted={}, ability_rejected={}, ability_reject_codes={})
+        caster = NS(tag=31, alliance=1, unit_type=56, pos=NS(x=1, y=1), energy=75)
+        target = NS(tag=92, alliance=4, unit_type=79, pos=NS(x=4, y=5), display_type=1)
+        raw = NS(units=[caster, target], player=NS(upgrade_ids=[12]))
+        self.ev = arena.OrderEvidence(NS(game_loop=37, raw_data=raw))
+
+    def test_partial_response_does_not_assign_results_or_award_spell(self):
+        self.ev.record(self.state, [order(3747, 31), order(23, 3, 4)], [1])
+        self.assertEqual(self.ev.report()["p1_ability_unconfirmed"], {"3747": 1, "23": 2})
+        self.assertFalse(self.state["ability_accepted"])
+        self.assertFalse(self.state["ability_rejected"])
+        verify = arena.evaluate_spell_verification
+        self.assertEqual(verify([3747], 1, {}, unconfirmed=self.ev.unconfirmed), (None, False))
+        self.assertEqual(verify([3747], 2, {}, unconfirmed=self.ev.unconfirmed), (False, False))
+        self.assertEqual(verify([3747], 1, {"3747": 1}, unconfirmed=self.ev.unconfirmed), (True, False))
+        self.assertFalse(arena.OrderEvidence().unconfirmed)
+
+    def test_unknown_does_not_change_pass_rate(self):
+        rows = [dict(id=name, winner="Mothman", category="ability-mastery",
+                     expected_abilities=[3747], spell_verified=value, spell_unconfirmed=value is None)
+                for name, value in (("good", True), ("unknown", None), ("miss", False))]
+        report = arena._build_aggregate_report(NS(map="map"), rows, 5, "dummy")
+        summary = report["summary"]
+        self.assertEqual(summary["spell_unconfirmed_ids"], ["unknown"])
+        self.assertEqual(summary["spell_unverified_ids"], ["miss"])
+        self.assertEqual(summary["spell_verified_pct"], 50)
+
+    async def test_mixed_actions_probe_only_first_unsupported_per_ability(self):
+        camera = NS(HasField=lambda _: False)
+        actions = [camera, order(3747, 31), order(3753, 31), order(23, 10, 11)]
+        sent = []
+        protocol = NS(Request=lambda: NS(query=NS(abilities=NS(add=lambda unit_tag: sent.append(unit_tag)))))
+
+        async def rpc(ws, request):
+            return NS(query=NS(abilities=[NS(unit_tag=31, abilities=[NS(ability_id=3753)])]))
+
+        for _ in range(2):
+            await self.ev.observe_results(self.state, actions, [1, 2, 1, 1], rpc, None, protocol)
+        self.ev.record(self.state, [order(3747, 31)], [1])
+        self.assertEqual(sent, [31])
+        self.assertEqual(self.state["ability_reject_codes"], {"3747": 2})
+        self.assertEqual(self.state["ability_rejected"], {"3747": 2})
+        self.assertEqual(self.state["ability_accepted"], {"3753": 2, "23": 4, "3747": 1})
+        samples = json.loads(json.dumps(self.ev.report()))["p1_order_samples"]
+        self.assertEqual(len(samples), 4)
+        self.assertEqual(samples[0]["available_after"], [3753])
+        self.assertEqual(samples[0]["center_distance"], 5)
+        self.assertEqual(samples[0]["energy"], 75)
+        self.assertEqual(samples[0]["target_type"], 79)
+        self.assertNotIn("available_after", samples[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

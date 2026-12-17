@@ -409,12 +409,98 @@ def compute_macro_leak_metrics(ability_accepted: dict[str, int]) -> dict[str, An
     }
 
 
+@dataclass
+class OrderEvidence:
+    """Keep one wire example per ability and result in the current round."""
+
+    observation: Any = None
+    samples: dict = field(default_factory=dict)
+    unconfirmed: Counter = field(default_factory=Counter)
+
+    def record(self, state, actions, results):
+        # Results include camera and UI slots. Without a one-to-one mapping
+        # we cannot safely attribute any code in a partial response.
+        aligned = len(actions) == len(results)
+        probes = {}
+        units = None
+        for i, action in enumerate(actions):
+            if not action.HasField("action_raw") or not action.action_raw.HasField("unit_command"):
+                continue
+            cmd = action.action_raw.unit_command
+            ability = str(cmd.ability_id)
+            count = max(1, len(cmd.unit_tags))
+            code = int(results[i]) if aligned else None
+            if code is None:
+                self.unconfirmed[ability] += count
+            else:
+                counts = state["ability_accepted" if code == 1 else "ability_rejected"]
+                counts[ability] = counts.get(ability, 0) + count
+                if code != 1:
+                    state["ability_reject_codes"].setdefault(ability, code)
+
+            key = (ability, code)
+            if key in self.samples:
+                continue
+            obs = self.observation
+            if units is None:
+                units = {u.tag: u for u in obs.raw_data.units} if obs is not None else {}
+            tag = cmd.unit_tags[0] if cmd.unit_tags else None
+            caster = units.get(tag)
+            kind = cmd.WhichOneof("target")
+            sample = {
+                "loop": obs.game_loop if obs is not None else None,
+                "ability": cmd.ability_id, "result": code,
+                "first_tag": tag, "tag_count": len(cmd.unit_tags), "target": kind,
+                "queued": cmd.queue_command,
+            }
+            self.samples[key] = sample
+            if code is None:
+                sample.update(action_count=len(actions), result_count=len(results))
+            if caster is not None:
+                sample.update(caster_type=caster.unit_type, energy=round(caster.energy, 2),
+                              upgrades=list(obs.raw_data.player.upgrade_ids))
+                if code == 2 and caster.alliance == 1:  # ActionResult.NotSupported
+                    probes.setdefault(tag, []).append(sample)
+            if kind == "target_unit_tag":
+                sample["target_tag"] = cmd.target_unit_tag
+                target = units.get(cmd.target_unit_tag)
+                if target is not None:
+                    sample.update(target_type=target.unit_type, display=target.display_type,
+                                  alliance=target.alliance)
+                    if caster is not None:
+                        sample["center_distance"] = round(math.hypot(
+                            caster.pos.x - target.pos.x, caster.pos.y - target.pos.y), 2)
+            elif kind == "target_world_space_pos":
+                pos = cmd.target_world_space_pos
+                sample["point"] = [round(pos.x, 2), round(pos.y, 2)]
+        return probes
+
+    async def observe_results(self, state, actions, results, rpc, ws, protocol):
+        probes = self.record(state, actions, results)
+        if not probes:
+            return
+        # Read-only arena diagnostics after the response, before the next step.
+        # The bot receives only the original action response.
+        query = protocol.Request()
+        for tag in probes:
+            query.query.abilities.add(unit_tag=tag)
+        response = await rpc(ws, query)
+        for row in response.query.abilities:
+            for sample in probes.get(row.unit_tag, ()):
+                sample["available_after"] = sorted(a.ability_id for a in row.abilities)
+
+    def report(self):
+        return {"p1_order_samples": list(self.samples.values()),
+                "p1_ability_unconfirmed": dict(self.unconfirmed)}
+
+
 def evaluate_spell_verification(
     exp_ab_ids: list[int],
     min_expected_casts: int,
     ability_accepted: dict[str, int],
     requires_5014: bool = False,
     engine_is_5014: bool = False,
+    unconfirmed: dict[str, int] | None = None,
 ) -> tuple[bool | None, bool]:
     """Return `(spell_verified, spell_patch_gated)` cleanly handling 5.0.14-only spells on Base75689."""
     if not exp_ab_ids:
@@ -425,6 +511,9 @@ def evaluate_spell_verification(
         return True, False
     if requires_5014 and not engine_is_5014 and any(int(ab) in PATCH_5014_ONLY_ABILITIES for ab in exp_ab_ids):
         return None, True
+    possible = sum((unconfirmed or {}).get(str(ab), 0) for ab in exp_ab_ids)
+    if acc_total + possible >= max(1, int(min_expected_casts or 1)):
+        return None, False
     return False, False
 
 
@@ -2329,6 +2418,8 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "spell_verified" in rec:
         payload["spell_verified"] = rec["spell_verified"]
+    if rec.get("spell_unconfirmed"):
+        payload["spell_unconfirmed"] = True
     if rec.get("spell_patch_gated"):
         payload["spell_patch_gated"] = True
     if "non_combat_score" in rec:
@@ -2759,7 +2850,7 @@ def _build_aggregate_report(
             "detectors_destroyed": sum(int(s.get("detectors_destroyed", 0)) for s in cs),
             "enemy_workers_killed": sum(int(s.get("enemy_workers_killed", 0)) for s in cs),
         }
-        c_spell_rows = [s for s in cs if s.get("expected_abilities") and not s.get("spell_patch_gated")]
+        c_spell_rows = [s for s in cs if s.get("expected_abilities") and not s.get("spell_patch_gated") and not s.get("spell_unconfirmed")]
         if c_spell_rows:
             c_sv = sum(1 for s in c_spell_rows if s.get("spell_verified") is True)
             c_entry["spell_checks_total"] = len(c_spell_rows)
@@ -2779,7 +2870,7 @@ def _build_aggregate_report(
         by_category[cname] = c_entry
 
     spell_patch_gated_rows = [s for s in all_scens if s.get("expected_abilities") and s.get("spell_patch_gated")]
-    spell_rows = [s for s in all_scens if s.get("expected_abilities") and not s.get("spell_patch_gated")]
+    spell_rows = [s for s in all_scens if s.get("expected_abilities") and not s.get("spell_patch_gated") and not s.get("spell_unconfirmed")]
     spell_verified_cnt = sum(1 for s in spell_rows if s.get("spell_verified") is True)
     spell_unverified_ids = [str(s.get("id")) for s in spell_rows if s.get("spell_verified") is not True]
     spell_patch_gated_ids = [str(s.get("id")) for s in spell_patch_gated_rows]
@@ -2814,6 +2905,7 @@ def _build_aggregate_report(
         "spell_verified_count": spell_verified_cnt,
         "spell_verified_pct": round(100.0 * spell_verified_cnt / len(spell_rows), 1) if spell_rows else 0.0,
         "spell_unverified_ids": spell_unverified_ids,
+        "spell_unconfirmed_ids": [s["id"] for s in all_scens if s.get("spell_unconfirmed")],
         "spell_patch_gated_count": len(spell_patch_gated_ids),
         "spell_patch_gated_ids": spell_patch_gated_ids,
         "total_macro_buildings_built": tot_macro_bldgs,
@@ -3287,9 +3379,11 @@ def run_host_driver(args: argparse.Namespace) -> int:
                 or (x["non_combat_score_delta"] is not None and x["non_combat_score_delta"] <= -10.0 and x["id"] not in flipped_to_win)
                 or (x["non_combat_score_delta"] is None and x["trade_delta"] <= -0.25 and x["winner"] not in win_set and x["id"] not in flipped_to_win)
             ]
-            b_sv_cnt = sum(1 for x in per_scen if x["prev_spell_verified"] is True)
-            c_sv_cnt = sum(1 for x in per_scen if x["spell_verified"] is True)
-            sv_tot = sum(1 for x in per_scen if x["spell_verified"] is not None)
+            spell_pairs = [x for x in per_scen if x["prev_spell_verified"] is not None
+                           and x["spell_verified"] is not None]
+            b_sv_cnt = sum(1 for x in spell_pairs if x["prev_spell_verified"] is True)
+            c_sv_cnt = sum(1 for x in spell_pairs if x["spell_verified"] is True)
+            sv_tot = len(spell_pairs)
             nc_common = [x for x in per_scen if x["non_combat_score_delta"] is not None]
             b_nc_avg = round(sum(float(x["prev_non_combat_score"]) for x in nc_common) / len(nc_common), 1) if nc_common else None
             c_nc_avg = round(sum(float(x["non_combat_score"]) for x in nc_common) / len(nc_common), 1) if nc_common else None
@@ -4749,6 +4843,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "ability_accepted": {},
                         "ability_rejected": {},
                         "ability_reject_codes": {},
+                        "order_evidence": OrderEvidence(),
                         "p2_attack_cmds": 0,
                         "p2_move_cmds": 0,
                         "p2_spell_cmds": 0,
@@ -5878,9 +5973,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             dstate["ability_accepted"],
                             requires_5014=bool(scen.requires_5014),
                             engine_is_5014=engine_is_5014,
+                            unconfirmed=dstate["order_evidence"].unconfirmed,
                         )
                         if not exp_ab_ids:
                             spell_ctx = ""
+                        elif spell_ver is None and not spell_patch_gated:
+                            spell_ctx = " | Spell=UNCONFIRMED"
                         elif spell_patch_gated:
                             spell_ctx = f" | Spell=PATCH_5014_GATED({exp_acc_map})"
                         else:
@@ -5963,6 +6061,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "mothman_spell_unit_cmds": dstate["spell_cmds"],
                             "mothman_ability_breakdown": spell_ab_breakdown,
                             "p1_ability_accepted": acc_ab_breakdown,
+                            **dstate["order_evidence"].report(),
                             "p1_ability_rejected": rej_ab_breakdown,
                             "allow_macro": bool(scen.allow_macro),
                             "macro_buildings_built": macro_metrics["macro_buildings_built"],
@@ -5992,6 +6091,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["spell_verified"] = spell_ver
                             if spell_patch_gated:
                                 rec["spell_patch_gated"] = True
+                            elif spell_ver is None:
+                                rec["spell_unconfirmed"] = True
                         if scen.requires_5014:
                             rec["requires_5014"] = True
                         if scen.origin_match_id:
@@ -6054,7 +6155,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     dstate["step_ms_samples"].append((time.monotonic() - float(dstate["last_obs_sent_ts"])) * 1000.0)
                                     dstate["last_obs_sent_ts"] = None
 
-                                pending_action_cmds: list[tuple[int, int] | None] = []
                                 if req.HasField("action"):
                                     # Suppress ALL bot1 actions until `phase == "fighting"` (matching P2 symmetry!)
                                     # so Mothman never queues premature workers (-50M / 17th SCV) during wait_init/clearing/
@@ -6071,7 +6171,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if a.HasField("action_raw") and a.action_raw.HasField("unit_command"):
                                                 ab = int(a.action_raw.unit_command.ability_id)
                                                 n_tags = max(1, len(a.action_raw.unit_command.unit_tags))
-                                                pending_action_cmds.append((ab, n_tags))
                                                 dstate["ability_counts"][str(ab)] = dstate["ability_counts"].get(str(ab), 0) + n_tags
                                                 if ab == 23:
                                                     dstate["attack_cmds"] += n_tags
@@ -6083,8 +6182,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["spell_cmds"] += n_tags
                                                     if dstate.get("first_action_loop_offset", -1) < 0:
                                                         dstate["first_action_loop_offset"] = max(0, dstate.get("last_obs_loop", dstate["phase_start_loop"]) - dstate["phase_start_loop"])
-                                            else:
-                                                pending_action_cmds.append(None)
 
                                 if req.HasField("join_game"):
                                     dstate["p1_joined"].set()
@@ -6093,20 +6190,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     continue
 
                                 resp = await rpc(sc2_ws, req)
-                                if pending_action_cmds and resp.HasField("action"):
-                                    res_list = list(resp.action.result)
-                                    for idx_ac, item_ac in enumerate(pending_action_cmds):
-                                        if item_ac is None:
-                                            continue
-                                        ab_i, nt_i = item_ac
-                                        rc_i = int(res_list[idx_ac]) if idx_ac < len(res_list) else 1
-                                        ab_k = str(ab_i)
-                                        if rc_i == 1:
-                                            dstate["ability_accepted"][ab_k] = dstate["ability_accepted"].get(ab_k, 0) + nt_i
-                                        else:
-                                            dstate["ability_rejected"][ab_k] = dstate["ability_rejected"].get(ab_k, 0) + nt_i
-                                            if ab_k not in dstate["ability_reject_codes"]:
-                                                dstate["ability_reject_codes"][ab_k] = rc_i
+                                if req.HasField("action"):
+                                    await dstate["order_evidence"].observe_results(
+                                        dstate, req.action.actions, resp.action.result, rpc, sc2_ws, sc2api_pb2
+                                    )
                                 if req.HasField("game_info") and resp.HasField("game_info"):
                                     an = MapTerrainAnalyzer(resp.game_info)
                                     dstate["analyzer"] = an
@@ -7226,6 +7313,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["ability_accepted"] = {}
                                         dstate["ability_rejected"] = {}
                                         dstate["ability_reject_codes"] = {}
+                                        dstate["order_evidence"] = OrderEvidence()
                                         dstate["p2_attack_cmds"] = 0
                                         dstate["p2_move_cmds"] = 0
                                         dstate["p2_spell_cmds"] = 0
@@ -7840,6 +7928,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
+                                    dstate["order_evidence"].observation = resp.observation.observation
                                     dstate["last_obs_sent_ts"] = time.monotonic()
                                 if dstate["done"].is_set():
                                     break
