@@ -101,12 +101,17 @@ class PushTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "BotName": Path(name).stem,
-                                "BuildVersion": "a" * 12,
+                                "BuildVersion": "a548758c6715",
                             }
                         ),
                     )
             with self.assertRaisesRegex(ValueError, "No new"):
                 policy.select(root, before, changed)
+            with (
+                patch.object(policy, "versions", return_value="b" * 12),
+                self.assertRaises(ValueError),
+            ):
+                policy.select(root, policy.BROKEN, changed)
             with patch.object(policy, "GAS_FIX", {}):
                 self.assertEqual(
                     policy.select(root, policy.BROKEN, changed), {"v1", "v2", "vc"}
@@ -115,18 +120,31 @@ class PushTests(unittest.TestCase):
             counts = {"Mothman-" + r + v: 10 for r in "PTZX" for v in ("", "2", "C")}
             proof = {
                 "before": before,
-                "build": "a" * 12,
+                "build": "a548758c6715",
                 "sha256": policy.digests(root),
                 "candidate": "new",
                 "baseline": "old",
-                "exposure": {"counts": counts, "eligible": True, "reasons": []},
+                "exposure": {
+                    "counts": counts,
+                    "eligible": True,
+                    "reasons": [],
+                    "uploads": dict.fromkeys(counts, "2026-12-17T20:55:00+00:00"),
+                },
                 "local": {
                     "eligible": True,
                     "reasons": [],
                     "pairs": 48,
                     "gained": 7,
                     "lost": 0,
-                    "p_value": 0.01,
+                    "p_value": 1 / 128,
+                    "sample": [
+                        [
+                            f"Mothman-{'PTZX'[i % 4]}2",
+                            ("Protoss", "Terran", "Zerg", "Zerg")[i % 4],
+                            int(i < 7),
+                        ]
+                        for i in range(48)
+                    ],
                     "baseline": "old",
                     "candidate": "new",
                 },
@@ -137,6 +155,29 @@ class PushTests(unittest.TestCase):
                 return policy.select(root, before, changed)
 
             self.assertEqual(select(), {"v2"})
+            local = proof["local"]
+            with (
+                patch.dict(local, p_value=0.01, gained=1),
+                self.assertRaises(ValueError),
+            ):
+                select()
+            with (
+                patch.dict(local, sample=local["sample"][:-1]),
+                self.assertRaises(ValueError),
+            ):
+                select()
+            rows = local["sample"]
+            for bad in (["Mothman-PC", "Protoss", 1], ["Mothman-P2", "Zerg", 1]):
+                with (
+                    patch.dict(local, sample=[bad] + rows[1:]),
+                    self.assertRaises(ValueError),
+                ):
+                    select()
+            with (
+                patch.dict(proof["exposure"], uploads={}),
+                self.assertRaises(ValueError),
+            ):
+                select()
             counts["Mothman-X2"] = 9
             with self.assertRaises(ValueError):
                 select()

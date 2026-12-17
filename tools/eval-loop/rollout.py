@@ -25,6 +25,7 @@ def decision(state, trial, reference):
         trial["baseline"],
         min_pairs=SAMPLE,
         limit=SAMPLE,
+        min_per_entry=4,
     )
     reasons = local["reasons"] + live["reasons"]
     if any(

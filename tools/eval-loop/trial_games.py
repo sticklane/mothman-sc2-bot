@@ -39,6 +39,27 @@ def frozen(root, name):
     return snap
 
 
+def challenger_fixtures(fixtures):
+    """Use the same opponent, starting conditions and map for both standard builds."""
+    matches = []
+    seen = set()
+    for row in fixtures["matches"]:
+        match = re.fullmatch(r"Mothman-([PTZX])(?:2|C)?", row["bot"])
+        if not match or row["opponent"].lower().startswith("mothman-"):
+            continue
+        name = "Mothman-" + match[1] + "2"
+        key = name, row["opponent"], row["map"], row["random_seed"]
+        if key in seen:
+            continue
+        seen.add(key)
+        # The ordinary rotation still plays cheese in its own games. Both
+        # trial arms play the standard profile under the exact v2 identity.
+        matches.append(
+            {**row, "bot": name, "cheese_profile": "", "cohort": "challenger"}
+        )
+    return {"game_minutes": fixtures["game_minutes"], "matches": matches}
+
+
 def after_external(source, snapshots, run_pair):
     release = source.parent.parent / "release"
     config = release / "trial.json"
@@ -48,12 +69,15 @@ def after_external(source, snapshots, run_pair):
     if trial.get("active") is not True:
         return
     require(
-        re.fullmatch(r"[0-9]+-external", source.name) and not source.is_symlink(),
+        re.fullmatch(r"[0-9]+-(external|screen)", source.name)
+        and not source.is_symlink(),
         "invalid external trial source",
     )
     original = read(source / "job.json")
     require(
-        original["lane"] == "external" and (source / "comparison.json").is_file(),
+        original["lane"] in ("external", "screen")
+        and source.name.endswith("-" + original["lane"])
+        and (source / "comparison.json").is_file(),
         "unfinished external source",
     )
     snaps = [(arm, frozen(snapshots, trial[arm])) for arm in ("baseline", "candidate")]
@@ -65,6 +89,9 @@ def after_external(source, snapshots, run_pair):
         fixtures["matches"] and fixtures["game_minutes"] == 30,
         "invalid external fixtures",
     )
+    fixtures = challenger_fixtures(fixtures)
+    if not fixtures["matches"]:
+        return
     trials = release / "trials"
     require(
         not any(

@@ -51,8 +51,13 @@ python3 -B "$loop/arena_release.py" mode "$state" "$head" >"$state/mode"
 read -r mode <"$state/mode"
 if [[ "$mode" == resume ]]; then
     show_release_step "Resuming upload verification"
+    python3 -B - "$state/pending.json" >"$state/committed" <<'PYTHON'
+import json, sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text())["head"])
+PYTHON
 else
-    [[ "$mode" == build || "$mode" == rebuild ]]
+    [[ "$mode" == build ]]
     show_release_step "Checking the committed bot source"
     jj diff --summary >"$state/changes"
     if [[ -s "$state/changes" ]]; then
@@ -114,20 +119,42 @@ if files != {"M ladder/Mothman-" + k + ".zip" for k in "ZPTX"}:
     sys.exit("Unexpected package changes")
 PY
     jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/current"
-    cmp "$state/main" "$state/current"
+    sha256sum -- "${files[@]}" >"$state/verified-files"
+    if ! cmp -s "$state/main" "$state/current"; then
+        read -r current <"$state/current"
+        [[ $(wc -l <"$state/current") == 1 ]]
+        python3 -B "$loop/arena_release.py" same-release "$state" "$head" "$current"
+        head=$current
+    fi
     if [[ "$build" != "$head" ]]; then
         jj rebase -r @ -d "$head"
         jj log -r '@ & conflicts()' --no-graph -T commit_id >"$state/conflicts"
         [[ ! -s "$state/conflicts" ]]
     fi
+    jj diff --summary >"$state/rechecked"
+    cmp "$state/changes" "$state/rechecked"
+    sha256sum --check "$state/verified-files"
+    jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/precommit"
+    cmp "$state/current" "$state/precommit"
     jj commit -m "Release verified Mothman packages from $MOTHMAN_BUILD_VERSION" "${files[@]}"
+    jj log -r @- --no-graph -T 'commit_id ++ "\n"' >"$state/committed"
+    read -r head <"$state/committed"
+    [[ "$head" =~ ^[a-f0-9]{40}$ && $(wc -l <"$state/committed") == 1 ]]
     jj bookmark set main -r @-
-    jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/main"
-    read -r head <"$state/main"
     python3 -B "$loop/arena_release.py" pending "$state" "$head" "$MOTHMAN_BUILD_VERSION" "$selection"
 fi
-show_release_step "Pushing verified packages and checking GitHub Actions"
-jj git push --bookmark main
+jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/prepush"
+if cmp -s "$state/committed" "$state/prepush"; then
+    show_release_step "Pushing verified packages and checking GitHub Actions"
+    jj git push --bookmark main
+else
+    # An ordinary main push may already have carried this release. Never
+    # publish a later checkout just to recover an earlier upload receipt.
+    [[ $(wc -l <"$state/prepush") == 1 ]]
+    read -r head <"$state/prepush"
+    python3 -B "$loop/arena_release.py" mode "$state" "$head" >"$state/mode"
+    grep -qx resume "$state/mode"
+fi
 show_release_step "Verifying all twelve uploads and refreshing official ratings"
 python3 -B "$loop/arena_release.py" verify "$state" "$head"
 show_release_step "Checked all 12 active AI Arena bots after ${head:0:12}"

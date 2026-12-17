@@ -121,12 +121,15 @@ def latest(workflow, head, event):
     return next((r for r in rows if r["headSha"] == head), None)
 
 
-def check_head(head):
+def check_head(head, *, allow_descendant=False):
     actual = subprocess.check_output(
         ["gh", "api", "repos/" + REPO + "/commits/main", "--jq", ".sha"], text=True
     ).strip()
     if head != actual:
-        raise RuntimeError("GitHub main changed before verification")
+        if not allow_descendant:
+            raise RuntimeError("GitHub main changed before verification")
+        require_same_release(head, actual)
+    return actual
 
 
 class FailedUpload(RuntimeError):
@@ -139,6 +142,8 @@ def watch(workflow, head, event, **inputs):
         check_head(head)
         previous = latest(workflow, head, event)
         fields = [item for k, v in inputs.items() for item in ["-f", k + "=" + v]]
+        # Listing runs can take seconds. Recheck the ref before a mutation.
+        check_head(head)
         gh("workflow", "run", workflow, "--ref", "main", *fields)
     for _ in range(180):
         r = latest(workflow, head, event)
@@ -199,24 +204,44 @@ def uploaded(run, *allowed_rosters):
     return found
 
 
-def release_mode(state, head):
-    pending = state / "pending.json"
-    if not pending.exists():
-        return "build"
-    receipt = json.loads(pending.read_text())
-    old = receipt["head"]
-    if not re.fullmatch(r"[a-f0-9]{40}", old) or not re.fullmatch(
-        r"[a-f0-9]{40}", head
+ARCHIVES = {f"ladder/{name}.zip" for name in BASE}
+MANIFEST = "ladder/challenger.json"
+
+
+def release_blobs(revision):
+    """Read committed object IDs, never the potentially newer workspace files."""
+    output = subprocess.check_output(
+        [
+            "jj",
+            "file",
+            "list",
+            "--ignore-working-copy",
+            "-r",
+            revision,
+            "-T",
+            'path ++ " " ++ if(file_type == "file", normal_value, "invalid") ++ "\\n"',
+            "--",
+            *sorted(ARCHIVES),
+            MANIFEST,
+        ],
+        text=True,
+    )
+    blobs = dict(row.split() for row in output.splitlines())
+    if not ARCHIVES <= blobs.keys() or any(
+        not re.fullmatch("[a-f0-9]{40}", blob) for blob in blobs.values()
     ):
+        raise RuntimeError("Missing release artifacts")
+    return blobs
+
+
+def require_same_release(old, head, *, require_manifest=False):
+    if not all(re.fullmatch("[a-f0-9]{40}", rev) for rev in (old, head)):
         raise ValueError("Invalid release revision")
-    if receipt.get("scope") == "v1" and (not receipt.get("push_run") or old != head):
-        raise RuntimeError("Reconcile the interrupted v1 dispatch before another release")
-    if old == head:
-        return "resume"
     ancestor = subprocess.check_output(
         [
             "jj",
             "log",
+            "--ignore-working-copy",
             "-r",
             f"{old} & ancestors({head})",
             "--no-graph",
@@ -227,17 +252,45 @@ def release_mode(state, head):
     ).strip()
     if ancestor != old:
         raise RuntimeError("Pending release is outside the current main history")
-    # Keep the original receipt until the new packages have passed all checks.
-    save(state / "superseded" / (old + ".json"), receipt)
-    return "rebuild"
+    prior = release_blobs(old)
+    if (require_manifest and MANIFEST not in prior) or prior != release_blobs(head):
+        raise RuntimeError(
+            "Release packages or challenger evidence changed. Reconcile before continuing."
+        )
+
+
+def check_pending(receipt, head):
+    old = receipt["head"]
+    if receipt.get("scope") == "v1" and not receipt.get("push_run"):
+        raise RuntimeError(
+            "Reconcile the interrupted v1 dispatch before another release"
+        )
+    if old != head:
+        require_same_release(
+            old, head, require_manifest=receipt.get("scope") in ("v1", "v2")
+        )
+        if receipt.get("retry_upload") and not receipt.get("push_run"):
+            raise RuntimeError(
+                "Reconcile failed upload before dispatching from a different revision"
+            )
+
+
+def release_mode(state, head):
+    pending = state / "pending.json"
+    if not pending.exists():
+        return "build"
+    receipt = json.loads(pending.read_text())
+    if not re.fullmatch(r"[a-f0-9]{40}", head):
+        raise ValueError("Invalid release revision")
+    check_pending(receipt, head)
+    return "resume"
 
 
 def verify(state, head):
     pending = state / "pending.json"
     receipt = json.loads(pending.read_text())
-    if receipt["head"] != head:
-        raise ValueError("Release changed during verification")
-    check_head(head)
+    check_pending(receipt, head)
+    original = receipt["head"]
     if "push_run" not in receipt:
         if receipt.get("retry_upload"):
             receipt["push_run"] = watch(
@@ -249,8 +302,9 @@ def verify(state, head):
                 activate_competition="true",
             )
         else:
+            check_head(original, allow_descendant=True)
             try:
-                receipt["push_run"] = watch(DEPLOY, head, "push")
+                receipt["push_run"] = watch(DEPLOY, original, "push")
             except FailedUpload:
                 # The same commit will never trigger a second push event.
                 receipt["retry_upload"] = True
@@ -268,6 +322,10 @@ def verify(state, head):
     # Releases started before the combined workflow uploaded only v2 and cheese.
     if set(expected) == NAMES - BASE:
         if "original_run" not in receipt:
+            if head != original:
+                raise RuntimeError(
+                    "Reconcile missing v1 upload on the original revision"
+                )
             receipt["original_run"] = watch(
                 DEPLOY,
                 head,
@@ -278,12 +336,17 @@ def verify(state, head):
             )
             save(pending, receipt)
         expected.update(uploaded(receipt["original_run"], BASE))
-    run = watch(FETCH, head, "workflow_dispatch", bot_ids="all", skip_downloads="true")
+    # Fetching standings is read-only. Upload dispatches above still require
+    # the exact original revision, even if later commits have identical ZIPs.
+    fetch_head = check_head(original, allow_descendant=True)
+    run = watch(
+        FETCH, fetch_head, "workflow_dispatch", bot_ids="all", skip_downloads="true"
+    )
     with tempfile.TemporaryDirectory() as folder:
         gh("run", "download", run, "-n", "aiarena-replays", "-D", folder)
         summary = json.loads((Path(folder) / "all_bots_summary.json").read_text())
     ratings = verified_snapshot(summary, expected, run)
-    check_head(head)
+    check_head(fetch_head, allow_descendant=True)
     save(state.parent / "ratings" / (run + ".json"), ratings)
     receipt.update(at=ratings["at"], ratings_run=run, verified=len(ratings["bots"]))
     if receipt.get("scope") in ("repair", "v1", "v2"):
@@ -300,11 +363,13 @@ def verify(state, head):
             trial = json.loads((state / "trial.json").read_text())
             trial.update(active=False, qualified=False)
             save(state / "trial.json", trial)
-        reference.update(md5=expected, uploads={b["name"]: b["updated"] for b in ratings["bots"]})
+        reference.update(
+            md5=expected, uploads={b["name"]: b["updated"] for b in ratings["bots"]}
+        )
         save(state / "reference.json", reference)
     save(state / "verified.json", receipt)
     pending.unlink()
-    print("Verified all 12 AI Arena uploads", head, run)
+    print("Verified all 12 AI Arena uploads", original, run, file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -314,6 +379,8 @@ if __name__ == "__main__":
         smoke(Path.cwd(), args[0])
     elif action == "verify":
         verify(state, args[0])
+    elif action == "same-release":
+        require_same_release(*args)
     elif action == "mode":
         print(release_mode(state, args[0]))
     elif action == "status":
@@ -332,11 +399,15 @@ if __name__ == "__main__":
             trial = json.loads((state / "trial.json").read_text())
             if trial["head"][:12] != args[1]:
                 raise ValueError("Unrecognized gas recovery build")
-            receipt.update(scope="repair", source=trial["source"], snapshot=trial["candidate"])
+            receipt.update(
+                scope="repair", source=trial["source"], snapshot=trial["candidate"]
+            )
         else:
             trial = json.loads((state / "trial.json").read_text())
             reference = json.loads((state / "reference.json").read_text())
-            receipt.update(scope="v2", source=trial["source"], prior_md5=reference["md5"])
+            receipt.update(
+                scope="v2", source=trial["source"], prior_md5=reference["md5"]
+            )
         save(state / "pending.json", receipt)
     else:
         sys.exit("unknown action")

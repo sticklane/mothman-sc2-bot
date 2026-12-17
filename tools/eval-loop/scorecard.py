@@ -401,7 +401,9 @@ def ladder(root, target=1700):
     root = root.resolve()
     report = latest_report(root, target)
     if report:
-        return report[1] + contacts_panel(root)
+        from resource_evidence import panel as gas_panel
+
+        return report[1] + gas_panel(root) + contacts_panel(root)
     source = root.parent.parent / "prod_aiarena"
     latest = {}
     for path in source.glob("run_*/aiarena-replays/*_meta.json"):

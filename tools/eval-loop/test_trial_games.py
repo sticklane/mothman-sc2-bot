@@ -103,8 +103,12 @@ class TrialGames(unittest.TestCase):
             calls = self.calls[-4:]
             self.assertEqual([c[0] for c in calls], [False, False, True, True])
             self.assertEqual([c[1] for c in calls[2:]], [s for arm, s in self.fixed])
-            for _, _, _, manifest, flags in calls:
-                self.assertEqual(manifest, read(source / "fixtures.json"))
+            for trial, _, _, manifest, flags in calls:
+                if trial:
+                    self.assertEqual(manifest["matches"][0]["bot"], "Mothman-X2")
+                    self.assertEqual(manifest["matches"][0]["cheese_profile"], "")
+                else:
+                    self.assertEqual(manifest, read(source / "fixtures.json"))
                 self.assertEqual(manifest["matches"][0]["random_seed"], n + 8)
                 self.assertEqual(flags[flags.index("--workers") + 1], 3)
             self.assertEqual(calls[2][-1][:2], ["--baseline", self.fixed[0][1]])
@@ -185,6 +189,38 @@ class TrialGames(unittest.TestCase):
         self.assertFalse(any(t for t, *_ in self.calls))
         self.assertEqual(read(self.trials / "events.jsonl")["event"], "failed")
 
+    def test_only_standard_challengers_in_screen(self):
+        from trial_games import challenger_fixtures
+
+        row = {
+            "bot": "Mothman-ZC",
+            "map": "A",
+            "opponent": "visitor",
+            "random_seed": 71,
+            "cheese_profile": "rush",
+            "cohort": "cheese_radar",
+        }
+        manifest = {
+            "matches": [
+                row,
+                dict(row, bot="Mothman-Z"),
+                dict(row, opponent="Mothman-Z2"),
+            ],
+            "game_minutes": 30,
+        }
+        result = challenger_fixtures(manifest)
+        self.assertEqual(
+            result["matches"],
+            [dict(row, bot="Mothman-Z2", cheese_profile="", cohort="challenger")],
+        )
+        self.assertEqual(row["cheese_profile"], "rush")
+        with (
+            patch.object(pair, "arena_pair"),
+            patch("trial_games.after_external") as follow,
+        ):
+            pair.arena_job("screen", [], self.runtime / "runs/8-screen", 0, None)
+            follow.assert_called_once()
+
     def test_no_nested_dry_or_nonexternal_jobs(self):
         with (
             patch.object(pair, "arena_pair"),
@@ -194,7 +230,7 @@ class TrialGames(unittest.TestCase):
             pair.arena_job(
                 "external", [], self.runtime / "runs/7-external", 0, None, True
             )
-            pair.arena_job("screen", [], self.runtime / "runs/8-screen", 0, None)
+            pair.arena_job("defense", [], self.runtime / "runs/8-defense", 0, None)
             follow.assert_not_called()
 
     def test_same_parent_run_cannot_start_trial_twice(self):

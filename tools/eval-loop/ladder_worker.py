@@ -424,6 +424,12 @@ def run(
     from squad_outcomes import publish as publish_contacts
 
     publish_contacts(final)
+    try:
+        from resource_evidence import publish as publish_resources
+
+        publish_resources(final)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print("Gas evidence unavailable", exc, file=sys.stderr)
     return final
 
 

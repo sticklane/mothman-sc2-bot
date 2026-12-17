@@ -699,7 +699,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
 
 def arena_job(lane, snaps, out, n, plan, dry=False):
     arena_pair(lane, snaps, out, n, plan, dry)
-    if lane == "external" and not dry and out.parent == HOME / "runtime/runs":
+    if lane in ("external", "screen") and not dry and out.parent == HOME / "runtime/runs":
         # Keep the existing SC2 worker slot. No second scheduler or nested lock.
         try:
             from trial_games import after_external

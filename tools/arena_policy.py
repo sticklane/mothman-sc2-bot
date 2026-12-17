@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import math
 import re
 import subprocess
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 PACKAGES = tuple(f"ladder/Mothman-{race}.zip" for race in "PTXZ")
@@ -47,6 +49,65 @@ def versions(root):
     return builds.pop()
 
 
+def matched_sample(local):
+    """Recompute the decision from the fixed sample, including Random twice by grouping."""
+    rows = local.get("sample")
+    if not isinstance(rows, list) or len(rows) != 48 or local.get("pairs") != len(rows):
+        return False
+    groups = {name: [] for name in ["Protoss", "Terran", "Zerg"]}
+    entries = {f"Mothman-{letter}2": [] for letter in "PTZX"}
+    scores = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 3:
+            return False
+        name, race, delta = row
+        if (
+            not isinstance(name, str)
+            or name not in entries
+            or not isinstance(race, str)
+            or race not in groups
+            or name[8] not in ("X", race[0])
+            or type(delta) not in (float, int)
+            or delta not in (-1, -0.5, 0, 0.5, 1)
+        ):
+            return False
+        groups[race].append(delta)
+        entries[name].append(delta)
+        scores.append(delta)
+    for stats in (groups, entries):
+        if any(len(ds) < 4 or sum(ds) < -0.05 * len(ds) for ds in stats.values()):
+            return False
+    gained = sum(score > 0 for score in scores)
+    lost = sum(score < 0 for score in scores)
+    n = gained + lost
+    tail = sum(math.comb(n, i) for i in range(gained, n + 1)) / (2**n)
+    return (
+        sum(scores) > 0
+        and tail <= 0.05
+        and gained == local["gained"]
+        and lost == local["lost"]
+        and tail == local["p_value"]
+    )
+
+
+def activity(live, names):
+    if (
+        names != live.get("counts", {}).keys()
+        or names != live.get("uploads", {}).keys()
+    ):
+        return False
+    for name in names:
+        count = live["counts"][name]
+        if type(count) is not int or count < 10:
+            return False
+        try:
+            if datetime.fromisoformat(live["uploads"][name]).utcoffset() is None:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def select(root, prior, changed):
     if not set(PACKAGES).issubset(changed):
         raise ValueError(
@@ -54,7 +115,7 @@ def select(root, prior, changed):
         )
     build = versions(root)
     if prior == BROKEN:
-        if build == "df5f3240f122" or any(
+        if build != "a548758c6715" or any(
             hashlib.sha256((root / name).read_bytes()).hexdigest() != expected
             for name, expected in GAS_FIX.items()
         ):
@@ -69,20 +130,17 @@ def select(root, prior, changed):
         proof["build"] == build
         and proof["sha256"] == digests(root)
         and proof["before"] == prior
-        and len(prior) == 4
+        and set(prior) == set(PACKAGES)
         and local["candidate"]
         == proof["candidate"]
         != proof["baseline"]
         == local["baseline"]
         and local["eligible"] is True
         and not local["reasons"]
-        and local["pairs"] >= 48
-        and local["gained"] > local["lost"]
-        and local["p_value"] <= 0.05
+        and matched_sample(local)
         and live["eligible"] is True
         and not live["reasons"]
-        and names == live["counts"].keys()
-        and min(live["counts"].values()) >= 10
+        and activity(live, names)
     ):
         raise ValueError("Release evidence does not cover this challenger")
     return {"v2"}

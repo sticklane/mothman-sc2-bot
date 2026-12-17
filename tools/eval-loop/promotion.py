@@ -10,6 +10,7 @@ from loop import compare, read, require, sha
 from progress import ARMS, LADDER
 
 RACES = ("Protoss", "Terran", "Zerg")
+ENTRIES = tuple("Mothman-" + r + "2" for r in "PTZX")
 FIXTURE = ("bot1", "bot2", "map", "random_seed")
 
 
@@ -45,6 +46,16 @@ def _games(folder, snapshots):
         race = pair["race"]
         if (
             key not in accepted
+            or a["bot1"] not in ENTRIES
+            or a["bot1"][8] not in ("X", race[0])
+            or a["bot2"].lower().startswith("mothman-")
+            or any(
+                r.get("bot1_cheese_mode")
+                or r.get("bot1_cheese_profile")
+                or r["our_telemetry"].get("cheese_mode") is not False
+                or r["our_telemetry"].get("bot_name") != r["bot1"]
+                for r in (a, b)
+            )
             or race not in RACES
             or a["bot2"] == a["bot1"]
             or any(a["bot2"] in w["baseline_zip_pins"] for w in workers)
@@ -101,6 +112,7 @@ def evaluate(
     max_race_loss=0.05,
     alpha=0.05,
     limit=None,
+    min_per_entry=0,
 ) -> dict:
     """Score changes are in points per game. The sign test is a fixed-look
     diagnostic, not a sequential confidence guarantee under repeated polling.
@@ -118,6 +130,7 @@ def evaluate(
         reasons.append("Need distinct frozen snapshots")
     excluded = Counter()
     runs, seen, replays = set(), set(), set()
+    sample = []
     scores = {race: [] for race in RACES}
     try:
         lines = (runtime / "events.jsonl").read_text().splitlines()
@@ -164,6 +177,17 @@ def evaluate(
             seen.add(key)
             replays.update(digests)
             scores[race].append(delta)
+            sample.append([key[0], race, delta])
+    by_entry = {
+        entry: _stats([d for name, _, d in sample if name == entry])
+        for entry in ENTRIES
+    }
+    if min_per_entry:
+        for name, stats in by_entry.items():
+            if stats["pairs"] < min_per_entry:
+                reasons.append(f"Need {min_per_entry} matched pairs for {name}")
+            elif stats["delta"] < -max_race_loss:
+                reasons.append(f"{name} regressed by {-stats['delta']:.1%}")
     by_race = {race: _stats(ds) for race, ds in scores.items()}
     overall = _stats([d for ds in scores.values() for d in ds])
     if overall["pairs"] < min_pairs:
@@ -185,6 +209,8 @@ def evaluate(
         **snapshots,
         **overall,
         by_race=by_race,
+        by_entry=by_entry,
+        sample=sample,
         p_value=p,
         excluded=dict(excluded),
         runs=len(runs),

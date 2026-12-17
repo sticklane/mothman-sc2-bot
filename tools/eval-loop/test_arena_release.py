@@ -44,12 +44,126 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 release.release_mode(state, head)
             self.assertFalse((state / "superseded").exists())
-            jj.return_value = old
-            self.assertEqual(release.release_mode(state, head), "rebuild")
-            self.assertIn(f"{old} & ancestors({head})", jj.call_args.args[0])
-            archived = state / "superseded" / (old + ".json")
-            self.assertEqual(json.loads(archived.read_text()), receipt)
+            blobs = "".join(f"{name} {'c' * 40}\n" for name in release.ARCHIVES)
+            jj.side_effect = [old, blobs, blobs]
+            self.assertEqual(release.release_mode(state, head), "resume")
+            self.assertIn(f"{old} & ancestors({head})", jj.call_args_list[-3].args[0])
             self.assertEqual(json.loads((state / "pending.json").read_text()), receipt)
+            self.assertFalse((state / "superseded").exists())
+
+    def test_moved_main_requires_exact_artifacts_and_no_uncertain_dispatch(self):
+        old, head = "a" * 40, "b" * 40
+        blobs = {path: "c" * 40 for path in (*release.ARCHIVES, release.MANIFEST)}
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("subprocess.check_output", return_value=old),
+            patch("arena_release.release_blobs") as files,
+            patch("arena_release.watch") as watch,
+        ):
+            state = Path(d)
+            pending = state / "pending.json"
+            receipt = {"head": old, "scope": "v2"}
+            release.save(pending, receipt)
+            for name in blobs:
+                files.side_effect = [blobs, {**blobs, name: "d" * 40}]
+                with self.assertRaisesRegex(RuntimeError, "packages or challenger"):
+                    release.verify(state, head)
+            files.side_effect = None
+            files.return_value = blobs
+            for held in ({"scope": "v1"}, {"retry_upload": True}):
+                release.save(pending, {**receipt, **held})
+                with self.assertRaisesRegex(RuntimeError, "Reconcile"):
+                    release.verify(state, head)
+            watch.assert_not_called()
+            self.assertTrue(pending.exists())
+
+    def test_descendant_fetch_uses_original_push_and_does_not_pollute_selection(self):
+        old, head, latest = (c * 40 for c in "abc")
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("arena_release.require_same_release") as same,
+            patch("subprocess.check_output", return_value=latest),
+            patch("arena_release.watch", side_effect=["44", "45"]) as watch,
+            patch("arena_release.uploaded", return_value=self.hashes) as logs,
+            patch("arena_release.gh") as gh,
+            patch("sys.stdout") as out,
+        ):
+
+            def download(*args):
+                release.save(Path(args[-1]) / "all_bots_summary.json", self.summary)
+
+            gh.side_effect = download
+            state = Path(d) / "release"
+            release.save(state / "pending.json", {"head": old})
+            release.verify(state, head)
+            out.write.assert_not_called()
+            same.assert_any_call(old, head, require_manifest=False)
+            same.assert_any_call(old, latest)
+            self.assertEqual(
+                [c.args for c in watch.call_args_list],
+                [
+                    (release.DEPLOY, old, "push"),
+                    (release.FETCH, latest, "workflow_dispatch"),
+                ],
+            )
+            self.assertEqual(logs.call_args.args[0], "44")
+            verified = json.loads((state / "verified.json").read_text())
+            self.assertEqual((verified["head"], verified["push_run"]), (old, "44"))
+
+    def test_changed_tip_cannot_dispatch_legacy_upload(self):
+        old, head = "a" * 40, "b" * 40
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("arena_release.require_same_release"),
+            patch(
+                "arena_release.uploaded",
+                return_value={b: self.hashes[b] for b in release.NAMES - release.BASE},
+            ),
+            patch("arena_release.watch") as watch,
+        ):
+            state = Path(d)
+            release.save(state / "pending.json", {"head": old, "push_run": "44"})
+            with self.assertRaisesRegex(RuntimeError, "missing v1"):
+                release.verify(state, head)
+            watch.assert_not_called()
+
+    def test_workflow_dispatch_stays_on_the_verified_revision(self):
+        old, head = "a" * 40, "b" * 40
+        with (
+            patch("subprocess.check_output", return_value=head),
+            patch("arena_release.gh") as gh,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GitHub main changed"):
+                release.watch(release.DEPLOY, old, "workflow_dispatch", bots="v2")
+            gh.assert_not_called()
+
+    def test_dispatch_stops_if_ref_changes_during_run_lookup(self):
+        old, head = "a" * 40, "b" * 40
+        with (
+            patch("subprocess.check_output", side_effect=[old, head]),
+            patch("arena_release.latest", return_value=None),
+            patch("arena_release.gh") as gh,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GitHub main changed"):
+                release.watch(release.DEPLOY, old, "workflow_dispatch", bots="v2")
+            gh.assert_not_called()
+
+    def test_v1_receipt_resumes_only_with_challenger_manifest(self):
+        old, head = "a" * 40, "b" * 40
+        blobs = {path: "c" * 40 for path in release.ARCHIVES}
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("subprocess.check_output", return_value=old),
+            patch("arena_release.release_blobs", return_value=blobs),
+        ):
+            state = Path(d)
+            release.save(
+                state / "pending.json", {"head": old, "scope": "v1", "push_run": "1"}
+            )
+            with self.assertRaisesRegex(RuntimeError, "packages or challenger"):
+                release.release_mode(state, head)
+            blobs[release.MANIFEST] = "d" * 40
+            self.assertEqual(release.release_mode(state, head), "resume")
 
     def test_only_terminal_push_failure_triggers_upload_retry(self):
         with (
@@ -110,6 +224,7 @@ class ReleaseChecks(unittest.TestCase):
             patch("arena_release.gh") as gh,
             patch("arena_release.watch", side_effect=["44", "45"]) as watch,
         ):
+
             def respond(*args):
                 if args[:2] == ("run", "download"):
                     release.save(Path(args[-1]) / "all_bots_summary.json", self.summary)
@@ -125,7 +240,8 @@ class ReleaseChecks(unittest.TestCase):
             release.save(state / "pending.json", {"head": "a"})
             release.verify(state, "a")
             self.assertEqual(
-                [c.args[0] for c in watch.call_args_list], [release.DEPLOY, release.FETCH]
+                [c.args[0] for c in watch.call_args_list],
+                [release.DEPLOY, release.FETCH],
             )
             result = json.loads((state / "verified.json").read_text())
             self.assertEqual(result["verified"], 12)
@@ -133,7 +249,9 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse((state / "pending.json").exists())
 
     def test_incomplete_or_duplicate_uploads_cannot_pass_as_a_release(self):
-        rows = [f"OK {b} (id): remote_md5={h} match=True" for b, h in self.hashes.items()]
+        rows = [
+            f"OK {b} (id): remote_md5={h} match=True" for b, h in self.hashes.items()
+        ]
         for bad in (rows[1:], rows + rows[:1]):
             with (
                 tempfile.TemporaryDirectory() as d,

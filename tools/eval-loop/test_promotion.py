@@ -31,7 +31,7 @@ class PromotionTest(unittest.TestCase):
         plan = {
             "matches": [
                 {
-                    "bot": "player",
+                    "bot": "Mothman-" + RACES[i % 3][0] + "2",
                     "opponent": "guest",
                     "map": "field",
                     "random_seed": i + 1,
@@ -75,7 +75,7 @@ class PromotionTest(unittest.TestCase):
                 race = RACES[i % 3]
                 rows.append(
                     {
-                        "bot1": "player",
+                        "bot1": "Mothman-" + race[0] + "2",
                         "bot2": "guest",
                         "map": "field",
                         "random_seed": i + 1,
@@ -92,6 +92,8 @@ class PromotionTest(unittest.TestCase):
                         "replay_path": str(p),
                         "our_telemetry": {
                             "status": "MATCH_COMPLETED",
+                            "bot_name": "Mothman-" + race[0] + "2",
+                            "cheese_mode": False,
                             "commands_sent": 20,
                             "actual_race_played": race,
                         },
@@ -106,6 +108,22 @@ class PromotionTest(unittest.TestCase):
 
     def score(self, **kwargs):
         return evaluate(self.root, self.c, self.b, **kwargs)
+
+    def test_cheese_orders_and_wrong_entry_do_not_count(self):
+        def edit(a, b):
+            for doc in (a, b):
+                doc["matches"][0]["our_telemetry"]["cheese_mode"] = True
+                doc["matches"][1]["bot1_cheese_profile"] = "rush"
+                doc["matches"][2]["our_telemetry"]["bot_name"] = "Mothman-XC"
+
+        self.run_batch(edit=edit)
+        self.assertEqual(self.score()["pairs"], 21)
+
+    def test_random_entry_requires_its_own_matches(self):
+        self.run_batch()
+        result = self.score(min_per_entry=4)
+        self.assertFalse(result["eligible"])
+        self.assertIn("Need 4 matched pairs for Mothman-X2", result["reasons"])
 
     def test_fixed_sample_stops_at_limit(self):
         self.run_batch(n=30)
