@@ -269,6 +269,35 @@ class ProductionCommandTests(unittest.TestCase):
             ],
         )
 
+    def test_liberator_in_mixed_squad_leaves_and_rejoins_air_mode(self):
+        facts = Tracker(1)
+        facts.history.update(
+            {
+                1: [(0, 1, "Marine")],
+                2: [(0, 1, "Liberator"), (20, 1, "LiberatorAG"), (40, 1, "Liberator")],
+                3: [(0, 2, "Zergling")],
+                4: [(0, 2, "Colossus")],
+            }
+        )
+        events = []
+        for tick, tag in [(10, 3), (20, 3), (40, 4), (50, 3)]:
+            events.extend(
+                [
+                    select(tick, [1, 2]),
+                    event(
+                        "SCmdEvent",
+                        tick,
+                        m_abil={"m_abilLink": 45, "m_abilCmdIndex": 0},
+                        m_data={"TargetUnit": {"m_tag": tag}},
+                    ),
+                ]
+            )
+        rows = collect(events, 1, facts).air_focus
+        self.assertEqual([r["tick"] for r in rows], [10, 50])
+        for row in rows:
+            self.assertEqual(row["shooters"], {"Liberator": [2]})
+            self.assertEqual(row["selected"], 2)
+
     def test_distinct_builders_at_same_site_without_a_start_before_death(self):
         facts = Tracker(2, deaths=[(120, 1), (140, 2), (220, 3), (1600, 4)])
         for tag in range(1, 5):

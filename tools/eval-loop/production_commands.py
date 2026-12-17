@@ -76,7 +76,7 @@ GROUND_TARGETS = frozenset(
         "MissileTurret",
     ]
 )
-AIR_ONLY = frozenset({"Corruptor", "VikingFighter", "Phoenix"})
+AIR_ONLY = frozenset({"Corruptor", "VikingFighter", "Phoenix", "Liberator"})
 
 
 class OrderEvidence(NamedTuple):

@@ -351,20 +351,36 @@
 
 (define (uh-mode-sym u)
   (define s (uh-sym u))
-  (cond
-    [(memq s '(viking viking-fighter viking-assault))
+  (case s
+    [(viking viking-fighter viking-assault)
      (if (uh-flying? u) 'viking 'viking-assault)]
+    [(lurker-mp-burrowed) 'lurker-burrowed]
+    [(lurker lurker-mp widow-mine)
+     (define mine? (eq? s 'widow-mine))
+     (if (or (eq? (hash-ref u 'burrowed #f) #t) (eq? (hash-ref u 'is-burrowed #f) #t))
+         (if mine? 'widow-mine-burrowed 'lurker-burrowed)
+         (if mine? 'widow-mine 'lurker))]
     [else s]))
+
+;; Combat forecasts include damage after deployment. A direct attack needs
+;; a weapon in the observed mode, even when other squad members can fire.
+(define (current-ground-range p)
+  (case (sim-unit-profile-sym p)
+    [(liberator lurker widow-mine) 0.0]
+    [else (sim-unit-profile-gnd-range p)]))
+
+(define (current-air-range p)
+  (if (eq? (sim-unit-profile-sym p) 'widow-mine) 0.0 (sim-unit-profile-air-range p)))
 
 (define (unit-max-range u)
   (define p (lookup-sim-unit-profile (uh-mode-sym u)))
   (flmax (sim-unit-profile-gnd-range p) (sim-unit-profile-air-range p)))
 
 (define (unit-can-hit-air? u)
-  (fl> (sim-unit-profile-air-range (lookup-sim-unit-profile (uh-mode-sym u))) 0.0))
+  (fl> (current-air-range (lookup-sim-unit-profile (uh-mode-sym u))) 0.0))
 
 (define (unit-can-hit-ground? u)
-  (fl> (sim-unit-profile-gnd-range (lookup-sim-unit-profile (uh-mode-sym u))) 0.0))
+  (fl> (current-ground-range (lookup-sim-unit-profile (uh-mode-sym u))) 0.0))
 
 (define (unit-air-only? u)
   (and (unit-can-hit-air? u) (not (unit-can-hit-ground? u))))
@@ -380,10 +396,12 @@
 (define (attack-range-vs-visible mode profile ee ux uy)
   (cond
     [(fp-entry-air? ee)
-     (define ar (sim-unit-profile-air-range profile))
+     (define ar (current-air-range profile))
      (and (fl> ar 0.0) ar)]
     [else
-     (define gr (sim-unit-profile-gnd-range profile))
+     (define gr (if (eq? (fp-entry-sym ee) 'colossus)
+                    (flmax (current-air-range profile) (current-ground-range profile))
+                    (current-ground-range profile)))
      (and (fl> gr 0.0)
           (or (not (eq? mode 'siege-tank-sieged))
               (fl>= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 2.0)) ; physics: sieged Tank minimum range
@@ -1538,14 +1556,14 @@
                   SC2-FASTER-FPS)
              (if stats (to-fl (hash-ref stats 'damage-point 0.0) 0.0) 0.0)))
       (and stats (fl> (sim-unit-profile-speed p) 0.0)
-           (fl> (sim-unit-profile-gnd-range p) 1.5) ; physics: ranged ground attackers
+           (fl> (current-ground-range p) 1.5) ; physics: ranged ground attackers
            (not (for/or ([ee (in-list melee)])
                   (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
                   (fl<= (dist2d x y (fp-entry-x ee) (fp-entry-y ee))
                         (fl+ (fl+ radius (sim-unit-profile-radius ep))
                              (fl+ (sim-unit-profile-gnd-range ep)
                                   (fl* exposed-sec (sim-unit-profile-speed ep)))))))
-           (vector (uh-tag u) x y (fl+ radius (sim-unit-profile-gnd-range p))))))
+           (vector (uh-tag u) x y (fl+ radius (current-ground-range p))))))
   (define candidates (filter values ready))
   (define n (length movers))
   ;; With one to three units out of range, keep the rear rank moving
@@ -2078,9 +2096,6 @@
                                      (fl+ eff-rng 4.0))]) ; physics: weapon_range + 4.0t real-unit priority window
                       (values #t (or w? (and parent-or-real? (fl<= (dist2d ux uy ex0 ey0) win-r))))))))
             (values (or any-rt? rt-here?) (or in-win? win-here?))])))
-     (define n-ready (exact->inexact (length ready-units)))
-     ;; Total single-volley damage cap to prevent 30-unit overkill on a 35-HP Zergling
-     (define volley-est (fl* n-ready 14.0)) ; physics: nominal per-unit volley damage estimate
      (for/fold ([best-entry #f] [best-score -1e9] #:result best-entry)
                ([ee (in-list enemy-entries)]
                 #:when (and (> (fp-entry-tag ee) 0)
@@ -2197,6 +2212,8 @@
                (fl/ sum-close-sec (exact->inexact capable-cnt)))
              (define close-pen
                (fl* -50.0 mean-close-sec)) ; physics: smooth closing-time penalty (max(0, dist - eff_rng) / speed)
+             ;; Only weapons that can target this enemy contribute to the volley.
+             (define volley-est (fl* (exact->inexact capable-cnt) 14.0)) ; physics: nominal damage per shooter
              (define finish-bonus
                (if (and (not is-submun?) (fl<= ehp volley-est) (fl>= val 100.0)) ; governor-param: one-volley finish bonus on high-value target
                    35.0 ; governor-param: focus-fire lethal-volley priority bonus
@@ -5989,20 +6006,21 @@
        (define target
          (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
               (fp-enemy-unit-by-tag fp (tactical-command-batch-target-tag b))))
-       (define incompatible?
+       (define compatible-weapon?
          (cond
-           [(or (not target) (eq? (uh-sym target) 'colossus)) #f]
-           [(uh-flying? target)
-            (lambda (u) (and (not (unit-can-hit-air? u)) (unit-can-hit-ground? u)))]
-           [else unit-air-only?]))
+           [(not target) #f]
+           [(eq? (uh-sym target) 'colossus)
+            (lambda (u) (or (unit-can-hit-air? u) (unit-can-hit-ground? u)))]
+           [(uh-flying? target) unit-can-hit-air?]
+           [else unit-can-hit-ground?]))
        (define btags
          (filter (lambda (t)
                    (and (tag-owned-by-squad? t b-sid)
                         (not (hash-has-key? acted-tags t))
                         (not (hash-has-key? local-acted t))
-                        (or (not incompatible?)
+                        (or (not compatible-weapon?)
                             (let ([u (fp-ally-unit-by-tag fp t)])
-                              (and u (not (incompatible? u)))))))
+                              (and u (compatible-weapon? u))))))
                  raw-btags))
        (define eff-b
          (if (= (length btags) (length raw-btags))
@@ -6388,13 +6406,17 @@
          (define non-tank-u (filter (lambda (u) (not (eq? (uh-sym u) 'siege-tank-sieged))) attackers))
          (define air-enemies (filter fp-entry-air? enemy-entries))
          (define gnd-enemies (filter (lambda (ee) (not (fp-entry-air? ee))) enemy-entries))
+         ;; A Colossus is a ground unit and also a valid anti-air target.
+         (define aa-targets
+           (filter (lambda (ee) (or (fp-entry-air? ee) (eq? (fp-entry-sym ee) 'colossus)))
+                   enemy-entries))
          (define air-only-cands (filter unit-air-only? non-tank-u))
          (define base-main-u (filter (lambda (u) (not (unit-air-only? u))) non-tank-u))
          ;; Only peel air-only units into a separate batch when justified by >=4-unit cohorts, pure air-only squad, or separate air target
          (define merge-air-into-main?
            (or (null? enemy-entries)
                (and (null? gnd-enemies) (pair? base-main-u))
-               (and (pair? air-enemies)
+               (and (pair? aa-targets)
                     (or (and (< (length air-only-cands) 4) ; pro-data: <4 air-only units merge with dual-domain AA focus
                              (ormap unit-can-hit-air? base-main-u))
                         (and (pair? base-main-u)
@@ -6403,10 +6425,10 @@
          (define peel-air-only?
            (and (not merge-air-into-main?)
                 (pair? air-only-cands)
-                (or (and (null? base-main-u) (pair? air-enemies))
+                (or (and (null? base-main-u) (pair? aa-targets))
                     (and (pair? gnd-enemies)
                          (or (null? base-main-u)
-                             (pair? air-enemies)
+                             (pair? aa-targets)
                              (and (>= (length air-only-cands) 4) ; pro-data: >=4 air-only & >=4 ground units required for standoff peel
                                   (>= (length base-main-u) 4)))))))
          (define air-only-u (if peel-air-only? air-only-cands '()))
@@ -6612,7 +6634,7 @@
 
          ;; 1. Air-only units (Corruptor, Viking Fighter, Phoenix)
          (when (and (> rem (if tempest-batch-reserved? 1 0)) (pair? air-only-u))
-           (define raw-air-fe (select-squad-focus-enemy air-only-u air-enemies scx scy #:nuke-points active-nuke-pts))
+           (define raw-air-fe (select-squad-focus-enemy air-only-u aa-targets scx scy #:nuke-points active-nuke-pts))
            (define any-viking-ao?
              (for/or ([au (in-list air-only-u)]) (eq? (uh-mode-sym au) 'viking)))
            (define any-corruptor-ao?

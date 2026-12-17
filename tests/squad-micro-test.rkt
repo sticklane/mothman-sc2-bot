@@ -172,6 +172,44 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Focus uses the current weapon before and after deployment"
+     (define (focus sym target #:burrowed? [burrowed? #f])
+       (define unit (hash-set (mk-unit 1 sym 80 80) 'is-burrowed burrowed?))
+       (define foe (mk-unit 301 target 84 80))
+       (define fp (build-frame-perception 3400 (list unit) '() (list foe) '()))
+       (define enemies (fp-grid-query-radius (frame-perception-enemy-all-grid fp) 80.0 80.0 12.0))
+       (and (select-squad-focus-enemy (list unit) enemies 80.0 80.0) #t))
+     (for ([sym '(liberator lurker lurker-mp widow-mine)])
+       (check-false (focus sym 'zergling) (symbol->string sym)))
+     (for ([sym '(liberator-ag lurker-burrowed lurker-mp-burrowed widow-mine-burrowed)])
+       (check-true (focus sym 'zergling) (symbol->string sym)))
+     (for ([sym '(lurker lurker-mp widow-mine)])
+       (check-true (focus sym 'zergling #:burrowed? #t)))
+     (check-true (focus 'liberator 'mutalisk))
+     (check-false (focus 'liberator-ag 'mutalisk))
+     (check-false (focus 'widow-mine 'mutalisk))
+     (check-true (focus 'widow-mine-burrowed 'mutalisk))
+     (check-true (focus 'viking 'colossus))
+     (check-true (focus 'marauder 'colossus)))
+
+   (test-case "Deployment leaves only compatible weapons in the mixed volley"
+     (define (shots mode enemy [count 3])
+       (define group (append (make-list count (list mode 80 80))
+                             '((marine 80 81) (marine 81 80) (marine 81 81))))
+       (define orders (bio-orders group (list (list enemy 84 80)) 0.0))
+       (when (and (eq? mode 'liberator) (eq? enemy 'zergling))
+         (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'cast-point))
+                            orders)))
+       (sort (append-map tactical-command-batch-unit-tags
+                         (filter (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                                  (= (tactical-command-batch-target-tag b) 301)))
+                                 orders)) <))
+     (check-equal? (shots 'liberator 'zergling) '(4 5 6))
+     (check-equal? (shots 'liberator-ag 'zergling) '(1 2 3 4 5 6))
+     (check-equal? (shots 'liberator 'mutalisk) '(1 2 3 4 5 6))
+     (check-equal? (shots 'liberator-ag 'mutalisk) '(4 5 6))
+     (check-equal? (shots 'viking 'colossus 1) '(1 2 3 4)))
+
    (test-case "Cooling Roaches protect miners while the Zealots are out of melee reach"
      (define (orders #:workers [workers (list (mk-unit 500 'drone 81.0 88.0))]
                      #:base [bx 86.0] #:enemy [enemy 'zealot] #:x [x 80.0] #:others [others '()]
