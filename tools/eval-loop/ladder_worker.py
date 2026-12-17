@@ -14,6 +14,7 @@ from pathlib import Path
 ARENA = Path(__file__).resolve().parents[1]
 LIVE_REPO = Path.home() / "repos/mothman-sc2-bot"
 RUN_ID = "ladder"
+RUNS = Path(__file__).resolve().parent / "runtime/runs"
 NAME = re.compile(r"[\w][\w .-]*", re.ASCII)
 
 
@@ -280,8 +281,63 @@ def _stage_assets(assets, arena, rows, runner):
     }
 
 
+def screening_order(runs, rows):
+    """Estimate costs using completed screens only, before either arm starts."""
+    times = {}
+    # Keep recent samples across builds, without reading scores or changing
+    # which games run. Most opponents occur once per arm in a screen.
+    for folder in sorted(runs.glob("*-screen"), reverse=True)[:24]:
+        if not (folder / "comparison.json").is_file():
+            continue
+        for arm in ("candidate", "baseline"):
+            try:
+                summary = _read(folder / arm / "summary.json")
+                if summary["max_game_time"] != 30 * 1344:
+                    continue
+                for match in summary["matches"]:
+                    seconds = match["wall_sec"]
+                    if isinstance(seconds, (int, float)) and 0 < seconds < float("inf"):
+                        samples = times.setdefault(match["bot2"], [])
+                        if len(samples) < 16:
+                            samples.append(seconds)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # A missing history can only affect queue order.
+    costs = {name: sum(v) / len(v) for name, v in times.items()}
+    fallback = sum(costs.values()) / len(costs) if costs else 0
+    return sorted(
+        range(1, len(rows) + 1),
+        key=lambda i: -costs.get(rows[i - 1]["opponent"], fallback),
+    )
+
+
+def launch_order(manifest, rows, workers, reference):
+    """The challenger inherits the exact queue, including older sequential jobs."""
+    natural = list(range(1, len(rows) + 1))
+    if reference is not None:
+        order = reference["ladder_worker"].get("launch_order", natural)
+        if (
+            not isinstance(order, list)
+            or any(type(i) is not int for i in order)
+            or sorted(order) != natural
+        ):
+            raise ValueError("Invalid paired launch order")
+        return order
+    if workers <= 1 or workers >= len(rows):
+        return natural
+    # Only rotation jobs can use archive timings. Standalone invocations
+    # and reserved confirmation games keep the submitted order.
+    parent = manifest.parent
+    if (
+        manifest.name == "fixtures.json"
+        and parent.parent in (RUNS, RUNS.parent / "release/trials/runs")
+        and re.fullmatch(r"[0-9]+-(screen|external)", parent.name)
+    ):
+        return screening_order(RUNS, rows)
+    return natural
+
+
 @contextmanager
-def _native_args(module, args, baseline, pins):
+def _native_args(module, args, baseline, pins, order=None):
     original_argv = sys.argv
     original_stage = module.stage_mothman_cache
 
@@ -294,6 +350,18 @@ def _native_args(module, args, baseline, pins):
             bot_name, mode, arena_dir, repo_dir, cheese_profile=cheese_profile
         )
 
+    # Match-file mode bypasses the native duration scheduler. Reorder
+    # submission only, after IDs, paths, map, seed and starts are assigned.
+    if order:
+        execute = module.execute_arena_matches
+
+        def submit(tasks, *pos, **kwargs):
+            indexed = {task.index: task for task in tasks}
+            if len(indexed) != len(tasks) or sorted(indexed) != sorted(order):
+                raise ValueError("Runner task indices differ from the launch plan")
+            return execute([indexed[i] for i in order], *pos, **kwargs)
+
+        module.execute_arena_matches = submit
     module.stage_mothman_cache = stage
     sys.argv = [module.__file__, *args]
     try:
@@ -301,6 +369,8 @@ def _native_args(module, args, baseline, pins):
     finally:
         sys.argv = original_argv
         module.stage_mothman_cache = original_stage
+        if order:
+            module.execute_arena_matches = execute
 
 
 def run(
@@ -341,7 +411,12 @@ def run(
     arena = outdir / "arena"
     asset_pins = _stage_assets(assets, arena, rows, runner)
     match_file = outdir / "matches.json"
-    _write(match_file, {"matches": rows})
+    previous = _read(paired_reference) if paired_reference else None
+    order = launch_order(manifest, rows, workers, previous)
+    effective = {"matches": rows}
+    if order != list(range(1, len(rows) + 1)):
+        effective["launch_order"] = order
+    _write(match_file, effective)
     effective_sha = _sha(match_file)
     args = [
         "--repo-dir",
@@ -368,7 +443,6 @@ def run(
     reference_sha = None
     if paired_reference and hasattr(runner, "reference_starts"):
         reference = Path(paired_reference).resolve()
-        previous = _read(reference)
         if (
             previous["ladder_worker"]["effective_manifest_sha256"] != effective_sha
             or previous["max_game_time"] != loops
@@ -379,7 +453,9 @@ def run(
         args += ["--paired-reference", str(reference)]
     if dry_run:
         args.append("--dry-run")
-    with _native_args(runner, args, baseline, pins):
+    if "launch_order" in effective:
+        print("Submitting match IDs in order", order, flush=True)
+    with _native_args(runner, args, baseline, pins, effective.get("launch_order")):
         status = runner.main()
     if status:
         raise RuntimeError(f"Native ladder runner exited with status {status}")
@@ -416,6 +492,7 @@ def run(
         "effective_manifest_sha256": effective_sha,
         "paired_reference_sha256": reference_sha,
         "asset_pins": asset_pins,
+        "launch_order": order,
     }
     temporary = outdir / ".summary.json.tmp"
     _write(temporary, summary)

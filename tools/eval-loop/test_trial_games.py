@@ -238,3 +238,80 @@ class TrialGames(unittest.TestCase):
         with patch.object(pair, "arena_pair") as run:
             pair.arena_job("external", self.normal, source, 0, self.runtime / "plan")
             self.assertEqual(run.call_count, 1)
+
+    def test_balance_spares_and_stop_at_fixed_sample(self):
+        from trial_games import trial_batch
+
+        def fixture(bot, seed, opponent="guest"):
+            return {
+                "bot": "Mothman-" + bot,
+                "opponent": opponent,
+                "map": "A",
+                "random_seed": seed,
+            }
+
+        first = fixture("P", 7)
+        regular = {"matches": [first, fixture("Z", 8)], "game_minutes": 30}
+        pool = [
+            fixture("X2", 8),
+            fixture("X2", 9, "fresh"),
+            fixture("P2", 7),
+            fixture("Z2", 8),
+            fixture("T2", 11),
+        ]
+        accepted = [["Mothman-P2", "guest", "A", 7], ["Mothman-T2", "guest", "A", 10]]
+        chosen = trial_batch(regular, accepted, pool, 4)
+        self.assertEqual([r["random_seed"] for r in chosen["matches"]], [8, 9])
+        full = trial_batch(regular, accepted, pool, 48)
+        self.assertEqual(
+            sorted(r["random_seed"] for r in full["matches"]), [8, 8, 9, 11]
+        )
+        self.assertEqual(trial_batch(regular, accepted, pool, 2)["matches"], [])
+        self.assertEqual(regular["matches"][0], first)
+        # Last batch is fixed before play, even when the scheduled set is larger.
+        regular["matches"] = [fixture("P", 20), fixture("X", 21)]
+        self.assertEqual(
+            trial_batch(regular, accepted, pool, 3)["matches"][0]["bot"], "Mothman-X2"
+        )
+        pool = [fixture("T2", i) for i in range(50, 80)]
+        self.assertEqual(len(trial_batch(regular, [], pool, 48)["matches"]), 12)
+
+    def test_spares_come_only_from_matching_external_plan(self):
+        from trial_games import reserve_fixtures
+
+        policy = {
+            "confirmation_opponents": ["reserved"],
+            "confirmation_maps": ["held"],
+            "map_replacements": {"visitor": {"A": "B"}},
+        }
+        pair.save(self.runtime.parent / "policy.json", policy)
+        plan = self.runtime / "plans/block"
+        plan.mkdir(parents=True)
+        job = {"plan": str(plan)}
+        row = {
+            "bot": "Mothman-P2",
+            "opponent": "visitor",
+            "map": "A",
+            "random_seed": 1,
+            "p1_mode": "source",
+        }
+        pair.save(
+            plan / "details.json",
+            {"policy": digest(policy), "maps": {"A": 1, "B": 2, "held": 3}},
+        )
+        pair.save(
+            plan / "external.json",
+            {
+                "matches": [
+                    row,
+                    dict(row, opponent="reserved"),
+                    dict(row, map="held"),
+                    dict(row, map="gone"),
+                    dict(row, bot="Mothman-ZC"),
+                    dict(row, p2_cheese_profile="rush"),
+                ]
+            },
+        )
+        self.assertEqual(reserve_fixtures(self.runtime, job), [dict(row, map="B")])
+        pair.save(self.runtime.parent / "policy.json", dict(policy, epoch="different"))
+        self.assertEqual(reserve_fixtures(self.runtime, job), [])

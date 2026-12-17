@@ -1,9 +1,11 @@
-"""Replay the regular external rotation against two fixed release snapshots."""
+"""Run paired external fixtures against two fixed release snapshots."""
 
 import json
 import re
 import time
+from collections import Counter
 from datetime import UTC, datetime
+from pathlib import Path
 
 from loop import digest, read, require
 
@@ -60,6 +62,70 @@ def challenger_fixtures(fixtures, completed=()):
     return {"game_minutes": fixtures["game_minutes"], "matches": matches}
 
 
+def reserve_fixtures(runtime, original):
+    """Use only the parent plan's external pool and its matching policy."""
+    if not original.get("plan"):
+        return []
+    path = Path(original["plan"])
+    if path.parent != runtime / "plans" or path.is_symlink():
+        return []
+    try:
+        details = read(path / "details.json")
+        policy = read(runtime.parent / "policy.json")
+        if digest(policy) != details["policy"]:
+            return []
+        rows = read(path / "external.json")["matches"]
+        replacements = policy.get("map_replacements", {})
+        reserve = []
+        for row in rows:
+            opponent, mp = row["opponent"], row["map"]
+            target = replacements.get(opponent, {}).get(mp, mp)
+            if (
+                re.fullmatch(r"Mothman-[PTZX]2", row["bot"])
+                and row.get("p1_mode") == "source"
+                and row.get("p2_mode", "zip") == "zip"
+                and not row.get("p2_cheese_profile")
+                and opponent not in policy["confirmation_opponents"]
+                and all(
+                    m in details["maps"] and m not in policy["confirmation_maps"]
+                    for m in (mp, target)
+                )
+            ):
+                reserve.append(dict(row, map=target))
+        return reserve
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return []  # Missing optional plan inputs leave the regular games intact.
+
+
+def trial_batch(fixtures, completed, reserve, sample):
+    """Fill up to one screen. Choose by coverage, without looking at results."""
+    accepted = {tuple(key) for key in completed}
+    scheduled = challenger_fixtures(fixtures, accepted)
+    matches = scheduled["matches"]
+    limit = max(0, min(12, sample - len(accepted)))
+    if len(matches) == limit:
+        return scheduled
+    if len(matches) > limit:
+        pool, matches = matches, []
+    else:
+        occupied = accepted | {
+            (r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in matches
+        }
+        pool = challenger_fixtures(dict(fixtures, matches=reserve), occupied)["matches"]
+    entries = Counter(key[0] for key in accepted)
+    opponents = Counter(key[1] for key in accepted)
+    entries.update(row["bot"] for row in matches)
+    opponents.update(row["opponent"] for row in matches)
+    while pool and len(matches) < limit:
+        # Stable ties follow the planned rotation, including a partial last batch.
+        row = min(pool, key=lambda r: (entries[r["bot"]], opponents[r["opponent"]]))
+        pool.remove(row)
+        matches.append(row)
+        entries[row["bot"]] += 1
+        opponents[row["opponent"]] += 1
+    return dict(scheduled, matches=matches)
+
+
 def after_external(source, snapshots, run_pair):
     release = source.parent.parent / "release"
     config = release / "trial.json"
@@ -99,11 +165,17 @@ def after_external(source, snapshots, run_pair):
     # Screening and external schedules overlap. Skip only pairs already
     # accepted for these two snapshots. Failed or invalid games may retry.
     from promotion import evaluate
+    from rollout import SAMPLE
 
     previous = evaluate(
         trials, trial["candidate"], trial["baseline"], include_fixtures=True
     )
-    fixtures = challenger_fixtures(fixtures, previous["fixtures"])
+    fixtures = trial_batch(
+        fixtures,
+        previous["fixtures"],
+        reserve_fixtures(source.parent.parent, original),
+        SAMPLE,
+    )
     if not fixtures["matches"]:
         return
     # Claim the rotation's unique timestamp only once. Each subsequent job

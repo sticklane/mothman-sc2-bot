@@ -189,5 +189,83 @@ class LoopTests(unittest.TestCase):
             compare(arm(), dict(arm(), image="other"))
 
 
+class LadderDispatchTests(unittest.TestCase):
+    def test_both_arms_keep_one_order_when_timing_history_changes(self):
+        from unittest.mock import patch
+
+        import ladder_worker as worker
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(worker, "RUNS", Path(tmp) / "eval-loop/runtime/runs"),
+        ):
+            runs = Path(tmp) / "eval-loop/runtime/runs"
+            screen = runs / "12-screen"
+            (screen / "baseline").mkdir(parents=True)
+            (screen / "comparison.json").touch()
+            rows = [{"opponent": name} for name in ("fast", "unknown", "slow", "slow")]
+            path = runs.parent / "release/trials/runs/15-external/fixtures.json"
+
+            def submit(previous=None):
+                return worker.launch_order(path, rows, 2, previous)
+
+            archive = screen / "baseline/summary.json"
+            archive.write_text(
+                json.dumps(
+                    {
+                        "max_game_time": 40320,
+                        "matches": [
+                            {"bot2": "fast", "wall_sec": 60},
+                            {"bot2": "slow", "wall_sec": 240},
+                        ],
+                    }
+                )
+            )
+            first = submit()
+            self.assertEqual(first, [3, 4, 2, 1])
+            self.assertEqual(
+                worker.launch_order(runs / "13-screen/fixtures.json", rows, 2, None),
+                first,
+            )
+            for name in ["15-confirm", "15-defense", "15-attack"]:
+                self.assertEqual(
+                    worker.launch_order(runs / name / "fixtures.json", rows, 2, None),
+                    [1, 2, 3, 4],
+                )
+            # In-flight pairs may be using a baseline from before this feature.
+            self.assertEqual(submit({"ladder_worker": {}}), [1, 2, 3, 4])
+            archive.write_text("{")
+            self.assertEqual(submit(), [1, 2, 3, 4])
+            self.assertEqual(submit({"ladder_worker": {"launch_order": first}}), first)
+            for bad in ([1, 1, 2, 3], [1, 2, 3], [True, 2, 3, 4], [1, 2, 3, 5]):
+                with self.assertRaises(ValueError):
+                    submit({"ladder_worker": {"launch_order": bad}})
+
+    def test_dispatch_keeps_native_task_ids_and_restores_runner_on_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ladder_worker import _native_args
+
+        execute = Mock(side_effect=RuntimeError("runner failed"))
+        runner = SimpleNamespace(
+            __file__="ladder", stage_mothman_cache=Mock(), execute_arena_matches=execute
+        )
+        tasks = [SimpleNamespace(index=i, random_seed=70 + i) for i in (1, 2, 3)]
+        with (
+            self.assertRaisesRegex(RuntimeError, "runner failed"),
+            _native_args(runner, [], None, {}, [2, 3, 1]),
+        ):
+            runner.execute_arena_matches(tasks=tasks, concurrency=2)
+        execute.assert_called_once_with([tasks[1], tasks[2], tasks[0]], concurrency=2)
+        self.assertIs(runner.execute_arena_matches, execute)
+        self.assertEqual([t.random_seed for t in tasks], [71, 72, 73])
+        with (
+            _native_args(runner, [], None, {}, [2, 3, 1]),
+            self.assertRaises(ValueError),
+        ):
+            runner.execute_arena_matches(tasks[:2])
+
+
 if __name__ == "__main__":
     unittest.main()
