@@ -232,6 +232,43 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertAlmostEqual(cat_s["avg_concave_arc_width"], 7.0, places=2)
         self.assertAlmostEqual(cat_s["avg_role_inversion_pct"], 5.0, places=1)
 
+    def test_mineral_cover_survives_snapping_and_checks_observed_units(self):
+        arena = self.arena
+        specs = arena.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
+        near = next(s for s in specs if s.turret_cover == "mineral-line")
+        far = next(s for s in specs if s.turret_cover == "distant")
+        # Positions from target 31. Only the buildability mask is synthetic.
+        patches = [(142, 27.5), (143, 26.5), (145, 27.5), (148, 28.5),
+                   (149, 29.5), (149, 31.5), (150, 32.5), (149, 33.5)]
+        air = [_mk_proto_unit(55, 139, y) for y in (22, 23)]
+
+        def observed(tower, spec=near, enemies=air):
+            return arena.observed_turret_cover(spec, [_mk_proto_unit(23, *tower)], enemies, patches)
+
+        self.assertFalse(observed((151, 34))["turret_cover_valid"])
+        self.assertTrue(observed((154, 41), far)["turret_cover_valid"])
+        self.assertFalse(observed((141, 29), far)["turret_cover_valid"])
+        self.assertFalse(observed((141, 29), enemies=air[:1])["turret_cover_valid"])
+        self.assertFalse(observed((141, 29), enemies=air[:1] + [_mk_proto_unit(55, 131, 27)])["turret_cover_valid"])
+        self.assertFalse(arena.observed_turret_cover(near, [], air, patches)["turret_cover_valid"])
+        self.assertFalse(arena.turret_covers("distant", (154, 41), [], patches))
+        self.assertFalse(arena.turret_covers("mineral-line", (141, 29), [(139, 23)], []))
+        analyzer = arena.MapTerrainAnalyzer.__new__(arena.MapTerrainAnalyzer)
+        analyzer.is_buildable = lambda x, y, margin: (x, y) != (141, 29)
+        def accepts(x, y):
+            return observed((x, y))["turret_cover_valid"]
+
+        tower = analyzer.snap_buildable_footprint(145, 34, accepts=accepts)
+        self.assertTrue(accepts(*tower))
+        record = dict(observed(tower), turret_cover=near.turret_cover)
+        stream = arena.format_stream_jsonl_record(record)
+        self.assertTrue(all(stream[k] == v for k, v in record.items()))
+        self.assertEqual(stream["mineral_patches"], 8)
+        self.assertGreaterEqual(stream["covered_patches"], 4)
+        self.assertEqual(stream["banshee_xy"], [(139, 22), (139, 23)])
+        self.assertFalse(accepts(*analyzer.snap_buildable_footprint(145, 34, accepts=accepts, max_rad=1)))
+        self.assertEqual(arena.observed_turret_cover(specs[0], [], [], []), {})
+
     def test_arena_scenarios_schema_fast_core_and_single_spawn_flanks(self) -> None:
         raw = json.loads(SCENARIOS_JSON.read_text(encoding="utf-8"))
         specs = self.arena.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
@@ -243,12 +280,13 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         far = next(s for s in specs if s.id == "sc2-def-rd33-tvt-banshee-distant-cover")
         self.assertEqual(near.p2_units, far.p2_units)
         self.assertEqual(near.origin_match_id, far.origin_match_id)
-        for scenario, offset in ((near, -5), (far, -16)):
+        for scenario, mode, dx, dy in ((near, "mineral-line", -1, 5), (far, "distant", -4, -16)):
+            self.assertEqual(scenario.turret_cover, mode)
             self.assertTrue(scenario.use_main_base)
             self.assertTrue(scenario.p2_pre_cloaked)
             self.assertEqual(scenario.scoring_mode, "mineral-defense")
             self.assertEqual(scenario.p1_units, [
-                ("scv", 16, -3.2, 0), ("missile-turret", 1, -4, offset),
+                ("scv", 16, -3.2, 0), ("missile-turret", 1, dx, dy),
                 ("command-center", 1, 3, -24),
             ])
             self.assertEqual(scenario.p2_units, [("banshee", 2, -4, 9.5)])

@@ -44,6 +44,8 @@ OPTIONAL_FIXTURE = (
     "empty_opposition",
     "duel_seed",
     "p1_start_xy",
+    "turret_cover",
+    "turret_xy",
     "arena_cx",
     "arena_cy",
     "p2_bot",
@@ -154,6 +156,11 @@ def _verdict(report, row):
         or (win_type.endswith("_fail") and result != "loss")
     ):
         return "fault", "contradictory arena verdict"
+    if row.get("turret_cover") and (
+        row.get("turret_cover_valid") is not True or not row.get("turret_xy")
+    ):
+        # Keep the rest of the shard usable when no suitable site existed.
+        return "excluded", "observed turret coverage did not match the requested setup"
     details = f"{result} by {win_type.replace('_', ' ')} ({ending.replace('_', ' ')})"
     score, minimum = row.get("net_econ_score"), row.get("pass_net_econ_min")
     if isinstance(score, (int, float)) and isinstance(minimum, (int, float)):

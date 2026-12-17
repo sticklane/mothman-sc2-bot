@@ -187,6 +187,21 @@ class RetestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong target"):
             self.plan_retest()
 
+    def test_turret_drill_requires_observed_cover_and_same_tower_position(self):
+        good = dict(self.a, turret_cover="mineral-line", turret_cover_valid=True, turret_xy=[141, 29])
+        for changed in (dict(good, turret_xy=[142, 29]), dict(good, turret_cover_valid=False),
+                        dict(good, turret_cover_valid=None), dict(good, turret_cover="distant")):
+            with self.subTest(row=changed):
+                self.write_run(self.prior, [good, self.b], [changed, self.b])
+                self.assertEqual(set(self.plan_retest()["starts"]), {"b"})
+        misplaced = dict(good, turret_cover_valid=False)
+        self.write_run(self.prior, [misplaced], [misplaced])
+        row = summarize(self.prior / "candidate/arena.json", self.prior / "baseline/arena.json")[0]
+        self.assertEqual(row["result"], "excluded")
+        self.assertIsNone(row["delta"])
+        self.write_run(self.prior, [good], [good])
+        self.assertEqual(set(self.plan_retest()["starts"]), {"a"})
+
     def test_four_way_grade_and_control_noise(self):
         plan = self.plan_retest()
         win = dict(

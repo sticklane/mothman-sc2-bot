@@ -47,7 +47,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
 DEFAULT_MAPS_DIR = Path("/home/sjaconette/sc2-local-arena/maps")
@@ -1232,6 +1232,7 @@ class SkirmishSpec:
     non_combat_objective: str = ""       # required when scoring_mode == "non-combat"
     non_combat_params: dict[str, Any] = field(default_factory=dict)  # rubric thresholds / wave timings / goal offsets
     allow_macro: bool = False            # True ONLY for explicit building/walling/lifecycle scenarios (omits --no-macro)
+    turret_cover: str = ""               # opt in to checking Banshee positions at spawn
 
 
 @dataclass
@@ -1291,6 +1292,45 @@ def build_site_from_mineral_positions(
         px=-uy,
         py=ux,
     )
+
+
+# SC2 weapon range plus both collision radii. A patch counts if a
+# Banshee directly over it would be in range of the Missile Turret.
+TURRET_BANSHEE_REACH = 7.0 + 1.0 + 0.75
+
+
+def turret_covers(
+    mode: str, tower: tuple[float, float], aircraft: list[tuple[float, float]],
+    patches: list[tuple[float, float]],
+) -> bool:
+    if not aircraft or not patches:
+        return False
+    covered = sum(math.dist(tower, xy) <= TURRET_BANSHEE_REACH for xy in patches)
+    hits = sum(math.dist(tower, xy) <= TURRET_BANSHEE_REACH for xy in aircraft)
+    if mode == "mineral-line":
+        return hits == len(aircraft) and 2 * covered >= len(patches)
+    return mode == "distant" and hits == 0 and covered == 0
+
+
+def observed_turret_cover(
+    scen: SkirmishSpec, ours: list[Any], theirs: list[Any], patches: list[tuple[float, float]],
+) -> dict[str, Any]:
+    if not scen.turret_cover:
+        return {}
+    towers = [(u.pos.x, u.pos.y) for u in ours if u.unit_type == UNIT_IDS["missile-turret"]]
+    air = [(u.pos.x, u.pos.y) for u in theirs if u.unit_type == UNIT_IDS["banshee"]]
+    tower = towers[0] if len(towers) == 1 else None
+    return {
+        "turret_xy": tower,
+        "banshee_xy": sorted(air),
+        "mineral_patches": len(patches),
+        "covered_patches": sum(math.dist(tower, m) <= TURRET_BANSHEE_REACH for m in patches) if tower else 0,
+        "banshee_distances": sorted(round(math.dist(tower, a), 2) for a in air) if tower else [],
+        "turret_cover_valid": (
+            tower is not None and len(air) == scen.p2_units[0][1]
+            and turret_covers(scen.turret_cover, tower, air, patches)
+        ),
+    }
 
 
 def compute_per_patch_worker_positions(
@@ -1726,6 +1766,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_upgrades=p2_upgs,
             p1_pre_burrowed=p1_pre_b,
             p2_pre_burrowed=p2_pre_b,
+            turret_cover=str(sc.get("turret_cover", "")),
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
             pre_sieged=pre_s,
@@ -1782,6 +1823,13 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: p1_minerals={s.p1_minerals} out of [0, 2000]")
         if s.p1_vespene < 0 or s.p1_vespene > 5000:
             errs.append(f"{s.id}: p1_vespene={s.p1_vespene} out of [0, 5000]")
+        if s.turret_cover and (
+            s.turret_cover not in ("mineral-line", "distant")
+            or s.scoring_mode != "mineral-defense"
+            or sum(n for name, n, _, _ in s.p1_units if name == "missile-turret") != 1
+            or len(s.p2_units) != 1 or s.p2_units[0][0] != "banshee"
+        ):
+            errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
         if s.p1_starter_buildings and not s.use_main_base:
             errs.append(f"{s.id}: p1_starter_buildings requires use_main_base=true")
         for sb_idx, sb in enumerate(s.p1_starter_buildings):
@@ -2179,6 +2227,10 @@ def format_stream_jsonl_record(
         "shard_count": int(shard_count),
         "finished_at": str(rec.get("finished_at") or datetime.now(timezone.utc).isoformat()),
     }
+    if rec.get("turret_cover"):
+        for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
+                    "mineral_patches", "covered_patches", "turret_cover_valid"):
+            payload[key] = rec.get(key)
     if "spell_verified" in rec:
         payload["spell_verified"] = rec["spell_verified"]
     if rec.get("spell_patch_gated"):
@@ -3395,6 +3447,7 @@ class MapTerrainAnalyzer:
         avoid: list[tuple[float, float, float]] | None = None,
         max_rad: int = 12,
         creep_img: Any = None,
+        accepts: Callable[[float, float], bool] | None = None,
     ) -> tuple[float, float]:
         """Find closest buildable grid center for an NxN structure (5x5 uses .5 center, 2x2 uses integer center)."""
         half_off = 0.5 if (footprint_size % 2 == 1) else 0.0
@@ -3418,6 +3471,8 @@ class MapTerrainAnalyzer:
 
         def ok(cx_i: int, cy_i: int, check_creep: bool) -> bool:
             cx_f, cy_f = cx_i + half_off, cy_i + half_off
+            if accepts is not None and not accepts(cx_f, cy_f):
+                return False
             if any(math.hypot(cx_f - ax, cy_f - ay) < ar for ax, ay, ar in avoid_list):
                 return False
             for ox in range(lo, hi):
@@ -3446,6 +3501,10 @@ class MapTerrainAnalyzer:
                                 best = (d2, cx_f, cy_f)
                 if best is not None:
                     return best[1], best[2]
+        if accepts is not None:
+            # Preserve a legal spawn if the requested geometry is impossible.
+            # The observed check will exclude this run if it misses the target.
+            return self.snap_buildable_footprint(x, y, footprint_size, avoid, max_rad, creep_img)
         return float(ix) + half_off, float(iy) + half_off
 
     def site_offset_world(self, site: ArenaSite, dx: float, dy: float) -> tuple[float, float]:
@@ -5771,6 +5830,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_start_cnt": dstate["p1_start_cnt"],
                             "p2_start_cnt": dstate["p2_start_cnt"],
                             "p1_start_types": dstate["p1_start_types"],
+                            **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
+                               if scen.turret_cover else {}),
                             "p2_start_types": dstate["p2_start_types"],
                             "p1_alive_cnt": dstate["p1_alive_cnt"],
                             "p2_alive_cnt": dstate["p2_alive_cnt"],
@@ -6985,9 +7046,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 if use_p1_home_struct:
                                                     placed_structs.append((st_site_ov.cx, st_site_ov.cy, 3.8))
                                                 sx0, sy0 = an.resolve_spawn_point(scen, uname, st_dx, dy, site_override=st_site_ov) if an is not None else (site.cx + st_dx, site.cy + dy)
+                                                accepts = None
+                                                if an is not None and owner == 1 and scen.turret_cover and uname == "missile-turret":
+                                                    fly, _, ax, ay = scen.p2_units[0]
+                                                    approach = an.resolve_spawn_point(scen, fly, ax, ay, site_override=site_ov)
+                                                    patches = dstate["p1_main_mineral_positions"]
+
+                                                    def accepts(x, y):
+                                                        return turret_covers(scen.turret_cover, (x, y), [approach], patches)
+
                                                 for _k in range(cnt):
                                                     sx, sy = (
-                                                        an.snap_buildable_footprint(sx0, sy0, fp, avoid=placed_structs)
+                                                        an.snap_buildable_footprint(sx0, sy0, fp, avoid=placed_structs, accepts=accepts)
                                                         if an is not None else (sx0, sy0)
                                                     )
                                                     placed_structs.append((sx, sy, 3.8 if fp >= 5 else 2.4))
@@ -7055,6 +7125,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_ability_counts"] = {}
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
+                                        dstate["cover_observation"] = {}
                                         dstate["p2_start_cnt"] = 0
                                         dstate["p1_start_val"] = 0.0
                                         dstate["p2_start_val"] = 0.0
@@ -7188,6 +7259,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["p1_start_cnt"] = p1_tot_c
                                             dstate["p2_start_cnt"] = p2_tot_c
                                             dstate["p1_start_types"] = units_type_counts(p1u)
+                                            dstate["cover_observation"] = observed_turret_cover(
+                                                scen, p1u, p2u, dstate["p1_main_mineral_positions"]
+                                            )
                                             dstate["p2_start_types"] = units_type_counts(p2u)
                                             dstate["p1_start_val"] = units_total_value(p1u)
                                             dstate["p2_start_val"] = units_total_value(p2u)
