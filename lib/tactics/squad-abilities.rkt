@@ -3470,6 +3470,10 @@
   (define base-onscreen-units
     (for/fold ([acc '()]) ([t (in-list combined-tags)])
       (define u (fp-ally-unit-by-tag fp t))
+      ;; Channel protection excludes active casters from the trial planner.
+      ;; Save the observation before filtering, even when no action is issued.
+      (when (and u (eq? (uh-sym u) 'battlecruiser))
+        (observe-bc-yamato! (squad-ability-state-claims st) u frame))
       (cond
         [(or (not u)
              (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t))

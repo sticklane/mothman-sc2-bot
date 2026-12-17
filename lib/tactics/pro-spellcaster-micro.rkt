@@ -411,6 +411,7 @@
  lock-ghost-snipe-channel!
  snipe-channel-locked?
  bc-yamato-channel-locked?
+ observe-bc-yamato!
  spellcaster-channel-protected?
  oracle-pulsar-beam-active?
  lurker-seismic-spines-researched?
@@ -1633,6 +1634,23 @@
            (<= obs-cd 0)
            (>= current-frame f0)
            (< (- current-frame f0) 52))))
+
+;; A request alone reserves the channel briefly. Only an observed cast
+;; or cooldown should commit the full cooldown on the live claims.
+(: observe-bc-yamato! (-> spell-claims Any Integer Void))
+(define (observe-bc-yamato! claims u current-frame)
+  (define cd (safe-int (dyn-hash-ref u 'yamato-cooldown 0) 0))
+  (define primary (safe-int (dyn-hash-ref u 'order-ability-id 0) 0))
+  (when (or (> cd 0) (= primary 401)
+            (and (= primary 0) (dyn-u-has-order-ability? u 401)))
+    (define tag (uh-tag u))
+    (define issued (spell-claims-bc-yamato-issue-frame claims))
+    (define ready (spell-claims-bc-yamato-ready-frame claims))
+    (define prior (hash-ref ready tag (lambda () -1)))
+    (define start (hash-ref issued tag (lambda () #f)))
+    (when (or start (<= prior current-frame))
+      (hash-set! ready tag (max prior (+ (or start current-frame) BC-YAMATO-COOLDOWN-FRAMES))))
+    (when (> cd 0) (hash-remove! issued tag))))
 
 ;; Returns `(values active? dwell-frames)` for an Oracle's Pulsar Beam mutex tracker.
 (: oracle-pulsar-beam-active? (-> spell-claims Any Integer (Values Boolean Integer)))
@@ -5559,14 +5577,8 @@
              [(battlecruiser)
               (define yam-issue-ht (spell-claims-bc-yamato-issue-frame claims))
               (define yam-ready-ht (spell-claims-bc-yamato-ready-frame claims))
-              (define yam-channelling? (dyn-u-has-order-ability? u 401))
+              (observe-bc-yamato! claims u current-frame)
               (define yam-obs-cd (safe-int (dyn-hash-ref u 'yamato-cooldown 0) 0))
-              (when (or yam-channelling? (> yam-obs-cd 0))
-                (define f0 (hash-ref yam-issue-ht tag (lambda () current-frame)))
-                (hash-set! yam-ready-ht tag (max (hash-ref yam-ready-ht tag (lambda () -1))
-                                                 (+ f0 BC-YAMATO-COOLDOWN-FRAMES)))
-                (when (> yam-obs-cd 0)
-                  (hash-remove! yam-issue-ht tag)))
               (cond
                 [(spellcaster-channel-protected? u) #f]
                 [else

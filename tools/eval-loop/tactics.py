@@ -85,6 +85,11 @@ METRICS = (
     "pass_workers_killed_min",
     "non_combat_score",
     "p1_blinks",
+    "expected_ability_attempted",
+    "expected_ability_accepted",
+    "p1_ability_accepted",
+    "p1_ability_rejected",
+    "p1_ability_unconfirmed",
     "spell_verified",
     "spell_patch_gated",
 )

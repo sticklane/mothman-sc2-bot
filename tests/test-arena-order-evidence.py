@@ -22,6 +22,17 @@ def order(ability, *tags):
 
 
 class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
+    def test_escape_drill_requires_jump_even_after_two_yamatos(self):
+        catalog = Path(arena.__file__).with_name("arena-scenarios.json")
+        [escape] = [row for row in json.loads(catalog.read_text())["scenarios"]
+                    if row["id"] == "sc2-yam-y07-tvp-bc-lowhp-escape-jump-vs-blink-stalkers"]
+        ids = escape["expected_abilities"]
+        minimum = escape.get("min_expected_casts", 1)
+        verify = arena.evaluate_spell_verification
+        self.assertEqual(verify(ids, minimum, {"401": 2}), (False, False))
+        self.assertEqual(verify(ids, minimum, {"401": 2}, unconfirmed={"2358": 1}), (None, False))
+        self.assertEqual(verify(ids, minimum, {"2358": 1}), (True, False))
+
     def setUp(self):
         self.state = dict(ability_accepted={}, ability_rejected={}, ability_reject_codes={})
         caster = NS(tag=31, alliance=1, unit_type=56, pos=NS(x=1, y=1), energy=75)

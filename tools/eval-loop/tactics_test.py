@@ -99,6 +99,17 @@ class TacticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paired_starts(base, manifest)
 
+    def test_keep_ability_evidence_when_both_sides_lose(self):
+        base = scenario(expected_ability_attempted={"2358": 1}, expected_ability_accepted={"2358": 1},
+                        p1_ability_accepted={"2358": 1, "401": 2}, spell_verified=True)
+        current = scenario(expected_ability_attempted={"2358": 0}, expected_ability_accepted={"2358": 0},
+                           p1_ability_accepted={"401": 2}, p1_ability_rejected={"401": 8}, spell_verified=False)
+        [pair] = self.pair(report(current), report(base))
+        self.assertEqual(pair["delta"], 0)
+        self.assertEqual(pair["baseline_metrics"]["expected_ability_accepted"], {"2358": 1})
+        self.assertEqual(pair["metrics"]["expected_ability_attempted"], {"2358": 0})
+        self.assertEqual(pair["metrics"]["p1_ability_rejected"], {"401": 8})
+
     def test_blink_orders_keep_requested_and_observed_motion_separate(self):
         base = [{"tag": 5, "requested_gain": 4, "observed_gain": 1}]
         current = [{"tag": 7, "requested_gain": -5, "observed_gain": -4}]

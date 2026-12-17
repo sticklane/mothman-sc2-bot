@@ -8445,7 +8445,6 @@
       ],
       "max_loops": 960,
       "expected_abilities": [
-        401,
         2358
       ]
     },
