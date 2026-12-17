@@ -1,6 +1,7 @@
 #lang racket/base
 
 (require rackunit racket/list racket/match racket/math "../lib/bot-runtime.rkt"
+         (only-in "../lib/sc2-placement.rkt" cacheable-simcity-site?)
          "../lib/perception/frame-perception.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -23,7 +24,7 @@
     (hash 'id (+ start i) 'x (+ x (* dir (+ 4.6 offset)))
           'y (+ 27.9 offset) 'mineral-contents 1500)))
 
-(define (run spec where [threat 'banshee])
+(define (run spec where [threat 'banshee] #:position [position #f])
   (match-define (list race worker th tech detector cost) spec)
   (define rt (make-live-bot-runtime #:race race))
   (define units
@@ -46,7 +47,10 @@
        [else '()])
      (if (eq? where 'no-tech) '() (list (unit 207 tech 36.0 38.0)))))
   (define raider
-    (hash-set* (unit 901 threat (case where [(remote) 120.0] [(main natural-building) 34.0] [else 54.0]) 32.5)
+    (hash-set* (unit 901 threat
+                     (if position (car position)
+                         (case where [(remote) 120.0] [(main natural-building) 34.0] [else 54.0]))
+                     (if position (cdr position) 32.5))
                'flying? (eq? threat 'banshee) 'hallucination? (eq? where 'illusion)
                'display-type (if (eq? where 'snapshot) 2 1)
                'cloak (if (eq? threat 'marine) 3 2)))
@@ -73,6 +77,25 @@
                                           (step-live-bot-runtime! rt (hash-set obs 'frame frame))) 'actions))]
                #:when (and (memq (car act) '(build build-structure)) (eq? (cadr act) detector)))
     act))
+
+(test-case "Only reuse a layout when it is independent of live fire"
+  (for ([tower '(photon-cannon spore-crawler missile-turret)])
+    (check-false (cacheable-simcity-site? tower 'mineral-line))
+    (check-true (cacheable-simcity-site? tower 'auto)))
+  (check-false (cacheable-simcity-site? 'shield-battery 'main)))
+
+(test-case "A main detector covers the mineral line from a safe powered site"
+  ;; An uncovered choke competes with the main mineral line. A Banshee
+  ;; can also cover the first rear site, so check both attack directions.
+  (for ([position '((34.0 . 32.5) (22.0 . 27.5))])
+    (define built (run '(Protoss probe nexus forge photon-cannon 150) 'main #:position position))
+    (check-not-false built)
+    (define x (caddr built))
+    (define y (cadddr built))
+    (define (distance px py) (sqrt (+ (sqr (- x px)) (sqr (- y py)))))
+    (check-true (<= (distance 31.0 25.0) 6.5))
+    (check-true (<= (distance 27.9 27.9) 7.0))
+    (check-true (> (distance (car position) (cdr position)) 8.0))))
 
 (for ([spec '((Terran scv orbital-command engineering-bay missile-turret 100)
               (Protoss probe nexus forge photon-cannon 150)

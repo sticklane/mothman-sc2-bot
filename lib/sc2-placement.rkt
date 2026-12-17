@@ -91,7 +91,7 @@
  score-pro-deep-protoss-pylon-potential
  PROTOSS-SIMCITY-RAMP-CACHE
  PROTOSS-MATCHUP-WALL-CACHE
- gridless-simcity-placement?
+ gridless-simcity-placement? cacheable-simcity-site?
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
@@ -8944,7 +8944,7 @@
 (define (solve-outer-th-defense-or-power canon r-norm target-th ex-f ey-f
                                          ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                          min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids
-                                         [placement-dir 'auto])
+                                         [placement-dir 'auto] #:perception [fp #f])
   (define tx0 (exact->inexact (hash-ref target-th 'x SC2-DEFAULT-THIRD-X)))
   (define ty0 (exact->inexact (hash-ref target-th 'y SC2-DEFAULT-THIRD-Y)))
   (define edx (- ex-f tx0))
@@ -9212,12 +9212,23 @@
                                                  #:creep-ref cref
                                                  #:phys-grid local-phys-grid
                                                  #:addon-grid local-addon-grid
-                                                 #:res-grid local-res-grid)))
+                                                 #:res-grid local-res-grid)
+                            ;; Try the next legal foundation when a raider can
+                            ;; already fire on this one. The builder selector
+                            ;; still checks the actual route before claiming.
+                            (or (not (eq? placement-dir 'mineral-line))
+                                (not fp)
+                                (not (structure-site-under-fire? fp sx sy canon)))))
       (cons sx sy)))
   (or (and (eq? canon 'pylon) (pick-from ordered-cands th-h grids-ok? #t 2.0)) ; physics: >=2.0t harvest-corridor clearance
       (and outer-anti-drop-pocket? (pick-from ordered-cands th-h grids-ok? #f 2.0)) ; physics: >=2.0t zero worker harvest path blockage
       (pick-from ordered-cands th-h grids-ok? #f)
       (pick-from ordered-cands #f grids-ok? #f)))
+
+;; These sites depend on live weapon coverage, which can change while
+;; the terrain, buildings and reservations in the cache key stay fixed.
+(define (cacheable-simcity-site? canon direction)
+  (not (or (eq? canon 'shield-battery) (eq? direction 'mineral-line))))
 
 ;; Power and mineral line geometry remain available without map grids.
 (define (gridless-simcity-placement? canon direction mineral-patches)
@@ -9356,7 +9367,11 @@
                              16.0)) ; physics: <=16.0t outer TownHall match radius
                        ths)])
            (and near-th
-                (or (not allow-choke-wall?)
+                ;; The local solver ranks sites by mineral coverage. An explicit
+                ;; detector request needs that ranking even at the main, where
+                ;; the general solver can otherwise prefer an uncovered choke.
+                (or (eq? placement-dir 'mineral-line)
+                    (not allow-choke-wall?)
                     (let ([bgd (and our-bfs (sc2-ground-bfs-dist-at our-bfs in-bx-f in-by-f 5))]) ; physics: 5-tile footprint BFS lookup
                       (if bgd
                           (> bgd 22.0) ; physics: >22.0t ground-BFS beyond Main base
@@ -9381,7 +9396,7 @@
           canon r-norm target-outer-th ex-f ey-f
           ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
           min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids
-          placement-dir)))
+          placement-dir #:perception fp)))
   (define-values (rx0 ry0)
     (cond
       [outer-picked

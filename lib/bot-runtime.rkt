@@ -8274,7 +8274,8 @@
                  local-reserved-pts))
          ;; Enemy weapon coverage can change with the same building layout.
          (define cached-sxy
-           (and (not (eq? canon-b0 'shield-battery)) (hash-ref simcity-memo-ht memo-key #f)))
+           (and (placement:cacheable-simcity-site? canon-b0 placement-dir)
+                (hash-ref simcity-memo-ht memo-key #f)))
          (define-values (sx sy)
            (if cached-sxy
                (values (car cached-sxy) (cdr cached-sxy))
