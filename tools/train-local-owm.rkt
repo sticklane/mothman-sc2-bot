@@ -4,6 +4,7 @@
          "train-owm-state-net.rkt"
          "../lib/neural/owm-training-frame.rkt"
          (only-in "../lib/neural/owm-state-net.rkt" owm-state-prediction-upgrades
+                  owm-state-prediction-army-val-p50 owm-state-prediction-army-val-p80
                   OWM-MAX-PRED-UPGRADES)
          "../lib/neural/owm-state-weights.rkt")
 (define (read-scouting in)
@@ -45,7 +46,55 @@
 (define initial
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
-(define heads '(6)) ; upgrade count only
+(define upgrade-heads '(6))
+(define army-heads '(3 4 5)) ; weighted median, upper spread and unweighted ratio
+
+(define (visibility s)
+  (cond [(positive? (owm-replay-sample-vis-army-w s)) 'visible]
+        [(positive? (owm-replay-sample-retained-army-w s)) 'lost_contact]
+        [else 'no_army_seen]))
+
+;; Long games log more frames. Pair estimates on the same frames and give
+;; each game one vote within the reported subset, including ties.
+;; At the upper quantile a missed threat costs four times as much as
+;; overestimating it by the same amount. Coverage alone rewards inflation.
+(define (upper-loss estimate truth)
+  (if (< estimate truth) (* 0.8 (- truth estimate)) (* 0.2 (- estimate truth))))
+
+(define (paired-army-errors rows prior candidate [upper? #f])
+  (define (mean xs) (/ (apply + xs) (length xs)))
+  (define (game-error game predictor)
+    (mean (for/list ([row (in-list game)])
+            (define truth (owm-replay-sample-true-army-w row))
+            (if upper? (upper-loss (predictor row) truth) (abs (- (predictor row) truth))))))
+  (define games (group-by owm-replay-sample-game-id rows))
+  (define before (for/list ([game games]) (game-error game prior)))
+  (define after (for/list ([game games]) (game-error game candidate)))
+  (define changes (map - after before))
+  (hasheq 'games (length games) 'frames (length rows)
+          'visible_above_tracker
+          (for/sum ([row (in-list rows)])
+            (if (> (owm-replay-sample-vis-army-w row) (owm-replay-sample-true-army-w row)) 1 0))
+          (if upper? 'prior_pinball_loss 'prior_mae) (mean before)
+          (if upper? 'candidate_pinball_loss 'candidate_mae) (mean after)
+          'improved (count negative? changes) 'worse (count positive? changes)
+          'unchanged (count zero? changes)))
+
+;; Validate metadata across both splits before excluding reserved files.
+(define (split-records records development?)
+  (define seen (mutable-set))
+  (define groups (make-hash))
+  (for/list ([record records]
+             #:do [(define key (hash-ref record 'sha))
+                   (define opponent (string-foldcase (string-trim (hash-ref record 'opponent))))
+                   (define held? (hash-ref record 'held_out))
+                   (unless (and (boolean? held?) (non-empty-string? opponent)
+                                (equal? (hash-ref! groups opponent (lambda () held?)) held?)
+                                (not (set-member? seen key)))
+                     (error 'split-records "Replay overlap or mixed opponent split: ~a" key))
+                   (set-add! seen key)]
+             #:unless (and development? held?))
+    (hash-set record 'opponent opponent)))
 
 ;; Compare the evidence available to the bot with replay labels only after
 ;; prediction. A zero count before any research and a missed upgrade call
@@ -74,11 +123,19 @@
 
 (module+ main
   (require racket/cmdline)
+  (define army? #f)
+  (define spread-only? #f)
   (define recorded-only? #f)
   (define v2-only? #f)
   (define-values (manifest destination)
     (command-line
      #:once-each
+     [("--army-cross-validation") "Score army estimates on training opponents only, using v2 observations"
+                                   (set! army? #t)
+                                   (set! recorded-only? #t)
+                                   (set! v2-only? #t)]
+     [("--spread-only") "With --army-cross-validation, freeze the median and tune only upper spread"
+                       (set! spread-only? #t)]
      [("--recorded-only") "Train and score only on inputs recorded by the running bot"
                           (set! recorded-only? #t)]
      [("--recorded-v2-only") "Exclude old upgrade counts and reconstructed observations"
@@ -86,9 +143,11 @@
                              (set! v2-only? #t)]
      #:args (manifest destination)
      (values manifest destination)))
-  (define records (call-with-input-file manifest read-json))
-  (define seen (mutable-set))
-  (define groups (make-hash))
+  (when (and spread-only? (not army?))
+    (error 'train-local-owm "--spread-only requires --army-cross-validation"))
+  (define heads (cond [spread-only? '(4)] [army? army-heads] [else upgrade-heads]))
+  (define all-records (call-with-input-file manifest read-json))
+  (define records (split-records all-records army?))
   (define games (make-hash))
   (define sources (make-hash))
   (define bots (make-hash))
@@ -98,12 +157,8 @@
     (define key (hash-ref r 'sha))
     (define opponent (hash-ref r 'opponent))
     (define held? (hash-ref r 'held_out))
-    (unless (and (boolean? held?)
-                 (equal? (hash-ref! groups opponent (lambda () held?)) held?)
-                 (not (set-member? seen key))
-                 (equal? (bytes->hex-string (call-with-input-file path sha256-bytes)) key))
-      (error 'train-local-owm "Replay overlap, changed file or mixed opponent split: ~a" key))
-    (set-add! seen key)
+    (unless (equal? (bytes->hex-string (call-with-input-file path sha256-bytes)) key)
+      (error 'train-local-owm "Changed replay: ~a" key))
     (define bot (hash-ref r 'bot))
     (define id (string-append "local:" key))
     (define-values (frames source) (load-observations path bot (hash-ref r 'log_sha)))
@@ -115,16 +170,18 @@
       (hash-set! opponents id opponent)
       (hash-set! sources id (symbol->string source))
       (hash-update! games held? (lambda (v) (cons samples v)) '())))
-  (unless (and (hash-has-key? games #t) (hash-has-key? games #f))
+  (unless (and (or army? (hash-has-key? games #t)) (hash-has-key? games #f))
     (error 'train-local-owm "Need separate training and validation opponents"))
   (define train (append* (hash-ref games #f)))
-  (define validation (append* (hash-ref games #t)))
-  (printf "Training on ~a windows. Holding out ~a.\n" (length train) (length validation))
+  (define validation (append* (hash-ref games #t '())))
+  (if army?
+      (printf "Cross-validating army estimates on ~a training windows.\n" (length train))
+      (printf "Training on ~a windows. Holding out ~a.\n" (length train) (length validation)))
   (flush-output)
   (define (fit rows)
     (train-owm-state-weights rows #:epochs 4 #:lr 0.00015 #:l2 0.00060
                              #:init-weights initial #:output-heads heads))
-  (define next (fit train))
+  (define next (and (not army?) (fit train)))
   (define (predict weights)
     (lambda (s) (evaluate-sample-with-weights s weights)))
   (define (compare rows [candidate (predict next)])
@@ -157,6 +214,8 @@
                                 'prior (errors rows (predict initial))
                                 'candidate (errors rows candidate)))))))
   (define folds (group-by opponent-of train))
+  (when (and army? (null? (cdr folds)))
+    (error 'train-local-owm "Need two training opponents with recorded v2 observations"))
   (define cross-validation
     (and (pair? (cdr folds))
          (let ()
@@ -166,40 +225,63 @@
                (define subset (filter (lambda (s) (not (eq? (opponent-of s) target))) train))
                (values target (predict (fit subset)))))
            (define (held-pred s) ((hash-ref predictors (opponent-of s)) s))
-           (hasheq 'overall (compare train held-pred)
-                   'by_input_source (breakdown (group-label sources) train held-pred)
-                   'by_upgrade_evidence (upgrade-report train held-pred)
-                   'by_matchup (breakdown matchup train held-pred)
-                   'by_opponent (breakdown opponent-of train held-pred)))))
+           (define (army-report rows)
+             (define (score field upper?)
+               (paired-army-errors rows (compose field (predict initial))
+                                   (compose field held-pred) upper?))
+             (hasheq 'median (score owm-state-prediction-army-val-p50 #f)
+                     'upper (score owm-state-prediction-army-val-p80 #t)))
+           (define (by key rows report)
+             (for/hasheq ([group (in-list (group-by key rows))])
+               (values (key (car group)) (report group))))
+           (if army?
+               (hasheq 'overall (compare train held-pred)
+                       'by_visibility (breakdown visibility train held-pred)
+                       'by_matchup (breakdown matchup train held-pred)
+                       'paired (army-report train)
+                       'paired_by_visibility (by visibility train army-report)
+                       'by_opponent (by opponent-of train army-report)
+                       'paired_by_matchup (by matchup train
+                                              (lambda (rows) (by visibility rows army-report))))
+               (hasheq 'overall (compare train held-pred)
+                       'by_input_source (breakdown (group-label sources) train held-pred)
+                       'by_upgrade_evidence (upgrade-report train held-pred)
+                       'by_matchup (breakdown matchup train held-pred)
+                       'by_opponent (breakdown opponent-of train held-pred))))))
   (define metrics
-    (hasheq 'train_games (length (hash-ref games #f))
-            'held_out_games (length (hash-ref games #t))
-            'held_out_opponents (sort (remove-duplicates (map (compose symbol->string opponent-of)
-                                                              validation)) string<?)
-            'recorded_only recorded-only?
-            'recorded_v2_only v2-only?
-            'excluded_games (- (length records) (hash-count sources))
-            'validation (compare validation)
-            'leave_one_training_opponent_out cross-validation
-            'upgrade_labels "tracker-research-v2"
-            'tuned_outputs '("upgrades")
-            'perspective "local bot at logged observation frames"
-            'by_input_source (breakdown (group-label sources))
-            'by_upgrade_evidence (upgrade-report validation (predict next))
-            'by_enemy (breakdown owm-replay-sample-enemy-race)
-            'by_matchup (breakdown matchup)
-            'by_bot (breakdown (group-label bots))
-            'by_opponent (breakdown opponent-of)
-            'by_visibility
-            (breakdown (lambda (s)
-                         (cond [(positive? (owm-replay-sample-vis-army-w s)) 'visible]
-                               [(positive? (owm-replay-sample-retained-army-w s)) 'lost_contact]
-                               [else 'no_army_seen])))))
+    (if army?
+        (hasheq 'scope "development only" 'recorded_v2_only #t
+                'tuned_outputs (if spread-only? '("army_p80_spread")
+                                   '("army_p50" "army_p80_spread" "army_unweighted_ratio"))
+                'train_games (length (hash-ref games #f))
+                'excluded_training_games (- (length records) (hash-count sources))
+                'reserved_records_skipped (- (length all-records) (length records))
+                'leave_one_training_opponent_out cross-validation)
+        (hasheq 'train_games (length (hash-ref games #f))
+                'held_out_games (length (hash-ref games #t))
+                'held_out_opponents (sort (remove-duplicates (map (compose symbol->string opponent-of)
+                                                                  validation)) string<?)
+                'recorded_only recorded-only?
+                'recorded_v2_only v2-only?
+                'excluded_games (- (length records) (hash-count sources))
+                'validation (compare validation)
+                'leave_one_training_opponent_out cross-validation
+                'upgrade_labels "tracker-research-v2"
+                'tuned_outputs '("upgrades")
+                'perspective "local bot at logged observation frames"
+                'by_input_source (breakdown (group-label sources))
+                'by_upgrade_evidence (upgrade-report validation (predict next))
+                'by_enemy (breakdown owm-replay-sample-enemy-race)
+                'by_matchup (breakdown matchup)
+                'by_bot (breakdown (group-label bots))
+                'by_opponent (breakdown opponent-of)
+                'by_visibility (breakdown visibility))))
   (make-directory* destination)
   (call-with-output-file (build-path destination "metrics.json")
     (lambda (p) (write-json metrics p)))
-  (write-owm-state-weights-file! (build-path destination "candidate.rkt") next
-                                 "Local opponent holdout experiment. Evaluate before promotion."))
+  (when next
+    (write-owm-state-weights-file! (build-path destination "candidate.rkt") next
+                                 "Local opponent holdout experiment. Evaluate before promotion.")))
 
 (module+ test
   (require rackunit racket/runtime-path racket/flonum)
@@ -273,14 +355,37 @@
                                 owm-replay-sample-seen-upgs)
                 (hasheq 'frame_mae 2 'game_mae 5/2))
 
-  (define tuned (train-owm-state-weights generic #:epochs 1 #:init-weights initial #:output-heads heads))
-  (for ([field (list owm-net-weights-w1 owm-net-weights-w2 owm-net-weights-b1 owm-net-weights-b2)])
-    (check-equal? (field tuned) (field initial)))
-  (for ([field (list owm-net-weights-w-skip owm-net-weights-b-out owm-net-weights-w3)])
-    (define width (quotient (flvector-length (field initial)) OWM-STATE-OUT-DIM))
-    (define changed
-      (for/set ([v (in-flvector (field tuned))] [old (in-flvector (field initial))]
-                [i (in-naturals)] #:unless (= old v))
-        (quotient i width)))
-    (check-equal? changed (list->set heads)))
-  (check-exn #rx"Output-only" (lambda () (train-owm-state-weights generic #:output-heads heads))))
+  (define dev (hasheq 'opponent "example" 'held_out #f 'sha "a"))
+  (define reserved (hasheq 'opponent "reserved" 'held_out #t 'sha "b"))
+  (check-equal? (split-records (list dev reserved) #t) (list dev))
+  (check-equal? (split-records (list dev reserved) #f) (list dev reserved))
+  (for ([bad (list (hash-set reserved 'sha "a") (hash-set reserved 'opponent " Example ")
+                   (hash-set reserved 'held_out 'unknown))])
+    (check-exn #rx"overlap" (lambda () (split-records (list dev bad) #t))))
+  (define (army-row id value seen retained)
+    (struct-copy owm-replay-sample recorded
+                 [game-id id] [true-army-w value] [vis-army-w seen] [retained-army-w retained]))
+  (define contacts (list (army-row "a" 1 0 0) (army-row "a" 3 0 1)
+                         (army-row "b" 8 9 1) (army-row "c" 3 3 0)))
+  (check-equal? (map visibility contacts) '(no_army_seen lost_contact visible visible))
+  (check-equal? (paired-army-errors contacts (lambda (_) 0) (lambda (_) 6))
+                (hasheq 'games 3 'frames 4 'prior_mae 13/3 'candidate_mae 3
+                        'visible_above_tracker 1 'improved 1 'worse 1 'unchanged 1))
+
+  (check-= (upper-loss 5 10) 4 1e-8)
+  (check-= (upper-loss 15 10) 1 1e-8)
+  (define upper (paired-army-errors contacts (lambda (_) 0) (lambda (_) 6) #t))
+  (check-= (hash-ref upper 'candidate_pinball_loss) 1.0 1e-8)
+  (check-equal? (hash-ref upper 'improved) 3)
+  (for ([heads (in-list (list upgrade-heads army-heads '(4)))])
+    (define tuned (train-owm-state-weights generic #:epochs 1 #:init-weights initial #:output-heads heads))
+    (for ([field (list owm-net-weights-w1 owm-net-weights-w2 owm-net-weights-b1 owm-net-weights-b2)])
+      (check-equal? (field tuned) (field initial)))
+    (for ([field (list owm-net-weights-w-skip owm-net-weights-b-out owm-net-weights-w3)])
+      (define width (quotient (flvector-length (field initial)) OWM-STATE-OUT-DIM))
+      (define changed
+        (for/set ([v (in-flvector (field tuned))] [old (in-flvector (field initial))]
+                  [i (in-naturals)] #:unless (= old v))
+          (quotient i width)))
+      (check-equal? changed (list->set heads))))
+  (check-exn #rx"Output-only" (lambda () (train-owm-state-weights generic #:output-heads upgrade-heads))))

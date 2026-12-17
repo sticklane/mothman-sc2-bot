@@ -35,3 +35,21 @@ Read `comparison.json` alongside both arm reports. Positive trade delta means at
 Each comparison keeps the assigned outcome even if SC2 rejected an order. The execution subset requires acceptance and every selected tag showing the matching active order within two observations before a replacement. A shot can resolve before an observation. Treat this subset as a diagnostic. Do not use it to discard bad outcomes.
 
 For later learning, only `inputs` contains the pre-order bot view. It records own units, visible enemies and zero-based selection indices into the sorted own roster. Unit fields follow `OpeningTrial.key` in `tools/opening_trial.py`. The other player's owner view is for matching and scoring only. Hold whole scenarios out together across seeds and revisions. Repeated games from the same start are not independent samples.
+
+## Does the bot misjudge an army after losing sight of it?
+
+Use the same arena and output directories as above. These two experiments train on the bot's recorded v2 inputs. The replay tracker supplies the outcomes. The loader checks the split and skips reserved records before opening their files. Each training opponent takes a turn as the test opponent. The experiments write only metrics and leave the deployed weights alone.
+
+```bash
+python3 tools/eval-loop/owm_dataset.py "$arena/eval-loop/runtime" > "$out/games.json"
+racket tools/train-local-owm.rkt --army-cross-validation "$out/games.json" "$out/army"
+racket tools/train-local-owm.rkt --army-cross-validation --spread-only "$out/games.json" "$out/spread"
+```
+
+The first run tunes the median, upper spread and unweighted army ratio. The second tunes only the spread. Check that all median predictions stay unchanged in the second run. Army value weights gas at 1.5 times minerals.
+
+Read `leave_one_training_opponent_out` in each `metrics.json`. Compare the current network with the retrained network on the same frames. In `paired_by_matchup`, each game has one vote within each visibility group it entered. A game can enter several groups. Visible means some army value is in sight. Lost contact means only remembered army value remains. The last group includes both first contact yet to come and expired memories.
+
+For the median estimate, compare mean absolute error. Lower is better. For the upper estimate, check both coverage near 80% and lower pinball loss. A shortfall of 100 costs 80 and an excess of 100 costs 20. Raising every estimate can improve coverage while increasing the loss. Review cases where visible army value exceeded the tracker total. Unit accounting or timing discrepancies can put the label below the model's minimum prediction.
+
+These scores measure the network before the bot blends in other evidence. Check fresh opponents and paired full games before using a change in play. An improvement in prediction alone cannot tell us which order to issue.
