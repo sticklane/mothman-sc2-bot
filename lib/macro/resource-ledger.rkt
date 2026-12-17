@@ -466,6 +466,11 @@
       (anti-air-morph-limits input (min live (ht-int slots 'corruptor)) (ht-int slots 'hydralisk)))
     (hash-set! slots 'corruptor air-limit)
     (when shared (limit-anti-air-morphs! slots shared)))
+  (for ([parent '(hydralisk corruptor)]
+        [cap '(lurker-morph-capacity brood-lord-morph-capacity)]
+        #:when (hash-has-key? slots cap))
+    (hash-set! slots parent (min (ht-int slots parent) (ht-int slots cap)))
+    (hash-remove! slots cap))
   slots)
 
 (define (make-resource-ledger input

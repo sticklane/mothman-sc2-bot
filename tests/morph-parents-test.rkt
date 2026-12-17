@@ -1,6 +1,8 @@
 #lang racket/base
 (require rackunit racket/set racket/list
          "../lib/macro/morph-parents.rkt"
+         "../lib/macro/resource-ledger.rkt"
+         "../lib/macro/macro-types.rkt"
          "../lib/perception/frame-perception.rkt")
 
 (define (unit id [sym 'zergling] [x 32.0] #:energy [e 0] #:hp [hp 100])
@@ -84,3 +86,41 @@
   (check-equal? (hash-ref counts 'lurker) 1)
   (for ([s (list claimed morphing)])
     (check-equal? (sort (set->list s) <) '(1 2))))
+
+(test-case "Keep an exposed Hydra fighting during a Lurker morph"
+  (define front (unit 1 'hydralisk 97.4))
+  (define rear (unit 2 'hydralisk 84.7))
+  (define (select group hostile)
+    (choose group #:target 'lurker #:bound (seteqv 1) #:count 2 #:enemy hostile))
+  (define wave (list (unit 3 'marine 110.6)))
+  (check-equal? (select (list front rear) wave) '(2))
+  (check-equal? (select (list front) wave) '())
+  (check-equal? (select (list front) (list (unit 4 'siege-tank-sieged 111.0))) '())
+  (check-equal? (select (list front) (list (unit 5 'corruptor 110.6))) '(1))
+  (check-equal? (select (list front rear) '()) '(1 2)))
+
+(test-case "Lurker funding follows the advancing front and excludes a pending parent once"
+  (define hydras (list (unit 1 'hydralisk 97.4) (unit 2 'hydralisk 84.7) (unit 3 'hydralisk 98.0)))
+  (define (capacity x)
+    (define fp (build-frame-perception 100 hydras '() (list (unit 4 'marine x)) '() #:race 'Zerg))
+    (define ordered (make-hasheq))
+    (for ([u (in-list hydras)]) (record-ordered-parent! ordered 'hydralisk u (lambda (_) '())))
+    (define counts (make-hasheq '((hydralisk . 3))))
+    (define slots (make-hasheq))
+    (define claimed (mutable-seteqv))
+    (define pending (make-hasheq '((lurker (3 . 120)))))
+    (reconcile-morph-parents! fp 100 counts slots claimed (mutable-seteqv) ordered pending
+                              (make-hasheq) (lambda (u) (hash-ref u 'type)))
+    (define bases (hasheq 'hive 1 'lurker-den 1))
+    (define ledger
+      (make-resource-ledger
+       (macro-step-input 100 'Zerg 'Terran 200 300 30 60 0 0 16 6
+                         bases bases counts #f '() '() slots #hasheq() #hasheq() #f fp #f #f #hasheq())))
+    (define available (ledger-open-slot-count ledger 'hydralisk))
+    (check-equal? available (length (choose hydras #:count 3 #:target 'lurker #:claimed claimed
+                                           #:enemy (list (unit 4 'marine x)))))
+    (check-equal? (hash-ref counts 'hydralisk) 2)
+    available)
+  (check-equal? (capacity 110.6) 1)
+  (check-equal? (capacity 98.0) 0)
+  (check-equal? (capacity 130.0) 2))

@@ -9,7 +9,7 @@
   (hash 'id id 'type sym 'x x 'y 32.0 'hp 200 'max-hp 200 'build-progress 1.0
         'orders (if order (list (hasheq 'ability-id order)) '())))
 
-(define (observe rt frame parents ships)
+(define (observe rt frame parents ships [nearby '()] [ship-x 110.0])
   (define result
     (step-live-bot-runtime!
      rt (hash 'frame frame 'race 'Zerg 'enemy-race 'Protoss
@@ -22,7 +22,7 @@
               'ally-units
               (append parents (list (actor 201 'egg 32.0 1353))
                       (for/list ([i (in-range 55)]) (actor (+ i 300) 'drone)))
-              'enemy-units (for/list ([i (in-range ships)]) (actor (+ 500 i) 'tempest 110.0))
+              'enemy-units (append nearby (for/list ([i (in-range ships)]) (actor (+ 500 i) 'tempest ship-x)))
               'enemy-buildings (for/list ([i (in-range 8)]) (actor (+ 600 i) 'photon-cannon 120.0)))))
   (define commands (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
   (define plan (hash-ref (hash-ref (hash-ref result 'telemetry) 'priority-summary) 'scheduled-ids))
@@ -73,3 +73,24 @@
   (protected rt 22004 (flock 1) 0)
   (define-values (retry _wire) (observe rt 22036 (flock 1) 0))
   (check-not-false (memq 'brood-lord retry)))
+
+(test-case "Fund a Brood Lord only when an available parent can survive the morph"
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define parents (flock 2))
+  (define-values (blocked first-sent)
+    (observe rt 22000 parents 0 (list (actor 800 'marine 38.0))))
+  (check-false (memq 'brood-lord blocked))
+  (check-equal? first-sent '())
+  (define-values (plan sent)
+    (observe rt 22004 parents 0 (list (actor 801 'siege-tank-sieged 38.0)
+                                     (actor 802 'medivac 38.0))))
+  (check-not-false (memq 'brood-lord plan))
+  (check-true (pair? sent)))
+
+(test-case "Exposed Corruptors still count toward the escort floor"
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define forward (for/list ([id (in-range 10 22)]) (actor id 'corruptor 39.0)))
+  (define-values (plan sent)
+    (observe rt 22000 (cons (actor 99 'corruptor) forward) 4 '() 50.0))
+  (check-not-false (memq 'brood-lord plan))
+  (check-equal? sent '(99)))

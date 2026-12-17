@@ -3,6 +3,9 @@
 (require racket/list
          racket/set
          (only-in "../sc2-common.rkt" safe-finite-real)
+         (only-in "../sc2-game-constants.rkt"
+                  SC2-TACTICAL-ARENA-CLUSTER-RADIUS SC2-TACTICAL-ARENA-ENGAGE-RADIUS
+                  sc2-unit-can-attack-ground?)
          "../perception/frame-perception.rkt"
          (only-in "tech-dag.rkt" tech-node-morph-parent))
 
@@ -10,14 +13,42 @@
          record-ordered-parent!
          reconcile-morph-parents!)
 
+(define (morph-exposed? fp parent x y)
+  ;; A Lurker egg is stationary for 18 seconds. Include ground attackers
+  ;; in the engagement even if they have not reached the squad cluster.
+  (define close SC2-TACTICAL-ARENA-CLUSTER-RADIUS)
+  (case parent
+    [(corruptor) (fp-enemy-aa-within? fp x y close)]
+    [else
+     (fp-grid-ormap-within
+      (frame-perception-enemy-all-grid fp) x y
+      (if (eq? parent 'hydralisk) SC2-TACTICAL-ARENA-ENGAGE-RADIUS close)
+      (lambda (e d2)
+        (cond
+          [(fp-entry-bldg? e)
+           (and (<= d2 (* close close))
+                (memq (fp-entry-sym e)
+                      '(photon-cannon missile-turret spore-crawler spine-crawler bunker planetary-fortress)))]
+          [else
+           (and (fp-entry-combat? e)
+                (or (<= d2 (* close close)) (sc2-unit-can-attack-ground? (fp-entry-sym e))))])))]))
+
+(define (candidate-key parent)
+  (if (eq? parent 'hydralisk) 'lurker-morph-capacity 'brood-lord-morph-capacity))
+
 (define (record-ordered-parent! ordered sym u order-aids)
   (define ability
     (case sym
       [(corruptor) 1372] ; sc2-constant: MORPH_BROODLORD
       [(hydralisk) 2332] ; sc2-constant: MORPH_LURKER
       [else #f]))
-  (when (and ability (memv ability (order-aids u)))
-    (hash-set! ordered sym (cons (hash-ref u 'id 0) (hash-ref ordered sym '())))))
+  (when ability
+    (define aids (order-aids u))
+    (cond
+      [(memv ability aids)
+       (hash-update! ordered sym (lambda (tags) (cons (hash-ref u 'id 0) tags)) '())]
+      [(not (memv 2324 aids)) ; sc2-constant: active Caustic Spray
+       (hash-update! ordered (candidate-key sym) (lambda (us) (cons u us)) '())])))
 
 ;; Reconcile previously emitted morphs with current orders before pricing
 ;; new batches. Completed units and cocoons already appear in counts.
@@ -62,7 +93,19 @@
          (hash-set! counts parent (max 0 (- (hash-ref counts parent 0) used)))
          (hash-set! counts target (+ current used)))
        ;; Eggs contribute to composition but cannot defend or morph yet.
-       (hash-set! slots parent (max 0 (- (fp-ally-count fp parent) used)))]
+       (define live (max 0 (- (fp-ally-count fp parent) used)))
+       (hash-set! slots parent live)
+       ;; Exposed fighters still provide anti-air cover. Apply this cap
+       ;; after the ledger accounts for the shared escort requirement.
+       (when (positive? live)
+         (define key (candidate-key parent))
+         (define available
+           (for/sum ([u (in-list (hash-ref ordered key '()))]
+                     #:do [(define id (hash-ref u 'id 0))]
+                     #:when (and (positive? id) (not (set-member? claimed id)))
+                     #:unless (morph-exposed? fp parent (hash-ref u 'x 0.0) (hash-ref u 'y 0.0)))
+             1))
+         (when (< available live) (hash-set! slots key available)))]
       [(pair? kept) (hash-set! counts target (+ current (length kept)))])))
 
 ;; The ledger has funded the order. Choose complete groups of real, ready
@@ -77,15 +120,6 @@
     (define max-hp
       (safe-finite-real (hash-ref u 'max-hp (hash-ref u 'health-max (hash-ref u 'max-health 40.0))) 40.0))
     (< hp (* 0.40 (if (positive? max-hp) max-hp 40.0)))) ; physics: emergency merge below 40% HP
-  (define (under-fire? a)
-    (fp-grid-ormap-within
-     (frame-perception-enemy-all-grid fp) (fp-entry-x a) (fp-entry-y a)
-     12.0 ; physics: existing combat and armed structure exclusion radius
-     (lambda (e _)
-       (or (fp-entry-combat? e)
-           (and (fp-entry-bldg? e)
-                (memq (fp-entry-sym e)
-                      '(photon-cannon missile-turret spore-crawler spine-crawler bunker planetary-fortress)))))))
   (define (eligible? a)
     (define sym (fp-entry-sym a))
     (define tag (fp-entry-tag a))
@@ -98,7 +132,7 @@
              (and (or (not storm-soon?) (not (eq? sym 'high-templar))
                       (< (energy u) 50.0)) ; pro-data: preserve Storm energy
                   (not (memv 2324 (order-aids u))) ; sc2-constant: active Caustic Spray
-                  (not (under-fire? a))))))
+                  (not (morph-exposed? fp sym (fp-entry-x a) (fp-entry-y a)))))))
   (define (rank u)
     (define tag (hash-ref u 'id))
     (define access (cond [(set-member? bound tag) 0] [(visible? u) 1] [else 2]))
