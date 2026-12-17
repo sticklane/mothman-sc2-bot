@@ -97,6 +97,8 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - Consume Layer 1 `frame-perception` (via optional `#:perception [fp #f]` for backward-compatible standalone tests) and the Layer 3 squad views.
   - Check weapon eligibility per member before a direct attack consumes the squad's order budget. A mixed selection can contain units that cannot hit the chosen target. Preserve legal shots at targets vulnerable to both air and ground weapons.
+  - Carry a rooted unit's current squad objective through mode changes. Verify release with and without control groups, continued local fire, and a camera visit when repeated orders leave its observed mode unchanged.
+  - Judge a worker charge by the approach to the nearest attacker. Test a screened melee unit, direct melee contact, and the transition between them through emitted commands.
   - When holding distance, use the same range and readiness checks to form the firing group and issue its volley. Test an escort already in range, one outside range and a mixed group on cooldown. For caster approaches, a reserved target can still fire at the next caster.
   - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.
   - Check the same weapon range and live hazards on both sides of the camera boundary. Test a retreat with only the escorts in view, an uncovered retreat, an expiring mode commitment and an immediate escape.

@@ -53,6 +53,46 @@
   (test-suite
    "Wave 63 Lane W63-P1-4: Squad Abilities Widow Mine >= 358f Dwell Enforcement"
 
+   (test-case "A home breach recalls idle off-camera Lurkers without needing a main-army vanguard"
+     (define (recall #:breach? [breach? #t] #:fresh? [fresh? #f] #:engaged? [engaged? #f])
+       (define reg (make-squad-registry))
+       (define st (make-squad-ability-state))
+       (define tags '(1 2 3 4))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'home-defense))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-objective-x! sq 106.0)
+       (set-squad-record-objective-y! sq 172.5)
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'home-breach-cluster-count (if breach? 1 0)))
+       (when fresh? (hash-set! (squad-ability-state-mode-last-frame-ht st) 1 19880))
+       (define allies
+         (list (mk-wm-unit 1 'lurker-burrowed 123.0 119.9 #:burrowed? #t)
+               (mk-wm-unit 2 'lurker-burrowed 103.6 151.5 #:burrowed? #t)
+               (mk-wm-unit 3 'roach 98.0 173.0)
+               (mk-wm-unit 4 'roach 99.0 174.0)))
+       (define foes
+         (append (if breach? (list (mk-wm-unit 5 'marine 106.0 172.5)) '())
+                 (if engaged? (list (mk-wm-unit 6 'marine 123.0 124.0)) '())))
+       (define fp (build-frame-perception 19888 allies '() foes '() #:race 'Zerg))
+       (define view (squad-view 'home-defense 'commit tags #f 106.0 154.6 40.0 #f))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 19888 #:cam-x 98.5 #:cam-y 173.5 #:viewport-w 24.0 #:viewport-h 16.0
+          #:camera-fixated? #t #:focused-squad-id 'home-defense
+          #:assigned-control-groups (hasheq 'home-defense 3)
+          #:max-onscreen-batches 4 #:max-offscreen-batches 4))
+       (sort (for*/list ([b (in-list (step-squad-micro! reg st fp (list view) budget (make-order-ledger)))]
+                         #:when (eq? (tactical-command-batch-ability-sym b) 'lurker-unburrow)
+                         [t (in-list (tactical-command-batch-unit-tags b))])
+               (check-eq? (tactical-command-batch-squad-id b) 'home-defense)
+               (check-false (tactical-command-batch-requires-viewport? b))
+               t) <))
+     (check-equal? (recall) '(1 2))
+     (check-equal? (recall #:breach? #f) '())
+     (check-equal? (recall #:fresh? #t) '(2))
+     (check-equal? (recall #:engaged? #t) '(2)))
+
    (test-case "An escort can back out of Stalker proximity while keeping both traps revealed"
      (define det (mk-wm-unit 41 'overseer 74 90))
      (define squad (squad-view 'main-army 'commit '(42) #f 75.0 88.0 2.0 #f))

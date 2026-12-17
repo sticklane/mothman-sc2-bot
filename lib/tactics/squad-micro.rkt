@@ -785,6 +785,7 @@
   (and (hash? nav) (hash-has-key? nav 'choke-door-tag)))
 
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
+                                       #:defense-recall-state [recall-st ability-st]
                                        #:cam-xy [cam-xy #f] #:nav-meta [nav-meta #f])
   (define frame (frame-perception-frame fp))
   (reset-w73-micro-tables-if-rollback! frame)
@@ -896,8 +897,12 @@
                                         0.0) ; physics: 0-cargo unloaded escort Warp Prism
                                   (fl> (dist2d cx cy SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y) 24.0) ; physics: >24.0t forward army
                                   (fl> u-edist 12.0))) ; physics: >12.0t clear of enemy AA
+                           (define recall?
+                             (and home-under-breach? (eq? sid 'home-defense)
+                                  (fl> u-edist LURKER-UNBURROW-CLEARANCE)
+                                  (stalled-lurker-recall? recall-st u frame)))
                            (define needs-visit?
-                             (or viper-consume-ready?
+                             (or viper-consume-ready? recall?
                                  escort-prism-needs-pocket?
                                  (and (memq usym '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed liberator-ag))
                                       (fl> u-edist 20.0)) ; physics: >20.0t stranded siege unit needs non-crisis viewport unsiege
@@ -915,11 +920,11 @@
                                   (hash-set! stranded-cam-pending-ht t (cons ux uy))
                                   (cond
                                     [(<= (- frame prev-f) 8) ; physics: 8f fixation sub-step continuation window
-                                     (list ux uy viper-consume-ready?)]
+                                     (list ux uy viper-consume-ready? recall?)]
                                     [(>= (- frame prev-f) 180) ; governor-param: >=180f (8.0s) cooldown prevents camera starvation
                                      (when cam-arrived?
                                        (hash-set! stranded-cam-last-ht t frame))
-                                     (list ux uy viper-consume-ready?)]
+                                     (list ux uy viper-consume-ready? recall?)]
                                     [else #f])))))))))
          ;; Compute active armed-enemy range envelope for Law 3 camera salience (covers range-13/14 Tempests/Tanks even in 'stage)
          (define local-e-cands (fp-grid-query-radius e-grid cx cy 28.0)) ; physics: 28t engagement & artillery camera scan
@@ -1074,11 +1079,12 @@
                    (hash-set! stranded-cam-last-ht 'reinforce-peacetime-cam frame))
                  (cons (camera-salience-request sid req-x req-y salience crisis? dwell) reqs))))
          (if stranded-siege-xy
-             (cons (if (third stranded-siege-xy)
-                       (camera-salience-request 'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
-                                                0.99 #t 20) ; governor-param: 0.99 urgent Viper Consume recharge glance
-                       (camera-salience-request 'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
-                                                0.94 #f 20)) ; governor-param: 0.94 independent stranded-siege backup bid
+             (cons (camera-salience-request
+                    'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
+                    (cond [(fourth stranded-siege-xy) 1.12] ; governor-param: urgent recall below a 1.14 high-stakes battle
+                          [(third stranded-siege-xy) 0.99] ; governor-param: urgent Viper Consume recharge glance
+                          [else 0.94]) ; governor-param: independent stranded-siege backup bid
+                    (or (third stranded-siege-xy) (fourth stranded-siege-xy)) 20)
                    base-reqs)
              base-reqs)])))
   ;; Check standalone/tethered support units (threatened Overlord/Medivac/WarpPrism, energized Overseer)
@@ -10188,6 +10194,13 @@
 
   (define nav-meta
     (and (squad-registry? reg) (hash-ref (squad-registry-tether-map reg) 0 #f)))
+  ;; The global mode pass can run under any focused squad. Carry the
+  ;; registry's active breach objective even when main-army no longer exists.
+  (define breach-target-xy
+    (and (hash? nav-meta)
+         (positive? (hash-ref nav-meta 'home-breach-cluster-count 0))
+         (let ([sq (hash-ref (squad-registry-squads reg) 'home-defense #f)])
+           (and sq (cons (squad-record-objective-x sq) (squad-record-objective-y sq))))))
   (when (and (squad-ability-state? ability-st) (hash? nav-meta))
     (define owm-uc (hash-ref nav-meta 'owm-enemy-unit-counts #f))
     (when (and (hash? owm-uc) (not (zero? (hash-count owm-uc))))
@@ -11071,6 +11084,7 @@
                                    #:effects effects
                                    #:allow-forward-blink? (not suppress-fwd-blink?)
                                    #:push-target-xy (or sq-push-xy fallback-main-push-xy)
+                                   #:breach-target-xy breach-target-xy
                                    #:harass-anchor-xy harass-anchors-xy
                                    #:known-enemy-pts known-e-pts
                                    #:owm-tech-entropy nav-owm-entropy
@@ -11188,6 +11202,7 @@
                              #:ally-upgrades ally-upgrades
                              #:effects effects
                              #:push-target-xy fallback-main-push-xy
+                             #:breach-target-xy breach-target-xy
                              #:harass-anchor-xy harass-anchors-xy
                              #:known-enemy-pts known-e-pts
                              #:owm-tech-entropy nav-owm-entropy

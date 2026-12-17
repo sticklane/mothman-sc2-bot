@@ -1,5 +1,6 @@
 #lang racket/base
 (require rackunit racket/list "../lib/bot-runtime.rkt" "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/worker-intercept.rkt")
 
@@ -75,3 +76,48 @@
 (for ([count '(1 2 8)])
   (test-case (format "Send help to the natural with ~a workers already there" count)
     (test-crossing count)))
+
+;; Replay 5209709, with synthetic escorts and attackers. Start outside
+;; combat, then move the camera to the natural as the breach begins.
+(for ([bound? '(#t #f)])
+  (test-case (if bound? "Recall Lurkers using their old control group"
+                 "Visit stranded defenders if the hotkey cannot reach them")
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define (unit id type x y hp)
+      (hash-set* (at id type x y) 'tag id 'hp hp 'max-hp hp 'build-progress 1.0))
+    (define mobile-at (make-hasheqv))
+    (define army
+      (append (for/list ([id '(300 301)] [x '(123.0 103.6)] [y '(119.9 151.5)])
+                (hash-set* (unit id 'lurker-burrowed x y 190) 'burrowed #t 'is-burrowed #t))
+              (for/list ([i (in-range 6)]) (unit (+ 350 i) 'roach (+ 96.0 i) 174.0 145))))
+    (define allies
+      (append army (for/list ([i (in-range 14)])
+                     (hash-set (unit (+ 400 i) 'drone 92.0 (+ 169.0 (* i 0.4)) 40) 'order-ability-id 3666))))
+    (define foes
+      (for/list ([i (in-range 20)])
+        (unit (+ 500 i) 'marine (+ 104.0 (modulo i 5)) (+ 171.0 (quotient i 5)) 45)))
+    (define base
+      (hash 'race 'Zerg 'enemy-race 'Terran 'base-x 72.5 'base-y 171.5
+            'natural-x 98.5 'natural-y 173.5 'enemy-x 143.5 'enemy-y 60.5
+            'map-width 224 'map-height 224 'supply-used 34 'supply-cap 124
+            'upgrades '(seismic-spines) 'minerals 4 'gas 2
+            'ally-buildings (list (unit 1 'hive 72.5 171.5 2500) (unit 2 'hatchery 98.5 173.5 1100))))
+    (define (step f)
+      (define observed
+        (for/list ([u allies])
+          (if (<= (hash-ref mobile-at (hash-ref u 'id) +inf.0) f)
+              (hash-set* u 'type 'lurker 'burrowed #f 'is-burrowed #f)
+              u)))
+      (define obs (hash-set* base 'frame f 'ally-units observed 'enemy-units (if (< f 19888) '() foes)))
+      (hash-ref (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t) 'fairplay-step-result))
+    (step 19884)
+    (define ctrl (rt-attention-controller rt))
+    (reset-human-attention-controller! ctrl #:initial-cam-x 98.5 #:initial-cam-y 173.5)
+    (when bound?
+      (attention-controller-bind-control-group! ctrl 1 (map (lambda (u) (hash-ref u 'id)) army) #:append? #f))
+    (for ([f (in-range 19888 (if bound? 19920 20020) 4)])
+      (for* ([cmd (fairplay-step-result-wire-unit-commands (step f))]
+             #:when (= (fairplay-unit-cmd-ability-id cmd) 2110)
+             [id (fairplay-unit-cmd-unit-tags cmd)])
+        (hash-ref! mobile-at id (+ f 16))))
+    (check-equal? (sort (hash-keys mobile-at) <) '(300 301))))

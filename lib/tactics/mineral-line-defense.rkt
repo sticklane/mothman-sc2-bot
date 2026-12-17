@@ -414,6 +414,14 @@
               [walk (- d wr (unit-collision-radius (canon-unit-sym target))
                        (hash-ref worker 'ground-range))])
          (and (positive? walk)
+              ;; Preserve a fight with melee units at the front. A melee
+              ;; unit behind the shooters cannot make the approach safer.
+              (for/and ([e (in-list enemies)])
+                (define sym (canon-unit-sym e))
+                (or (> (hash-ref (sc2-unit-combat-stats sym) 'ground-range) 1.0) ; physics: ranged fire
+                    (> (dist2d x y (hash-ref e 'x) (hash-ref e 'y))
+                       (+ d (unit-collision-radius sym)
+                          (unit-collision-radius (canon-unit-sym target))))))
               (let ([damage
                      (for/sum ([e (in-list enemies)])
                        (define sym (canon-unit-sym e))
@@ -442,7 +450,7 @@
               (not (sc2-unit-is-flying-sym? sym))
               (positive? (hash-ref stats 'speed))
               (positive? (hash-ref stats 'ground-dps))
-              (> (hash-ref stats 'ground-range) 1.0) ; physics: exclude melee contact
+              (or (null? (cdr bases)) (> (hash-ref stats 'ground-range) 1.0)) ; physics: ranged fire
               (not (fp-grid-ormap-within
                     (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
                     1.5 ; physics: worker contact and movement between observations

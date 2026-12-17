@@ -50,6 +50,7 @@
  SIEGE-ENGAGE-MAX-RANGE
  LURKER-BURROW-BASE-RANGE
  LURKER-BURROW-UPGRADED-RANGE
+ LURKER-UNBURROW-CLEARANCE
  SIEGE-LEAPFROG-OOR-MIN-FRAMES
  WIDOW-MINE-DWELL-MIN-FRAMES
  WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC
@@ -75,6 +76,7 @@
  squad-ability-overlord-scout-state
  squad-ability-kinematic-progress-ht
  squad-ability-camera-requests
+ stalled-lurker-recall?
  active-ally-nova-camera-request
  unit-active-channel-or-approach-cast?
  compute-kinematic-bypass-point
@@ -2132,9 +2134,26 @@
               (fp-grid-ormap-within grid x y 2.2 ; physics: Nova blast and dodge margin
                                     (lambda (e _) (disruptor-phased-fp-entry? e)))))))
 
-(define (pass-0d-offscreen-unroot-main!
+(define LURKER-UNBURROW-CLEARANCE 16.0) ; physics: Lurker reach plus safety margin
+(define OFFSCREEN-UNROOT-RETRY 16) ; governor-param: off-screen retry cadence in loops
+(define (stalled-lurker-recall? st u frame)
+  ;; A submitted hotkey is not proof the unit was bound. Look for a
+  ;; continuous run of attempts while perception still sees a rooted unit.
+  (and (squad-ability-state? st) (lurker-burrowed-pred? u)
+       (let* ([ht (squad-ability-state-mode-last-frame-ht st)]
+              [uid (uh-tag u)]
+              [start (hash-ref ht (cons uid 'defense-recall-start) #f)]
+              [last (hash-ref ht (cons uid 'offscreen-unroot-try) #f)])
+         (and start last (<= 0 (- frame last) OFFSCREEN-UNROOT-RETRY)
+              (>= (- last start) (* 2 OFFSCREEN-UNROOT-RETRY))))))
+(define (lurker-burrowed-pred? u)
+  (or (memq (uh-sym u) '(lurker-burrowed lurker-mp-burrowed))
+      (and (memq (uh-sym u) '(lurker lurker-mp))
+           (zerg-unit-burrowed? u 'lurker-burrowed))))
+
+(define (pass-0d-offscreen-unroot!
          fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
-         push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn
+         push-target-xy breach-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn
          lurker-reach effects [owm-stale-sec -1.0] [m-trk0d #f])
   (define sid (squad-view-id squad-view))
   (define sstate (squad-view-state squad-view))
@@ -2155,11 +2174,48 @@
       [(and (pair? known-enemy-pts) (pair? (car known-enemy-pts)))
        (values (to-fl (caar known-enemy-pts) map-enemy-x) (to-fl (cdar known-enemy-pts) map-enemy-y))]
       [else (values map-enemy-x map-enemy-y)]))
-  (define main-us
-    (for/fold ([acc '()]) ([ae (in-list (frame-perception-ally-combat-units fp))])
+  (define (last-mode-frame uid)
+    (max (hash-ref mode-ht0d uid -9999)
+         (hash-ref sw-ht0d uid -9999)
+         (hash-ref mode-ht0d (cons uid 'offscreen-siege-try) -9999)
+         (hash-ref mode-ht0d (cons uid 'offscreen-wm-burrow-try) -9999)
+         (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
+  (define (retry-ready? uid)
+    (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) OFFSCREEN-UNROOT-RETRY))
+  (define (emit-unroot! owner ab tags)
+    (when (and (pair? tags)
+               (emit-batch! (tactical-command-batch owner 'control-group #f
+                                                    'batch-ability-no-target ab tags 0 #f #f #f)))
+      (for ([uid (in-list tags)] #:when (hash-has-key? acted-tags uid))
+        (define k (cons uid 'offscreen-unroot-try))
+        (define start (cons uid 'defense-recall-start))
+        (cond
+          [(not (eq? owner 'home-defense)) (hash-remove! mode-ht0d start)]
+          [(or (not (hash-has-key? mode-ht0d start))
+               (> (- frame (hash-ref mode-ht0d k -9999)) (* 2 OFFSCREEN-UNROOT-RETRY)))
+           (hash-set! mode-ht0d start frame)])
+        (hash-set! mode-ht0d k frame))))
+  ;; A reassigned defender has no main-army vanguard to follow. Release
+  ;; idle Lurkers only when both the breach and local contacts are distant.
+  (define (recall? u uid)
+    (and breach-target-xy (lurker-burrowed-pred? u)
+         owner-lookup (eq? (owner-lookup uid) 'home-defense)
+         (not (hash-has-key? acted-tags uid)) (retry-ready? uid)
+         (let ([pf (last-mode-frame uid)])
+           (or (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES)))
+         (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+           (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
+                (fl> (dist2d ux uy (car breach-target-xy) (cdr breach-target-xy)) LURKER-UNBURROW-CLEARANCE)
+                (not (pass-0d-any-real-enemy-within? fp ux uy LURKER-UNBURROW-CLEARANCE))))))
+  (define-values (main-us recalled)
+    (for/fold ([acc '()] [tags '()]) ([ae (in-list (frame-perception-ally-combat-units fp))])
       (define u (if (fp-entry? ae) (fp-entry-unit ae) ae))
       (define uid (if (hash? u) (uh-tag u) 0))
-      (if (and (> uid 0) (in-main? uid)) (cons u acc) acc)))
+      (cond [(<= uid 0) (values acc tags)]
+            [(in-main? uid) (values (cons u acc) tags)]
+            [(recall? u uid) (values acc (cons uid tags))]
+            [else (values acc tags)])))
+  (emit-unroot! 'home-defense 'lurker-unburrow recalled)
   (sync-remembered-enemy-combat-pts! mode-ht0d fp frame)
   (when (pair? main-us)
     (define-values (vg-x vg-y vg-d)
@@ -2178,19 +2234,13 @@
         (define unroot-ab
           (cond [(eq? usym 'siege-tank-sieged) 'unsiege]
                 [(eq? usym 'liberator-ag) 'morph-liberator-aa]
-                [(or (memq usym '(lurker-burrowed lurker-mp-burrowed))
-                     (and (memq usym '(lurker lurker-mp)) (zerg-unit-burrowed? u 'lurker-burrowed)))
-                 'lurker-unburrow]
+                [(lurker-burrowed-pred? u) 'lurker-unburrow]
                 [(or (eq? usym 'widow-mine-burrowed)
                      (and (eq? usym 'widow-mine)
                           (or (eq? (hash-ref u 'burrowed #f) #t) (eq? (hash-ref u 'is-burrowed #f) #t))))
                  'widow-mine-unburrow]
                 [else #f]))
-        (define pf (max (hash-ref mode-ht0d uid -9999)
-                        (hash-ref sw-ht0d uid -9999)
-                        (hash-ref mode-ht0d (cons uid 'offscreen-siege-try) -9999)
-                        (hash-ref mode-ht0d (cons uid 'offscreen-wm-burrow-try) -9999)
-                        (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
+        (define pf (last-mode-frame uid))
         (define-values (ux uy) (uh-xy u cam-x cam-y))
         (define retreating-main? (and (eq? sid 'main-army) (eq? sstate 'retreat)))
         (define wm-reloading? (and (eq? unroot-ab 'widow-mine-unburrow) (widow-mine-reloading? u)))
@@ -2274,7 +2324,7 @@
                        (< pf 0)
                        (< frame pf)
                        (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
-                   (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) 16)) ; physics: 16f off-screen retry cd
+                   (retry-ready? uid))
           (when (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
                      (or melee-overrun?
                          wm-emergency-escape?
@@ -2324,12 +2374,7 @@
                                     0.0))))
                 (take rear-tags (min offscreen-cover-slots-60 (length rear-tags)))])]
             [else raw-tags]))
-        (when (and (pair? tags)
-                   (emit-batch!
-                    (tactical-command-batch 'main-army 'control-group #f
-                                            'batch-ability-no-target ab tags 0 #f #f #f)))
-          (for ([uid (in-list tags)] #:when (hash-has-key? acted-tags uid))
-            (hash-set! mode-ht0d (cons uid 'offscreen-unroot-try) frame)))))))
+        (emit-unroot! 'main-army ab tags)))))
 
 (define (compute-main-army-nonprism-centroid fp squad-view main-squad-view owner-lookup cam-x cam-y)
   (define msv
@@ -3226,6 +3271,7 @@
                                #:nuke-points [nuke-points '()]
                                #:allow-forward-blink? [allow-forward-blink? #t]
                                #:push-target-xy [push-target-xy #f]
+                               #:breach-target-xy [breach-target-xy #f]
                                #:harass-anchor-xy [harass-anchor-xy #f]
                                #:known-enemy-pts [known-enemy-pts '()]
                                #:cliff-siege-pts [cliff-siege-pts '()]
@@ -3966,9 +4012,9 @@
               (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
                 (hash-set! mode-ht0d (cons tid 'offscreen-thor-try) frame)))))))
     (when (> rem-off-batches 0)
-      (pass-0d-offscreen-unroot-main!
+      (pass-0d-offscreen-unroot!
        fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
-       push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
+       push-target-xy breach-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
        (lambda () rem-off-batches)
        (lurker-weapon-range lurker-seismic0d?) effects
        owm-enemy-staleness-sec
@@ -5303,10 +5349,6 @@
        (define lurker-weapon-r (lurker-weapon-range lurker-seismic?))
        (define (lurker-unit? u)
          (not (not (memq (uh-sym u) '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))))
-       (define (lurker-burrowed-pred? u)
-         (or (memq (uh-sym u) '(lurker-burrowed lurker-mp-burrowed))
-             (and (memq (uh-sym u) '(lurker lurker-mp))
-                  (zerg-unit-burrowed? u 'lurker-burrowed))))
        (define (lurker-in-weapon-range? u)
          (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
            (fl<= (nearest-ground-enemy-dist-to ux uy) lurker-weapon-r)))
@@ -5383,7 +5425,7 @@
            (for/list ([u (in-list burrowed-lurkers)]
                       #:when (and (mode-dwell-ready? (uh-tag u))
                                   (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                    (fl> (nearest-enemy-dist-to ux uy) 16.0)))) ; physics: > 16.0t safe Lurker unburrow
+                                    (fl> (nearest-enemy-dist-to ux uy) LURKER-UNBURROW-CLEARANCE))))
              (uh-tag u)))
          (cond
            [(pair? idle-burrowed-lurkers)

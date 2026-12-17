@@ -480,6 +480,7 @@
                      (if prior (list fresh prior) (list fresh)))]))
      (define cam-reqs
        (compute-squad-camera-requests fp squad-views home-breach? effects
+                                      #:defense-recall-state ab-st
                                       #:nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f)))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger

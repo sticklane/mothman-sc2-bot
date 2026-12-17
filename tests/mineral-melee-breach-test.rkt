@@ -576,6 +576,35 @@
        (check-equal? (moved (line 4.0 #:hit #f)) '())
        (check-equal? (moved (line 4.0 #:leased #t)) '())
        (check-equal? (moved (line 8.0)) '())))
+   (test-case "Melee behind a ranged army cannot draw miners into a lethal approach"
+     (define rt (make-live-bot-runtime #:race 'Protoss))
+     (define miners
+       (for/list ([i (in-range 24)])
+         (hash 'id (+ 100 i) 'type 'probe 'x 35.0 'y (+ 37.0 (* i 0.25))
+               'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+     (define screen
+       (for/list ([i (in-range 16)])
+         (hash 'id (+ i 300) 'type (if (< i 3) 'immortal 'stalker)
+               'x (+ 41.5 (quotient i 8)) 'y (+ 36.0 (modulo i 8)) 'hp 80 'max-hp 80)))
+     (define (push x)
+       (cons (hash 'id 400 'type 'zealot 'x x 'y 40.0 'hp 100 'max-hp 100) screen))
+     (define attacks
+       (for*/list ([f (in-range 13000 13160 4)]
+                   #:do [(define obs
+                           (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+                                 'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+                                 'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
+                                 'supply-used 24 'supply-cap 31 'ally-units miners
+                                 'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0
+                                                             'build-progress 1.0))
+                                 'enemy-units (push (if (< f 13080) 49.0 35.9))))
+                         (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))]
+                   [cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+                   #:when (= (fairplay-unit-cmd-ability-id cmd) 23)
+                   #:when (for/or ([id (in-list (fairplay-unit-cmd-unit-tags cmd))]) (<= 100 id 123)))
+         f))
+     (check-true (pair? attacks))
+     (check-true (andmap (lambda (f) (>= f 13080)) attacks)))
    (test-case "Do not chase a faster ranged group or one with a lethal approach"
      (define workers (list (hash 'id 100 'type 'scv 'x 35.0 'y 40.0 'hp 45)))
      (define fp (build-frame-perception 3500 workers '() '() '() #:race 'Terran))
