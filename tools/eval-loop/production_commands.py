@@ -5,12 +5,12 @@ Only count full raw API selections recorded on the command's own game loop.
 """
 
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from clips import WORKERS, ReplayCueError, _streams
+from clips import WORKERS, ReplayCueError, _streams, hallucinated
 from play_review import FPS, clean
 
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
@@ -83,6 +83,7 @@ class OrderEvidence(NamedTuple):
     obstacle_attacks: list
     bunker_retries: list
     air_focus: list
+    brood_morphs: list
 
 
 @dataclass
@@ -91,6 +92,7 @@ class Tracker:
     history: dict = field(default_factory=lambda: defaultdict(list))
     bunkers: list = field(default_factory=list)
     deaths: list = field(default_factory=list)
+    illusions: set = field(default_factory=set)
 
     def unit_at(self, tag, tick):
         for time, owner, unit in reversed(self.history.get(tag, ())):
@@ -115,6 +117,8 @@ def read_tracker(events, side, unit_tag):
         if "m_unitTagIndex" not in event:
             continue
         tag = unit_tag(event["m_unitTagIndex"], event["m_unitTagRecycle"])
+        if kind == "SUnitBornEvent" and hallucinated(event):
+            facts.illusions.add(tag)
         owner, unit = units.get(tag, (None, None))
         if kind == "SUnitDiedEvent":
             units.pop(tag, None)
@@ -144,6 +148,46 @@ def read_tracker(events, side, unit_tag):
     if len(users) != 1:
         raise ReplayCueError(f"No unique replay user for player {side}")
     return users.pop(), facts
+
+
+def brood_morphs(facts):
+    """Count completed escorts and opposing capital ships at the end of each morph loop."""
+    capital = {"Carrier", "Tempest", "Battlecruiser"}
+    changes = defaultdict(Counter)
+    starts = defaultdict(list)
+
+    def tracked(owner, unit):
+        return (owner == facts.side and unit == "Corruptor") or (
+            owner == 3 - facts.side and unit in capital
+        )
+
+    for tag, events in facts.history.items():
+        if tag in facts.illusions:
+            continue
+        previous = None
+        for tick, owner, unit in events:
+            if previous:
+                changes[tick][previous] -= 1
+                if (
+                    previous == "Corruptor"
+                    and owner == facts.side
+                    and unit == "BroodLordCocoon"
+                ):
+                    starts[tick].append(tag)
+            previous = unit if tracked(owner, unit) else None
+            if previous:
+                changes[tick][previous] += 1
+
+    live = Counter()
+    for tick in sorted(changes):
+        live.update(changes[tick])
+        if tick in starts:
+            yield {
+                "tick": tick,
+                "tags": sorted(starts[tick]),
+                "remaining": live["Corruptor"],
+                "enemy": {u: live[u] for u in sorted(capital) if live[u]},
+            }
 
 
 def bursts(deaths):
@@ -328,7 +372,11 @@ def collect(events, user, facts):
     for row in rows:
         row["redirects"] = changed_destinations(row["orders"])
     return OrderEvidence(
-        rows, attacks, construction_retries(attempts, facts), air_focus
+        rows,
+        attacks,
+        construction_retries(attempts, facts),
+        air_focus,
+        list(brood_morphs(facts)),
     )
 
 
