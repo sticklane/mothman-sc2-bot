@@ -112,3 +112,59 @@
       (check-true (< 42.625 (car p) 48.0)))
     (for ([p (in-list (retreat race tower #:x 40.0 #:two-raiders? #t #:progress 0.9))])
       (check-= (car p) 90.0 1.0))))
+
+;; The mineral line runs across the turret's firing arc. The nearer stop
+;; leaves workers in range. The Command Center occupies the straight exit.
+(define (side-raid race worker hall tower #:progress [progress 1.0] #:angle [angle 1.0]
+                   #:hidden? [hidden? #f])
+  (define rt (make-live-bot-runtime #:race race))
+  (define (mx x) (+ 140.0 (* angle (- x 140.0))))
+  (define (record id sym x y hp)
+    (hasheq 'id id 'type sym 'x (mx x) 'y y 'hp hp 'max-hp hp))
+  (define patches
+    (for/list ([pt '((142 27.5) (143 26.5) (145 27.5) (148 28.5)
+                     (149 29.5) (149 31.5) (150 32.5) (149 33.5))] [i (in-naturals 8000)])
+      (hash-set (record i 'mineral-field (car pt) (cadr pt) 1500) 'mineral-contents 1500)))
+  (define workers
+    (for/list ([pt '((142 28) (141 28) (143 27) (143 28) (144 28) (144 28) (147 29) (146 29)
+                     (148 30) (147 30) (147 32) (147 31) (149 34) (148 32) (147 33) (147 33))]
+               [i (in-naturals)])
+      (hash-set* (record (+ 100 i) worker (+ 0.5 (car pt)) (+ 0.5 (cadr pt)) 45)
+                 'order-ability-id 3666 'order-target-tag (+ 8000 (quotient i 2)))))
+  (define enemies
+    (for/list ([y '(22.30 23.74)] [id '(501 502)])
+      (hash-set* (record id 'banshee 139.2 y 140) 'flying? #t 'cloak (if hidden? 1 2))))
+  (define buildings
+    (list (record 1 hall 142.5 33.5 1500) (record 2 hall 144.5 58.5 1500)
+          (hash-set (record 3 tower 140.0 29.0 200) 'build-progress progress)))
+  (define obs
+    (hasheq 'frame 11000 'race race 'enemy-race 'Terran
+            'base-x (mx 142.5) 'base-y 33.5 'enemy-x 33.5 'enemy-y 138.5
+            'natural-x (mx 144.5) 'natural-y 58.5 'minerals 80 'gas 0 'supply-used 16 'supply-cap 40
+            'expansion-pads (list (cons (mx 142.5) 33.5) (cons (mx 144.5) 58.5))
+            'mineral-patches patches 'ally-buildings buildings 'ally-units workers 'enemy-units '()))
+  (void (step-live-bot-runtime! rt obs))
+  (for*/first ([f (in-range 11020 11100 4)]
+              [cmd (in-list
+                    (fairplay-step-result-wire-unit-commands
+                     (hash-ref (step-live-bot-runtime!
+                                rt (hash-set* obs 'frame f 'enemy-units enemies
+                                              'ally-units (if (< f 11036) workers (cdr workers))))
+                               'fairplay-step-result)))]
+              #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                          (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))))
+    (cons (mx (fairplay-unit-cmd-target-x cmd)) (fairplay-unit-cmd-target-y cmd))))
+
+(for ([race '(Zerg Terran Protoss)] [worker '(drone scv probe)]
+      [hall '(hatchery command-center nexus)] [tower '(spore-crawler missile-turret photon-cannon)])
+  (for ([angle '(1.0 -1.0)])
+    (test-case (format "~a workers use a clear flank under tower fire, orientation ~a" race angle)
+      (define dst (side-raid race worker hall tower #:angle angle))
+      (define x (car dst))
+      (define y (cdr dst))
+      (define (distance x0 y0) (sqrt (+ (expt (- x x0) 2) (expt (- y y0) 2))))
+      (check-true (< (distance 140.0 29.0) 7.0))
+      (check-true (> (distance 139.2 23.74) 7.125))
+      (check-true (> (max (abs (- x 142.5)) (abs (- y 33.5))) 2.875))
+      (check-true (> (cdr (side-raid race worker hall tower #:angle angle #:progress 0.8)) 50.0))
+      (check-true (> (cdr (side-raid race worker hall tower #:angle angle #:hidden? #t)) 50.0)))))

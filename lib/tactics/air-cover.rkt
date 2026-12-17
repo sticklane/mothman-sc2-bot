@@ -90,10 +90,23 @@
                                (sqr fire))))
                     #:include-bldgs? #f))))))
 
+(define (clear-of-buildings? fp x y)
+  ;; Terrain pathing alone does not include newly placed structures.
+  (define clearance (unit-collision-radius 'drone))
+  (define half-width (unit-collision-radius 'command-center))
+  (not (fp-grid-ormap-within
+        (frame-perception-ally-all-grid fp) x y
+        (* (sqrt 2.0) (+ half-width clearance)) ; physics: largest building corner
+        (lambda (b _)
+          (and (fp-entry-bldg? b) (not (fp-entry-air? b))
+               (< (max (abs (- x (fp-entry-x b))) (abs (- y (fp-entry-y b))))
+                  (+ clearance (unit-collision-radius (fp-entry-sym b)))))))))
+
 ;; In an air chase an undefended expansion can leave the entire line in
 ;; the open. Look for a short exit behind a detector with enough reach
 ;; to shoot back. The caller owns terrain, hazards and route checks.
-(define (air-raid-shelter fp sx sy rx ry raiders safe?)
+(define (air-raid-shelter fp sx sy rx ry contacts unit-sym safe?)
+  (define raiders (map unit-sym contacts))
   (and (pair? raiders)
        (for/and ([s (in-list raiders)])
          (and (sc2-unit-is-flying-sym? s) (sc2-unit-can-attack-ground? s)))
@@ -113,23 +126,45 @@
               (define dy (- ty ry))
               (define d (sqrt (+ (sqr dx) (sqr dy))))
               (when (positive? d)
-                (define (try-stop offset)
-                  (define x (+ tx (* offset (/ dx d))))
-                  (define y (+ ty (* offset (/ dy d))))
+                (define ux (/ dx d))
+                (define uy (/ dy d))
+                (define (try-stop forward [side 0.0])
+                  (define x (+ tx (* forward ux) (* side uy)))
+                  (define y (+ ty (* forward uy) (* side (- ux))))
                   (define d2 (+ (sqr (- x sx)) (sqr (- y sy))))
                   (and (< d2 best-d2)
                        (safe? x y e)
+                       (clear-of-buildings? fp x y)
                        (begin
                          (set! best (cons x y))
                          (set! best-d2 d2)
                          #t)))
-                ;; When the near stop is exposed, give a fleeing group
-                ;; one MOVE arrival radius more room behind the tower.
-                ;; Never hold a group already past the tower in a chase.
                 (define near 2.0) ; physics: clearance behind a 2x2 building
                 (define deep (+ near 4.0)) ; physics: group MOVE arrival radius
+                ;; A group beside a tower may already be a little behind it.
+                ;; Once the tower is between the group and the pursuer, let
+                ;; the group keep fleeing if the near stop is under fire.
+                (define forward (+ (* ux (- sx tx)) (* uy (- sy ty))))
+                (define lateral (- (* uy (- sx tx)) (* ux (- sy ty))))
+                ;; A deeper stop can put a cloaked attacker outside the
+                ;; destination hazard query. Verify return fire at the source.
+                (define range (hash-ref (sc2-unit-combat-stats s) 'air-range))
+                (define (all-in-range?)
+                  (for/and ([a (in-list contacts)] [sym (in-list raiders)])
+                    (define ax (hash-ref a 'x #f))
+                    (define ay (hash-ref a 'y #f))
+                    (and (real? ax) (real? ay)
+                         (not (unrevealed? a ax ay (lambda (_x _y) #f)))
+                         (<= (+ (sqr (- ax tx)) (sqr (- ay ty)))
+                             (sqr (+ range (unit-collision-radius s) (unit-collision-radius sym)))))))
                 (unless (try-stop near)
-                  (when (and (<= (+ (* dx (- sx tx)) (* dy (- sy ty))) 0.0)
-                             (<= deep (hash-ref (sc2-unit-combat-stats s) 'air-range)))
-                    (try-stop deep)))))))
+                  (when (and (or (<= forward 0.0) (> (abs lateral) forward))
+                             (<= deep range)
+                             (all-in-range?))
+                    (unless (try-stop deep)
+                      ;; The TownHall often blocks the straight exit. Try
+                      ;; both diagonals at the same distance from the tower.
+                      (define leg (/ deep (sqrt 2.0))) ; physics: diagonal projection
+                      (try-stop leg leg)
+                      (try-stop leg (- leg)))))))))
          best)))

@@ -1933,7 +1933,7 @@
        (define shelter
          (and (pair? miners)
               (air-raid-shelter
-               step-fp sx sy rcx rcy (map canon-unit-sym raiders)
+               step-fp sx sy rcx rcy raiders canon-unit-sym
                (lambda (x y tower)
                  (and (placement:placement-in-playable-bounds? x y)
                       (or (not map-grids) (placement:sc2-grid-pathable? map-grids x y #t))
