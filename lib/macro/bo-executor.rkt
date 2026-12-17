@@ -565,10 +565,14 @@
                 (max 0 (- (ht-int m2 'lair 0) dup-la extra-hive)))
       m2))
 
-;; True ONLY on `<= 1` confirmed enemy base with verified physical proxy or scouted empty P/T main:
-;;   1. `(and ts (threat-summary-proxy? ts))`, OR
-;;   2. observed `tracked-enemy-bldg-is-proxy?` (excluding `'pylon` / `'engineering-bay`) in `owm`, OR
-;;   3. `(and (not (eq? enemy-race 'Zerg)) (owm-scouted-enemy-main? owm) (= (owm-home-prod-count owm) 0) (>= frame 1680))`
+(define (known-proxy-building? owm)
+  (and (opponent-world-model? owm)
+       (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+         (and (tracked-enemy-bldg-is-proxy? rec)
+              (not (memq (tracked-enemy-bldg-canon-type rec) '(pylon engineering-bay)))))))
+
+;; A scouted empty main is indirect evidence. A proxy seen earlier remains
+;; direct evidence even after the scout leaves vision.
 (define (verified-proxy-or-missing-prod? owm fp enemy-race frame)
   (define sum (resolve-owm-summary owm))
   (define sig (owm-build-control-signals owm))
@@ -601,11 +605,7 @@
                     (= conf-geysers 1)))))) ; pro-data: 1 main Assimilator = standard 16-Gate 17-Gas 20-Nexus FE
   (and (<= conf-enemy-bases 1)
        (not (not (or (and ts (threat-summary-proxy? ts))
-                     (and (opponent-world-model? owm)
-                          (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
-                            (and (tracked-enemy-bldg-is-proxy? rec)
-                                 (not (memq (tracked-enemy-bldg-canon-type rec)
-                                            '(pylon engineering-bay))))))
+                     (known-proxy-building? owm)
                      (and (not (eq? enemy-race 'Zerg)) ; physics: Zerg trains from Hatcheries, so 0 Rax/Gate in main is normal
                           (owm-scouted-enemy-main? owm)
                           (= (owm-home-prod-count owm) 0)
@@ -2333,7 +2333,8 @@
   (define active-proxy-suppress-early-passive-proxy?
     (and init-early-proxy-cheese?
          (< frame init-proxy-passive-suppress-fr)
-         no-proxy-attack-contact?))
+         no-proxy-attack-contact?
+         (not (known-proxy-building? owm))))
   ;; W63-P0-1 (#5190012): Before 1:40 (2240f), an active cheese playbook with 0 enemy Zerglings
   ;; seen and 0 home threat must NOT abort on passive early-pool latch alone (e.g. Pool + 2x Extractor
   ;; fast-tech Zerg after Random reveal).
@@ -2579,7 +2580,10 @@
     (and (eq? race 'Protoss)
          (< frame 4500) ; pro-data: <= 3:20 verified early proxy / 1-base 3-facility rush window
          (<= est-eb 1) ; physics: <= 1 confirmed enemy base
-         (or (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+         ;; A forced defense also recalls the builder. Honor the same
+         ;; grace window as the build front for an empty enemy main.
+         (or (and (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                  (not active-proxy-suppress-early-passive-proxy?))
              (>= bel-eprod 3)))) ; pro-data: >= 3 1-base enemy production facilities before 3:20 = all-in rush
   (define raw-front-forced-posture
     (let ([p (bo-front-result-forced-posture raw-front)])

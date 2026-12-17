@@ -4,6 +4,7 @@
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/macro/proxy-dispatch.rkt"
+         (only-in "../lib/opponent-world-model.rkt" step-opponent-world-model!)
          (only-in "../lib/sc2-placement.rkt" gateway-proxy-site))
 
 (define home '(80.5 . 30.5))
@@ -87,3 +88,59 @@
     (define dx (- (car (point pylon)) (car (point c))))
     (define dy (- (cdr (point pylon)) (cdr (point c))))
     (check-true (<= (+ (* dx dx) (* dy dy)) (* 6.5 6.5)))))
+
+(define (proxy-opening threat [start 2016])
+  (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-4gate-zealot-stalker))
+  (define (at id type x y [progress 1.0])
+    (hash 'id id 'type type 'x x 'y y 'build-progress progress 'hp 100 'max-hp 100))
+  ;; Replay construction times. Supply the same observations regardless
+  ;; of our orders so that we can compare the first production command.
+  (define (structures f)
+    (define (gate tag x y started)
+      (at tag 'gateway x y (min 1.0 (/ (- f started) 1040.0))))
+    (list* (at 401 'nexus 41 46) (at 402 'pylon 107 112) (at 403 'pylon 111 109)
+          (gate 404 112 113 1176) (gate 405 109 111 1360) (gate 406 116 107 1787)
+          (if (> f 2067) (list (gate 407 111 103 2067)) '())))
+  (define probes
+    (cons (at 501 'probe 139 134)
+          (cons (at 502 'probe 109 110)
+                (for/list ([id (in-range 503 517)]) (at id 'probe 43 45)))))
+  (define trained? #f)
+  (for ([f (in-range start (+ start 240) 4)] #:break (eq? (rt-cheese-phase rt) 'fallback))
+    (define enemy-production
+      (case threat
+        [(proxy) (list (at 800 'barracks 50 47))]
+        [(home) (list (at 800 'barracks 136 137))]
+        [(three) (list (at 800 'barracks 136 137) (at 801 'barracks 136 141) (at 802 'barracks 132 141))]
+        [else '()]))
+    (define obs
+      (hash 'enable-opponent-world-model #t 'frame f 'race 'Protoss 'enemy-race 'Terran 'opponent-requested-race 'Terran
+            'minerals 150 'gas 0 'supply-used 16 'supply-cap 31
+            'base-x 41.0 'base-y 46.0 'natural-x 68.0 'natural-y 42.0
+            'enemy-x 141.0 'enemy-y 137.0 'enemy-natural-x 117.0 'enemy-natural-y 141.0
+            'ally-buildings (structures f) 'ally-units probes
+            'enemy-buildings (cons (at 700 'command-center 141 137) enemy-production)
+            'enemy-units (if (eq? threat 'breach)
+                             (list (at 900 'marauder 43 48) (at 901 'marauder 45 48)) '())))
+    (when (and (eq? threat 'remembered) (= f start))
+      (step-opponent-world-model!
+       (rt-opponent-world-model rt)
+       (hash-set* obs 'frame (- f 4) 'our-race 'Protoss
+                  'enemy-buildings (list (hash-set (at 800 'barracks 62 78) 'is-proxy? #t)))))
+    (define step (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result)))])
+      (when (and (= (fairplay-unit-cmd-ability-id c) 916)
+                 (member 404 (fairplay-unit-cmd-unit-tags c)))
+        (set! trained? #t))))
+  (list (rt-cheese-phase rt) trained?))
+
+(test-case "The first forward Gateway can train a Zealot even when the enemy main is empty"
+  (check-equal? (proxy-opening 'empty) '(build #t))
+  (check-equal? (proxy-opening 'home) '(build #t)))
+
+(test-case "Direct evidence interrupts an opening even before the first Zealot"
+  (for ([threat '(proxy remembered three breach)])
+    (check-equal? (car (proxy-opening threat)) 'fallback (symbol->string threat))))
+
+(test-case "An empty main still prompts defense once the proxy hit window closes"
+  (check-equal? (car (proxy-opening 'empty 3700)) 'fallback))
