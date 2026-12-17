@@ -2561,17 +2561,33 @@
   (define bel-eprod
     (max (owm-control-signals-production-facility-count sig)
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  ;; A unit reaching the enemy base often reveals more production. During
+  ;; the existing attack window, those buildings alone are not evidence
+  ;; of a counterattack. Require a live lead unit and a powered proxy.
+  (define proxy-holding-against-inferred-production?
+    (and vc-commit-hold-bo?
+         (early-proxy? prelim-cm)
+         no-proxy-attack-contact?
+         (frame-perception? fp)
+         (< (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL)
+         sig-unit
+         (positive? (fp-ally-count fp sig-unit))
+         (forward-producer-started? fp anchors-bo prelim-cm sig-unit)
+         (not (known-proxy-building? owm))))
+  (define production-flood?
+    (or (and (<= est-eb 1)
+             (>= bel-eprod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
+        (and (= est-eb 2)
+             (or (and (<= frame 3920) (>= bel-eprod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
+                 (and (<= frame 5152) (>= bel-eprod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
+                 (and (>= bel-eprod 4)
+                      (owm-control-signals-stopped-expanding? sig))))))
   (define enemy-flood-rush?
     (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
          (< (bo-eval-world-ready-bases world) 3)
          (or (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame)
-             (and (<= est-eb 1)
-                  (>= bel-eprod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
-             (and (= est-eb 2)
-                  (or (and (<= frame 3920) (>= bel-eprod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
-                      (and (<= frame 5152) (>= bel-eprod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
-                      (and (>= bel-eprod 4)
-                           (owm-control-signals-stopped-expanding? sig)))))
+             (and production-flood?
+                  (not proxy-holding-against-inferred-production?)))
          (< ally-army-val (* 1.15 (max 150.0 bel-enemy-army-val))))) ; physics: outnumbered vs enemy flood
   (define rush-defend-cheese-hold?
     (and (eq? eff-branch-reason 'cheese-rush-defend)
