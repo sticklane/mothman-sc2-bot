@@ -2321,20 +2321,7 @@
                                     (values av ac next-tc next-gas next-zas next-zav)))])
                   (let* ([seen-e (make-hasheqv)]
                          [enemy-air-aa-val
-                          (for/fold ([ev 0.0])
-                                    ([ee (in-list (append (fp-grid-query-radius eg tx0 ty0 14.0) ; physics: 14.0t local AA cluster around capital
-                                                          (fp-grid-query-radius eg vx vy 14.0)))]) ; physics: 14.0t local AA cluster around Vikings
-                            (define etag (fp-entry-tag ee))
-                            (if (and (> etag 0) (hash-has-key? seen-e etag))
-                                ev
-                                (let ([es (fp-entry-sym ee)]
-                                      [ep (lookup-sim-unit-profile (fp-entry-sym ee))])
-                                  (when (> etag 0) (hash-set! seen-e etag #t))
-                                  (if (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
-                                           (or (and (fp-entry-air? ee) (entry-is-armed-or-tactical-threat? ee))
-                                               (> (sim-unit-profile-air-hits ep) 0)))
-                                      (fl+ ev (sim-unit-profile-value ep))
-                                      ev))))]
+                          (capital-air-threat-value eg vx vy tx0 ty0 seen-e #:pocket? #f)]
                          [has-ground-aa-cover?
                           (or (>= near-thor-cnt 1) ; pro-data: >=1 nearby Thor (<=12t) anchors AA push
                               (fl>= near-gnd-aa-sup 10.0) ; pro-data: >=10.0 nearby Marine/Thor/Cyclone AA supply covers Vikings
@@ -2410,6 +2397,38 @@
          (cons (clamp-playable (fl+ ex0 (fl* r-kite ux)))
                (clamp-playable (fl+ ey0 (fl* r-kite uy)))))))
 
+(define (capital-air-threat-value eg vx vy tx ty seen #:pocket? pocket?)
+  ;; The Carrier profile already fires one shot per Interceptor. Charge
+  ;; separately only for fighters beyond the capacity of nearby hulls.
+  (define-values (value fighters slots)
+    (for/fold ([v 0.0] [n 0] [k 0])
+              ([ee (in-list (append (fp-grid-query-radius eg tx ty 14.0) ; physics: local AA around target
+                                    (fp-grid-query-radius eg vx vy 14.0)))]) ; physics: local AA around attackers
+      (define tag (fp-entry-tag ee))
+      (define sym (fp-entry-sym ee))
+      (cond
+        [(or (and (> tag 0) (hash-has-key? seen tag))
+             (hash-ref MICRO-ENDGAME-NOISE-SYMS sym #f))
+         (values v n k)]
+        [else
+         (when (> tag 0) (hash-set! seen tag #t))
+         (define profile (lookup-sim-unit-profile sym))
+         (define hits (sim-unit-profile-air-hits profile))
+         (cond
+           [(eq? sym 'interceptor) (values v (+ n 1) k)]
+           [(or (and pocket? (memq sym VIKING-PRIORITY-CAPITAL-AIR-SYMS))
+                (and (fp-entry-air? ee) (entry-is-armed-or-tactical-threat? ee))
+                (and (> hits 0)
+                     (or (not pocket?) (not (fp-entry-bldg? ee))
+                         (fl>= (uh-progress (fp-entry-unit ee)) 0.999)))) ; physics: operational defenses
+            (values (fl+ v (sim-unit-profile-value profile)) n
+                    (if (eq? sym 'carrier) (+ k hits) k))]
+           [else (values v n k)])])))
+  (if (> fighters slots)
+      (fl+ value (fl* (to-fl (- fighters slots) 0.0)
+                      (sim-unit-profile-value (lookup-sim-unit-profile 'interceptor))))
+      value))
+
 ;; W60-P1-4B (#5188742): Viking TvP Air Discipline outside 7.5t Photon Cannon + Phoenix kill pockets.
 ;; Returns #t when local allied Viking/BC/Thor AA value has >=1.0x parity to dive for priority capital air.
 (define (viking-cannon-pocket-capital-parity? fp vx vy ncx ncy enemy-entries)
@@ -2431,23 +2450,7 @@
                      av))]
               [seen-e (make-hasheqv)]
               [enemy-aa-val
-               (for/fold ([ev 0.0])
-                         ([ee (in-list (append (fp-grid-query-radius eg ncx ncy 14.0) ; physics: 14.0t enemy AA around Cannon pocket
-                                               (fp-grid-query-radius eg vx vy 14.0)))]) ; physics: 14.0t enemy AA around Vikings
-                 (define etag (fp-entry-tag ee))
-                 (if (and (> etag 0) (hash-has-key? seen-e etag))
-                     ev
-                     (let* ([es (fp-entry-sym ee)]
-                            [ep (lookup-sim-unit-profile es)])
-                       (when (> etag 0) (hash-set! seen-e etag #t))
-                       (if (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
-                                (or (memq es VIKING-PRIORITY-CAPITAL-AIR-SYMS)
-                                    (and (fp-entry-air? ee) (entry-is-armed-or-tactical-threat? ee))
-                                    (and (> (sim-unit-profile-air-hits ep) 0)
-                                         (or (not (fp-entry-bldg? ee))
-                                             (fl>= (uh-progress (fp-entry-unit ee)) 0.999)))))
-                           (fl+ ev (sim-unit-profile-value ep))
-                           ev))))])
+               (capital-air-threat-value eg vx vy ncx ncy seen-e #:pocket? #t)])
          (fl>= ally-aa-val (fl* VIKING-CAPITAL-ENGAGE-PARITY (flmax 1.0 enemy-aa-val))))))
 
 (define (viking-cannon-phoenix-standoff-pt fp vx vy enemy-entries [u-cd 0.0]
