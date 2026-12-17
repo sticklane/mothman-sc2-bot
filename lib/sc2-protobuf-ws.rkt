@@ -5789,6 +5789,42 @@
        (hash-ref! SC2-STATIC-GRID-REF-CACHE g
                   (lambda () (lambda (ix iy) (sc2-grid-ref g ix iy))))))
 
+;; Walkable neutral pads are units, so StartRaw can report buildable terrain
+;; beneath them. Keep both placement interfaces consistent without editing
+;; GameInfo or pathing. Reuse the copy while the observed centers are stable.
+(define placement-pad-cache (make-weak-hasheq))
+(define (mask-placement-pads grids centers)
+  (define raw (and grids (hash-ref grids 'placement-grid #f)))
+  (cond
+    [(or (null? centers) (not (sc2-image-grid? raw))) grids]
+    [else
+     (define cached (hash-ref placement-pad-cache raw #f))
+     (define grid
+       (cond
+         [(and cached (equal? centers (car cached))) (cdr cached)]
+         [else
+          (define data (bytes-copy (sc2-image-grid-data raw)))
+          (define w (sc2-image-grid-width raw))
+          (define h (sc2-image-grid-height raw))
+          (for* ([p (in-list centers)]
+                 [x (in-range (sub1 (car p)) (add1 (car p)))]
+                 [y (in-range (sub1 (cdr p)) (add1 (cdr p)))]
+                 #:when (and (<= 0 x) (< x w) (<= 0 y) (< y h))) ; physics: clipped 2x2 footprint
+            (define i (+ x (* w (if (sc2-image-grid-y-flip? raw) (- h 1 y) y)))) ; physics: row orientation
+            (case (sc2-image-grid-bits-per-pixel raw)
+              [(8) (when (< i (bytes-length data)) (bytes-set! data i 0))] ; physics: 8-bit grid
+              [(1) ; physics: packed grid
+               (define b (quotient i 8)) ; physics: eight cells per byte
+               (define bit (remainder i 8)) ; physics: bit offset
+               (define pos (if (sc2-image-grid-lsb-first? raw) bit (- 7 bit))) ; physics: bit order
+               (when (< b (bytes-length data))
+                 (bytes-set! data b (bitwise-and (bytes-ref data b)
+                                                 (bitwise-not (arithmetic-shift 1 pos)))))])) ; physics: clear placement bit
+          (define masked (struct-copy sc2-image-grid raw [data data]))
+          (hash-set! placement-pad-cache raw (cons centers masked))
+          masked]))
+     (hash-set* grids 'placement-grid grid 'placement-ref (cached-sc2-image-grid-ref-proc grid))]))
+
 (define (sc2-observation->runtime-obs-hash obs
                                            #:game-info [game-info #f]
                                            #:our-player-id [our-player-id 1]
@@ -5869,7 +5905,7 @@
     (and (sc2-observation? obs) (hash-ref SC2-OBS-VISIBILITY-GRIDS obs #f)))
   (define raw-obs-creep-grid
     (and (sc2-observation? obs) (hash-ref SC2-OBS-CREEP-GRIDS obs #f)))
-  (define map-grids
+  (define raw-map-grids
     (let ([pg (and (sc2-game-info? game-info) (sc2-game-info-pathing-grid game-info))]
           [plg (and (sc2-game-info? game-info) (sc2-game-info-placement-grid game-info))]
           [thg (and (sc2-game-info? game-info) (sc2-game-info-terrain-height game-info))]
@@ -5931,6 +5967,7 @@
                        (values su ea na)]))])
       (values (reverse su) (reverse ea) (reverse na))))
 
+  (define pad-centers '())
   (define-values (mineral-fields live-resource-units)
     (let-values ([(mf lru)
                   (for/fold ([mf '()] [lru '()])
@@ -5940,9 +5977,16 @@
                        (values (cons u mf) (cons u lru))]
                       [(sc2-unit-is-vespene-geyser? u)
                        (values mf (cons u lru))]
+                      [(memv (sc2-unit-unit-type u) '(472 473 474)) ; physics: 2x2 unbuildable rocks, bricks and plates
+                       (define pos (sc2-unit-pos u))
+                       (set! pad-centers (cons (cons (exact-round (sc2-point3d-x pos))
+                                                     (exact-round (sc2-point3d-y pos)))
+                                               pad-centers))
+                       (values mf lru)]
                       [else
                        (values mf lru)]))])
       (values (reverse mf) (reverse lru))))
+  (define map-grids (mask-placement-pads raw-map-grids pad-centers))
   (set-box! SC2-LAST-OBS-GAME-INFO-BOX (and (sc2-game-info? game-info) game-info))
   (define solved-bases
     (if defer-expansions?
