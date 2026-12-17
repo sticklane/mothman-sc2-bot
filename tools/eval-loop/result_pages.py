@@ -1,6 +1,7 @@
 """Offline comparison pages shared by the schedule and the result history."""
 
 from html import escape
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -112,21 +113,63 @@ def change(delta):
     return "Better" if delta > 0 else "Worse" if delta < 0 else "Same"
 
 
+def drill_changes(row):
+    """Compare the same objectives in both arms without changing the drill score."""
+    if row.get("delta") is None:
+        return []
+    before, after = row.get("baseline_metrics") or {}, row.get("metrics") or {}
+    fields = {
+        "mineral-defense": (("workers_lost", "Workers lost"), ("minerals_gathered", "Minerals gathered")),
+        "worker-runby": (("enemy_workers_killed", "Workers killed"), ("p1_lost_val", "Our losses in resources")),
+        "combat": (("p1_lost_val", "Our losses in resources"), ("p2_lost_val", "Enemy losses in resources")),
+    }
+    changes = []
+    for key, title in fields.get(row.get("scoring_mode"), ()):
+        old, new = before.get(key), after.get(key)
+        if all(type(v) in (int, float) and isfinite(v) for v in (old, new)) and old != new:
+            changes.append(f"{title} {old:g} to {new:g}")
+    old, new = before.get("spell_verified"), after.get("spell_verified")
+    if isinstance(old, bool) and isinstance(new, bool) and old != new:
+        changes.append("Spell check now passes" if new else "Spell check now fails")
+    return changes
+
+
+def drill_details(data):
+    rows, hidden = [], []
+    worker_rows = []
+    for r in data:
+        delta = r.get("delta")
+        name = label(r["id"])
+        changes = drill_changes(r)
+        evidence = r.get("diagnostic") or r.get("comparison", "")
+        if changes:
+            if delta == 0:
+                group = worker_rows if r.get("scoring_mode") in ("mineral-defense", "worker-runby") else hidden
+                group.append((name, r.get("result", "?"), " · ".join(changes)))
+            else:
+                evidence = " · ".join([*changes, evidence])
+        rows.append((name, r.get("baseline_result", "?"), r.get("result", "?"), change(delta), evidence))
+    summary = ""
+    hidden = worker_rows + hidden
+    if hidden:
+        counts = []
+        for key, plural in (("win", "wins"), ("loss", "losses"), ("draw", "draws")):
+            n = sum(result == key for _, result, _ in hidden)
+            if n:
+                counts.append(f"{n} {key if n == 1 else plural}")
+        summary = (
+            "<h2>What changed despite the same result</h2>"
+            f"<p>{' · '.join(counts)}</p>"
+            '<p>Figures run from the reference to the tested version. <a href="#all-drills">See all drills</a></p>'
+            + table(("Drill", "Both versions", "Observed change"), hidden)
+            + '<h2 id="all-drills">All drills</h2>'
+        )
+    return summary + table(("Drill", "Reference", "Tested", "Score", "Evidence"), rows)
+
+
 def details(folder, data):
     if isinstance(data, list):
-        return table(
-            ("Drill", "Reference", "Tested", "Change", "Evidence"),
-            (
-                (
-                    label(r["id"]),
-                    r.get("baseline_result", "?"),
-                    r.get("result", "?"),
-                    change(r.get("delta")),
-                    r.get("diagnostic") or r.get("comparison", ""),
-                )
-                for r in data
-            ),
-        )
+        return drill_details(data)
     if "trajectories" in data:
         return macro(folder, data)
     if "candidate_failed" in data:

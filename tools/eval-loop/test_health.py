@@ -97,6 +97,29 @@ class DashboardTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
+    def test_tied_drill_outcomes_show_gains_and_losses_without_regrading(self):
+        from result_pages import drill_details
+
+        row = dict(id="<Oracle>", scoring_mode="mineral-defense", result="loss",
+                   baseline_result="loss", delta=0,
+                   baseline_metrics={"workers_lost": 10, "minerals_gathered": 140},
+                   metrics={"workers_lost": 16, "minerals_gathered": 65})
+        win = dict(row, id="Defense", result="win", baseline_result="win",
+                   metrics={"workers_lost": 0, "minerals_gathered": 220})
+        combat = dict(row, id="Escape", scoring_mode="combat",
+                      baseline_metrics={"p1_lost_val": 450, "spell_verified": True},
+                      metrics={"p1_lost_val": 200, "spell_verified": False})
+        html = drill_details([row, win, combat])
+        summary, table = html.split('<h2 id="all-drills">All drills</h2>')
+        self.assertIn("1 win · 2 losses", summary)
+        for phrase in ("&lt;Oracle&gt;", "Workers lost 10 to 16", "Minerals gathered 140 to 65",
+                       "Workers lost 10 to 0", "Our losses in resources 450 to 200", "Spell check now fails"):
+            self.assertIn(phrase, summary)
+        self.assertEqual(table.count(">Same<"), 3)
+        for item in (dict(row, delta=None), dict(row, baseline_metrics={}),
+                     dict(row, metrics={"workers_lost": False}), dict(row, metrics=row["baseline_metrics"])):
+            self.assertNotIn("despite the same result", drill_details([item]))
+
     def test_schedule_and_history_share_reviewed_html(self):
         from result_pages import result_page
 

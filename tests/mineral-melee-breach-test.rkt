@@ -501,10 +501,19 @@
      (for* ([i (in-list (mineral-line-defense-result-intents r))]
             [tag (in-list (mld-intent-spec-unit-tags i))])
        (define dy (- (mld-intent-spec-target-y i) 42.2))
-       (check-true (> (* dy (- (* 0.4 (- tag 100)) 2.2)) 0))))
+       (check-true (> (* dy (- (* 0.4 (- tag 100)) 2.2)) 0))
+       ;; Stay beyond the beam even if the Oracle flies for one retry.
+       (check-true (> (abs dy) (+ 4.0 0.75 0.375 (* 5.6 1.07) -0.01)))))
    (test-case "The wire keeps opposite escape orders separate after the second kill"
      (define rt (make-live-bot-runtime #:race 'Protoss))
      (define sent (mutable-seteqv))
+     ;; From outside beam range, one Probe is walking back through the
+     ;; attack. Its neighbor is gathering on the safe side of the line.
+     (define returning
+       (for/list ([tag '(114 115)] [patch '(8004 8000)])
+         (hash 'id tag 'type 'probe 'x 35.0 'y 36.3
+               'hp 20 'max-hp 20 'shield 20 'max-shield 20
+               'order-ability-id 3666 'order-target-id patch)))
      (for ([f (in-range 9752 9856 4)])
        (define n (cond [(< f 9772) 14] [(< f 9800) 13] [else 12]))
        (define obs
@@ -513,12 +522,12 @@
                'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used n 'supply-cap 23
                'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
                'mineral-patches (for/list ([i (in-range 8)])
-                                  (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 38.5 i)
+                                  (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (if (zero? i) 34.5 (+ 38.5 i))
                                         'minerals 1500 'mineral-contents 1500))
-               'ally-units (for/list ([i (in-range n)])
+               'ally-units (append returning (for/list ([i (in-range n)])
                              (hash 'id (+ 100 i) 'type 'probe 'x 35.0
                                    'y (if (>= i 12) 42.2 (+ 40.0 (* 0.4 i)))
-                                   'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))
+                                   'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
                'dead-unit-tags (case f [(9772) '(113)] [(9800) '(112)] [else '()])
                'enemy-units (if (<= 9768 f 9820)
                                 (list (hash 'id 300 'type 'oracle 'flying? #t 'x 35.0 'y 42.2
@@ -529,12 +538,12 @@
          (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
                 #:when (= 16 (fairplay-unit-cmd-ability-id cmd))
                 [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
-                #:when (<= 100 tag 111))
+                #:when (or (<= 100 tag 111) (memv tag '(114 115))))
            (check-true (<= f 9820))
-           (define y (+ 40.0 (* 0.4 (- tag 100))))
+           (define y (if (>= tag 114) 36.3 (+ 40.0 (* 0.4 (- tag 100)))))
            (check-true (> (* (- (fairplay-unit-cmd-target-y cmd) y) (- y 42.2)) 0))
            (set-add! sent tag))))
-     (check-equal? (set-count sent) 12)
+     (check-equal? (sort (set->list sent) <) '(100 101 102 103 104 105 106 107 108 109 110 111 114))
      (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht))))
    (test-case "The wire moves exposed miners after a death and releases them once safe"
      (for* ([attack '(marine oracle covered-oracle)]

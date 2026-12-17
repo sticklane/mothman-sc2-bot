@@ -1345,6 +1345,25 @@
                     [else (set! first-loss tick) #f]))
             (unanswered-air-attack? e miners)))
 
+     ;; A safe miner may already be walking back into the firing area.
+     ;; Match the observed Gather order to a live patch at this base.
+     (define (include-exposed-gatherers miners at-risk aircraft patches)
+       (define targets
+         (for/hasheqv ([mp (in-list patches)]
+                       #:when (and (exact-positive-integer? (hash-ref mp 'id #f))
+                                   (positive? (safe-int (or (hash-ref mp 'mineral-contents #f)
+                                                            (hash-ref mp 'minerals 0))))))
+           (values (hash-ref mp 'id) mp)))
+       (define threatened (list->seteq at-risk))
+       (define (inbound? w)
+         (define mp (hash-ref targets (hash-ref w 'order-target-id #f) #f))
+         (and mp
+              (eq? (sc2-canonical-order-ability (hash-ref w 'order-ability-id 0)) 'harvest-gather)
+              (worker-route-exposed? step-fp (hash-ref w 'x) (hash-ref w 'y)
+                                     (hash-ref mp 'x) (hash-ref mp 'y)
+                                     #:threat? (lambda (entry) (eq? (fp-entry-unit entry) aircraft)))))
+       (filter (lambda (w) (or (set-member? threatened w) (inbound? w))) miners))
+
      ;; A shared destination can send workers on the far side straight
      ;; through the attacker. Each group moves away on its dominant axis.
      (define (escape-side e w)
@@ -1855,7 +1874,7 @@
          (hash-set! base-meta-ht tid
                     (vector thx thy mcx mcy local-ws raiders-enter-now
                             (append synthetic-quarantine-raiders raiders-13.0)
-                            local-loss))
+                            local-loss near-mps))
 
          (cond
            [nuke-near-th?
@@ -2168,7 +2187,8 @@
                    (not (route-exposed? mx my x y))))))
 
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
-                                  #:raiders [raiders '()] #:pursuers [pursuers raiders] #:from-shelter? [resume? #f])
+                                  #:raiders [raiders '()] #:pursuers [pursuers raiders]
+                                  #:from-shelter? [resume? #f] #:sustained? [sustained? #f])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -2192,9 +2212,14 @@
                      [d (dist2d sx sy rcx rcy)]
                      [reach (+ (unit-collision-radius sym) (unit-collision-radius worker-sym)
                                (hash-ref (sc2-unit-combat-stats sym) 'ground-range))]
-                     [step (* worker-retry-sec (hash-ref (sc2-unit-combat-stats worker-sym) 'speed))]) ; governor-param: individual move retry in seconds
+                     [step (* worker-retry-sec (hash-ref (sc2-unit-combat-stats worker-sym) 'speed))]
+                     ;; During a sustained raid, leave room for the aircraft
+                     ;; to advance for a full retry interval.
+                     [buffer (if sustained?
+                                 (max step (* worker-retry-sec (hash-ref (sc2-unit-combat-stats sym) 'speed)))
+                                 step)])
                 (and (> d 0.0)
-                     (let* ([scale (/ (+ step (max 0.0 (- reach d))) d)]
+                     (let* ([scale (/ (max step (- (+ reach buffer) d)) d)]
                             [px (+ sx (* scale (- sx rcx)))]
                             [py (+ sy (* scale (- sy rcy)))])
                        (and (placement:placement-in-playable-bounds? px py)
@@ -2679,9 +2704,11 @@
                       local-ws))
             (define spread? (and lone-air (pair? at-risk) (sustained-air-raid? lone-air at-risk)))
             (define rotating
-              (if (and lone-air (not spread?))
-                  (focus-air-rotation tid last-line-loss lone-air at-risk)
-                  at-risk))
+              (cond
+                [spread?
+                 (include-exposed-gatherers local-ws at-risk lone-air (vector-ref bmeta 8))]
+                [lone-air (focus-air-rotation tid last-line-loss lone-air at-risk)]
+                [else at-risk]))
             (define wounded-set (for/seteqv ([w (in-list rotating)]) (hash-ref w 'id 0)))
             (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
               (define wv (hash-ref raid-evac-worker-ht wid #f))
@@ -2716,7 +2743,8 @@
                                      (if contact (hash-ref contact 'y) rcy)
                                      wounded-ws
                                      (or contact lone-air
-                                         (and (set-member? rotate-only tid) (car raiders-now)))))
+                                         (and (set-member? rotate-only tid) (car raiders-now)))
+                                     #:sustained? spread?))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
