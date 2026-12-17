@@ -185,6 +185,22 @@ class ProductionReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Combat evidence mismatch"):
             verify_losses(row, {"kills": [enemy, loss, loss]}, 1)
 
+    def test_zero_income_after_evacuation_survives_a_drop_below_24_workers(self):
+        def sample(t, workers, rate):
+            return [t, workers, 0, 0, 0, 0, 0, 0, {"rate": rate}]
+
+        def runs(samples):
+            return list(low_income_runs({"us": samples, "deaths": []}, {"buildings": []}, 1))
+
+        survivors = [sample(t, 20, 0) for t in range(14, 50, 7)]
+        self.assertEqual(runs(survivors)[0]["zero_samples"], 6)
+        start = [sample(0, 46, 300), sample(7, 26, 100)]
+        run, = runs(start + survivors + [sample(56, 20, 700)])
+        self.assertEqual((run["start"], run["end"], run["workers"]), (0, 49, [46, 20]))
+        self.assertEqual(run["zero_samples"], 6)
+        for middle in (sample(28, 0, 0), sample(28, 20, 1), sample(28, 20, -1), [28, 20]):
+            self.assertEqual(runs(survivors[:2] + [middle] + survivors[3:]), [])
+
     def test_low_income_spans_periods_and_counts_only_our_losses_in_the_run(self):
         def sample(t, rate=600, workers=30):
             return [t, workers, 0, 0, 0, 0, 0, 0, {"rate": rate}]
@@ -203,7 +219,7 @@ class ProductionReviewTests(unittest.TestCase):
             [450, 2, "Hatchery", 0, 0, 1120, None],
         ]}
         self.assertEqual(list(low_income_runs(row, game, 1)), [
-            {"start": 21, "end": 56, "samples": 6, "workers": [30, 30], "rate": 20, "lost": 1, "bases": 1,
+            {"start": 21, "end": 56, "samples": 6, "zero_samples": 0, "workers": [30, 30], "rate": 20, "lost": 1, "bases": 1,
                  "ready": 1, "pending": 1, "completed": [50]}
         ])
         for middle in ([], [sample(35, 960)], [sample(35, workers=23)], [[35, 30]]):

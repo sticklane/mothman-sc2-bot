@@ -354,6 +354,7 @@ def low_income_runs(row, game, side):
             "start": start,
             "end": end,
             "samples": len(run),
+            "zero_samples": sum(s[8]["rate"] == 0 for s in run),
             "workers": [run[0][1], run[-1][1]],
             "ready": ready,
             "pending": len(live) - ready,
@@ -369,10 +370,11 @@ def low_income_runs(row, game, side):
     for sample in row["us"]:
         # Regular tracker samples are 160 loops apart. A missing observation
         # breaks the run even if the two surrounding scores are low.
-        low = (
-            len(sample) > 8
-            and sample[1] >= 24
-            and 0 <= sample[8].get("rate", -1) < 32 * sample[1]
+        # An evacuation can leave a small surviving group with no income.
+        # Keep the workforce floor for partial slowdowns during expansion.
+        rate = sample[8].get("rate", -1) if len(sample) > 8 else -1
+        low = (rate == 0 and sample[1] > 0) or (
+            rate > 0 and sample[1] >= 24 and rate < 32 * sample[1]
         )
         if run and (not low or round((sample[0] - run[-1][0]) * FPS) > 160):
             yield from summarize()
