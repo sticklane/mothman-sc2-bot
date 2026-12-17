@@ -1,6 +1,7 @@
 """Show completed paired evidence for exactly one revision."""
 
 import json
+import re
 from collections import Counter
 from functools import lru_cache
 from html import escape
@@ -370,6 +371,26 @@ def order_panel(root):
     <div class="clips">{"".join(cards)}</div><p>{escape(study["test"])}</p></section>"""
 
 
+def featured_clips(root):
+    """Keep selected replay studies visible when the live playlist rotates."""
+    folder = root / "highlights"
+    cards = []
+    for item in document(folder / "studies.json").get("items", []):
+        key = item.get("key", "")
+        if not re.fullmatch(r"[a-z][a-z0-9-]+", key):
+            continue
+        if not all((folder / (key + ext)).is_file() for ext in (".mp4", ".jpg")):
+            continue
+        report = item.get("report", "")
+        if not re.fullmatch(r"situations-[0-9]+[.]html", report) or not (root / report).is_file():
+            continue
+        title = escape(item["title"])
+        cards.append(f"""<article id="{key}"><small>Replay study</small>
+        <h3>{title}</h3><video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{key}.mp4"></video>
+        <p>{escape(item["caption"])}</p><a href="{report}#{key}">See the replay and analysis</a></article>""")
+    return cards
+
+
 def gallery(root):
     out = root / "highlights"
     cards = []
@@ -385,6 +406,7 @@ def gallery(root):
         cards.append(f"""<article><small>{label} · {escape(job["revision"][:8])} · {job["result"]}</small>
         <h3>{title}</h3><video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{video.name}"></video>
         <p>{escape(job["caption"])}</p>{note}{link}</article>""")
+    cards.extend(featured_clips(root))
     if not cards:
         return ""
     return f"""<section id="clips"><h2>Fights from this run</h2><p>Tactical replays show recorded losses and building sites. Pro comparisons cover a local 30-second window that can extend beyond the clip. Use fullscreen for a closer look.</p>

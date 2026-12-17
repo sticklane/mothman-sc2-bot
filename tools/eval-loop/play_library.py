@@ -1,5 +1,6 @@
 """Publish the offline replay browser, collect drill priorities and rescan new recordings."""
 
+import argparse
 import fcntl
 import hashlib
 import json
@@ -311,12 +312,70 @@ def refresh_dashboard():
         logging.getLogger(__name__).exception("Dashboard refresh failed")
 
 
+def review_completed(out=OUTPUT):
+    """Catch up between simulations when the dedicated reviewer is absent."""
+    from decision_review import refresh_locked
+    from performance import publish as publish_performance
+    from run_clips import prepare
+
+    decisions = out / "decisions"
+    decisions.mkdir(exist_ok=True, parents=True)
+    with (out / "watch.lock").open("a") as watch, (decisions / "sync.lock").open("a") as sync:
+        try:
+            for lock in (watch, sync):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Replay review already active", flush=True)
+            return
+        runs = out.parent / "runs"
+        lanes = {"target", "screen", "confirm", "drill", "external", "attack", "defense"}
+        completed = sorted(
+            path for path in runs.glob("*/comparison.json")
+            if path.parent.name.rsplit("-", 1)[-1] in lanes
+        )
+        inbox = out.parent.parent / "inputs" / "pro-packs"
+        sources = completed + sorted(inbox.glob("*.zip")) + sorted(inbox.glob("*/*.SC2Replay"))
+        checkpoint = out / "completed-inputs.json"
+        stamp = encode([[str(f), f.stat().st_mtime_ns] for f in sources])
+        if not sources or (
+            checkpoint.exists() and checkpoint.read_text() == stamp
+            and not (decisions / "pending").exists()
+            and (decisions / "practice.json").exists()
+        ):
+            return
+        imported = False
+        try:
+            import_packs(inbox)
+            imported = True
+        except Exception:
+            logging.getLogger(__name__).exception("Replay pack import failed")
+        # Include older batches so an interrupted worker cannot leave a hole.
+        scan(out, roots=[inbox, *(p.parent for p in completed)], workers=2)
+        run(out, workers=2)
+        refresh_locked(out, decisions)
+        publish(out)
+        if imported:
+            save(checkpoint, stamp)
+        for task in (publish_performance, prepare):
+            try:
+                task(out.parent)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to refresh %s", task.__module__)
+        refresh_dashboard()
+
+
 def main():
     from decision_review import sync
     from performance import publish as publish_performance
     from run_clips import prepare
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--completed", action="store_true", help="Review finished arena batches once")
+    args = parser.parse_args()
     os.nice(10)
+    if args.completed:
+        review_completed()
+        return
     OUTPUT.mkdir(exist_ok=True, parents=True)
     with (OUTPUT / "watch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -612,5 +612,16 @@ if __name__ == "__main__":
     snaps = [("baseline", Path(base)), ("candidate", Path(candidate))]
     if lane in ("macro", "histogram"):
         sims(lane, snaps, Path(out))
+        if "--dry-run" not in sys.argv and Path(out).parent == HOME / "runtime/runs":
+            # Leave the SC2 lane free and preserve the simulation verdict
+            # even if a replay cannot be decoded or the review times out.
+            try:
+                subprocess.run(
+                    [sys.executable, "-Bu", str(HOME / "play_library.py"), "--completed"],
+                    check=True, timeout=600, cwd=HOME,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                print("Replay catch-up failed", error, flush=True)
+                save(Path(out) / "replay_error.json", {"error": str(error)})
     else:
         arena_pair(lane, snaps, Path(out), int(n), Path(plan), "--dry-run" in sys.argv)

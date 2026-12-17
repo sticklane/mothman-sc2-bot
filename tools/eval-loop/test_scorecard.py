@@ -250,6 +250,24 @@ class ReviewTest(unittest.TestCase):
             )
         self.assertIn("1,524", ladder(self.root))
 
+    def test_featured_replay_survives_playlist_rotation(self):
+        folder = self.root / "highlights"
+        folder.mkdir()
+        row = {"key": "early-pull", "title": "A & B", "caption": "<tag>", "report": "situations-2.html"}
+        (folder / "studies.json").write_text(json.dumps({"items": [
+            row, dict(row, key="../early-pull"), dict(row, report="https://example.com")
+        ]}))
+        (self.root / row["report"]).touch()
+        (folder / "early-pull.mp4").touch()
+        self.assertEqual(gallery(self.root), "")
+        (folder / "early-pull.jpg").touch()
+        (folder / "playlist.json").write_text('{"items":[]}')
+        html = gallery(self.root)
+        self.assertEqual(html.count("<video"), 1)
+        self.assertIn("A &amp; B", html)
+        self.assertIn("&lt;tag&gt;", html)
+        self.assertIn('href="situations-2.html#early-pull"', html)
+
     def test_clip_only_compares_same_place_and_time(self):
         job = {
             "key": "game",

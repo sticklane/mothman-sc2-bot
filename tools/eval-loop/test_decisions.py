@@ -66,6 +66,71 @@ def records(g):
     return {t: (ctx, y) for s, t, _, _, ctx, y in mining.extract(g) if s == 1}
 
 
+class CompletedReviews(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+
+        import play_library
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name) / "runtime/play"
+        self.runs = self.out.parent / "runs"
+        self.out.mkdir(parents=True)
+        (self.out / "decisions").mkdir()
+        (self.out / "decisions/practice.json").write_text("{}")
+        self.refresh = lambda: play_library.review_completed(self.out)
+        for module in (
+            "play_library.scan", "play_library.run", "play_library.publish",
+            "play_library.refresh_dashboard", "decision_review.refresh_locked",
+            "performance.publish", "run_clips.prepare",
+        ):
+            mock = patch(module)
+            setattr(self, module.split(".")[-1], mock.start())
+            self.addCleanup(mock.stop)
+
+    def batch(self, name):
+        folder = self.runs / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "comparison.json").write_text("{}")
+        return folder
+
+    def test_only_finished_matches_and_drills_are_reviewed(self):
+        old = self.batch("1-confirm")
+        self.batch("2-macro")
+        self.batch("3-histogram")
+        drill = self.batch("4-target")
+        (self.runs / "5-external").mkdir()
+        self.refresh()
+        roots = self.scan.call_args.kwargs["roots"]
+        self.assertEqual(roots[1:], [old, drill])
+        self.refresh()
+        self.assertEqual(self.scan.call_count, 1)
+        self.batch("5-external")
+        self.refresh()
+        self.assertEqual(self.scan.call_count, 2)
+        self.assertEqual(self.refresh_locked.call_count, 2)
+
+    def test_busy_watcher_and_interrupted_refresh_do_not_advance_checkpoint(self):
+        import fcntl
+
+        self.batch("1-drill")
+        decisions = self.out / "decisions"
+
+        for path in (self.out / "watch.lock", decisions / "sync.lock"):
+            with path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.refresh()
+        self.scan.assert_not_called()
+        self.refresh_locked.side_effect = RuntimeError("interrupted")
+        with self.assertRaises(RuntimeError):
+            self.refresh()
+        self.assertFalse((self.out / "completed-inputs.json").exists())
+        self.refresh_locked.side_effect = None
+        self.refresh()
+        self.assertEqual(self.scan.call_count, 2)
+
+
 class Decisions(unittest.TestCase):
     def test_follow_up_kills_are_local_directional_and_outcome_only(self):
         g = game()
