@@ -84,6 +84,41 @@
   (step 12048 null)
   (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-effect-circle-dodge-ht))))
 
+(test-case "A rounded click can leave overlapping projections without crossing the path"
+  (define path (list (vector 79.0 40.0 2.2 3.45 3.95 (cons 1.0 0.0))
+                     (vector 81.0 40.0 2.2 3.45 3.95 (cons 1.0 0.0))))
+  (check-false (worker-route-hazard path 80.0 40.0 81.0 45.0))
+  (check-true (vector? (worker-route-hazard path 80.0 39.9 81.0 45.0)))
+  (check-true (vector? (worker-route-hazard path 80.0 40.0 81.0 42.0)))
+  (check-true (vector? (worker-route-hazard path 80.0 40.0 87.0 45.0)))
+  (define crossing-storm (vector 81.0 43.0 1.5 2.35 2.85))
+  (check-eq? (worker-route-hazard (cons crossing-storm path) 80.0 40.0 81.0 45.0) crossing-storm))
+
+(test-case "Stationary miners escape a closing Nova before it reaches the line"
+  (define (orders direction)
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define obs
+      (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 40.0 'base-y 40.0 'natural-x 80.0 'natural-y 40.0
+            'enemy-x 130.0 'enemy-y 130.0 'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
+            'ally-buildings (list (unit 500 'hatchery 40.0 40.0))
+            'ally-units (for/list ([w workers]) (hash-set w 'order-ability-id 1183))))
+    (define (step f foes)
+      (define r (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units foes)
+                                        #:skip-sexp-roundtrip? #t))
+      (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+    (step 12000 null)
+    (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x 80.0 #:initial-cam-y 40.0)
+    (for*/list ([f (in-range 12004 12024 4)]
+                #:do [(define x (+ 71.0 (* direction (/ (- f 12004) 4))))]
+                [c (step f (list (hash-set (unit 220 'disruptor-phased x 40.0) 'facing 4.71)))]
+                #:when (= (fairplay-unit-cmd-ability-id c) 16)
+                [id (fairplay-unit-cmd-unit-tags c)] #:when (<= 100 id 111))
+      (check-true (> f 12004))
+      (check-true (> (abs (- (fairplay-unit-cmd-target-y c) 40.0)) 1.5))
+      id))
+  (check-equal? (orders -1) null)
+  (check-equal? (sort (remove-duplicates (orders 1)) <) (range 100 112)))
+
 (test-case "A pending return waits for the dodge and a clear route"
   (define fp (build-frame-perception 11000 workers null null null #:race 'Zerg))
   (define hall (sat-base-info 1 'hatchery 120.0 40.0 #t #f 12 16 #f '(801)))

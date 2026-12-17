@@ -294,6 +294,7 @@
   (define fp
     (build-frame-perception
      fr au ab eu eb
+     #:previous (rt-frame-perception rt)
      #:effects (hash-ref obs 'effects '())
      #:map-grids (hash-ref obs 'map-grids #f)
      #:minerals (hash-ref obs 'minerals 0)
@@ -8710,7 +8711,7 @@
                  (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y wx wy)
                  (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y tx ty 22.0 15.0))
         (define pre-zoned-circles
-          (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '()) cannon-hazards))
+          (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '()) cannon-hazards #:perception step-fp))
         (define pre-q-ht
           (hash-ref (rt-l2-scratch rt) 'v2-mine-quarantine-ht #f))
         (define co-mps
@@ -10645,7 +10646,7 @@
              (define warp-clearance 0.65) ; physics: ground unit clearance shared by the batch
              (define warp-zones
                (mld:extract-hostile-keepout-circles (hash-ref obs 'effects '())
-                                                     #:clearance warp-clearance))
+                                                     #:clearance warp-clearance #:perception step-fp))
              (define air-coverage (warp-in-air-coverage step-fp warp-clearance))
              (define (warp-pt-enemy-safe? wx wy fast-home?)
                (define in-static-killzone?
@@ -15345,6 +15346,7 @@
        (build-frame-perception
         frame (prepare-ally-units-for-tactics ally-units enemy-units enemy-bldgs tac-excl-tags)
         non-tumor-ally-bldgs enemy-units enemy-bldgs
+        #:previous step-fp
         #:effects (hash-ref obs 'effects '())
         #:map-grids map-grids
         #:minerals (hash-ref obs 'minerals 0) #:vespene (hash-ref obs 'gas 0)

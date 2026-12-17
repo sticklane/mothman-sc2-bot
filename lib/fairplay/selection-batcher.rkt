@@ -964,11 +964,7 @@
         (>= (/ (exact->inexact matched) (exact->inexact (length tags)))
             ORDER-MATCH-FRAC-THRESHOLD)])]))
 
-;; Splits point-move/attack intents into 2 wing sub-boxes when allow-2box-split?
-;; is #t, cooldown >= 18 loops, intents span >= 4.5 tiles, and both wings have
-;; >= 4 units; when < 4 units on a wing or 18-loop cooldown is active on a
-;; >= 4.5-tile split, steps the entire cohort to the larger safe wing target
-;; (never averaging opposite wings into the hazard center).
+;; One squad shares the same split cadence for formation and dodge clicks.
 (define (collapse-squad-point-group sb grp-sym ab-id queue? intents frame live-combat-cnt)
   (define prio (apply min (map intent-cmd-priority intents)))
   (define want-2box?
@@ -977,6 +973,15 @@
   (define cd-ready?
     (>= (- frame (hash-ref (selection-batcher-squad-2box-last-frame sb) grp-sym -1000)) ; governor-param: initial ready sentinel
         FAIRPLAY-2BOX-SPLIT-CD-LOOPS))
+  (define (admit-split? tags-a tags-b)
+    (define min-wing-tags 4) ; governor-param: minimum tags per selection box
+    (and cd-ready?
+         (>= (length tags-a) min-wing-tags)
+         (>= (length tags-b) min-wing-tags)
+         (begin
+           (hash-set! (selection-batcher-squad-2box-last-frame sb) grp-sym frame)
+           #t)))
+  (define (dodge? it) (eq? (intent-cmd-source it) 'tactical-dodge))
   (define first-i (car intents))
   (define farthest-i
     (argmax (lambda (it)
@@ -991,6 +996,36 @@
                      (intent-cmd-target-x farthest-i)
                      (intent-cmd-target-y farthest-i)))
   (cond
+    [(ormap dodge? intents)
+     ;; A blended exit can put the whole group inside the effect. Keep
+     ;; exact clicks, giving both dodge wings precedence over routine moves.
+     (define dodges (filter dodge? intents))
+     (define primary (argmax (lambda (it) (length (intent-cmd-unit-tags it))) dodges))
+     (define (same-point? a b)
+       (and (fl= (intent-cmd-target-x a) (intent-cmd-target-x b))
+            (fl= (intent-cmd-target-y a) (intent-cmd-target-y b))))
+     (define (other? it) (not (same-point? it primary)))
+     (define secondary (or (findf other? dodges) (findf other? intents)))
+     (define (tags-at point)
+       (canonical-sorted-tags
+        (append-map intent-cmd-unit-tags (filter (lambda (it) (same-point? it point)) intents))))
+     (define (click it tags)
+       (cons (intent-cmd-priority it)
+             (fairplay-unit-cmd ab-id 'point (intent-cmd-target-x it) (intent-cmd-target-y it)
+                                0 tags queue?)))
+     (define first-tags (tags-at primary))
+     (define second-tags (and secondary (tags-at secondary)))
+     (cond
+       [(and want-2box? secondary
+             (>= (fairplay-dist2d (intent-cmd-target-x primary) (intent-cmd-target-y primary)
+                                  (intent-cmd-target-x secondary) (intent-cmd-target-y secondary))
+                 FAIRPLAY-2BOX-MIN-SEP-TILES)
+             (admit-split? first-tags second-tags))
+        (list (click primary first-tags) (click secondary second-tags))]
+       [else
+        ;; With one click, leave unrelated movers on their current orders.
+        (define other-dodge-tags (append-map intent-cmd-unit-tags (filter other? dodges)))
+        (list (click primary (sort (append first-tags other-dodge-tags) <)))])]
     [(and want-2box? (>= span FAIRPLAY-2BOX-MIN-SEP-TILES))
      ;; Pick seed B as farthest from first-i, and seed A as farthest from seed B
      (define bx (intent-cmd-target-x farthest-i))
@@ -1012,12 +1047,8 @@
        (canonical-sorted-tags (append-map intent-cmd-unit-tags wing-b)))
      ;; Never split a 4..7-unit pack (or any squad where a wing has < 4 units) into < 4-unit sub-batches,
      ;; and never average opposite wings into the center of a Storm/Nova during cooldown!
-     (define min-wing-tags 4) ; governor-param: >= 4 tags per wing preserves avg_combat_batch_tags >= 4.0
      (cond
-       [(and cd-ready?
-             (>= (length wing-a-tags) min-wing-tags)
-             (>= (length wing-b-tags) min-wing-tags))
-        (hash-set! (selection-batcher-squad-2box-last-frame sb) grp-sym frame)
+       [(admit-split? wing-a-tags wing-b-tags)
         (append (collapse-single-point-batch prio grp-sym ab-id queue? wing-a)
                 (collapse-single-point-batch prio grp-sym ab-id queue? wing-b))]
        [else

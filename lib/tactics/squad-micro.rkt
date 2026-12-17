@@ -471,7 +471,11 @@
              (let ([pad (fl+ er 4.0)]) ; physics: visible-unit bbox + hazard radius + 4.0t vanguard buffer
                (and (fl>= px (fl- min-x pad)) (fl<= px (fl+ max-x pad))
                     (fl>= py (fl- min-y pad)) (fl<= py (fl+ max-y pad)))))))
-  (define out '())
+  (define out
+    (if fp
+        (filter (lambda (hz) (point-in-hazard-scan? (first hz) (second hz) (third hz)))
+                (nova-hazards fp))
+        '()))
   (define (add-pbomb-if-new! px py)
     (unless (for/or ([hz (in-list out)])
               (and (eq? (fourth hz) 'parasitic-bomb)
@@ -485,7 +489,7 @@
       (define er (live-hazard-radius ef et))
       (when (point-in-hazard-scan? ex ey er)
         (set! out (cons (list ex ey er et) out)))))
-  ;; Include live enemy and allied Purification Novas (`disruptor-phased`) and Parasitic Bomb dummies/buff-132 flyers
+  ;; Include Parasitic Bomb dummies and affected flyers.
   (when (frame-perception? fp)
     (define-values (qcx qcy qrad)
       (if has-bbox?
@@ -499,16 +503,12 @@
       (define ex0 (fp-entry-x ee))
       (define ey0 (fp-entry-y ee))
       (cond
-        [(and (disruptor-phased-fp-entry? ee) (point-in-hazard-scan? ex0 ey0 2.2))
-         (set! out (cons (list ex0 ey0 2.2 'purification-nova) out))] ; physics: 1.5t Nova + 0.7t margin
         [(and (parasitic-bomb-dummy-fp-entry? ee) (point-in-hazard-scan? ex0 ey0 3.0))
          (add-pbomb-if-new! ex0 ey0)]))
     (for ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) qcx qcy qrad))])
       (define ax0 (fp-entry-x ae))
       (define ay0 (fp-entry-y ae))
       (cond
-        [(and (disruptor-phased-fp-entry? ae) (point-in-hazard-scan? ax0 ay0 2.2))
-         (set! out (cons (list ax0 ay0 2.2 'purification-nova) out))] ; physics: 1.5t Nova + 0.7t margin
         [(and (parasitic-bomb-dummy-fp-entry? ae) (point-in-hazard-scan? ax0 ay0 3.0))
          (add-pbomb-if-new! ax0 ay0)]
         [(and (not (fp-entry-bldg? ae))
@@ -5855,9 +5855,11 @@
            (define ey (if near-e (fp-entry-y near-e) (squad-record-objective-y sq)))
            (define fdx (fl- ex scx))
            (define fdy (fl- ey scy))
-           (define fd (flmax 1.0 (flsqrt (fl+ (fl* fdx fdx) (fl* fdy fdy)))))
-           (define fux (fl/ fdx fd))
-           (define fuy (fl/ fdy fd))
+           ;; A ball at the squad center has no radial axis. Preserve full
+           ;; clearance even at zero separation and split across its motion.
+           (define fd (flsqrt (fl+ (fl* fdx fdx) (fl* fdy fdy))))
+           (define fux (if (fl> fd 0.0) (fl/ fdx fd) 1.0))
+           (define fuy (if (fl> fd 0.0) (fl/ fdy fd) 0.0))
            (define pux (fl- 0.0 fuy))
            (define puy fux)
            (define vcx-h (fairplay-tactical-budget-cam-x budget))
@@ -5986,12 +5988,17 @@
                   (and (eq? (squad-view-state sv) 'retreat)
                        (for/and ([hz (in-list hit-hzs)]) (eq? (fourth hz) 'lurker-spines))
                        (retreat-spine-axis affected eff-enemies hx hy back)))
+                (define flight
+                  (for/or ([hz (in-list hit-hzs)])
+                    (and (>= (length hz) 5) (eq? (fourth hz) 'purification-nova)
+                         (fifth hz))))
                 (define back-d (if spine-axis (vector-ref spine-axis 4) back))
                 (define-values (ox oy dx dy)
                   (cond
                     [baneling-only? (baneling-split-axis affected incoming scx scy hx hy hr)]
                     [spine-axis (values (vector-ref spine-axis 0) (vector-ref spine-axis 1)
                                         (vector-ref spine-axis 2) (vector-ref spine-axis 3))]
+                    [flight (values hx hy (- (car flight)) (- (cdr flight)))]
                     [else (values hx hy fux fuy)]))
                 (define lat-x (fl- 0.0 dy))
                 (define lat-y dx)

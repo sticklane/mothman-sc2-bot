@@ -73,8 +73,22 @@
     (define ay (- y (* t dy)))
     (and (or (not within) (<= (+ (* x x) (* y y)) (* (+ r within) (+ r within))))
          (<= (+ (* ax ax) (* ay ay)) (* r r))
-         (or (positive? dot)
-             (<= (+ (* (- x dx) (- x dx)) (* (- y dy) (- y dy))) (* r r)))
+         (or (<= (+ (* (- x dx) (- x dx)) (* (- y dy) (- y dy))) (* r r))
+             (and (positive? dot)
+                  ;; A rounded lateral click can approach one of two
+                  ;; overlapping samples while leaving the whole path.
+                  ;; Only allow this from inside the warning, moving
+                  ;; out on the same side, clear of the entire lane.
+                  (not (and (> (vector-length c) 5)
+                            (vector-ref c 5)
+                            (<= (+ (* x x) (* y y)) (* r r))
+                            (let* ([axis (vector-ref c 5)]
+                                   [vx (car axis)] [vy (cdr axis)]
+                                   [side (- (* vy x) (* vx y))]
+                                   [across (- (* vx dy) (* vy dx))])
+                              (and (>= (* side across) 0)
+                                   (> (abs across) (abs (+ (* vx dx) (* vy dy))))
+                                   (> (abs (+ side across)) r)))))))
          c)))
 
 ;; Re-evaluate live threats on every segment, even when both endpoints

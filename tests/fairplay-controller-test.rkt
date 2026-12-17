@@ -3378,6 +3378,47 @@
   ;;       radius, effect-id) across decode-effect-bytes & runtime obs hashes
   ;; ===========================================================================
 
+  (test-case "Dodge clicks survive ordinary moves, narrow exits and the shared split cooldown"
+    (define left '(1 2 3 4))
+    (define right '(5 6 7 8))
+    (define reserve '(9 10 11 12))
+    (define marines
+      (for/list ([tag (in-range 1 13)])
+        (hasheq 'id tag 'type 'marine 'x 100.0 'y 100.0 'hp 45 'max-hp 45)))
+    (define (controller)
+      (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                       #:initial-cam-x 100.0 #:initial-cam-y 100.0))
+    (define (move tags x [kind 'aoe-dodge])
+      (tactical-batch->intent-cmd
+       (tactical-command-batch 'main-army 'viewport-box #t 'batch-move kind tags 0 x 100.0 #f)))
+    (define (wire ctrl frame intents)
+      (define fp (build-frame-perception frame marines '() '() '() #:race 'Terran))
+      (define result (step-human-attention-controller! ctrl fp frame intents))
+      (sort (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands result))])
+              (check-equal? (fairplay-unit-cmd-ability-id cmd) 16)
+              (list (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-unit-tags cmd)))
+            < #:key car))
+    (for ([order (list values reverse)])
+      (define ctrl (controller))
+      ;; A larger routine move cannot claim the endangered group or pull
+      ;; either exit toward the middle. Both selection boxes are occupied.
+      (check-equal? (wire ctrl 100 (order (list (move left 95.0) (move right 105.0)
+                                                (move (append left reserve) 100.0 'move))))
+                    (list (list 95.0 left) (list 105.0 right)))
+      ;; The next click must use an actual exit, even under contention.
+      (check-equal? (wire ctrl 104 (order (list (move '(1 2 3 4 5) 94.0) (move '(6 7 8) 106.0)
+                                                (move reserve 106.0 'move))))
+                    (list (list 94.0 (append left right))))
+      (check-equal? (wire (controller) 100 (order (list (move left 96.0) (move right 98.0 'move))))
+                    (list (list 96.0 left)))
+      (check-equal? (wire (controller) 100 (order (list (move left 96.0) (move right 96.0 'move))))
+                    (list (list 96.0 (append left right))))
+      (check-equal? (wire (controller) 100 (order (list (move left 96.0) (move right 104.0 'move))))
+                    (list (list 96.0 left) (list 104.0 right)))
+      (check-equal? (wire (controller) 100 (order (list (move '(1 2 3 4 5) 98.0)
+                                                        (move '(6 7 8) 102.0))))
+                    (list (list 98.0 (append left right))))))
+
   (test-case "Wave 32 (a): 2-wing Storm split during 18f cooldown or <4-unit wing steps to safe wing instead of Storm midpoint"
     (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                   #:initial-cam-x 100.0

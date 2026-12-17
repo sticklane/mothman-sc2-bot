@@ -37,6 +37,8 @@
  (struct-out spatial-grid)
  (struct-out threat-summary)
  (struct-out frame-perception)
+ (struct-out fp-nova)
+ disruptor-phased-fp-entry?
 
  ;; Single-Pass Snapshot Builder
  build-frame-perception
@@ -552,6 +554,17 @@
   #:transparent)
 
 ;; Unified Layer 1 per-frame perception snapshot.
+(struct fp-nova (x y first vx vy) #:transparent)
+
+(define (disruptor-phased-fp-entry? e)
+  (define sym (fp-entry-sym e))
+  (or (eq? sym 'disruptor-phased)
+      (and (memq sym '(unknown unit other)) (not (fp-entry-bldg? e))
+           (let ([u (fp-entry-unit e)])
+             (or (eqv? (hash-ref u 'unit_type #f) 733) ; physics: DisruptorPhased
+                 (eqv? (hash-ref u 'type-id #f) 733)
+                 (eqv? (hash-ref u 'unit-type-id #f) 733))))))
+
 (struct frame-perception
   (;; Frame & economy metadata
    frame
@@ -597,6 +610,7 @@
    enemy-by-tag
    prismatic-alignment-tags
    revealed-tags
+   nova-tracks
    ;; Aggregate army & macro signals
    ally-army-supply
    ally-army-val
@@ -1293,6 +1307,7 @@
         [else #f])))
 
 (define (build-frame-perception frame ally-units ally-bldgs enemy-units enemy-bldgs
+                                #:previous [previous #f]
                                 #:effects [effects '()]
                                 #:map-grids [map-grids #f]
                                 #:minerals [minerals 0]
@@ -1316,6 +1331,27 @@
   (define enemy-by-tag (make-hasheqv))
   ;; Tags distinguish changes to individual squads even if the total is unchanged.
   (define prismatic-alignment-tags '())
+  ;; The engine reports constant facing even as a Nova turns. Measure
+  ;; displacement per loop only across consecutive visible observations.
+  (define nova-tracks #hasheqv())
+  (define (record-nova! e)
+    (when (and (disruptor-phased-fp-entry? e)
+               (not (fp-entry-hallucination? e))
+               (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))
+      (define id (fp-entry-tag e))
+      (define x (fp-entry-x e))
+      (define y (fp-entry-y e))
+      (define old (and previous (positive? id)
+                       (hash-ref (frame-perception-nova-tracks previous) id #f)))
+      (define dt (and old (- fr (frame-perception-frame previous))))
+      (define track
+        (cond
+          [(and dt (> dt 0))
+           (fp-nova x y (fp-nova-first old)
+                    (/ (- x (fp-nova-x old)) dt) (/ (- y (fp-nova-y old)) dt))]
+          [(and dt (zero? dt) (= x (fp-nova-x old)) (= y (fp-nova-y old))) old]
+          [else (fp-nova x y fr 0.0 0.0)]))
+      (set! nova-tracks (hash-set nova-tracks id track))))
   (define revealed-tags #hasheqv())
   (define (record-reveal! tag)
     (when (> tag 0) (set! revealed-tags (hash-set revealed-tags tag #t))))
@@ -1417,6 +1453,7 @@
                 (hash-inc! ally-in-prog-counts sym)))
           (when has-xy?
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
+            (record-nova! entry)
             (grid-insert! ally-all-cells x y entry)
             (set! ally-all-rev (cons entry ally-all-rev))
             (unless air?
@@ -1592,6 +1629,7 @@
           (hash-inc! enemy-counts sym)
           (when has-xy?
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
+            (record-nova! entry)
             (grid-insert! enemy-all-cells x y entry)
             (set! enemy-all-rev (cons entry enemy-all-rev))
             (unless air?
@@ -1950,6 +1988,7 @@
    enemy-by-tag
    prismatic-alignment-tags
    revealed-tags
+   nova-tracks
    ally-army-supply
    ally-army-val
    enemy-visible-army-val

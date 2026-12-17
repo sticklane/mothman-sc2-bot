@@ -732,6 +732,7 @@
                 (memq sq-id '(urgent-retreat disengage-retreat)))))
      (define src
        (cond
+         [(and req-vp? (eq? asym 'aoe-dodge)) 'tactical-dodge]
          [req-vp? 'tactical-viewport]
          [urgent-retreat-batch?
           (if (or (eq? asym 'disengage-retreat) (eq? sq-id 'disengage-retreat))
@@ -1179,7 +1180,7 @@
 
 (define (effective-intent-locality it)
   (cond
-    [(or (eq? (intent-cmd-source it) 'tactical-viewport)
+    [(or (memq (intent-cmd-source it) '(tactical-viewport tactical-dodge))
          (intent-cmd-allow-2box-split? it))
      'viewport-screen]
     [else

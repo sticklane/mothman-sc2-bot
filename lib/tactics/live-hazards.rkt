@@ -1,9 +1,12 @@
 #lang racket/base
 
 (require racket/flonum
-         "../perception/frame-perception.rkt")
+         "../perception/frame-perception.rkt"
+         (only-in "disruptor-micro.rkt" DISRUPTOR-NOVA-SPEED-PER-FRAME DISRUPTOR-NOVA-LIFETIME-FRAMES)
+         (only-in "../sc2-game-constants.rkt" SC2-SECONDS->FRAMES
+                  sc2-spell-effect-radius sc2-unit-combat-stats unit-collision-radius))
 
-(provide live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
+(provide nova-hazards live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
          GROUND-ONLY-HAZARD-SYMS AIR-ONLY-HAZARD-SYMS)
 
 (define LIVE-HAZARD-EFFECT-SYMS
@@ -36,16 +39,31 @@
     [(corrosive-bile) 1.5]  ; physics: 0.5t splash + 1.0t step buffer
     [else 2.0]))            ; physics: 2.0t Psi Storm / Blinding Cloud radius
 
-(define (disruptor-phased-fp-entry? fe)
-  (define sym (fp-entry-sym fe))
-  (or (eq? sym 'disruptor-phased)
-      (and (not (fp-entry-bldg? fe))
-           (memq sym '(unknown unit other))
-           (let ([u (fp-entry-unit fe)])
-             (and (hash? u)
-                  (or (equal? (hash-ref u 'unit_type #f) 733) ; physics: SC2 733 DisruptorPhased
-                      (equal? (hash-ref u 'type-id #f) 733) ; physics: SC2 733 DisruptorPhased
-                      (equal? (hash-ref u 'unit-type-id #f) 733))))))) ; physics: SC2 733 DisruptorPhased
+;; Cover the visible ball and its path during the time a Marine needs to
+;; clear the blast and its own radius. Never extrapolate beyond the spell
+;; lifetime. A first sighting supplies no direction, even if facing is set.
+(define nova-radius (sc2-spell-effect-radius 'purification-nova))
+(define nova-warning (+ nova-radius 0.7)) ; physics: unit radius and steering margin
+(define nova-horizon
+  (SC2-SECONDS->FRAMES (/ (+ nova-warning 1.25) ; physics: same clearance as the squad dodge
+                          (hash-ref (sc2-unit-combat-stats 'marine) 'speed))))
+
+(define (nova-hazards fp)
+  (for/fold ([out '()]) ([n (in-hash-values (frame-perception-nova-tracks fp))])
+    (define vx (fp-nova-vx n))
+    (define vy (fp-nova-vy n))
+    (define speed (sqrt (+ (* vx vx) (* vy vy))))
+    (define remaining (- DISRUPTOR-NOVA-LIFETIME-FRAMES
+                         (- (frame-perception-frame fp) (fp-nova-first n))))
+    (define reach (* (min speed DISRUPTOR-NOVA-SPEED-PER-FRAME) (min nova-horizon (max 0 remaining))))
+    (define direction (and (> reach (unit-collision-radius 'marine))
+                           (cons (/ vx speed) (/ vy speed))))
+    (define steps (if direction (inexact->exact (ceiling (/ reach (* 2.0 nova-radius)))) 0))
+    (for/fold ([zones out]) ([i (in-range (add1 steps))])
+      (define dt (if direction (* (/ reach speed) (/ i steps)) 0.0))
+      (cons (list (+ (fp-nova-x n) (* dt vx)) (+ (fp-nova-y n) (* dt vy))
+                  nova-warning 'purification-nova direction)
+            zones))))
 
 (define (live-hazard-type ef)
   (define raw (hash-ref ef 'type (hash-ref ef 'name 'none)))

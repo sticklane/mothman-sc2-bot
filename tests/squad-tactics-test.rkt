@@ -149,6 +149,43 @@
      (check-equal? (length escape) 1)
      (check-true (< (caar escape) 55.0)))
 
+   (test-case "Split across a tracked Nova path even when facing is constant or the centers coincide"
+     (define troops
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 1100 i) 'marine 80.0 (+ 78.25 (* 0.5 i)))))
+     (define tags (map (lambda (u) (hash-ref u 'id)) troops))
+     (define (observe frame x [prev #f] [id 1150])
+       (define nova (and x (hash-set (mk-unit id 'disruptor-phased x 80.0) 'facing 4.71)))
+       (build-frame-perception frame troops null (if nova (list nova) null) null
+                               #:previous prev #:race 'Terran))
+     (define (dodge fp)
+       (define reg (make-squad-registry))
+       (for ([id tags]) (hash-set! (squad-registry-tag-owner reg) id 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-objective-x! sq 110.0)
+       (set-squad-record-objective-y! sq 80.0)
+       (define sv (squad-view 'main-army 'commit tags #f 80.0 80.0 8.0 #f))
+       (define budget
+         (make-default-fairplay-tactical-budget #:frame (frame-perception-frame fp)
+           #:cam-x 80.0 #:cam-y 80.0 #:focused-squad-id 'main-army
+           #:camera-fixated? #t #:max-onscreen-batches 2 #:max-offscreen-batches 0))
+       (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'aoe-dodge))
+               (step-squad-micro! reg (make-squad-ability-state) fp (list sv) budget (make-order-ledger))))
+     (define start (observe 2000 71.0))
+     (define incoming (observe 2004 72.0 start))
+     (for ([fp (list incoming (observe 2000 80.0) (observe 2000 80.25))])
+       (define moves (dodge fp))
+       (check-equal? (length moves) 2)
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags moves) <) tags)
+       (define ys (map tactical-command-batch-target-y moves))
+       (check-true (< (apply min ys) 77.8))
+       (check-true (> (apply max ys) 82.2)))
+     (for ([fp (list start (observe 2008 71.0 incoming)
+                     (observe 2008 72.0 incoming) (observe 2008 72.0 incoming 1151)
+                     (observe 2008 #f incoming) (observe 1996 73.0 incoming)
+                     (observe 2044 73.0 (observe 2040 72.0 start)))])
+       (check-equal? (dodge fp) null)))
    (test-case "W41-1: extract-live-hazards includes allied disruptor-phased (2.2t) and cohorts dodge self-splash"
      (define zealots-8
        (for/list ([i (in-range 8)])

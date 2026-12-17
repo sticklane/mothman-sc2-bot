@@ -74,17 +74,23 @@
         [(and moving? (outward? tx ty)) (hash-set! escapes tag #f)]
         [(and next (outward? (car next) (cdr next))
               (outward? (coordinate (car next)) (coordinate (cdr next)))) (void)]
-        [else (hash-update! groups (cons hx hy) (lambda (ws) (cons w ws)) null)])))
-  (for ([(center ws) (in-hash groups)])
+        [else
+         (define flight (and hit (> (vector-length hit) 5) (vector-ref hit 5)))
+         (hash-update! groups (list hx hy flight) (lambda (ws) (cons w ws)) null)])))
+  (for ([(key ws) (in-hash groups)])
+    (define center (cons (first key) (second key)))
+    (define flight (third key))
     (define-values (cx cy) (worker-group-origin home ws))
-    (define ax (- cx (car center)))
-    (define ay (- cy (cdr center)))
+    ;; Between overlapping projections, a radial step toward either end
+    ;; crosses another circle. Try leaving perpendicular to the path first.
+    (define ax (if flight (car flight) (- cx (car center))))
+    (define ay (if flight (cdr flight) (- cy (cdr center))))
     (define angle (if (and (zero? ax) (zero? ay)) 0.0 (atan ay ax)))
     ;; Both flanks can share destinations. At a cliff, try shorter
     ;; steps and the other flank before abandoning a blocked direction.
     ;; Use the same legal point before and after camera fixation.
     (define (options sign)
-      (for*/list ([turn (in-list '(1 0 2 -1 -2 3 -3 4))]
+      (for*/list ([turn (in-list (if flight '(2 1 0 -2 -1 3 -3 4) '(1 0 2 -1 -2 3 -3 4)))]
                   [r (in-list (list (* 4.0 blast) (* 3.0 blast) (* 2.0 blast)))]
                   #:do [(define a (+ angle (* sign turn (/ pi 4))))
                         (define px (coordinate (+ cx (* r (cos a)))))
