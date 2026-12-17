@@ -182,6 +182,26 @@
      (check-false (step cliff (mk-many 'observer 4 44 42 1.0)))
      (check-false (step #f enemies)))
 
+   (test-case "A cut-off rally uses an open route behind a nearby hall"
+     (define (step #:wall [wall? #f] #:hall [hall? #t] #:attack [attack? #f]
+                   #:approach [approach? #t] #:cliff [cliff? #f])
+       (define (walk x y) (if (or (and wall? (= x 43)) (and cliff? (= x 24))) 0 1))
+       (define fp
+         (build-frame-perception
+          13000 '() (if hall? (list (mk-bldg 'hatchery 47.5 45.5)) '())
+          (append (mk-many 'marine 12 31 (if approach? 45 56) 1.0)
+                  (if attack? (mk-many 'marauder 4 49 46 1.0) '()))
+          '() #:map-grids (hasheq 'pathing-ref walk)))
+       (withdrawal-step fp 40.0 45.0 10.0 45.0))
+     (define sheltered (step))
+     (check-not-false sheltered)
+     (check-true (> (car sheltered) 50.0))
+     (check-equal? (modulo (inexact->exact (car sheltered)) 3) 0)
+     (check-equal? (step #:wall #t) (step #:wall #t #:hall #f))
+     (check-equal? (step #:attack #t) (step #:attack #t #:hall #f))
+     (check-true (> (car (step #:approach #f #:cliff #t)) 50.0))
+     (check-false (step #:approach #f)))
+
    (test-case "Resting army covers both staffed expansions around a ridge and yields to a raid"
      (define state (make-tactics-engine-state))
      (define owm (make-opponent-world-model 'Terran))

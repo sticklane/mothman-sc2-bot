@@ -60,6 +60,35 @@
                   (min worst (/ (- dot) (sqrt (* len2 before))))
                   worst)))))
 
+(define rear-pocket-radius 5.0) ; physics: same rear muster as the operation controller
+
+;; A short detour toward a distant hall can lead into a pocket against
+;; the map edge. Prefer the sheltered side of a reachable local hall.
+;; Score the actual minimap click so both camera paths share the decision.
+(define (nearby-shelter fp x y horizon foes clear?)
+  (define (separation vx vy)
+    (for/fold ([d2 +inf.0]) ([p (in-list foes)])
+      (min d2 (+ (sqr (- (car p) vx)) (sqr (- (cdr p) vy))))))
+  (define before (separation 0.0 0.0))
+  (for*/fold ([best #f] [score before] #:result best)
+             ([th (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) x y horizon))]
+              #:when (fp-entry-ready-dropoff? th)
+              #:do [(define hx (fp-entry-x th)) (define hy (fp-entry-y th))
+                    (define cover (separation (- hx x) (- hy y)))]
+              #:when (> cover (sqr lane-radius))
+              [dir (in-list kite-turns)])
+    (define px (quantize-minimap (+ hx (* rear-pocket-radius (car dir)))))
+    (define py (quantize-minimap (+ hy (* rear-pocket-radius (cdr dir)))))
+    (define vx (- px x))
+    (define vy (- py y))
+    (define d2 (separation vx vy))
+    (if (and (> d2 score) (> d2 cover)
+             (<= (+ (sqr vx) (sqr vy)) (sqr horizon))
+             (>= (max (abs (- px hx)) (abs (- py hy))) 3.0) ; physics: clear the 5x5 footprint
+             (clear? vx vy before))
+        (values (cons px py) d2)
+        (values best score))))
+
 ;; During a breach, an apparently clear base can be on the far side of
 ;; the attackers. Check the approach before the squad uses that anchor.
 ;; A distant click across a cliff can send SC2 pathing back into the fight.
@@ -83,19 +112,25 @@
            (and (opening-speed foes vx vy clearance2 #f)
                 (walkable-segment? walk x y vx vy)))
          (define scale (min 1.0 (/ horizon distance)))
+         ;; Reserve room to turn at the end of the two-step approach.
+         ;; A clear point just short of a cliff is still a dead end.
+         (define runway (min 1.0 (/ (+ horizon lane-radius) distance)))
          (and (>= (length foes) group-size)
-              (not (clear? (* scale dx) (* scale dy) (sqr lane-radius)))
-              ;; Keep the nearest safe heading, including a shorter step
-              ;; when the defenders are backed against a cliff.
-              (let ([ux (/ dx distance)] [uy (/ dy distance)]
-                    ;; A detour must preserve the nearest enemy's separation.
-                    [clearance2 (for/fold ([best (sqr horizon)]) ([p (in-list foes)])
-                                  (min best (+ (sqr (car p)) (sqr (cdr p)))))])
-                (for*/or ([radius (in-list (list stride (* 0.5 stride)))]
-                          [turn (in-list kite-turns)])
-                  (define px (snap (+ x (* radius (- (* ux (car turn)) (* uy (cdr turn)))))))
-                  (define py (snap (+ y (* radius (+ (* uy (car turn)) (* ux (cdr turn)))))))
-                  (and (clear? (- px x) (- py y) clearance2) (cons px py))))))))
+              (not (and (opening-speed foes (* scale dx) (* scale dy) (sqr lane-radius) #f)
+                        (walkable-segment? walk x y (* runway dx) (* runway dy))))
+              (or (and (> distance horizon)
+                       (nearby-shelter fp x y horizon foes clear?))
+                  ;; Keep the nearest safe heading, including a shorter step
+                  ;; when the defenders are backed against a cliff.
+                  (let ([ux (/ dx distance)] [uy (/ dy distance)]
+                        ;; A detour must preserve the nearest enemy's separation.
+                        [clearance2 (for/fold ([best (sqr horizon)]) ([p (in-list foes)])
+                                      (min best (+ (sqr (car p)) (sqr (cdr p)))))])
+                    (for*/or ([radius (in-list (list stride (* 0.5 stride)))]
+                              [turn (in-list kite-turns)])
+                      (define px (snap (+ x (* radius (- (* ux (car turn)) (* uy (cdr turn)))))))
+                      (define py (snap (+ y (* radius (+ (* uy (car turn)) (* ux (cdr turn)))))))
+                      (and (clear? (- px x) (- py y) clearance2) (cons px py)))))))))
 
 ;; Sample the actual click after rounding, including the destination.
 (define (walkable-segment? walk x y dx dy)

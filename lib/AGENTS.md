@@ -106,6 +106,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Modules:** `lib/tactics/tactics-engine.rkt`, `lib/tactics/squad-registry.rkt`, `lib/tactics/combat-sim.rkt`
 - **Owns:** Single authoritative army operational mode (`defend-home`, `pre-arc-hold`, `regroup-stage`, `flank-rotate`, `commit-push`, `retreat-regroup`), consuming Layer 1 `frame-perception`, Layer 1.5 `owm-control-signals`, and combat evaluation.
 - **Rules:**
+  - When a distant retreat route is blocked, check local shelter before sending a squad along the edge of the map. Test the rounded click with a clear approach, a wall, a contested hall and a reopened route.
   - Compare projected survival and withdrawal losses before sending defenders back into contact. Nominal army cost alone cannot reopen a losing fight. Test equal cost with healthy and injured defenders, including a last stand.
   - Route army intent through `step-tactics-engine!` and its squad assignments. Keep the operation controller as the sole authority for runtime army posture. Telemetry must never decide posture.
   - If a temporary combat effect changes a verdict, read it from the current perception frame for both sides and invalidate every cache that can reuse the verdict. Test activation, partial coverage and expiry with otherwise identical armies.
