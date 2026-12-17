@@ -137,6 +137,16 @@ def drill_changes(row):
             old, new = before["feint"].get(key), after["feint"].get(key)
             if all(type(v) in (int, float) and isfinite(v) for v in (old, new)) and f"{old:.1f}" != f"{new:.1f}":
                 changes.append(f"{title} {old:.1f} to {new:.1f} tiles")
+    if "moving-shot-micro" in (row.get("patterns") or []):
+        def movement(metrics):
+            units = (metrics.get("p1_weapon_activity") or {}).values()
+            if units and all("moving_cooldown_rises" in u and "moving_transitions" in u for u in units):
+                rises = sum(u["moving_cooldown_rises"] for u in units)
+                samples = sum(u["moving_transitions"] for u in units)
+                return f"{rises} across {samples} moving intervals"
+        old, new = movement(before), movement(after)
+        if old and new and old != new:
+            changes.append(f"Weapon cooldown rises under Move orders went from {old} to {new}")
     if before.get("focus") and after.get("focus"):
         check = after["focus_check"]
         for key, title in (("first_target", "First observed target"),

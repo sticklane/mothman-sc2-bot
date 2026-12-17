@@ -2488,6 +2488,59 @@
                                    [else
                                     (capital-air-retreat tx0 ty0 ux0 uy0 tempests near-cannons)]))))))))))))
 
+(define (live-weapon-contact? e)
+  (define u (fp-entry-unit e))
+  (and (not (fp-entry-hallucination? e))
+       (eqv? (hash-ref u 'display-type 1) 1)
+       (not (hash-ref u 'snapshot? #f))))
+
+;; Phoenixes can shoot while moving. Keep the wing together when a shorter
+;; range flier can close to firing distance before the next micro beat.
+(define (phoenix-moving-shot wing enemies)
+  (and (pair? wing)
+       (andmap (lambda (u) (eq? (uh-sym u) 'phoenix)) wing)
+       (let ()
+         (define own (lookup-sim-unit-profile 'phoenix))
+         (define-values (cx cy)
+           (for/fold ([sx 0.0] [sy 0.0]
+                      #:result (values (/ sx (length wing)) (/ sy (length wing))))
+                     ([u (in-list wing)])
+             (define-values (x y) (uh-xy u 0.0 0.0))
+             (values (+ sx x) (+ sy y))))
+         (define (clearance p)
+           (+ (sim-unit-profile-radius own) (sim-unit-profile-radius p)))
+         (define beat (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS))
+         (define-values (closest gap)
+           (for/fold ([best #f] [gap +inf.0])
+                     ([e (in-list enemies)] #:when (fp-entry-air? e))
+             (define foe (lookup-sim-unit-profile (fp-entry-sym e)))
+             (define range (current-air-range foe))
+             (define d (dist2d cx cy (fp-entry-x e) (fp-entry-y e)))
+             (define edge (- d (clearance foe)))
+             (if (and (< 0.0 range (current-air-range own))
+                      (> (sim-unit-profile-speed own) (sim-unit-profile-speed foe))
+                      (<= edge (+ range (* beat (sim-unit-profile-speed foe))))
+                      (< edge (current-air-range own))
+                      (< d gap))
+                 (values e d)
+                 (values best gap))))
+         (and closest (positive? gap)
+              (let* ([p (lookup-sim-unit-profile (fp-entry-sym closest))]
+                     [reach (+ (current-air-range own) (clearance p))]
+                     [step (min (- reach gap) (* beat (sim-unit-profile-speed own)))]
+                     [dx (* step (/ (- cx (fp-entry-x closest)) gap))]
+                     [dy (* step (/ (- cy (fp-entry-y closest)) gap))])
+                ;; Do not close on another weapon that covers the step.
+                (and (for/and ([e (in-list enemies)] #:when (live-weapon-contact? e))
+                       (define foe (lookup-sim-unit-profile (fp-entry-sym e)))
+                       (define x (- (fp-entry-x e) cx))
+                       (define y (- (fp-entry-y e) cy))
+                       (or (<= (+ (* x dx) (* y dy)) 0.0)
+                           (zero? (current-air-range foe))
+                           (> (dist2d cx cy (fp-entry-x e) (fp-entry-y e))
+                              (+ (current-air-range foe) (clearance foe) step))))
+                     (cons (clamp-playable (+ cx dx)) (clamp-playable (+ cy dy)))))))))
+
 ;; W57-P0-1: Clean 9.0t vs <=6.0t air-kiting step-back point for cooling Viking Fighters
 ;; against shorter-range enemy air (Battlecruiser 6t, VoidRay 6t, Mutalisk 3t, Corruptor 6t, Phoenix 5t, Banshee 6t).
 ;; Returns (cons kx ky) at 8.5..8.9t standoff from nearest shorter-range air threat within 9.5t, or #f.
@@ -6356,6 +6409,8 @@
                             (eq? (hash-ref uh 'alliance #f) 'neutral)
                             (eq? (hash-ref uh 'destructible? #f) #t))))
                  (and (not neutral-rock?)
+                      ;; Movement and focus fire must see the same live aircraft.
+                      (or (not (fp-entry-air? ee)) (live-weapon-contact? ee))
                       (intercept-contact? ee)
                       (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
                       (not (eqv? (and (hash? uh) (hash-ref uh 'cloak 0)) 1))
@@ -6475,9 +6530,6 @@
                    ([ee (in-list enemy-entries)]
                     #:when (and (fp-entry-air? ee)
                                 (positive? (fp-entry-tag ee))
-                                (not (fp-entry-hallucination? ee))
-                                (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
-                                (not (hash-ref (fp-entry-unit ee) 'snapshot? #f))
                                 (not (entry-is-spawned-submunition? ee))
                                 (not (memq (fp-entry-sym ee) HIGH-VALUE-CAPITAL-SHIP-SYMS))
                                 (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))))
@@ -7724,7 +7776,12 @@
                  (try-emit!
                   (tactical-command-batch sid 'viewport-box #t
                                           'batch-hold 'hold-position h-tags 0 #f #f #f))))))
-       (when (pair? pool)
+       (define moving-shot (phoenix-moving-shot pool enemy-entries))
+       (define move-wing?
+         (and moving-shot (point-in-safe-viewport? (car moving-shot) (cdr moving-shot))))
+       (when move-wing?
+         (try-emit-point! 'batch-move 'move (map uh-tag pool) (car moving-shot) (cdr moving-shot)))
+       (when (and (pair? pool) (not move-wing?))
        (define eff-pos-ctx
          (or pos-ctx-arg
              (build-combat-positioning-context pool (map fp-entry-unit enemy-entries)

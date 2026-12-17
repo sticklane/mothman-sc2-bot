@@ -97,6 +97,18 @@ class DashboardTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
+    def test_moving_weapon_activity_requires_observations_in_both_arms(self):
+        from result_pages import drill_changes
+
+        def arm(rises, steps):
+            return {"p1_weapon_activity": {"78": dict(moving_cooldown_rises=rises, moving_transitions=steps)}}
+
+        row = dict(patterns=["moving-shot-micro"], delta=0, baseline_metrics=arm(0, 0), metrics=arm(3, 50))
+        self.assertIn("0 across 0 moving intervals to 3 across 50", drill_changes(row)[0])
+        self.assertEqual(drill_changes(dict(row, delta=None)), [])
+        self.assertEqual(drill_changes(dict(row, baseline_metrics={"p1_weapon_activity": {"78": {}}})), [])
+        self.assertEqual(drill_changes(dict(row, patterns=[])), [])
+
     def test_tied_drill_outcomes_show_gains_and_losses_without_regrading(self):
         from result_pages import drill_details
 

@@ -436,23 +436,32 @@ class OrderEvidence:
                 continue
             key = (unit.tag, unit.unit_type)
             cd = unit.weapon_cooldown
-            current[key] = cd
+            order = unit.orders[0].ability_id if unit.orders else None
+            pos = getattr(unit, "pos", None)
+            xy = (pos.x, pos.y) if pos is not None and order == 16 else None
+            current[key] = cd, xy
             kind = str(unit.unit_type)
             if kind not in self.weapons:
-                self.weapons[kind] = Counter()
+                self.weapons[kind] = Counter(moving_transitions=0, moving_cooldown_rises=0)
             row = self.weapons[kind]
             row["unit_samples"] += 1
             if key in self.last_weapons:
                 row["transitions"] += 1
-                if cd > self.last_weapons[key]:
+                previous_cd, previous_xy = self.last_weapons[key]
+                # Require a Move order on both observations and actual displacement.
+                # A newly issued Move can follow a shot taken while stationary.
+                moving = xy is not None and previous_xy is not None and previous_xy != xy
+                if moving:
+                    row["moving_transitions"] += 1
+                if cd > previous_cd:
+                    if moving:
+                        row["moving_cooldown_rises"] += 1
                     row["cooldown_rises"] += 1
                     row.setdefault("first_rise_loop", obs.game_loop)
-            if unit.orders:
-                order = unit.orders[0].ability_id
-                if order == 16 and cd == 0:
-                    row["move_order_zero_cooldown"] += 1
-                elif order == 23:
-                    row["attack_order_samples"] += 1
+            if order == 16 and cd == 0:
+                row["move_order_zero_cooldown"] += 1
+            elif order == 23:
+                row["attack_order_samples"] += 1
         self.last_weapon_loop = obs.game_loop
         self.last_weapons = current
 

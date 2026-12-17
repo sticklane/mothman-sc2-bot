@@ -85,10 +85,31 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         observe(52, unit(2, 10, 23))
         rows = json.loads(json.dumps(self.ev.report()))["p1_weapon_activity"]
         self.assertEqual(rows["49"], dict(unit_samples=5, move_order_zero_cooldown=1,
+                                          moving_transitions=0, moving_cooldown_rises=0,
                                           transitions=2, cooldown_rises=1,
                                           first_rise_loop=44, attack_order_samples=2))
-        self.assertEqual(rows["53"], dict(unit_samples=1, attack_order_samples=1))
+        self.assertEqual(rows["53"], dict(unit_samples=1, attack_order_samples=1,
+                                          moving_transitions=0, moving_cooldown_rises=0))
         self.assertNotIn("p1_weapon_activity", arena.OrderEvidence().report())
+
+    def test_moving_fire_needs_displacement_and_move_at_both_samples(self):
+        def sample(loop, x, cd, order=16, kind=78):
+            u = NS(tag=1, unit_type=kind, alliance=1, weapon_cooldown=cd,
+                   orders=[NS(ability_id=order)], pos=NS(x=x, y=10))
+            self.ev.observe_weapons(NS(game_loop=loop, raw_data=NS(units=[u])))
+
+        sample(0, 1, 0, 23)
+        sample(4, 2, 8)  # shot before a move
+        sample(8, 2, 10)  # stationary
+        sample(12, 3, 6)
+        sample(16, 4, 12)
+        sample(16, 5, 13)  # duplicate loop
+        sample(20, 6, 14, kind=35)  # mode change
+        sample(24, 7, 15)
+        row = self.ev.report()["p1_weapon_activity"]["78"]
+        self.assertEqual(row["moving_transitions"], 2)
+        self.assertEqual(row["moving_cooldown_rises"], 1)
+        self.assertEqual(row["cooldown_rises"], 3)
 
     def test_blink_tracks_each_stalker_against_the_same_visible_enemy_position(self):
         def unit(tag, owner, kind, x, display=1):
