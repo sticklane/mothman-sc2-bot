@@ -41,7 +41,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p class="note">North is up. Coordinates are tracker map units. Building markers use initial sites, including unfinished structures. Positions come from the preceding 12 seconds. Sparse samples cannot prove a sealed wall, exact movement path, vision or attack orders.</p>
 <h2 id="ledger">Builds and combat</h2>
 <p class="note">Both sides of each game. Times use game speed Faster when available. A missing completion can mean a canceled building or missing data. Distance is measured from the original main.</p>
-<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="hallucinations">Hallucinations</button><button data-tab="kills">Combat losses</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
+<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="hallucinations">Hallucinations</button><button data-tab="kills">Combat losses</button><button data-tab="siege_fire">Siege Tank fire</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
 <div class="grid" id="tables"></div>
 <details id="method"><summary>Coverage and interpretation</summary>
 <p id="counts"></p>
@@ -281,7 +281,17 @@ for(const id of ['home','action','world'])$(id).onclick=()=>{zoom=id;draw()}
 $('sync').onclick=()=>{offset=0;draw()}
 function ledger(){
  const cols={hallucinations:['Cast','Side','Hallucination','Start','End','Last location','Enemy kill'],buildings:['Start','Side','Building','X, Y','From main','Ready','Gone'],born:['Time','Side','Unit or form','X, Y'],kills:['Time','Side lost','Loss','X, Y','Killer'],positions:['Time','Side','Unit','X, Y','Tag index'],upgrades:['Time','Side','Upgrade or change']}
+ cols.siege_fire=['Time','Side lost','Loss','X, Y','Fire','Tank tag']
  $('tables').innerHTML=pair().map(([game,who])=>{
+ if(tab==='siege_fire'){
+  const title='<section><h3>'+esc(who.name)+'</h3>'
+  if(!game.siege_fire&&game.born.some(r=>r[2]==='SiegeTankSieged'))return title+'<p>Tank fire has not been reviewed yet.</p></section>'
+  const shots=(game.siege_fire||[]).filter(r=>r[5]===who.side)
+  const friendly=shots.filter(r=>r[1]===who.side).length
+  return title+'<p>Our sieged Tanks killed '+(shots.length-friendly)+' enemies and '+friendly+' friendlies. The table includes both players and structures. Only lethal hits with a verified Tank tag count.</p>'+
+   table(cols[tab],(game.siege_fire||[]).map(([t,p,name,x,y,killer,tag])=>
+    [tm(t),p===who.side?'Us':'Them',name,x==null?'—':x+', '+y,p===killer?'Friendly':'Enemy',tag]))+'</section>'
+ }
  const rows=(game[tab]||[]).map(([t,p,name,x,y,v,z,ex,ey,enemy])=>{
   let row=[tm(t),p===who.side?'Us':'Them',name]
   if(tab!=='upgrades')row.push(x==null?'—':x+', '+y)

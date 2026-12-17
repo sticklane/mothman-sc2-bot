@@ -59,6 +59,42 @@ class SituationTests(unittest.TestCase):
             [None, None, None, None, []]])
         self.assertEqual([d.loop for d in _deaths(events, 13)], [10])
 
+    def test_siege_fire_checks_owner_mode_and_recycled_tags(self):
+        from types import SimpleNamespace
+        from play_review import parse
+
+        def unit(idx, side=1, name=b"Marine"):
+            return dict(_event="SUnitBornEvent", _gameloop=1, m_unitTagIndex=idx,
+                        m_unitTagRecycle=1, m_unitTypeName=name, m_controlPlayerId=side)
+
+        def death(idx, owner=1, recycle=1):
+            return dict(_event="SUnitDiedEvent", _gameloop=10, m_unitTagIndex=idx,
+                        m_unitTagRecycle=1, m_killerUnitTagIndex=9, m_killerPlayerId=owner,
+                        m_killerUnitTagRecycle=recycle, m_x=138, m_y=42)
+
+        events = [
+            unit(9, name=b"SiegeTank"), unit(1), unit(2, 2, b"Zergling"),
+            unit(3), unit(4), unit(5), death(5),
+            dict(_event="SUnitTypeChangeEvent", _gameloop=10, m_unitTagIndex=9,
+                 m_unitTagRecycle=1, m_unitTypeName=b"SiegeTankSieged"),
+            death(1), death(2), death(3, recycle=2), death(4, owner=2), death(9),
+        ]
+        archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
+                                  read_file=lambda _: b"")
+        protocol = SimpleNamespace(
+            decode_replay_header=lambda _: {"m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": 13},
+            decode_replay_details=lambda _: {"m_title": b"Map", "m_playerList": [
+                {"m_observe": 0, "m_name": n, "m_result": 0} for n in ("A", "B")]},
+            decode_replay_tracker_events=lambda _: iter(events),
+        )
+        tools = SimpleNamespace(StdlibMPQArchive=lambda _: archive, StdlibS2Protocol=protocol,
+                                decode_versioned=lambda *_: ({}, 0))
+        with patch("play_review._replay_tools", return_value=tools):
+            game = parse("test")
+        self.assertEqual(game["siege_fire"], [
+            [10, 1, "Marine", 138, 42, 1, "9.1"], [10, 2, "Zergling", 138, 42, 1, "9.1"]])
+        self.assertEqual([r[2] for r in game["kills"]], ["Zergling", "Marine"])
+
     def setUp(self):
         self.game = {
             "build": 75689,

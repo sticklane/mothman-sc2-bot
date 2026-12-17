@@ -236,6 +236,7 @@ def parse(path):
         "buildings": [],
         "born": [],
         "kills": [],
+        "siege_fire": [],
         "shades": [],
         "hallucinations": [],
         "positions": [],
@@ -340,6 +341,17 @@ def parse(path):
                 k = units.get(event.get("m_killerUnitTagIndex"))
                 if tag in buildings:
                     buildings[tag][6] = tick
+                # Keep friendly splash out of enemy-kill scores. A cancelled
+                # structure can also report its own player as the killer.
+                if (
+                    side in (1, 2) and killer in (1, 2) and name not in OMIT
+                    and k and k[0] == killer and k[1] == "SiegeTankSieged"
+                    and k[2][1] == event.get("m_killerUnitTagRecycle")
+                    and k[2] != tag and k[2] not in illusions
+                ):
+                    game["siege_fire"].append(
+                        [tick, side, name, x, y, killer, f"{k[2][0]}.{k[2][1]}"]
+                    )
                 if killer in (1, 2) and side == 3 - killer and name not in OMIT:
                     attacker = (
                         k[1]

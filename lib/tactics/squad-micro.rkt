@@ -6216,18 +6216,22 @@
            ;; Targets blocked only by the melee approach margin may clear
            ;; before a reloading gun can fire. They remain illegal shots.
            (define lead-only (make-hasheqv))
+           ;; Siege Tanks cannot move to complete another gun's attack order.
+           ;; Keep the firing arcs from the range check for each safe target.
+           (define guns-in-range (make-hasheq))
            (define-values (deeper-safe-es fallback-safe-es any-unsafe-in-rng?)
              (for/fold ([deep '()] [fb '()] [any-uns? #f]) ([ee (in-list gnd-enemies)])
                (define ex0 (fp-entry-x ee))
                (define ey0 (fp-entry-y ee))
-               (define-values (in-tank-rng? deeper-5-13?)
-                 (for/fold ([ir? #f] [dp? #f]) ([tu (in-list tank-u)])
+               (define-values (guns deeper-5-13?)
+                 (for/fold ([guns '()] [dp? #f]) ([tu (in-list tank-u)])
                    (define-values (tx0 ty0) (uh-xy tu scx scy))
                    (define d0 (dist2d tx0 ty0 ex0 ey0))
-                   (values (or ir? (and (fl>= d0 2.0) (fl<= d0 13.0))) ; physics: 2.0..13.0t Sieged Tank firing band
-                           (or dp? (and (fl>= d0 5.0) (fl<= d0 13.0)))))) ; physics: 5.0..13.0t deeper splash-safe band
+                   (if (and (fl>= d0 2.0) (fl<= d0 13.0)) ; physics: Siege Tank firing band
+                       (values (cons tu guns) (or dp? (fl>= d0 5.0))) ; physics: deeper splash-safe band
+                       (values guns dp?))))
                (cond
-                 [(not in-tank-rng?) (values deep fb any-uns?)]
+                 [(null? guns) (values deep fb any-uns?)]
                  [else
                   (define is-melee-e? (melee-enemy-entry? ee))
                   (define tank-ff-scan-r (if is-melee-e? 2.65 1.65)) ; physics: 2.65t lead guard for charging melee vs 1.65t Tank blast radius
@@ -6254,9 +6258,33 @@
                                 (point-in-budget-viewport? budget ex0 ey0))
                        (hash-set! lead-only (fp-entry-tag ee) #t))
                      (values deep fb #t)]
-                    [(and (= f-cnt 0) deeper-5-13?) (values (cons ee deep) fb any-uns?)]
-                    [else (values deep (cons ee fb) any-uns?)])])))
-           (define safe-tank-es (if (pair? deeper-safe-es) (reverse deeper-safe-es) (reverse fallback-safe-es)))
+                    [else
+                     (hash-set! guns-in-range ee (reverse guns))
+                     (if (and (= f-cnt 0) deeper-5-13?)
+                         (values (cons ee deep) fb any-uns?)
+                         (values deep (cons ee fb) any-uns?))])])))
+           (define (unassigned? u)
+             (define tag (uh-tag u))
+             (not (or (hash-has-key? local-acted tag) (hash-has-key? acted-tags tag))))
+           ;; Prefer shared fire within a safe band. Never let an invisible
+           ;; target with more guns in range displace a legal shot.
+           (define (shared-targets entries)
+             (for/fold ([best '()] [size 0] #:result best)
+                       ([ee (in-list entries)]
+                        #:do [(define enemy (fp-entry-unit ee))]
+                        #:when (and (positive? (fp-entry-tag ee))
+                                    (not (eqv? (hash-ref enemy 'cloak 0) 1)) ; physics: undetected
+                                    (not (hash-ref enemy 'snapshot? #f))
+                                    (eqv? (hash-ref enemy 'display-type 1) 1) ; physics: visible
+                                    (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))))
+               (define n (count unassigned? (hash-ref guns-in-range ee)))
+               (cond [(> n size) (values (list ee) n)]
+                     [(and (positive? n) (= n size)) (values (cons ee best) n)]
+                     [else (values best size)])))
+           (define (shot-options)
+             (define deep (shared-targets deeper-safe-es))
+             (if (pair? deep) deep (shared-targets fallback-safe-es)))
+           (define safe-tank-es (shot-options))
            (define tfe0 (select-squad-focus-enemy tank-u safe-tank-es scx scy #:nuke-points active-nuke-pts))
            (define safe-redirect-bldg
              (and (not tfe0)
@@ -6282,12 +6310,20 @@
            (define tfe (or tfe0 safe-redirect-bldg))
            (cond
              [(and tfe (point-in-budget-viewport? budget (fp-entry-x tfe) (fp-entry-y tfe)))
-              (define before-shot rem)
-              (try-emit!
-               (tactical-command-batch sid 'viewport-box #t
-                                       'batch-attack-unit 'attack
-                                       (map uh-tag tank-u) (fp-entry-tag tfe) #f #f #f))
-              (set! covering-fire? (< rem before-shot))]
+              (define reserved (+ reserve-batches (if (pair? main-u) 1 0) (if (pair? air-only-u) 1 0)))
+              (let shoot ([target tfe] [pending tank-u])
+                (define guns (filter unassigned? (hash-ref guns-in-range target)))
+                (define before-shot rem)
+                (try-emit!
+                 (tactical-command-batch sid 'viewport-box #t
+                                         'batch-attack-unit 'attack
+                                         (map uh-tag guns) (fp-entry-tag target) #f #f #f))
+                (when (< rem before-shot)
+                  (set! covering-fire? #t)
+                  (when (and (> rem reserved) (< (length guns) (length pending)))
+                    (define rest (filter unassigned? pending))
+                    (define next (select-squad-focus-enemy rest (shot-options) scx scy #:nuke-points active-nuke-pts))
+                    (when next (shoot next rest)))))]
              [(and (not tfe) any-unsafe-in-rng?)
               (define unsiege-tags
                 (for/fold ([acc '()] #:result (reverse acc)) ([tu (in-list tank-u)])
