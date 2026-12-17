@@ -20,7 +20,7 @@
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
-         (only-in "combat-sim.rkt" bunker-manned?)
+         (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq)
          "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point)
          "concave-positioning.rkt"
@@ -797,7 +797,48 @@
        (not (enemy-hash-fog-snapshot? u))
        (eqv? (or (hash-ref u 'display-type #f) (hash-ref u 'display_type 1)) 1)))
 
-(define (fragile-flyer-aa-retreat-target st fp u map-nat-x map-nat-y frame #:parent-view [parent-view #f])
+(define (urgent-detector-point budget tx ty)
+  (define cx0 (fairplay-tactical-budget-cam-x budget))
+  (define cy0 (fairplay-tactical-budget-cam-y budget))
+  (define hw0 (flmax 5.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 1.5)))
+  (define hh0 (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 1.5)))
+  (values (flmax (fl- cx0 hw0) (flmin (fl+ cx0 hw0) tx))
+          (flmax (fl- cy0 hh0) (flmin (fl+ cy0 hh0) ty))))
+
+;; A detector can leave the anti-air warning radius without losing the
+;; cloaked targets its squad is shooting. Keep the original escape direction.
+(define (covered-escape fp nearby ux uy dx dy budget)
+  (define grid (frame-perception-enemy-all-grid fp))
+  (define reach 10.5) ; physics: 11 tile detection radius with half a tile of margin
+  (define farthest
+    (for/fold ([d #f]) ([e (in-list nearby)])
+      (define target (fp-entry-unit e))
+      (if (and (enemy-hash-live-visible? target)
+               (eqv? (hash-ref target 'cloak #f) 2) ; physics: CloakedDetected
+               (not (hash-ref target 'is-shimmer? #f)))
+          (flmax (or d 0.0) (dist2d ux uy (fp-entry-x e) (fp-entry-y e)))
+          d)))
+  (and farthest (fl< farthest reach)
+       (let* ([step (fl- reach farthest)]
+              [x (clamp-playable-xy (fl+ ux (fl* step dx)))]
+              [y (clamp-playable-xy (fl+ uy (fl* step dy)))])
+         (define-values (tx ty) (urgent-detector-point budget x y))
+         (and (point-in-budget-viewport? budget ux uy)
+              (fl= x tx) (fl= y ty)
+              (not (fp-grid-ormap-within
+                    grid x y (fl+ step 15.5) ; physics: Tempest range plus firing margin
+                    (lambda (e d2)
+                      (define r (enemy-aa-air-range (fp-entry-unit e)))
+                      (or (and (hash-has-key? ENEMY-AA-THREAT-SYMS (fp-entry-sym e))
+                               (<= d2 (sqr FRAGILE-FLYER-AA-RETREAT-RADIUS)))
+                          (and (fl> r 0.0)
+                               (<= (point-segment-dist-sq (fp-entry-x e) (fp-entry-y e) ux uy x y)
+                                   (sqr (fl+ r FRAGILE-FLYER-AA-ARC-BUFFER-TILES))))))))
+              (cons x y)))))
+
+(define (fragile-flyer-aa-retreat-target st fp u map-nat-x map-nat-y frame
+                                          #:parent-view [parent-view #f]
+                                          #:escort-budget [escort-budget #f])
   (cond
     [(not (and (frame-perception? fp) (hash? u))) #f]
     [(not (memq (uh-sym u) '(observer overseer raven oracle viper))) #f]
@@ -813,10 +854,12 @@
      (define u-msh (flmax 0.0 (to-fl (hash-ref u 'max-shield (hash-ref u 'max-shields (if (eq? usym 'oracle) 60.0 0.0))) 0.0)))
      (define u-sh-frac (if (fl> u-msh 0.0) (fl/ u-sh u-msh) 1.0))
      ;; W68-P0-3: Scan enemy AA firing arcs (`air_range + 1.5t`) plus standard retreat radius
+     (define nearby
+       (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                             ux uy (flmax FRAGILE-FLYER-AA-RETREAT-RADIUS 15.5))) ; physics: Tempest range plus firing margin
      (define-values (near-aa aa-in-arc-cnt nearest-arc-aa)
        (for/fold ([best #f] [bd 999.0] [acnt 0] [abest #f] [abd 999.0] #:result (values best acnt abest))
-                 ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
-                                                     ux uy (flmax FRAGILE-FLYER-AA-RETREAT-RADIUS 15.5)))]) ; physics: covers up to 14.0t Tempest + 1.5t arc
+                 ([ee (in-list nearby)])
          (define esym (fp-entry-sym ee))
          (define eu (fp-entry-unit ee))
          (define d0 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
@@ -908,8 +951,16 @@
                      [hd (flmax 1.0 (flsqrt (fl+ (fl* hdx hdx) (fl* hdy hdy))))])
                 (values (fl/ hdx hd) (fl/ hdy hd)))))
         (define bd0 (flmax 0.001 (flsqrt (fl+ (fl* bx0 bx0) (fl* by0 by0)))))
-        (cons (clamp-playable-xy (fl+ ux (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES (fl/ bx0 bd0))))
-              (clamp-playable-xy (fl+ uy (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES (fl/ by0 bd0)))))])]))
+        (define dx (fl/ bx0 bd0))
+        (define dy (fl/ by0 bd0))
+        (or (and escort-budget parent-view
+                 (memq usym '(observer overseer raven))
+                 (memq (squad-view-state parent-view) '(stage commit defend))
+                 (not lost-hp?) (zero? aa-in-arc-cnt)
+                 (pair? (frame-perception-enemy-cloaked-or-burrowed fp))
+                 (covered-escape fp nearby ux uy dx dy escort-budget))
+            (cons (clamp-playable-xy (fl+ ux (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES dx)))
+                  (clamp-playable-xy (fl+ uy (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES dy)))))])]))
 
 ;; W68-P0-3: Unified CG 3 rear-of-centroid standoff anchor (3.5..5.0t behind frontline centroid
 ;; along the vector directly away from nearest enemy combat threat).
@@ -7344,8 +7395,6 @@
          (define fix? (fairplay-tactical-budget-camera-fixated? budget))
          (define cx0 (fairplay-tactical-budget-cam-x budget))
          (define cy0 (fairplay-tactical-budget-cam-y budget))
-         (define hw0 (flmax 5.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 1.5)))
-         (define hh0 (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 1.5)))
          (define vis-tags
            (if fix?
                (filter (lambda (t)
@@ -7354,8 +7403,8 @@
                                   (point-in-budget-viewport? budget ux uy))))
                        tags)
                '()))
-         (define eff-on-tx (if urgent? (flmax (fl- cx0 hw0) (flmin (fl+ cx0 hw0) tx)) tx))
-         (define eff-on-ty (if urgent? (flmax (fl- cy0 hh0) (flmin (fl+ cy0 hh0) ty)) ty))
+         (define-values (eff-on-tx eff-on-ty)
+           (if urgent? (urgent-detector-point budget tx ty) (values tx ty)))
          (cond
            [(and fix?
                  (pair? vis-tags)
@@ -7501,10 +7550,19 @@
      ;; 1a. Fragile Flyer <=11.0t Enemy AA / Recent-HP-Loss Retreat Reflex (Observer/Overseer/Raven)
      (define retreating-flyer-pts '())
      (define retreating-set (make-hasheqv))
-     (for ([t (in-list (append raven-tags mobile-det-tags))])
+     ;; A shared retreat averages destinations. Only shorten a single
+     ;; on-screen detector's escape where the precise point can be issued.
+     (define flyers (append raven-tags mobile-det-tags))
+     (define escort-budget
+       (and (= (length flyers) 1)
+            (fairplay-tactical-budget-camera-fixated? budget)
+            (< (onscreen-batches-used) (fairplay-tactical-budget-max-onscreen-batches budget))
+            budget))
+     (for ([t (in-list flyers)])
        (define u (fp-ally-unit-by-tag fp t))
        (define rpt
-         (and u (fragile-flyer-aa-retreat-target st fp u map-nat-x map-nat-y frame #:parent-view parent-view)))
+         (and u (fragile-flyer-aa-retreat-target st fp u map-nat-x map-nat-y frame
+                                                  #:parent-view parent-view #:escort-budget escort-budget)))
        (when rpt
          (hash-set! retreating-set t #t)
          (set! retreating-flyer-pts (cons (list t (car rpt) (cdr rpt)) retreating-flyer-pts))))

@@ -51,6 +51,44 @@
   (test-suite
    "Wave 63 Lane W63-P1-4: Squad Abilities Widow Mine >= 358f Dwell Enforcement"
 
+   (test-case "An escort can back out of Stalker proximity while keeping both traps revealed"
+     (define det (mk-wm-unit 41 'overseer 74 90))
+     (define squad (squad-view 'main-army 'commit '(42) #f 75.0 88.0 2.0 #f))
+     (define support (squad-view 'detectors-support 'stage '(41) 'main-army 74.0 90.0 0.0 #f))
+     (define traps (list (mk-wm-unit 51 'oracle-stasis-trap 80 86 #:cloak 2)
+                         (mk-wm-unit 52 'oracle-stasis-trap 80 89 #:cloak 2)))
+     (define (orders #:seen [seen traps] #:enemy-x [ex 84] #:state [state 'commit]
+                     #:unit [u det] #:st [st (make-squad-ability-state)] #:frame [f 180])
+       (define fp (build-frame-perception f (list u (mk-wm-unit 42 'hydralisk 75 88))
+                   '() (cons (mk-wm-unit 61 'stalker ex 89) seen) '() #:race 'Zerg))
+       (define bs (step-detector-support-tether!
+                   st fp support (list (struct-copy squad-view squad [state state]) support)
+                   (hasheqv 0 (hasheq 'nat-x 32.0 'nat-y 90.0))
+                   (make-default-fairplay-tactical-budget
+                    #:frame f #:cam-x 75.0 #:cam-y 88.0 #:camera-fixated? #t
+                    #:focused-squad-id 'main-army #:max-onscreen-batches 3)
+                   (make-order-ledger)))
+       (define b (findf (lambda (b) (memv 41 (tactical-command-batch-unit-tags b))) bs))
+       (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+     (define (distance p x y) (magnitude (make-rectangular (- (car p) x) (- (cdr p) y))))
+     (define p (orders))
+     (check-true (> (distance p 84 89) FRAGILE-FLYER-AA-RETREAT-RADIUS))
+     (for ([y '(86 89)]) (check-true (<= (distance p 80 y) 10.5)))
+     (define full (orders #:seen '()))
+     (check-equal? (orders #:state 'retreat) full)
+     (check-equal? (orders #:seen (map (lambda (u) (hash-set u 'display-type 2)) traps)) full)
+     (check-equal? (orders #:seen (map (lambda (u) (hash-set u 'cloak 1)) traps)) full)
+     (check-equal? (orders #:enemy-x 80) (orders #:enemy-x 80 #:seen '()))
+     ;; Crossing the rear Tempest's firing arc would make a short stop unsafe.
+     (define flank (mk-wm-unit 62 'tempest 57 90))
+     (check-equal? (orders #:seen (cons flank traps)) full)
+     (define dt (mk-wm-unit 53 'dark-templar 80 86 #:cloak 2))
+     (check-equal? (orders #:seen (list dt)) p)
+     (check-equal? (orders #:seen (list (hash-set dt 'is-shimmer? #t))) full)
+     (define st (make-squad-ability-state))
+     (orders #:st st)
+     (check-equal? (orders #:st st #:frame 184 #:unit (hash-set det 'hp 80.0)) full))
+
    (test-case "A retreat redirects an offensive shade and keeps a safe return open"
      (define adepts (for/list ([i (in-range 3)]) (mk-wm-unit (+ 71 i) 'adept 80 (+ 79 i))))
      (define guards (list (mk-wm-unit 81 'stalker 86 79) (mk-wm-unit 82 'stalker 86 81)))
