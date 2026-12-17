@@ -965,6 +965,7 @@
       (define peak-army-supply 0)
       (define last-game-loop 0)
       (define last-logged-saving-for #f)
+      (define last-expansion #f)
       (define last-chrono-plan #f)
       (define priority-logs-emitted 0)
       (define state-logs-emitted 0)
@@ -1244,9 +1245,14 @@
                 (set! sum-runtime-ms (+ sum-runtime-ms (- t-rt-1 t-obs-1)))
                 (set! sum-translate-ms (+ sum-translate-ms (- t-tr-1 t-rt-1)))
 
+                ;; A funded expansion may appear for one step between samples.
+                (define expansion (and (string? prio-line) (regexp-match #rx" expansion=([^ ]+)" prio-line)))
+                (define expansion-started? (and expansion (not (equal? expansion last-expansion))))
+                (set! last-expansion expansion)
                 (when (and (string? prio-line)
                            (not (string=? prio-line ""))
-                           (or (= (modulo total-steps 28) 0)
+                           (or expansion-started?
+                               (= (modulo total-steps 28) 0)
                                (not (equal? cur-saving-for last-logged-saving-for))))
                   (set! last-logged-saving-for cur-saving-for)
                   (set! priority-logs-emitted (add1 priority-logs-emitted))

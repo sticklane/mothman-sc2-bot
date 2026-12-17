@@ -56,6 +56,7 @@
          worker-expand-plan-confirm-scout-priority
          worker-expand-plan-early-survival-deficit?
          worker-expand-plan-holding-third?
+         expansion-mining-summary
          pvz-forge-headroom
          zvz-splash-step
          splash-step-minerals
@@ -547,6 +548,15 @@
 (define (worker-expand-plan-holding-third? plan)
   (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
   (and (vector? v) (vector-ref v 3)))
+
+;; Keep expansion diagnostics with the step's ledger. This records the
+;; original decision inputs even if the worker policy changes later.
+(define expansion-mining-samples (make-weak-hasheq))
+(define (expansion-mining-summary ledger)
+  (define v (hash-ref expansion-mining-samples ledger #f))
+  (if v
+      (format "live=~a/~a mineral_slots=~a" (vector-ref v 0) (vector-ref v 1) (vector-ref v 2))
+      "live=unknown"))
 
 ;; Pure 2:30..6:30 (150..390s) All-In Survival Floor:
 ;; Computes dynamic standing-army floor proportional to confirmed/OWM enemy army + production count
@@ -2441,10 +2451,12 @@
         (and under-attack? (>= home-val-18 100.0)))) ; physics: >= 100 inner-18t combat value fallback
   (define total-live-mineral-patches
     (quotient optimal-live-mineral-slots 2)) ; physics: 2 optimal mineral harvesters per live mineral patch
+  ;; A newly completed natural can have a partial mineral sample. Apply
+  ;; the same post-opening check as the depletion forecast before giving
+  ;; a replacement base survival priority over the first defenders.
   (define mined-out-emergency-expand?
-    (and (>= r-bases 1)
-         (< t-bases max-bases-cap)
-         (= pend-bases 0)
+    (and check-depletion-horizon-we?
+         (>= r-bases 1)
          (or (< live-mining-bases (min 2 t-bases)) ; physics: initial bases mined out (< 2 live mining bases)
              (and (>= r-bases 2)
                   (< total-live-mineral-patches WE-MINED-OUT-PATCH-MIN-CNT) ; physics: < 12 live patches (<= 1.5 mining bases left)
@@ -3268,6 +3280,9 @@
   ;; Compute `W*` physical base capacity from ALL living grounded TownHalls with remaining
   ;; mineral patches (plus 0.5 weight = 8 workers per TownHall at >= 55% build progress),
   ;; discounting a TownHall ONLY if HP < 25% under active lethal siege with 0 defenders.
+  (when (or want-expand-now? (positive? same-step-exp-cnt))
+    (hash-set! expansion-mining-samples ledger
+               (vector live-mining-bases r-bases optimal-live-mineral-slots)))
   (define exp-active? (or (> pend-bases 0) want-expand-now? (reservation-has-expand? ledger)))
   (define exp-sym (race-expand-sym race))
   (define th-build-sec

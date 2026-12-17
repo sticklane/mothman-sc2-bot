@@ -9771,6 +9771,60 @@
                  (eq? (ledger-request-id r) 'hatchery))
                "w58-l4-1c: Actively breached 2-base Zerg under Main Reaper rush holds greedy 3rd Hatchery"))
 
+;; A just-completed natural can have absent or zero-valued patch observations.
+;; Keep the first defenders funded even when there is cash for a third base.
+(let ()
+  (define (patches x amount)
+    (for/list ([i (in-range 8)])
+      (hasheq 'x (+ x i) 'y 47.0 'mineral-contents amount)))
+  (define main-line (patches 40 1200))
+  (define (defense-input frame minerals bank)
+    (define fp
+      (build-frame-perception
+       frame '() (list (mk-fp-unit 1 'hatchery 42 42) (mk-fp-unit 2 'hatchery 68 42)) '() '()
+       #:race 'Zerg #:minerals bank #:vespene 80 #:supply-used 19 #:supply-cap 28))
+    (define belief
+      (mk-owm-summary #:frame frame #:enemy-race 'Zerg #:confirmed-bases 1 #:happy-bases 1
+                      #:est-workers 19 #:believed-army-sup 6 #:believed-army-val 300
+                      #:imminent-sup 6 #:prod-cnt 1 #:known-units (hasheq 'zergling 12)))
+    (mk-step-input #:frame frame #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals bank #:gas 80 #:supply-used 19 #:supply-cap 28 #:larva-count 5
+                   #:mineral-harvesters 16 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'extractor 1)
+                   #:total-bldgs (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                   #:open-slots (hasheq 'larva 5 'worker 16 'townhall-any 2)
+                   #:units (hasheq 'drone 19 'overlord 3)
+                   #:perception fp #:owm belief
+                   #:anchors-xy (hasheq 'main '(42.0 . 42.0) 'natural '(68.0 . 42.0)
+                                        'third '(64.5 . 70.5) 'mineral-patches minerals)))
+  (define (recovery frame minerals)
+    (define input (defense-input frame minerals 350))
+    (define ledger (make-resource-ledger input))
+    (define plan
+      (plan-worker-and-expand! (make-macro-engine-state) ledger input
+                               (bo-front-result #f #f #t 'defend-rush '() 0 '() #f)))
+    (list (worker-expand-plan-target-bases plan)
+          (for/list ([req (in-list (append (ledger-committed-requests ledger)
+                                           (map ledger-reservation-req (resource-ledger-reservations ledger))))]
+                     #:when (eq? (ledger-request-id req) 'hatchery))
+            (ledger-request-reason req))))
+  (for ([sample (in-list (list '() main-line (append main-line (patches 66 0))
+                               (append main-line (patches 66 1500))))])
+    (check-equal? (recovery (SC2-SECONDS->FRAMES 120) sample) '(2 ())
+                  "Hold the third during an opening rush regardless of natural visibility"))
+  (check-equal? (recovery (SC2-SECONDS->FRAMES 660) (append main-line (patches 66 0)))
+                '(3 (expand-mined-out-recovery))
+                "Preserve emergency replacement of an exhausted mineral line")
+  (define (funded-step sec)
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (defense-input (SC2-SECONDS->FRAMES sec) main-line 550)))
+  (define early (funded-step 120))
+  (check-false (orders-have-sym? (macro-step-output-orders early) 'hatchery))
+  (check-false (reservations-have-sym? (macro-step-output-reservations early) 'hatchery))
+  (check-not-false (regexp-match? #rx"expansion=expand-mined-out-recovery live=1/2 mineral_slots=16"
+                                  (macro-step-output-telemetry-line (funded-step 660)))))
+
 ;; =============================================================================
 ;; Wave 59 Lane 4 (`W59-P1-4A`, `W59-P1-4B`, `W59-P1-5A`):
 ;;   1. Post-10m `defend-rush` Economy Recovery Floor (`W* >= 42`, Larva >= 0.35, Gas recovery)

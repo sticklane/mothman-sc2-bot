@@ -1290,8 +1290,11 @@
     (if (pair? reservations)
         (ledger-request-id (ledger-reservation-req (car reservations)))
         'none))
+  (define expansion
+    (for/first ([order (in-list orders)] #:when (eq? (macro-order-kind order) 'expand))
+      order))
   (define telemetry
-    (format "[MACRO_V2] f=~a r=~a post=~a W*=~a B*=~a G*=~a safe=~a ord=~a sav=~a ~a"
+    (format "[MACRO_V2] f=~a r=~a post=~a W*=~a B*=~a G*=~a safe=~a ord=~a sav=~a ~a~a"
             (macro-step-input-frame input)
             race
             (worker-expand-plan-posture we-plan)
@@ -1301,7 +1304,11 @@
             (real->decimal-string (worker-expand-plan-army-safety-floor we-plan) 1)
             (length orders)
             saving-sym
-            (format-goal-activations-line goals)))
+            (format-goal-activations-line goals)
+            (if expansion
+                (format " expansion=~a ~a" (macro-order-reason expansion)
+                        (expansion-mining-summary ledger))
+                "")))
 
   (define out
     (macro-step-output
