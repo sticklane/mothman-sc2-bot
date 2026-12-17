@@ -6846,6 +6846,26 @@
               ;; Loop 89 Track 2: Check Revelation EVEN while Pulsar Beam is ON and even when
               ;; `friendly-hts` is empty (e.g. Adept/Immortal armies vs burrowed Lurkers!),
               ;; including direct `lurker-spines` effect detection when Lurkers are undetected!
+              ;; At a threatened Nexus, arm at Revelation range. Waiting for
+              ;; normal activation range lets the unarmed caster step back.
+              ;; Both targets must be inside the same mineral line.
+              (define beam-ready? (and (>= en 40.0) (>= sh 35.0))) ; physics: existing beam energy and shield reserve
+              (define defend-line? : Boolean
+                (and under-home-nexus-attack?
+                     (or beam-on? beam-ready?)
+                     (null? ranged-aa-threats-105)
+                     (zero? aa-arc-cnt)
+                     (for/or : Boolean ([nx (in-list own-ready-nexuses)])
+                       (and (<= (dist2 ux uy (uh-x nx) (uh-y nx))
+                                (+ SC2-BASE-RESOURCE-RADIUS 9.5)) ; physics: mineral line plus Revelation reach
+                            (>= (count-units-within
+                                 enemy-units ux uy 9.5 ; physics: army Revelation search radius
+                                 (lambda ([e : Any])
+                                   (and (oracle-pulsar-non-aa-victim? e)
+                                        (unit-combat-relevant? e)
+                                        (<= (dist2 (uh-x e) (uh-y e) (uh-x nx) (uh-y nx))
+                                            SC2-BASE-RESOURCE-RADIUS))))
+                                2))))) ; physics: minimum group for Pulsar Beam
               (define near-raid-workers-rev
                 (count-units-within enemy-units ux uy 14.0
                                     (lambda ([e : Any])
@@ -6917,7 +6937,8 @@
                       ;; (a2) Unrevealed enemy combat army ahead of friendly HTs OR ahead of a
                       ;;      friendly combat army (`>= 3` non-Oracle allies, 0 Observers nearby)
                       ;;      (skipped during pure worker raids so Pulsar Beam energy stays focused!)
-                      (and (< near-raid-workers-rev 4)
+                      (and (not defend-line?)
+                           (< near-raid-workers-rev 4)
                            (let-values ([(ok? rx ry _s)
                                          (best-enemy-cluster
                                           ux uy 9.5 enemy-units 4.5 0.0
@@ -6997,6 +7018,7 @@
                                                           'oracle-aa-contested-revelation)))))))))
               (define post-rev-retreat-dir : (Option spell-directive)
                 (and (not rev-dir)
+                     (not defend-line?)
                      (not beam-on?)
                      (let ([rec (hash-ref oracle-rev-ht tag (lambda () #f))])
                        (and rec
@@ -7080,8 +7102,8 @@
                                                            (lambda ([e : Any])
                                                              (and (memq (uh-type e) '(scv probe drone mule)) #t)))]
                                  [aa-near? (any-unit-within? all-enemies ux uy 10.5 enemy-anti-air-or-air-threat?)])
-                            (or (and (>= en 40.0)
-                                     (>= sh 35.0)
+                            (or (and defend-line? beam-ready?)
+                                (and beam-ready?
                                      (>= (count-units-within enemy-units ux uy 7.5 oracle-pulsar-victim?) 2))
                                 (and (>= en 35.0)
                                      (>= sh 25.0)
@@ -8900,7 +8922,7 @@
 ;;      Liberators (clamped `<= 7.5t` cast range!) to focus-fire snipe them!
 ;; =============================================================================
 
-(define STALKER-BLINK-COOLDOWN-FRAMES : Integer (sc2-spell-cooldown-frames 'blink 157))
+(define STALKER-BLINK-COOLDOWN-FRAMES : Integer (sc2-spell-cooldown-frames 'blink))
 (define STALKER-BLINK-MAX-RANGE : Float 7.95)
 
 (: stalker-blink-researched? (-> (Listof Any) Boolean))
@@ -9122,6 +9144,11 @@
             (reverse acc)))
         (define eff-trade-ratio : Float (safe-fl trade-ratio 1.0))
         (define blink-ht (spell-claims-stalker-blink-ready-frame claims))
+        ;; An order from observation N first reaches the game on loop N+1.
+        ;; At N+160 the game can still reject the next Blink. Include the
+        ;; dispatch loop once, independently of the observation step size.
+        (define (reserve-blink! [tag : Integer]) : Void
+          (hash-set! blink-ht tag (+ (add1 current-frame) STALKER-BLINK-COOLDOWN-FRAMES)))
         ;; Partition into healthy vs injured Stalkers
         (define healthy-stalkers
           (for/list : (Listof Any)
@@ -9224,7 +9251,7 @@
                        (if (< hull-hp 36.0) 3.8 3.4)]))
                   (define bx (clamp-coord (+ ux (* step-dist dir-x))))
                   (define by (clamp-coord (+ uy (* step-dist dir-y))))
-                  (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                  (reserve-blink! tag)
                   (hash-set! handled-tags tag #t)
                   (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-back) out)))))))
         ;; Pass 1b (W73-L2 Full-Squad Downhill Waterfall Escape Blink + Trailing Lip-Advance):
@@ -9380,7 +9407,7 @@
                        (let ([r (/ STALKER-BLINK-MAX-RANGE (max 0.01 dg))])
                          (values (clamp-coord (+ ux (* (- goal-x ux) r)))
                                  (clamp-coord (+ uy (* (- goal-y uy) r)))))))
-                 (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                 (reserve-blink! tag)
                  (hash-set! handled-tags tag #t)
                  (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))
                (when (and include-waterfall-moves?
@@ -9429,7 +9456,7 @@
                    (define dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
                    (define bx (clamp-coord (+ ux (* 6.5 (/ dx dn)))))
                    (define by (clamp-coord (+ uy (* 6.5 (/ dy dn)))))
-                   (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                   (reserve-blink! tag)
                    (hash-set! handled-tags tag #t)
                    (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))))]))
         ;; Pass 2: Coordinated Blink-Forward Snipe (`>= 5` vs ground HV or `>= 4` vs capital air HV)
@@ -9580,7 +9607,7 @@
                         (let ([ratio (/ STALKER-BLINK-MAX-RANGE (max 0.01 d-goal))])
                           (values (clamp-coord (+ ux (* (- goal-x ux) ratio)))
                                   (clamp-coord (+ uy (* (- goal-y uy) ratio)))))))
-                  (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                  (reserve-blink! tag)
                   (hash-set! handled-tags tag #t)
                   (set! out (cons (spell-directive tag 'stalker 'blink 'point hv-tag bx by 'stalker-blink-forward-snipe) out)))))))
         ;; Pass 2b (W73-L2 True Sequential Spotter-Guided Uphill Waterfall Blink + Fanned Rim Arc + Lip-Advance):
@@ -9777,7 +9804,7 @@
                     (define bx (vector-ref bv 1))
                     (define by (vector-ref bv 2))
                     (define tag (uh-tag s))
-                    (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                    (reserve-blink! tag)
                     (hash-set! handled-tags tag #t)
                     (set! out (cons (spell-directive tag 'stalker 'blink 'point anc-tag bx by 'stalker-blink-uphill-in) out)))
                   (when (and include-waterfall-moves?

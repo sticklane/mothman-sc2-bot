@@ -125,6 +125,35 @@ def _sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def record_random_starts(summary, replays):
+    """Verify opponent Random rolls after the game, including on older runners."""
+    from play_review import parse, standard_start
+
+    for row in summary["matches"]:
+        if row.get("bot2_race") not in ("R", "Random"):
+            continue
+        row.pop("random_start", None)
+        row.pop("random_start_error", None)
+        try:
+            path = _within(Path(row["replay_path"]), replays)
+            game = parse(path)
+            bases = game["bases"]
+            races = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
+            if (
+                not standard_start(game)
+                or game["names"] != [row["bot1"], row["bot2"]]
+                or races[bases["1"][0]] != row["our_telemetry"]["actual_race_played"]
+            ):
+                raise ValueError("unverified player perspective or starting workers")
+            row["random_start"] = {
+                "opponent": races[bases["2"][0]],
+                "bases": [bases["1"], bases["2"]],
+                "sha256": _sha(path),
+            }
+        except Exception as exc:  # noqa: BLE001 - decoder failure excludes only this pair
+            row["random_start_error"] = str(exc)
+
+
 def _frozen(path):
     path = Path(path).resolve()
     if not (path / ".snapshot_meta.json").is_file():
@@ -362,6 +391,7 @@ def run(
         raise RuntimeError("Native ladder did not honor the paired game limits")
     mark_timeouts(outdir, summary)
     check_participation(summary)
+    record_random_starts(summary, arena / "runs" / RUN_ID / "replays")
     expected = Counter(
         (r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in rows
     )

@@ -76,6 +76,25 @@
    rdy tot units #f '() '() oslots (hasheq) (hasheq) (hasheq)
    fp owm ovr anchors))
 
+(define (scout-terran-main gas? rax? [workers 14] [frame 2688])
+  (define model (make-opponent-world-model 'Terran))
+  (define (obs f scout?)
+    (step-opponent-world-model!
+     model (hasheq 'frame f 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0
+                   'natural-x 53.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                   'enemy-exp-x 142.0 'enemy-exp-y 150.0
+                   'ally-units (if scout? (list (mk-fp-unit 9 'probe 158.0 158.0)) '())
+                   'enemy-units (if scout? (for/list ([i (in-range workers)]) (mk-fp-unit (+ 100 i) 'scv 165.0 159.0)) '())
+                   'enemy-buildings
+                   (if scout?
+                       (append (list (mk-fp-unit 200 'command-center 160.0 160.0)
+                                     (mk-fp-unit 201 'supply-depot 153.0 157.0))
+                               (if gas? (list (mk-fp-unit 202 'refinery 159.0 167.0)) '())
+                               (if rax? (list (mk-fp-unit 203 'barracks 156.0 155.0)) '()))
+                       '()))))
+  (void (obs 1836 #t))
+  (obs frame #f))
+
 (define (check-single-natural input sym)
   ;; The recovery build and expansion governor see the same one-base snapshot.
   ;; At most one of them can own the next town hall on this step.
@@ -414,6 +433,64 @@
   (check-true (>= (tick 4404 #t) 0.88))
   (void (tick 4408 #t))
   (check-eq? (rt-cheese-phase rt) 'fallback))
+
+(test-case "Missing home Barracks and gas protect the Factory through a Terran fallback"
+  (define pb (lookup-playbook-by-id 'tvt-1base-111-tank-bunker))
+  (define (step st frame bank #:site [site 'empty] #:factory [fac #f] #:hall [hall 'orbital-command])
+    (define owm (make-opponent-world-model 'Terran))
+    (define scvs (list (mk-fp-unit 10 'scv 156.0 156.0)))
+    (define enemy
+      (append (list (mk-fp-unit 70 'command-center 160.0 160.0))
+              (if (eq? site 'no-gas) '() (list (mk-fp-unit 71 'refinery 154.0 160.0)))
+              (case site
+                [(home) (list (mk-fp-unit 72 'barracks 155.0 155.0))]
+                [(natural) (list (mk-fp-unit 72 'command-center 135.0 140.0))]
+                [else '()])))
+    (unless (eq? site 'blind)
+      (void (step-opponent-world-model!
+             owm (hasheq 'frame frame 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0
+                         'enemy-x 160.0 'enemy-y 160.0 'ally-units scvs
+                         'enemy-buildings enemy 'enemy-units '()))))
+    (define base (hasheq hall 1 'supply-depot 2 'barracks 1 'refinery 2 'bunker 1))
+    (define total (if fac (hash-set base 'factory 1) base))
+    (define fp
+      (build-frame-perception
+       frame (list* (mk-fp-unit 11 'marine 34.0 33.0) (mk-fp-unit 12 'marine 34.0 32.0) scvs)
+       (for/list ([s (cons hall '(supply-depot supply-depot barracks refinery refinery bunker factory))]
+                  [i (in-naturals)] #:when (or fac (not (eq? s 'factory))))
+         (mk-fp-unit (+ 20 i) s (+ 32.0 i) 32.0 #:bp (if (eq? s 'factory) fac 1.0)))
+       '() '() #:race 'Terran #:minerals bank #:vespene 150 #:supply-used 23 #:supply-cap 31))
+    (define out
+      (step-macro-engine!
+       st (mk-bo-step-input
+           #:frame frame #:race 'Terran #:enemy-race 'Terran #:minerals bank #:gas 150
+           #:supply-used 23 #:supply-cap 31 #:units (hasheq 'scv 21 'marine 2)
+           #:ready-bldgs (if (equal? fac 1.0) total base) #:total-bldgs total
+           #:open-slots (hasheq 'barracks 1 hall 1 'factory (if (equal? fac 1.0) 1 0))
+           #:owm owm #:perception fp #:override-playbook pb
+           #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(56.0 . 32.0)
+                                'rush-posterior 0.96))))
+    (define orders (map macro-order-sym (macro-step-output-orders out)))
+    (define pending (for/list ([rv (macro-step-output-reservations out)])
+                      (ledger-request-id (ledger-reservation-req rv))))
+    (list orders (append pending orders)))
+  (define pre-orbital (second (step (make-macro-engine-state) 2244 120 #:hall 'command-center)))
+  (check-equal? (count (lambda (s) (eq? s 'orbital-command)) pre-orbital) 1)
+  (check-false (memq 'command-center pre-orbital))
+  (define st (make-macro-engine-state))
+  (define save (second (step st 2244 120)))
+  (check-false (memq 'command-center save))
+  (check-equal? (count (lambda (s) (eq? s 'factory)) save) 1)
+  (define funded (step st 3200 410))
+  (check-false (memq 'command-center (second funded)))
+  (check-equal? (count (lambda (s) (eq? s 'factory)) (first funded)) 1)
+  (define building (second (step st 3300 500 #:factory 0.4)))
+  (check-false (memq 'factory building))
+  (check-false (memq 'command-center building))
+  (check-not-false (memq 'command-center (second (step st 3600 500 #:factory 1.0))))
+  (for ([site '(home natural blind no-gas)])
+    (check-not-false (memq 'command-center (second (step (make-macro-engine-state) 2800 700 #:site site)))))
+  (check-not-false (memq 'command-center (second (step (make-macro-engine-state) 3900 700)))))
 
 (test-case "A quiet two-Gate scout does not cancel a working forward Robotics Facility at 2:40"
   (define pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
@@ -2309,24 +2386,6 @@
                "W67-P0-1: keeps Observer suppressed while scaling to Gateway #3"))
 
 (test-case "A scouted gasless Terran main with extra SCVs needs the second Gateway before the natural"
-  (define (scout gas? rax? [workers 14])
-    (define model (make-opponent-world-model 'Terran))
-    (define (obs f scout?)
-      (step-opponent-world-model!
-       model (hasheq 'frame f 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0
-                     'natural-x 53.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
-                     'enemy-exp-x 142.0 'enemy-exp-y 150.0
-                     'ally-units (if scout? (list (mk-fp-unit 9 'probe 158.0 158.0)) '())
-                     'enemy-units (if scout? (for/list ([i (in-range workers)]) (mk-fp-unit (+ 100 i) 'scv 165.0 159.0)) '())
-                     'enemy-buildings
-                     (if scout?
-                         (append (list (mk-fp-unit 200 'command-center 160.0 160.0)
-                                       (mk-fp-unit 201 'supply-depot 153.0 157.0))
-                                 (if gas? (list (mk-fp-unit 202 'refinery 159.0 167.0)) '())
-                                 (if rax? (list (mk-fp-unit 203 'barracks 156.0 155.0)) '()))
-                         '()))))
-    (void (obs 1836 #t))
-    (obs 2688 #f))
   (define (opening belief bank [gates 1] [stalkers 0] [core? #f])
     (define used (+ 23 (* 2 stalkers)))
     (define fp
@@ -2355,7 +2414,7 @@
   (define (reserved? out symbol)
     (for/or ([rv (macro-step-output-reservations out)])
       (eq? (ledger-request-id (ledger-reservation-req rv)) symbol)))
-  (define empty (scout #f #f))
+  (define empty (scout-terran-main #f #f))
   (define tight (opening empty 90))
   (check-true (reserved? tight 'gateway))
   (check-false (reserved? tight 'nexus))
@@ -2371,8 +2430,78 @@
   (define underway (opening empty 520 2))
   (check-true (orders-have-sym? (macro-step-output-orders underway) 'nexus))
   (check-false (orders-have-sym? (macro-step-output-orders underway) 'gateway))
-  (for ([belief (list (scout #t #f) (scout #f #t) (scout #f #f 12) #f)])
+  (for ([belief (list (scout-terran-main #t #f) (scout-terran-main #f #t) (scout-terran-main #f #f 12) #f)])
     (check-true (orders-have-sym? (macro-step-output-orders (opening belief 520)) 'nexus))))
+
+(test-case "After expanding against missing Barracks, keep a Gateway free as the Core finishes"
+  ;; Replay 0b4554ff had a second Zealot order six loops before completion.
+  (define now 2884)
+  (define (defense belief bank #:bases [bases 2] #:gates [gates 1] #:stalkers [stalkers 0] #:core? [core? #f]
+                   #:gas [gas 120] #:slots [slots gates] #:eta [eta 0.3] #:guard [guard 1])
+    (define used (+ 21 (* 2 guard) (* 2 stalkers)))
+    (define fp
+      (build-frame-perception
+       now (append (for/list ([i (in-range 21)]) (mk-fp-unit (+ 10 i) 'probe 31.0 31.0))
+                    (if (positive? guard) (list (mk-fp-unit 33 'zealot 34.0 33.0)) '())
+                    (for/list ([i (in-range stalkers)]) (mk-fp-unit (+ 40 i) 'stalker 36.0 34.0)))
+       (append (list (mk-fp-unit 1 'nexus 32.0 32.0) (mk-fp-unit 2 'pylon 36.0 34.0)
+                     (mk-fp-unit 3 'gateway 37.0 35.0) (mk-fp-unit 4 'pylon 55.0 32.0)
+                     (mk-fp-unit 5 'cybernetics-core 37.0 38.0 #:bp (if core? 1.0 (- 1.0 (/ eta 36.0))))
+                     (mk-fp-unit 6 'assimilator 32.0 39.0) (mk-fp-unit 7 'assimilator 25.0 32.0))
+               (if (= bases 2) (list (mk-fp-unit 90 'nexus 53.0 32.0 #:bp 0.01)) '())
+               (if (> gates 1) (list (mk-fp-unit 8 'gateway 36.0 38.0 #:bp 1.0)) '()))
+       '() '() #:race 'Protoss #:minerals bank #:vespene gas #:supply-used used #:supply-cap 31))
+    (define ready (hasheq 'nexus 1 'pylon 2 'gateway gates 'assimilator 2 'cybernetics-core (if core? 1 0)))
+    (define input
+      (mk-bo-step-input
+       #:frame now #:enemy-race 'Terran #:minerals bank #:gas gas #:supply-used used #:supply-cap 31
+       #:mineral-harvesters 15 #:gas-harvesters 6 #:ready-bldgs ready
+       #:total-bldgs (hash-set* ready 'nexus bases 'gateway gates 'cybernetics-core 1)
+       #:open-slots (hasheq 'worker 15 'gateway slots 'townhall-any 1)
+       #:units (hasheq 'probe 21 'zealot guard 'stalker stalkers) #:perception fp #:owm belief
+       #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 53.0 32.0))))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (struct-copy macro-step-input input
+                  [in-progress-etas-sec (if core? (hasheq) (hasheq 'cybernetics-core eta))])))
+  (define scouted (scout-terran-main #t #f 13 now))
+  (define (quantity out sym)
+    (for/sum ([order (in-list (macro-step-output-orders out))]
+              #:when (eq? sym (macro-order-sym order)))
+      (macro-order-count order)))
+  (define (protected out)
+    (for/sum ([rv (in-list (macro-step-output-reservations out))]
+              #:do [(define req (ledger-reservation-req rv))]
+              #:when (eq? (ledger-request-reason req) 'opening-ranged-defense))
+      (check-equal? (ledger-request-id req) 'stalker)
+      (check-equal? (ledger-request-min-cost req) 125)
+      (check-equal? (ledger-request-gas-cost req) 50)
+      (ledger-request-count req)))
+  (for ([bank '(100 125 225 400)])
+    (define out (defense scouted bank))
+    (check-equal? (protected out) 1)
+    (check-equal? (quantity out 'zealot) 0)
+    (check-equal? (quantity out 'stalker) 0))
+  (define ready (defense scouted 125 #:core? #t))
+  (check-equal? (protected ready) 0)
+  (check-equal? (quantity ready 'stalker) 1)
+  (for ([slots '(0 1 2)])
+    (define out (defense scouted 400 #:gates 2 #:slots slots))
+    (check-equal? (protected out) (min 1 slots))
+    (check-equal? (quantity out 'zealot) (max 0 (sub1 slots))))
+  (define before (defense scouted 400 #:bases 1))
+  (check-equal? (protected before) 0)
+  (check-equal? (quantity before 'nexus) 1)
+  (for ([out (list (defense scouted 225 #:guard 0)
+                   (defense scouted 225 #:gas 25)
+                   (defense scouted 225 #:eta 24.0)
+                   (defense (scout-terran-main #f #f 13 now) 225))])
+    (check-equal? (protected out) 0)
+    (check-equal? (quantity out 'zealot) 1))
+  (for ([out (list (defense (scout-terran-main #t #t 13 now) 225)
+                   (defense #f 225)
+                   (defense scouted 225 #:stalkers 1))])
+    (check-equal? (protected out) 0)))
 
 (test-case "W67-P0-1: Non-proxy 2-Rax in enemy main unlocks PvT-ANTI-1BASE-PROXY Natural promptly while active breach still holds"
   (define anti-pb (lookup-playbook-by-id 'PvT-ANTI-1BASE-PROXY))

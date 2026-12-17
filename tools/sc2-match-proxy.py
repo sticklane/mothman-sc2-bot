@@ -279,6 +279,27 @@ def opening_base(observation):
     return None
 
 
+async def mismatched_start(expected, first_socket, second_socket):
+    """Check loop zero only. Neither observation is forwarded to a player."""
+    async def peek(socket):
+        request = sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation())
+        response = await sc2_rpc(socket, request, timeout_sec=10.0)
+        if response.HasField("observation"):
+            return opening_base(response.observation.observation)
+        return None
+
+    first = await peek(first_socket)
+    if not first:
+        return None
+    if first != expected[:3]:
+        return first
+    if len(expected) == 4 and second_socket is not None:
+        second = await peek(second_socket)
+        if second and second[2] != expected[3]:
+            return [*first, second[2]]
+    return None
+
+
 async def run_match(args: argparse.Namespace) -> int:
     map_rel = find_map_file(args.map)
     log_root = Path(args.log_root)
@@ -331,15 +352,17 @@ async def run_match(args: argparse.Namespace) -> int:
     replay_lock = asyncio.Lock()
     opponent_ready = asyncio.Event()
     opponent_joined = False
+    opponent_raw_socket = None
     start_checked = asyncio.Event()
     expected_start = getattr(args, "paired_start", None)
     discarded_start = None
 
     async def check_start(pnum, ok, raw, socket):
-        nonlocal discarded_start, opponent_joined
+        nonlocal discarded_start, opponent_joined, opponent_raw_socket
         # Hold both join responses until the starting position check ends.
         if pnum == 2:
             opponent_joined = ok
+            opponent_raw_socket = socket if ok and raw else None
             opponent_ready.set()
             if not ok:
                 return
@@ -350,12 +373,7 @@ async def run_match(args: argparse.Namespace) -> int:
                 await asyncio.wait_for(opponent_ready.wait(), timeout=args.join_timeout_sec)
                 if not opponent_joined:
                     return
-                request = sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation())
-                peek = await sc2_rpc(socket, request, timeout_sec=10.0)
-                if peek.HasField("observation"):
-                    start = opening_base(peek.observation.observation)
-                    if start and start != expected_start:
-                        discarded_start = start
+                discarded_start = await mismatched_start(expected_start, socket, opponent_raw_socket)
         finally:
             start_checked.set()
 
@@ -860,7 +878,7 @@ def main() -> int:
     ap.add_argument("--realtime", action="store_true")
     ap.add_argument("--validate-race", action="store_true")
     ap.add_argument("--allow-debug", action="store_true")
-    ap.add_argument("--paired-start", type=json.loads, help="Expected initial [x,y,race] for paired evaluation")
+    ap.add_argument("--paired-start", type=json.loads, help="Expected initial [x,y,race] with optional opposing Random roll")
     ap.add_argument(
         "--random-seed",
         type=int,

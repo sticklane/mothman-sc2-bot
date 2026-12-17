@@ -197,20 +197,31 @@
                            #:when (and (not (eq? best w)) (reachable? w)))
                  w))))))
 
-(define (worker-rush-defender-cost race posture slots supply-left)
-  ;; Use the macro engine's admissible slots. A busy or unpowered producer
-  ;; cannot turn the next mineral return into a defender.
-  (define unit
-    (and (eq? posture 'defend-worker-rush)
-         (case race
-           [(Protoss) (and (positive? (hash-ref slots 'gateway 0)) 'zealot)]
-           [(Terran) (and (positive? (hash-ref slots 'barracks 0)) 'marine)]
-           [else #f])))
-  (if (and unit (>= supply-left (sc2-supply-cost unit))) (sc2-min-cost unit) 0))
+(define (worker-rush-defender-cost race posture slots supply-left
+                                   #:ready [ready (hasheq)] #:larvae [larvae 0] #:units [units (hasheq)])
+  ;; Use the same producer and observed order counts as the macro engine.
+  ;; The caller applies the income floor only during worker melee.
+  (cond
+    [(and (eq? race 'Zerg) (memq posture '(defend-rush defend-worker-rush))
+          (positive? (hash-ref ready 'spawning-pool 0)))
+     ;; Fund the four-Ling surround used by pool-miner-reserve. Each egg
+     ;; already contributes two to the observed count. Price one Larva
+     ;; and one supply per remaining pair against the pre-spend bank.
+     (define missing (max 0 (- 4 (hash-ref units 'zergling 0)))) ; physics: two pairs
+     (define pairs (min (quotient (+ missing 1) 2) larvae
+                        (quotient (max 0 supply-left) (max 1 (sc2-supply-cost 'zergling)))))
+     (* pairs (sc2-min-cost 'zergling))]
+    [else
+     (define unit
+       (and (eq? posture 'defend-worker-rush)
+            (case race
+              [(Protoss) (and (positive? (hash-ref slots 'gateway 0)) 'zealot)]
+              [(Terran) (and (positive? (hash-ref slots 'barracks 0)) 'marine)]
+              [else #f])))
+     (if (and unit (>= supply-left (sc2-supply-cost unit))) (sc2-min-cost unit) 0)]))
 
 (define (worker-rush-miner-floor available minerals cost worker-melee? pool-floor)
-  ;; A full pull can strand the first defender indefinitely. Leave one
-  ;; mineral patch staffed only while the first train order needs income.
+  ;; Leave a patch staffed only while the defense still needs income.
   (define keep
     (if (and worker-melee? (< minerals cost))
         (min 2 (max 0 (- available 6))) ; governor-param: two per patch, six for the cohesive surround

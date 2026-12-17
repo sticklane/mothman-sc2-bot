@@ -194,6 +194,25 @@ def plan(repo, arena, changes, block, policy, incidents):
     }
 
 
+def verified_random_bases(row):
+    """Keep Random as the declared race. Require the same actual rolls and spawns."""
+    try:
+        evidence = row["random_start"]
+        own, other = evidence["bases"]
+        races = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
+        if (
+            races[own[0]] == row["our_telemetry"]["actual_race_played"]
+            and races[other[0]] == evidence["opponent"]
+            and all(len(base) == 3 and all(type(x) is int for x in base[1:]) for base in (own, other))
+            and own[1:] != other[1:]
+            and sha(Path(row["replay_path"])) == evidence["sha256"]
+        ):
+            return own, other
+    except (KeyError, TypeError, ValueError, IndexError, OSError):
+        pass
+    return None
+
+
 def compare(a, b, expected=None):
     fields = [
         "image",
@@ -260,10 +279,14 @@ def compare(a, b, expected=None):
             not k[-1]
             or not all(observed(u))
             or observed(u) != observed(v)
-            or u.get("bot2_race") in ("R", "Random")
         ):
             bad.append([k, "unverified race, spawn or seed"])
             continue
+        if u.get("bot2_race") in ("R", "Random"):
+            starts = verified_random_bases(u)
+            if not starts or starts != verified_random_bases(v):
+                bad.append([k, "unverified or different Random opening"])
+                continue
         if any(
             r.get("timed_out")
             or r.get("exit_code") != 0

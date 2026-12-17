@@ -249,6 +249,71 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.rla.reference_starts([row, row])
 
+    def test_random_opponent_needs_the_recorded_replay(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            replay = Path(directory) / "game"
+            replay.write_bytes(b"replay")
+            key = ("Mothman-X", "other", "map", 87)
+            evidence = {"opponent": "Zerg", "sha256": hashlib.sha256(b"replay").hexdigest()}
+            row = {
+                "bot1": key[0], "bot2": key[1], "map": key[2], "random_seed": key[3],
+                "p1_start_xy": [23.5, 75.5], "bot2_race": "R", "replay_path": str(replay),
+                "random_start": evidence, "our_telemetry": {"actual_race_played": "Terran"},
+            }
+            actual = self.rla.reference_starts([row])
+            self.assertEqual(actual, {key: [23.5, 75.5, "Terran", "Zerg"]})
+            task = argparse.Namespace(bot1=argparse.Namespace(name=key[0], race="R"),
+                                      bot2=argparse.Namespace(name=key[1], race="R"),
+                                      map_name=key[2], random_seed=key[3])
+            launch = mock.Mock(side_effect=[
+                {"rejected_lobby": [23.5, 75.5, "Terran", "Protoss"]},
+                {"game_steps": 300},
+            ])
+            result = self.rla.play_paired_start(task, actual, launch)
+            self.assertEqual(len(result["rejected_lobbies"]), 1)
+            self.assertEqual((task.bot1.race, task.bot2.race), ("R", "R"))
+            self.assertEqual(launch.call_args_list, [mock.call(actual[key], i) for i in (0, 1)])
+            self.assertFalse(self.rla.reference_starts([dict(row, random_start=["Zerg"])]))
+            replay.write_bytes(b"different")
+            self.assertFalse(self.rla.reference_starts([row]))
+            replay.unlink()
+            self.assertFalse(self.rla.reference_starts([row]))
+
+    def test_opponent_start_uses_only_own_units_at_loop_zero(self) -> None:
+        import asyncio
+        from types import SimpleNamespace as NS
+
+        # The proxy normally imports these inside the SC2 container.
+        spec = importlib.util.spec_from_file_location("test_lobby_proxy", PROXY_PATH)
+        proxy = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: proxy, "aiohttp": mock.Mock(),
+                                         "s2clientprotocol": mock.Mock()}):
+            spec.loader.exec_module(proxy)
+
+        def reply(unit, loop=0, owner=1):
+            hall = NS(alliance=owner, unit_type=unit, pos=NS(x=23.5, y=75.5))
+            obs = NS(game_loop=loop, raw_data=NS(units=[hall]))
+            return NS(HasField=lambda field: field == "observation", observation=NS(observation=obs))
+
+        expected = [23.5, 75.5, "Terran", "Zerg"]
+        for first, second, socket, wanted, count in [
+            (reply(18), reply(86), "two", None, 2),
+            (reply(18), reply(59), "two", [23.5, 75.5, "Terran", "Protoss"], 2),
+            (reply(59), reply(86), "two", [23.5, 75.5, "Protoss"], 1),
+            (reply(18), reply(59, loop=1), "two", None, 2),
+            (reply(18), reply(59, owner=4), "two", None, 2),
+            (reply(18), reply(59), None, None, 1),
+            (reply(18, loop=1), reply(59), "two", None, 1),
+        ]:
+            proxy.sc2_rpc = mock.AsyncMock(side_effect=[first, second])
+            result = asyncio.run(proxy.mismatched_start(expected, "one", socket))
+            self.assertEqual(result, wanted)
+            self.assertEqual([c.args[0] for c in proxy.sc2_rpc.await_args_list], ["one","two"][:count])
+        proxy.sc2_rpc = mock.AsyncMock(return_value=reply(18))
+        self.assertIsNone(asyncio.run(proxy.mismatched_start(expected[:3], "one", "two")))
+        self.assertEqual(proxy.sc2_rpc.await_count, 1)
+
     def test_only_a_preplay_rejection_can_retry(self) -> None:
         task = argparse.Namespace(bot1=argparse.Namespace(name="Mothman-XC", race="R"),
                                   bot2=argparse.Namespace(name="rival"), map_name="map", random_seed=91)

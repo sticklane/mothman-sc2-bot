@@ -1,5 +1,6 @@
 #lang racket/base
 (require rackunit racket/list
+         (only-in "../lib/plan/worker-saturation-policy.rkt" worker-rush-defender-cost)
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt")
 
@@ -123,3 +124,80 @@
   (test-case (format "~a resumes idle carriers while preserving active returns" race)
     (for ([start '(560 2688 4000)])
       (check-equal? (recovery-orders race start) '(100 101 102 103)))))
+
+;; Inject the bank and the observed Eggs independently of the orders.
+;; A ready Pool and two free Larvae can turn 100 minerals into four Lings.
+(define (pool-defense side #:cap [cap 22] #:larvae [larvae 3] #:bank [bank 75])
+  (define rt (make-live-bot-runtime #:race 'Zerg #:bot-name 'Mothman-Z))
+  (define (u tag type dx dy hp)
+    (hash 'id tag 'type type 'x (+ 40.0 (* side dx)) 'y (+ 40.0 dy) 'hp hp 'max-hp hp))
+  (define patches
+    (for/list ([i (in-range 8)])
+      (hash-set* (u (+ i 8000) 'mineral-field -6.0 (- i 3.5) 900)
+                 'minerals 1500 'mineral-contents 1500)))
+  (define miners
+    (for/list ([i (in-range 16)])
+      (hash-set* (u (+ 100 i) 'drone -3.5 (- (* i 0.5) 3.5) 40)
+                 'order-ability-id 3666 'order-target-id (+ 8000 (modulo i 8)))))
+  (define rushers
+    (for/list ([i (in-range 15)]) (u (+ i 300) 'probe 5.0 (- (* 0.25 i) 3.5) 40)))
+  (define bases (list (hash-set (u 200 'hatchery 0.0 0.0 1500) 'build-progress 1.0)
+                      (hash-set (u 201 'spawning-pool 3.5 4.0 1000) 'build-progress 1.0)))
+  (define single? (or (= larvae 1) (= cap 17) (= bank 100)))
+  (for/list ([f (in-range 216 (if single? 220 284) 4)])
+    (define eggs (cond [(< f 220) 0] [(< f 264) 1] [else 2]))
+    (define morphs
+      (for/list ([i (in-range larvae)])
+        (if (< i eggs)
+            (hash-set* (u (+ 400 i) 'egg 1.0 i 200) 'order-ability-id 1343 'orders '(1343))
+            (u (+ 400 i) 'larva 1.0 i 25))))
+    (define obs
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+            'base-x 40.0 'base-y 40.0 'enemy-x (+ 40.0 (* side 35.0)) 'enemy-y 140.0
+            'natural-x (+ 40.0 (* side 20.0)) 'natural-y 40.0
+            'minerals (cond [(zero? eggs) bank] [(< f 260) (- bank 50)] [(= f 260) 50] [else 0])
+            'gas 0 'supply-used (+ 16 eggs) 'supply-cap cap 'worker-supply 16 'army-supply 0
+            'mineral-patches patches 'ally-buildings bases 'ally-units (append miners morphs)
+            'enemy-units rushers))
+    (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (define cmds (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+    (define leased (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+    (define (tags ab)
+      (remove-duplicates
+       (append* (for/list ([cmd (in-list cmds)] #:when (= (fairplay-unit-cmd-ability-id cmd) ab))
+                  (fairplay-unit-cmd-unit-tags cmd)))))
+    (list f leased (tags 23) (tags 1343))))
+
+(for ([side '(1.0 -1.0)])
+  (test-case (format "Keep mining for a second Ling pair under a worker rush, side ~a" side)
+    (define rows (pool-defense side))
+    (define first-pull (second (first rows)))
+    (check-equal? (length first-pull) 14)
+    (check-equal? (sort (third (first rows)) <) (sort first-pull <))
+    (check-equal? (fourth (first rows)) '(400))
+    (for ([row rows] #:when (< (first row) 260))
+      (check-equal? (sort (second row) <) (sort first-pull <))
+      (for ([id (third row)]) (check-not-false (member id first-pull))))
+    (define funded (assoc 260 rows))
+    (check-equal? (fourth funded) '(401))
+    (check-equal? (length (second funded)) 16)
+    (check-equal? (length (second (last rows))) 16)
+    (check-equal? (length (third (last rows))) 16)))
+
+(test-case "One available Larva, one free supply, or a funded wave needs no additional miners"
+  (for ([rows (list (pool-defense 1.0 #:larvae 1) (pool-defense 1.0 #:cap 17)
+                    (pool-defense 1.0 #:bank 100))])
+    (check-equal? (length (second (first rows))) 16)
+    (check-equal? (length (third (first rows))) 16)))
+
+
+(test-case "Only price trainable pairs after observed Zerglings and Eggs"
+  (define (cost n #:pool [pool 1] #:supply [supply 6] #:larvae [larvae 3] #:mode [mode 'defend-worker-rush])
+    (worker-rush-defender-cost 'Zerg mode (hasheq) supply
+                               #:ready (hasheq 'spawning-pool pool) #:larvae larvae
+                               #:units (hasheq 'zergling n)))
+  (check-equal? (map cost '(0 1 2 3 4 5)) '(100 100 50 50 0 0))
+  (check-equal? (cost 0 #:pool 0) 0)
+  (check-equal? (cost 0 #:supply 0) 0)
+  (check-equal? (cost 0 #:larvae 0) 0)
+  (check-equal? (cost 0 #:mode 'standard-macro) 0))

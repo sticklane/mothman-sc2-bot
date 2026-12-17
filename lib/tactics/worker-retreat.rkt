@@ -54,7 +54,7 @@
   (define (worker tag) (fp-ally-unit-by-tag fp tag))
   (define (dist u x y) (distance (hash-ref u 'x) (hash-ref u 'y) x y))
   (define (closest u)
-    (and (pair? halls) (pair? (cdr halls))
+    (and (pair? halls)
          (argmin (lambda (h) (dist u (car h) (cdr h))) halls)))
   (define (home tag) (closest (worker tag)))
   (define options (make-hash))

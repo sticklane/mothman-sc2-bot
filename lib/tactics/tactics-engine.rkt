@@ -417,6 +417,8 @@
                [(vector? raw) (list raw)]
                [else '()])))
      (define door (confirmed-natural-door fp natural-wall))
+     (define guard (and (not door) (occupied-wall-guard fp)))
+     (define door-key (or door guard))
      (define (worker-raids)
        (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq))
                  'harass-worker-priority-sids '()))
@@ -428,7 +430,7 @@
        (findf (lambda (rec)
                 (and (vector? rec)
                      (= (vector-length rec) 12) ; governor-param: registry memo includes confirmed door
-                     (equal? door (vector-ref rec 11))
+                     (equal? door-key (vector-ref rec 11))
                      (<= 1 (- frame (vector-ref rec 0)) 32) ; governor-param: <=32f (1.43s) exact-state registry reuse ceiling
                      (< (vector-ref rec 1) 7) ; governor-param: <=7 exact-state hits per live registry evaluation
                      (intent-tactical-memo-compatible? intent (vector-ref rec 3))
@@ -449,6 +451,7 @@
                                  #:ally-upgrades ally-upgrades
                                  #:chokes chokes
                                  #:confirmed-door door
+                                 #:occupied-guard guard
                                  #:goal-directive eff-goal-dir)))
      (define cur-mem-sig
        (for/list ([sv (in-list squad-views)])
@@ -467,13 +470,14 @@
          [else
           (define fresh
             (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig
-                    squad-views needs-det? home-breach? eff-goal-dir door))
+                    squad-views needs-det? home-breach? eff-goal-dir door-key))
           (define prior
             (and mem-unchanged?
                  (equal? prior-raids (worker-raids))
                  (equal? prior-guard (door-guard))
                  (findf (lambda (rec)
                           (and (vector? rec)
+                               (equal? door-key (vector-ref rec 11))
                                (<= 0 (- frame (vector-ref rec 0)) 32))) ; governor-param: same reuse window as lookup
                         cached-reg-recs)))
           (hash-set! engine-registry-step-cache-ht st

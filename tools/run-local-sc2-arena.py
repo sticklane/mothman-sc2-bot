@@ -1514,9 +1514,9 @@ def play_paired_start(task: MatchTask, reference: dict, launch) -> dict[str, Any
     if not expected:
         return launch(None, 0)
     # Two spawns, with three possible races for Random. Under independent
-    # uniform rolls, 7 or 26 draws would leave <1% unmatched. Also bound
-    # the time spent on discarded lobbies in case launches are slow.
-    draws = 26 if task.bot1.race == "R" else 7
+    # uniform rolls, 7 or 26 draws leave <1% unmatched with at most one
+    # Random player. Keep the same caps for two Random players.
+    draws = 26 if task.bot1.race == "R" or len(expected) == 4 else 7
     rejected = []
     started = time.monotonic()
     discarded_sec = 0.0
@@ -1547,13 +1547,28 @@ def reference_starts(rows) -> dict:
         if (not isinstance(xy, list) or len(xy) != 2 or
                 not all(type(x) in (float, int) and math.isfinite(x) for x in xy)
                 or race not in ("Protoss", "Terran", "Zerg")
-                or row.get("bot2_race") not in ("P", "T", "Z")
                 or not row.get("random_seed")):
+            continue
+        start = [*xy, race]
+        if row.get("bot2_race") in ("R", "Random"):
+            evidence = row.get("random_start")
+            if not isinstance(evidence, dict):
+                continue
+            opponent = evidence.get("opponent")
+            if opponent not in ("Protoss", "Terran", "Zerg"):
+                continue
+            try:
+                if hashlib.sha256(Path(row["replay_path"]).read_bytes()).hexdigest() != evidence.get("sha256"):
+                    continue
+            except (KeyError, OSError, TypeError):
+                continue
+            start.append(opponent)
+        elif row.get("bot2_race") not in ("P", "T", "Z"):
             continue
         key = row["bot1"], row["bot2"], row["map"], row["random_seed"]
         if key in result:
             raise ValueError(f"Duplicate reference fixture: {key}")
-        result[key] = [*xy, race]
+        result[key] = start
     return result
 
 

@@ -48,7 +48,7 @@
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
-         harass-defender-count
+         harass-defender-count builder-contact?
          rotating-defender?
          worker-defense-targets
          worker-rush-contact worker-rush-melee
@@ -468,11 +468,49 @@
          [(pair? (cdr enemies)) (andmap faster-ranged-raider? enemies)]
          [else (covered-skirmisher? fp (car enemies))])))
 
-;; A scout and a proxy builder need only one defender. Match a pair
+;; A lone scout at the wall can keep hitting an SCV while it builds.
+;; Require a fresh hit and a real foundation. A build order alone can
+;; belong to an SCV that has not reached the site yet.
+(define (builder-contact? fp enemies claimed hits frame)
+  (and (pair? enemies) (null? (cdr enemies))
+       (eq? (frame-perception-race fp) 'Terran)
+       (let ([e (car enemies)])
+         (and (memq (canon-unit-sym e) '(probe scv drone))
+              (eqv? (hash-ref e 'display-type 1) 1)
+              (not (rec-hallucination? e))
+              (fp-grid-ormap-within
+               (frame-perception-ally-ground-grid fp)
+               (hash-ref e 'x) (hash-ref e 'y) melee-contact-radius
+               (lambda (w _)
+                 (define id (fp-entry-tag w))
+                 (define hit (hash-ref hits id #f))
+                 ;; The claim set also covers scouts. Check the actual order.
+                 (define worker (fp-entry-unit w))
+                 (define building (hash-ref worker 'build-target #f))
+                 (define target (hash-ref worker 'order-target-id 0))
+                 (and (eq? (fp-entry-sym w) 'scv)
+                      (set-member? claimed id)
+                      hit (<= 0 (- frame hit) (SC2-SECONDS->FRAMES 1.07)) ; physics: one worker attack period
+                      (fp-grid-ormap-within
+                       (frame-perception-ally-all-grid fp) (fp-entry-x w) (fp-entry-y w)
+                       3.0 ; physics: construction reach around a town hall
+                       (lambda (b _)
+                         (define site (fp-entry-unit b))
+                         (and (fp-entry-bldg? b)
+                              (if building
+                                  (eq? building (fp-entry-sym b))
+                                  (and (positive? (safe-int target 0))
+                                       (eqv? target (fp-entry-tag b))))
+                              (not (hash-ref site 'in-transit? #f))
+                              (< 0.0 (hash-ref site 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))))))
+               #:include-bldgs? #f)))))
+
+;; Spare a second miner to defend an occupied builder or match a pair
 ;; fighting the same miner if the economy can spare a second defender.
-(define (harass-defender-count fp enemies available spare)
+(define (harass-defender-count fp enemies available spare #:builder-contact? [guard? #f])
   (cond
     [(<= available 4) 0] ; governor-param: preserve four miners
+    [guard? (min 2 spare (- available 4))] ; governor-param: leave four miners
     [(and (>= spare 2) (= (length enemies) 2)
           (for/and ([e (in-list enemies)])
             (and (memq (canon-unit-sym e) '(probe scv drone))
@@ -581,6 +619,7 @@
          #:pre-combat-worker-rush? pre-combat-worker-rush?
          #:early-proxy-cannon-pull? early-proxy-cannon-pull?
          #:lone-worker-harass-only? lone-worker-harass-only?
+         #:builder-contact? [guard? #f]
          #:vp-fix-ready? vp-fix-ready?
          #:eff-cam-x eff-cam-x
          #:eff-cam-y eff-cam-y
@@ -649,12 +688,13 @@
          (not lone-worker-harass-only?)))
   (define min-batch-n
     (cond
+      [guard? 1] ; physics: send the available escort even with only one free miner
       [prepool-pure-wr-surround-override? prepool-surround-min-batch-n]
       [forced-zerg-surround?
        (min 4 (max 1 (length leased-def-worker-tags)))] ; physics: >=4 (or all remaining) cornered Zerg Drones stand-and-fight cohesively (#5201866)
       [else 6])) ; pro-data: >=6 healthy defenders for a standard surround
   (define cohesive-active?
-    (and (or prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
+    (and (or guard? prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
          (>= (length leased-def-worker-tags) min-batch-n)
          (pair? eff-in-base-enemies)))
   (when cohesive-active?
@@ -712,7 +752,9 @@
                                         #:ability-id 4 #:target-kind 'none) ; physics: AbilityId.STOP = 4 sheds Gather cleanly
                        out-intents)))]
         [else
-         (define last-sur-f (hash-ref l2s 'v2-prepool-sur-chase-atk-frame -1000))
+         ;; A larger rush can arrive just after a builder calls for help.
+         (define attack-key (if guard? 'v2-builder-guard-atk-frame 'v2-prepool-sur-chase-atk-frame))
+         (define last-sur-f (hash-ref l2s attack-key -1000))
          (when (and (>= (length on-vp-sur) min-batch-n)
                     (>= (- frame (if (< frame last-sur-f) -1000 last-sur-f))
                         (SC2-SECONDS->FRAMES 0.71))) ; governor-param: 16f (~0.71s) batched surround attack cadence
@@ -722,9 +764,12 @@
                             (in-viewport-box? eff-cam-x eff-cam-y (hash-ref e 'x) (hash-ref e 'y)
                                               22.5 15.0))) ; physics: on-screen target margin
                      eff-in-base-enemies))
-           (when (pair? on-vp-es)
+           (when (or guard? (pair? on-vp-es))
+             ;; Attack the contact point even at an outer wall. A unit
+             ;; target would take the miners after a retreating scout.
              (define contact
-               (or (worker-rush-melee fp on-vp-es on-vp-sur dcx dcy)
+               (or (and guard? (car eff-in-base-enemies))
+                   (worker-rush-melee fp on-vp-es on-vp-sur dcx dcy)
                    (worker-rush-contact fp on-vp-es)))
              (define target
                (or contact
@@ -733,7 +778,7 @@
                                 (dist2d dcx dcy (hash-ref e 'x) (hash-ref e 'y))))
                            on-vp-es)))
              (define tag (if contact 0 (safe-int (hash-ref target 'id 0) 0)))
-             (hash-set! l2s 'v2-prepool-sur-chase-atk-frame frame)
+             (hash-set! l2s attack-key frame)
              (set! out-intents
                    (cons (make-mld-intent
                           #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
@@ -745,7 +790,7 @@
                          out-intents))))])))
   (worker-rush-surround-result
    injured-wset
-   (or prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
+   (or guard? prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
    out-intents
    out-cam-bids))
 
@@ -2135,6 +2180,29 @@
                               (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
                             (clear? px py)
                             (cons px py)))))))
+       ;; A shifting enemy centroid can rotate the search past a
+       ;; perfectly safe shelter. Keep the most supported confirmed
+       ;; destination while workers are following it or resting there.
+       (define shelter-votes
+         (delay
+           (define votes (make-hash))
+           (for ([w (in-list miners)])
+             (define prev (hash-ref raid-evac-worker-ht (hash-ref w 'id) #f))
+             (when (and prev (= tid (vector-ref prev 0)) (<= 0 (vector-ref prev 1) frame))
+               (define x (vector-ref prev 2))
+               (define y (vector-ref prev 3))
+               (when (or (following-evacuation? w frame prev)
+                         (and (zero? (safe-int (hash-ref w 'order-ability-id 0)))
+                              (<= (dist2d (hash-ref w 'x) (hash-ref w 'y) x y) 4.0))) ; physics: arrival radius
+                 (hash-update! votes (cons x y) add1 0))))
+           votes))
+       (define (held-exit safe?)
+         (for/fold ([best #f] [count 0] #:result best) ([(p n) (in-hash (force shelter-votes))])
+           (if (and (> n count)
+                    (not (hash-has-key? patches-by-hall p))
+                    (safe? (car p) (cdr p)))
+               (values p n)
+               (values best count))))
        (define shelter
          (and (pair? miners)
               (air-raid-shelter
@@ -2150,7 +2218,8 @@
                       (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
                       (for/and ([p (in-list active-nuke-pts)])
                         (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
-                      (clear? x y))))))
+                      (clear? x y)))
+               #:held-exit held-exit)))
        (define safe-adj-ths
          (and (not local-step) (not shelter)
               (filter (lambda (th) (escape-clear? (hash-ref th 'x) (hash-ref th 'y)))
@@ -2232,26 +2301,6 @@
                     (for/and ([p (in-list active-nuke-pts)])
                       (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
                     (safe? px py)))
-             ;; A shifting enemy centroid can rotate the search past a
-             ;; perfectly safe shelter. Keep the most supported confirmed
-             ;; destination while workers are following it or resting there.
-             (define (held-exit)
-               (define votes (make-hash))
-               (for ([w (in-list miners)])
-                 (define prev (hash-ref raid-evac-worker-ht (hash-ref w 'id) #f))
-                 (when (and prev (= tid (vector-ref prev 0)) (<= 0 (vector-ref prev 1) frame))
-                   (define x (vector-ref prev 2))
-                   (define y (vector-ref prev 3))
-                   (when (or (following-evacuation? w frame prev)
-                             (and (zero? (safe-int (hash-ref w 'order-ability-id 0)))
-                                  (<= (dist2d (hash-ref w 'x) (hash-ref w 'y) x y) 4.0))) ; physics: arrival radius
-                     (hash-update! votes (cons x y) add1 0))))
-               (for/fold ([best #f] [count 0] #:result best) ([(p n) (in-hash votes)])
-                 (if (and (> n count)
-                          (not (hash-has-key? patches-by-hall p))
-                          (safe-exit? (car p) (cdr p) escape-clear?))
-                     (values p n)
-                     (values best count))))
              (define (find-exit safe?)
                (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
                          [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
@@ -2272,7 +2321,7 @@
                  (define py (+ 0.5 (floor (+ sy (* step (sin heading))))))
                  (and (safe-exit? px py escape-clear?) (cons px py))))
              (define group? (and (pair? miners) (pair? (cdr miners)) (not step-away-from)))
-             (or (and group? (held-exit))
+             (or (and group? (held-exit (lambda (x y) (safe-exit? x y escape-clear?))))
                  (find-exit escape-clear?)
                  (and group? (short-exit))
                  (and pursuit? (find-exit clear?))

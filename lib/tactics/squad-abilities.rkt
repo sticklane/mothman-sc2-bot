@@ -256,6 +256,28 @@
        (fl>= fy (fl- cy hh))
        (fl<= fy (fl+ cy hh))))
 
+;; Clip the caster's escape segment to the screen. A step measured from
+;; the camera center can send a caster at the edge back into weapon range.
+(define (viewport-escape-point budget ux uy tx ty)
+  (define (fraction u target center size)
+    (define delta (fl- target u))
+    (define half (fl* 0.5 size))
+    (cond [(fl> delta 0.0) (fl/ (fl- (fl+ center half) u) delta)]
+          [(fl< delta 0.0) (fl/ (fl- (fl- center half) u) delta)]
+          [else 1.0]))
+  (define f
+    (flmax 0.0
+           (flmin 1.0
+                  (fraction ux tx (fairplay-tactical-budget-cam-x budget)
+                            (fairplay-tactical-budget-viewport-w budget))
+                  (fraction uy ty (fairplay-tactical-budget-cam-y budget)
+                            (fairplay-tactical-budget-viewport-h budget)))))
+  ;; At the exact edge leave the target outside. The viewport check
+  ;; then declines a zero-length click that would stop an escape.
+  (if (fl> f 0.0)
+      (values (fl+ ux (fl* f (fl- tx ux))) (fl+ uy (fl* f (fl- ty uy))))
+      (values tx ty)))
+
 (define (uh-tag u)
   (if (hash? u)
       (let ([id (or (hash-ref u 'id #f) (hash-ref u 'tag 0))])
@@ -6221,23 +6243,11 @@
                              (+ n 1))
                      (values ds ts sx sy n))))
              (when (> ccnt 0)
-               (define base-ctags (reverse ctags-rev))
+               ;; Only the planner checks Blink cooldown, reach and landing
+               ;; vision. Keep the admitted tags and their claims identical.
+               (define cohort-tags (reverse ctags-rev))
                (define fn (exact->inexact ccnt))
                (define-values (cbx cby) (clamp-vp-pt (fl/ csx fn) (fl/ csy fn)))
-               (define cohort-tags
-                 (if (or (>= (length base-ctags) 4) (< (length onscreen-units) 8)) ; pro-data: >=4 Stalker cohort when vis>=8
-                     base-ctags
-                     (for/fold ([ts base-ctags]) ([u (in-list onscreen-units)])
-                       (define ut (uh-tag u))
-                       (if (and (< (length ts) 4)
-                                (not (memv ut ts))
-                                (not (hash-has-key? acted-tags ut))
-                                (eq? (uh-sym u) 'stalker)
-                                (<= (to-fl (hash-ref u 'blink-cd 0.0) 0.0) 0.05)
-                                (let-values ([(ux uy) (uh-xy u cbx cby)])
-                                  (fl<= (dist2d ux uy cbx cby) 8.5))) ; physics: <=8.0t Blink cast range + 0.5t margin
-                           (append ts (list ut))
-                           ts))))
                (when (emit-batch!
                       (tactical-command-batch (owner-sid-for (car cohort-tags)) 'squad-cohort #t
                                               'cast-point 'blink
@@ -6400,7 +6410,10 @@
                     (cond
                       [(point-in-budget-viewport? budget raw-px raw-py)
                        (values raw-px raw-py)]
-                      [(or (eq? ab 'tactical-jump) (memq tmode '(move kite)))
+                      [(eq? tmode 'kite)
+                       (define-values (ux uy) (uh-xy (fp-ally-unit-by-tag fp cid) cam-x cam-y))
+                       (viewport-escape-point budget ux uy raw-px raw-py)]
+                      [(or (eq? ab 'tactical-jump) (eq? tmode 'move))
                        (let* ([dx (fl- raw-px cam-x)]
                               [dy (fl- raw-py cam-y)]
                               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
@@ -6795,17 +6808,20 @@
                         (not (hash-has-key? acted-tags uid))
                         (not (hash-has-key? support-set uid))
                         (not (unit-channel-or-swing-locked? st oledger u frame)))
-               (define hw-f (flmax 5.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 1.5))) ; physics: 1.5t safe margin
-               (define hh-f (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 1.5)))
-               (define rtx (flmax (fl- cam-x hw-f) (flmin (fl+ cam-x hw-f) (car rpt))))
-               (define rty (flmax (fl- cam-y hh-f) (flmin (fl+ cam-y hh-f) (cdr rpt))))
                (define-values (ux0 uy0) (uh-xy u cam-x cam-y))
-               (when (and (point-in-budget-viewport? budget rtx rty)
-                          (fl>= (dist2d ux0 uy0 rtx rty) 1.5)) ; physics: >=1.5t meaningful retreat displacement
-                 (emit-batch!
-                  (tactical-command-batch (owner-sid-for uid) 'single-caster #t
-                                          'batch-move 'move
-                                          (list uid) 0 rtx rty #f))))))))
+               (define-values (rtx rty)
+                 (viewport-escape-point budget ux0 uy0 (car rpt) (cdr rpt)))
+               (cond
+                 [(not (point-in-budget-viewport? budget rtx rty))
+                  ;; No forward click fits. Reserve this flyer for the
+                  ;; frame so mode micro cannot turn it back. No order
+                  ;; was issued and no cooldown starts.
+                  (hash-set! acted-tags uid #t)]
+                 [(fl>= (dist2d ux0 uy0 rtx rty) 1.5) ; physics: >=1.5t meaningful retreat displacement
+                  (emit-batch!
+                   (tactical-command-batch (owner-sid-for uid) 'single-caster #t
+                                           'batch-move 'move
+                                           (list uid) 0 rtx rty #f))]))))))
 
      ;; Run Stimpack & Siege/Lurker/Roach Modes (A + B), then Unit Mode Hysteresis (F), then Low-Priority Depot/Repair (A0b) & Watchdog (A0c)
      (run-stim-modes-and-low-priority!)

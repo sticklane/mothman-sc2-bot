@@ -21,6 +21,7 @@
 
 (provide camera-scheduler?
          staged-idle-transfer-bid
+         delayed-defense-bid
          make-camera-scheduler
          reset-camera-scheduler!
          camera-scheduler-cam-x
@@ -64,9 +65,11 @@
          high-stakes-battle-crisis-bid?
          active-urgent-retreat-or-battle-bid?)
 
-;; The controller verifies the idle worker and its pending gather order.
-;; Keep that visit distinct from unrelated tours of the same base.
-(struct staged-idle-transfer-bid camera-bid () #:transparent)
+;; The controller verifies a continuous request from the same worker.
+;; Both types share one visit budget, separate from routine base tours.
+(struct delayed-worker-bid camera-bid () #:transparent)
+(struct staged-idle-transfer-bid delayed-worker-bid () #:transparent)
+(struct delayed-defense-bid delayed-worker-bid () #:transparent)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -560,10 +563,10 @@
   (define active-high-stakes-battle-hold?
     (and onscreen-high-stakes-battle?
          (< combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
-  ;; A long-waiting gather order can use one combat glance, leaving room
+  ;; A long-waiting worker order can use one combat glance, leaving room
   ;; for the return jump. Never interrupt a safety task or a requested dwell.
-  (define transfer-window?
-    (and (ormap staged-idle-transfer-bid? bids)
+  (define worker-window?
+    (and (ormap delayed-worker-bid? bids)
          (not eff-last-th-dying?)
          (not active-high-stakes-battle-hold?)
          (not offscreen-home-or-recall-crisis?)
@@ -649,9 +652,10 @@
            (or (camera-bid-urgent-crisis? b)
                (>= (camera-bid-salience b) URGENT-ECON-GLANCE-MIN-SALIENCE)
                (<= (camera-bid-min-dwell-loops b) EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS))))
-    (define transfer-ready?
-      (and transfer-window? (staged-idle-transfer-bid? b)
-           urgent-econ-bid? (not onscreen?)))
+    (define worker-ready?
+      (and worker-window? (not onscreen?)
+           (or (and (staged-idle-transfer-bid? b) urgent-econ-bid?)
+               (and (delayed-defense-bid? b) (memq reg '(base-build remote-build)) #t))))
     (define starved-unbound-sync-ready?
       (and (unbound-sync-region? reg)
            (not onscreen?)
@@ -712,7 +716,7 @@
         [else req-combat-dwell]))
     (define reg-cd-ready?
       (cond
-        [transfer-ready? #t]
+        [worker-ready? #t]
         [starved-unbound-sync-ready? #t]
         [(unbound-sync-region? reg) unbound-sync-cd-ready?]
         [combat-expand-glance-ready? #t]
@@ -729,7 +733,7 @@
     (define combat-permits-reg?
       (cond
         [(or active-nova-focus-hold? offscreen-nova-crisis?) #f]
-        [transfer-ready? #t]
+        [worker-ready? #t]
         [starved-unbound-sync-ready? #t]
         [combat-expand-glance-ready? #t]
         [active-combat-crisis?
@@ -779,7 +783,7 @@
                reg-cd-ready?
                combat-permits-reg?
                (home-macro-or-base-region? reg)
-               (or transfer-ready?
+               (or worker-ready?
                    (>= wait-loops req-wait-loops)
                    (and (camera-bid-urgent-crisis? b)
                         (emergency-combat-glance-region? reg)
@@ -823,7 +827,7 @@
         [overdue-macro? OVERDUE-MACRO-GLANCE-DWELL-LOOPS]
         [else (camera-bid-min-dwell-loops b)]))
     (define eff-bid
-      ((if transfer-ready? staged-idle-transfer-bid camera-bid)
+      ((if worker-ready? delayed-worker-bid camera-bid)
        reg bx by eff-sal eff-crisis? eff-dwell))
     (define prev (hash-ref by-reg reg #f))
     (define prev-overdue? (hash-ref overdue-regs reg #f))
@@ -831,7 +835,7 @@
     (define cur-combat-glance?
       (and cur-overdue?
            (not eff-last-th-dying?)
-           (or transfer-ready? combat-expand-glance-ready?
+           (or worker-ready? combat-expand-glance-ready?
                (and urgent-econ-bid?
                     (<= spm-now URGENT-ECON-GLANCE-MAX-SPM)))))
     (define replace-prev?
@@ -1135,7 +1139,7 @@
             (and (hash-ref combat-glance-regs best-reg #f)
                  (not eff-last-th-dying?)
                  (not onscreen-high-stakes-hold?)
-                 (or (staged-idle-transfer-bid? best-overall)
+                 (or (delayed-worker-bid? best-overall)
                      (<= spm-now COMBAT-EXPAND-GLANCE-MAX-SPM))))
           (define unbound-sync-override-ok?
             (and (not onscreen-nova-hold?)

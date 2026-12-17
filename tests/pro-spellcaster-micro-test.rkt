@@ -127,6 +127,66 @@
   (test-suite
    "Wave 41 Lane 4 Viper PBomb/Abduct/BCloud, Detector Tether, Nuke Scan/Keep-Out & 200/200 Staging"
 
+   (test-case "A Stalker can retry after the observed cast loop and the full Blink cooldown"
+     (define injured (mk-unit 'stalker 80 80 #:shield 0))
+     (define fresh (mk-unit 'stalker 81 80 #:shield 0))
+     (define foe (mk-unit 'marine 84 80))
+     (define claims (make-spell-claims))
+     (define (jump frame group)
+       (map spell-directive-caster-tag
+            (plan-stalker-blink-micro group (list foe) claims frame
+                                      #:researched-upgrades '(blink))))
+     (define tag (hash-ref injured 'tag))
+     (check-equal? (jump 212 (list injured)) (list tag))
+     (check-equal? (jump 369 (list injured)) '())
+     (check-equal? (jump 372 (list injured fresh)) (list (hash-ref fresh 'tag)))
+     (check-equal? (jump 373 (list injured fresh)) (list tag))
+     (check-equal? (jump 376 (list injured fresh)) '()))
+
+   (test-case "A retreat across a cliff and an offensive Blink share one cooldown per Stalker"
+     (define squad
+       (for/list ([i (in-range 8)])
+         (hash-set (mk-unit 'stalker 75 (+ 86 (* i 0.5))) 'z 10.0)))
+     (define tank (hash-set (mk-unit 'siege-tank-sieged 84 88) 'z 10.0))
+     (define claims (make-spell-claims))
+     (define (cast frame state)
+       (plan-stalker-blink-micro squad (list tank) claims frame #:posture state
+                                 #:retreat-anchor-xy '(45.0 . 88.0)
+                                 #:researched-upgrades '(blink)))
+     (define away (cast 220 'retreat))
+     (check-equal? (length away) 8)
+     (check-true (andmap (lambda (d) (< (spell-directive-target-x d) 75)) away))
+     (check-equal? (cast 380 'commit) '())
+     (define toward (cast 384 'commit))
+     (check-equal? (length toward) 8)
+     (check-true (andmap (lambda (d) (> (spell-directive-target-x d) 75)) toward))
+     (check-equal? (cast 544 'retreat) '())
+     (check-equal? (length (cast 548 'retreat)) 8))
+
+   (test-case "Only ready Stalkers join a partial uphill Blink order"
+     (define st (make-squad-ability-state))
+     (define ready (spell-claims-stalker-blink-ready-frame (squad-ability-state-claims st)))
+     (define squad
+       (for/list ([i (in-range 1 9)])
+         (hash-set (mk-unit 'stalker 75 (+ 86 (* i 0.5)) #:id i) 'z 8.0)))
+     (define marine (hash-set (mk-unit 'marine 81 88 #:id 20) 'z 10.0))
+     (define (jump frame)
+       (define-values (bs acted)
+         (step-squad-abilities!
+          st (build-frame-perception frame squad '() (list marine) '() #:race 'Protoss)
+          (squad-view 'main-army 'commit (range 1 9) #f 75.0 88.0 16.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame frame #:cam-x 78.0 #:cam-y 88.0 #:camera-fixated? #t
+           #:max-onscreen-batches 2)
+          (make-order-ledger) #:ally-upgrades '(blink)))
+       (sort (append-map tactical-command-batch-unit-tags
+                         (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'blink))
+                                 bs)) <))
+     (for ([tag (in-range 4 9)]) (hash-set! ready tag 380))
+     (check-equal? (jump 372) '(1 2 3))
+     (check-equal? (jump 376) '())
+     (check-equal? (jump 380) '(4 5 6 7 8)))
+
    (test-case "Vipers leave a covered firing arc while waiting to bomb the same flock again"
      (define vip (mk-unit 'viper 75.0 88.0 #:energy 150.0))
      (define front (mk-unit 'viking-fighter 82.5 88.0))

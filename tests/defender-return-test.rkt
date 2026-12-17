@@ -136,3 +136,41 @@
                             (list (at 800 'mineral-field 33.0 144.0 1500))
                             (lambda (x y) 'base-1) 33.0 141.0 in-fairplay-viewport?))
   (check-equal? (append-map mld-intent-spec-unit-tags orders) '(101)))
+
+(test-case "After a wall defense at one base, bring the SCVs and minerals into view"
+  (define rt (make-live-bot-runtime #:race 'Terran))
+  (define minerals
+    (for/list ([i (in-range 8)])
+      (hash-set (at (+ 800 i) 'mineral-field 59.0 (+ 61.5 i) 1500) 'mineral-contents 1500)))
+  (define returning '(112 113))
+  (define recalled (make-hasheqv))
+  (define (tick frame)
+    (define miners
+      (for/list ([id (in-range 100 115)])
+        (if (and (> frame 1192) (memv id returning) (not (hash-ref recalled id #f)))
+            (hash-set* (at id 'scv 80.0 73.0 45) 'order-ability-id 23
+                       'order-target-x 80.0 'order-target-y 73.0)
+            (hash-set* (at id 'scv 61.0 65.0 45) 'order-ability-id 3666
+                       'order-target-id (+ 800 (modulo id 8))))))
+    (define obs
+      (hash 'frame frame 'race 'Terran 'enemy-race 'Protoss
+            'base-x 65.0 'base-y 65.0 'enemy-x 125.0 'enemy-y 130.0
+            'natural-x 91.0 'natural-y 61.0 'map-width 160 'map-height 160
+            'minerals 10 'gas 0 'supply-used 15 'supply-cap 23
+            'mineral-patches minerals 'neutral-units minerals
+            'ally-buildings (list (at 188 'command-center 65.0 65.0 1500))
+            'ally-units miners 'enemy-units '()))
+    (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+  (tick 1192)
+  (reset-human-attention-controller! (rt-attention-controller rt)
+                                     #:initial-cam-x 80.0 #:initial-cam-y 73.0)
+  (hash-set! (rt-l2-scratch rt) 'v2-sticky-def-worker-tags returning)
+  (for ([f (in-range 1196 1256 4)] #:break (= 2 (hash-count recalled)))
+    (define step (tick f))
+    (for* ([c (in-list (fairplay-step-result-wire-unit-commands step))]
+           #:when (= (fairplay-unit-cmd-ability-id c) 3666)
+           [tag (in-list (fairplay-unit-cmd-unit-tags c))]
+           #:when (memv tag returning))
+      (check-true (<= 800 (fairplay-unit-cmd-target-unit-tag c) 807))
+      (hash-set! recalled tag #t)))
+  (check-equal? (sort (hash-keys recalled) <) returning))

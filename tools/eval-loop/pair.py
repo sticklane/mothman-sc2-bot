@@ -429,6 +429,16 @@ def ladder_manifest(lane, plan, n, candidate):
             rows.append(retry["match"])
             manifest["recheck"] = retry["run"]
         return manifest
+    if lane not in ("screen", "attack", "external"):
+        return manifest
+
+    # A queued job can outlive the installed policy. Only use rules whose
+    # content matches the policy hash recorded when the plan was built.
+    details = read(plan / "details.json")
+    policy = read(HOME / "policy.json")
+    if digest(policy) != details["policy"]:
+        policy = read(candidate / "tools/eval-loop/policy.json")
+        require(digest(policy) == details["policy"], "cannot recover planned policy")
     rotation = doc.get("rotation", {})
     if lane in ("attack", "external") and n == rotation.get("next_batch"):
         slots = ("recheck", "shared_loss", "defense_recheck") if lane == "external" else ("recheck",)
@@ -440,16 +450,31 @@ def ladder_manifest(lane, plan, n, candidate):
                 manifest[slot] = retry["run"]
                 if slot == "defense_recheck":
                     manifest["defense_evidence"] = retry["defense"]
-    if lane not in ("screen", "attack", "external"):
-        return manifest
+    if (lane == "external" and "defense_recheck" not in manifest
+            and (len(rows) < 6 or ("shared_loss" in manifest and n % 4 == 3))
+            and (candidate / "identity.json").is_file()):
+        # Use an empty second slot or one in four batches in place of the
+        # generic shared loss. Preserve regressions and first-defense reviews.
+        from defense_retests import pressure_repeat
 
-    # A queued job can outlive the installed policy. Only use rules whose
-    # content matches the policy hash recorded when the plan was built.
-    details = read(plan / "details.json")
-    policy = read(HOME / "policy.json")
-    if digest(policy) != details["policy"]:
-        policy = read(candidate / "tools/eval-loop/policy.json")
-        require(digest(policy) == details["policy"], "cannot recover planned policy")
+        try:
+            screen = read(plan / "screen.json")["matches"]
+            repeat = pressure_repeat(
+                HOME / "runtime", ROOT, read(candidate / "identity.json"),
+                doc["matches"], rows + screen, details["maps"], policy,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional replay decoder
+            # An offline archive or decoder must not stop the regular sweep.
+            manifest["pressure_review_error"] = str(exc)
+        else:
+            if repeat:
+                match, evidence = repeat
+                if len(rows) == 6:
+                    del manifest["shared_loss"]
+                    rows.pop()
+                rows.append(match)
+                manifest["pressure_recheck"] = evidence["run"]
+                manifest["pressure_evidence"] = evidence
     rules = policy.get("map_replacements", {})
     changes = []
     for position, row in enumerate(rows, 1):
@@ -630,7 +655,21 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
     for key in ("asset_pins", "effective_manifest_sha256", "baseline_zip_pins"):
         if left["ladder_worker"][key] != right["ladder_worker"][key]:
             raise ValueError("unmatched " + key)
-    save(out / "comparison.json", compare(left, right, read(out / "fixtures.json")))
+    manifest = read(out / "fixtures.json")
+    comparison = compare(left, right, manifest)
+    save(out / "comparison.json", comparison)
+    if "pressure_evidence" in manifest:
+        from defense_retests import pressure_result
+
+        try:
+            review = pressure_result(
+                manifest["pressure_evidence"], out, comparison,
+                {"baseline": left, "candidate": right},
+            )
+        except Exception as exc:  # noqa: BLE001 - retain the scored games
+            save(out / "pressure-review-error.json", {"error": str(exc)})
+        else:
+            save(out / "pressure-review.json", review)
     if lane != "confirm":
         try:
             invoke("opening_pairs.py")

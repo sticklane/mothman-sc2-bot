@@ -59,6 +59,52 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(report["p1_order_samples"]), 4)
         self.assertEqual(arena.OrderEvidence().report()["p1_unit_targets"], [])
 
+    def test_blink_tracks_each_stalker_against_the_same_visible_enemy_position(self):
+        def unit(tag, owner, kind, x, display=1):
+            return NS(tag=tag, alliance=owner, unit_type=kind, pos=NS(x=x, y=0),
+                      display_type=display, energy=0)
+
+        def observe(loop, *units):
+            self.ev.observe(NS(game_loop=loop, raw_data=NS(
+                units=units, player=NS(upgrade_ids=[87]))))
+
+        def blink(*tags, result=1, ability=3687):
+            action = order(ability, *tags)
+            cmd = action.action_raw.unit_command
+            cmd.WhichOneof = lambda _: "target_world_space_pos"
+            cmd.target_world_space_pos = NS(x=6, y=0)
+            self.ev.record(self.state, [action], [] if result is None else [result])
+
+        a = unit(1, 1, 74, 1)
+        b = unit(2, 1, 74, 9)
+        tank = unit(3, 4, 32, 12)
+        observe(212, a, b, tank, unit(4, 4, 48, 2, display=2))
+        blink(1, 2, 99)
+        observe(212, a, b, tank)
+        observe(216, unit(1, 1, 74, 5), unit(2, 1, 74, 8), unit(3, 4, 32, 30))
+        observe(372, a, tank)
+        blink(1, result=3, ability=1442)
+        observe(376, a)
+        blink(1)
+        observe(380, b)
+        blink(2, result=None)
+        report = self.ev.report()
+        rows = report["p1_blinks"]
+        self.assertEqual([row["tag"] for row in rows], [1, 2, 1, 1, 2])
+        self.assertEqual([row["requested_gain"] for row in rows[:2]], [5, -3])
+        self.assertEqual([row["observed_gain"] for row in rows[:2]], [4, -1])
+        self.assertEqual(rows[0]["enemy_type"], 32)
+        self.assertEqual(rows[0]["observed_loop"], 216)
+        self.assertEqual(rows[2]["since_accepted"], 160)
+        self.assertEqual(rows[3]["since_accepted"], 164)
+        self.assertEqual(rows[2]["result"], 3)
+        self.assertNotIn("requested_gain", rows[3])
+        self.assertIsNone(rows[4]["result"])
+        for row in rows[2:]:
+            self.assertNotIn("observed_gain", row)
+        self.assertEqual(arena.format_stream_jsonl_record(dict(id="blink", **report))["p1_blinks"], rows)
+        self.assertNotIn("p1_blinks", arena.OrderEvidence().report())
+
     def test_matrix_setup_uses_live_upgrade_identity(self):
         expected = [3747, 3753, 1764]
         request = ["Stim", "InterferenceMatrix"]

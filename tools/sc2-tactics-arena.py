@@ -417,6 +417,52 @@ class OrderEvidence:
     samples: dict = field(default_factory=dict)
     unconfirmed: Counter = field(default_factory=Counter)
     unit_targets: Counter = field(default_factory=Counter)
+    blinks: list = field(default_factory=list)
+    last_blink: dict = field(default_factory=dict)
+    pending_blinks: dict = field(default_factory=dict)
+
+    def observe(self, obs):
+        """Measure the next observed movement separately from command acceptance."""
+        self.observation = obs
+        if not self.pending_blinks:
+            return
+        units = {u.tag: u for u in obs.raw_data.units}
+        for tag, row in list(self.pending_blinks.items()):
+            if obs.game_loop <= row["loop"]:
+                continue
+            del self.pending_blinks[tag]
+            unit = units.get(tag)
+            if unit is None or unit.alliance != 1 or unit.unit_type != 74:
+                continue
+            row["observed_loop"] = obs.game_loop
+            row["observed"] = [unit.pos.x, unit.pos.y]
+            if "enemy" in row:
+                row["observed_gain"] = round(math.dist(row["start"], row["enemy"])
+                                              - math.dist(row["observed"], row["enemy"]), 2)
+
+    def record_blink(self, cmd, units, code):
+        # Freeze the nearest visible enemy at order time. The enemy's own
+        # movement should never count as distance closed by a Stalker.
+        enemies = [u for u in units.values() if u.alliance == 4 and u.display_type == 1]
+        loop = self.observation.game_loop
+        point = cmd.target_world_space_pos
+        for tag in cmd.unit_tags:
+            caster = units.get(tag)
+            if caster is None or caster.alliance != 1 or caster.unit_type != 74:
+                continue
+            start = [caster.pos.x, caster.pos.y]
+            row = dict(tag=tag, loop=loop, start=start, requested=[point.x, point.y], result=code)
+            if tag in self.last_blink:
+                row["since_accepted"] = loop - self.last_blink[tag]
+            if enemies:
+                near = min(enemies, key=lambda u: (math.dist(start, (u.pos.x, u.pos.y)), u.tag))
+                row.update(enemy_tag=near.tag, enemy_type=near.unit_type, enemy=[near.pos.x, near.pos.y])
+                row["requested_gain"] = round(math.dist(start, row["enemy"])
+                                               - math.dist(row["requested"], row["enemy"]), 2)
+            self.blinks.append(row)
+            if code == 1:
+                self.last_blink[tag] = loop
+                self.pending_blinks[tag] = row
 
     def record(self, state, actions, results):
         # Results include camera and UI slots. Without a one-to-one mapping
@@ -441,11 +487,16 @@ class OrderEvidence:
 
             key = (ability, code)
             kind = cmd.WhichOneof("target")
-            if key in self.samples and kind != "target_unit_tag":
+            blink = cmd.ability_id in (1442, 3687) and kind == "target_world_space_pos"
+            if key in self.samples and kind != "target_unit_tag" and not blink:
                 continue
             obs = self.observation
             if units is None:
                 units = {u.tag: u for u in obs.raw_data.units} if obs is not None else {}
+            if blink and obs is not None:
+                self.record_blink(cmd, units, code)
+                if key in self.samples:
+                    continue
             if kind == "target_unit_tag":
                 # Count every ordered unit, even after the first diagnostic sample.
                 # A missing target or partial response must stay unattributed.
@@ -504,6 +555,7 @@ class OrderEvidence:
         ]
         return {"p1_order_samples": list(self.samples.values()),
                 "p1_unit_targets": targets,
+                **({"p1_blinks": self.blinks} if self.blinks else {}),
                 "p1_ability_unconfirmed": dict(self.unconfirmed)}
 
 
@@ -2449,6 +2501,8 @@ def format_stream_jsonl_record(
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):
             payload[key] = rec.get(key)
+    if rec.get("p1_blinks"):
+        payload["p1_blinks"] = rec["p1_blinks"]
     if "spell_verified" in rec:
         payload["spell_verified"] = rec["spell_verified"]
     if rec.get("matrix_setup"):
@@ -7978,7 +8032,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
-                                    dstate["order_evidence"].observation = resp.observation.observation
+                                    dstate["order_evidence"].observe(resp.observation.observation)
                                     dstate["last_obs_sent_ts"] = time.monotonic()
                                 if dstate["done"].is_set():
                                     break

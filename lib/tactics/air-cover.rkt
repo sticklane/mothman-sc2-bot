@@ -105,7 +105,8 @@
 ;; In an air chase an undefended expansion can leave the entire line in
 ;; the open. Look for a short exit behind a detector with enough reach
 ;; to shoot back. The caller owns terrain, hazards and route checks.
-(define (air-raid-shelter fp sx sy rx ry contacts unit-sym safe?)
+(define (air-raid-shelter fp sx sy rx ry contacts unit-sym safe?
+                          #:held-exit [held-exit (lambda (_) #f)])
   (define raiders (map unit-sym contacts))
   (and (pair? raiders)
        (for/and ([s (in-list raiders)])
@@ -128,17 +129,18 @@
               (when (positive? d)
                 (define ux (/ dx d))
                 (define uy (/ dy d))
+                (define (usable? x y)
+                  (and (< (+ (sqr (- x sx)) (sqr (- y sy))) best-d2)
+                       (safe? x y e)
+                       (clear-of-buildings? fp x y)))
+                (define (accept! x y)
+                  (set! best (cons x y))
+                  (set! best-d2 (+ (sqr (- x sx)) (sqr (- y sy))))
+                  #t)
                 (define (try-stop forward [side 0.0])
                   (define x (+ tx (* forward ux) (* side uy)))
                   (define y (+ ty (* forward uy) (* side (- ux))))
-                  (define d2 (+ (sqr (- x sx)) (sqr (- y sy))))
-                  (and (< d2 best-d2)
-                       (safe? x y e)
-                       (clear-of-buildings? fp x y)
-                       (begin
-                         (set! best (cons x y))
-                         (set! best-d2 d2)
-                         #t)))
+                  (and (usable? x y) (accept! x y)))
                 (define near 2.0) ; physics: clearance behind a 2x2 building
                 (define deep (+ near 4.0)) ; physics: group MOVE arrival radius
                 ;; A group beside a tower may already be a little behind it.
@@ -162,15 +164,23 @@
                   (define left? (try-stop ahead across))
                   (define right? (try-stop ahead (- across)))
                   (or left? right?))
+                ;; Recheck a confirmed stop before rotating the search with
+                ;; the aircraft. Keep the worker behind the tower and wholly
+                ;; inside its reach, even if the nearest spoke has changed.
+                (define outer (- (+ range (unit-collision-radius s))
+                                 (unit-collision-radius 'drone)))
+                (define held
+                  (and (all-in-range?)
+                       (held-exit
+                        (lambda (x y)
+                          (and (positive? (+ (* ux (- x tx)) (* uy (- y ty))))
+                               (<= (+ (sqr (- x tx)) (sqr (- y ty))) (sqr outer))
+                               (usable? x y))))))
                 (define (try-outer-arc)
-                  ;; A hall can block the center while a diagonal cuts across
-                  ;; live fire. Keep the whole worker within the tower's reach.
-                  (define outer (- (+ range (unit-collision-radius s))
-                                   (unit-collision-radius 'drone)))
                   (or (try-stop outer)
                       (for/or ([angle (in-list (list (/ pi 16.0) (/ pi 8.0)))])
                         (try-pair (* outer (cos angle)) (* outer (sin angle))))))
-                (unless (try-stop near)
+                (unless (or (and held (accept! (car held) (cdr held))) (try-stop near))
                   (when (and (or (<= forward 0.0) (> (abs lateral) forward))
                              (<= deep range)
                              (all-in-range?))

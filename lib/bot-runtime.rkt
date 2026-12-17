@@ -6488,6 +6488,7 @@
   (define chrono-plan #f)
   (define step-morphing-unit-tags (mutable-seteqv))
   (define m-out #f)
+  (define rush-defender-cost 0) ; physics: no production without a macro step
   (define any-ally-gas-bldg-has-vespene?
     (for/or ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
       (and (memq (fast-canonical-structure-sym (unit-type-sym b))
@@ -7562,10 +7563,11 @@
       (hash-set! (rt-cheese-state rt) 'bo-seeded-spec-id (cheese-build-spec-id cspec-step)))
     (set! stage-t (step-stage-record! stage-prof 'stage2a-macro-prep stage-t))
     (set! m-out (m2:step-macro-engine! (rt-macro-engine-state rt) m-in))
-    (hash-set! (rt-l2-scratch rt) 'worker-rush-defender-cost
-               (wsat:worker-rush-defender-cost
-                race (m2:macro-step-output-posture m-out) open-slots-ht
-                (- (m2:macro-step-input-supply-cap m-in) (m2:macro-step-input-supply-used m-in))))
+    (set! rush-defender-cost
+          (wsat:worker-rush-defender-cost
+           race (m2:macro-step-output-posture m-out) open-slots-ht
+           (- (m2:macro-step-input-supply-cap m-in) (m2:macro-step-input-supply-used m-in))
+           #:ready rdy-bldg-ht #:larvae (length larva-tags) #:units unit-cnt-ht))
     (set! stage-t (step-stage-record! stage-prof 'stage2b-macro-engine stage-t))
 
     ;; Synchronize `rt-cheese-state` on the exact step `bo-executor` branches/aborts out of
@@ -13042,6 +13044,9 @@
          (for/and ([e (in-list in-base-enemies)])
            (define esym (fast-canonical-structure-sym (fast-canonical-unit-sym (unit-type-sym e))))
            (memq esym '(probe scv drone assimilator refinery extractor))))) ; W58-P0-1B: never classify in-base proxy Pylon as lone harass
+  (define builder-contact?
+    (and lone-worker-harass-only?
+         (mld:builder-contact? step-fp eff-in-base-enemies claimed-builders ally-dmg-frame-ht frame)))
   (define worker-def-sup-cap
     (if active-worker-rush-hold?
         (max 8.0 (* 1.25 (exact->inexact (max 3 enemy-w-cnt-15t)))) ; pro-data: hold worker defenders until combat supply covers worker rush
@@ -13434,8 +13439,7 @@
               (not zerg-prepool-kite-preserve?)))
        (define funding-floor
          (wsat:worker-rush-miner-floor
-          n-avail cur-mins-def (hash-ref (rt-l2-scratch rt) 'worker-rush-defender-cost 0)
-          worker-melee? zerg-min-keep-target))
+          n-avail cur-mins-def rush-defender-cost worker-melee? zerg-min-keep-target))
        (define healthy-prev-cnt
          (if (or active-worker-rush-hold? zerg-prepool-all-evac?)
              (count (lambda (pwid)
@@ -13467,7 +13471,8 @@
            [early-proxy-cannon-pull?
             (min max-pull-avail (for/sum ([slot (in-list cannon-plan)]) (cdr slot)))]
            [lone-worker-harass-only?
-            (mld:harass-defender-count step-fp eff-in-base-enemies n-avail max-pull-avail)]
+            (mld:harass-defender-count step-fp eff-in-base-enemies n-avail max-pull-avail
+                                       #:builder-contact? builder-contact?)]
            [zerg-prepool-all-evac?
             max-pull-avail] ; physics: pull all surviving Drones into open-side kite once Pool is down & funded/invaded
            [prepool-pure-wr-surround-override?
@@ -13685,6 +13690,7 @@
      #:pre-combat-worker-rush? pre-combat-worker-rush?
      #:early-proxy-cannon-pull? early-proxy-cannon-pull?
      #:lone-worker-harass-only? lone-worker-harass-only?
+     #:builder-contact? builder-contact?
      #:vp-fix-ready? (fp2:attention-feedback-fixation-ready? fb-pre)
      #:eff-cam-x eff-cam-x
      #:eff-cam-y eff-cam-y

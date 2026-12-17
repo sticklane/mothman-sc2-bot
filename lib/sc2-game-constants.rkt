@@ -3351,7 +3351,8 @@
    'revelation            (sc2-spell-spec 'revelation            2146 'oracle              'point 25.0  0    9.0   6.0  6.0  448  448 0  0.0   0.0   0                     #f)
    'stasis-ward           (sc2-spell-spec 'stasis-ward           2536 'oracle              'point 50.0  0    4.0   2.5  2.5  64   0   0  0.0   0.0   0                     #f)
    'shadow-stride         (sc2-spell-spec 'shadow-stride         2700 'dark-templar        'point 0.0   314  8.0   0.0  0.0  0    0   0  0.0   0.0   0                     'shadow-stride)
-   'blink                 (sc2-spell-spec 'blink                 1442 'stalker             'point 0.0   157  8.0   0.0  0.0  0    0   0  0.0   0.0   0                     'blink)
+   ;; Blink cools down for 7.14 seconds on Faster (160 game loops).
+   'blink                 (sc2-spell-spec 'blink                 1442 'stalker             'point 0.0   (assert (SC2-SECONDS->FRAMES 7.14) exact-nonnegative-integer?)  8.0   0.0  0.0  0    0   0  0.0   0.0   0                     'blink)
    'time-warp             (sc2-spell-spec 'time-warp             2244 'mothership          'point 100.0 0    9.0   3.5  3.5  224  224 0  0.0   0.0   0                     #f)
    'emp-round             (sc2-spell-spec 'emp-round             1628 'ghost               'point 75.0  0    10.0  1.5  1.5  24   0   0  100.0 0.0   0                     #f)
    'steady-targeting      (sc2-spell-spec 'steady-targeting      2714 'ghost               'unit  50.0  0    10.0  0.0  0.0  34   0   34 130.0 40.0  SC2-UNIT-ATTR-PSIONIC #f)

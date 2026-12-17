@@ -84,6 +84,7 @@ METRICS = (
     "enemy_workers_killed",
     "pass_workers_killed_min",
     "non_combat_score",
+    "p1_blinks",
     "spell_verified",
     "spell_patch_gated",
 )

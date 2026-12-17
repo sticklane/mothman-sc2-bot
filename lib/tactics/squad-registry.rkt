@@ -88,6 +88,7 @@
  squad-registry-tags-for
  squad-registry-dispatch-counts
  confirmed-natural-door
+ occupied-wall-guard
  sweep-pad-status
  sweep-pad-cleared?
  squad-registry-sweep-target
@@ -794,6 +795,53 @@
                       (and r (< (abs (- (fp-entry-x e) (car door))) r)
                            (< (abs (- (fp-entry-y e) (cdr door))) r)))))
               door))))
+
+;; The production line may have a defender between two finished buildings
+;; even without a planned natural. Preserve only an occupied position.
+(define (occupied-wall-guard fp)
+  (define ag (frame-perception-ally-all-grid fp))
+  (define eg (frame-perception-enemy-ground-grid fp))
+  (define (side? e)
+    (and (fp-entry-bldg? e)
+         (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
+         (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 1.0)))
+  (define (flanked? x y)
+    ;; A 3x3 footprint extends 1.5 tiles. Allow one more tile from
+    ;; the edge to the defender's center, including diagonal approaches.
+    (define a (fp-grid-nearest ag x y 2.5 #:pred side?)) ; physics: wall contact
+    (and a
+         (fp-grid-ormap-within
+          ag x y 2.5 ; physics: same contact on the opposite side
+          (lambda (b _)
+            (and (side? b)
+                 (not (= (fp-entry-tag a) (fp-entry-tag b)))
+                 (<= (dist2d (rec-x a) (rec-y a) (rec-x b) (rec-y b)) 4.5) ; physics: at most 1.5t between 3x3 structures
+                 (<= (dist2d x y (* 0.5 (+ (rec-x a) (rec-x b)))
+                                   (* 0.5 (+ (rec-y a) (rec-y b)))) 0.75)))))) ; physics: half the 1.5t opening
+  (define (screening? x y)
+    (define worker
+      (fp-grid-nearest ag x y 12.0 #:pred (lambda (e) (eq? (fp-entry-sym e) 'probe)))) ; physics: nearby mineral line
+    (and worker
+         (let* ([wx (rec-x worker)] [wy (rec-y worker)]
+                [line (dist2d x y wx wy)]
+                [attackers (fp-grid-query-radius eg x y 11.0 #:include-bldgs? #f)]) ; physics: wall planner runby radius
+           (and (pair? attackers)
+                (for/and ([e (in-list attackers)])
+                  (and (memq (fp-entry-sym e) '(zergling zealot))
+                       ;; Release as soon as one runner crosses a tile
+                       ;; behind the defender toward the mineral line.
+                       (< (+ (* (- wx x) (- (rec-x e) x))
+                             (* (- wy y) (- (rec-y e) y))) line)))))))
+  (and (eq? (frame-perception-race fp) 'Protoss)
+       (pair? (frame-perception-ally-workers fp))
+       (or (positive? (fp-ally-count fp 'adept)) (positive? (fp-ally-count fp 'zealot)))
+       (or (positive? (fp-enemy-count fp 'zergling)) (positive? (fp-enemy-count fp 'zealot)))
+       (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
+                #:when (memq (rec-sym u) '(adept zealot)))
+         (define x (rec-x u))
+         (define y (rec-y u))
+         (define tag (hash-ref (rec-hash u) 'id #f))
+         (and tag (flanked? x y) (screening? x y) (cons tag (cons x y))))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))
@@ -3733,6 +3781,7 @@
                               #:ally-upgrades [ally-upgrades '()]
                               #:chokes [chokes '()]
                               #:confirmed-door [confirmed-door #f]
+                              #:occupied-guard [occupied-guard #f]
                               #:in-progress-etas-sec [in-progress-etas-sec #f]
                               #:bilateral-attrition [bilateral-attrition #f]
                               #:goal-directive [goal-directive #f]
@@ -7039,12 +7088,13 @@
                  (> (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy))
                             (car home-xy) (cdr home-xy)) inside))))))
   (define raw-door-xy
-    (and (not skirmish-mode?)
-         (if confirmed-door guard-confirmed-door? (not last-stand-breach?))
-         (not main-pushing-out-now?)
-         (memq my-race '(Protoss protoss Zerg zerg))
-         (or confirmed-door
-             (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y))))
+    (or (and occupied-guard (cdr occupied-guard))
+        (and (not skirmish-mode?)
+             (if confirmed-door guard-confirmed-door? (not last-stand-breach?))
+             (not main-pushing-out-now?)
+             (memq my-race '(Protoss protoss Zerg zerg))
+             (or confirmed-door
+                 (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y)))))
   (define choke-door-tag
     (if (not raw-door-xy)
         (begin (hash-remove! v-sweep-ht 'choke-door-tag) #f)
@@ -7055,9 +7105,12 @@
                                 (case s [(queen) 2] [(roach) 1] [else 0])))]
                [prev-e (and prev-door-tag (hash-ref alive-map prev-door-tag #f))]
                [chosen-e
-                (if (and prev-e (> (door-rank (fp-entry-sym prev-e)) 0)
-                         (fl<= (dist2d (fp-entry-x prev-e) (fp-entry-y prev-e) dx0 dy0) 24.0)) ; physics: 24.0t sticky door leash
-                    prev-e
+                (cond
+                  [occupied-guard (hash-ref alive-map (car occupied-guard) #f)]
+                  [(and prev-e (> (door-rank (fp-entry-sym prev-e)) 0)
+                        (fl<= (dist2d (fp-entry-x prev-e) (fp-entry-y prev-e) dx0 dy0) 24.0)) ; physics: 24.0t sticky door leash
+                   prev-e]
+                  [else
                     (let ([cands (filter (lambda (ee)
                                            (and (> (door-rank (fp-entry-sym ee)) 0)
                                                 (not (recon-only-entry? ee))
@@ -7068,7 +7121,7 @@
                            (argmax (lambda (ee)
                                      (fl- (fl* 100.0 (exact->inexact (door-rank (fp-entry-sym ee))))
                                           (dist2d (fp-entry-x ee) (fp-entry-y ee) dx0 dy0)))
-                                   cands))))])
+                                   cands)))])])
           (if chosen-e
               (let ([dt (fp-entry-tag chosen-e)])
                 (hash-set! v-sweep-ht 'choke-door-tag dt)

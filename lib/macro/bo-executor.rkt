@@ -3028,6 +3028,51 @@
          (< (fp-inner-home-ally-combat-count fp anchors-bo) 2))) ; governor-param: one guard for the wall and one for the builder
   (when (or hold-exposed-natural? needs-defense-gateway?)
     (ledger-add-step-refusal! ledger 'nexus))
+  ;; In 14 pro PvT openings against gas and forward Barracks, 13 started
+  ;; the natural before Core completion. All fielded a Stalker or Adept
+  ;; before a second Zealot. Reserve one slot after expanding.
+  (when (and (eq? race 'Protoss) (eq? enemy-race 'Terran)
+             (not eff-handoff?) (bo-playbook? next-pb)
+             (> (bo-eval-world-total-bases world) 1)
+             (eq? (bo-playbook-id next-pb) 'PvT-ANTI-1BASE-PROXY)
+             (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+             (positive? (owm-control-signals-confirmed-geysers sig))
+             (positive? (count-equivalent-units (bo-eval-world-live-units world) 'zealot))
+             (zero? (protoss-reaper-rush-ranged-count (bo-eval-world-live-units world)))
+             (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core))
+             (positive? (count-equivalent-structures (bo-eval-world-total-buildings world) 'cybernetics-core))
+             (positive? (ledger-open-slot-count ledger 'gateway)))
+    (define eta (hash-ref (or (macro-step-input-in-progress-etas-sec input) (hasheq))
+                          'cybernetics-core #f))
+    (define defender (lookup-sc2-tech-node 'stalker))
+    (define cost (sc2-tech-node-min-cost defender))
+    (define gas (sc2-tech-node-gas-cost defender))
+    ;; Save only when a Zealot would occupy the slot past Core completion
+    ;; and there is less than one Stalker's mineral income left to collect.
+    (when (and (real? eta) (<= 0.0 eta)
+               (< eta (tech-node-slot-duration-sec (lookup-sc2-tech-node 'zealot)))
+               (<= (* eta (resource-ledger-m-rate-sec ledger)) cost)
+               (>= (resource-ledger-avail-gas ledger) gas))
+      (ledger-reserve!
+       ledger (ledger-request 'stalker 'bo 'T0-survival (tech-node-action-kind defender)
+                              cost gas (sc2-tech-node-supply-cost defender) 'gateway
+                              (tech-node-slot-duration-sec defender) 1 #f 'opening-ranged-defense))))
+  ;; A fallback can reopen the natural while proxy units are still crossing.
+  ;; Five of six 2024 pro TvT defenses against forward Barracks started the
+  ;; Factory first. All faced Reapers, so infer no specific unit from gas.
+  (define protect-fallback-factory?
+    (and cheese-followup-active?
+         (eq? race 'Terran) (eq? enemy-race 'Terran)
+         (< frame BO-VC-T-BAILOUT-TRADE-FR)
+         (= (bo-eval-world-total-bases world) 1)
+         (= (bo-eval-world-ready-bases world) 1)
+         (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+         (owm-scouted-enemy-main? owm)
+         (zero? (owm-control-signals-home-prod-count sig))
+         (positive? (owm-control-signals-confirmed-geysers sig))
+         (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'factory))))
+  (when protect-fallback-factory?
+    (ledger-add-step-refusal! ledger 'command-center))
   (define pending-steps (bo-front-result-frontier-steps raw-front))
   (define eff-frontier-steps
     (cond
@@ -3560,16 +3605,20 @@
       ;; Reserve only the next affordable Queen, then reconsider on the next frame.
       (or (ledger-try-commit! ledger req)
           (begin (ledger-reserve! ledger req) #f))))
-  ;; W62-P0-1B (#5187913/#5187911): Post-bailout Terran 1-1-1 Factory recovery (<=3:10):
-  ;; once Natural CC is started (`total-bases >= 2`) after cheese bailout, prioritize 1st Refinery
-  ;; then 1st Factory at `'main` so Factory never stalls to 3:52..3:59 behind extra Barracks/Depots.
+  ;; Let the active opening own each request once, including its savings.
+  (define (opening-owns? sym)
+    (for/or ([step (in-list eff-frontier-steps)])
+      (eq? (bo-step-target-sym step) sym)))
+  ;; Use the same recovery request on either side of the expansion.
+  ;; An exposed natural can wait while the first Factory comes online.
   (when (and (eq? race 'Terran)
              cheese-followup-active?
              core-prereqs-ok?
              (<= frame 4704) ; pro-data: <= 3:30 (4704f) post-bailout Factory transition window
              (not under-home-pressure?)
              (not (eq? eff-forced-posture 'defend-worker-rush))
-             (>= (bo-eval-world-total-bases (world-with-ledger-commits world ledger)) 2)
+             (or (and protect-fallback-factory? (not (opening-owns? 'factory)))
+                 (>= (bo-eval-world-total-bases (world-with-ledger-commits world ledger)) 2))
              (= (count-equivalent-structures (bo-eval-world-total-buildings (world-with-ledger-commits world ledger)) 'factory) 0))
     (define w-tfac (world-with-ledger-commits world ledger))
     (define tot-tfac (bo-eval-world-total-buildings w-tfac))
@@ -3976,9 +4025,7 @@
     ;; The active defense already schedules its own Core. Generic recovery
     ;; would spend ahead of the guard and discard the wall placement.
     (define defense-owns-core?
-      (and defending-early-lings?
-           (for/or ([step (in-list eff-frontier-steps)])
-             (eq? (bo-step-target-sym step) 'cybernetics-core))))
+      (and defending-early-lings? (opening-owns? 'cybernetics-core)))
     (when (and (or cheese-followup-active? core-prereq-destroyed-mid-bo?)
                (not core-prereqs-ok?) (not defense-owns-core?) (not defense-owns-gateway?))
       (define core-seq
@@ -3986,7 +4033,9 @@
           [(Protoss) '(gateway cybernetics-core assimilator warp-gate-research)]
           [(Terran)  '(supply-depot barracks orbital-command)]
           [else      '(spawning-pool)]))
-      (for ([csym (in-list core-seq)])
+      (for ([csym (in-list core-seq)]
+            #:unless (and protect-fallback-factory? (eq? csym 'orbital-command)
+                          (opening-owns? csym)))
         (define w-core (world-with-ledger-commits world ledger))
         (define tot-core (bo-eval-world-total-buildings w-core))
         (define units-core (bo-eval-world-live-units w-core))

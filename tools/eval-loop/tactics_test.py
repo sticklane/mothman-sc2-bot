@@ -99,6 +99,13 @@ class TacticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paired_starts(base, manifest)
 
+    def test_blink_orders_keep_requested_and_observed_motion_separate(self):
+        base = [{"tag": 5, "requested_gain": 4, "observed_gain": 1}]
+        current = [{"tag": 7, "requested_gain": -5, "observed_gain": -4}]
+        [pair] = self.pair(report(scenario(p1_blinks=current)), report(scenario(p1_blinks=base)))
+        self.assertEqual(pair["baseline_metrics"]["p1_blinks"], base)
+        self.assertEqual(pair["metrics"]["p1_blinks"], current)
+
     def test_do_not_grade_mismatched_spawn_seed_or_harness(self):
         base = scenario(p1_start_xy=[33.5, 138.5], duel_seed=21, arena_cx=80)
         a = report(base, runner_sha256="runner")

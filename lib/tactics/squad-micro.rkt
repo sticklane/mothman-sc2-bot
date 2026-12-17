@@ -4297,6 +4297,22 @@
                              (or pending? awaiting?))))))
          (>= (count following? tags) (* REDUNDANT-BATCH-QUORUM (length tags))))))
 
+;; A minimap move can pick up aircraft outside the camera. A ground
+;; withdrawal must not reverse a flyer's escape from local anti-air fire.
+(define (compatible-retreat? ability-st fp tag frame tx ty)
+  (define u (and fp (fp-ally-unit-by-tag fp tag)))
+  (cond
+    [(not (and u (uh-flying? u))) #t]
+    [else
+     (define-values (ux uy) (uh-xy u tx ty))
+     ;; Neutralize the homeward bias. Check the first step against
+     ;; the nearest threat, even if the natural is behind that threat.
+     (define escape (fragile-flyer-aa-retreat-target ability-st fp u ux uy frame))
+     (or (not escape)
+         (fl>= (fl+ (fl* (fl- tx ux) (fl- (car escape) ux))
+                    (fl* (fl- ty uy) (fl- (cdr escape) uy)))
+               0.0))]))
+
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
                                #:choke-door-tag [choke-door-tag #f]
                                #:ability-st [ability-st #f]
@@ -4819,8 +4835,11 @@
           (cond
             [(eq? kind 'batch-move)
              (define movers (mobile-point-tags fp eff-tags0))
-             (if cohort-retreat-off? movers
-                 (filter (lambda (t) (not (offscreen-viper-125e-cast-hold? t))) movers))]
+             (filter (lambda (t)
+                       (and (or cohort-retreat-off? (not (offscreen-viper-125e-cast-hold? t)))
+                            (or (not urgent-retreat-off?)
+                                (compatible-retreat? ability-st fp t frame qx qy))))
+                     movers)]
             [else eff-tags0]))
         (define ab-sym
           (cond
@@ -6021,6 +6040,10 @@
                    (and (tag-owned-by-squad? t b-sid)
                         (not (hash-has-key? acted-tags t))
                         (not (hash-has-key? local-acted t))
+                        (or (not (eq? (tactical-command-batch-ability-sym b) 'urgent-retreat))
+                            (compatible-retreat? ability-st fp t frame
+                                                 (tactical-command-batch-target-x b)
+                                                 (tactical-command-batch-target-y b)))
                         (or (not compatible-weapon?)
                             (let ([u (fp-ally-unit-by-tag fp t)])
                               (and u (compatible-weapon? u))))))
@@ -10427,10 +10450,13 @@
 
   ;; 0a. W73-L2: PvZ/PvP 1-Tile Wall-Door Hold-Plug + Transit Step-Aside + Counter-Expansion/Gas Blocks
   ;; (Terran ramp Supply Depots are managed exclusively by bot-runtime.rkt to avoid non-wall Depot toggle conflicts.)
+  ;; A staffed production gap may be far from the planned natural.
+  (define wall-x (if choke-door-xy (car choke-door-xy) eff-nat-x))
+  (define wall-y (if choke-door-xy (cdr choke-door-xy) eff-nat-y))
   (define protoss-door-candidate-near?
     (and (frame-perception? fp)
          (eq? (frame-perception-race fp) 'Protoss)
-         (fp-grid-ormap-within (frame-perception-ally-ground-grid fp) eff-nat-x eff-nat-y 16.0 ; physics: 16.0t natural doorway candidate scan
+         (fp-grid-ormap-within (frame-perception-ally-ground-grid fp) wall-x wall-y 16.0 ; physics: 16.0t doorway candidate scan
                                (lambda (ae _d2) (memq (fp-entry-sym ae) '(zealot adept)))
                                #:include-bldgs? #f)))
   (define eff-door-xy
@@ -10451,12 +10477,12 @@
     (define local-wall-ally-bldgs
       (if nearby-enemy-block-bldg?
           (get-all-ally-bldg-hashes)
-          (for/fold ([acc '()]) ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) eff-nat-x eff-nat-y 20.0))]) ; physics: 20.0t local wall buildings
+          (for/fold ([acc '()]) ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) wall-x wall-y 20.0))]) ; physics: 20.0t local wall buildings
             (if (fp-entry-bldg? ae) (cons (fp-entry-unit ae) acc) acc))))
     (define local-wall-enemy-units
       (if nearby-enemy-block-bldg?
           (get-all-enemy-unit-hashes)
-          (map fp-entry-unit (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) eff-nat-x eff-nat-y 18.0)))) ; physics: 18.0t doorway enemy ground scan
+          (map fp-entry-unit (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) wall-x wall-y 18.0)))) ; physics: 18.0t doorway enemy ground scan
     (define local-wall-enemy-bldgs
       (if nearby-enemy-block-bldg? (get-all-enemy-bldg-hashes) '()))
     (define wall-obs

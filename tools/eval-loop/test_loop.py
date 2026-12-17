@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ladder_worker import _runner
+from ladder_worker import _runner, record_random_starts
 from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
@@ -146,6 +146,42 @@ class LoopTests(unittest.TestCase):
             arm(our_telemetry={}),
         ]:
             self.assertEqual(compare(arm(), b)["valid"], 0)
+        # The declared opponent stays Random. Use only the observed starts
+        # stamped from each arm's own replay and reject stale evidence.
+        from unittest.mock import patch
+
+        def random_arm(path, bases, names=None):
+            game = {
+                "names": names or ["A", "B"],
+                "bases": {"1": bases[0], "2": bases[1]},
+                "born": [[0, i, "Drone"] for i in (1, 2) for _ in range(12)],
+            }
+            doc = arm(bot2_race="R", replay_path=str(path))
+            with patch("play_review.parse", return_value=game):
+                record_random_starts(doc, path.parent)
+            return doc
+
+        with tempfile.TemporaryDirectory() as folder:
+            a_path = Path(folder) / "a"
+            b_path = Path(folder) / "b"
+            a_path.write_bytes(b"baseline")
+            b_path.write_bytes(b"candidate")
+            bases = [["Z", 16, 42], ["P", 78, 91]]
+            left = random_arm(a_path, bases)
+            right = random_arm(b_path, bases)
+            self.assertEqual(compare(left, right)["valid"], 1)
+            self.assertEqual(left["matches"][0]["bot2_race"], "R")
+            for changed in (
+                random_arm(b_path, [bases[0], ["T", 78, 91]]),
+                random_arm(b_path, [bases[0], ["P", 60, 91]]),
+                random_arm(b_path, [["T",16,42], bases[1]]),
+                random_arm(b_path, bases, ["A","other"]),
+                arm(bot2_race="R"),
+                arm(bot2_race="P"),
+            ):
+                self.assertEqual(compare(left, changed)["valid"], 0)
+            b_path.write_bytes(b"replaced")
+            self.assertEqual(compare(left, right)["valid"], 0)
         b = arm()
         b["matches"] *= 2
         self.assertEqual(compare(arm(), b)["valid"], 0)

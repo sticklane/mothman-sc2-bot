@@ -1190,7 +1190,13 @@
                          queued-pt-buckets-rev)))]
         [(and (eq? (intent-cmd-target-kind it*) 'point)
               (memv ab-id '(1 16 17 23 211 3673 3674 3794 3795)))
-         (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*)))
+         ;; A separate viewport click can send a caster away from the
+         ;; squad's destination. Only box selections form shared wings.
+         (define separate-move?
+           (and (= ab-id 16) ; physics: SC2 Move
+                (eq? (intent-cmd-source it*) 'tactical-viewport)
+                (not (intent-cmd-allow-2box-split? it*))))
+         (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) separate-move?))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]
         ;; 5. Point-targeted builds, Warp-Ins, and precision AoE spells: preserve distinct points,
         ;;    merging only identical 0.5t points
