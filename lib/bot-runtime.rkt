@@ -5781,6 +5781,18 @@
   (define dead-tags-top
     (let ([dt (hash-ref obs 'dead-unit-tags '())])
       (if (list? dt) (list->seteqv (filter exact-positive-integer? dt)) (seteqv))))
+  (define recent-worker-death-sites
+    (let ([state (rt-l2-scratch rt)])
+      (define losses
+        (if (or cold-init-or-rewind? synth-snapshot-jump?)
+            '()
+            (placement:update-worker-death-sites
+             (hash-ref state 'v2-worker-death-sites '())
+             (hash-ref state 'v2-prev-ally-by-tag #hasheqv())
+             ally-bt-top dead-tags-top frame)))
+      (hash-set! state 'v2-prev-ally-by-tag ally-bt-top)
+      (hash-set! state 'v2-worker-death-sites losses)
+      losses))
   (define recent-bldg-death-sites
     (let ([kept (filter (lambda (v) (and (vector? v) (> (vector-ref v 2) frame)))
                         (hash-ref (rt-l2-scratch rt) 'v2-recent-bldg-death-sites '()))])
@@ -5801,7 +5813,8 @@
                                                                   (exact->inexact (hash-ref cb 'y -9999.0)))
                                                      2.5))) ; physics: 2.5t same-pad morph replacement radius
                                           ally-bldgs)))))
-                (cons (vector pbx pby (+ frame placement:destroyed-site-lifetime) psym)
+                (cons (vector pbx pby (+ frame placement:destroyed-site-lifetime) psym
+                              (vector-ref pvec 4))
                       (filter (lambda (v) (> (fast-dist2d pbx pby (vector-ref v 0) (vector-ref v 1)) 3.0)) acc))
                 acc)))))
   (hash-set! (rt-l2-scratch rt) 'v2-recent-bldg-death-sites recent-bldg-death-sites)
@@ -5824,7 +5837,7 @@
                  (vector (fast-canonical-structure-sym raw-bs)
                          (exact->inexact (hash-ref b 'x base-x))
                          (exact->inexact (hash-ref b 'y base-y))
-                         frame))))
+                         frame (hash-ref b 'build-progress 1.0)))))
 
   ;; Universal FP-4a mineral-gather legality filter: collect known/believed enemy TownHall
   ;; coordinates and forbid HARVEST_GATHER unless an owned ready/coming-online (>=0.85) non-flying
@@ -9683,6 +9696,8 @@
                                                                                   pending-offscreen-expand-hold 12.0))) ; physics: 12t landing separation
                                                    #:live-obs? #t #:frame frame
                                                    #:destroyed-th-pads recent-th-death-sites
+                                                   #:worker-deaths recent-worker-death-sites
+                                                   #:recent-building-losses recent-bldg-death-sites
                                                    #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
                                                    #:posture (hash-ref (rt-l2-scratch rt) 'v2-last-tac-pos 'hold))])
                                      (and px0 py0
@@ -10011,6 +10026,8 @@
        #:frame frame
        #:rush-posterior 0.0 ; physics: 0.0 default rush posterior
        #:destroyed-th-pads recent-th-death-sites
+       #:worker-deaths recent-worker-death-sites
+       #:recent-building-losses recent-bldg-death-sites
        #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
        #:posture cur-tac-pos))
     ;; Use the funded order's safety checks, but never stage at a fallback

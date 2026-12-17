@@ -99,6 +99,7 @@
  pad-already-owned?
  pad-camped-posterior
  update-destroyed-th-pads
+ update-worker-death-sites
  destroyed-site-lifetime
  select-uncamped-expansion-pad
 
@@ -5054,6 +5055,23 @@
 ;; Keep one count per site, even when the general structure list coalesces
 ;; losses at the same coordinates.
 (define destroyed-site-lifetime (SC2-SECONDS->FRAMES 120.0))
+
+;; Use the previous perception index for the last position of each confirmed
+;; casualty. Missing tags alone can be miners in gas or passengers in transit.
+(define (update-worker-death-sites sites before now dead-tags frame)
+  (define kept
+    (filter (lambda (site) (<= 0 (- frame (vector-ref site 2)) destroyed-site-lifetime))
+            sites))
+  (for/fold ([losses kept]) ([tag (in-set dead-tags)]
+                             #:unless (hash-has-key? now tag))
+    (define u (hash-ref before tag #f))
+    (if (and u (memq (unit-type-sym u) '(scv probe drone))
+             (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
+             (not (hash-ref u 'in-transit? #f))
+             (not (hash-ref u 'is-hallucination #f)))
+        (cons (vector (hash-ref u 'x) (hash-ref u 'y) frame) losses)
+        losses)))
+
 (define (pad-retry-delay count)
   (* destroyed-site-lifetime (expt 2 (min 4 (max 0 (sub1 count))))))
 
@@ -5105,6 +5123,7 @@
                                        #:mineral-patches [mineral-patches '()]
                                        #:geysers [geysers '()]
                                        #:owm-enemy-units [owm-enemy-units '()]
+                                       #:recent-building-losses [building-losses #f]
                                        #:worker-deaths [worker-deaths '()])
   (define e-units (if (list? enemy-units) enemy-units '()))
   (define e-bldgs (if (list? enemy-bldgs) enemy-bldgs '()))
@@ -5276,16 +5295,29 @@
                   (or (<= frame 0) (and (>= frame df) (<= (- frame df) 2688))))
              1 0)]
         [else 0])))
+  ;; A mining raid can leave casualties near a perfectly viable new base.
+  ;; When we have the building history, require a failed foundation here.
+  (define (failed-expansion? px py)
+    (or (not building-losses)
+        (for/or ([site (in-list building-losses)])
+          (match site
+            [(vector x y expiry (or 'command-center 'nexus 'hatchery) progress)
+             (and (< frame expiry) (real? progress)
+                  (< progress SC2-BUILD-COMPLETE-PROGRESS)
+                  (<= (dist2d px py x y) 7.0))] ; physics: same pad as pad-death-stats
+            [_ #f]))))
   (define (pad-threat-rejected? px py)
     (define enemy-combat-18t?
       (or (ormap (lambda (eu) (combat-rec-recent-within-18t? eu px py)) e-units)
           (ormap (lambda (ou) (combat-rec-recent-within-18t? ou px py)) owm-e-units)
           (ormap (lambda (mv) (combat-rec-recent-within-18t? mv px py)) live-mem-sightings)))
-    (or (>= (pad-recent-worker-deaths-14t px py) 2) ; physics: >= 2 recent worker deaths within 14.0t marks lethal camped pad
-        (and enemy-combat-18t?
-             (not (and (eq? posture 'attack)
-                       (not (siege-covers-pad? px py))
-                       (>= (ally-army-within-14t px py) 24.0)))))) ; pro-data: >= 24.0 escorted attack army with 0 siege clears pad
+    (and (or enemy-combat-18t?
+             (and (pair? ths) (pair? wk-deaths)
+                  (failed-expansion? px py)
+                  (>= (pad-recent-worker-deaths-14t px py) 2))) ; physics: repeated worker losses at a mining site
+         (not (and (eq? posture 'attack)
+                   (not (siege-covers-pad? px py))
+                   (>= (ally-army-within-14t px py) 24.0))))) ; pro-data: existing escort threshold for reclaiming a pad
   (define natural-blocked?
     (or obs-natural-blocked?
         (not (pad-available? nat-x nat-y))
