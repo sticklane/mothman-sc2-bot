@@ -42,8 +42,23 @@ def add_practice(picks, ids, items, block):
     for pool, count in [(pools[True], priority), (pools[False], 4 - priority)]:
         if not pool:
             continue
-        start = block * count % len(pool)
-        for scenario in (pool[start:] + pool[:start])[:count]:
+        # Keep rotating through every drill, reserving at most one slot per
+        # multi-slot pool for the least recently tested recurring problem.
+        urgent = []
+        if count > 1:
+            for name in pool:
+                history = items[name].get("practice_history", {})
+                if history.get("retest"):
+                    urgent.append((history["last"], name))
+        width = count - bool(urgent)
+        start = block * width % len(pool)
+        selected = (pool[start:] + pool[:start])[:width]
+        if urgent:
+            extra = next((k for _, k in sorted(urgent) if k not in selected), None)
+            if extra is None:
+                extra = pool[(start + width) % len(pool)]
+            selected.append(extra)
+        for scenario in selected:
             evidence[scenario] = items[scenario]
     for scenario, item in evidence.items():
         source = "parallel" if item.get("parallel") else "archive"

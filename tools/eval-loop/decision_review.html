@@ -43,6 +43,14 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p><small>Fixtures count different opponent, map and seed combinations. Pro games count distinct references across each row. Only some visits can be scored against them. Follow a link to see a recent example.</small></p>
 <small>For repeated raids and defenses against the same opponent in the same detailed situation, compare the first and latest batches in this split. Use the first visit in each batch and count workers killed or saved over the next 30 seconds. Different seeds and bot versions can affect results.</small>
 </details>
+<details id="practice" hidden>
+<summary id="practice-title">How are repeated drills changing?</summary>
+<p id="practice-trend"></p>
+<p>Each row tests a recurring problem from training replays. Read the values from oldest to newest. Each group uses up to three distinct seeds. The baseline played the same starts as the latest candidate runs.</p>
+<div class="scroll"><table><thead><tr><th>Practice drill</th><th>All seeds</th><th>Measure</th><th>Earlier</th><th>Latest</th><th>Baseline</th><th>Latest wins</th><th>Review</th><th>Runner versions</th></tr></thead>
+<tbody id="practice-rows"></tbody></table></div>
+<p><small>Only the newest paired run per seed counts. Each drill uses one setup and game build. Candidates, baselines and runner versions can change between pairs. Small samples can highlight a problem but cannot establish learning. Points count a win as 1 and a draw as 0.5.</small></p>
+</details>
 <details id="costly-wins" hidden><summary id="win-count"></summary>
 <p>Each row shows at least five workers lost in the 30 seconds after a home contact in a local win against an outside opponent. The first unit seen can differ from the killers. Several bases may be fighting at once. This review includes held-out games and never assigns practice.</p>
 <div id="win-groups"></div></details>
@@ -125,6 +133,24 @@ function evidence(e){
  return e?esc(e.games)+'<small>'+(e.recent?esc(e.recent)+' from 2025 or 2026':'2024 only')+'</small>':'Unavailable'
 }
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+if(typeof EXPOSURE!=='undefined' && Object.keys(EXPOSURE.drills||{}).length){
+ const drills=Object.entries(EXPOSURE.drills)
+ const units={workers_lost:'Workers lost ↓',enemy_workers_killed:'Workers killed ↑',points:'Points ↑'}
+ const compare=(a,b)=>a.reduce((s,n,i)=>s+n-b[i],0)
+ const change=r=>Math.sign(compare(r.latest,r.previous))*(r.metric==='workers_lost'?-1:1)
+ const trends=drills.filter(([,r])=>r.previous.length===3).map(([,r])=>change(r))
+ const costly=drills.filter(([,r])=>r.metric==='workers_lost'&&r.wins===3&&r.latest.every(n=>n>0))
+ $('practice').hidden=false
+ $('practice-title').textContent=drills.length+' repeated drills · '+costly.length+' defenses won three times but lost workers every time'
+ $('practice-trend').textContent='Across '+trends.length+' drills with six starts, the latest three averaged better in '+trends.filter(x=>x>0).length+', the same in '+trends.filter(x=>x===0).length+' and worse in '+trends.filter(x=>x<0).length+'.'
+ const order=['Behind baseline','Repeated misses','Worker losses','Below earlier runs','Mixed','Few starts','Passing']
+ const show=xs=>xs.length?xs.slice().reverse().join(' · '):'—'
+ $('practice-rows').innerHTML=drills.sort((a,b)=>order.indexOf(a[1].status)-order.indexOf(b[1].status)||a[0].localeCompare(b[0])).map(([name,r])=>{
+  const label=name.replace(/^sc2-[a-z]+-/,'').replaceAll('-',' ')
+  const cells=[label,r.starts,units[r.metric],show(r.previous),show(r.latest),show(r.baseline),r.wins+'/'+r.latest.length,r.status,r.runners]
+  return '<tr>'+cells.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>'
+ }).join('')
+}
 if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
  const section=$('exposure'), data=EXPOSURE.rows
  const sum=(rows,k)=>rows.reduce((n,r)=>n+r[k],0)
@@ -272,6 +298,7 @@ $('next').onclick=()=>{page++;fill()}
 $('game').onchange=()=>location.hash=$('game').value
 $('filter').onchange=draw
 function route(){
+ if(location.hash==="#practice") $("practice").open=true
  if(location.hash==="#exposure") $("exposure").open=true
  if(location.hash==='#costly-wins'){
   $('costly-wins').open=true

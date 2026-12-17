@@ -107,3 +107,132 @@ class ExposureTests(unittest.TestCase):
             r["context"]["role"] = "raid"
             r["outcome"]["worker"] = [0, i]
         self.assertEqual(summarize(rows)["rows"][0]["better"], 1)
+
+
+class PracticeTests(unittest.TestCase):
+    def test_worker_cost_and_raid_direction(self):
+        from situation_exposure import practice_window
+
+        def history(metric, values, baseline, won=True):
+            return practice_window(
+                {
+                    i: {
+                        "metric": metric,
+                        "value": v,
+                        "control": baseline,
+                        "won": won,
+                        "runner": i % 2,
+                        "job": str(i),
+                    }
+                    for i, v in enumerate(values)
+                }
+            )
+
+        r = history("workers_lost", [6, 5, 6, 6, 4, 4, 10], 8)
+        self.assertEqual(r["previous"], [6, 4, 4])
+        self.assertEqual(r["baseline"], [8, 8, 8])
+        self.assertEqual(
+            (r["status"], r["starts"], r["runners"], r["wins"]),
+            ("Worker losses", 7, 2, 3),
+        )
+        self.assertEqual(
+            history("workers_lost", [16] * 3, 10, False)["status"], "Behind baseline"
+        )
+        self.assertEqual(
+            history("enemy_workers_killed", [0] * 3, 0, False)["status"],
+            "Repeated misses",
+        )
+        self.assertEqual(
+            history("enemy_workers_killed", [2] * 3, 4)["status"], "Behind baseline"
+        )
+        self.assertEqual(
+            history("enemy_workers_killed", [4] * 3, 2)["status"], "Passing"
+        )
+        self.assertEqual(
+            history("points", [1, 0, 1, 1, 1, 1], 0)["status"], "Below earlier runs"
+        )
+        self.assertEqual(history("points", [0, 0], 1, False)["status"], "Few starts")
+
+    def test_only_distinct_starts_from_pinned_current_drills(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from drill_worker import DEFAULT_IMAGE, DEFAULT_MAP, scenario_digest
+        from loop import sha
+        from situation_exposure import drill_progress
+
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            runtime = root / "eval-loop/runtime"
+            arena = root / "maps" / DEFAULT_MAP
+            arena.parent.mkdir()
+            arena.write_bytes(b"map")
+            spec = {"id": "defense"}
+            catalog = {"defense": spec}
+            meta = {
+                "map_sha256": {DEFAULT_MAP: sha(arena)},
+                "image": DEFAULT_IMAGE,
+                "step_size": 4,
+            }
+            row = {
+                "id": "defense",
+                "race": "Zerg",
+                "enemy_race": "Protoss",
+                "category": "combat",
+                "scoring_mode": "mineral-defense",
+                "terrain": "flat",
+                "p1_spec": "a",
+                "p2_spec": "b",
+                "p1_start_types": {"Drone": 16},
+                "p2_start_types": {"Oracle": 1},
+                "winner": "Mothman",
+                "win_type": "econ_pass",
+                "end_reason": "done",
+                "scenario_sha256": scenario_digest(meta, spec),
+            }
+
+            def run(job, seed, value, *, engine="a", wrong=False):
+                folder = runtime / "runs" / job
+                for side in ["baseline", "candidate"]:
+                    path = folder / side / "arena.json"
+                    path.parent.mkdir(parents=True)
+                    sample = dict(row, duel_seed=seed, workers_lost=8)
+                    if side == "candidate":
+                        sample.update(duel_seed=seed + int(wrong), workers_lost=value)
+                    report = {
+                        "mode": "duel",
+                        "map": DEFAULT_MAP,
+                        "engine": engine,
+                        "opponent_mode": "dummy",
+                        "runner_sha256": "runner",
+                        "rev_id": side,
+                        "scenarios": [sample],
+                    }
+                    path.write_text(json.dumps(report))
+                    pin = {"status": "complete", "report_sha256": sha(path)}
+                    if side == "baseline":
+                        base = sha(path)
+                    else:
+                        pin["paired_reference_sha256"] = base
+                    path.with_name("manifest.json").write_text(json.dumps(pin))
+                (folder / "comparison.json").write_text("[]")
+                return path
+
+            run("00-target", 4, 10, engine="prior")
+            run("01-target", 1, 10)
+            run("02-drill", 1, 6)
+            run("03-target", 2, 5)
+            run("04-target", 3, 1, wrong=True)
+            run("05-target", 4, 0).write_text("{}")
+            run("06-confirm", 5, 0)
+            path = run("07-target", 6, 1)
+            path.write_text(path.read_text() + " ")
+            run("08-drill", 7, 0).with_name("manifest.json").unlink()
+            r = drill_progress(runtime, catalog, catalog)["defense"]
+            self.assertEqual(
+                (r["starts"], r["latest"], r["baseline"]), (2, [5, 6], [8, 8])
+            )
+            self.assertEqual(drill_progress(runtime, catalog, {}), {})
+            arena.write_bytes(b"new map")
+            self.assertEqual(drill_progress(runtime, catalog, catalog), {})

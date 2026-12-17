@@ -208,3 +208,137 @@ def summarize(records):
             for (s, b), t in sorted(slices.items())
         ],
     }
+
+
+def paired_drills(job, expected):
+    """Use completed practice arms only. Recompute scores from the pinned reports."""
+    from tactics import POINTS
+    from tactics import summarize as score
+
+    left, right = (job / arm / "arena.json" for arm in ("baseline", "candidate"))
+    pins = [read(p.with_name("manifest.json")) for p in (left, right)]
+    if any(p["status"] != "complete" for p in pins):
+        return
+    if pins[1]["paired_reference_sha256"] != pins[0]["report_sha256"]:
+        return
+    report = read(right)
+    if (
+        report["opponent_mode"] != "dummy"
+        or not report["engine"]
+        or not report["runner_sha256"]
+    ):
+        return
+    specs = {s["id"]: s for s in report["scenarios"]}
+    for row in score(right, left):
+        key = row["id"]
+        if key not in expected or row["delta"] is None:
+            continue
+        if any(
+            row[k]["sha256"] != p["report_sha256"]
+            for k, p in zip(("baseline_provenance", "provenance"), pins)
+        ):
+            continue
+        spec = specs[key]
+        seed = spec.get("duel_seed")
+        if (
+            type(seed) is not int
+            or seed <= 0
+            or spec.get("scenario_sha256") != expected[key]
+        ):
+            continue
+        metric = {
+            "mineral-defense": "workers_lost",
+            "worker-runby": "enemy_workers_killed",
+        }.get(row["scoring_mode"], "points")
+        if metric == "points":
+            values = [POINTS[row[k]] for k in ("result", "baseline_result")]
+        else:
+            values = [row[k].get(metric) for k in ("metrics", "baseline_metrics")]
+            if any(type(n) is not int or n < 0 for n in values):
+                continue
+        yield (
+            key,
+            seed,
+            {
+                "job": job.name,
+                "engine": report["engine"],
+                "runner": report["runner_sha256"],
+                "metric": metric,
+                "won": row["result"] == "win",
+                "value": values[0],
+                "control": values[1],
+            },
+        )
+
+
+def practice_window(starts):
+    """Newest distinct seeds first. Changes are descriptive, never promotion evidence."""
+    rows = list(starts.values())[:6]
+    recent = rows[:3]
+    metric = rows[0]["metric"]
+    lost = metric == "workers_lost"
+    now = [r["value"] for r in recent]
+    before = [r["value"] for r in rows[3:]]
+    control = [r["control"] for r in recent]
+    wins = sum(r["won"] for r in recent)
+    if len(now) < 3:
+        status = "Few starts"
+    elif (sum(now) - sum(control)) * (-1 if lost else 1) < 0:
+        status = "Behind baseline"
+    elif wins < 2:
+        status = "Repeated misses"
+    elif lost and all(now):
+        status = "Worker losses"
+    elif len(before) == 3 and (sum(now) - sum(before)) * (-1 if lost else 1) < 0:
+        status = "Below earlier runs"
+    else:
+        status = "Mixed" if wins < 3 else "Passing"
+    return {
+        "status": status,
+        "retest": status not in {"Passing", "Mixed", "Few starts"},
+        "metric": metric,
+        "latest": now,
+        "previous": before,
+        "baseline": control,
+        "wins": wins,
+        "starts": len(starts),
+        "runners": len({r["runner"] for r in rows}),
+        "last": rows[0]["job"],
+    }
+
+
+def drill_progress(runtime, templates, picks):
+    """Filter to the current map, image, step and scenario and latest observed engine."""
+    from drill_worker import DEFAULT_IMAGE, DEFAULT_MAP, scenario_digest
+
+    maps = {}
+    expected = {}
+    for key in picks.keys() & templates.keys():
+        spec = templates[key]
+        name = spec.get("map") or DEFAULT_MAP
+        if name not in maps:
+            try:
+                maps[name] = sha(runtime.parent.parent / "maps" / name)
+            except OSError:
+                continue
+        expected[key] = scenario_digest(
+            {"map_sha256": maps, "image": DEFAULT_IMAGE, "step_size": 4}, spec
+        )
+    history = defaultdict(dict)
+    for path in sorted((runtime / "runs").glob("*/comparison.json"), reverse=True):
+        job = path.parent
+        if not job.name.endswith(("-drill", "-target")):
+            continue
+        try:
+            batch = list(paired_drills(job, expected))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # A missing arm or malformed report cannot contribute practice evidence.
+            continue
+        for key, seed, sample in batch:
+            seen = history[key]
+            if seen and any(
+                sample[k] != next(iter(seen.values()))[k] for k in ("engine", "metric")
+            ):
+                continue
+            seen.setdefault(seed, sample)
+    return {key: practice_window(starts) for key, starts in history.items()}

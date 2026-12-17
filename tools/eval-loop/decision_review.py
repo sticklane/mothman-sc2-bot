@@ -22,7 +22,7 @@ from decision_walls import publish as publish_walls
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
 from replay_archive import OUTPUT, load
-from situation_exposure import encounters, summarize
+from situation_exposure import drill_progress, encounters, summarize
 
 CATALOG = Path(__file__).resolve().parent.parent / "arena-scenarios.json"
 if not CATALOG.exists():
@@ -394,7 +394,7 @@ def add_recovery(picks, templates, recoveries):
             )
 
 
-def practice(db, folder, catalog, recoveries=()):
+def practice(db, folder, catalog, recoveries=(), *, runtime=None):
     # One vote per game. Holdouts, self-play and incomplete windows cannot vote.
     rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,gap,refs,outcome
        from pairs join cases using(sha,side,seq) join sides using(sha,side)
@@ -479,6 +479,9 @@ def practice(db, folder, catalog, recoveries=()):
                 "ids": ids,
             }
         )
+    if runtime is not None:
+        for name, history in drill_progress(runtime, templates, picks).items():
+            picks[name]["practice_history"] = history
     save(folder / "practice.json", encode(picks))
     save(
         folder / "arena.json",
@@ -714,7 +717,7 @@ def refresh_locked(out, folder, force=False):
         ):
             publish_walls(db, out, folder)
             recoveries = publish_recovery(db, out, folder)
-            queue = practice(db, folder, CATALOG, recoveries)
+            queue = practice(db, folder, CATALOG, recoveries, runtime=out.parent)
             logs = diagnostics(out, db)
             stats = report(db)
             try:
@@ -739,9 +742,17 @@ def refresh_locked(out, folder, force=False):
                     }
                 ),
             )
+            exposure = summarize(encounters(db, out.parent))
+            exposure["drills"] = {
+                name: pick["practice_history"]
+                for name, pick in json.loads(
+                    (folder / "practice.json").read_text()
+                ).items()
+                if "practice_history" in pick
+            }
             save(
                 folder / "exposure.js",
-                "const EXPOSURE=" + encode(summarize(encounters(db, out.parent))),
+                "const EXPOSURE=" + encode(exposure),
             )
             save(inputs, stamp)
             print(stats, risk.get("validation"), flush=True)

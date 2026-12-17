@@ -8,6 +8,23 @@ from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
 class LoopTests(unittest.TestCase):
+    def test_retest_oldest_issue_without_starving_rotation(self):
+        item = {"games": 4, "match": "PvT", "threat": "Reaper"}
+        items = {k: dict(item, parallel=["field"]) for k in "abcdef"}
+        items["other"] = item
+        for k, stamp in [("e", "02"), ("f", "01")]:
+            items[k]["practice_history"] = {"last": stamp, "retest": True}
+        covered = set()
+        for block in range(3):
+            picks = add_practice({}, set(items), items, block)
+            self.assertEqual(len(picks), 4)
+            self.assertIn("other", picks)
+            self.assertIn("f", picks)
+            covered.update(picks)
+        self.assertEqual(covered, set(items))
+        items["f"]["practice_history"]["last"] = "03"
+        self.assertIn("e", add_practice({}, set(items), items, 0))
+
     def test_recheck_only_latest_comparable_losses(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
