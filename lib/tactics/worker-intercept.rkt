@@ -6,7 +6,8 @@
          "../sc2-game-constants.rkt")
 
 (provide worker-rush-clear? worker-rush-post in-mining-pocket? worker-rush-targets
-         worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact worker-group-contact)
+         worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact
+         worker-group-contact local-worker-contact)
 
 (define (grounded? hall)
   (and (real? (hash-ref hall 'x #f)) (real? (hash-ref hall 'y #f))
@@ -314,6 +315,24 @@
              #:include-bldgs? #f))
        (nearest-hall halls thx thy
                      (lambda (x y) (defense-contact? fp x y)))))
+
+;; In a mixed squad the army may be across the map. A melee pack
+;; hitting the workers' own base takes priority over the squad anchor.
+(define (local-worker-contact fp miners tx ty)
+  (define halls (frame-perception-ally-ths fp))
+  (define (in-line? x y hx hy)
+    (<= (+ (sqr (- x hx)) (sqr (- y hy))) (sqr mining-pocket-radius)))
+  (and (multiple? halls) (multiple? miners)
+       (let ([first (fp-ally-unit-by-tag fp (car miners))])
+         (nearest-hall
+          halls (hash-ref first 'x) (hash-ref first 'y)
+          (lambda (x y)
+            (and (not (in-line? tx ty x y))
+                 (in-line? (hash-ref first 'x) (hash-ref first 'y) x y)
+                 (defense-contact? fp x y)
+                 (for/and ([tag (in-list (cdr miners))])
+                   (define u (fp-ally-unit-by-tag fp tag))
+                   (in-line? (hash-ref u 'x) (hash-ref u 'y) x y))))))))
 
 ;; The squad's home point can already be the expansion. Anchor the local
 ;; threat check to the workers just as we do when the camera is on them.

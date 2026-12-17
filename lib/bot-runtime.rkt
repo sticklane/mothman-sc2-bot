@@ -13022,7 +13022,7 @@
                           (worker-within-th-plateau-leash? e prepool-surround-enemy-leash-r))
                       #t))
                 in-base-enemies)
-        in-base-enemies))
+        (mld:worker-defense-targets step-fp in-base-enemies plateau-th-recs frame raid-evac-state-ht raid-evac-worker-ht)))
   ;; W58-P0-1B: Classify early (<4:00 / 5376f) in-base (<=18.0t) proxy Cannon/Pylon rush targets
   ;; strictly excluding completed Photon Cannons and any target inside a completed Cannon's firing range.
   (define in-base-warping-cannons

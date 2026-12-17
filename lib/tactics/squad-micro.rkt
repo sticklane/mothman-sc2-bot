@@ -11542,7 +11542,37 @@
                 (set-squad-record-last-offscreen-y! sq qy)
                 (set! all-batches (list sb)))))))))
 
-  (sanitize-disjoint-squad-batches reg all-batches))
+  ;; Both camera paths can produce a mixed minimap attack. Keep the
+  ;; army on its assigned breach and miners at their own melee contact.
+  (define (split-defense b)
+    (define tags (tactical-command-batch-unit-tags b))
+    (cond
+      [(and (eq? (tactical-command-batch-squad-id b) 'home-defense)
+            (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+            (not (tactical-command-batch-requires-viewport? b))
+            (pair? tags) (pair? (cdr tags)))
+       (define-values (miners army)
+         (partition (lambda (t) (memq (uh-sym (fp-ally-unit-by-tag fp t)) '(scv probe drone))) tags))
+       (define local
+         (and (pair? army)
+              (local-worker-contact fp miners (tactical-command-batch-target-x b)
+                                    (tactical-command-batch-target-y b))))
+       (cond
+         [local
+          (define primary (struct-copy tactical-command-batch b [unit-tags army]))
+          (define hold
+            (struct-copy tactical-command-batch b [unit-tags miners]
+                         [target-x (quantize-minimap (car local))]
+                         [target-y (quantize-minimap (cdr local))]))
+          (cond
+            [(or (not (positive? rem-off)) (batch-redundant-in-ledger? oledger fp hold b-frame))
+             (list primary)]
+            [else
+             (set! rem-off (sub1 rem-off))
+             (list primary hold)])]
+         [else (list b)])]
+      [else (list b)]))
+  (sanitize-disjoint-squad-batches reg (append-map split-defense all-batches)))
 
 ;; Permanent final O(N) disjoint-owner & duplicate-tag safety net before returning
 ;; tactical command batches to `assert-disjoint-squad-commands!`.

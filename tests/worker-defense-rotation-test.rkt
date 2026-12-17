@@ -253,3 +253,121 @@
   (for ([kind '(probe scv drone marine)])
     (define threat (hash 'id 4 'type kind 'x 35.0 'y 40.0 'hp 40))
     (check-equal? (orders (list threat) #t hurt) (list move attack))))
+
+;; Losing a unit elsewhere drops combat supply below the worker pull
+;; threshold while miners are escaping a melee breach at the natural.
+(define (evacuation-defense race side kind)
+  (define rt (make-live-bot-runtime #:race race))
+  (define-values (worker hall hp)
+    (case race
+      [(Zerg) (values 'drone 'hatchery 40)]
+      [(Terran) (values 'scv 'command-center 45)]
+      [(Protoss) (values 'probe 'nexus 40)]))
+  (define (x a) (+ 75.0 (* a side)))
+  (define (unit id type dx y health)
+    (hash 'id id 'type type 'x (x dx) 'y y 'hp health 'max-hp health 'build-progress 1.0))
+  (define bases (list (unit 1 hall 0.0 40.0 1500) (unit 2 hall 26.0 40.0 1100)))
+  (define minerals
+    (for*/list ([b '(0 1)] [i (in-range 8)])
+      (hash-set (unit (+ 800 (* b 20) i) 'mineral-field
+                      (if (zero? b) -6.0 32.0) (+ 36.5 i) 1000)
+                'mineral-contents 1500)))
+  (define lings
+    (for/list ([i (in-range 8)])
+      (unit (+ 300 i) 'zergling 24.9 (+ 37.5 (* i 0.6)) 35)))
+  (define threats
+    (if (eq? kind 'split)
+        (append lings (for/list ([i (in-range 4)])
+                        (unit (+ 400 i) 'zergling -3.0 (+ 39.0 (* i 0.6)) 35)))
+        lings))
+  (define-values (guard count)
+    (case race
+      [(Zerg) (values 'zergling 8)]
+      [(Protoss) (values 'zealot 2)]
+      [(Terran) (values 'marine 4)]))
+  (define (army f)
+    (for/list ([i (in-range (if (< f 3300) count (sub1 count)))])
+      (unit (+ 500 i) guard 49.0 (+ 85.0 i) 35)))
+  (define route (make-hasheqv))
+  (define (step f)
+    (define workers
+      (for/list ([i (in-range 19)])
+        (define away? (< i 8))
+        (define dest (hash-ref route (+ i 100) #f))
+        (define rerouted?
+          (and (>= f 3300)
+               (or (eq? kind 'interrupted)
+                   (and (eq? kind 'partial) (even? i)))))
+        (hash-set* (unit (+ 100 i) worker (if away? 24.0 -4.0)
+                         (+ 37.5 (* 0.45 (modulo i 10))) hp)
+                   'hp (if (and (= i 0) (>= f 3280)) (- hp 5) hp)
+                   'order-ability-id (if dest 16 3666)
+                   'order-target-x (cond [rerouted? (x 18.0)] [dest (car dest)] [else 0.0])
+                   'order-target-y (if dest (cdr dest) 0.0))))
+    (define obs
+      (hash 'race race 'enemy-race 'Zerg 'frame f 'base-x (x 0.0) 'base-y 40.0
+            'natural-x (x 26.0) 'natural-y 40.0 'enemy-x (x 60.0) 'enemy-y 120.0
+            'minerals 35 'gas 0 'supply-used 19 'supply-cap 30 'mineral-patches minerals
+            'ally-buildings bases 'ally-units (append workers (army f))
+            'enemy-units (cond [(< f 3280) '()] [(< f 3300) lings] [else threats])))
+    (fairplay-step-result-wire-unit-commands
+     (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+
+  ;; Feed back only the targets of emitted MOVEs. All eight miners must
+  ;; have received an escape order before the army loses its first unit.
+  (for ([f (in-range 3260 3300 4)])
+    (for* ([c (in-list (step f))]
+           #:when (= 16 (fairplay-unit-cmd-ability-id c))
+           [id (in-list (fairplay-unit-cmd-unit-tags c))]
+           #:when (<= 100 id 118))
+      (hash-set! route id (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c)))))
+  (check-equal? (sort (hash-keys route) <) '(100 101 102 103 104 105 106 107))
+  (define combat
+    (for*/list ([f (in-range 3300 3324 4)]
+                [c (in-list (step f))]
+                #:when (= 23 (fairplay-unit-cmd-ability-id c))
+                [id (in-list (fairplay-unit-cmd-unit-tags c))])
+      (cons id (fairplay-unit-cmd-target-x c))))
+  (define attacks (filter (lambda (a) (<= 100 (car a) 118)) combat))
+  (define defenders (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+  (case kind
+    [(split)
+     ;; The first army order must still head toward the other breach.
+     (define army-order (for/first ([a (in-list combat)] #:when (>= (car a) 500)) a))
+     (check-true (and army-order (> (* side (- (cdr army-order) (x 0.0))) 8.5)))
+     (check-not-equal? attacks '())
+     (for ([a (in-list attacks)])
+       (check-true (>= (car a) 108))
+       (check-true (< (abs (- (cdr a) (x 0.0))) 8.5)))]
+    [(interrupted)
+     (check-true (for/or ([a (in-list attacks)]) (< (car a) 108)))]
+    [else
+     (check-equal? attacks '())
+     (check-equal? defenders '())]))
+
+(for* ([race '(Zerg Protoss Terran)] [side '(1 -1)] [kind '(move partial interrupted split)])
+  (test-case (format "~a evacuation ~a on side ~a" race kind side)
+    (evacuation-defense race side kind)))
+
+(test-case "A reservation alone cannot block defense or release an attacker"
+  (define (miner id)
+    (hash 'id id 'type 'drone 'x 42.0 'y 40.0 'hp 40 'max-hp 40
+          'order-ability-id 16 'order-target-x 70.0 'order-target-y 40.0))
+  (define halls
+    (for/list ([id '(1 2)] [x '(40.0 70.0)])
+      (hash 'id id 'type 'hatchery 'x x 'y 40.0 'build-progress 1.0)))
+  (define (enemy id x kind) (hash 'id id 'type kind 'x x 'y 40.0))
+  (define local (enemy 10 43.0 'zergling))
+  (define shared (enemy 11 55.0 'zealot))
+  (define ranged (enemy 12 44.0 'roach))
+  (define threats (list local shared ranged))
+  (define fp (build-frame-perception 3300 (list (miner 3) (miner 4)) halls threats '() #:race 'Zerg))
+  (define states (hasheqv 1 (vector 3296 #f 40.0 40.0)))
+  (define pending (hasheqv 3 (vector 1 -1000 #f #f)))
+  (define active (hash-set pending 4 (vector 1 3296 70.0 40.0)))
+  (define scratch (hasheq 'v2-raid-evac-worker-ht active))
+  (check-false (rotating-defender? fp (miner 3) 3300 #hasheqv() scratch))
+  (check-true (rotating-defender? fp (miner 4) 3300 #hasheqv() scratch))
+  (check-equal? (worker-defense-targets fp threats halls 3300 states pending) threats)
+  (check-equal? (worker-defense-targets fp threats halls 3300 #hasheqv() active) threats)
+  (check-equal? (worker-defense-targets fp threats halls 3300 states active) (list shared ranged)))

@@ -50,6 +50,7 @@
          outpaced-by-raiders?
          harass-defender-count
          rotating-defender?
+         worker-defense-targets
          worker-rush-contact worker-rush-melee
          step-cohesive-worker-rush-surround!
          step-mineral-line-defense!)
@@ -181,19 +182,60 @@
 (define (wounded? w)
   (< (rec-total-hp-sh w) (* 0.78 (rec-max-hp-sh w)))) ; pro-data: existing mineral-line rotation threshold
 
-;; A worker with an attack assignment cannot receive an evacuation order.
-;; Release it on contact and keep the assignment free while it steps away.
+(define (following-evacuation? w frame prior)
+  (define x (hash-ref w 'order-target-x #f))
+  (define y (hash-ref w 'order-target-y #f))
+  (and prior
+       (<= 0 (vector-ref prior 1) frame)
+       (eqv? (hash-ref w 'order-ability-id #f) 16)
+       (real? x) (real? y)
+       (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5))) ; physics: minimap MOVE snapping
+
+;; Don't replace escaping miners with a fresh wave from another base.
+;; Only a whole-line evacuation with a confirmed MOVE in progress closes
+;; a site. A second base sharing the contact can still defend itself.
+(define (worker-defense-targets fp enemies halls frame states orders)
+  (cond
+    [(or (null? enemies) (hash-empty? states) (hash-empty? orders)
+         (null? halls) (null? (cdr halls))) enemies]
+    [else
+     (define leaving
+       (for/seteqv ([(wid prior) (in-hash orders)]
+                    #:when (hash-has-key? states (vector-ref prior 0))
+                    #:do [(define worker (fp-ally-unit-by-tag fp wid))]
+                    #:when (and worker (following-evacuation? worker frame prior)))
+         (vector-ref prior 0)))
+     (define ready (for/seteqv ([hall (in-list halls)]) (hash-ref hall 'id)))
+     (define (defend? enemy)
+       (define (near-hall? evacuating?)
+         (fp-grid-ormap-within
+          (frame-perception-ally-all-grid fp)
+          (hash-ref enemy 'x) (hash-ref enemy 'y) 16.0 ; physics: worker defense combat breach perimeter
+          (lambda (entry _d2)
+            (define tid (fp-entry-tag entry))
+            (and (set-member? ready tid)
+                 (eq? evacuating? (set-member? leaving tid))))))
+       (or (not (melee-raider? (canon-unit-sym enemy)))
+           (not (near-hall? #t))
+           (near-hall? #f)))
+     (if (set-empty? leaving) enemies (filter defend? enemies))]))
+
+;; A combat lease removes the worker from the evacuation group. Preserve a
+;; confirmed escape while its MOVE is still active, even for a healthy miner.
 (define (rotating-defender? fp w frame hits scratch)
-  (and (recent-damage? w frame hits)
-       (wounded? w)
-       (or (hash-has-key? (hash-ref scratch 'v2-raid-evac-worker-ht #hasheqv()) (hash-ref w 'id))
-           (fp-grid-ormap-within
-            (frame-perception-enemy-ground-grid fp)
-            (hash-ref w 'x) (hash-ref w 'y) melee-contact-radius
-            (lambda (ee _d2)
-              (define e (fp-entry-unit ee))
-              (and (melee-raider? (canon-unit-sym e)) (not (rec-hallucination? e))))
-            #:include-bldgs? #f))))
+  (define orders (hash-ref scratch 'v2-raid-evac-worker-ht #hasheqv()))
+  (define prior (hash-ref orders (hash-ref w 'id) #f))
+  (or (following-evacuation? w frame prior)
+      (and (recent-damage? w frame hits)
+           (wounded? w)
+           (or (and prior #t)
+               (fp-grid-ormap-within
+                (frame-perception-enemy-ground-grid fp)
+                (hash-ref w 'x) (hash-ref w 'y) melee-contact-radius
+                (lambda (ee _d2)
+                  (define e (fp-entry-unit ee))
+                  (and (melee-raider? (canon-unit-sym e)) (not (rec-hallucination? e))))
+                #:include-bldgs? #f)))))
 
 ;; Only one mining base is eligible for an individual air rotation.
 (struct air-rotation (site base raider tags) #:transparent)
@@ -2008,13 +2050,8 @@
      ;; just because a shorter route reopened. Ignore superseded orders.
      (define (active-destination w tid)
        (define prior (hash-ref raid-evac-worker-ht (hash-ref w 'id 0) #f))
-       (define x (hash-ref w 'order-target-x #f))
-       (define y (hash-ref w 'order-target-y #f))
        (and prior (= (vector-ref prior 0) tid)
-            (<= 0 (vector-ref prior 1) frame)
-            (eqv? (hash-ref w 'order-ability-id #f) 16)
-            (real? x) (real? y)
-            (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5) ; physics: minimap MOVE snapping
+            (following-evacuation? w frame prior)
             (cons (vector-ref prior 2) (vector-ref prior 3))))
 
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
