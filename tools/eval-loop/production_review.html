@@ -40,6 +40,8 @@ if(data.games){
  '<label><input type="checkbox" id="uncredited"> Town hall lost by either side without enemy credit</label>'+
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
+ '<label><input type="checkbox" id="uploaded"> Updated entries only, started after this bot’s latest upload</label>'+
+ '<label><input type="checkbox" id="trains"> Grouped Barracks or Larva train commands</label>'+
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
  '<label><input type="checkbox" id="morphs"> Brood Lord morphs against capital ships</label>'+
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
@@ -137,6 +139,8 @@ if(data.games){
   const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
   const rows=games.filter(g=>(!document.querySelector('#shared').checked||g.shared_moves>0)
    &&(!document.querySelector('#recent')?.checked||Date.parse(g.time)>rollout)
+   &&(!document.querySelector('#uploaded').checked||(g.version!=='v1'&&Date.parse(g.time)>=Date.parse(c.bots[g.name]?.uploaded_at)))
+   &&(!document.querySelector('#trains').checked||g.grouped_trains>0)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
    &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))
@@ -152,15 +156,15 @@ if(data.games){
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
   compareSituations(rows)
   defenseTrends(rows)
-  document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
+  document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Grouped Barracks or Larva trains '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
   const link=(g,n,anchor)=>n?'<a href="'+esc(g.key)+'.html#'+anchor+'">'+n+'</a>':n??'?'
   function bases(g){
    const [ours,theirs]=g.uncredited_halls
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Workers without Gather'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.delayed_workers,'recovery')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Grouped / observed trains','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -222,6 +226,10 @@ if(data.games){
  table(['Time','Game loop','Target','Target tag','Units selected','Air-only unit tags'],data.air_focus.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.selected,Object.entries(a.shooters).map(([name,tags])=>esc(name)+' '+tags.join(', ')).join('<br>')]))+'</details>':'')+
  (g.obstacle_attacks?'<details id="obstacles"><summary>Baneling orders against neutral obstacles · '+g.obstacle_attacks+'</summary><p>Each row counts one Attack. The same Baneling may appear more than once. Check the timeline for deaths.</p>'+
  table(['Time','Game loop','Obstacle','Target tag','Baneling tags'],data.obstacle_attacks.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.banelings.join(', ')]))+'</details>':'')+
+ (g.train_commands?'<details id="trains"><summary>Grouped training commands · '+g.grouped_trains+' of '+g.train_commands+' observed Barracks or Larva commands</summary>'+
+ '<p>Only full selections recorded on the command loop count. We check ownership and producer type one loop earlier. Each row below is one command. Selected tags do not establish how many units were funded or completed.</p>'+
+ table(['Time','Game loop','Producer','Product','Ability link / index','Selected tags'],data.trains.filter(r=>r.tags.length>1).map(r=>[
+  '<a href="#t'+Math.floor(r.tick/22.4/30)*30+'">'+time(r.tick/22.4)+'</a>',r.tick,esc(r.producer),esc(r.product||'Other'),r.ability.join(' / '),r.tags.join(', ')]))+'</details>':'')+
  (g.bunker_retries?'<details id="bunkers"><summary>SCVs lost after repeated Bunker requests · '+g.bunker_retries+'</summary><p>At least two SCVs received orders at the same site. Each was killed by the enemy within 45 seconds with no Bunker start there between its last request and death. Each SCV counts once. The orders alone cannot establish why it died.</p>'+
  table(['Site','SCV tag','Order','Game loop','Death','Game loop'],data.bunker_retries.flatMap(s=>s.attempts.map(a=>[s.x+', '+s.y,a.tag,time(a.tick/22.4),a.tick,time(a.death/22.4),a.death])))+'</details>':'')+
  (g.command_error?'<p class="LOSS">Could not read orders. '+esc(g.command_error)+'</p>':data.worker_orders.length?

@@ -1060,6 +1060,9 @@
   (define sorted-intents
     (sort intents < #:key intent-cmd-priority))
   (define claimed-tags (mutable-seteqv))
+  (define train-tags (mutable-seteqv))
+  (define second-train-tags (mutable-seteqv))
+  (define training-batches '())
   (define claimed-rally-tags (mutable-seteqv))
   (define claimed-post-build-gather-tags (mutable-seteqv))
   (define claimed-queued-hold-tags (mutable-seteqv))
@@ -1099,9 +1102,11 @@
       (and (intent-cmd-queue? it)
            (eq? (intent-cmd-target-kind it) 'none)
            (= ab-id 18))) ; physics: SC2 HOLD_POSITION = 18
+    (define train? (eq? (intent-cmd-source it) 'train-batch))
     (define active-claim-set
       (cond
         [(memv ab-id '(195 196 197 198 211 3673 3674 3690)) claimed-rally-tags]
+        [train? (if (intent-cmd-queue? it) second-train-tags train-tags)]
         [post-build-queued-gather? claimed-post-build-gather-tags]
         [shift-queued-hold? claimed-queued-hold-tags]
         [else claimed-tags]))
@@ -1117,10 +1122,13 @@
               (hash-update! claimed-queued-pt-by-tag t (lambda (ps) (cons (cons itx ity) ps)) '())
               t))
           (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
+                     #:when (or (not train?) (not (set-member? claimed-tags t))
+                                (set-member? train-tags t) (set-member? second-train-tags t))
                      #:when (if post-build-queued-gather?
                                 (and (hash-has-key? build-prio-by-tag t)
                                      (not (set-member? active-claim-set t)))
                                 (not (set-member? active-claim-set t))))
+            (when train? (set-add! claimed-tags t))
             (set-add! active-claim-set t)
             t)))
     (when (pair? fresh-tags)
@@ -1135,6 +1143,12 @@
                      [priority eff-prio]
                      [unit-tags fresh-tags]))
       (cond
+        ;; SC2 selects one producer per train command, including Larva. Price and admit
+        ;; each paid slot independently, including a Reactor follow-up.
+        [train?
+         (for ([tag (in-list fresh-tags)])
+           (define cmd (fairplay-unit-cmd ab-id 'none 0.0 0.0 0 (list tag) (intent-cmd-queue? it)))
+           (set! training-batches (cons (cons eff-prio cmd) training-batches)))]
         ;; 1. Archon morph (1766): collect distinct Templar tags for exact 2-tag pairing
         [(= ab-id ARCHON-MORPH-ABILITY-ID)
          (set! archon-tags (append archon-tags fresh-tags))
@@ -1178,7 +1192,7 @@
         [else
          (set! spell-pt-list (cons it* spell-pt-list))])))
 
-  (define out '())
+  (define out (reverse training-batches))
 
   ;; Emit exact 2-tag Archon pairs (dropping any trailing odd singleton Templar tag)
   (let loop ([ts (canonical-sorted-tags archon-tags)])

@@ -86,6 +86,7 @@ class OrderEvidence(NamedTuple):
     air_focus: list
     brood_morphs: list
     worker_moves: list
+    trains: list
 
 
 @dataclass
@@ -385,6 +386,28 @@ class WorkerMoves:
                     row["gather"][tag] = tick
 
 
+# Replay ability links differ from raw action IDs. Keep the scope to
+# verified command families and cross-check every selected producer.
+TRAIN_PRODUCERS = {159: "Barracks", 193: "Larva"}
+TRAIN_PRODUCTS = {(159, 0): "Marine", (193, 0): "Drone", (193, 9): "Roach"}
+
+
+def training_selection(facts, tick, selected, code):
+    producer = TRAIN_PRODUCERS.get(code[0])
+    if not producer or not selected or code[1] is None:
+        return None
+    # The tracker can turn a Larva into an Egg on the command loop.
+    if any(facts.unit_at(t, tick - 1) != (facts.side, producer) for t in selected):
+        return None
+    return {
+        "tick": tick,
+        "producer": producer,
+        "product": TRAIN_PRODUCTS.get(code),
+        "ability": list(code),
+        "tags": sorted(selected),
+    }
+
+
 def collect(events, user, facts):
     windows = list(bursts(facts.deaths))
     rows = [
@@ -400,12 +423,17 @@ def collect(events, user, facts):
     }
     killed = {tag: tick for tick, tag in facts.deaths}
     attacks, attempts, air_focus = [], {}, []
+    trains = []
     transfers = WorkerMoves(facts)
     camera = []
     for tick, selected, event in selected_orders(events, user, camera):
         ability = event.get("m_abil") or {}
         code = ability.get("m_abilLink"), ability.get("m_abilCmdIndex")
         data = event.get("m_data") or {}
+        if "None" in data:
+            train = training_selection(facts, tick, selected, code)
+            if train:
+                trains.append(train)
         transfers.observe(tick, selected, code, data)
         if code == (45, 0) and "TargetUnit" in data:
             tag = data["TargetUnit"]["m_tag"]
@@ -485,6 +513,7 @@ def collect(events, user, facts):
         air_focus,
         list(brood_morphs(facts)),
         transfers.moves,
+        trains,
     )
 
 

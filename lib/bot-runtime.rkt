@@ -18,6 +18,7 @@
                   pro-bo-goal-target-sym)
          "sc2-tech-graph.rkt"
          (only-in "macro/tech-dag.rkt" race-worker-speed)
+         "macro/training-slots.rkt"
          (except-in "sc2-common.rkt" unit-type-sym)
          "sc2-bayesian.rkt"
          "sc2-game-constants.rkt"
@@ -6745,7 +6746,7 @@
                          (string->symbol (string-append (symbol->string tl-slot) "-research"))
                          1))] ; physics: +1 open techlab research slot
              [(and ak (eq? (car ak) 'reactor))
-              (define free-rx (max 0 (- 2 oc))) ; physics: Reactor provides 2 concurrent slots
+              (define free-rx (facility-open-slots ak oc)) ; physics: Reactor provides 2 concurrent slots
               (if (and adm? (> free-rx 0)) ; physics: >=1 open admissible Reactor slot
                   (begin
                     (inc-ht! open-slots-ht rx-slot free-rx)
@@ -8566,6 +8567,10 @@
     ;; Helper: pick up to `n` ready idle admissible structures (`CG 0..9` or on-screen)
     ;; matching predicate, excluding unbound off-screen tags and supporting `rank-fn`.
     (define ready-admissible-bldgs (reverse ready-admissible-bldgs-rev))
+    (define select-training!
+      (make-training-selector ready-admissible-bldgs claimed-producers bound-cg48-tags
+                              (lambda (b) (fast-canonical-structure-sym (unit-type-sym b)))
+                              terran-fac-addon-kind bldg-order-cnt))
     (define (pick-producer-bldgs n pred? [rank-fn #f])
       (define raw-matches
         (for/fold ([acc '()] #:result (reverse acc))
@@ -11097,59 +11102,17 @@
                     (+ (proxy-fac-rank-pen b)
                        (if non-tl-rank-fn (non-tl-rank-fn b) 0.0))) ; physics: 0.0 non-addon default
                   #f))
-            (define facs
-              (pick-producer-bldgs
-               cnt
-               (lambda (b)
-                 (define cs (fast-canonical-structure-sym (unit-type-sym b)))
-                 (define oc (bldg-order-cnt b))
-                 (cond
-                   [(memq slot '(townhall townhall-any))
-                    (and (memq cs '(command-center orbital-command planetary-fortress hatchery lair hive nexus))
-                         (zero? oc))]
-                   [(memq slot '(barracks-reactor factory-reactor starport-reactor))
-                    (define p-sym
-                      (case slot
-                        [(barracks-reactor) 'barracks]
-                        [(factory-reactor) 'factory]
-                        [else 'starport]))
-                    (define ak (terran-fac-addon-kind b))
-                    (and (eq? cs p-sym) ak (eq? (car ak) 'reactor) (< oc 2))] ; physics: Reactor 2-slot queue
-                   [(memq slot '(barracks-techlab factory-techlab starport-techlab))
-                    (define p-sym
-                      (case slot
-                        [(barracks-techlab) 'barracks]
-                        [(factory-techlab) 'factory]
-                        [else 'starport]))
-                    (define ak (terran-fac-addon-kind b))
-                    (and (eq? cs p-sym) ak (eq? (car ak) 'techlab) (zero? oc))]
-                   [(memq slot '(barracks-naked factory-naked starport-naked))
-                    (define p-sym
-                      (case slot
-                        [(barracks-naked) 'barracks]
-                        [(factory-naked) 'factory]
-                        [else 'starport]))
-                    (and (eq? cs p-sym) (not (terran-fac-addon-kind b)) (zero? oc))]
-                   [(memq slot '(barracks factory starport))
-                    (define ak (terran-fac-addon-kind b))
-                    (and (eq? cs slot)
-                         (cond
-                           [req-tl-terran-unit?
-                            (and ak (eq? (car ak) 'techlab) (zero? oc))]
-                           [(and ak (eq? (car ak) 'reactor))
-                            (< oc 2)] ; physics: Reactor 2-slot queue
-                           [else (zero? oc)]))]
-                   [else
-                    (and (eq? cs slot)
-                         (zero? oc)
-                         (not (eq? (hash-ref b 'powered? #t) #f)))]))
-               train-fac-rank-fn))
-            (when (pair? facs)
+            (define-values (primary secondary)
+              (select-training! slot cnt req-tl-terran-unit? train-fac-rank-fn))
+            (for ([facs (in-list (list primary secondary))]
+                  [queued? (in-list '(#f #t))]
+                  #:when (pair? facs))
               (define f0 (car facs))
               (define icmds
                 (fp2:macro-order->intent-cmds
                  ord
                  (map (lambda (b) (hash-ref b 'id 0)) facs)
+                 #:second-slot? queued?
                  #:target-xy (cons (exact->inexact (hash-ref f0 'x base-x))
                                    (exact->inexact (hash-ref f0 'y base-y)))))
               (set! macro-intents (append (reverse icmds) macro-intents)))])]))

@@ -166,9 +166,9 @@
   (check-equal? (classify-ability-locality 1766 'none) 'viewport-screen)); MORPH_ARCHON
 
 (test-case "Cross-module bridges: macro-order, sat-directive, and tactical-command-batch"
-  ;; 1. Batched Marine training from 3 Reactored Barracks -> 1 intent with 3 tags
+  ;; A single intent covers the three assigned primary slots before event pricing.
   (define m-ord
-    (macro-order 'train-batch 'marine 6 'barracks-reactor 'auto #f #f 'T1-core 'bio-prod))
+    (macro-order 'train-batch 'marine 3 'barracks-reactor 'auto #f #f 'T1-core 'bio-prod))
   (define m-intents (macro-order->intent-cmds m-ord '(101 102 103)))
   (check-equal? (length m-intents) 1)
   (check-equal? (intent-cmd-ability-id (car m-intents)) 560)
@@ -226,21 +226,18 @@
                      #:target-y 120.0
                      #:target-unit-tag 9999))
   (define macro-train
-    (make-intent-cmd #:source 'macro-train
-                     #:priority 1
-                     #:squad-or-group-id 'cg-macro-prod
-                     #:unit-tags '(101 102)
-                     #:ability-id 560
-                     #:target-kind 'none))
+    (macro-order->intent-cmds
+     (macro-order 'train-batch 'marine 2 'barracks 'auto #f #f 'T1-core 'bio-prod)
+     '(101 102)))
 
   ;; Step at frame 100: camera MUST jump to (120, 120), fixation-ready? MUST become #f,
   ;; P0 focus-fire MUST be withheld (0 offscreen/0ms clicks!), while global-hotkey train fires!
-  (define r100 (step-human-attention-controller! ctrl #f 100 (list p0-focus macro-train)))
+  (define r100 (step-human-attention-controller! ctrl #f 100 (cons p0-focus macro-train)))
   (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r100)))
   (check-equal? (fairplay-camera-move-cam-x (fairplay-step-result-wire-camera-action r100)) 120.0)
   (check-false (attention-feedback-fixation-ready? (fairplay-step-result-feedback r100)))
   (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r100))
-                '(560))
+                '(560 560))
 
   ;; Frames 101, 102, 103 (dt = 1, 2, 3 < 4): P0 viewport action STILL withheld during eye fixation!
   (for ([f (in-list '(101 102 103))])
@@ -3498,19 +3495,19 @@
              (hash 'id 71003 'type 'barracks 'x 60.0 'y 48.0 'build-progress 1.0))
        '() '() #:race 'Terran))
     (define mixed-rax-it
-      (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
-                       #:unit-tags '(71001 71002 71003) #:ability-id 560 #:target-kind 'none
-                       #:target-x 34.0 #:target-y 32.0))
+      (macro-order->intent-cmds
+       (macro-order 'train-batch 'marine 3 'barracks 'auto #f #f 'T1-core 'bio-prod)
+       '(71001 71002 71003) #:target-xy '(34.0 . 32.0)))
     (define army-bid
       (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
                              #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24)))
-    (define rt-100 (step-human-attention-controller! ctrl-t fp-terran 100 (list mixed-rax-it) army-bid))
+    (define rt-100 (step-human-attention-controller! ctrl-t fp-terran 100 mixed-rax-it army-bid))
     ;; Zero camera jump on frame 100, bound 71001 & 71002 fire 560 immediately, unbound 71003 withheld!
     (check-false (fairplay-step-result-wire-camera-action rt-100))
     (define cmds-rt-100 (fairplay-step-result-wire-unit-commands rt-100))
-    (check-equal? (length cmds-rt-100) 1)
-    (check-equal? (fairplay-unit-cmd-ability-id (car cmds-rt-100)) 560)
-    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-rt-100)) '(71001 71002))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds-rt-100) '(560 560))
+    (check-equal? (sort (map fairplay-unit-cmd-unit-tags cmds-rt-100) < #:key car)
+                  '((71001) (71002)))
     (check-equal? (fairplay-telemetry-offscreen-queued-for-cam (fairplay-step-result-telemetry rt-100)) 1)
 
     ;; 3. Mixed Zerg Baneling morph (4121): 72001..72003 bound in CG 1 (at (60, 48)), 72004 unbound on-screen at (118, 120),

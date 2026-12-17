@@ -3,9 +3,7 @@
 ;; =============================================================================
 ;; Loop 73 Lane C Verification Suite (`lib/sc2-protobuf-ws.rkt`)
 ;; Covers:
-;;   1. Zerg Larva multi-tag coalescing (`1342..1356`) in `SC2-WIRE-COALESCABLE-ABILITIES`
-;;      (1 packet per ability, sorted tags, `ev-cost = 2` vs `2K`; mixed abilities separate;
-;;      Terran Reactored Barracks `560` strictly UNCOALESCED!)
+;;   1. Preserve individual train requests at Larvae and Reactors.
 ;;   2. Isolated `SC2-GOV-LAST-P1-TRAIN-LOOP` rescue vs. Creep Tumor (`1733`) & Baneling morph (`4121`)
 ;;      spam: overdue `>= 12`-loop training/supply rescues BEFORE tumors/morphs & BEFORE P0 spells,
 ;;      while strictly bounding `1a-pre` rescues to `<= 3` (zero double-rescue).
@@ -34,12 +32,10 @@
     (sc2-raw-unit-command-ability-id c)))
 
 ;; -----------------------------------------------------------------------------
-;; 1. Zerg Larva Coalescing & Terran Reactor Non-Coalescing
+;; 1. One command starts one production job
 ;; -----------------------------------------------------------------------------
 (let ()
-  ;; (a) 6 separate 1-Larva TrainZergling (`1343`) commands coalesce into ONE sorted-tag packet!
-  ;;     With burst-capacity = 4.0 (init tokens = 4.0), 6 uncoalesced cmds would cost 12 tokens
-  ;;     and only emit 2; coalesced into 1 packet (`ev-cost = 2`) emits ALL 6 Larvae in 1 packet!
+  ;; Four tokens fund two selects and trains. The macro reserve admits two more.
   (define gov1 (make-wire-apm-governor #:target-apm 410.0 #:hard-cap-apm 485.0 #:burst-capacity 4.0))
   (define larva-lings
     (list (sc2-raw-unit-command 1343 #f 0 '(906) #f)
@@ -49,14 +45,12 @@
           (sc2-raw-unit-command 1343 #f 0 '(904) #f)
           (sc2-raw-unit-command 1343 #f 0 '(903) #f)))
   (define out1 (govern-sc2-wire-actions! gov1 larva-lings 100))
-  (check-true "l73-c1-6-larva-train-zergling-coalesce-into-1-sorted-packet"
-              (and (= (length out1) 1)
-                   (= (sc2-raw-unit-command-ability-id (first out1)) 1343)
-                   (equal? (sc2-raw-unit-command-unit-tags (first out1))
-                           '(901 902 903 904 905 906)))
+  (check-true "l73-c1-larvae-pay-for-individual-orders"
+              (and (= (length out1) 4)
+                   (andmap (lambda (c) (member c larva-lings)) out1)
+                   (= (length (remove-duplicates out1)) 4))
               (format "out1=~a" out1))
 
-  ;; (b) Mixed abilities: 3x TrainZergling (`1343`) + 2x TrainRoach (`1351`) -> 2 coalesced packets
   (define gov1b (make-wire-apm-governor #:target-apm 410.0 #:hard-cap-apm 485.0))
   (define mixed-larvae
     (list (sc2-raw-unit-command 1343 #f 0 '(913) #f)
@@ -65,12 +59,9 @@
           (sc2-raw-unit-command 1351 #f 0 '(921) #f)
           (sc2-raw-unit-command 1343 #f 0 '(912) #f)))
   (define out1b (govern-sc2-wire-actions! gov1b mixed-larvae 100))
-  (check-true "l73-c1-mixed-larva-abilities-produce-1-packet-per-ability"
-              (and (= (length out1b) 2)
-                   (= (sc2-raw-unit-command-ability-id (first out1b)) 1343)
-                   (equal? (sc2-raw-unit-command-unit-tags (first out1b)) '(911 912 913))
-                   (= (sc2-raw-unit-command-ability-id (second out1b)) 1351)
-                   (equal? (sc2-raw-unit-command-unit-tags (second out1b)) '(921 922)))
+  (check-true "l73-c1-preserve-each-paid-larva-and-ability"
+              (and (= (length out1b) (length mixed-larvae))
+                   (andmap (lambda (c) (member c out1b)) mixed-larvae))
               (format "out1b=~a" out1b))
 
   ;; (c) Terran Reactored Barracks (two `560` TrainMarine commands on the SAME building tag)
@@ -251,7 +242,7 @@
   (define p1-noise (for/list ([i (in-range 4)]) (sc2-raw-unit-command 1343 #f 0 (list (+ 7640 i)) #f)))
   (define out6 (govern-sc2-wire-actions! gov6 (append p1-noise (list prong-a prong-b)) 200))
   (define out6-23 (filter (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 23))) out6))
-  (check-true "l73-c2-two-prong-p2-preserved-with-coalesced-larva-p1-noise"
+  (check-true "l73-c2-two-prong-p2-preserved-with-larva-p1-noise"
               (= (length out6-23) 2)
               (format "Expected both 23 prongs emitted, got ~a" out6)))
 
