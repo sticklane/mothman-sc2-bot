@@ -788,9 +788,17 @@
              '())) ; physics: weapon reach plus escape step
        (define walk (frame-perception-pathing-ref fp))
        (define ship
-         (if (and loaded? walk (not (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))))
-             (hash-set u 'ground-safe? #f)
-             u))
+         (cond
+           [(and loaded? walk (not (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))))
+            (hash-set u 'ground-safe? #f)]
+           [(and (pair? foes) (not loaded?) (eq? (uh-sym u) 'medivac))
+            ;; An isolated support ship has no passenger to save under mobile fire.
+            (hash-set u 'pickup-nearby?
+                      (fp-grid-ormap-within
+                       (frame-perception-ally-ground-grid fp) x y TRANSPORT-SAVE-SEARCH-RADIUS
+                       (lambda (entry _d2) (transport-race-accepts-unit? 'medivac (fp-entry-sym entry)))
+                       #:include-bldgs? #f))]
+           [else u]))
        (define dir (and (pair? foes)
                         (transport-emergency-order ship foes tr f
                                                    (collect-active-danger-zones foes effects f))))

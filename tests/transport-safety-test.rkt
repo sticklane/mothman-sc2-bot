@@ -28,8 +28,8 @@
   (for/list ([i (in-range 5)]) (unit (+ 10 i) 'viking-fighter (+ 65.0 i) 58.0)))
 
 (define (flight u #:visible? [visible? #t] #:enemies [foes enemies] #:static [static '()]
-                #:off [off 3] #:state [st (make-squad-ability-state)] #:frame [f 200])
-  (define allies (append (list u tank) wing))
+                #:ground [ground (list tank)] #:off [off 3] #:state [st (make-squad-ability-state)] #:frame [f 200])
+  (define allies (append (list u) ground wing))
   (define tags (map (lambda (a) (hash-ref a 'tag)) allies))
   (define reg (make-squad-registry))
   (for ([t (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
@@ -171,3 +171,15 @@
       (transport-directive-transport-tag d)))
   (check-equal? (rescue line) '(2))
   (check-equal? (rescue (list (unit 95 'zealot 66.0 51.0))) '(1)))
+
+(test-case "An empty Medivac can support ground troops but cannot lead the attack alone"
+  (define empty (hash-set* incoming 'hp 117.0 'cargo-space-taken 0 'passengers '()))
+  (define (orders ground visible?)
+    (ship-orders (flight empty #:visible? visible? #:enemies line #:ground ground)))
+  (for ([visible? '(#t #f)])
+    (define turn (first (orders '() visible?)))
+    (check-eq? (tactical-command-batch-ability-sym turn) 'move)
+    (check-true (> (tactical-command-batch-target-y turn) 57)))
+  (define supported (first (orders (list tank) #f)))
+  (check-eq? (tactical-command-batch-ability-sym supported) 'attack)
+  (check-true (< (tactical-command-batch-target-y supported) 57)))

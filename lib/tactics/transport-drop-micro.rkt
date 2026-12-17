@@ -177,6 +177,7 @@
  transport-unload-ability-id
  transport-unload-ability-sym
  transport-pickup-range
+ transport-race-accepts-unit?
  unit-cargo-size
  collect-active-danger-zones
  point-in-danger-zones?
@@ -1386,6 +1387,8 @@
   (define radius (unit-collision-radius sym))
   (define loaded? (transport-loaded? u))
   (define fragile? (<= (u-hp-ratio u) 0.50)) ; governor-param: raid evacuation threshold
+  (define empty-support? (and (not loaded?) (eq? sym 'medivac)))
+  (define isolated? (and empty-support? (not (dyn-hash-ref u 'pickup-nearby? #t))))
   (define health (u-total-ehp u))
   (lambda ([x : Float] [y : Float])
     (define-values (damage fixed?)
@@ -1393,8 +1396,8 @@
                 ([e (in-list threats)] #:when (covers-air? e x y radius))
         (values (+ total (tr-enemy-rec-channel-damage e))
                 (or fixed? (tr-enemy-rec-static-aa? e)))))
-    (if (or fragile? (and loaded? (>= damage health))
-            (and fixed? (not loaded?) (eq? sym 'medivac)))
+    (if (or fragile? isolated? (and loaded? (>= damage health))
+            (and fixed? empty-support?))
         damage 0.0)))
 
 ;; Recheck near-term flight, including a clipped or rounded destination.
