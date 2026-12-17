@@ -1,5 +1,6 @@
 #lang racket/base
-(require rackunit racket/math
+(require rackunit racket/math racket/port
+         (only-in "../sim/racket-sc2-ladder-main.rkt" log-worker-crossing)
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/worker-intercept.rkt"
          (only-in "../lib/tactics/mineral-line-defense.rkt" worker-rush-melee)
@@ -66,7 +67,7 @@
 
 ;; Hatch-first defense with a melee pack at the unfinished natural. The
 ;; miners can time the crossing from the first Zergling eggs.
-(define (hatch-defense side #:staffed? [staffed? #f] #:split? [split? #f]
+(define (hatch-defense side #:observe [observe void] #:staffed? [staffed? #f] #:split? [split? #f]
                        #:wave [reinforce? #f] #:urgent? [urgent? #f]
                        #:loss [loss #f] #:early-hatch? [early? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
@@ -116,6 +117,7 @@
                   (point 4 'extractor -4.0 -5.0))
             'mineral-patches minerals 'ally-units (append batch defenders) 'enemy-units wave))
     (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (observe f (hash-ref out 'telemetry) (hash-ref out 'fairplay-step-result))
     (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))]
           #:when (and (= (fairplay-unit-cmd-ability-id c) 23)
                       (ormap (lambda (id) (<= 100 id 118)) (fairplay-unit-cmd-unit-tags c))))
@@ -149,6 +151,28 @@
     (check-true (< 2764 (caar under-fire) (- 3076 169)))
     (check-equal? (caar (hatch-defense side #:wave #t #:staffed? #t)) 2572)
     (check-equal? (caar (hatch-defense side #:wave #t #:split? #t)) 2572)))
+
+(test-case "The ladder log distinguishes the reason for a pull from the wire command"
+  (define (trace #:urgent? [urgent? #f] #:staffed? [staffed? #f] #:split? [split? #f])
+    (define last #f)
+    (define log (open-output-string))
+    (define (observe f telemetry result)
+      (parameterize ([current-error-port log])
+        (set! last (log-worker-crossing last f telemetry result))))
+    (define pulls
+      (hatch-defense 1 #:observe observe #:wave #t #:early-hatch? #t
+                     #:urgent? urgent? #:staffed? staffed? #:split? split?))
+    (define lines (get-output-string log))
+    (check-regexp-match (regexp (format "f=~a [^\n]* attacks=[1-9]" (caar pulls))) lines)
+    lines)
+  (define timed (trace))
+  (check-equal? (length (regexp-match* #rx"reason=hatching " timed)) 1)
+  (check-regexp-match #rx"decision=wait reason=larva-available .*leased=0 attacks=0" timed)
+  (check-regexp-match #rx"decision=allow reason=time-to-cross " timed)
+  (check-regexp-match #rx"decision=allow reason=health-margin hall=2 lings=6 hp=300.00" (trace #:urgent? #t))
+  (check-regexp-match #rx"reason=occupied " (trace #:staffed? #t))
+  (check-regexp-match #rx"reason=no-isolated-front " (trace #:split? #t))
+  (check-false (log-worker-crossing 'previous 3300 #hasheq() #f)))
 
 ;; In b46858e6 the natural finished before the Pool. An Overlord
 ;; was already morphing when the first Zerglings were ordered.

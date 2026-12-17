@@ -7,7 +7,8 @@
 
 (provide worker-rush-clear? worker-rush-post in-mining-pocket? worker-rush-targets
          worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact
-         worker-group-contact local-worker-contact)
+         worker-group-contact local-worker-contact
+         worker-defense-plan (struct-out crossing))
 
 (define (grounded? hall)
   (and (real? (hash-ref hall 'x #f)) (real? (hash-ref hall 'y #f))
@@ -136,15 +137,17 @@
              (lambda (e _d2) (fp-entry-true-worker? e))
              #:include-bldgs? #f))))
 
+(struct crossing (wait? reason enemies site hp budget walk hatch larva) #:transparent)
+
 ;; In the Hatch-first defense in 9f0d0acc the large Drone group left
 ;; shortly before the first Zerglings hatched. Pool completion alone
 ;; gave our workers a full training cycle to fight unsupported.
-(define (wait-for-reinforcements? fp enemies)
+;; Report the branch that actually controlled the pull. Unknown timings
+;; stay absent, including when a second contact overrides the crossing.
+(define (crossing-decision fp enemies engaged?)
   (define halls (frame-perception-ally-ths fp))
   (and (pair? enemies)
        (= (length halls) 2) ; physics: main and natural
-       ;; The natural can finish first. Its completion expands the
-       ;; breach perimeter before the Pool can produce defenders.
        (positive? (fp-ally-total-count fp 'spawning-pool))
        (zero? (fp-ally-count fp 'zergling))
        (zero? (fp-ally-count fp 'queen))
@@ -153,33 +156,41 @@
          (and (eq? (hash-ref e 'type #f) 'zergling)
               (eqv? (hash-ref e 'display-type 1) 1)
               (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
-       (for/or ([hall (in-list halls)] #:when (grounded? hall))
-         (define x (hash-ref hall 'x))
-         (define y (hash-ref hall 'y))
-         (define home (if (eq? hall (car halls)) (cadr halls) (car halls)))
-         (and (grounded? home)
-              (>= (hash-ref home 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-              ;; Include trailing Zerglings in the same breach. Once
-              ;; any reach the other base, keep its defenders available.
-              (for/and ([e (in-list enemies)])
-                (define ex (hash-ref e 'x))
-                (define ey (hash-ref e 'y))
-                (define breach2 (sqr 16.0)) ; physics: worker defense perimeter
-                (and (<= (+ (sqr (- x ex)) (sqr (- y ey))) breach2)
-                     (> (+ (sqr (- (hash-ref home 'x) ex))
-                           (sqr (- (hash-ref home 'y) ey))) breach2)
-                     (not (fp-grid-ormap-within
-                           (frame-perception-ally-ground-grid fp) ex ey
-                           1.5 ; physics: worker melee reach between observations
-                           (lambda (u _d2) (fp-entry-true-worker? u))
-                           #:include-bldgs? #f))))
-              (not (fp-grid-ormap-within
-                    (frame-perception-ally-ground-grid fp) x y SC2-BASE-RESOURCE-RADIUS
-                    (lambda (e _d2) (or (fp-entry-true-worker? e) (fp-entry-combat? e)))
-                    #:include-bldgs? #f))
-              (can-time-crossing? fp home hall (length enemies))))))
+       (let ()
+         (define n (length enemies))
+         (define larva (fp-ally-count fp 'larva))
+         (define (release reason [hall #f])
+           (crossing #f reason n (and hall (hash-ref hall 'id #f))
+                     (and hall (hash-ref hall 'hp #f)) #f #f #f larva))
+         (define (inside? e hall)
+           (<= (+ (sqr (- (hash-ref hall 'x) (hash-ref e 'x)))
+                  (sqr (- (hash-ref hall 'y) (hash-ref e 'y))))
+               (sqr 16.0))) ; physics: worker defense perimeter
+         (or (and engaged? (release 'already-engaged))
+             (for/or ([hall (in-list halls)] #:when (grounded? hall))
+               (define home (if (eq? hall (car halls)) (cadr halls) (car halls)))
+               (define grid (frame-perception-ally-ground-grid fp))
+               (and (grounded? home)
+                    (>= (hash-ref home 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                    (for/and ([e (in-list enemies)])
+                      (and (inside? e hall) (not (inside? e home))))
+                    (cond
+                      [(for/or ([e (in-list enemies)])
+                         (fp-grid-ormap-within
+                          grid (hash-ref e 'x) (hash-ref e 'y)
+                          1.5 ; physics: worker melee reach between observations
+                          (lambda (u _d2) (fp-entry-true-worker? u))
+                          #:include-bldgs? #f))
+                       (release 'worker-contact hall)]
+                      [(fp-grid-ormap-within
+                        grid (hash-ref hall 'x) (hash-ref hall 'y) SC2-BASE-RESOURCE-RADIUS
+                        (lambda (e _d2) (or (fp-entry-true-worker? e) (fp-entry-combat? e)))
+                        #:include-bldgs? #f)
+                       (release 'occupied hall)]
+                      [else (time-crossing fp home hall n larva)])))
+             (release 'no-isolated-front)))))
 
-(define (can-time-crossing? fp home hall n)
+(define (time-crossing fp home hall n larva)
   (define hx (hash-ref home 'x))
   (define hy (hash-ref home 'y))
   (define (distance2 x y)
@@ -189,7 +200,7 @@
   (define ling (sc2-unit-combat-stats 'zergling))
   ;; Budget the crossing and one attack cycle without assuming armor
   ;; or regeneration. A low Hatchery needs immediate help.
-  (define hp (hash-ref hall 'hp 0))
+  (define hp (hash-ref hall 'hp #f))
   (define dps (* n (hash-ref ling 'ground-dps)))
   (define train (/ (sc2-tech-node-build-frames (lookup-sc2-tech-node 'zergling)) SC2-FASTER-FPS))
   (define (nearby h)
@@ -202,31 +213,32 @@
   (define farthest
     (for/fold ([d2 0.0]) ([e (in-list group)] #:when (fp-entry-true-worker? e))
       (max d2 (distance2 (fp-entry-x e) (fp-entry-y e)))))
-  (define crossing (max walk (/ (sqrt farthest) speed)))
-  (and (positive? farthest) (real? hp)
-       (> hp (* dps (+ crossing (hash-ref ling 'weapon-period))))
-       (let ()
-         ;; A supply egg can already be morphing when the Pool
-         ;; finishes. It does not consume another free Larva.
-         (define-values (remaining supply-only?)
-           (for*/fold ([eta #f] [supply? #t])
-                      ([units (in-list (list group (nearby hall)))]
-                       [e (in-list units)] #:when (eq? (fp-entry-sym e) 'egg))
-             (define u (fp-entry-unit e))
-             (define progress (hash-ref u 'order-progress #f))
-             (case (hash-ref u 'order-ability-id #f)
-               [(1343) ; physics: LARVATRAIN_ZERGLING
-                (values (if (and (real? progress) (<= 0 progress 1))
-                            (min (or eta train) (* train (- 1.0 progress)))
-                            eta)
-                        #f)]
-               [(1344) (values eta supply?)] ; physics: LARVATRAIN_OVERLORD
-               [else (values eta #f)])))
-         ;; Use the first hatch at either base. Until it starts,
-         ;; only wait if a Larva is available and the hall can last.
-         (if remaining (> remaining walk)
-             (and supply-only? (positive? (fp-ally-count fp 'larva)))))))
-
+  (define last-arrival (max walk (/ (sqrt farthest) speed)))
+  (define budget (* dps (+ last-arrival (hash-ref ling 'weapon-period))))
+  (define-values (remaining supply-only?)
+    (for*/fold ([eta #f] [supply? #t])
+               ([units (in-list (list group (nearby hall)))]
+                [e (in-list units)] #:when (eq? (fp-entry-sym e) 'egg))
+      (define u (fp-entry-unit e))
+      (define progress (hash-ref u 'order-progress #f))
+      (case (hash-ref u 'order-ability-id #f)
+        [(1343) ; physics: LARVATRAIN_ZERGLING
+         (values (if (and (real? progress) (<= 0 progress 1))
+                     (min (or eta train) (* train (- 1.0 progress)))
+                     eta)
+                 #f)]
+        [(1344) (values eta supply?)] ; physics: LARVATRAIN_OVERLORD
+        [else (values eta #f)])))
+  (define (decision wait? reason)
+    (crossing wait? reason n (hash-ref hall 'id #f) hp budget walk remaining larva))
+  (cond
+    [(not (positive? farthest)) (decision #f 'no-miners)]
+    [(not (real? hp)) (decision #f 'unknown-health)]
+    [(not (> hp budget)) (decision #f 'health-margin)]
+    [remaining (if (> remaining walk) (decision #t 'hatching) (decision #f 'time-to-cross))]
+    [(not supply-only?) (decision #f 'unconfirmed-egg)]
+    [(positive? larva) (decision #t 'larva-available)]
+    [else (decision #f 'no-larva)]))
 
 ;; A pack circling a lone base can draw nearly all workers away
 ;; from their patches. Keep supporting allies already in melee.
@@ -249,8 +261,15 @@
 ;; finishes, a melee pack already at its footprint can warrant a pull.
 (define (worker-defense-enemies fp units buildings hostile? cannon-zone?
                                 #:patches [patches '()] #:engaged? [engaged? #f])
+  (define-values (targets decision)
+    (worker-defense-plan fp units buildings hostile? cannon-zone?
+                         #:patches patches #:engaged? engaged?))
+  targets)
+
+(define (worker-defense-plan fp units buildings hostile? cannon-zone? #:patches patches #:engaged? engaged?)
   (define candidates (worker-defense-candidates fp units buildings hostile? cannon-zone? patches engaged?))
-  (if (and (not engaged?) (wait-for-reinforcements? fp candidates)) '() candidates))
+  (define decision (crossing-decision fp candidates engaged?))
+  (values (if (and decision (crossing-wait? decision)) '() candidates) decision))
 
 (define (worker-defense-candidates fp units buildings hostile? cannon-zone? patches engaged?)
   (define us (filter hostile? units))

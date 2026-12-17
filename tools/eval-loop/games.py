@@ -234,6 +234,72 @@ def fixture(f):
     return (f["bot"], f["opponent"], f["map"], f["random_seed"])
 
 
+CROSSING = re.compile(
+    r"^\[SCBOT_CROSSING\] f=(?P<tick>\d+) decision=allow reason=(?P<why>[a-z-]+) "
+    r"hall=(?:\d+|na) lings=(?P<lings>\d+) hp=(?P<hp>\d+\.\d{2}|na) required_hp=(?P<need>\d+\.\d{2}|na) "
+    r"walk_s=(?P<walk>\d+\.\d{2}|na) hatch_s=(?P<hatch>\d+\.\d{2}|na) larva=\d+ "
+    r"leased=(?P<leased>\d+) attacks=(?P<attacks>\d+)$"
+)
+
+
+def first_pull(lines):
+    """Describe only the first recorded allocation, before any later retarget."""
+    for line in lines:
+        m = CROSSING.fullmatch(line.strip())
+        if not m or m["leased"] == "0" or m["why"] == "already-engaged":
+            continue
+        if m["why"] == "time-to-cross" and "na" in (m["walk"], m["hatch"]):
+            continue
+        if m["why"] == "health-margin" and "na" in (m["hp"], m["need"]):
+            continue
+        why = {
+            "occupied": "allies were already at the threatened base",
+            "worker-contact": "Zerglings were in melee reach of a worker",
+            "no-isolated-front": "the bot could not isolate the attack to one base",
+            "no-larva": "no Larva was available",
+            "unconfirmed-egg": "the bot could not confirm a Zergling hatch time",
+            "unknown-health": "the Hatchery health reading was missing",
+            "no-miners": "the bot found no miners near the other base",
+            "time-to-cross": f"our Zerglings were due in {m['hatch']}s and the estimated walk was {m['walk']}s",
+            "health-margin": f"the Hatchery had {m['hp']} HP against an estimated {m['need']} damage during the crossing and one attack cycle",
+        }.get(m["why"])
+        if not why:
+            continue
+        sent = (
+            f"{m['attacks']} received attack orders on that step."
+            if m["attacks"] != "0" else "No attack order went out to them on that step."
+        )
+        return (
+            f"At {clock(int(m['tick']))}, the bot assigned {m['leased']} Drones "
+            f"against {m['lings']} Zerglings because {why}. {sent}"
+        )
+    return ""
+
+
+@lru_cache(maxsize=256)
+def pull_log(path, size, modified):
+    with path.open(errors="replace") as stream:
+        return first_pull(stream)
+
+
+def pull_summary(folder, row):
+    # Match the log to our player and exact game, even when the opponent
+    # also runs Mothman. Older archives can lack a log or the new signal.
+    if not row.get("replay_path") or not row.get("our_log_path"):
+        return ""
+    replay = Path(row["replay_path"])
+    path = Path(row["our_log_path"])
+    if replay.parent != folder / "replays" or path.parent != folder / "logs":
+        return ""
+    if path.name != f"{replay.stem}_{row.get('bot1')}.log":
+        return ""
+    try:
+        info = path.stat()
+        return pull_log(path, info.st_size, info.st_mtime_ns)
+    except (OSError, ValueError):
+        return ""
+
+
 def collect(job, root):
     fixtures = document(job / "fixtures.json").get("matches", [])
     rows = logged(job, fixtures)
@@ -268,7 +334,7 @@ def collect(job, root):
             game[a] = {
                 "result": result,
                 "time": clock(row.get("game_steps") or 0),
-                "text": text,
+                "text": " ".join(filter(None, (pull_summary(folder, row), text))),
                 "early": early,
                 "link": link,
                 "done": bool(row),
@@ -425,7 +491,7 @@ def match_set(meta, root):
     {"".join(bars)}<div class="legend">Green · Win &nbsp; Coral · Loss &nbsp; Blue · Draw &nbsp; Gold · Interrupted or capped &nbsp; Gray · Pending</div>
     <p>{score(games, comparison)} {next_step}</p>
     {"<h3>What stands out</h3><ul>" + notes + "</ul>" if notes else ""}
-    <h3>Game summaries</h3><p class="note">Times use the game clock. Each clash lists up to two of the most common losses per side in a replay highlight. Early worker losses are enemy kills before 5:00. The replay shows events, not why the bot made a decision.</p>
+    <h3>Game summaries</h3><p class="note">Times use the game clock. Each clash lists up to two of the most common losses per side in a replay highlight. Early worker losses are enemy kills before 5:00. Drone assignments come from the bot log when available. Replay events show what happened afterward.</p>
     <div class="filters"><button aria-pressed="true" data-filter="all">All games</button><button data-filter="won">Tested bot won</button><button data-filter="lost">Tested bot lost</button><button data-filter="loss">Setbacks or both lost</button><button data-filter="win">Improvements</button><button data-filter="excluded">Excluded</button></div>
     <div class="cards">{cards}</div><p class="empty" hidden>No matching games.</p></div>"""
 

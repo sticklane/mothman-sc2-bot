@@ -87,7 +87,7 @@
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
-         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies worker-rush-post guard-post-clear?
+         (only-in "tactics/worker-intercept.rkt" worker-defense-plan worker-rush-post guard-post-clear?
                   in-mining-pocket? worker-rush-targets)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
@@ -12867,9 +12867,9 @@
                          [else
                           (within-own-th-dist? ex ey 16.0)]))))))) ; physics: 16.0t combat breach perimeter
   (define prev-sticky-def-tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
-  (define in-base-enemies
-    (worker-defense-enemies step-fp enemy-units enemy-bldgs in-base-enemy-pred? in-completed-cannon-zone?
-                            #:patches step-mps #:engaged? (pair? prev-sticky-def-tags)))
+  (define-values (in-base-enemies worker-crossing)
+    (worker-defense-plan step-fp enemy-units enemy-bldgs in-base-enemy-pred? in-completed-cannon-zone?
+                         #:patches step-mps #:engaged? (pair? prev-sticky-def-tags)))
   (define proxy-wset-all (rt-cheese-proxy-worker-tags rt))
   (define active-scout-wid-now (hash-ref scout-st-top 'v2-scout-worker-id #f))
   (define (def-worker-base-eligible? w #:allow-low-hp? [allow-low-hp? #f] #:min-hp [min-hp SC2-FIGHTING-WORKER-DISENGAGE-HP])
@@ -17461,7 +17461,7 @@
             'goal-tactical-probs step-tactical-probs
             'target-workers (if m-out (m2:macro-step-output-worker-target m-out) 0)
             'reinforce-staging-tags reinforce-tags
-            'leased-def-worker-tags leased-def-worker-tags
+            'worker-crossing worker-crossing 'leased-def-worker-tags leased-def-worker-tags
             'epm (inexact->exact (round (fp2:attention-feedback-epm-rolling-60s fb-post)))
             'apm (inexact->exact (round (fp2:attention-feedback-apm-rolling-60s fb-post)))
             'spm (fp2:attention-feedback-spm-rolling-60s fb-post)

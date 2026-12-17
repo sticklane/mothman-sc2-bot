@@ -31,6 +31,9 @@
          json
          "../lib/sc2-common.rkt"
          "../lib/bot-runtime.rkt"
+         (only-in "../lib/tactics/worker-intercept.rkt" crossing)
+         (only-in "../lib/fairplay/fairplay-types.rkt" fairplay-step-result-wire-unit-commands
+                  fairplay-unit-cmd-ability-id fairplay-unit-cmd-unit-tags)
          "../lib/sc2-protobuf-ws.rkt"
          (only-in "../builds/registry.rkt"
                   cheese-build-spec?
@@ -52,8 +55,35 @@
  start-embedded-sc2-protobuf-server!
  spawn-local-headless-sc2!
  format-scbot-arbiter-summary-line
+ log-worker-crossing
  run-racket-sc2-match
  run-racket-sc2-cli)
+
+;; A recommendation, a defender lease and an emitted attack are distinct.
+;; Log changes to those signals without printing on every HP or ETA update.
+(define (log-worker-crossing previous frame telemetry result)
+  (match (hash-ref telemetry 'worker-crossing #f)
+    [(crossing wait? reason n site hp budget walk hatch larva)
+     (define leased (hash-ref telemetry 'leased-def-worker-tags '()))
+     (define defenders (list->seteqv leased))
+     (define attacks
+       (if (and result (pair? leased))
+           (for*/sum ([cmd (in-list (fairplay-step-result-wire-unit-commands result))]
+                      #:when (= 23 (fairplay-unit-cmd-ability-id cmd))
+                      [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+                      #:when (set-member? defenders tag))
+             1)
+           0))
+     (define key (list reason site n (length leased)))
+     (define (number x) (if (real? x) (real->decimal-string x 2) "na"))
+     (when (or (positive? attacks) (not (equal? key previous)))
+       (eprintf (string-append "[SCBOT_CROSSING] f=~a decision=~a reason=~a hall=~a lings=~a "
+                               "hp=~a required_hp=~a walk_s=~a hatch_s=~a larva=~a leased=~a attacks=~a\n")
+                frame (if wait? 'wait 'allow) reason (or site 'na) n
+                (number hp) (number budget) (number walk) (number hatch)
+                larva (length leased) attacks))
+     key]
+    [_ #f]))
 
 ;; Architecture Phase D (Loop 67 Contract 1): Deterministic single-line `[SCBOT_ARBITER]`
 ;; end-of-game telemetry summary parsed by `tools/post-bench-pipeline.py`.
@@ -966,6 +996,7 @@
       (define last-game-loop 0)
       (define last-logged-saving-for #f)
       (define last-expansion #f)
+      (define last-crossing #f)
       (define last-chrono-plan #f)
       (define priority-logs-emitted 0)
       (define state-logs-emitted 0)
@@ -1231,6 +1262,7 @@
                      ;; `fairplay-unit-cmd` -> `sc2-raw-unit-command` with ZERO secondary wire governor
                      ;; and ZERO unbudgeted wire saturation / frame-0 split bypass.
                      (define fp-res (hash-ref step-res 'fairplay-step-result #f))
+                     (set! last-crossing (log-worker-crossing last-crossing last-game-loop step-tel fp-res))
                      (set! pending-wire-placement-refusals '())
                      (define rcmds
                        (if fp-res
