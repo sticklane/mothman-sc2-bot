@@ -176,6 +176,85 @@
              'shield 100.0 'max-shield 100.0 'passengers '(5 6 7 8)))
 (define battery (append line (for/list ([i (in-range 4)]) (unit (+ 80 i) 'stalker (+ 64.5 i) 46.0))))
 
+(test-case "A squad with two endangered transports keeps each escape direction"
+  (define (ship-at tag x)
+    (hash-set* incoming 'tag tag 'id tag 'x x 'order-target-x 66.0 'order-target-y 57.0
+               'passengers (list (+ 100 tag))))
+  (define left (ship-at 1 58.0))
+  (define right (ship-at 2 74.0))
+  (define foes (for/list ([i (in-range 8)]) (unit (+ 70 i) 'stalker 66.0 (+ 55.25 (* 0.5 i)))))
+  (define allies (append (list left right tank) wing))
+  (for ([visible? '(#t #f)])
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x (if visible? 66.0 135.0)
+                                                  #:initial-cam-y (if visible? 56.0 125.0)))
+    (attention-controller-bind-control-group! ctrl 1 (map (lambda (u) (hash-ref u 'tag)) allies))
+    (define fp (build-frame-perception 200 allies '() foes '() #:race 'Terran))
+    (define batches (flight left #:ground (list right tank) #:visible? visible? #:enemies foes))
+    (define intents (map tactical-batch->intent-cmd batches))
+    (define moves
+      (for*/list ([cmd (in-list (fairplay-step-result-wire-unit-commands
+                                (step-human-attention-controller! ctrl fp 200 intents)))]
+                  [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+                  #:when (memv tag '(1 2)))
+        (define x (fairplay-unit-cmd-target-x cmd))
+        (check-equal? (fairplay-unit-cmd-ability-id cmd) 16)
+        (check-true (if (= tag 1) (< x 58.0) (> x 74.0))
+                    (format "ship ~a sent to ~a" tag x))
+        tag))
+    (check-not-equal? moves '())
+    (when visible? (check-equal? (sort moves <) '(1 2)))))
+
+(test-case "Matching flight targets share a click and mixed minimap and camera moves stay precise"
+  (define other (hash-set* incoming 'tag 2 'id 2 'x 72.0 'passengers '(9)))
+  (define allies (list incoming other))
+  (define fp (build-frame-perception 200 allies '() '() '() #:race 'Terran))
+  (define (issue x)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 66.0 #:initial-cam-y 56.0))
+    (attention-controller-bind-control-group! ctrl 1 '(1 2))
+    (define clicks
+      (list (tactical-command-batch 'main-army 'single-caster #t 'batch-move 'move '(1) 0 60.0 57.0 #f)
+            (tactical-command-batch 'main-army 'control-group #f 'batch-move 'urgent-retreat '(2) 0 x 57.0 #f)))
+    (fairplay-step-result-wire-unit-commands
+     (step-human-attention-controller! ctrl fp 200 (map tactical-batch->intent-cmd clicks))))
+  (check-equal? (map fairplay-unit-cmd-unit-tags (issue 60.0)) '((1 2)))
+  (define separate (issue 90.0))
+  (check-equal? (sort (map fairplay-unit-cmd-target-x separate) <) '(60.0 90.0)))
+
+(test-case "Afterburners extend the danger check before a loaded flight enters range"
+  ;; A two second flight reaches this battery only with the boost active.
+  (define crossing (hash-set incoming 'hp 150.0))
+  (define far (for/list ([e (in-list battery)]) (hash-update e 'y (lambda (y) (- y 6.0)))))
+  (check-false (transport-emergency-order crossing far #f 200 '()))
+  (for ([buffs '((medivac-speed-boost) (89))])
+    (define fast (hash-set crossing 'buffs buffs))
+    (define turn (transport-emergency-order fast far #f 200 '()))
+    (check-not-false turn)
+    (check-true (> (transport-directive-ty turn) 57.0))
+    (check-true (transport-unsafe-route? fast far 66.0 20.0))
+    (check-false (transport-unsafe-route? fast far 66.0 54.0))
+    (check-false (transport-unsafe-route? fast far 66.0 80.0))
+    (check-false (transport-unsafe-route? (hash-set fast 'buffs '()) far 66.0 20.0))))
+
+(test-case "A loaded escape can use the next urgent click on its existing hotkey"
+  (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                #:initial-cam-x 135.0 #:initial-cam-y 125.0))
+  (define allies (append (list incoming tank) wing))
+  (attention-controller-bind-control-group! ctrl 1 (map (lambda (u) (hash-ref u 'tag)) allies))
+  (define (step frame batches)
+    (define fp (build-frame-perception frame allies '() line '() #:race 'Terran))
+    (fairplay-step-result-wire-unit-commands
+     (step-human-attention-controller! ctrl fp frame (map tactical-batch->intent-cmd batches))))
+  (define approach
+    (tactical-command-batch 'main-army 'control-group #f 'batch-move 'move '(1) 0 66.0 30.0 #f))
+  (define retreat (ship-orders (flight incoming #:visible? #f #:enemies line)))
+  (check-equal? (length (step 180 (list approach))) 1)
+  (check-equal? (step 184 retreat) '())
+  (define escaped (step 196 retreat))
+  (check-equal? (map fairplay-unit-cmd-unit-tags escaped) '((1)))
+  (check-true (> (fairplay-unit-cmd-target-y (car escaped)) 57.0)))
+
 (test-case "A new firing line across the observed route requires a turn before damage"
   (define empty-prism (hash-set* prism 'cargo-space-taken 0 'passengers '()))
   (for ([u (list incoming prism empty-prism)] [foes (list line battery battery)])

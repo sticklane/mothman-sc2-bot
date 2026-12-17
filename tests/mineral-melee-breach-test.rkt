@@ -289,6 +289,38 @@
      (hash-set! scratch 'v2-prev-retreating-frame 3596)
      (hash-set! scratch 'v2-prev-retreating-combat-tag-set (seteqv 500))
      (check-equal? (length (moved (raid 1 #:scratch scratch))) 12))
+   (test-case "A cleared raid does not send the natural miners to the main"
+     (define rt (make-live-bot-runtime #:race 'Zerg))
+     (define (site tag type x y)
+       (hash 'id tag 'type type 'x x 'y y 'hp 40 'max-hp 40 'build-progress 1.0))
+     (define (line id x)
+       (for/list ([i (in-range 8)])
+         (hash-set* (site (+ id i) 'mineral-field x (+ 36.5 i))
+                    'minerals 1500 'mineral-contents 1500)))
+     (define (miners tag n x targets)
+       (for/list ([i (in-range n)])
+         (hash-set* (site (+ tag i) 'drone x (+ 37.0 (* i 0.4)))
+                    'order-ability-id 3666 'order-target-unit-tag (+ targets (modulo i 8)))))
+     (define obs
+       (hash 'race 'Zerg 'enemy-race 'Terran 'base-x 40.0 'base-y 40.0
+             'natural-x 68.0 'natural-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+             'minerals 80 'gas 0 'supply-used 20 'supply-cap 28
+             'ally-buildings (list (site 1 'hatchery 40.0 40.0) (site 2 'hatchery 68.0 40.0))
+             'mineral-patches (append (line 8000 34.0) (line 9000 74.0))
+             'ally-units (append (miners 100 15 35.0 8000) (miners 200 5 73.0 9000))))
+     (for ([f (in-range 2880 3128 8)])
+       (define enemies (if (<= 2952 f 2984) (list (site 400 'reaper 71.0 41.0)) '()))
+       (define res (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units enemies)))
+       (define sc (rt-l2-scratch rt))
+       (when (>= f 2952)
+         ;; First clear observation at 2992, followed by 48 frames without pressure.
+         (check-equal? (hash-has-key? (hash-ref sc 'v2-raid-evac-state-ht) 2) (< f 3040))
+         (check-equal? (hash-has-key? (hash-ref sc 'v2-th-threat-schmitt-ht) 2) (< f 3040)))
+       (when (>= f 3040)
+         (define step (hash-ref res 'fairplay-step-result))
+         (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+               #:when (ormap (lambda (t) (<= 200 t 204)) (fairplay-unit-cmd-unit-tags cmd)))
+           (check-false (<= 8000 (fairplay-unit-cmd-target-unit-tag cmd) 8007))))))
    (test-case "Escalate on a second attacker and release stale reservations as pressure clears"
      (define scratch (make-hasheq))
      (define (step f n) (moved (raid n #:frame f #:scratch scratch)))

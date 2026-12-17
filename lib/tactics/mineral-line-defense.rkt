@@ -111,6 +111,7 @@
 
 (struct mineral-line-defense-result
   (active-evac-wset          ;; mutable-seteqv of evacuated / circle-dodging worker tags
+   cleared-raid-halls        ;; hall tags that completed the clear interval this frame
    quarantined-th-set        ;; immutable seteqv of TownHall tags under burrowed-mine quarantine
    quarantine-hazard-pts     ;; list of (cons mx my) for detector + ranged army routing
    zoned-keepout-circles     ;; list of #(cx cy patch-keepout-r) for active hostile AoE effects
@@ -1018,6 +1019,7 @@
                          frame))))
 
   (define raid-evac-active-wset (mutable-seteqv))
+  (define cleared-raid-halls (seteqv))
   (define out-intents '())
   (define out-cam-bids '())
   (define out-raid-commits '())
@@ -1929,7 +1931,9 @@
                (define prev-clr (vector-ref prev-st 1))
                (define clr-since (if (and (integer? prev-clr) (<= prev-clr frame)) prev-clr frame))
                (if (>= (- frame clr-since) (SC2-SECONDS->FRAMES 2.14)) ; governor-param: 48f (~2.14s) clear hysteresis
-                   (release-raid-base-workers! tid)
+                   (begin
+                     (set! cleared-raid-halls (set-add cleared-raid-halls tid))
+                     (release-raid-base-workers! tid))
                    (hash-set! raid-evac-state-ht tid
                               (vector (vector-ref prev-st 0) clr-since (vector-ref prev-st 2) (vector-ref prev-st 3))))])]
            [(and (or base-mine-quarantined?
@@ -3051,6 +3055,7 @@
 
   (mineral-line-defense-result
    raid-evac-active-wset
+   cleared-raid-halls
    (list->seteqv quarantined-th-tags)
    (remove-duplicates quarantine-pts)
    zoned-keepout-circles

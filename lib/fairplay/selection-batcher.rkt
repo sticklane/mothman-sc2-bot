@@ -1050,12 +1050,18 @@
     (canonical-sorted-tags (append-map intent-cmd-unit-tags intents)))
   (collapse-single-point-batch-with-tags prio ab-id queue? all-tags intents))
 
+(define (single-transport-record fp tags)
+  (and (pair? tags) (null? (cdr tags)) (frame-perception? fp)
+       (let* ([allies (frame-perception-ally-by-tag fp)]
+              [rec (and (hash? allies) (hash-ref allies (car tags) #f))])
+         (and (memq (rec-sym rec) '(warp-prism medivac overlord-transport)) rec))))
+
 ;; Coalesces validated intents into candidate `(cons priority fairplay-unit-cmd)` pairs.
 ;; Enforces:
 ;;   - One command per unit-tag per step (highest-priority intent wins tag ownership).
 ;;   - Archon morph (1766) exact 2-tag Templar pair chunking.
 ;;   - Squad-wide unioning for unit-targeted, no-target, and point move/attack commands.
-(define (coalesce-intents-into-batches sb intents frame live-combat-cnt)
+(define (coalesce-intents-into-batches sb intents frame live-combat-cnt fp)
   ;; Sort by priority ascending (P0 first) so each unit tag is claimed once per tick
   (define sorted-intents
     (sort intents < #:key intent-cmd-priority))
@@ -1190,13 +1196,14 @@
                          queued-pt-buckets-rev)))]
         [(and (eq? (intent-cmd-target-kind it*) 'point)
               (memv ab-id '(1 16 17 23 211 3673 3674 3794 3795)))
-         ;; A separate viewport click can send a caster away from the
-         ;; squad's destination. Only box selections form shared wings.
-         (define separate-move?
+         ;; A camera move and a minimap move can have opposite safe exits.
+         ;; Share a click only when those destinations already agree.
+         (define individual-point
            (and (= ab-id 16) ; physics: SC2 Move
-                (eq? (intent-cmd-source it*) 'tactical-viewport)
-                (not (intent-cmd-allow-2box-split? it*))))
-         (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) separate-move?))
+                (not (intent-cmd-allow-2box-split? it*))
+                (single-transport-record fp fresh-tags)
+                (cons (intent-cmd-target-x it*) (intent-cmd-target-y it*))))
+         (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) individual-point))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]
         ;; 5. Point-targeted builds, Warp-Ins, and precision AoE spells: preserve distinct points,
         ;;    merging only identical 0.5t points
@@ -1750,7 +1757,7 @@
   ;; 2. Coalesce into squad/box batches (including Archon 1766 exact 2-tag pairs)
   ;;    & enforce post-coalesce FP-4b across all attack abilities (23, 24, 25, 3674 & enemy SMART=1):
   ;;    trim workers with (- frame last-g) <= 20 in any >= 3-worker attack batch to at most 2 (2 < 3)!
-  (define raw-batches (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt))
+  (define raw-batches (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt fp))
   (define batches
     (for/fold ([acc '()]) ([prio+cmd (in-list raw-batches)])
       (define cmd (cdr prio+cmd))
@@ -1804,22 +1811,14 @@
            (eq? (hash-ref tag->group-ht t 'default) 'nova-ball))))
 
   (define (active-single-transport-pt? tags)
-    (and (= (length tags) 1) ; physics: 1-unit transport micro batch
-         (let* ([t0 (car tags)]
-                [ally-bt (and (frame-perception? fp) (frame-perception-ally-by-tag fp))]
-                [rec (and (hash? ally-bt) (hash-ref ally-bt t0 #f))]
-                [u (cond [(fp-entry? rec) (fp-entry-unit rec)]
-                         [(hash? rec) rec]
-                         [else #f])]
-                [usym (cond [(fp-entry? rec) (fp-entry-sym rec)]
-                            [(hash? u) (hash-ref u 'type (lambda () (hash-ref u 'unit-type 'unknown)))]
-                            [else 'unknown])])
-           (and (memq usym '(warp-prism medivac overlord-transport))
-                (or (<= live-combat-cnt 10) ; pro-data: <=10-unit skirmish Warp Prism juggle / cliff-elevator micro
-                    (> (let ([c (and (hash? u) (hash-ref u 'cargo-space-taken 0))])
-                         (if (real? c) c 0))
-                       0) ; physics: loaded transport actively ferrying cargo
-                    (pair? (and (hash? u) (hash-ref u 'passengers #f))))))))
+    (define rec (single-transport-record fp tags))
+    (and rec
+         (let ([u (rec-unit-hash rec)])
+           (or (<= live-combat-cnt 10) ; pro-data: <=10-unit skirmish Warp Prism juggle / cliff-elevator micro
+               (> (let ([c (and (hash? u) (hash-ref u 'cargo-space-taken 0))])
+                    (if (real? c) c 0))
+                  0) ; physics: loaded transport actively ferrying cargo
+               (pair? (and (hash? u) (hash-ref u 'passengers #f)))))))
 
   (define (active-combat-pt-batch? tags ab-id tk q? nova-pt?)
     (and (eq? tk 'point)

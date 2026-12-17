@@ -4636,6 +4636,36 @@
                  (when (pair? (cdr steps))
                    (loop-steps (cdr steps) blocked-slots))]
                 [else
+                 ;; A third Hatchery can lock minerals while larvae accumulate.
+                 ;; Count live Drones, eggs and commitments, keeping the existing
+                 ;; two-worker-cost sprint and a deadline even if workers die.
+                 ;; Pro sample: 209 Hatch-first games with a third by 4:00.
+                 (when (and (eq? race 'Zerg)
+                            (eq? (bo-step-kind step) 'expand)
+                            (eq? eff-sym 'hatchery)
+                            (not slot-already-blocked?)
+                            (eq? (bo-playbook-archetype next-pb) 'macro-3base)
+                            (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+                            (not cheese-followup-active?)
+                            (not reactive-defense-pb?)
+                            (not real-home-threat?)
+                            (zero? home-val-34) ; Leave larvae for combat even during a lone Reaper raid.
+                            (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
+                            (= (bo-eval-world-total-bases w-step) 2)
+                            (= (bo-eval-world-ready-bases w-step) 2)
+                            (< frame (SC2-SECONDS->FRAMES 164.0)) ; pro-data: upper quartile third start 163.5s
+                            (< (ht-int units-step 'drone) 23) ; pro-data: median 23 Drones at third start
+                            (positive? (ledger-open-slot-count ledger 'larva)))
+                   (define drone (lookup-sc2-tech-node 'drone))
+                   (define cost (sc2-tech-node-min-cost drone))
+                   (define bank (resource-ledger-avail-min ledger))
+                   (when (> (- (ledger-request-min-cost req) bank) (* 2 cost))
+                     (ledger-try-commit!
+                      ledger
+                      (ledger-request 'drone 'bo 'T1-core 'train cost 0
+                                      (sc2-tech-node-supply-cost drone)
+                                      'larva (tech-node-slot-duration-sec drone)
+                                      1 #f 'bo-opening-worker-continuity))))
                  ;; W56-P0-3: Opening Disjoint TownHall Worker Continuity (Protoss/Terran):
                  ;; Never allow a non-cheese macro BO structure/expand/tech reservation to starve
                  ;; idle TownHalls of continuous 50M Probe/SCV training on >= 2 bases or gas-gated

@@ -30,6 +30,41 @@
         (set! failed (add1 failed))
         (eprintf "[FAIL] ~a\n" msg))))
 
+(let ()
+  (define st (make-worker-sat-state))
+  (define deadlines (make-hasheqv))
+  (define (step hall f #:raid? [raid? #f] #:cleared? [cleared? #f] #:mines? [mines? #f]
+                #:nuke? [nuke? #f] #:damage? [damage? #f] #:outer [outer 0.0]
+                #:inner [inner 0.0] #:workers [workers 0])
+    (update-mineral-line-threat!
+     st deadlines hall f #:x 68.0 #:y 40.0 #:home-x 40.0 #:home-y 40.0 #:pressure inner #:outer-pressure outer
+     #:enemy-workers workers #:defense 100.0 #:damage? damage? #:evacuating? raid?
+     #:cleared? cleared? #:mines? mines? #:nuke? nuke?))
+  (for ([hall (in-range 1 8)])
+    (check! (eq? (step hall 100 #:raid? #t) 'lethal) "Close all jobs during evacuation"))
+  (check! (and (not (step 1 108 #:cleared? #t))
+               (not (hash-has-key? deadlines 1))
+               (step 2 108)
+               (step 3 108 #:cleared? #t #:damage? #t)
+               (step 4 108 #:cleared? #t #:outer 50.0)
+               (step 5 108 #:cleared? #t #:inner 50.0)
+               (step 6 108 #:cleared? #t #:workers 1)
+               (eq? (step 7 108 #:cleared? #t #:raid? #t) 'lethal))
+          "Only the cleared line without local pressure or damage reopens")
+  (check! (and (eq? (step 8 120 #:outer 900.0) 'lethal)
+               (eq? (step 9 120 #:mines? #t) 'lethal)
+               (eq? (step 10 120 #:nuke? #t) 'lethal)
+               (eq? (step 8 128 #:outer 650.0) 'lethal)
+               (step 10 168 #:cleared? #t)
+               (not (step 10 232)))
+          "A raid release cannot clear siege, mines or a nuke warning")
+  (for ([hall '(8 9)])
+    (check! (and (eq? (step hall 260 #:raid? #t) 'lethal)
+                 (step hall 308 #:cleared? #t)
+                 (step hall 343)
+                 (not (step hall 344)))
+            "Overlapping ordinary holds preserve the exact siege or mine deadline")))
+
 ;; Helper constructors for clean readable fixtures
 (define (mk-w tag x y
               #:type [ut 'probe]

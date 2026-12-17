@@ -14149,36 +14149,15 @@
                                  (ormap (lambda (np) (<= (fast-dist2d (exact->inexact (hash-ref gb 'x -9999.0)) (exact->inexact (hash-ref gb 'y -9999.0)) (car np) (cdr np)) 13.0)) ; physics: <=13.0t gas Nuke threat
                                         active-nuke-pts)))
                           non-tumor-ally-bldgs))))
-        (define outer-heavy-siege?
-          (and (> (fast-dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t non-Main outer TownHall
-               (>= enemy-combat-16t-val 800.0) ; governor-param: >=800.0 heavy enemy siege camp value within 16.0t
-               (> enemy-combat-16t-val ally-def-val))) ; governor-param: enemy siege value exceeds local defense
-        (define mine-quarantined-th? (set-member? quarantined-th-set tid))
-        ;; An active evacuation closes all jobs, including emergency gas fills.
-        (define lethal-threat?
-          (or (hash-has-key? raid-evac-state-ht tid)
-              mine-quarantined-th? outer-heavy-siege? nuke-on-base?))
-        (define enter-thr?
-          (or lethal-threat? base-hp-loss-48f?
-              (and (> enemy-aw-val 50.0) (> enemy-aw-val (* 1.25 ally-def-val))))) ; governor-param: >1.25x enemy parity upper Schmitt band
-        (define prev-thr-until (hash-ref th-schmitt-ht tid #f))
         (define thr?
-          (cond
-            [enter-thr?
-             (when (> tid 0) (hash-set! th-schmitt-ht tid (+ frame (if (or outer-heavy-siege? mine-quarantined-th?) 224 112)))) ; pro-data: 224f siege/mine / 112f poke evacuation hysteresis
-             (if lethal-threat? 'lethal #t)]
-            [(and prev-thr-until (< frame prev-thr-until))
-             (if (and (> (fast-dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t outer TownHall
-                      (>= enemy-combat-16t-val 600.0) ; governor-param: >=600.0 sustained siege Schmitt band
-                      (> enemy-combat-16t-val (* 0.85 (max 40.0 ally-def-val)))) ; governor-param: 0.85x lower Schmitt release band
-                 'lethal
-                 #t)]
-            [(and prev-thr-until (> enemy-aw-val (* 0.85 (max 40.0 ally-def-val)))) ; governor-param: 0.85x lower Schmitt release band
-             (when (> tid 0) (hash-set! th-schmitt-ht tid (+ frame 48)))
-             #t]
-            [else
-             (when (> tid 0) (hash-remove! th-schmitt-ht tid))
-             #f]))
+          (wsat:update-mineral-line-threat!
+           (rt-worker-sat-state rt) th-schmitt-ht tid frame
+           #:x thx #:y thy #:home-x base-x #:home-y base-y
+           #:pressure enemy-aw-val #:outer-pressure enemy-combat-16t-val
+           #:enemy-workers ew-13t-cnt #:defense ally-def-val #:damage? base-hp-loss-48f?
+           #:evacuating? (hash-has-key? raid-evac-state-ht tid)
+           #:cleared? (set-member? (mld:mineral-line-defense-result-cleared-raid-halls mld-res) tid)
+           #:mines? (set-member? quarantined-th-set tid) #:nuke? nuke-on-base?))
         (wsat:sat-base-info
          tid
          (fast-canonical-structure-sym (unit-type-sym th))

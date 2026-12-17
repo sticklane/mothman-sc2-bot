@@ -827,8 +827,11 @@
              (if unload?
                  (tactical-command-batch sid 'single-caster #t 'cast-unit
                                          (transport-unload-ability-sym (uh-sym u)) (list tag) tag #f #f #f)
+                 ;; A loaded transport escaping fire needs the same admission
+                 ;; window as a retreating army. Keep the original hotkey.
                  (tactical-command-batch sid (if local? 'single-caster 'control-group) local?
-                                         'batch-move 'move (list tag) 0 mx my #f)))
+                                         'batch-move (if (and loaded? (not local?)) 'urgent-retreat 'move)
+                                         (list tag) 0 mx my #f)))
            (set! batches (cons batch batches))))]))
   (values (reverse batches) on off routes))
 

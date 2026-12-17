@@ -632,6 +632,44 @@
          (for/or ([r (in-list (macro-step-output-reservations out))])
            (eq? 'reaper-defense-queen (ledger-request-reason (ledger-reservation-req r))))))))
 
+(test-case "Keep a Drone in production before the third Hatchery save closes"
+  (define (opening minerals #:drones [drones 22] #:larva [larva 3] #:sec [sec 155]
+                   #:free [free 12] #:raid? [raid? #f] #:state [state (make-macro-engine-state)])
+    (define b (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1))
+    (define frame (SC2-SECONDS->FRAMES sec))
+    (define fp
+      (and raid?
+           (build-frame-perception
+            frame '() (list (mk-fp-unit 1 'hatchery 32.0 32.0) (mk-fp-unit 2 'hatchery 58.0 32.0))
+            (list (mk-fp-unit 90 'reaper 40.0 32.0)) '()
+            #:race 'Zerg #:minerals minerals #:vespene 80
+            #:supply-used 29 #:supply-cap (+ 29 free))))
+    (define input
+      (struct-copy macro-step-input
+        (mk-bo-step-input #:race 'Zerg #:enemy-race 'Terran #:minerals minerals #:gas 80
+                          #:frame frame #:perception fp #:supply-used 29 #:supply-cap (+ 29 free)
+                          #:larva larva #:mineral-harvesters 20 #:gas-harvesters 1
+                          #:ready-bldgs b #:total-bldgs b
+                          #:open-slots (hasheq 'worker 20 'townhall-any 0 'larva larva)
+                          #:units (hasheq 'queen 2 'drone drones 'overlord 3 'zergling 4)
+                          #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0)))
+        [pending-upgrades '(metabolic-boost)]))
+    (step-macro-engine! state input))
+  (define (drone? out) (orders-have-sym? (macro-step-output-orders out) 'drone))
+  (define (saving? out)
+    (for/or ([r (in-list (macro-step-output-reservations out))])
+      (eq? (ledger-request-id (ledger-reservation-req r)) 'hatchery)))
+  (define state (make-macro-engine-state))
+  (define early (opening 145 #:state state))
+  (check-true (drone? early))
+  (check-true (saving? early))
+  (for ([out (list (opening 145 #:drones 23 #:sec 156 #:state state)
+                   (opening 145 #:sec 170 #:state state) (opening 145 #:raid? #t)
+                   (opening 145 #:larva 0) (opening 145 #:free 0)
+                   (opening 245) (opening 45))])
+    (check-false (drone? out)))
+  (check-true (orders-have-sym? (macro-step-output-orders (opening 275 #:sec 175 #:state state)) 'hatchery)))
+
 (test-case "Replace the opening Zerglings lost to a breach before saving for the next Queen"
   (define pb (lookup-playbook-by-id 'ZvX-ANTI-EARLY-RUSH))
   (define (hold bank #:wave [wave 6] #:larva [larva 3] #:slots [slots 1]

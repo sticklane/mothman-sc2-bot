@@ -1436,12 +1436,23 @@
   (define x (u-x u))
   (define y (u-y u))
   (define d (dist-2d x y tx ty))
-  (define stats (cached-unit-combat-stats (exact-unit-type u)))
+  (define sym (exact-unit-type u))
+  (define stats (cached-unit-combat-stats sym))
   (define speed (safe-finite-real (hash-ref stats 'speed (lambda () 0.0)) 0.0))
+  (define (worse-at? [distance : Float]) : Boolean
+    (define k (min 1.0 (/ distance d)))
+    (> (danger (+ x (* k (- tx x))) (+ y (* k (- ty y)))) here))
   (and (> d 0.0)
-       (for/or : Boolean ([s (in-list (list 1.0 flight-seconds))]) ; physics: first second and channel end
-         (define k (min 1.0 (/ (* speed s) d)))
-         (> (danger (+ x (* k (- tx x))) (+ y (* k (- ty y)))) here))))
+       ;; Keep the near samples even under boost. A short firing arc
+       ;; can lie entirely between the ship and its boosted endpoint.
+       (or (worse-at? speed)
+           (worse-at? (* speed flight-seconds))
+           (and (eq? sym 'medivac)
+                (> d (* speed flight-seconds))
+                (let ([buffs (dyn-hash-ref u 'buffs '())])
+                  (and (list? buffs)
+                       (or (memq 'medivac-speed-boost buffs) (memv 89 buffs)))) ; physics: Ignite Afterburners
+                (worse-at? (* 5.95 flight-seconds)))))) ; physics: boosted Medivac tiles per second
 
 (: transport-unsafe-route? (-> Any FlightContacts Float Float Boolean))
 (define (transport-unsafe-route? u enemies tx ty)

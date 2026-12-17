@@ -58,7 +58,7 @@
                   safe-real))
 
 (provide
- mineral-line-pressure
+ mineral-line-pressure update-mineral-line-threat!
  worker-rush-defender-cost worker-rush-miner-floor pool-miner-reserve
  worker-defense-miner-reserve
  (struct-out worker-sat-state)
@@ -339,6 +339,7 @@
    gas-last-fill-global           ;; (box exact-integer?)
    gas-last-pull-global           ;; (box exact-integer?)
    mule-idle-last-loop            ;; hasheqv: mule-tag -> loop
+   hazard-until                  ;; hall tag -> independent siege, mine or nuke deadline
    worker-patch-assignment)       ;; hasheqv: worker-tag -> mineral-tag
   #:transparent)
 
@@ -363,6 +364,7 @@
    (box (cons -1000 0))
    (box -1000)
    (box -1000)
+   (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)))
 
@@ -435,6 +437,7 @@
   (set-box! (worker-sat-state-gas-last-fill-global st) -1000)
   (set-box! (worker-sat-state-gas-last-pull-global st) -1000)
   (hash-clear! (worker-sat-state-mule-idle-last-loop st))
+  (hash-clear! (worker-sat-state-hazard-until st))
   (hash-clear! (worker-sat-state-worker-patch-assignment st))
   (void))
 
@@ -469,6 +472,44 @@
   (and (exact-integer? ab)
        (memv ab '(23 3674 3675))
        #t))
+
+;; The shared deadline also guides larva selection. A completed evacuation
+;; can end the ordinary hold early, but cannot erase a separate hazard.
+(define (update-mineral-line-threat! st deadlines tid frame
+                                     #:x x #:y y #:home-x home-x #:home-y home-y
+                                     #:pressure pressure
+                                     #:outer-pressure outer #:enemy-workers workers
+                                     #:defense defense #:damage? damage?
+                                     #:evacuating? evacuating? #:cleared? cleared?
+                                     #:mines? mines? #:nuke? nuke?)
+  (define remote?
+    (fl> (fl-dist (fl-num x) (fl-num y) (fl-num home-x) (fl-num home-y)) 16.0)) ; physics: outer town hall
+  (define siege? (and remote? (>= outer 800.0) (> outer defense))) ; governor-param: heavy siege entry
+  (define extended? (or siege? mines?))
+  (define lethal? (or evacuating? extended? nuke?))
+  (define prior (hash-ref deadlines tid #f))
+  (define hazards (worker-sat-state-hazard-until st))
+  (define hazard (hash-ref hazards tid #f))
+  (define (remember! until)
+    (when (positive? tid) (hash-set! deadlines tid until)))
+  (define lower (* 0.85 (max 40.0 defense))) ; governor-param: lower pressure band
+  (when (and hazard (<= hazard frame)) (hash-remove! hazards tid))
+  (cond
+    [(or lethal? damage? (and (> pressure 50.0) (> pressure (* 1.25 defense)))) ; governor-param: upper pressure band
+     (define until (max (or hazard frame) (+ frame (if extended? 224 112)))) ; pro-data: siege/mine and ordinary evacuation holds
+     (when (and (positive? tid) (or extended? nuke?)) (hash-set! hazards tid until))
+     (remember! until)
+     (if lethal? 'lethal #t)]
+    [(and cleared? (zero? pressure) (zero? outer) (zero? workers))
+     (cond
+       [(and hazard (< frame hazard)) (remember! hazard) #t]
+       [else (hash-remove! deadlines tid) #f])]
+    [(and prior (< frame prior))
+     (if (and remote? (>= outer 600.0) (> outer lower)) 'lethal #t)] ; governor-param: sustained siege
+    [(and prior (> pressure lower))
+     (remember! (+ frame 48)) ; governor-param: brief hold at the lower pressure band
+     #t]
+    [else (hash-remove! deadlines tid) #f]))
 
 (define (threat-flag? v)
   (cond
