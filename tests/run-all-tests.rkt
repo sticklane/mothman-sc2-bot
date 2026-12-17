@@ -63,6 +63,7 @@
     "construction-route-test.rkt"
     "typed-commands-test.rkt"
     "worker-saturation-policy-test.rkt"
+    "mineral-transfer-donors-test.rkt"
     "expansion-relocation-test.rkt"
     "macro-ability-policy-test.rkt"
     "l66-mode-and-stealth-safety-test.rkt"
