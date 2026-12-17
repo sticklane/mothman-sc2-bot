@@ -4511,8 +4511,11 @@
                0.0))]))
 
 (define (defensive-muster? sid verdict)
-  (and (eq? sid 'home-defense)
-       verdict
+  ;; Losing a base can transfer its defenders to the main army mid-fight.
+  ;; A staging order still rules out a wrap into a projected wipe.
+  (and verdict
+       (or (eq? sid 'home-defense)
+           (and (eq? sid 'main-army) (sim-verdict-avoidable-wipe? verdict)))
        (not (eq? (sim-verdict-recommended-action verdict) 'commit))
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 
@@ -4833,7 +4836,7 @@
      (define battery-rally-off?
        (and (eq? sid 'home-defense) (eq? st 'stage) (hash? nav-meta)
             (hash-ref nav-meta 'battery-rally? #f)))
-     (define home-def-muster-move-only?
+     (define defensive-muster-move-only?
        (and (memq st '(retreat regroup stage))
             (not home-def-worker-rush-clamp?)
             (defensive-muster? sid v-off)))
@@ -4842,7 +4845,7 @@
             (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage enforces pure zero-fire batch-move!
             (not cohort-retreat-off?) ; W68-P0-2: clean cohort retreat enforces pure unified batch-move!
             (not outer-wave-muster-off?) ; W68-P0-2: outer-base wave-muster hold regroups via batch-move!
-            (not home-def-muster-move-only?)
+            (not defensive-muster-move-only?)
             fp
             ;; A distant expansion can be outside the main's local scan.
             ;; The worker contact already confirms a melee pack at that hall.
@@ -4903,7 +4906,7 @@
            urgent-retreat-off?
            cohort-retreat-off?
            outer-wave-muster-off?
-           home-def-muster-move-only?
+           defensive-muster-move-only?
            battery-rally-off?
            burrowed-mine-melee-off?
            (and tank-standoff-off #t)

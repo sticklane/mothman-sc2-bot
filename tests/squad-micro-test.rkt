@@ -142,7 +142,7 @@
 (define (bio-orders allies threats cd #:enemy [prepare values] #:state [state 'commit]
                     #:budget [budget 3] #:race [race 'Terran]
                     #:sid [sid 'main-army] #:verdict [v #f] #:anchor [ax #f]
-                    #:workers [workers '()] #:bases [bases '()])
+                    #:workers [workers '()] #:bases [bases '()] #:off? [off? #f])
   (define frame 3400)
   (define army
     (for/list ([p allies] [i (in-naturals 1)])
@@ -170,7 +170,7 @@
    reg (make-squad-ability-state) fp
    (list (squad-view sid state tags #f x y (exact->inexact (length tags)) v))
    (make-default-fairplay-tactical-budget
-    #:frame frame #:cam-x x #:cam-y y #:camera-fixated? #t
+    #:frame frame #:cam-x (if off? 10.0 x) #:cam-y y #:camera-fixated? #t
     #:focused-squad-id sid #:max-onscreen-batches budget)
    (make-order-ledger)))
 
@@ -273,6 +273,22 @@
      (define attack (orders 80 #:state 'commit))
      (check-true (for/or ([b attack])
                    (and (tactical-command-batch-target-x b) (> (tactical-command-batch-target-x b) 76.0)))))
+
+   (test-case "Changing to the main army cannot turn a losing muster into a charge"
+     (define lings (make-list 12 '(zergling 76 88)))
+     (define (orders off? state)
+       (bio-orders lings '((marine 80 88) (marauder 81 89)) 0.0
+                   #:race 'Zerg #:off? off? #:state state #:anchor 69.0
+                   #:verdict (sim-verdict -300.0 -50.0 0.0 0.0 0.8 9.5 #f 'retreat 0)))
+     (for ([off? '(#f #t)])
+       (define batches (orders off? 'stage))
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags batches) <) (range 1 13))
+       (for ([b batches])
+         (check-equal? (tactical-command-batch-kind b) 'batch-move)
+         (check-true (< (tactical-command-batch-target-x b) 76.0))))
+     (check-true (for/or ([b (orders #f 'commit)])
+                   (and (tactical-command-batch-target-x b)
+                        (> (tactical-command-batch-target-x b) 76.0)))))
 
    (test-case "Detected wards on the approach get ranged fire before a melee wrap"
      (define lings (make-list 8 '(zergling 76 88)))

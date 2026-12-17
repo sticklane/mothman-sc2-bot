@@ -12060,9 +12060,7 @@
               (eq? raw-rec 'retreat)
               (fl>= raw-squad-val EARLY-WIPE-MIN-START-VAL)
               (fl< sim-trade-ratio EARLY-WIPE-MAX-EXCHANGE)
-              (fl<= (sim-verdict-surviving-value-frac verdict0) 0.0)
-              (fl> (sim-verdict-retreat-net-delta verdict0)
-                   (sim-verdict-commit-net-delta verdict0))))
+              (sim-verdict-avoidable-wipe? verdict0)))
        (define cohort-parity-collapse?
          (and (not global-army-dom-base?)
               (not fortified-redirect-xy)

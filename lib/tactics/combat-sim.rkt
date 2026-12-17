@@ -62,6 +62,7 @@
  sim-verdict-cvar-survive-frac
  sim-verdict-cvar-trade-ratio
  sim-verdict-screen-parity
+ sim-verdict-avoidable-wipe?
  negative-trade-slope-breakoff?
  simulate-squad-engagement
  evaluate-perception-engagement)
@@ -222,6 +223,10 @@
 (define (attach-sim-verdict-cvar! v cvar-net cvar-surv cvar-trade screen-parity)
   (hash-set! sim-verdict-cvar-table v (vector cvar-net cvar-surv cvar-trade screen-parity))
   v)
+
+(define (sim-verdict-avoidable-wipe? v)
+  (and (fl<= (sim-verdict-surviving-value-frac v) 0.0)
+       (fl> (sim-verdict-retreat-net-delta v) (sim-verdict-commit-net-delta v))))
 
 (define (sim-verdict-screen-parity v)
   (define rec (hash-ref sim-verdict-cvar-table v #f))
