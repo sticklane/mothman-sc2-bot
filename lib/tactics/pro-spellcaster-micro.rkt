@@ -366,6 +366,7 @@
  CORROSIVE-BILE-STAGGER-OFFSET
  CORROSIVE-BILE-COOLDOWN-FRAMES
  CORROSIVE-BILE-FF-CHECK-RADIUS
+ bile-worker-at-risk?
  corrosive-bile-target-safe?
  ANTI-ARMOR-CLAIM-RADIUS
  ANTI-ARMOR-CLAIM-TTL
@@ -2711,12 +2712,34 @@
       (and (memq ut SC2-ALL-STRUCTURE-SYMS) #t)
       (and (memq uraw SC2-ALL-STRUCTURE-SYMS) #t)))
 
+(: live-bile-ally? (-> Any Boolean))
+(define (live-bile-ally? a)
+  (and (hash? a)
+       (or (> (uh-total-hp a) 0.0)
+           (and (not (dyn-hash-has-key? a 'hp))
+                (not (dyn-hash-has-key? a 'hull-hp))))
+       (not (uh-hallucination? a))))
+
+;; Miners need not be in the caster's squad. Check their collision discs
+;; against the impact point using the full frame, including viewport adjustments.
+(: bile-worker-at-risk? (-> Float Float Any (Listof Any) Boolean))
+(define (bile-worker-at-risk? tx ty fp allies)
+  (define radius (+ (sc2-spell-effect-radius 'corrosive-bile 0.5)
+                    (unit-collision-radius 'drone)))
+  (define (worker? [a : Any]) : Boolean
+    (and (live-bile-ally? a) (memq (uh-type a) '(drone drone-burrowed probe scv mule)) #t))
+  (if (frame-perception? fp)
+      (dyn-fp-any-within? (frame-perception-ally-all-grid fp) tx ty radius #f worker?)
+      (any-unit-within? allies tx ty radius worker?)))
+
 (: corrosive-bile-target-safe?
    (->* (Float Float (Listof Any))
         (#:ignore-expendable-lings? Boolean)
         Boolean))
 (define (corrosive-bile-target-safe? tx ty allies #:ignore-expendable-lings? [ignore-lings? #f])
+  (define ctx (current-spell-fp-ctx))
   (cond
+    [(bile-worker-at-risk? tx ty (and ctx (spell-fp-ctx-fp ctx)) allies) #f]
     [(null? allies) #t]
     [else
      (let loop ([rem : (Listof Any) allies]
@@ -2726,11 +2749,7 @@
          [else
           (define a (car rem))
           (cond
-            [(not (and (hash? a)
-                       (or (> (uh-total-hp a) 0.0)
-                           (and (not (dyn-hash-has-key? a 'hp))
-                                (not (dyn-hash-has-key? a 'hull-hp))))
-                       (not (uh-hallucination? a))))
+            [(not (live-bile-ally? a))
              (loop (cdr rem) ground-cnt)]
             [(> (dist2 tx ty (uh-x a) (uh-y a)) CORROSIVE-BILE-FF-CHECK-RADIUS)
              (loop (cdr rem) ground-cnt)]

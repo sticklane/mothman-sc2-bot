@@ -212,7 +212,7 @@
     (hash-remove! l2s 'v2-wr-surround-stop-frame)
     (hash-remove! l2s 'v2-worker-last-wire-gather-ht)))
 
-;; Parse hostile AoE hazard circles and friendly Scanner Sweep detection circles from `obs 'effects`.
+;; Parse damage zones and friendly Scanner Sweep detection circles.
 ;; Each hostile circle is `#(cx cy base-radius worker-keepout-r patch-keepout-r)`.
 ;; Each friendly scan circle is `#(cx cy detect-r)`.
 (define (extract-mineral-effect-circles raw-effects)
@@ -234,6 +234,10 @@
           [(and friendly? (or (= eid 6) (eq? etp 'scanner-sweep))) ; sc2-constant: EffectId 6 = ScannerSweep
            (define sr (if (> raw-r 1.0) raw-r 12.5)) ; physics: 13.0t Scanner Sweep detection radius
            (values haz (cons (vector ex ey sr) scans))]
+          ;; Bile can hit our own miners even if they enter after the cast.
+          [(or (= eid 11) (eq? etp 'corrosive-bile))
+           (define r (if (> raw-r 0.3) raw-r 1.0)) ; sc2-constant: Corrosive Bile impact zone
+           (values (cons (vector ex ey r (+ r 0.95) (+ r 1.45)) haz) scans)] ; physics: +0.95t Bile dodge < +1.45t patch keep-out hysteresis
           [(not friendly?)
            (cond
              [(or (= eid 8) (= eid 9)
@@ -243,9 +247,6 @@
              [(or (= eid 1) (eq? etp 'psi-storm))
               (define r (if (> raw-r 0.5) raw-r 1.5)) ; sc2-constant: 1.5t Psi Storm radius
               (values (cons (vector ex ey r (+ r 0.85) (+ r 1.35)) haz) scans)] ; physics: +0.85t worker dodge < +1.35t patch keep-out hysteresis
-             [(or (= eid 11) (eq? etp 'corrosive-bile))
-              (define r (if (> raw-r 0.3) raw-r 1.0)) ; sc2-constant: Corrosive Bile impact zone
-              (values (cons (vector ex ey r (+ r 0.95) (+ r 1.45)) haz) scans)] ; physics: +0.95t Bile dodge < +1.45t patch keep-out hysteresis
              [(or (= eid 12) (eq? etp 'lurker-spines))
               (define r (if (> raw-r 0.5) raw-r 1.5)) ; sc2-constant: Lurker Spines line burst
               (values (cons (vector ex ey r (+ r 0.85) (+ r 1.35)) haz) scans)] ; physics: +0.85t Spines dodge < +1.35t patch keep-out hysteresis

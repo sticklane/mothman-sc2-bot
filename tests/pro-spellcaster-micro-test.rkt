@@ -810,6 +810,57 @@
    ;; 13. Wave 46 Lane 2: Velocity-Led Ravager Bile + Ling Ignore, Oracle 16t/45s
    ;;     Stasis Cap, Raven 14t AAM Proximity, & On-Screen 13.5t GuardianShield
    ;; --------------------------------------------------------------------------
+   (test-case "A single real worker in Bile splash is protected even during a Ling surround"
+     (for ([sym '(drone drone-burrowed scv probe mule)])
+       (define worker (mk-unit sym 50.86 50.0))
+       (for ([ignore? '(#f #t)])
+         (check-false (corrosive-bile-target-safe? 50.0 50.0 (list worker)
+                                                    #:ignore-expendable-lings? ignore?))
+         (check-true (corrosive-bile-target-safe? 51.8 50.0 (list worker)
+                                                   #:ignore-expendable-lings? ignore?))))
+     (for ([ally (list (mk-unit 'drone 50.0 50.0 #:hp 0)
+                       (hash-set (mk-unit 'drone 50.0 50.0) 'is-hallucination #t)
+                       (mk-unit 'zergling 50.0 50.0))])
+       (check-true (corrosive-bile-target-safe? 50.0 50.0 (list ally))))
+     (check-false (corrosive-bile-target-safe? 50.0 50.0 (list (mk-unit 'roach 50.0 50.0)
+                                                                (mk-unit 'roach 50.5 50.0)))))
+
+   (test-case "A mining Drone outside the squad blocks Bile without consuming the next safe cast"
+     (define rav (mk-unit 'ravager 50.0 50.0))
+     (define workers (list (mk-unit 'drone 55.0 50.8)))
+     (define nearby (mk-unit 'roach 55.0 50.0))
+     (define alternate (mk-unit 'roach 50.0 58.0))
+     (define claims (make-spell-claims))
+     (define (shots frame targets)
+       (define fp (build-frame-perception frame (cons rav workers) '() targets '() #:race 'Zerg))
+       (filter (lambda (d) (eq? (spell-directive-ability d) 'corrosive-bile))
+               (step-pro-spellcaster-micro! (list rav) targets #:claims claims
+                                             #:perception fp #:current-frame frame)))
+     (check-equal? (shots 6000 (list nearby)) '())
+     (define dirs (shots 6004 (list nearby alternate)))
+     (check-equal? (length dirs) 1)
+     (check-equal? (spell-directive-target-y (car dirs)) 58.0))
+
+   (test-case "Moving a cast inside the camera must not move it onto a miner"
+     (define rav (mk-unit 'ravager 50.0 50.0 #:id 760099))
+     (define tgt (mk-unit 'roach 57.5 50.0))
+     (define (shot worker-x camera-x)
+       (define fp (build-frame-perception 6000 (list rav (mk-unit 'drone worker-x 50.0)) '()
+                                          (list tgt) '() #:race 'Zerg))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 6000 #:cam-x camera-x #:cam-y 50.0 #:viewport-w 24.0 #:camera-fixated? #t))
+       (define-values (batches _acted)
+         (step-squad-abilities! (make-squad-ability-state) fp
+                                (squad-view 'main-army 'commit '(760099) #f 50.0 50.0 3.0 #f)
+                                budget (make-order-ledger) #:max-batches 1))
+       (for/list ([b (in-list batches)]
+                  #:when (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile))
+         (tactical-command-batch-target-x b)))
+     (check-equal? (shot 56.3 50.0) '(57.5))
+     (check-equal? (shot 55.0 45.0) '(56.75))
+     (check-equal? (shot 56.3 45.0) '()))
+
    (test-case "Wave 46 Lane 2 (1): W46-OPEN-5a/O8c Velocity-led Ravager Bile with expendable Lings & multi-Ravager stagger"
      (define rav-a (mk-unit 'ravager 50.0 50.0 #:id 760101))
      (define rav-b (mk-unit 'ravager 50.0 51.0 #:id 760102))

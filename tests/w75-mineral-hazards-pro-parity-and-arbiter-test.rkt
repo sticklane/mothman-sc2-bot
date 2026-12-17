@@ -322,6 +322,42 @@
    ;; -------------------------------------------------------------------------
    ;; 3. `sc2-def-rd21` 1-Base Liberator Zone Dodge & #5197582 Pre-Breach Wall Evac
    ;; -------------------------------------------------------------------------
+   (test-case "Miners avoid incoming friendly Bile even after the caster has gone"
+     (define (dodge effect-id sym alliance)
+       (define rt (make-live-bot-runtime #:race 'Zerg))
+       (define workers
+         (for/list ([w (in-list (make-workers 'drone 31.5 37.0 12 89100))])
+           (case (hash-ref w 'id)
+             [(89100) (hash-set* w 'x 31.5 'y 30.5 'order-target-id 89000)]
+             [(89101) (hash-set w 'order-target-id 89000)]
+             [else (hash-set w 'order-target-id 89007)])))
+       (define obs
+         (hash 'frame 5600 'race 'Zerg 'enemy-race 'Zerg
+               'minerals 0 'gas 0 'supply-used 12 'supply-cap 22
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 150.0 'enemy-y 150.0
+               'mineral-patches (make-minerals 37.0 34.0 89000)
+               'ally-buildings (list (hash 'id 89201 'type 'hatchery 'x 37.0 'y 34.0
+                                           'hp 1500 'max-hp 1500 'build-progress 1.0))
+               'ally-units workers 'enemy-units '()))
+       (define eff (hash 'effect-id effect-id 'type sym 'alliance alliance
+                         'x 31.0 'y 30.5 'radius 0.5))
+       (void (step-live-bot-runtime! rt obs))
+       (for*/seteqv ([f (in-range 5612 5652 4)]
+                     [cmd (in-list (fairplay-step-result-wire-unit-commands
+                                    (hash-ref (step-live-bot-runtime!
+                                               rt (hash-set* obs 'frame f 'effects (list eff)))
+                                              'fairplay-step-result)))]
+                     #:when (= 16 (fairplay-unit-cmd-ability-id cmd))
+                     [id (in-list (fairplay-unit-cmd-unit-tags cmd))])
+         (check-true (> (dist2 (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)
+                               31.0 30.5) 1.0))
+         id))
+     (define moved (seteqv 89100 89101))
+     (check-equal? (dodge 11 'corrosive-bile 4) moved)
+     (check-equal? (dodge 11 'none 1) moved)
+     (check-equal? (dodge 0 'corrosive-bile 1) moved)
+     (check-equal? (dodge 9 'liberator-defender-zone 1) (seteqv)))
+
    (test-case "W75-3: 1-base Liberator Defender Zone dodges Probes laterally onto safe patches; <45% Natural wall pre-evacuates"
      ;; 3a. 1-base Liberator Defender Zone (`effect-id 9`, r=5.0) at (31.0, 31.0) covers lower patches y=30.5..33.5
      (define rt-lib (make-live-bot-runtime #:race 'Protoss))
