@@ -1686,6 +1686,42 @@
                      xfer-cmds)
               "econ-24b: Oversaturated main transfers Probes onto completed natural mineral patch"))
 
+;; A small air raid can dominate the scouted army while ground production
+;; stays hidden. Compare the same economy against a fortified air opponent.
+(define (zerg-expansion-vs-air bases drones frame air #:bank [bank 380] #:forts [forts 0]
+                               #:opponent [opponent 'Protoss])
+  (define enemy
+    (mk-owm-summary #:frame frame #:enemy-race opponent #:confirmed-bases (sub1 bases)
+                    #:believed-army-sup 18 #:believed-army-val 1602 #:imminent-sup 0
+                    #:siege-turtle-cnt forts #:known-units air
+                    #:known-bldgs (if (eq? opponent 'Terran)
+                                      (hasheq 'starport 1 'factory 1 'barracks 2)
+                                      (hasheq 'stargate 1 'gateway 2 'robotics-facility 1))))
+  (define input
+    (mk-step-input #:frame frame #:race 'Zerg #:enemy-race opponent
+                   #:minerals bank #:gas 310 #:supply-used (+ drones 20) #:supply-cap 88
+                   #:mineral-harvesters (- drones 6) #:gas-harvesters 6 #:larva-count 4
+                   #:ready-bldgs (hasheq 'hatchery (sub1 bases) 'lair 1 'extractor 3
+                                         'spawning-pool 1 'roach-warren 1 'spore-crawler 3)
+                   #:open-slots (hasheq 'worker drones 'larva 4 'townhall-any bases)
+                   #:units (hasheq 'drone drones 'queen 6 'roach 4)
+                   #:owm enemy))
+  (define ledger (make-resource-ledger input))
+  (define plan (plan-worker-and-expand! (make-macro-engine-state) ledger input #f))
+  (list (worker-expand-plan-target-bases plan)
+        (for/or ([req (append (ledger-committed-requests ledger)
+                              (map ledger-reservation-req (resource-ledger-reservations ledger)))])
+          (eq? 'expand (ledger-request-action-kind req)))))
+
+(let ()
+  (define raid (hasheq 'oracle 2 'sentry 1 'zealot 2))
+  (check-equal? (zerg-expansion-vs-air 3 31 6720 raid) '(3 #f))
+  (check-equal? (zerg-expansion-vs-air 4 36 8800 (hasheq 'oracle 4)) '(4 #f))
+  (check-equal? (zerg-expansion-vs-air 3 31 6720 (hasheq 'banshee 2) #:opponent 'Terran) '(3 #f))
+  (check-equal? (zerg-expansion-vs-air 3 31 6720 raid #:bank 2100) '(4 #t))
+  (check-equal? (zerg-expansion-vs-air 3 31 6720 raid #:forts 3) '(4 #t))
+  (check-equal? (zerg-expansion-vs-air 3 31 6720 (hasheq 'carrier 2)) '(4 #t)))
+
 ;; =============================================================================
 ;; 7. Gate 1.5 Headless Macro Simulator Physics & Fault-Injection Verification
 ;; =============================================================================

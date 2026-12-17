@@ -1621,7 +1621,11 @@
   (define enemy-air-share (owm-signals-enemy-air-share owm))
   (define cap-air-turtle-regime?
     (and (or (>= cap-air-cnt WE-CAP-AIR-TURTLE-COUNT)
+             ;; Harassment can account for all visible air value. Keep the
+             ;; survival floor until we also see capital tech or fortifications.
              (and (>= enemy-air-share WE-CAP-AIR-SHARE-THRESH)
+                  (or (>= (owm-signals-capital-air-share owm) 0.25) ; governor-param: same capital share as the ledger
+                      (>= turtle-cnt 3)) ; pro-data: same siege threshold as anti-turtle posture
                   (< owm-raider-val 450.0))) ; physics: exclude fast Mutalisk/raider flocks when < 2 capital ships
          (< imm-home-thr WE-PASSIVE-TURTLE-THREAT-MAX)
          (not under-attack?)))
