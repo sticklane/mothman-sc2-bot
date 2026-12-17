@@ -122,6 +122,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - Consume Layer 1 `frame-perception` (via optional `#:perception [fp #f]` for backward-compatible standalone tests) and the Layer 3 squad views.
   - Check delayed area spells against allied approaches as well as current positions. Include issued point and unit orders from outside the caster group. Recheck adjusted clicks and test that a rejected shot leaves the caster free for a safe target.
+  - Share caster roles between squad micro, control groups and army selection. Test mixed attacks on and off camera, including the rounded escort destination after a group is split.
   - Check weapon eligibility per member before a direct attack consumes the squad's order budget. A mixed selection can contain units that cannot hit the chosen target. Preserve legal shots at targets vulnerable to both air and ground weapons.
   - Carry a rooted unit's current squad objective through mode changes. Verify release with and without control groups, continued local fire, and a camera visit when repeated orders leave its observed mode unchanged.
   - Validate every worker in an escape batch against the exact and rounded clicks. Never reinsert rejected workers when a fallback fails. Recheck confirmed moves when a path becomes dangerous and test that a clear route restores movement.

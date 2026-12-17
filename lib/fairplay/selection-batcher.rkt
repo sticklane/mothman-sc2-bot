@@ -24,6 +24,7 @@
          racket/vector
          "fairplay-types.rkt"
          "../perception/frame-perception.rkt"
+         "../perception/caster-roles.rkt"
          "../sc2-game-constants.rkt")
 
 (provide selection-batcher?
@@ -513,11 +514,7 @@
       (bind-entries! (frame-perception-ally-tech-bldgs fp) 8)
       ;; CG 5 (Zerg): On-screen Queens (dedicated Inject/Creep/AA CG)
       (bind-entries! (frame-perception-ally-queens fp) 5)
-      ;; CG 6: Dedicated on-screen primary fragile casters (HT/Viper/Infestor/SwarmHost/Ghost/Raven)
-      (define primary-caster-syms
-        '(high-templar viper infestor infestor-burrowed
-          swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp
-          ghost raven))
+      ;; Bind the same caster roles the runtime excludes from army attacks.
       (define onscreen-casters
         (for/fold ([acc '()])
                   ([e (in-list (append (if (list? (frame-perception-ally-spellcasters fp))
@@ -530,7 +527,7 @@
           (define sym (normalize-unit-sym (rec-sym e)))
           (define-values (ex ey ok?) (rec-xy e))
           (if (and (> t 0) ok? (real-placed-rec? e)
-                   (memq sym primary-caster-syms)
+                   (caster-control-group-type? sym)
                    (in-fairplay-viewport? cam-x cam-y ex ey))
               (cons t acc)
               acc)))

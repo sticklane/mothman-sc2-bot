@@ -18,6 +18,7 @@
          racket/math
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         "../perception/caster-roles.rkt"
          (only-in "../sc2-common.rkt" unit-in-stasis?)
          "tactics-types.rkt"
          "reaper-height.rkt"
@@ -79,6 +80,7 @@
  unit-caster-or-scout-exempt?
  high-templar-suppress-psi-blast?
  suppress-caster-forward-attack?
+ caster-escort-point
  squad-focus-xy
  compute-squad-camera-requests
  sanitize-disjoint-squad-batches
@@ -1836,9 +1838,8 @@
                          '(high-templar sentry observer observer-siege-mode
                            warp-prism warp-prism-phasing probe)))))))
 
-(define (unarmed-zerg-caster? u)
-  (and (hash? u)
-       (not (not (memq (uh-sym u) '(viper infestor infestor-burrowed))))))
+(define (unarmed-caster? u)
+  (and (hash? u) (rear-caster-type? (uh-sym u))))
 
 (define (immobile-rooted-siege-unit? u)
   (and (hash? u)
@@ -1860,8 +1861,32 @@
        (not (high-templar-psi-blast-desperation? u pool enemy-entries ally-upgrades))))
 
 (define (suppress-caster-forward-attack? u pool enemy-entries [ally-upgrades '()])
-  (or (unarmed-zerg-caster? u)
+  (or (unarmed-caster? u)
       (high-templar-suppress-psi-blast? u pool enemy-entries ally-upgrades)))
+
+(define (caster-escort-point fp x y back-x back-y)
+  ;; The usual trailing offset can still put a support group next to
+  ;; the cannon. Check the actual click, including minimap rounding.
+  (define clearance 10.5) ; physics: 7t gun, 2.5t building and 1t body
+  (define (defense tx ty)
+    (and fp
+         (for/first ([e (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                       tx ty clearance))]
+                     #:when (and (memq (fp-entry-sym e) STATIC-DEF-FORTRESS-BLDG-SYMS)
+                                 (fl>= (uh-progress (fp-entry-unit e)) 0.999)))
+           e)))
+  (define danger (defense x y))
+  (cond
+    [(not danger) (cons x y)]
+    [else
+     (define bx (fp-entry-x danger))
+     (define by (fp-entry-y danger))
+     (define d (dist2d bx by back-x back-y))
+     (and (fl> d 0.0)
+          (let* ([k (fl/ (fl+ clearance OFFSCREEN-MINIMAP-GRID-TILES) d)]
+                 [px (quantize-minimap (fl+ bx (fl* k (fl- back-x bx))))]
+                 [py (quantize-minimap (fl+ by (fl* k (fl- back-y by))))])
+            (and (not (defense px py)) (cons px py))))]))
 
 (define (compute-high-templar-rear-leash-pt u pool enemy-entries scx scy fux fuy ex ey)
   (define-values (ux uy) (uh-xy u scx scy))
@@ -4619,7 +4644,10 @@
      (define next-is-atk? (raid-attack? next-item))
      (define qwx (quantize-minimap (if next-is-atk? (raid-attack-x next-item) (car next-item))))
      (define qwy (quantize-minimap (if next-is-atk? (raid-attack-y next-item) (cdr next-item))))
-     (define waypoint-tags (if next-is-atk? tags (mobile-point-tags fp tags)))
+     (define waypoint-tags
+       (if next-is-atk?
+           (filter (lambda (t) (not (unarmed-caster? (fp-ally-unit-by-tag fp t)))) tags)
+           (mobile-point-tags fp tags)))
      (cond
        [(null? waypoint-tags) '()]
        [else
@@ -4861,17 +4889,17 @@
        (and (pair? tags)
             (for/and ([t (in-list tags)])
               (define u (and fp (fp-ally-unit-by-tag fp t)))
-              (and u (memq (uh-sym u)
-                           '(medivac warp-prism warp-prism-phasing overlord-transport
-                             high-templar viper infestor raven
-                             observer observer-siege-mode overseer overseer-siege-mode))))))
+              (and u (or (unarmed-caster? u)
+                         (memq (uh-sym u)
+                               '(medivac warp-prism warp-prism-phasing overlord-transport
+                                 high-templar observer observer-siege-mode overseer overseer-siege-mode)))))))
      ;; Clean role separation: only downgrade 'reinforce-staging to passive MOVE if ALL units are fragile casters!
      (define reinforce-holds-sub75-ht?
        (and (eq? sid 'reinforce-staging)
             (pair? tags)
             (for/and ([t (in-list tags)])
               (define u (and fp (fp-ally-unit-by-tag fp t)))
-              (and u (or (unarmed-zerg-caster? u)
+              (and u (or (unarmed-caster? u)
                          (and (eq? (uh-sym u) 'high-templar)
                               (fl< (to-fl (hash-ref u 'energy 0.0) 0.0) 75.0))))))) ; physics: only pure-caster sub-wave forces MOVE
      (define burrowed-mine-melee-off?
@@ -5002,7 +5030,7 @@
               'batch-move))
         (define (offscreen-suppress-caster-attack? u)
           (and (hash? u)
-               (or (unarmed-zerg-caster? u)
+               (or (unarmed-caster? u)
                    (eq? (uh-sym u) 'high-templar))))
         (define caster-off-tags
           (if (eq? raw-kind 'batch-attack-pos)
@@ -5054,9 +5082,16 @@
             [(eq? kind 'batch-attack-pos) 'attack]
             [urgent-retreat-off? 'urgent-retreat] ; physics: signals 16f urgent minimap retreat bypass (maps to SC2 16 MOVE)
             [else 'move]))
+        (define (escort x y)
+          (caster-escort-point fp x y (squad-view-centroid-x sv) (squad-view-centroid-y sv)))
+        (define click
+          (if (and (eq? kind 'batch-move) (not urgent-retreat-off?) (not cohort-retreat-off?)
+                   (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
+              (escort qx qy)
+              (cons qx qy)))
         (define batch
-          (and (pair? eff-tags)
-               (tactical-command-batch sid 'control-group #f kind ab-sym eff-tags 0 qx qy #f)))
+          (and click (pair? eff-tags)
+               (tactical-command-batch sid 'control-group #f kind ab-sym eff-tags 0 (car click) (cdr click) #f)))
         (cond
           [(or (not batch)
                (straggler-batch-suppressed? fp sid kind eff-tags total-combat-cnt
@@ -5109,8 +5144,10 @@
                          [dh (flmax 1.0 (flsqrt (fl+ (fl* dxh dxh) (fl* dyh dyh))))]
                          [cqx (quantize-minimap (fl+ qx (fl* 3.0 (fl/ dxh dh))))] ; physics: 3.0t rear escort pocket
                          [cqy (quantize-minimap (fl+ qy (fl* 3.0 (fl/ dyh dh))))]
-                         [cb (tactical-command-batch sid 'control-group #f 'batch-move 'move caster-off-tags 0 cqx cqy #f)])
-                    (and (not (batch-redundant-in-ledger? oledger fp cb frame)) cb))))
+                         [pt (escort cqx cqy)]
+                         [cb (and pt (tactical-command-batch sid 'control-group #f 'batch-move 'move
+                                                            caster-off-tags 0 (car pt) (cdr pt) #f))])
+                    (and cb (not (batch-redundant-in-ledger? oledger fp cb frame)) cb))))
            (if escort-b (list batch escort-b) (list batch))])])]))
 
 (define (cliff-reaper-th-hubs fp scx scy)
@@ -6357,12 +6394,20 @@
              raw-kind))
        (define ab-sym (if (eq? kind 'batch-attack-pos) 'attack (if (eq? raw-kind 'batch-attack-pos) 'move raw-ab-sym)))
        (define tags (if (eq? kind 'batch-attack-pos) non-unarmed-tags (mobile-point-tags fp base-tags)))
-       (define-values (eff-tx eff-ty)
+       (define-values (move-x move-y)
          (if (memq ab-sym '(move urgent-retreat))
              (clamp-colossus-artillery-safe-move-xy fp tags tx ty scx scy)
              (values tx ty)))
+       ;; A small group can fall back from Attack to Move. Keep that
+       ;; conversion from walking the casters right into the target.
+       (define escort?
+         (and (eq? raw-kind0 'batch-attack-pos) (eq? kind 'batch-move)
+              (for/or ([t (in-list tags)]) (unarmed-caster? (fp-ally-unit-by-tag fp t)))))
+       (define click (and escort? (caster-escort-point fp move-x move-y scx scy)))
+       (define eff-tx (if click (car click) move-x))
+       (define eff-ty (if click (cdr click) move-y))
        (cond
-         [(or (<= rem 0) (null? tags)) (void)]
+         [(or (<= rem 0) (null? tags) (and escort? (not click))) (void)]
          [(and (eq? kind 'batch-attack-pos)
                (eq? sid 'harass-prong-a)
                (raid-destination? sq eff-tx eff-ty)
@@ -6401,7 +6446,8 @@
                 tags))
           (define b (tactical-command-batch sid 'control-group #f kind ab-sym
                                             (if (pair? cg-tags) cg-tags tags) 0 qx qy #f))
-          (unless (batch-redundant-in-ledger? oledger fp b frame)
+          (when (and (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
+                     (not (batch-redundant-in-ledger? oledger fp b frame)))
             (set-squad-record-last-offscreen-frame! sq frame)
             (set-squad-record-last-offscreen-x! sq qx)
             (set-squad-record-last-offscreen-y! sq qy)
@@ -8016,11 +8062,13 @@
            [(and (unit-fragile-caster-leash? u)
                  (not (high-templar-psi-blast-desperation? u pool enemy-entries ally-upgrades)))
             (cond
-              [(memq sym '(high-templar viper infestor infestor-burrowed))
-               (define unarmed-z? (unarmed-zerg-caster? u))
+              [(or (eq? sym 'high-templar) (unarmed-caster? u))
+               (define unarmed? (unarmed-caster? u))
                (define ht-en (to-fl (hash-ref u 'energy 0.0) 0.0))
                (define ht-sub75-or-cool? (or (fl< ht-en 75.0) (fl> cd 0.0))) ; physics: <75.0e lacks Storm/Abduct/Fungal or cooling
-               (define ht-attack-ord? (not (not (memv 23 (unit-order-ability-ids-micro u))))) ; physics: SC2 23 ATTACK
+               (define ht-attack-ord?
+                 (for/or ([a (in-list (unit-order-ability-ids-micro u))])
+                   (memv a '(19 23 3674)))) ; physics: observed ScanMove and Attack orders
                (define-values (ht-lx ht-ly)
                  (compute-high-templar-rear-leash-pt u pool enemy-entries scx scy fux fuy ex ey))
                (define ahead-of-rear-pocket?
@@ -8029,16 +8077,15 @@
                  (or (for/or ([ee (in-list enemy-entries)] #:when (entry-is-armed-or-tactical-threat? ee))
                        (fl< (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
                             (if ht-sub75-or-cool? 10.5 6.6))) ; physics: >=10.5t <75e leash; >=6.6t cast-ready floor (>6.0t bio, <=9.0t Storm)
-                     (and (or ht-sub75-or-cool? (and unarmed-z? (not (caster-ready-spell-window-hold? u ux uy enemy-entries))))
+                     (and (or ht-sub75-or-cool? (and unarmed? (not (caster-ready-spell-window-hold? u ux uy enemy-entries))))
                           ahead-of-rear-pocket?)))
-               (when (or (and (or unarmed-z? (eq? sym 'high-templar))
-                              (null? enemy-entries)
+               (when (or (and (null? enemy-entries)
                               (or ht-attack-ord?
                                   (not (unit-busy-in-fp? fp (uh-tag u)))
                                   (fl> (dist2d ux uy ht-lx ht-ly) 2.5))) ; physics: 2.5t transit escort follow threshold
                          (and (pair? enemy-entries)
                               (or (and ht-attack-ord?
-                                       (not (and unarmed-z? (caster-ready-spell-window-hold? u ux uy enemy-entries))))
+                                       (not (and unarmed? (caster-ready-spell-window-hold? u ux uy enemy-entries))))
                                   ht-exposed?
                                   (and (not (caster-ready-spell-window-hold? u ux uy enemy-entries))
                                        (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
@@ -11839,7 +11886,7 @@
                            (not (hash-has-key? global-acted-tags t))
                            (not (mobile-move-excluded-unit? u))
                            (not (immobile-rooted-siege-unit? u))
-                           (not (unarmed-zerg-caster? u))
+                           (not (unarmed-caster? u))
                            (not (eq? (uh-sym u) 'high-templar))))
                     (squad-view-unit-tags sv)))
           (when (pair? sweep-tags)

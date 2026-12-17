@@ -18,6 +18,9 @@
          racket/math
          "../lib/perception/frame-perception.rkt"
          "../lib/fairplay/fairplay-types.rkt"
+         (only-in "../lib/fairplay/selection-batcher.rkt"
+                  make-selection-batcher selection-batcher-sync-onscreen-groups!
+                  selection-batcher-control-groups-hash)
          "../lib/fairplay/camera-scheduler.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/tactics/tactics-types.rkt"
@@ -753,6 +756,52 @@
      (check-not-false focus-b "Committed >=14 Vikings+BCs emit batch-attack-unit focus-firing Tempest")
      (check-equal? (length (tactical-command-batch-unit-tags focus-b)) 14
                    "All 12 Vikings + 2 BCs focus-fire Tempest together in one unified 14-unit cohort"))
+
+   (test-case "An army attack leaves the Disruptors behind the firing line"
+     (define units
+       (append (for/list ([i (in-range 6)])
+                 (mk-unit (+ 7100 i) 'immortal 84.0 (+ 78.5 (* i 0.5))))
+               (for/list ([i (in-range 5)])
+                 (mk-unit (+ 7200 i) 'disruptor 86.0 (+ 79.0 (* i 0.5)) #:order-ab 19))))
+     (define fp
+       (build-frame-perception 8000 units (list (mk-bldg 7000 'nexus 32.0 80.0))
+                               null (list (mk-bldg 7300 'planetary-fortress 90.0 80.0))
+                               #:race 'Protoss))
+     (define sb (make-selection-batcher))
+     (selection-batcher-sync-onscreen-groups! sb fp 84.0 80.0 #t)
+     (define groups (selection-batcher-control-groups-hash sb))
+     (check-equal? (sort (hash-ref groups 6) <) (range 7200 7205))
+     (check-equal? (sort (hash-ref groups 1) <) (range 7100 7106))
+     (for ([on? '(#t #f)])
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-anchor-x! sq 84.0)
+       (set-squad-record-anchor-y! sq 80.0)
+       (set-squad-record-objective-x! sq 90.0)
+       (set-squad-record-objective-y! sq 80.0)
+       (define ids (map (lambda (u) (hash-ref u 'id)) units))
+       (for ([t (in-list ids)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sv (squad-view 'main-army 'commit ids #f 85.0 80.0 20.0 #f))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 8000 #:cam-x (if on? 84.0 32.0) #:cam-y 80.0 #:camera-fixated? #t
+          #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+       (define bs (step-squad-micro! reg (make-squad-ability-state) fp (list sv) budget (make-order-ledger)))
+       (define attacks (filter (lambda (b) (memq (tactical-command-batch-kind b)
+                                                 '(batch-attack-unit batch-attack-pos))) bs))
+       (check-not-false (member 7100 (append-map tactical-command-batch-unit-tags attacks)) (format "~a" bs))
+       (check-not-false (member 7200 (append-map tactical-command-batch-unit-tags bs)) (format "~a" bs))
+       (for ([b (in-list bs)] #:when (ormap (lambda (t) (>= t 7200)) (tactical-command-batch-unit-tags b)))
+         (check-eq? (tactical-command-batch-kind b) 'batch-move)
+         (check-true (< (tactical-command-batch-target-x b) 81.0) (format "~a" bs)))))
+
+   (test-case "Do not move an escort from one defensive gun into another"
+     (define fp (build-frame-perception 8000 null null null
+                                        (list (mk-bldg 8100 'planetary-fortress 90.0 80.0)
+                                              (mk-bldg 8101 'bunker 75.0 80.0))))
+     (check-false (caster-escort-point fp 87.0 81.0 82.0 80.0))
+     (check-equal? (caster-escort-point fp 60.0 81.0 82.0 80.0) (cons 60.0 81.0)))
 
    (test-case "W42-5b: HighTemplar excluded from 6.0t forward Attack vs armed ranged/splash enemies and <75e held on >=10.5t rear caster leash behind frontline buffers"
      (define buffers-8

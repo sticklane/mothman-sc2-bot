@@ -27,11 +27,13 @@
          (prefix-in placement: "sc2-placement.rkt")
          "sc2-logging.rkt"
          "perception/frame-perception.rkt"
+         "perception/caster-roles.rkt"
          "perception/impact-memory.rkt"
          "sc2-placement.rkt"
          "sc2-combat-eval.rkt"
          "tactics/order-ledger.rkt"
          (only-in "tactics/squad-micro.rkt"
+                  caster-escort-point
                   current-tactical-neutral-units
                   current-tactical-expansion-centers)
          (only-in "tactics/squad-registry.rkt"
@@ -15432,8 +15434,7 @@
                                         (not (v2-unit-hallucination? u))))
        (define rsym (unit-type-sym u))
        (define csym (fast-canonical-unit-sym rsym))
-       (if (or (memq csym '(viper infestor infestor-burrowed swarm-host swarm-host-burrowed high-templar ghost raven))
-               (memq rsym '(viper infestor infestor-burrowed swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp high-templar ghost raven)))
+       (if (or (caster-control-group-type? csym) (caster-control-group-type? rsym))
            (cons (hash-ref u 'id 0) acc) ; physics: 0 null tag
            acc))))
   (define primary-fragile-caster-set (list->seteqv primary-fragile-caster-tags))
@@ -15559,9 +15560,9 @@
                                     [abk (atan (- base-y ty0) (- base-x tx0))]
                                     [etx (if (> (fast-dist2d tx0 ty0 base-x base-y) 5.0) (+ tx0 (* 3.5 (cos abk))) tx0)] ; physics: 3.5t rear caster escort
                                     [ety (if (> (fast-dist2d tx0 ty0 base-x base-y) 5.0) (+ ty0 (* 3.5 (sin abk))) ty0)] ; physics: 3.5t rear caster escort
-                                    [ok-pt? (placement:placement-in-playable-bounds? etx ety)]
-                                    [ftx (if ok-pt? etx tx0)]
-                                    [fty (if ok-pt? ety ty0)]
+                                    [escort (caster-escort-point step-fp etx ety base-x base-y)]
+                                    [ftx (if escort (car escort) etx)]
+                                    [fty (if escort (cdr escort) ety)]
                                     ;; FP-8b: Suppress redundant short-step (<=14t) 1-caster escort nudges when >=8 combat army exists
                                     [skip-1u-nudge?
                                      (and (= (length esc-c) 1)
@@ -15573,7 +15574,8 @@
                                                                   (exact->inexact (hash-ref cu 'y fty))
                                                                   ftx fty)
                                                      14.0))))]) ; physics: <=14.0t skip 1-unit caster nudge; follow once army moves >14.0t ahead
-                               (if skip-1u-nudge?
+                               (if (or (not escort) (not (placement:placement-in-playable-bounds? ftx fty))
+                                       skip-1u-nudge?)
                                    acc1
                                    (cons (fp2:make-intent-cmd
                                           #:source (fp2:intent-cmd-source ic)
@@ -15624,8 +15626,8 @@
       (when (and (hash? du)
                  (not bound-in-slot?)
                  (> (exact->inexact (safe-finite-real (hash-ref du 'hp 1.0) 1.0)) 0.0) ; physics: >0 HP alive support unit
-                 (or (memq (fast-canonical-unit-sym (unit-type-sym du)) '(observer overseer raven ghost viper infestor infestor-burrowed high-templar))
-                     (memq (unit-type-sym du) '(viper infestor infestor-burrowed high-templar ghost raven))))
+                 (or (set-member? primary-fragile-caster-set dt)
+                     (memq (fast-canonical-unit-sym (unit-type-sym du)) '(observer overseer))))
         (set-add! live-unb-det dt)
         (hash-ref! det-unb-ht dt (lambda () frame))))
     (for ([old-dt (in-list (hash-keys det-unb-ht))])
