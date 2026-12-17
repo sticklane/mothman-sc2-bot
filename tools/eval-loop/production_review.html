@@ -41,6 +41,7 @@ if(data.games){
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
+ '<label><input type="checkbox" id="morphs"> Brood Lord morphs against capital ships</label>'+
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
  '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
@@ -121,6 +122,7 @@ if(data.games){
    &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))
    &&(!document.querySelector('#obstacles').checked||g.obstacle_attacks>0)
    &&(!document.querySelector('#redirects').checked||g.shared_redirects>0)
+   &&(!document.querySelector('#morphs').checked||g.contested_morphs>0)
    &&(!document.querySelector('#air').checked||g.air_focus>0)
    &&(!document.querySelector('#mining').checked||g.low_income>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
@@ -134,8 +136,8 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost / killed','Top worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Workers lost / killed','Top worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.losses+' / '+g.raids,counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -172,6 +174,8 @@ if(data.games){
  '<p>Town halls include depleted and lifted bases. Completions show when additional halls finished during the interval.</p>'+
  table(['Start','End','Samples','Workers at start / end','Mean income per worker / min','Town halls ready / building at start','Completions','Workers lost','Bases lost'],data.low_income.map(r=>[
   '<a href="#t'+Math.floor(r.start/30)*30+'">'+time(r.start)+'</a>',time(r.end),r.samples,r.workers.join(' / '),r.rate,r.ready+' / '+r.pending,r.completed.map(time).join(', ')||'None',r.lost,r.bases]))+'</details>':'')+
+ (data.brood_morphs?.length?'<details id="morphs"><summary>Brood Lord morphs · '+g.contested_morphs+' with enemy capital ships alive</summary><p>Each row shows all morph starts on one game loop and the surviving Corruptors after that loop. Enemy counts include Carriers, Tempests and Battlecruisers anywhere on the map. The tracker cannot establish what the bot saw.</p>'+
+ table(['Time','Game loop','Morphs','Corruptors left','Enemy capital ships','Morphing unit tags'],data.brood_morphs.map(m=>[time(m.tick/22.4),m.tick,m.tags.length,m.remaining,counts(m.enemy),m.tags.join(', ')]))+'</details>':'')+
  (g.air_focus?'<details id="air"><summary>Air-only attackers targeting ground units · '+g.air_focus+'</summary><p>Each row is one direct Attack with a complete selection on that loop. Includes Corruptors, Phoenixes and fighter-mode Vikings against known ground forms. Excludes Colossi. Temporary lifts and command execution cannot be confirmed.</p>'+
  table(['Time','Game loop','Target','Target tag','Units selected','Air-only unit tags'],data.air_focus.map(a=>[time(a.tick/22.4),a.tick,esc(a.target),a.tag,a.selected,Object.entries(a.shooters).map(([name,tags])=>esc(name)+' '+tags.join(', ')).join('<br>')]))+'</details>':'')+
  (g.obstacle_attacks?'<details id="obstacles"><summary>Baneling orders against neutral obstacles · '+g.obstacle_attacks+'</summary><p>Each row counts one Attack. The same Baneling may appear more than once. Check the timeline for deaths.</p>'+

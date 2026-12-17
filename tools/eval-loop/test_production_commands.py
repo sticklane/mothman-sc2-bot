@@ -38,6 +38,35 @@ def move(tick, uid=1):
 
 
 class ProductionCommandTests(unittest.TestCase):
+    def test_brood_morphs_count_live_units_after_simultaneous_changes(self):
+        facts = Tracker(2)
+        facts.history.update(
+            {
+                1: [(0, 2, "Corruptor"), (12, 2, "BroodLordCocoon")],
+                2: [(0, 2, "Corruptor"), (12, 2, "BroodLordCocoon")],
+                3: [(0, 2, "Corruptor"), (13, 2, "BroodLordCocoon")],
+                4: [(0, 2, "Egg"), (14, 2, "Corruptor")],
+                5: [(0, 1, "Tempest"), (12, None, None)],
+                6: [(1, 1, "Carrier"), (13, 2, "Carrier")],
+                7: [(0, 1, "Corruptor"), (12, 1, "BroodLordCocoon")],
+                8: [(0, 1, "Battlecruiser"), (13, None, None)],
+                9: [(0, 1, "Carrier")],
+            }
+        )
+        facts.illusions.add(9)
+        self.assertEqual(
+            collect([], 0, facts).brood_morphs,
+            [
+                {
+                    "tick": 12,
+                    "tags": [1, 2],
+                    "remaining": 1,
+                    "enemy": {"Carrier": 1, "Battlecruiser": 1},
+                },
+                {"tick": 13, "tags": [3], "remaining": 0, "enemy": {}},
+            ],
+        )
+
     def test_worker_reconciliation_preserves_simultaneous_deaths(self):
         facts = Tracker(2, deaths=[(91, 1), (91, 2)])
         verify_worker_deaths(facts, [91, 91])

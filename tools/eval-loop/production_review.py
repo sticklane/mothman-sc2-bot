@@ -578,6 +578,7 @@ def review_match(job):
                     obstacle_attacks=evidence.obstacle_attacks,
                     bunker_retries=evidence.bunker_retries,
                     air_focus=evidence.air_focus,
+                    brood_morphs=evidence.brood_morphs,
                 )
                 data["summary"].update(
                     shared_redirects=sum(
@@ -589,6 +590,9 @@ def review_match(job):
                         len(site["attempts"]) for site in evidence.bunker_retries
                     ),
                     air_focus=len(evidence.air_focus),
+                    contested_morphs=sum(
+                        len(m["tags"]) for m in evidence.brood_morphs if m["enemy"]
+                    ),
                 )
             payload = encode(data)
             save(folder / (key + ".json"), payload)
