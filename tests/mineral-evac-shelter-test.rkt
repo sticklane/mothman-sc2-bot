@@ -1,0 +1,114 @@
+#lang racket/base
+(require racket/list rackunit
+         (only-in "../lib/sc2-protobuf-ws.rkt" sc2-image-grid compute-ground-bfs-distances)
+         "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt")
+
+(define (unit id type x y hp)
+  (hash 'id id 'tag id 'type type 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
+
+;; Hostiles cover the crossing and the workers have only a narrow walkable
+;; shelf on their side. Advance observations after a real MOVE is admitted.
+(define (escape x y first-foes next-foes walkable? #:order [order 'idle] #:offset [offset 2.5]
+                #:terrain [terrain #f] #:targets [targets #f])
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define (nexus id dx dy) (unit id 'nexus (+ x dx) (+ y dy) 1000))
+  (define bases
+    (cons (nexus 200 offset 2.5)
+          (if targets
+              (for/list ([p targets] [id (in-naturals 201)])
+                (unit id 'nexus (car p) (cdr p) 1000))
+              (list (nexus 201 -0.5 38.5)))))
+  (define obs
+    (hash 'race 'Protoss 'enemy-race 'Terran 'base-x (+ x offset) 'base-y (+ y 2.5)
+          'natural-x (- x 0.5) 'natural-y (+ y 38.5) 'enemy-x 130.0 'enemy-y 150.0
+          'map-width 160 'map-height 176 'minerals 4 'gas 2 'supply-used 32 'supply-cap 64
+          'our-ground-bfs terrain 'map-grids (hash 'pathing-ref walkable? 'our-ground-bfs terrain) 'ally-buildings bases))
+  (define (step f workers enemies)
+    (define out (step-live-bot-runtime!
+                 rt (hash-set* obs 'frame f 'ally-units workers 'enemy-units enemies)
+                 #:skip-sexp-roundtrip? #t))
+    (for/list ([cmd (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result))]
+               #:when (and (= 16 (fairplay-unit-cmd-ability-id cmd))
+                           (ormap (lambda (id) (<= 100 id 115)) (fairplay-unit-cmd-unit-tags cmd))))
+      (list (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)
+            (length (fairplay-unit-cmd-unit-tags cmd)))))
+  (define workers
+    (for/list ([i (in-range 16)])
+      (hash-set (unit (+ 100 i) 'probe x (+ y (* 0.1 (- i 7.5))) 40) 'order-ability-id 298)))
+  (step 13448 workers '())
+  (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x x #:initial-cam-y y)
+  (define initial (append* (for/list ([f (in-range 13452 13472 4)]) (step f workers first-foes))))
+  (define moved
+    (for/list ([u workers])
+      (hash-set* u 'x 35.7 'y (+ 39.5 (- (hash-ref u 'y) y))
+                 'order-ability-id (if (eq? order 'idle) 0 16)
+                 'order-target-x (if (eq? order 'interrupted) 55.0 35.7) 'order-target-y 39.5)))
+  (define later
+    (append* (for/list ([f (in-range 13472 (if next-foes 13548 13472) 4)]) (step f moved next-foes))))
+  (list initial later))
+
+(define (pack x y)
+  (for/list ([i (in-range 10)])
+    (unit (+ 300 i) 'marauder (+ x (* 0.2 (- i 4.5))) y 125)))
+(define (pocket? x y)
+  (or (and (<= 35 x 36) (= y 39))
+      (and (<= 40 x 43) (<= 35 y 38))))
+
+(define (wall x y) (cons (unit 399 'marauder 39.0 58.0 125) (pack x y)))
+(define (shelf? x y)
+  (and (<= 113 x 119) (<= 44 y 47) (or (< x 119) (= y 45))))
+(define crossing
+  (list (unit 301 'marauder 105.1 51.7 125) (unit 302 'marauder 106.5 53.6 125)
+        (unit 303 'marauder 105.5 52.8 125) (unit 304 'marauder 105.5 55.1 125)
+        (unit 305 'marauder 115.0 64.5 125)))
+(test-case "Keep confirmed local shelter while all routes to the second base remain unsafe"
+  ;; Replay 5208046. A clump moved back and forth between two corners.
+  (define (run mode foes)
+    (define result (escape 40.0 44.0 (wall 45.0 51.1) foes pocket? #:order mode))
+    (check-equal? (length (car result)) 1)
+    (check-true (< (caar (car result)) 37.0))
+    (cadr result))
+  (define shifted (wall 45.0 51.5))
+  (for ([mode '(idle moving)])
+    (check-equal? (run mode shifted) '())
+    (define threatened (run mode (cons (unit 398 'marine 31.0 39.0 45) shifted)))
+    (check-true (pair? threatened))
+    (for ([move threatened]) (check-true (> (car move) 40.0))))
+  (check-true (pair? (run 'interrupted shifted))))
+
+(test-case "A local escape can interrupt a short mining shuttle"
+  ;; Replay 5208742. A synthetic blocker represents the exposed crossing.
+  (define moves (car (escape 115.7 45.7 crossing #f shelf? #:offset -2.2)))
+  (check-true (pair? moves))
+  (define move (car moves))
+  (check-true (> (car move) 115.7))
+  (check-true (shelf? (floor (car move)) (floor (cadr move))))
+  (check-equal? (caddr move) 16))
+
+(test-case "Look for local cover between the rays from the hostile formation"
+  (define (narrow? x y)
+    (or (and (<= 115 x 119) (= y 45) (not (= x 116)))
+        (and (<= 115 x 117) (= y 46))))
+  (define result (escape 115.7 45.7 crossing #f narrow? #:offset -2.2))
+  (check-equal? (car result) '((119.5 45.5 16))))
+
+(test-case "Two town halls below a cliff share one exposed crossing"
+  ;; Simplified geometry from 5208742. Neither straight line to the south
+  ;; crosses the Marauders. Both ground routes start by moving northwest.
+  (define cells (make-bytes (* 160 176) 1))
+  (for* ([x (in-range 101 160)] [y (in-range 42 48)])
+    (unless (shelf? x y) (bytes-set! cells (+ x (* y 160)) 0)))
+  (define terrain (compute-ground-bfs-distances (sc2-image-grid 8 160 176 cells #f #f) 123.5 24.5))
+  (define (run home)
+    (car (escape 115.7 45.7 (take crossing 4) #f shelf? #:offset -2.2
+                 #:terrain home #:targets '((96.5 . 25.5) (123.5 . 24.5)))))
+  (define direct (run #f))
+  (define routed (run terrain))
+  (check-not-equal? direct '())
+  (check-not-equal? routed '())
+  (for ([move direct]) (check-true (< (cadr move) 30.0)))
+  (for ([move routed])
+    (check-true (shelf? (floor (car move)) (floor (cadr move))) (format "~a" move))
+    (check-equal? (caddr move) 16)))

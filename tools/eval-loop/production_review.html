@@ -50,6 +50,7 @@ if(data.games){
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
  '<label><input type="checkbox" id="friendly"> Friendly fire casualties</label>'+
  '<label><input type="checkbox" id="friendly_workers"> Workers killed by friendly fire</label>'+
+ '<label><input type="checkbox" id="earlier"> Worker deaths after a group Move with at least one minute left</label>'+
  '<label><input type="checkbox" id="recovery"> No Gather within 30s of a group Move</label>'+
  '<label><input type="checkbox" id="mining"> Sustained low income per worker</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
@@ -145,6 +146,7 @@ if(data.games){
    &&(!document.querySelector('#uploaded').checked||(g.version!=='v1'&&Date.parse(g.time)>=Date.parse(c.bots[g.name]?.uploaded_at)))
    &&(!document.querySelector('#reversals').checked||g.reversals>0)
    &&(!document.querySelector('#opposed').checked||g.opposed>0)
+   &&(!document.querySelector('#earlier').checked||g.move_losses_minute_left>0)
    &&(!document.querySelector('#trains').checked||g.grouped_trains>0)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
@@ -162,15 +164,15 @@ if(data.games){
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
   compareSituations(rows)
   defenseTrends(rows)
-  document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
+  document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Workers lost after group Moves '+rows.reduce((a,g)=>a+(g.move_losses||0),0)+' including '+rows.reduce((a,g)=>a+(g.move_losses_minute_left||0),0)+' with a minute left · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
   const link=(g,n,anchor)=>n?'<a href="'+esc(g.key)+'.html#'+anchor+'">'+n+'</a>':n??'?'
   function bases(g){
    const [ours,theirs]=g.uncredited_halls
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods','Obstacle orders','Bunker SCVs lost','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>vs '+esc(g.enemy)+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -189,6 +191,25 @@ if(data.games){
   const first=m.first_resource??orders[0]
   return [time(m.tick/22.4),m.target.map(x=>x.toFixed(1)).join(', '),m.workers,orders.length+m.waiting.length,
    coverage(m.camera),coverage(m.camera_after_10s),first==null?'None':delay(first),orders.map(delay).join(', '),m.waiting.join(', ')]
+ }
+ function workerLosses(b){
+  const losses=b.move_losses
+  const compared=losses.filter(r=>r.change)
+  const changes={}
+  for(const r of compared)changes[r.change]=(changes[r.change]||0)+1
+  const distances=losses.map(r=>r.distance).filter(Number.isFinite)
+  const range=distances.length?Math.min(...distances)+' to '+Math.max(...distances)+' tiles':'Unknown'
+  const point=p=>p?p.map(x=>Number(x.toFixed(2))).join(', '):'?'
+  const delay=(r,t)=>((t-r.move)/22.4).toFixed(1)+'s'
+  const note=r=>r.change?esc(r.change):r.next_order!=null?'Another order at '+r.next_order:
+   !r.at?'Death location missing':r.sample?'Under 1s apart':'No sample'
+  return '<details><summary>'+time(b.tick/22.4)+' · '+losses.length+' of '+b.workers+' deaths followed a group Move · <b>'+time(b.remaining)+' left</b>'+
+   '<br>Distance to target at death · '+range+' ('+distances.length+' measured) · Comparable positions '+compared.length+' of '+losses.length+
+   (compared.length?' · '+counts(changes):'')+'</summary>'+
+   '<p><a href="#t'+Math.floor(b.tick/672)*30+'">See the encounter</a> · <a href="#orders">Check other orders</a></p>'+
+   table(['Worker tag','Move loop','Group target','First sample after Move','Death after Move','Tiles to target at sample / death','Distance change'],
+    losses.map(r=>[r.tag,r.move,point(r.target),r.sample?point(r.sample.at)+' at '+delay(r,r.sample.tick):'',
+     point(r.at)+' at '+delay(r,r.death),(r.sample?.distance??'?')+' / '+(r.distance??'?'),note(r)]))+'</details>'
  }
  function encounter(c){
   const events=[c.context,c.outcome].flatMap(part=>
@@ -219,6 +240,10 @@ if(data.games){
  '<p>Worker deaths count the owner’s casualties within 18 tiles of the loss during the 30 seconds before it and the 30 seconds starting on that loop. Windows can overlap and stop at game end. Open the time to see the preceding interval.</p>'+
  table(['Time','Owner','Town hall','Location','Killer','Worker / army gap','Nearby structures','Workers lost before / after'],data.hall_losses.map(h=>[
   '<a href="#t'+Math.max(0,Math.floor((h.tick-672)/672)*30)+'">'+time(h.tick/22.4)+'</a>',h.ours?'Ours':'Enemy',esc(h.unit)+' · '+esc(h.phase),h.at.join(', '),hallCredit(h.killer),h.gap?h.gap.join(' / '):'?',h.nearby?counts(h.nearby):'?',h.workers.join(' / ')]))+'</details>':'')+
+ (g.move_losses?'<details id="movement"><summary>Worker deaths after group Moves · '+g.move_losses+' total · '+g.move_losses_minute_left+' with at least one minute left</summary>'+
+ '<p>Each burst contains at least five workers killed by the enemy within ten seconds. Each worker below was in a Move with at least five workers in the ten seconds before death. We use their last such Move and measure time remaining from the end of the burst.</p>'+
+ '<p>Distances are straight lines to that target. We compare the first tracker position after the Move with the death location only when they are at least a second apart and no later order with a full selection was recorded. Little change means at most two tiles. Sparse samples cannot establish a route, a stall or the cause of death.</p>'+
+ data.worker_orders.filter(b=>b.move_losses?.length).map(workerLosses).join('')+'</details>':'')+
  (data.worker_moves?.length?'<details id="recovery"><summary>Group Moves · '+g.delayed_workers+' worker observations without Gather within 30s</summary><p>Moves with five or more workers and 30 seconds of follow-up. Count only survivors still owned as workers. Each tag waits for its first recorded Gather or Smart order on minerals or gas. Further Moves during that wait do not restart the clock. A missing order can reflect building, fighting or an incomplete selection. It does not prove idle time.</p>'+
  '<p>Times are seconds from Move. Camera columns show when the destination first appears within the 23 × 15 tile inset in each window. The last recorded center carries forward until the next update. This does not establish worker visibility, selection or mining. Never means the destination stayed outside. Unknown or * means the initial center was missing. First resource is the earliest recorded resource order for any tracked survivor.</p>'+
  table(['Time','Destination','Workers moved','Tracked survivors','In inset (0 to 30s)','In inset (10 to 30s)','First resource (s)','Gather delays (s)','Tags without Gather'],data.worker_moves.map(workerMove))+'</details>':'')+

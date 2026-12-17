@@ -13825,7 +13825,7 @@
     (retreat:onscreen-patches return-options eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
   (define surround-orders
     (retreat:worker-surround-orders wr-surround-res step-fp prepool-pure-wr-no-armed-combat?
-                                    return-patches base-x base-y))
+                                    return-patches base-x base-y #:our-ground-bfs our-ground-bfs))
   (set! macro-intents (append (mld-intents->fp2 surround-orders) macro-intents))
   (set! pending-raid-evac-commits
         (append (mld:mineral-line-defense-result-pending-raid-commits mld-res) pending-raid-evac-commits))
@@ -13930,7 +13930,7 @@
         (retreat:released-worker-orders step-fp (hash-keys rel-def-ht)
                                         rel-onscreen-wids real-ready-th-pts
                                         (force return-options) per-base-macro-id-at
-                                        eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
+                                        eff-cam-x eff-cam-y fp2:in-fairplay-viewport? #:our-ground-bfs our-ground-bfs))
       (cond
         [(pair? orders)
          (when rush-recall?

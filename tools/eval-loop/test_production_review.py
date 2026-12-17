@@ -463,8 +463,22 @@ class ProductionReviewTests(unittest.TestCase):
                 {"orders": [dict(move, tick=30, ability="Smart")]},
             ],
         )
-        self.assertEqual(data["summary"], {"bursts": 4, "shared_moves": 1})
+        self.assertEqual(data["summary"], {
+            "bursts": 4, "shared_moves": 1, "move_losses": 0, "move_losses_minute_left": 0,
+        })
         self.assertEqual(data["worker_orders"][1]["orders"][0]["halls"], 0)
+
+    def test_time_remaining_uses_burst_end_even_after_last_hall_falls(self):
+        data = {"summary": {}}
+        game = {"buildings": [], "end": 1800}
+        bursts = [
+            {"orders": [], "end": 456, "move_losses": [{"tag": 1}, {"tag": 2}]},
+            {"orders": [], "end": 457, "move_losses": [{"tag": 3}]},
+        ]
+        attach_orders(data, game, 1, bursts)
+        self.assertEqual([b["remaining"] for b in bursts], [60, 59])
+        self.assertEqual(data["summary"]["move_losses"], 3)
+        self.assertEqual(data["summary"]["move_losses_minute_left"], 2)
 
     def test_header_preserves_final_fractional_second(self):
         game = {"end": 2 * WINDOW + 1, "buildings": [], "upgrades": []}

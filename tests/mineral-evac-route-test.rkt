@@ -85,19 +85,19 @@
 (define stalker (hash 'id 600 'type 'stalker 'x 62.0 'y 40.0 'hp 80))
 
 ;; A cliff separates the two bases. Its only crossing is north of the direct line.
-(define (terrain gap-y)
+(define (terrain gap-y [origin-x 40.0] [origin-y 40.0])
   (define cells (make-bytes (* 128 128) 1))
   (for ([y (in-range 128)] #:unless (<= (abs (- gap-y y)) 1))
     (bytes-set! cells (+ 62 (* y 128)) 0))
   ;; The destination mineral occupies two cells excluded by the wire grid.
   (for ([x '(94 95)]) (bytes-set! cells (+ x (* 40 128)) 0))
-  (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) 40.0 40.0))
+  (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) origin-x origin-y))
 (define detour (terrain 65))
 (define crossing (hash-set stalker 'y 65.0))
 
 ;; Two outlying workers need different destinations. Inspect every emitted
 ;; order so an initial MOVE to the average of the two bases cannot pass.
-(define (check-returns blocker first second)
+(define (check-returns blocker first second #:lost-base? [lost-base? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads '((40.0 . 40.0) (100.0 . 110.0)))
   (define bases
@@ -122,15 +122,16 @@
       (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0 'expansion-pads pads
             'natural-x 100.0 'natural-y 110.0 'minerals 80 'gas 0 'supply-used 14 'supply-cap 23
-            'mineral-patches patches 'ally-buildings bases
+            'mineral-patches patches 'ally-buildings (if (and lost-base? (>= f 11020)) (list (car bases)) bases)
             'ally-units (append miners (if (< f 11020) '() away))
-            'enemy-units enemies))
+            'enemy-units (if (and lost-base? (>= f 11040)) '() enemies)))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
     (define returning (hash-ref (rt-scout-state rt) 'v2-returning-worker-ht #f))
     (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
            [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
            #:when (memv id '(701 702)))
       (define pt (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))
+      (when (and lost-base? (= id 701)) (check-true (>= f 11040) "Wait for the only crossing to clear"))
       (define expected (list-ref pads (if (= id 701) first second)))
       (check-equal? (fairplay-unit-cmd-ability-id cmd) 16)
       (check-true (near? pt (car expected) (cdr expected)))
@@ -145,6 +146,7 @@
      (check-equal? (sort (gather-targets stalker #:idle? #t #:split? #t #:third? #t) <)
                    (append (make-list 8 502) (make-list 8 503))))
    (test-case "Return orders stay separate unless the workers share a destination"
+     (check-returns stalker 0 0 #:lost-base? #t)
      (check-returns #f 0 1)
      (check-returns stalker 1 1)
      (check-returns (hash-set stalker 'y 110.0) 0 0)
@@ -168,7 +170,10 @@
      (define unfinished (struct-copy sat-base-info spare [ready? #f]))
      (check-equal? (targets (list lethal flying unfinished) #f 11112) '())
      (check-equal? (targets (list lethal spare) #f 11112) (list (list spare 11 12 13)))
-     (check-equal? (targets (list main) detour 11112) (list (list main 11 12 13))))
+     (check-equal? (targets (list main) detour 11112) '())
+     (check-equal? (targets (list main) (terrain 40) 11112) (list (list main 11 12 13)))
+     (define second (struct-copy sat-base-info main [tag 3] [x 36.0]))
+     (check-equal? (targets (list main second) detour 11112) '()))
    (test-case "Same-size grids with different ramp positions keep distinct distance fields"
      (define open (terrain 40))
      (check-equal? (open 90 40) 50.0)
@@ -180,6 +185,26 @@
        (define exposed? (make-worker-route-check fp home))
        (check-equal? (exposed? 35.0 40.0 90.0 40.0) unsafe?)
        (check-equal? (exposed? 90.0 40.0 35.0 40.0) unsafe?)))
+   (test-case "A guarded ramp matters even when both expansions are far from home"
+     ;; The original spawn is north of both bases. Distances from it are
+     ;; nearly equal although the only crossing is far from the straight line.
+     (define remote (terrain 65 54.0 105.0))
+     (define fp (build-frame-perception 11000 '() '() (list crossing) '() #:race 'Zerg))
+     (define exposed? (make-worker-route-check fp remote))
+     (check-true (exposed? 35.0 40.0 90.0 40.0))
+     (check-true (exposed? 90.0 40.0 35.0 40.0))
+     (check-true (exposed? 35.0 40.0 95.0 40.0))
+     (check-equal? (gather-targets crossing #:home remote) '())
+     (check-equal? (gather-targets #f #:home remote) (make-list 16 502))
+     (check-equal? (gather-targets crossing #:third? #t #:home remote) (make-list 16 503))
+     (define attack
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 i)
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (for ([terrain (list remote (terrain 40 54.0 105.0))] [guarded? '(#t #f)])
+       (for ([pt (in-list (escape-orders #f #:home terrain #:third? #t #:pack attack
+                                         #:building (hash-set crossing 'type 'photon-cannon)))])
+         (check-true (if guarded? (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
    (test-case "A mineral transfer waits until the guarded ramp opens"
      (check-equal? (gather-targets crossing #:home detour) '())
      (check-equal? (gather-targets #f #:home detour) (make-list 16 502)))

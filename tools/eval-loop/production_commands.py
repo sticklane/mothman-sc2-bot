@@ -100,6 +100,7 @@ class Tracker:
     bunkers: list = field(default_factory=list)
     indices: dict = field(default_factory=dict)
     enemy_kills: dict = field(default_factory=dict)
+    death_points: dict = field(default_factory=dict)
     deaths: list = field(default_factory=list)
     illusions: set = field(default_factory=set)
     last_tick: int = 0
@@ -140,6 +141,8 @@ def read_tracker(events, side, unit_tag):
                 facts.enemy_kills[tag] = event["_gameloop"]
                 if unit in WORKERS:
                     facts.deaths.append((event["_gameloop"], tag))
+                    if event.get("m_x") is not None and event.get("m_y") is not None:
+                        facts.death_points[tag] = [event["m_x"], event["m_y"]]
         elif kind in (
             "SUnitBornEvent",
             "SUnitInitEvent",
@@ -356,6 +359,19 @@ def camera_window(camera, target, start, end):
     return result
 
 
+def worker_group(facts, tick, selected, code, data):
+    if code != (42, 0) or "TargetPoint" not in data or len(selected) < 5:
+        return None
+    workers = set()
+    for tag in selected - facts.illusions:
+        owner, unit = facts.unit_at(tag, tick)
+        if owner == facts.side and unit in WORKERS:
+            workers.add(tag)
+    if len(workers) >= 5:
+        point = data["TargetPoint"]
+        return workers, [point["x"] / 4096, point["y"] / 4096]
+
+
 class WorkerMoves:
     """Track each surviving worker once per group Move until Gather or timeout."""
 
@@ -364,25 +380,20 @@ class WorkerMoves:
         self.moves = []
         self.waiting = {}
 
-    def observe(self, tick, selected, code, data):
+    def observe(self, tick, selected, code, data, group):
         facts = self.facts
-        if code == (42, 0) and "TargetPoint" in data and len(selected) >= 5:
-            workers = []
-            for tag in sorted(selected):
-                owner, unit = facts.unit_at(tag, tick)
-                if owner == facts.side and unit in WORKERS:
-                    workers.append(tag)
-            if len(workers) < 5 or tick + FOLLOW_UP > facts.last_tick:
+        if group:
+            workers, target = group
+            if tick + FOLLOW_UP > facts.last_tick:
                 return
-            point = data["TargetPoint"]
             row = {
                 "tick": tick,
-                "target": [point["x"] / 4096, point["y"] / 4096],
+                "target": target,
                 "workers": len(workers),
                 "gather": {},
                 "waiting": [],
             }
-            for tag in workers:
+            for tag in sorted(workers):
                 previous = self.waiting.get(tag)
                 if previous and tick <= previous["tick"] + FOLLOW_UP:
                     continue
@@ -493,7 +504,60 @@ class GroupMoves:
                 ))
 
 
-def collect(events, user, facts):
+def attach_move_losses(rows, facts, positions):
+    """Compare each casualty with its last group Move, once per full tag."""
+    if not any("worker_target" in o for row in rows for o in row["orders"]):
+        return
+    samples = defaultdict(list)
+    for tick, side, unit, x, y, index in positions:
+        if side == facts.side and unit in WORKERS:
+            samples[index].append((tick, unit, x, y))
+    deaths = {tag: tick for tick, tag in facts.deaths}
+    for burst in rows:
+        latest = {}
+        for order in burst["orders"]:
+            for tag in order["victim_tags"]:
+                if "worker_target" in order and tag not in facts.illusions:
+                    owner, unit = facts.unit_at(tag, order["tick"])
+                    if owner != facts.side or unit not in WORKERS:
+                        continue
+                    latest[tag] = dict(tag=tag, move=order["tick"], target=order["worker_target"])
+                elif tag in latest:
+                    latest[tag].setdefault("next_order", order["tick"])
+        if not latest:
+            continue
+        losses = []
+        for tag, record in latest.items():
+            death = deaths[tag]
+            at = facts.death_points.get(tag)
+            record.update(death=death, at=at)
+            losses.append(record)
+            if at is None:
+                continue
+            distance = math.dist(record["target"], at)
+            record["distance"] = round(distance, 1)
+            if "next_order" in record:
+                continue
+            # Position events use recyclable indices. Limit comparisons to
+            # the same worker's lifetime, after the Move and before death.
+            points = [
+                (tick, [x, y])
+                for tick, unit, x, y in samples.get(facts.indices.get(tag), ())
+                if record["move"] < tick < death and facts.unit_at(tag, tick) == (facts.side, unit)
+            ]
+            if not points:
+                continue
+            tick, point = min(points)
+            initial = math.dist(record["target"], point)
+            record["sample"] = dict(tick=tick, at=point, distance=round(initial, 1))
+            # Integer tracker coordinates at both ends can obscure small changes.
+            if death - tick >= FPS:
+                delta = distance - initial
+                record["change"] = "Closer" if delta < -2 else "Farther" if delta > 2 else "Little change"
+        burst["move_losses"] = sorted(losses, key=lambda r: (r["death"], r["tag"]))
+
+
+def collect(events, user, facts, positions=()):
     windows = list(bursts(facts.deaths))
     rows = [
         {"tick": tick, "end": end, "workers": len(tags), "orders": []}
@@ -521,7 +585,8 @@ def collect(events, user, facts):
             if train:
                 trains.append(train)
         reversals.observe(tick, selected, code, data)
-        transfers.observe(tick, selected, code, data)
+        group = worker_group(facts, tick, selected, code, data)
+        transfers.observe(tick, selected, code, data, group)
         if code == (45, 0) and "TargetUnit" in data:
             tag = data["TargetUnit"]["m_tag"]
             owner, target = facts.unit_at(tag, tick)
@@ -575,6 +640,7 @@ def collect(events, user, facts):
                 ability, target = describe(event)
                 rows[i]["orders"].append(
                     {
+                        **({"worker_target": group[1]} if group else {}),
                         "tick": tick,
                         "ability": ability,
                         "target": target,
@@ -585,6 +651,7 @@ def collect(events, user, facts):
                 )
     for row in rows:
         row["redirects"] = changed_destinations(row["orders"])
+    attach_move_losses(rows, facts, positions)
     for move in transfers.moves:
         start, target = move["tick"], move["target"]
         end = start + FOLLOW_UP
@@ -673,6 +740,6 @@ def review_orders(path, side, expected_ticks, positions=()):
         game = archive.read_file("replay.game.events")
         if not game:
             raise ReplayCueError("Missing command stream")
-        evidence = collect(protocol.decode_replay_game_events(game), user, facts)
+        evidence = collect(protocol.decode_replay_game_events(game), user, facts, positions)
         attach_directions(evidence.reversals, facts, positions)
         return evidence

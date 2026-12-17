@@ -48,7 +48,9 @@
 ;; camera was at the natural when ten Drones were sent there to mine.
 ;; Resume locally and leave transfers to saturation. Hidden patches
 ;; can guide a camera request but cannot receive an order.
-(define (released-worker-orders fp tags selectable halls patches base-id cam-x cam-y in-view?)
+(define (released-worker-orders fp tags selectable halls patches base-id cam-x cam-y in-view?
+                                #:our-ground-bfs [terrain #f])
+  (define exposed? (make-worker-route-check fp terrain))
   (define (worker tag) (fp-ally-unit-by-tag fp tag))
   (define (dist u x y) (distance (hash-ref u 'x) (hash-ref u 'y) x y))
   (define (closest u)
@@ -72,8 +74,8 @@
     (define selected (filter (lambda (tag) (set-member? ready tag)) group))
     (define (clear? tag mp)
       (define w (worker tag))
-      (not (worker-route-exposed? fp (hash-ref w 'x) (hash-ref w 'y)
-                                  (hash-ref mp 'x) (hash-ref mp 'y))))
+      (not (exposed? (hash-ref w 'x) (hash-ref w 'y)
+                     (hash-ref mp 'x) (hash-ref mp 'y))))
     (define (request-view! tag)
       (define w (worker tag))
       (define wx (hash-ref w 'x))
@@ -112,7 +114,7 @@
 
 ;; The mineral order lets a wounded group move through a worker surround.
 ;; Keep the planned direction and the original MOVE if no clear patch fits.
-(define (escape-patch fp order patches bx by)
+(define (escape-patch fp order patches bx by exposed?)
   (define tags (mld-intent-spec-unit-tags order))
   (define workers (filter-map (lambda (id) (fp-ally-unit-by-tag fp id)) tags))
   (define tx (mld-intent-spec-target-x order))
@@ -139,8 +141,8 @@
   (define (first-clear ranked include-workers?)
     (for/first ([mp (in-list ranked)]
                 #:when (for/and ([w (in-list workers)])
-                         (not (worker-route-exposed?
-                               fp (hash-ref w 'x) (hash-ref w 'y)
+                         (not (exposed?
+                               (hash-ref w 'x) (hash-ref w 'y)
                                (hash-ref mp 'x) (hash-ref mp 'y)
                                #:include-workers? include-workers?))))
       mp))
@@ -148,7 +150,8 @@
        (let ([ranked (sort candidates < #:key score #:cache-keys? #t)])
          (or (first-clear ranked #t) (first-clear ranked #f)))))
 
-(define (worker-surround-orders result fp worker-melee? patches bx by)
+(define (worker-surround-orders result fp worker-melee? patches bx by #:our-ground-bfs [terrain #f])
+  (define exposed? (make-worker-route-check fp terrain))
   (define orders (worker-rush-surround-result-intents result))
   (define injured (worker-rush-surround-result-injured-pull-wset result))
   (if (or (not worker-melee?) (null? orders) (set-empty? injured))
@@ -158,7 +161,7 @@
           (and (= (mld-intent-spec-ability-id order) 16) ; physics: MOVE
                (for/and ([tag (in-list (mld-intent-spec-unit-tags order))])
                  (set-member? injured tag))
-               (escape-patch fp order patches bx by)))
+               (escape-patch fp order patches bx by exposed?)))
         (if mp
             (struct-copy mld-intent-spec order
                          [ability-id 3666] [target-kind 'unit] ; physics: HARVEST_GATHER

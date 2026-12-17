@@ -2224,19 +2224,57 @@
                  [(> (dist2d thx thy base-x base-y) 16.0) (atan (- base-y rcy) (- base-x rcx))]
                  [(> (dist2d thx thy rcx rcy) 0.5) (atan (- thy rcy) (- thx rcx))]
                  [else (atan (- thy mcy) (- thx mcx))]))
-             ;; If every route risks interception, still avoid paths through
-             ;; current attack ranges before resorting to any walkable tile.
+             (define (safe-exit? px py safe?)
+               (and (placement:placement-in-playable-bounds? px py)
+                    (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                    (not (raid-point-has-enemy? px py 12.5)) ; physics: local shelter clearance
+                    (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
+                    (for/and ([p (in-list active-nuke-pts)])
+                      (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+                    (safe? px py)))
+             ;; A shifting enemy centroid can rotate the search past a
+             ;; perfectly safe shelter. Keep the most supported confirmed
+             ;; destination while workers are following it or resting there.
+             (define (held-exit)
+               (define votes (make-hash))
+               (for ([w (in-list miners)])
+                 (define prev (hash-ref raid-evac-worker-ht (hash-ref w 'id) #f))
+                 (when (and prev (= tid (vector-ref prev 0)) (<= 0 (vector-ref prev 1) frame))
+                   (define x (vector-ref prev 2))
+                   (define y (vector-ref prev 3))
+                   (when (or (following-evacuation? w frame prev)
+                             (and (zero? (safe-int (hash-ref w 'order-ability-id 0)))
+                                  (<= (dist2d (hash-ref w 'x) (hash-ref w 'y) x y) 4.0))) ; physics: arrival radius
+                     (hash-update! votes (cons x y) add1 0))))
+               (for/fold ([best #f] [count 0] #:result best) ([(p n) (in-hash votes)])
+                 (if (and (> n count)
+                          (not (hash-has-key? patches-by-hall p))
+                          (safe-exit? (car p) (cdr p) escape-clear?))
+                     (values p n)
+                     (values best count))))
              (define (find-exit safe?)
                (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
                          [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
                  (define px (+ rcx (* r (cos (+ base-ang da)))))
                  (define py (+ rcy (* r (sin (+ base-ang da)))))
-                 (and (placement:placement-in-playable-bounds? px py)
-                      (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                      (not (raid-point-has-enemy? px py 12.5))
-                      (safe? px py)
-                      (cons px py))))
-             (or (find-exit escape-clear?)
+                 (and (safe-exit? px py safe?) (cons px py))))
+             ;; A narrow shelf beside the workers can fall between all the
+             ;; rays from the enemy center. Check one worker step locally
+             ;; before accepting an interception or an unguarded exit.
+             (define (short-exit)
+               (define speed (hash-ref (sc2-unit-combat-stats (canon-unit-sym (car miners))) 'speed))
+               (define step (* speed worker-retry-sec))
+               (define octant (/ pi 4.0)) ; physics: cardinal and diagonal grid directions
+               (define away (round (/ base-ang octant)))
+               (for/or ([offset (in-list '(0 1 -1 2 -2))])
+                 (define heading (* octant (+ away offset)))
+                 (define px (+ 0.5 (floor (+ sx (* step (cos heading))))))
+                 (define py (+ 0.5 (floor (+ sy (* step (sin heading))))))
+                 (and (safe-exit? px py escape-clear?) (cons px py))))
+             (define group? (and (pair? miners) (pair? (cdr miners)) (not step-away-from)))
+             (or (and group? (held-exit))
+                 (find-exit escape-clear?)
+                 (and group? (short-exit))
                  (and pursuit? (find-exit clear?))
                  (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))]
                            [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
@@ -2370,7 +2408,10 @@
                                    10.5)))))
                 (define due-cmd?
                   (and (not clearing?) in-danger-zone?
-                       (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
+                       ;; A nearby idle worker has arrived. A miner with an
+                       ;; active shuttle can still walk back into the raid.
+                       (or (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
+                           (memv w-ab '(166 167 295 296 298 299 1183 1184 3666 3667)))
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
                 ;; Return safe arrivals to normal saturation. Keep the source

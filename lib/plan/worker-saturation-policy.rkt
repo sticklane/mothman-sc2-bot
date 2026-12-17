@@ -498,18 +498,16 @@
         (fl-dist (fl-num sx) (fl-num sy)
                  (fl-num (sat-base-info-x b)) (fl-num (sat-base-info-y b))))
       (define ordered (if (null? (cdr anchors)) anchors (sort anchors < #:key distance)))
-      ;; Prefer a clear approach to a quiet base. If every route crosses
-      ;; fire, keep a way home for stranded scouts and retry on new evidence.
+      ;; After the origin falls a whole mineral line can become stranded
+      ;; at once. Keep each worker pending until a route clears, even when
+      ;; there is just one hall left. Only a sent order starts the retry timer.
       (define-values (quiet threatened)
         (partition (lambda (b) (not (threat-flag? (sat-base-info-enemy-threat-near? b)))) ordered))
       (define (clear? b)
         (not (exposed? sx sy (sat-base-info-x b) (sat-base-info-y b))))
-      (define target
-        (or (and (null? (cdr ordered)) (car ordered))
-            (findf clear? quiet)
-            (findf clear? threatened)
-            (if (pair? quiet) (car quiet) (car ordered))))
-      (hash-update! groups target (lambda (ids) (cons id ids)) '())))
+      (define target (or (findf clear? quiet) (findf clear? threatened)))
+      (when target
+        (hash-update! groups target (lambda (ids) (cons id ids)) '()))))
   (for/list ([b (in-list anchors)] #:when (hash-has-key? groups b))
     (cons b (reverse (hash-ref groups b)))))
 

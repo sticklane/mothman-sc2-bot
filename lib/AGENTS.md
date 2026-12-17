@@ -28,6 +28,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - `build-frame-perception` MUST be called **once per frame** at runtime step entry and passed/consumed across L2, L3, and L4 (`PERCEPTION_WIRED=OK`).
   - **No redundant per-frame raw-list scans:** Do not write new `O(N^2)` radius scans, bespoke spatial grids, or repeated `(count (lambda ...) ally-units)` loops in L2/L3/L4 when Layer 1 exposes (or can cleanly expose) that signal. If a new per-frame signal is needed by multiple consumers, add it once in Layer 1.
+  - Use the same ground distances and corner rules for approaches between any two bases. Cache terrain by map and destination. Recheck weapons on every segment against the current frame. Test a guarded detour away from the starting base and a changed crossing.
   - Attribute reveals by alliance and coverage in Layer 1. Use the live effect radius or spell specification. A hostile scan can expose our units but cannot confirm an enemy base is empty. Test both sides, partial coverage, movement and expiry, including reused squad verdicts.
   - Typed Racket modules MUST consume Layer 1 through `frame-perception-typed.rkt` (`#:opaque`) so typed/untyped boundaries incur zero chaperone overhead.
   - Keep `frame-perception.rkt` a leaf module (only `racket/base`, `racket/flonum`, `racket/fixnum`, `racket/vector`; zero cyclic requires).
@@ -61,6 +62,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Share one relocation decision between depletion and evacuation. A structure can use its own landing reservation. Other claims still block it. Start the landing timeout on the first emitted order and recheck safety until touchdown.
   - Share mineral line vacancies across evacuation, idle recovery and routine transfers within each frame. Reserve space as batches are proposed and persist only confirmed orders. Keep a safe evacuation option when no jobs remain.
   - Rank mineral donors by spare capacity. Check routes per worker before filling the batch. Test both source orders, an unavailable first choice and delivery through camera fixation. Only admitted transfers can start a cooldown.
+  - Recheck the route after worker ownership changes. When a base falls, keep a return pending until a safe route opens, even if only one hall remains. Test emitted orders before and after the route clears.
   - Reserve mineral vacancies only for workers with a safe route. Test split groups under changing observation order and a blocked first choice with an open second line. Verify admission under competing camera bids.
   - Use the same weapon eligibility for mineral pressure, evacuation and safe destinations. Check both the inner mineral line and the outer siege perimeter. Test a harmless flyover, ground fire and a possible drop through issued worker orders.
   - When a confirmed crisis puts research in competition with a defender, check that the defender can actually be trained. Cover both research and its optional prerequisite buildings. Keep research available when the defender lacks a producer or the budget covers both.
@@ -109,6 +111,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - Rank evacuation destinations from current hazards and each worker's confirmed active order. A partial selection must not erase other workers' progress. Test interruptions at both ends of the selection, a fully interrupted group and a new threat on the active route.
   - End evacuation per worker at the safe receiving line even while the origin is threatened. Test arrivals beside outer mineral patches, workers still moving and a second attack. Verify that saturation regains control through an emitted Gather order.
   - Check whether a lone attacker can catch or kill a miner before calling for a full evacuation. Test injured workers, reinforcements, splash and a recent casualty.
+  - When every exit is covered, check nearby shelter. Preserve a confirmed shelter while it stays safe. Test a small change in attacker position, an interrupted order, a short mining shuttle and a direct attack on the shelter.
   - At an admitted evacuation destination, check idle workers behind the hall as well as those near live patches. Keep workers in transit under defense control. Test a withheld move and a different destination.
   - Always gate version-specific SC2 abilities (`4.10` vs. `5.0+`, e.g. Interference Matrix, Microbial Shroud) against live game data; never spam channeled/unload/toggle orders without channel-lock cooldowns.
 

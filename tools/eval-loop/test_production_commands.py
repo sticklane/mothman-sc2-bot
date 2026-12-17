@@ -435,7 +435,7 @@ class ProductionCommandTests(unittest.TestCase):
             unit("SUnitDiedEvent", 1, m_killerPlayerId=2),
             unit("SUnitBornEvent", 2, m_controlPlayerId=1, m_unitTypeName=b"Drone"),
             unit("SUnitTypeChangeEvent", 2, m_unitTypeName=b"DroneBurrowed"),
-            unit("SUnitDiedEvent", 2, m_killerPlayerId=2),
+            unit("SUnitDiedEvent", 2, m_killerPlayerId=2, m_x=0, m_y=44),
             unit("SUnitBornEvent", 3, m_controlPlayerId=1, m_unitTypeName=b"Drone"),
             unit("SUnitDiedEvent", 3, m_killerPlayerId=1),
         ]
@@ -445,8 +445,61 @@ class ProductionCommandTests(unittest.TestCase):
 
         user, facts = read_tracker(events, 1, tag)
         self.assertEqual((user, facts.deaths), (9, [(2, tag(42, 2))]))
+        self.assertEqual(facts.death_points, {tag(42, 2): [0, 44]})
         with self.assertRaises(ReplayCueError):
             read_tracker(events[1:], 1, tag)
+
+    def test_move_losses_use_actual_distance_changes_for_each_worker(self):
+        tags = list(range(1, 10))
+        facts = Tracker(2, deaths=[(300, tag) for tag in tags], last_tick=310)
+        for tag in tags:
+            facts.history[tag] = [(40, 2, "Probe"), (300, None, None)]
+            facts.indices[tag] = tag + 10
+            facts.death_points[tag] = [20, 57]
+        del facts.death_points[9]
+        first = move(76)  # Inclusive ten-second boundary.
+        first["m_data"]["TargetPoint"]["x"] = 0
+        events = [
+            select(76, tags), first,
+            select(185, tags[:7]), move(185),  # Destination (60, 57).
+            select(220, [7]), move(220),
+        ]
+        positions = [
+            (200, 2, "Probe", 15, 57, 11),
+            (200, 2, "Probe", 25, 57, 12),
+            (200, 2, "Probe", 22, 57, 13),
+            (299, 2, "Probe", 10, 57, 14),
+            (185, 2, "Probe", 10, 57, 15),  # Same loop as order.
+            (300, 2, "Probe", 10, 57, 15),  # Death loop.
+            (210, 1, "Probe", 10, 57, 16),  # Wrong side.
+            (220, 2, "Drone", 10, 57, 16),  # Wrong type.
+            (200, 2, "Probe", 10, 57, 17),  # Followed by another order.
+        ]
+        evidence = collect(events, 1, facts, positions)
+        self.assertFalse(evidence.worker_moves)  # No surviving workers or 30s follow-up.
+        (burst,) = evidence.worker_orders
+        rows = burst["move_losses"]
+        self.assertEqual([r["tag"] for r in rows], tags)
+        self.assertEqual([r["move"] for r in rows], [185] * 7 + [76] * 2)
+        self.assertEqual([r.get("change") for r in rows],
+                         ["Closer", "Farther", "Little change"] + [None] * 6)
+        self.assertEqual(rows[0]["sample"], {"tick": 200, "at": [15, 57], "distance": 45})
+        self.assertEqual(rows[0]["distance"], 40)
+        self.assertEqual(rows[3]["sample"]["tick"], 299)
+        self.assertFalse(any("sample" in r for r in rows[4:]))
+        self.assertEqual(rows[6]["next_order"], 220)
+        self.assertEqual(rows[7]["distance"], 20)
+        self.assertIsNone(rows[8]["at"])
+
+    def test_move_losses_require_five_workers_even_in_a_mixed_selection(self):
+        facts = Tracker(1, deaths=[(300, tag) for tag in range(1, 6)])
+        for tag in range(1, 6):
+            facts.history[tag] = [(1, 1, "SCV")]
+        facts.history[6] = [(1, 1, "Marine")]
+        events = [select(75, [1, 2, 3, 4, 5]), move(75),  # Too early.
+                  select(180, [1, 2, 3, 4, 6]), move(180)]
+        (burst,) = collect(events, 1, facts).worker_orders
+        self.assertNotIn("move_losses", burst)
 
     def test_mine_burst_with_an_earlier_death_and_compressed_move(self):
         deaths = [(14358, 8), *((14528, i) for i in range(1, 8))]

@@ -550,7 +550,15 @@ def attach_orders(data, game, side, bursts):
         if b[1] == side and b[2] in HALLS and b[5] is not None
     ]
     shared = 0
+    move_losses = earlier = 0
     for burst in bursts:
+        losses = burst.get("move_losses", [])
+        if losses:
+            remaining = max(0, game["end"] - burst["end"])
+            burst["remaining"] = int(remaining / FPS)
+            move_losses += len(losses)
+            if remaining >= 60 * FPS:
+                earlier += len(losses)
         for order in burst["orders"]:
             tick = order["tick"]
             order["halls"] = sum(
@@ -562,7 +570,10 @@ def attach_orders(data, game, side, bursts):
             for o in burst["orders"]
         )
     data["worker_orders"] = bursts
-    data["summary"].update(bursts=len(bursts), shared_moves=shared)
+    data["summary"].update(
+        bursts=len(bursts), shared_moves=shared,
+        move_losses=move_losses, move_losses_minute_left=earlier,
+    )
 
 
 def reconcile(expected, reviewed, listing_regressions=()):
