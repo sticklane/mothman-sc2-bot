@@ -2,9 +2,10 @@
 
 (require "frame-perception.rkt"
          "ground-detour.rkt"
+         (only-in "../sc2-ground-distance.rkt" sc2-ground-bfs?)
          "../sc2-game-constants.rkt")
 
-(provide worker-route-exposed? make-worker-route-check melee-blocks-repair?
+(provide worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
          armed-cannon? cannon-worker-range air-only-weapons?)
 
 ;; A flight can threaten buildings or other aircraft without firing on
@@ -32,6 +33,28 @@
        (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
        (not (or (hash-ref b 'is-hallucination #f) (hash-ref b 'hallucination? #f)
                 (hash-ref b 'hallucination #f)))))
+
+;; A group can straddle a geyser or cliff. The detour finder cannot
+;; take a first step there. Anchor a shared move at the nearest reachable
+;; member so a distant straggler cannot veto every exit for the group.
+(define (worker-group-origin home workers)
+  (define-values (cx cy)
+    (for/fold ([x 0.0] [y 0.0] [n 0]
+               #:result (values (/ x n) (/ y n))) ([w (in-list workers)])
+      (values (+ x (hash-ref w 'x)) (+ y (hash-ref w 'y)) (add1 n))))
+  (if (or (not (sc2-ground-bfs? home)) (rational? (home cx cy)))
+      (values cx cy)
+      (for/fold ([x cx] [y cy] [best +inf.0] [tag +inf.0]
+                 #:result (values x y)) ([w (in-list workers)])
+        (define wx (hash-ref w 'x))
+        (define wy (hash-ref w 'y))
+        (define dx (- wx cx))
+        (define dy (- wy cy))
+        (define d (+ (* dx dx) (* dy dy)))
+        (define id (hash-ref w 'id 0))
+        (if (and (or (< d best) (and (= d best) (< id tag))) (rational? (home wx wy)))
+            (values wx wy d id)
+            (values x y best tag)))))
 
 ;; Re-evaluate live threats on every segment, even when both endpoints
 ;; are away from the starting base. Carry deployment time across turns.

@@ -11,7 +11,7 @@
 ;; Workers at the west edge of the main. The nearest spare Hatchery lies
 ;; east. Vary the side of the attack without changing either base.
 (define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f]
-                       #:pack [pack #f] #:observe [observe #f])
+                       #:pack [pack #f] #:observe [observe #f] #:split? [split? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
   (define bases
@@ -20,7 +20,7 @@
             'hp 1500 'max-hp 1500 'build-progress 1.0)))
   (define workers
     (for/list ([i (in-range 12)])
-      (hash 'id (+ 100 i) 'type 'drone 'x 35.0 'y (+ 37.25 (* 0.5 i))
+      (hash 'id (+ 100 i) 'type 'drone 'x 35.0 'y (if split? (if (< i 6) 38.5 41.5) (+ 37.25 (* 0.5 i)))
             'hp 40 'max-hp 40 'order-ability-id 3666 'order-target-tag 8000)))
   (define enemies
     (for/list ([i (in-range 5)])
@@ -85,10 +85,12 @@
 (define stalker (hash 'id 600 'type 'stalker 'x 62.0 'y 40.0 'hp 80))
 
 ;; A cliff separates the two bases. Its only crossing is north of the direct line.
-(define (terrain gap-y [origin-x 40.0] [origin-y 40.0])
+(define (terrain gap-y [origin-x 40.0] [origin-y 40.0] #:pocket? [pocket? #f])
   (define cells (make-bytes (* 128 128) 1))
   (for ([y (in-range 128)] #:unless (<= (abs (- gap-y y)) 1))
     (bytes-set! cells (+ 62 (* y 128)) 0))
+  ;; A resource sits between workers. Only the group average is blocked.
+  (when pocket? (bytes-set! cells (+ 35 (* 40 128)) 0))
   ;; The destination mineral occupies two cells excluded by the wire grid.
   (for ([x '(94 95)]) (bytes-set! cells (+ x (* 40 128)) 0))
   (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) origin-x origin-y))
@@ -205,6 +207,28 @@
        (for ([pt (in-list (escape-orders #f #:home terrain #:third? #t #:pack attack
                                          #:building (hash-set crossing 'type 'photon-cannon)))])
          (check-true (if guarded? (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
+   (test-case "Use a reachable group member even when a straggler shifts the center"
+     (define pocket (terrain 65 #:pocket? #t))
+     (define workers
+       (list (hash 'id 1 'x 35.0 'y 40.1) (hash 'id 2 'x 35.0 'y 39.0)
+             (hash 'id 3 'x 35.0 'y 38.0) (hash 'id 4 'x 35.0 'y 44.0)))
+     (for ([ws (list workers (reverse workers))])
+       (define-values (x y) (worker-group-origin pocket ws))
+       (check-equal? (cons x y) (cons 35.0 39.0)))
+     (define-values (x y) (worker-group-origin detour workers))
+     (check-= y 40.275 0.001))
+   (test-case "A blocked group center cannot hide the guarded crossing from either half"
+     (define pocket (terrain 65 40.0 40.0 #:pocket? #t))
+     (define attack
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 i)
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (define guard (hash-set crossing 'type 'photon-cannon))
+     (check-false (rational? (pocket 35.0 40.0)))
+     (for ([b (list guard #f)])
+       (for ([pt (in-list (escape-orders #f #:home pocket #:third? #t #:pack attack
+                                         #:split? #t #:building b))])
+         (check-true (if b (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
    (test-case "A mineral transfer waits until the guarded ramp opens"
      (check-equal? (gather-targets crossing #:home detour) '())
      (check-equal? (gather-targets #f #:home detour) (make-list 16 502)))

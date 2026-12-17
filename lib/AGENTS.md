@@ -29,6 +29,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - `build-frame-perception` MUST be called **once per frame** at runtime step entry and passed/consumed across L2, L3, and L4 (`PERCEPTION_WIRED=OK`).
   - **No redundant per-frame raw-list scans:** Do not write new `O(N^2)` radius scans, bespoke spatial grids, or repeated `(count (lambda ...) ally-units)` loops in L2/L3/L4 when Layer 1 exposes (or can cleanly expose) that signal. If a new per-frame signal is needed by multiple consumers, add it once in Layer 1.
+  - When a group's center is unwalkable, anchor the route at the nearest reachable member in Layer 1. Test the issued moves with a guarded crossing and again after it opens.
   - Use the same ground distances and corner rules for approaches between any two bases. Cache terrain by map and destination. Recheck weapons on every segment against the current frame. Test a guarded detour away from the starting base and a changed crossing.
   - Attribute reveals by alliance and coverage in Layer 1. Use the live effect radius or spell specification. A hostile scan can expose our units but cannot confirm an enemy base is empty. Test both sides, partial coverage, movement and expiry, including reused squad verdicts.
   - Typed Racket modules MUST consume Layer 1 through `frame-perception-typed.rkt` (`#:opaque`) so typed/untyped boundaries incur zero chaperone overhead.

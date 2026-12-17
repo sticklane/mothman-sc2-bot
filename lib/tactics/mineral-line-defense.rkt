@@ -2152,8 +2152,8 @@
        (+ (if (raid-point-has-enemy? (+ sx (* 0.35 (- px sx))) (+ sy (* 0.35 (- py sy))) 10.5) 1000.0 0.0)
           (if (raid-point-has-enemy? (+ sx (* 0.68 (- px sx))) (+ sy (* 0.68 (- py sy))) 10.5) 1000.0 0.0)))
 
-     (define route-exposed?
-       (make-worker-route-check step-fp (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
+     (define home-grid (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f)))
+     (define route-exposed? (make-worker-route-check step-fp home-grid))
      ;; A cohort already crossing to a clear base should not turn back
      ;; just because a shorter route reopened. Ignore superseded orders.
      (define (active-destination w tid)
@@ -2194,9 +2194,7 @@
        (define-values (sx sy)
          (if (null? miners)
              (values mcx mcy)
-             (for/fold ([x 0.0] [y 0.0] [n 0]
-                        #:result (values (/ x n) (/ y n))) ([w (in-list miners)])
-               (values (+ x (hash-ref w 'x)) (+ y (hash-ref w 'y)) (add1 n)))))
+             (worker-group-origin home-grid miners)))
        (define (clear? x y) (not (route-exposed? sx sy x y)))
        (define pursuit?
          (and (pair? miners) (pair? (cdr miners))
