@@ -117,6 +117,8 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Own-territory defense (`<= 38t` of any owned TownHall, with `112f` recent-home-threat holdover) must never emit `'retreat-regroup`. Keep `(pair? own-th-pts)` guards intact for isolated Arena drills.
 
 ### Layer 4: Tactical Micro, Positioning, Spellcasters & Transports
+
+- Preserve each detector's assigned patrol point through selection and wire output, including when its squad fights. Check that reveal and weapon coverage overlap along the actual flight path, including the rounded minimap order. Test replacements and frames with no spare clicks.
 - **Modules:** `lib/tactics/concave-positioning.rkt`, `lib/tactics/unit-mode-micro.rkt`, `lib/tactics/pro-spellcaster-micro.rkt`, `lib/tactics/transport-drop-micro.rkt`, `lib/tactics/mode-and-stealth-safety.rkt`, `lib/tactics/multiprong-coordinator.rkt`, `lib/plan/nydus.rkt`, `lib/plan/map-elements-and-experiments.rkt`
 - **Owns:** Pure tactical execution (concave/pre-arc/ramp positioning, unit modes, spellcasting, transport/Nydus drops, multiprong harass).
 - **Rules:**

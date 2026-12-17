@@ -32,13 +32,14 @@
          "sc2-placement.rkt"
          "sc2-combat-eval.rkt"
          "tactics/order-ledger.rkt"
+         "tactics/observer-flight.rkt"
          (only-in "tactics/squad-micro.rkt"
                   caster-escort-point
                   current-tactical-neutral-units
                   current-tactical-expansion-centers)
          (only-in "tactics/squad-registry.rkt"
                   squad-registry-raiding?
-                  sweep-pad-status squad-registry-sweep-target
+                  sweep-pad-status squad-registry-sweep-target squad-registry-observer-patrols
                   squad-registry-dispatch-counts)
          "mirror-mind-predictor.rkt"
          "opponent-world-model.rkt"
@@ -14993,6 +14994,8 @@
                      (> (safe-nonneg-int (hash-ref cur-rr-u 'order-ability-id 0) 0) 0)))]
            [cur-rr-active?
             (and (hash? cur-rr-u)
+                 (not (and (eq? (unit-type-sym cur-rr-u) 'observer)
+                           (observer-route-unsafe? step-fp cur-rr-u (hash-ref obs 'effects null))))
                  (not wt-crisis?)
                  (< frame cur-rr-until)
                  cur-rr-has-orders?)])
@@ -15130,7 +15133,11 @@
                       (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
                                                (memq (fast-canonical-unit-sym (unit-type-sym u)) '(observer observer-siege-mode))))
                               ally-units))
-                    (define elig-obs (filter unit-safe-for-ring-scout? all-obs))
+                    (define patrols (squad-registry-observer-patrols
+                                     (t2:tactics-engine-state-registry (rt-tactics-engine-state rt))))
+                    (define elig-obs
+                      (filter (lambda (u) (and (unit-safe-for-ring-scout? u)
+                                               (not (assv (hash-ref u 'id 0) patrols)))) all-obs))
                     (cond
                       [(pair? elig-hallucs)
                        (pick-closest-to-wp1 elig-hallucs)]
@@ -15241,7 +15248,10 @@
                                      (< fp8-combat-recon-wps (length safe-wps)))
                                 (take safe-wps fp8-combat-recon-wps)
                                 safe-wps)])
-                      (if (pair? final-wps)
+                      (if (and (pair? final-wps)
+                               (not (and (eq? (unit-type-sym chosen-u) 'observer)
+                                         (observer-route-unsafe? step-fp chosen-u (hash-ref obs 'effects null)
+                                                                 (car final-wps)))))
                           (values cid final-wps #t)
                           (begin
                             (hash-set! l2s-rr 'v2-last-ring-recon-eval-frame frame)
@@ -15408,7 +15418,10 @@
   (hash-set! (rt-l2-scratch rt) 'v2-prev-retreating-frame frame)
   (define prong-b-tags (hash-ref squad-tags-by-id 'harass-prong-b '()))
   (define reinforce-tags (hash-ref squad-tags-by-id 'reinforce-staging '()))
-  (define det-sup-tags (hash-ref squad-tags-by-id 'detectors-support '()))
+  (define patrol-tags
+    (map car (squad-registry-observer-patrols
+              (t2:tactics-engine-state-registry (rt-tactics-engine-state rt)))))
+  (define det-sup-tags (append patrol-tags (hash-ref squad-tags-by-id 'detectors-support '())))
   (define recon-sc-tags
     (remove-duplicates
      (append (hash-ref squad-tags-by-id 'recon-scout '())
@@ -15511,7 +15524,8 @@
       (append (list (cons 0 (filter not-primary-fragile-caster-tag? reinforce-tags)) ; governor-param: CG 0 exclusive reinforce-staging
                     (cons 1 (filter not-primary-fragile-caster-tag? (hash-ref squad-tags-by-id 'main-army '()))) ; governor-param: CG 1 main-army (0 casters)
                     (cons 2 cg2-harass-desired) ; governor-param: CG 2 harass prongs
-                    (cons 3 (filter not-primary-fragile-caster-tag? (hash-ref squad-tags-by-id 'home-defense '()))) ; governor-param: CG 3 home-defense
+                    (cons 3 (filter not-primary-fragile-caster-tag?
+                                    (remove* patrol-tags (hash-ref squad-tags-by-id 'home-defense '())))) ; governor-param: CG 3 home-defense
                     (cons 6 primary-fragile-caster-tags) ; governor-param: CG 6 dedicated Casters
                     (cons 7 cg7-det-desired) ; governor-param: CG 7 dedicated Detectors / Siege support
                     (cons 9 cg9-scout-desired)) ; governor-param: CG 9 dedicated Recon / Worker scouts

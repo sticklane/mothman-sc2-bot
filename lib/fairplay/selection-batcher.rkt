@@ -546,7 +546,8 @@
                 (cons t acc)
                 acc)))
         (when (pair? onscreen-dets)
-          (selection-batcher-bind-group! sb 7 onscreen-dets #:append? #t)))
+          (selection-batcher-bind-group! sb 7 onscreen-dets #:append? #t
+                                         #:steal-from-cgs '(0 1 2 3))))
       ;; CG 1: On-screen combat units boxed into main army unless in CG 0/2/3/5/6/7/9 or excluded
       (when (and excl-cg1 (pair? (vector-ref cgs 1)))
         (vector-set! cgs 1
@@ -1229,7 +1230,9 @@
          (define individual-point
            (and (= ab-id 16) ; physics: SC2 Move
                 (not (intent-cmd-allow-2box-split? it*))
-                (single-transport-record fp fresh-tags)
+                (or (single-transport-record fp fresh-tags)
+                    (and (pair? fresh-tags) (null? (cdr fresh-tags))
+                         (flyer-scout-tag-in-fp? fp (car fresh-tags))))
                 (cons (intent-cmd-target-x it*) (intent-cmd-target-y it*))))
          (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) individual-point))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]

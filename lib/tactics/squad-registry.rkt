@@ -96,6 +96,7 @@
  sweep-pad-status
  sweep-pad-cleared?
  squad-registry-sweep-target
+ squad-registry-observer-patrols
  OBSERVER-CLOAK-STANDOFF-TILES
  verify-squad-partition-disjoint!
  detect-imminent-power-spike-eta
@@ -2078,6 +2079,9 @@
                                (lambda (_ae _d2) #t)))
      'empty]
     [else 'unknown]))
+
+(define (squad-registry-observer-patrols reg)
+  (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq)) 'outer-base-observer-patrols '()))
 
 (define (squad-registry-sweep-target reg)
   (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq)) 'winning-sweep-pt #f))
@@ -5172,10 +5176,22 @@
     (define prio-outer
       (append (filter (lambda (pt) (not (base-has-cannon-11t? pt))) raw-outer)
               (filter base-has-cannon-11t? raw-outer)))
-    (define extra-obs (cdr obs-tags-sorted))
-    (define patrol-obs (take extra-obs (min 2 (length extra-obs)))) ; pro-data: 2nd & 3rd Observers patrol exposed outer mineral lines
-    (for ([ot (in-list patrol-obs)] [idx (in-naturals)])
-      (hash-set! outer-base-obs-map ot (list-ref prio-outer (modulo idx (length prio-outer))))))
+    ;; Keep one with the army. Prefer existing patrols among the rest,
+    ;; otherwise a spare support unit displaces a patrol every frame.
+    (define previous (if (< frame prev-f) null (squad-registry-observer-patrols reg)))
+    (define-values (assigned free)
+      (partition (lambda (t) (assv t previous)) (cdr obs-tags-sorted)))
+    (define extra-obs (append assigned free))
+    (define patrol-obs (take extra-obs (min 2 (length extra-obs)))) ; pro-data: patrol up to two exposed mineral lines
+    (define available (take prio-outer (min (length patrol-obs) (length prio-outer))))
+    (for ([ot (in-list patrol-obs)])
+      (define old (assv ot previous))
+      (when (and old (member (cdr old) available))
+        (hash-set! outer-base-obs-map ot (cdr old))
+        (set! available (remove (cdr old) available))))
+    (for ([ot (in-list patrol-obs)] #:unless (hash-has-key? outer-base-obs-map ot))
+      (hash-set! outer-base-obs-map ot (if (pair? available) (car available) (car prio-outer)))
+      (when (pair? available) (set! available (cdr available)))))
   (when (or air-corner-sweep-active?
             (not static-aa-det-confirmed?)
             outer-map-watch-ok?)
@@ -9173,7 +9189,6 @@
                              (car squad-home-enemies))])
                     (cons (rec-x breach-he (car stage-anchor))
                           (rec-y breach-he (cdr stage-anchor))))])]
-              [(pair? outer-obs-patrol-alist) (cdr (car outer-obs-patrol-alist))]
               [else stage-anchor])]
            [(eq? sid 'reinforce-staging)
             (define main-offbase-under-fire?

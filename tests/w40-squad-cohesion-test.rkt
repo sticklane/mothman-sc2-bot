@@ -3915,6 +3915,21 @@
                           owm-p62 int-p62)
     (check-equal? (squad-registry-owner-of reg-p62 (hash-ref obs2 'id)) 'home-defense
                   "W62-P1-4A: Outer-base Observer #2 stays in 'home-defense past HOME-CLEAR-MERGE-FRAMES")
+    ;; A fourth detector must not trade places with a patrol every step.
+    (define spare (mk-unit 'observer 80.0 80.0 #:flying? #t))
+    (define (dispatch f observers)
+      (step-squad-registry! reg-p62
+                            (build-frame-perception f (append observers p-main62)
+                                                    p-ths62 e-ghosts62 e-bldgs62
+                                                    #:supply-used 110 #:supply-cap 160 #:race 'Protoss)
+                            owm-p62 int-p62)
+      (squad-registry-observer-patrols reg-p62))
+    (for ([f (in-range 14204 14224 4)])
+      (check-equal? (dispatch f (list spare obs3 obs2 obs1)) patrols62))
+    (define replaced (dispatch 14224 (list spare obs3 obs1)))
+    (check-equal? (assv (hash-ref obs3 'id) replaced) (assv (hash-ref obs3 'id) patrols62))
+    (check-equal? (cdr (assv (hash-ref spare 'id) replaced))
+                  (cdr (assv (hash-ref obs2 'id) patrols62)))
     ;; (2) W62-P1-4C: Direct cumulative CG 2 & CG 9 dispatch telemetry
     (define reg-tel (make-squad-registry))
     (check-equal? (squad-registry-dispatch-counts reg-tel)

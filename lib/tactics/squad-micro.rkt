@@ -27,6 +27,7 @@
          "squad-registry.rkt"
          "squad-abilities.rkt"
          "live-hazards.rkt"
+         "observer-flight.rkt"
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   MORPH-LIBERATOR-AG-ABILITY-ID
@@ -10524,7 +10525,7 @@
 ;; 5. Top-Level Squad Micro Orchestration Across All Squads
 ;; -----------------------------------------------------------------------------
 
-(define (step-squad-micro! reg ability-st fp squad-views budget oledger
+(define (step-squad-micro! reg ability-st fp views budget oledger
                            #:evacuating-workers [evacuating-workers (seteqv)]
                            #:ally-upgrades [ally-upgrades '()]
                            #:effects [effects '()]
@@ -10561,6 +10562,16 @@
 
   (define nav-meta
     (and (squad-registry? reg) (hash-ref (squad-registry-tether-map reg) 0 #f)))
+  ;; A patrol belongs to home defense but has a per-unit objective.
+  ;; Remove it before either camera path builds a combat selection, even
+  ;; when this frame has no budget to start the patrol.
+  (define patrols (if (squad-registry? reg) (squad-registry-observer-patrols reg) null))
+  (define squad-views
+    (if (null? patrols) views
+        (for/list ([sv (in-list views)])
+          (if (eq? (squad-view-id sv) 'home-defense)
+              (struct-copy squad-view sv [unit-tags (remove* (map car patrols) (squad-view-unit-tags sv))])
+              sv))))
   ;; The global mode pass can run under any focused squad. Carry the
   ;; registry's active breach objective even when main-army no longer exists.
   (define breach-target-xy
@@ -10779,6 +10790,47 @@
     (set! all-batches safety)
     (set! rem-on on)
     (set! rem-off off))
+  ;; A detector can be escorting, scouting or patrolling. Interrupt
+  ;; exposed flights before assigning either camera's regular orders.
+  (define flights (make-hasheqv))
+  (define (send-observer! sid tag u dest urgent?)
+    (define-values (x y) (uh-xy u eff-home-x eff-home-y))
+    (define local?
+      (and (> rem-on 0) (fairplay-tactical-budget-camera-fixated? budget)
+           (point-in-budget-viewport? budget x y)
+           (point-in-budget-viewport? budget (car dest) (cdr dest))))
+    (define tx (if local? (car dest) (quantize-minimap (car dest))))
+    (define ty (if local? (cdr dest) (quantize-minimap (cdr dest))))
+    (define (near? px py)
+      (and (real? px) (real? py)
+           (fl<= (dist2d (exact->inexact px) (exact->inexact py) tx ty)
+                 OFFSCREEN-MINIMAP-GRID-TILES)))
+    (define active? (memv (hash-ref u 'order-ability-id 0) '(16 19 23 3674))) ; physics: Move or Attack
+    (when (and (or local? (> rem-off 0))
+               (or urgent?
+                   (not (if active?
+                            (near? (hash-ref u 'order-target-x #f) (hash-ref u 'order-target-y #f))
+                            (near? x y))))
+               (not (observer-crossing (hash-ref flights tag #f) tx ty)))
+      (define b (tactical-command-batch sid (if local? 'single-caster 'control-group)
+                                        local? 'batch-move (if urgent? 'urgent-retreat 'move)
+                                        (list tag) 0 tx ty #f))
+      (unless (batch-redundant-in-ledger? oledger fp b b-frame)
+        (if local? (set! rem-on (sub1 rem-on)) (set! rem-off (sub1 rem-off)))
+        (hash-set! global-acted-tags tag #t)
+        (set! all-batches (append all-batches (list b))))))
+  (when (and (squad-registry? reg) (frame-perception? fp))
+    (for ([u (in-list (frame-perception-ally-detectors fp))]
+          #:when (eq? (uh-sym u) 'observer))
+      (define tag (uh-tag u))
+      (define sid (squad-registry-owner-of reg tag))
+      (define f (observer-flight fp u effects))
+      (when (and sid f)
+        (hash-set! flights tag f)
+        (define threat (observer-intercept f u))
+        (when threat
+          (define exit (observer-clear-step f threat))
+          (when exit (send-observer! sid tag u exit #t))))))
   (define vp-hw0 (flmax 4.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)) 0.5))) ; physics: 0.5t inner viewport margin
   (define vp-hh0 (flmax 3.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)) 0.5)))
   (define (clamp-in-vp-xy x0 y0)
@@ -11810,6 +11862,17 @@
           (set! rem-off (- rem-off (length off-b)))
           (set! all-batches (append all-batches off-b))))))
 
+  ;; Give each assigned Observer its own move. A confirmed destination
+  ;; releases the next click for another patrol, including off camera.
+  (for ([patrol (in-list patrols)])
+    (define tag (car patrol))
+    (define dest (cdr patrol))
+    (define u (and fp (fp-ally-unit-by-tag fp tag)))
+    (when (and u (eq? (uh-sym u) 'observer)
+               (eq? (squad-registry-owner-of reg tag) 'home-defense)
+               (not (hash-has-key? global-acted-tags tag)))
+      (send-observer! 'home-defense tag u dest #f)))
+
   ;; 2b. Observer AA-Safe 3.5t Rear Pocket & +2.0t Stealth-Reveal Guard (clamped strictly outside AA_range + 1.75t)
   ;; Runs right before step-detector-support-tether! across all states ('stage/'commit/'retreat) when enemy ranged AA
   ;; or unrevealed stealth is within 13.0t, leaving peacetime 0-AA 3.0t deadband untouched.
@@ -11975,7 +12038,28 @@
              (list primary hold)])]
          [else (list b)])]
       [else (list b)]))
-  (define batches (append-map split-defense all-batches))
+  ;; Recheck the final point after escort selection, splitting and rounding.
+  (define (screen-observers b)
+    (define tags (tactical-command-batch-unit-tags b))
+    (define kind (tactical-command-batch-kind b))
+    (define (keep? t)
+      (define f (hash-ref flights t #f))
+      (case kind
+        [(batch-move)
+         (not (observer-crossing f (tactical-command-batch-target-x b)
+                                  (tactical-command-batch-target-y b)))]
+        [(batch-attack-pos batch-attack-unit)
+         (define u (and fp (fp-ally-unit-by-tag fp t)))
+         (not (and u (memq (uh-sym u) MOBILE-DETECTOR-COVER-SYMS)))]
+        [else #t]))
+    (define kept (filter keep? tags))
+    (cond [(null? kept) #f]
+          [(equal? kept tags) b]
+          [else (struct-copy tactical-command-batch b [unit-tags kept])]))
+  (define batches
+    (let ([bs (append-map split-defense all-batches)])
+      (if (and fp (pair? (frame-perception-ally-detectors fp)))
+          (filter-map screen-observers bs) bs)))
   (sanitize-disjoint-squad-batches reg
     (if flight-routes (screen-transport-routes fp flight-routes batches) batches)))
 
