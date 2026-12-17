@@ -48,6 +48,7 @@ jobs:
         env:
           AIARENA_API_TOKEN: ${{ secrets.AIARENA_API_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
           DISPATCH_BOTS: ${{ inputs.bots }}
           REQUEST_MATCHES: ${{ inputs.request_matches }}
           OPPONENTS_SPEC: ${{ inputs.opponents }}
@@ -296,58 +297,58 @@ jobs:
                       or spec[4].split("-")[-1].lower() in wanted
                   ]
           else:
-              diff = subprocess.check_output(["git", "diff", "--name-only", "HEAD~1", "HEAD"], text=True)
-              changed = {line.strip() for line in diff.splitlines() if line.strip()}
-              targets = [spec for spec in BOT_SPECS if spec[3] in changed and spec[2] in {"v2", "vc"}]
+              from tools.aiarena_push import push_targets
 
+              targets = push_targets(BOT_SPECS, os.environ["PUSH_BEFORE"])
+
+          if not targets:
+              raise RuntimeError("No AI Arena packages selected for deployment")
+          for src_zip in {spec[3] for spec in targets}:
+              if not os.path.isfile(src_zip):
+                  raise FileNotFoundError(src_zip)
           deployed_bots = []
           os.makedirs("/tmp/deploy_repacked_zips", exist_ok=True)
-          if not targets:
-              print("No changed ladder/Mothman-*.zip files in commit; continuing to competition/match checks.")
-          else:
-              for bot_id, bot_name, cohort, src_zip, base_name in targets:
-                  if not os.path.isfile(src_zip):
-                      print(f"Skipping missing file: {src_zip}")
-                      continue
-
-                  upload_zip = src_zip
-                  if bot_name != base_name:
-                      upload_zip = f"/tmp/deploy_repacked_zips/{bot_name}.zip"
-                      repack_named_zip(
-                          src_zip,
-                          base_name,
-                          bot_name,
-                          upload_zip,
-                          cheese_mode=(cohort == "vc"),
-                          cheese_profile="auto",
-                      )
-
-                  with open(upload_zip, "rb") as fh:
-                      local_md5 = hashlib.md5(fh.read()).hexdigest()
-
-                  print(f"Deploying {bot_name} ({cohort}, ID {bot_id}, local_md5={local_md5}) from {upload_zip}...")
-                  code, body = curl_json([
-                      "-X", "PATCH",
-                      "-H", f"Authorization: Token {token}",
-                      "-F", f"bot_zip=@{upload_zip}",
-                      "-F", "bot_data_enabled=true",
-                      f"https://aiarena.net/api/bots/{bot_id}/",
-                  ])
-                  if not (200 <= code < 300):
-                      print(f"ERROR deploying {bot_name}: HTTP {code}\n{body}", file=sys.stderr)
-                      sys.exit(1)
-
-                  payload = json.loads(body)
-                  if "bot_zip_md5hash" not in payload or not payload.get("bot_zip_updated"):
-                      payload = api_get(f"bots/{bot_id}/") or payload
-                  remote_md5 = payload.get("bot_zip_md5hash", "unknown")
-                  print(
-                      f"OK {bot_name} ({cohort}, ID {bot_id}): bot_zip_updated={payload.get('bot_zip_updated')} "
-                      f"remote_md5={remote_md5} match={remote_md5 == local_md5}"
+          for bot_id, bot_name, cohort, src_zip, base_name in targets:
+              upload_zip = src_zip
+              if bot_name != base_name:
+                  upload_zip = f"/tmp/deploy_repacked_zips/{bot_name}.zip"
+                  repack_named_zip(
+                      src_zip,
+                      base_name,
+                      bot_name,
+                      upload_zip,
+                      cheese_mode=(cohort == "vc"),
+                      cheese_profile="auto",
                   )
-                  deployed_bots.append((bot_id, bot_name))
 
-          active_bots = deployed_bots if deployed_bots else [(spec[0], spec[1]) for spec in BOT_SPECS]
+              with open(upload_zip, "rb") as fh:
+                  local_md5 = hashlib.md5(fh.read()).hexdigest()
+
+              print(f"Deploying {bot_name} ({cohort}, ID {bot_id}, local_md5={local_md5}) from {upload_zip}...")
+              code, body = curl_json([
+                  "-X", "PATCH",
+                  "-H", f"Authorization: Token {token}",
+                  "-F", f"bot_zip=@{upload_zip}",
+                  "-F", "bot_data_enabled=true",
+                  f"https://aiarena.net/api/bots/{bot_id}/",
+              ])
+              if not (200 <= code < 300):
+                  print(f"ERROR deploying {bot_name}: HTTP {code}\n{body}", file=sys.stderr)
+                  sys.exit(1)
+
+              payload = json.loads(body)
+              if "bot_zip_md5hash" not in payload or not payload.get("bot_zip_updated"):
+                  payload = api_get(f"bots/{bot_id}/") or payload
+              remote_md5 = payload.get("bot_zip_md5hash", "unknown")
+              print(
+                  f"OK {bot_name} ({cohort}, ID {bot_id}): bot_zip_updated={payload.get('bot_zip_updated')} "
+                  f"remote_md5={remote_md5} match={remote_md5 == local_md5}"
+              )
+              if remote_md5 != local_md5:
+                  raise RuntimeError(f"Upload verification failed for {bot_name}")
+              deployed_bots.append((bot_id, bot_name))
+
+
           activate_flag = os.environ.get("ACTIVATE_COMPETITION", "true").strip().lower() != "false"
           if activate_flag:
               comp_gql = relay_id("CompetitionType", COMPETITION_ID)
@@ -371,7 +372,7 @@ jobs:
           default_req_matches = 8 if event_name == "workflow_dispatch" else 0
           req_matches = int(raw_req_count) if raw_req_count.isdigit() else default_req_matches
 
-          if req_matches > 0 and active_bots:
+          if req_matches > 0 and deployed_bots:
               opponents = resolve_opponents(os.environ.get("OPPONENTS_SPEC", "div3-5"))
               print(f"Resolved {len(opponents)} opponents: {[f'{n}(#{i})' for i, n in opponents]}")
               pool_gql = relay_id("MapPoolType", DEFAULT_MAP_POOL_ID)
@@ -379,7 +380,7 @@ jobs:
                   "mutation($input: RequestMatchInput!) { "
                   "requestMatch(input: $input) { errors { field messages } match { id } } }"
               )
-              ordered_bots = sorted(active_bots, key=lambda x: x[0])
+              ordered_bots = sorted(deployed_bots, key=lambda x: x[0])
               nb = len(ordered_bots)
               no = len(opponents)
               created_ids = []
