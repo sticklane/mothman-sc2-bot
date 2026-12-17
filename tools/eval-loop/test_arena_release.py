@@ -80,7 +80,7 @@ class ReleaseChecks(unittest.TestCase):
                     release.DEPLOY,
                     "a",
                     "workflow_dispatch",
-                    bots="v2,vc",
+                    bots="all",
                     request_matches="0",
                     activate_competition="true",
                 )
@@ -102,6 +102,51 @@ class ReleaseChecks(unittest.TestCase):
                 s["competition_id"] = 37
             with self.assertRaises(ValueError):
                 release.verified_snapshot(s, self.hashes, 12)
+
+    def test_one_push_updates_every_entry_without_second_upload(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("arena_release.check_head"),
+            patch("arena_release.gh") as gh,
+            patch("arena_release.watch", side_effect=["44", "45"]) as watch,
+        ):
+            def respond(*args):
+                if args[:2] == ("run", "download"):
+                    release.save(Path(args[-1]) / "all_bots_summary.json", self.summary)
+                    return ""
+                self.assertEqual(args[:3], ("run", "view", "44"))
+                return "\n".join(
+                    f"OK {b} (id): remote_md5={h} match=True"
+                    for b, h in self.hashes.items()
+                )
+
+            gh.side_effect = respond
+            state = Path(d) / "release"
+            release.save(state / "pending.json", {"head": "a"})
+            release.verify(state, "a")
+            self.assertEqual(
+                [c.args[0] for c in watch.call_args_list], [release.DEPLOY, release.FETCH]
+            )
+            result = json.loads((state / "verified.json").read_text())
+            self.assertEqual(result["verified"], 12)
+            self.assertNotIn("original_run", result)
+            self.assertFalse((state / "pending.json").exists())
+
+    def test_incomplete_or_duplicate_uploads_cannot_pass_as_a_release(self):
+        rows = [f"OK {b} (id): remote_md5={h} match=True" for b, h in self.hashes.items()]
+        for bad in (rows[1:], rows + rows[:1]):
+            with (
+                tempfile.TemporaryDirectory() as d,
+                patch("arena_release.check_head"),
+                patch("arena_release.gh", return_value="\n".join(bad)),
+                patch("arena_release.watch", return_value="44") as watch,
+            ):
+                state = Path(d)
+                release.save(state / "pending.json", {"head": "a"})
+                with self.assertRaises(ValueError):
+                    release.verify(state, "a")
+                watch.assert_called_once()
+                self.assertTrue((state / "pending.json").exists())
 
     def test_original_bots_follow_successful_v2_and_cheese_push(self):
         calls = []

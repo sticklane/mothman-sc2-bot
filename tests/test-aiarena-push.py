@@ -35,22 +35,29 @@ class PushTests(unittest.TestCase):
                 git("config", "commit.gpgsign", "false")
                 git("config", "uploadpack.allowFilter", "true")
                 Path("ladder").mkdir()
-                for race in "ZT":
+                for race in "ZTPX":
                     Path(f"ladder/Mothman-{race}.zip").write_text("old")
                 git("add", "ladder")
                 git("commit", "-qm", "before")
                 before = git("rev-parse", "HEAD")
                 Path("ladder/Mothman-Z.zip").write_text("new")
                 git("commit", "-qam", "build")
+                partial = git("rev-parse", "HEAD")
+                for race in "TPX":
+                    Path(f"ladder/Mothman-{race}.zip").write_text("new")
+                git("commit", "-qam", "release")
                 git("commit", "--allow-empty", "-qm", "review tools")
             git("clone", "-q", "--depth=2", Path("source").resolve().as_uri(), "runner")
             specs = [
                 (0, race, cohort, f"ladder/Mothman-{race}.zip", race)
-                for race in "ZT"
+                for race in "ZTPX"
                 for cohort in ("v1", "v2", "vc")
             ]
             with chdir("runner"):
-                self.assertEqual(push_targets(specs, before), specs[1:3])
+                targets = push_targets(specs, before)
+                self.assertCountEqual(targets, specs)
+                self.assertEqual([s[2] for s in targets[-4:]], ["v1"] * 4)
+                self.assertCountEqual(push_targets(specs, partial), specs[3:])
                 self.assertEqual(push_targets(specs, git("rev-parse", "HEAD~1")), [])
 
     def test_missing_base_cannot_silently_deploy(self):

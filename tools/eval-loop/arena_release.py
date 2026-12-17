@@ -188,15 +188,14 @@ def verified_snapshot(summary, expected, run):
     return {"at": now(), "run_id": int(run), "competition_id": 38, "bots": bots}
 
 
-def uploaded(run, names):
+def uploaded(run, *allowed_rosters):
     log = gh("run", "view", run, "--log")
-    found = dict(
-        re.findall(
-            r"OK (Mothman-[PTZX][2C]?) .*?remote_md5=([a-f0-9]{32}) match=True", log
-        )
+    rows = re.findall(
+        r"OK (Mothman-[PTZX][2C]?) .*?remote_md5=([a-f0-9]{32}) match=True", log
     )
-    if set(found) != names:
-        raise ValueError("Missing verified upload in run " + run)
+    found = dict(rows)
+    if len(rows) != len(found) or set(found) not in allowed_rosters:
+        raise ValueError("Missing or repeated verified upload in run " + run)
     return found
 
 
@@ -243,7 +242,7 @@ def verify(state, head):
                 DEPLOY,
                 head,
                 "workflow_dispatch",
-                bots="v2,vc",
+                bots="all",
                 request_matches="0",
                 activate_competition="true",
             )
@@ -256,18 +255,20 @@ def verify(state, head):
                 save(pending, receipt)
                 raise
         save(pending, receipt)
-    expected = uploaded(receipt["push_run"], NAMES - BASE)
-    if "original_run" not in receipt:
-        receipt["original_run"] = watch(
-            DEPLOY,
-            head,
-            "workflow_dispatch",
-            bots="v1",
-            request_matches="0",
-            activate_competition="true",
-        )
-        save(pending, receipt)
-    expected.update(uploaded(receipt["original_run"], BASE))
+    expected = uploaded(receipt["push_run"], NAMES, NAMES - BASE)
+    # Releases started before the combined workflow uploaded only v2 and cheese.
+    if set(expected) == NAMES - BASE:
+        if "original_run" not in receipt:
+            receipt["original_run"] = watch(
+                DEPLOY,
+                head,
+                "workflow_dispatch",
+                bots="v1",
+                request_matches="0",
+                activate_competition="true",
+            )
+            save(pending, receipt)
+        expected.update(uploaded(receipt["original_run"], BASE))
     run = watch(FETCH, head, "workflow_dispatch", bot_ids="all", skip_downloads="true")
     with tempfile.TemporaryDirectory() as folder:
         gh("run", "download", run, "-n", "aiarena-replays", "-D", folder)

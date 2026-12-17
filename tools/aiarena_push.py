@@ -40,4 +40,7 @@ def push_targets(specs, before):
         text=True,
     )
     changed = set(diff.splitlines())
-    return [s for s in specs if s[2] in {"v2", "vc"} and s[3] in changed]
+    # Each race ZIP backs three entries. Keep the existing upload order for
+    # v2 and cheese, then update the originals in this same workflow run.
+    targets = [s for s in specs if s[3] in changed and s[2] in {"v1", "v2", "vc"}]
+    return sorted(targets, key=lambda s: s[2] == "v1")
