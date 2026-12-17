@@ -860,6 +860,39 @@
       (when (eq? race 'Zerg)
         (check-true "supplemental spore on creep"
                     (footprint-on-creep? tower x y (hash-ref grid 'creep-ref))))))
+  ;; A corner mineral line with two active Refineries on the far side.
+  ;; Limit legal sites to two mineral flanks and the gas approach.
+  (for ([outer? '(#t #f)])
+    (define (node sym x y) (hasheq 'type sym 'x x 'y y 'build-progress 1.0))
+    (define patches
+      (for/list ([p '((58 66.5) (58 64.5) (59 69.5) (57 65.5)
+                      (58 68.5) (65 70.5) (64 71.5) (62 70.5))])
+        (node 'mineral-field (car p) (cadr p))))
+    (define gas (list (node 'vespene-geyser 71.5 67.5) (node 'vespene-geyser 68.5 71.5)))
+    (define first-site '(59.0 . 72.0))
+    (define west '(55.0 . 63.0))
+    (define east '(72.0 . 71.0))
+    (define (place n v towers sites)
+      (define refs
+        (for/list ([g gas] [sym '(refinery refinery-rich)])
+          (hash-set* g 'type sym 'assigned-harvesters n 'vespene-contents v)))
+      (define (buildable x y)
+        (if (for/or ([p sites])
+              (and (<= (sub1 (car p)) x (car p)) (<= (sub1 (cdr p)) y (cdr p)))) 1 0))
+      (define-values (x y)
+        (solve-pro-simcity-layout-placement
+         'missile-turret 'Terran 64.5 64.5 38.5 62.5 #:enemy-x 141.5 #:enemy-y 105.5
+         #:ally-bldgs (append (list (node 'command-center 64.5 64.5)) refs towers)
+         #:mineral-patches patches #:geysers gas #:allow-choke-wall? (not outer?)
+         #:map-grids (hash-set (mk-outer-grids) 'placement-ref buildable)))
+      (cons x y))
+    (define towers (list (node 'missile-turret (car first-site) (cdr first-site))))
+    (define sites (list first-site west east))
+    (check-equal "first turret covers the longer mineral arc" (place 3 900 '() sites) first-site)
+    (check-equal "second turret covers staffed gas" (place 3 900 towers sites) east)
+    (check-equal "idle Refineries do not divert the turret" (place 0 900 towers sites) west)
+    (check-equal "depleted Refineries do not divert the turret" (place 3 0 towers sites) west)
+    (check-equal "blocked gas site leaves the west flank" (place 3 900 towers (list west)) west))
   (let ()
     ;; An expansion without a turret takes priority over filling a gap at home.
     (define (node sym x y) (hasheq 'type sym 'x x 'y y 'build-progress 1.0))

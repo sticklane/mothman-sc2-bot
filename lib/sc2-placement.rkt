@@ -6129,47 +6129,71 @@
          [else 0]))
      (sort cands > #:key covered #:cache-keys? #t)]))
 
-;; Once every base has had a chance at a first defense, fill holes on a
-;; partially covered line. A tower at a choke may cover no minerals at all.
-;; Do not redirect choke defenses or request any additional spending here.
-(define (mineral-aa-gap-sites canon min-pts tx ty towers)
+;; Only count workers actually assigned to a live Refinery. Geysers alone
+;; and empty or depleted structures do not draw a tower away from minerals.
+(define (staffed-refineries buildings)
+  (for/list ([b (in-list (filter-ally-structures-by-syms buildings '(refinery refinery-rich)))]
+             #:do [(define n (hash-ref b 'assigned-harvesters #f))
+                   (define v (hash-ref b 'vespene-contents #f))
+                   (define x (hash-ref b 'x #f))
+                   (define y (hash-ref b 'y #f))]
+             #:when (and (real? x) (real? y) (real? n) (positive? n)
+                         (or (not (real? v)) (positive? v))))
+    (cons (cons x y) (min n 3)))) ; physics: three SCVs saturate a Refinery
+
+;; Enumerate integer sites for gaps on partially defended lines. Also check
+;; the first turret on a staffed line, where coarse rings can miss the only
+;; legal site between a Refinery and the map edge.
+(define (mineral-aa-gap-sites canon min-pts tx ty towers [gas-pts '()] #:allow-first? [allow-first? #f])
   (cond
-    [(or (null? towers) (not (memq canon '(missile-turret photon-cannon spore-crawler)))) '()]
+    [(or (and (null? towers) (not allow-first?))
+         (not (memq canon '(missile-turret photon-cannon spore-crawler)))) '()]
     [else
      (define reach (hash-ref (sc2-unit-combat-stats canon) 'air-range))
      (define local
        (filter (lambda (m) (<= (dist2d tx ty (car m) (cdr m)) 13.0)) min-pts)) ; physics: local mineral radius
      (define-values (protected exposed)
        (partition (lambda (m) (simcity-locus-covered? (car m) (cdr m) towers reach)) local))
+     (define open-gas
+       (for/list ([g (in-list gas-pts)]
+                  #:do [(define p (car g))]
+                  #:when (and (<= (dist2d tx ty (car p) (cdr p)) 13.5) ; physics: local geyser radius
+                              (not (simcity-locus-covered? (car p) (cdr p) towers reach))))
+         g))
+     (define first? (null? protected))
      (cond
-       [(or (null? protected) (null? exposed)) '()]
+       [(or (null? local) (and (null? exposed) (null? open-gas))) '()]
+       [(and first? (or (not allow-first?) (null? open-gas))) '()]
        [else
-        ;; The coarse rings can miss a legal tile between a refinery and the
-        ;; map edge. Include integer centers in range of the exposed patches.
+        ;; The first turret maximizes mineral patches, with staffed gas as
+        ;; a tiebreaker. Subsequent turrets compare newly protected workers
+        ;; at normal mineral saturation (two per patch) and actual gas staffing.
+        (define weight (if first? (add1 (apply + (map cdr open-gas))) 2))
+        (define targets (append (for/list ([m (in-list exposed)]) (cons m weight)) open-gas))
         (define (axis-range coord)
-          (define xs (map coord exposed))
+          (define xs (map (lambda (t) (coord (car t))) targets))
           (in-range (ceiling (- (apply min xs) reach))
                     (add1 (floor (+ (apply max xs) reach)))))
         (define ys (axis-range cdr))
         (define reach2 (sqr reach))
-        ;; Rank by new patches covered. Break ties by keeping the farthest
-        ;; covered patch closer to the tower, leaving room for moving targets.
+        ;; Break ties by the distance to the farthest covered resource.
         (define ranked
           (for*/list ([x (axis-range car)] [y ys]
                       #:when (<= (dist2d tx ty x y) 13.0) ; physics: local mineral radius
                       #:do [(define-values (hits farthest)
-                              (for/fold ([n 0] [d 0.0]) ([m (in-list exposed)])
+                              (for/fold ([n 0] [d 0.0]) ([t (in-list targets)])
+                                (define m (car t))
                                 (define d2 (+ (sqr (- x (car m))) (sqr (- y (cdr m)))))
-                                (if (<= d2 reach2) (values (add1 n) (max d d2)) (values n d))))]
+                                (if (<= d2 reach2) (values (+ n (cdr t)) (max d d2)) (values n d))))]
                       #:when (positive? hits))
             (cons (- (* hits (add1 reach2)) farthest) (cons x y))))
         (map cdr (sort ranked > #:key car))])]))
 
-(define (pick-mineral-aa-gap canon loci min-pts towers choose)
+(define (pick-mineral-aa-gap canon loci min-pts towers choose [gas-pts '()])
   (and (pair? towers)
        (for/or ([locus (in-list loci)])
          (match-define (list _ _ _ _ height tx ty) locus)
-         (define sites (mineral-aa-gap-sites canon min-pts tx ty towers))
+         (define sites (mineral-aa-gap-sites canon min-pts tx ty towers gas-pts))
          (and (pair? sites) (choose sites height)))))
 
 ;; Generates defense candidates around critical infrastructure anchors within `9.5` tiles.
@@ -6854,6 +6878,7 @@
       [(eq? canon 'missile-turret)
        (define existing-turrets (filter-ally-structures-by-syms ally-bldgs '(missile-turret)))
        (define turret-pts (simcity-point-list existing-turrets bx-f by-f))
+       (define refs (staffed-refineries ally-bldgs))
        (define base-loci
          (simcity-active-base-mineral-loci ally-bldgs '(command-center orbital-command planetary-fortress)
                                            min-pts geyser-pts bx-f by-f nx-f ny-f grids-ok? w h href main-h))
@@ -6871,11 +6896,16 @@
              (and (not (simcity-locus-covered? mcx0 mcy0 turret-pts 9.0))
                   (let ([mc (rank-mineral-aa-sites canon
                               (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0) min-pts tx0 ty0)])
-                    (or (first-valid mc th-h (list matrix-aabb))
-                        (first-valid mc #f (list matrix-aabb) #f)))))
+                    (or (and grids-ok? (pair? refs)
+                             (first-valid
+                              (mineral-aa-gap-sites canon min-pts tx0 ty0 turret-pts refs #:allow-first? #t)
+                              th-h (list matrix-aabb)))
+                        (first-valid mc th-h (list matrix-aabb))
+                        (first-valid mc #f (list matrix-aabb) grids-ok?)))))
            (pick-mineral-aa-gap canon base-loci min-pts turret-pts
                                 (lambda (sites height)
-                                  (first-valid sites height (list matrix-aabb) grids-ok?)))
+                                  (first-valid sites height (list matrix-aabb) grids-ok?))
+                                refs)
            (for/or ([anc (in-list anchors)])
              (define ax0 (car anc))
              (define ay0 (cadr anc))
@@ -6883,10 +6913,10 @@
              (and (not (simcity-locus-covered? ax0 ay0 turret-pts 9.5))
                   (let ([ac (simcity-anchor-def-cands ax0 ay0)])
                     (or (first-valid ac ah0 (list matrix-aabb))
-                        (first-valid ac #f (list matrix-aabb) #f)))))
+                        (first-valid ac #f (list matrix-aabb) grids-ok?)))))
            (let ([fb (simcity-mineral-line-def-cands min-cx min-cy away-ux away-uy bx-f by-f)])
              (or (first-valid fb main-h (list matrix-aabb))
-                 (first-valid fb #f (list matrix-aabb) #f))))]
+                 (first-valid fb #f (list matrix-aabb) grids-ok?))))]
       ;; 5. Tech buildings (Engineering Bay, Armory, Fusion Core, Ghost Academy) alongside main pocket outside matrix
       [else
        (define cands
@@ -8867,7 +8897,10 @@
            ordered
            (let ([towers (simcity-point-list (filter-ally-structures-by-syms ally-bldgs (list canon))
                                              tx0 ty0)])
-             (append (mineral-aa-gap-sites canon min-pts tx0 ty0 towers) ordered)))]
+             (define gas (if (eq? canon 'missile-turret) (staffed-refineries ally-bldgs) '()))
+             (append (mineral-aa-gap-sites canon min-pts tx0 ty0 towers gas
+                                           #:allow-first? (and grids-ok? (pair? gas)))
+                     ordered)))]
       [else
        (let ([raw-def
               (if (memq canon '(shield-battery bunker spine-crawler))
