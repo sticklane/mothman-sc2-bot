@@ -409,12 +409,28 @@ def compute_macro_leak_metrics(ability_accepted: dict[str, int]) -> dict[str, An
     }
 
 
+def set_squad_playable(marker: Path, state: dict[str, Any]) -> None:
+    """Publish this observation's action gate before sending it to this bot.
+
+    Setup observations include real contacts (e.g. during carrier fill). The
+    trace must wait for the proxy to release the roster, even if no order is
+    sent. Each bot has a private marker and observes it before its next step.
+    """
+    playable = state["phase"] == "fighting" and state["p1_start_cnt"] > 0
+    if playable != marker.exists():
+        if playable:
+            marker.touch()
+        else:
+            marker.unlink()
+
+
 def attach_squad_events(rounds: list[dict[str, Any]], side: str, path: Path) -> None:
     """Route one duel bot's log by opening frame. Keep unfinished observations."""
     key = f"{side}_squad_events"
     # A process can span several drills. Only a close from the same drill
     # can label an open, even when the bot emits it during the next fight.
     windows: dict[int, tuple[dict[str, Any], int, int]] = {}
+    injected_hp: set[int] = set()
 
     def reject_nonfinite(token: str) -> None:
         raise ValueError(token)
@@ -439,19 +455,34 @@ def attach_squad_events(rounds: list[dict[str, Any]], side: str, path: Path) -> 
             kind = event.get("event")
             if kind == "open":
                 matches = [r for r in rounds if r["start_loop"] <= frame <= r["end_loop"]]
-                if len(matches) != 1:
+                # The last observation can close a window. It cannot start
+                # one because the proxy no longer forwards actions then.
+                if len(matches) != 1 or frame == matches[0]["end_loop"]:
                     continue
                 owner = matches[0]
                 if ident in windows and windows[ident][0] is not owner:
                     continue
                 windows[ident] = (owner, frame, owner["end_loop"])
+                if frame == owner["start_loop"]:
+                    # The first playable observation predates debug writes.
+                    # Preserve its actual commands, but a life override must
+                    # never become measured combat damage on either side.
+                    changed = set(owner.get("p1_hp_override_tags", []))
+                    roster = event.get("ally" if side == "p1" else "enemy", [])
+                    if changed and any(u.get("tag") in changed for u in roster):
+                        event["health_override"] = True
+                        injected_hp.add(ident)
+                    if "energy_override" in owner.get("fight_snapshots", {}).get("flags", []):
+                        event["energy_override"] = True
             elif kind in ("decision", "close") and ident in windows:
                 owner, opened, until = windows[ident]
                 if not opened <= frame <= owner["end_loop"]:
                     continue
                 if kind == "close":
                     windows[ident] = (owner, opened, frame)
-                elif frame > until:
+                    if ident in injected_hp:
+                        continue
+                elif frame > until or frame == owner["end_loop"]:
                     continue
             else:
                 continue
@@ -5224,6 +5255,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                     bot_dir1 = _prepare_bot_dir(bname1, our_race, bpath1)
                     bot_dir2 = _prepare_bot_dir(bname2, enemy_race, bpath2) if opp_mode == "self" else None
+                    playable1 = bot_dir1 / "squad-playable"
+                    playable2 = bot_dir2 / "squad-playable" if bot_dir2 else None
 
                     dstate: dict[str, Any] = {
                         "analyzer": None,
@@ -6308,6 +6341,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         keep_enemy_th=keep_p1_th,
                                         enemy_orig_th_pos=dstate["p1_orig_th_pos"],
                                     )
+                                    if playable2 is not None:
+                                        set_squad_playable(playable2, dstate)
 
                                 await bot_ws2.send_bytes(resp.SerializeToString())
                                 if dstate["done"].is_set():
@@ -6544,6 +6579,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_spec": p1_lbl,
                             "p2_spec": p2_lbl,
                             "p1_start_cnt": dstate["p1_start_cnt"],
+                            "p1_hp_override_tags": dstate["p1_hp_override_tags"],
                             "p2_start_cnt": dstate["p2_start_cnt"],
                             "p1_start_types": dstate["p1_start_types"],
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
@@ -7850,6 +7886,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_ability_counts"] = {}
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
+                                        dstate["p1_hp_override_tags"] = []
                                         dstate["last_forces"] = ([], [])
                                         dstate.pop("fight_snapshots", None)
                                         dstate["cover_observation"] = {}
@@ -8071,6 +8108,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 pct_h = _p1_hp_target_pct(u_h)
                                                 if pct_h is not None and pct_h < 0.999 and float(getattr(u_h, "health_max", 0.0)) > 0.0:
                                                     tgt_hp = max(1.0, round(float(u_h.health_max) * pct_h, 1))
+                                                    dstate["p1_hp_override_tags"].append(int(u_h.tag))
                                                     init_val_cmds.append(
                                                         debug_pb2.DebugCommand(
                                                             unit_value=debug_pb2.DebugSetUnitValue(
@@ -8486,6 +8524,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         keep_enemy_th=keep_p2_th,
                                         enemy_orig_th_pos=dstate["p2_orig_th_pos"],
                                     )
+                                    set_squad_playable(playable1, dstate)
 
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
@@ -8535,7 +8574,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         assert bot_dir2 is not None
                         bot_log2 = (bot_dir2 / "bot.log").open("wb")
                         bot_proc2 = subprocess.Popen(
-                            bot_cmd2, cwd=str(bot_dir2), env=bot_env,
+                            bot_cmd2, cwd=str(bot_dir2), env=dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(playable2)),
                             stdout=bot_log2, stderr=subprocess.STDOUT,
                         )
                     else:
@@ -8550,7 +8589,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     )
                     bot_log1 = (bot_dir1 / "bot.log").open("wb")
                     bot_proc1 = subprocess.Popen(
-                        bot_cmd1, cwd=str(bot_dir1), env=bot_env,
+                        bot_cmd1, cwd=str(bot_dir1), env=dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(playable1)),
                         stdout=bot_log1, stderr=subprocess.STDOUT,
                     )
                     async def _watch_done_or_crash() -> None:

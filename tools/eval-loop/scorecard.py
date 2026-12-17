@@ -3,6 +3,7 @@
 import json
 import re
 from collections import Counter
+from datetime import UTC, datetime
 from functools import lru_cache
 from html import escape
 from pathlib import Path
@@ -130,34 +131,141 @@ def metadata(path, stamp):
     return document(path)
 
 
-def standings(root):
+ENTRIES = {
+    f"Mothman-{race}{suffix}": version
+    for race in "PTZX"
+    for suffix, version in (("", "v1"), ("2", "v2"), ("C", "vc"))
+}
+
+
+def utc_time(value):
+    """Normalize offset-aware AI Arena timestamps before comparing snapshots."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo:
+            return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def replay_snapshot(arena):
+    """Use one complete competition 38 GraphQL refresh, never a mix of entries."""
+    best = None
+    for path in sorted(arena.glob("replay-review-*/coverage.json")):
+        doc = document(path)
+        at = utc_time(doc.get("updated_at"))
+        roster = doc.get("bots")
+        if (
+            not at
+            or doc.get("competition_id", 38) != 38
+            or not isinstance(roster, dict)
+            or roster.keys() != ENTRIES.keys()
+            or (best and at <= best[0])
+        ):
+            continue
+        bots = []
+        for name, row in roster.items():
+            if not isinstance(row, dict):
+                break
+            uploaded = utc_time(row.get("uploaded_at"))
+            if (
+                row.get("active") is not True
+                or type(row.get("elo")) is not int
+                or row["elo"] <= 0
+                or row.get("version", ENTRIES[name]) != ENTRIES[name]
+                or not uploaded
+                or uploaded > at
+            ):
+                break
+            bots.append(
+                {"name": name, "elo": row["elo"], "updated": uploaded.isoformat()}
+            )
+        else:
+            best = at, path, bots, doc
+    return best
+
+
+def standings(root, snapshot=None):
     """Use dated competition standings, excluding inactive and unranked accounts."""
     latest = None
+    if snapshot is None:
+        snapshot = replay_snapshot(root.resolve().parent.parent)
     for path in (root / "ratings").glob("*.json"):
         report = document(path)
+        at = utc_time(report.get("at"))
         if (
-            isinstance(report.get("at"), str)
-            and isinstance(report.get("run_id"), int)
-            and isinstance(report.get("bots"), list)
-            and (not latest or report["at"] > latest["at"])
+            not at
+            or type(report.get("run_id")) is not int
+            or report.get("competition_id", 38) != 38
+            or not isinstance(report.get("bots"), list)
         ):
-            latest = report
-    if not latest:
-        return None
-    bots = sorted(
-        (
+            continue
+        bots = [
             b
-            for b in latest["bots"]
-            if b.get("active") is True
-            and isinstance(b.get("elo"), int)
+            for b in report["bots"]
+            if isinstance(b, dict)
+            and b.get("active") is True
+            and type(b.get("elo")) is int
             and b["elo"] > 0
-            and b.get("name", "").startswith("Mothman-")
-        ),
-        key=lambda b: -b["elo"],
+            and isinstance(b.get("name"), str)
+            and b["name"] in ENTRIES
+        ]
+        if snapshot and (
+            len(bots) != len(ENTRIES) or {b["name"] for b in bots} != ENTRIES.keys()
+        ):
+            continue
+        if bots and (not latest or at > latest[0]):
+            latest = (
+                at,
+                {
+                    "at": at.isoformat().replace("+00:00", "Z"),
+                    "run_id": report["run_id"],
+                    "bots": bots,
+                },
+            )
+    if snapshot and (not latest or snapshot[0] >= latest[0]):
+        at, path, bots, _ = snapshot
+        latest = at, {"at": at.isoformat(), "source": path.parent.name, "bots": bots}
+    if latest:
+        latest[1]["bots"].sort(key=lambda b: -b["elo"])
+        return latest[1]
+    return None
+
+
+def upload_time(bot):
+    updated = utc_time(bot.get("updated"))
+    return updated.strftime("%Y-%m-%d %H:%M:%S") if updated else "Unknown"
+
+
+def recent_summary(root, latest):
+    """Only combine the results and ratings from the same replay refresh."""
+    recent = document(root / "performance.json").get("recent")
+    if not isinstance(recent, dict) or recent.get("at") != latest["at"]:
+        return ""
+    games = recent.get("games")
+    since = utc_time(recent.get("since"))
+    if not games or not isinstance(games, list) or not since:
+        return ""
+    counts = Counter()
+    for g in games:
+        if (
+            not isinstance(g, dict)
+            or g.get("result") not in ("win", "loss", "tie")
+            or type(g.get("delta")) is not int
+            or type(g.get("after_upload")) is not bool
+        ):
+            return ""
+        counts[g["result"]] += 1
+        counts["delta"] += g["delta"]
+        counts["after"] += g["after_upload"]
+    return (
+        f"<p>Since {since:%Y-%m-%d %H:%M} UTC · {len(games)} games against other teams · "
+        f"{counts['win']}W / {counts['tie']}D / {counts['loss']}L · {counts['delta']:+d} net Elo. "
+        f"{counts['after']} games started since each bot’s latest upload.</p>"
     )
-    if not bots:
-        return None
-    return {"at": latest["at"], "run_id": latest["run_id"], "bots": bots}
 
 
 def latest_report(root, target):
@@ -194,16 +302,18 @@ def latest_report(root, target):
             cells.append(f'<td><b>{score}</b><br><span class="note">{gap}</span></td>')
         matrix.append(f"<tr><th>{race}</th>{''.join(cells)}</tr>")
     history = (
-        '<p><a href="performance.html">Explore matchup and archetype Elo</a> · Filter by entry, race and date, then review individual games.</p>'
+        '<p><a href="performance.html">Review recent results and historical matchup Elo</a> · Filter by entry, race and date, then review individual games.</p>'
         if has_history
         else ""
     )
-    date = escape(latest["at"][:16].replace("T", " "))
-    url = (
-        f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
-    )
+    date = escape(latest["at"][:19].replace("T", " "))
+    if "source" in latest:
+        source = f"AI Arena competition 38 · Replay refresh on {date} UTC"
+    else:
+        url = f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
+        source = f'<a href="{url}">Standings on {date} UTC</a>'
     rows = "".join(
-        f"<tr><td>{escape(b['name'])}</td><td>{b['elo']:,}</td><td>{max(0, target - b['elo'])}</td><td>{escape(b.get('updated', '')[:10])}</td></tr>"
+        f"<tr><td>{escape(b['name'])}</td><td>{b['elo']:,}</td><td>{max(0, target - b['elo'])}</td><td>{upload_time(b)}</td></tr>"
         for b in bots
     )
     return (
@@ -212,14 +322,19 @@ def latest_report(root, target):
     <h2>{reached} of 12 entries at {target:,} or higher</h2>
     <table><thead><tr><th>Race</th><th>Standard v1</th><th>Standard v2</th><th>Cheese</th></tr></thead>
     <tbody>{"".join(matrix)}</tbody></table>
+    {recent_summary(root, latest)}
     {history}
-    <p><a href="{url}">Standings on {date} UTC</a>. These ratings belong to deployed bots. Local test games do not change them.</p>
+    <p>{source}. These ratings belong to deployed bots. Local test games do not change them.</p>
     <details><summary>All {len(bots)} active bots</summary>
     <table><thead><tr><th>Bot</th><th>Rating</th><th>Gap</th><th>Last upload (UTC)</th></tr></thead><tbody>{rows}</tbody></table></details></section>""",
     )
 
 
 def ladder(root, target=1700):
+    root = root.resolve()
+    report = latest_report(root, target)
+    if report:
+        return report[1]
     source = root.parent.parent / "prod_aiarena"
     latest = {}
     for path in source.glob("run_*/aiarena-replays/*_meta.json"):
@@ -237,9 +352,6 @@ def ladder(root, target=1700):
                 latest[name] = date, elo
         except (KeyError, TypeError, OSError, AttributeError):
             continue
-    report = latest_report(root, target)
-    if report and all(t <= report[0] for t, _ in latest.values()):
-        return report[1]
     if not latest:
         return ""
     name = max(latest, key=lambda k: latest[k][1])

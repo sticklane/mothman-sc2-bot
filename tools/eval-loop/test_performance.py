@@ -10,6 +10,96 @@ import performance
 
 
 class EstimateTest(unittest.TestCase):
+    def test_replay_results_keep_rolled_race_upload_and_elo_separate(self):
+        from scorecard import ENTRIES, ladder
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("performance.collect") as collect,
+        ):
+            root = Path(tmp) / "eval-loop/runtime"
+            root.mkdir(parents=True)
+            folder = Path(tmp) / "replay-review-current"
+            folder.mkdir()
+            bot = "Mothman-XC"
+            game = {
+                "id": 1,
+                "name": bot,
+                "enemy": "visitor",
+                "version": "vc",
+                "race": "Z",
+                "matchup": "ZvP",
+                "time": "2026-12-17T11:00:00-01:00",
+                "delta": -5,
+                "reason": "PLAYER1WIN",
+                "outcome": "LOSS",
+                "deaths": ["private"],
+                "opp_elo_before": 1000,
+            }
+            before = game | {
+                "id": 2,
+                "race": "P",
+                "matchup": "PvZ",
+                "time": "2026-12-17T11:59:59Z",
+                "delta": 4,
+                "outcome": "WIN",
+            }
+            games = [
+                game,
+                game,
+                before,
+                game | {"id": 3, "enemy": "Mothman-P"},
+                game | {"id": 4, "delta": False},
+                game | {"id": 5, "time": "garbage"},
+                game | {"id": 6, "race": "T"},
+                game | {"id": 7, "reason": "INITIALIZATIONERROR"},
+                game | {"id": 8, "name": "Mothman-PC"},
+                game | {"id": 9},
+                game | {"id": 9, "delta": -2},
+                game | {"id": 10, "outcome": "TIE"},
+                game | {"id": 11, "time": "2026-12-17T19:00:00Z"},
+                game | {"id": 13},
+            ]
+            report = {
+                "updated_at": "2026-12-17T13:00:00Z",
+                "since": "2026-12-17T08:00:00Z",
+                "listing_regressions": [{"name": bot, "id": 13}],
+                "bots": {
+                    name: {
+                        "elo": 1400,
+                        "version": version,
+                        "active": True,
+                        "uploaded_at": "2026-12-17T12:00:00Z",
+                    }
+                    for name, version in ENTRIES.items()
+                },
+                "expected": [[g["id"], g["name"]] for g in games],
+            }
+            (folder / "coverage.json").write_text(json.dumps(report))
+            (folder / "all-events.json").write_text(
+                json.dumps(games + [game | {"id": 12}, None])
+            )
+            collect.return_value = {"games": [], "excluded": {}}
+            performance.publish(root)
+            result = json.loads((root / "performance.json").read_text())
+            self.assertEqual(result["games"], [])
+            rows = result["recent"]["games"]
+            self.assertEqual(
+                [(r["mu"], r["delta"], r["after_upload"]) for r in rows],
+                [("PvZ", 4, False), ("ZvP", -5, True)],
+            )
+            self.assertEqual(
+                result["recent"]["excluded"]["Conflicting match copies"], 1
+            )
+            self.assertEqual(len(result["ladder"]["uploads"]), 12)
+            self.assertNotIn("elo", rows[0])
+            self.assertNotIn("private", json.dumps(result))
+            self.assertTrue((root / "performance.html").is_file())
+            self.assertIn("1W / 0D / 1L · -1 net Elo", ladder(root))
+            report["updated_at"] = "2026-12-17T14:00:00Z"
+            (folder / "coverage.json").write_text(json.dumps(report))
+            self.assertNotIn("net Elo", ladder(root))
+
     def test_matrix_keeps_dated_ladder_separate_from_archived_performance(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -99,6 +189,26 @@ class EstimateTest(unittest.TestCase):
             self.assertNotIn("private", json.dumps(data))
             (folder / "1_meta.json").write_text(json.dumps(meta | {"result": "win"}))
             self.assertFalse(performance.collect(root)["games"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_recent_record_uses_reported_changes_and_upload_times(self):
+        page = Path(__file__).with_name("performance.html").read_text()
+        code = page[page.index("function record(") : page.index("const utc =")]
+        subprocess.run(
+            [
+                "node",
+                "-e",
+                code
+                + """
+                const g=(result,delta,after_upload)=>({result,delta,after_upload});
+                const sample=[g('win',5,false),g('tie',-1,true),g('loss',-6,true)];
+                require('assert').deepStrictEqual(record(sample),{
+                  wdl:'1 / 1 / 1',delta:-2,after:2
+                });
+                """,
+            ],
+            check=True,
+        )
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_estimator(self):

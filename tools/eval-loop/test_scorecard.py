@@ -8,12 +8,14 @@ from unittest.mock import patch
 
 import host_replays
 from scorecard import (
+    ENTRIES,
     comparison,
     gallery,
     ladder,
     new_references,
     order_panel,
     scorecard,
+    standings,
     summarize,
 )
 from worker_drills import paired_losses, panel, replay_loss
@@ -243,6 +245,65 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("15 seconds", page)
         self.assertIn("retry limit", page)
         self.assertIn("0 counted", page)
+
+    def test_latest_complete_replay_refresh_supersedes_older_actions_report(self):
+        ratings = self.root / "ratings"
+        ratings.mkdir()
+        (ratings / "old.json").write_text(
+            json.dumps(
+                {
+                    "run_id": 3,
+                    "at": "2026-12-14T00:00:00Z",
+                    "bots": [{"name": "Mothman-X", "active": True, "elo": 1500}],
+                }
+            )
+        )
+        bots = {
+            name: {
+                "active": True,
+                "version": version,
+                "elo": 1420,
+                "uploaded_at": "2026-12-17T18:21:27+01:00",
+            }
+            for name, version in ENTRIES.items()
+        }
+
+        def snapshot(key, time, entries):
+            path = self.root.parent.parent / ("replay-review-" + key)
+            path.mkdir()
+            (path / "coverage.json").write_text(
+                json.dumps({"updated_at": time, "bots": entries})
+            )
+
+        snapshot("complete", "2026-12-17T20:41:05+00:00", bots)
+        snapshot(
+            "earlier",
+            "2026-12-17T21:00:00+01:00",
+            {k: v | {"elo": 1450} for k, v in bots.items()},
+        )
+        snapshot("partial", "2026-12-17T21:12:12Z", {"Mothman-X": bots["Mothman-X"]})
+        for i, change in enumerate(
+            [
+                {"active": False},
+                {"elo": True},
+                {"uploaded_at": "broken"},
+                {"uploaded_at": "2026-12-18T02:00:00Z"},
+                {"version": "vc"},
+            ]
+        ):
+            snapshot(
+                str(i),
+                "2026-12-17T22:00:00Z",
+                bots | {"Mothman-X": bots["Mothman-X"] | change},
+            )
+        report = standings(self.root)
+        self.assertEqual(len(report["bots"]), 12)
+        self.assertEqual(report["source"], "replay-review-complete")
+        page = ladder(self.root)
+        self.assertIn("1,420", page)
+        self.assertIn("2026-12-17 20:41", page)
+        self.assertIn("2026-12-17 17:21:27", page)
+        self.assertNotIn("actions/runs", page)
 
     def test_latest_standings_exclude_inactive_bots(self):
         folder = self.root / "ratings"

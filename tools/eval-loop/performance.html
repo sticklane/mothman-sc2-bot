@@ -197,6 +197,7 @@
       flex-wrap: wrap;
     }
     .line select {
+      max-width: 100%;
       width: auto;
       font-size: 14px;
     }
@@ -244,18 +245,6 @@
   </style>
   <nav><a href="dashboard.html">← Local evaluation</a><a href="performance.json">Match data</a></nav>
   <h1>Where do we lose ground?</h1>
-  <p id="source"></p>
-  <details id="overview" open>
-    <summary>Ratings by entry and opponent race</summary>
-    <p class="small" id="rating-date"></p>
-    <div class="scroll">
-      <table>
-        <thead><tr><th>Entry</th><th>AI Arena</th><th>vs Protoss</th><th>vs Terran</th><th>vs Zerg</th></tr></thead>
-        <tbody id="matrix"></tbody>
-      </table>
-    </div>
-    <p class="small">Select an estimate to see the matchups below. Each cell shows estimated Elo and game count across the full archive. An asterisk marks fewer than ten games. Random entries combine all races rolled here.</p>
-  </details>
   <div class="controls">
     <label>Entry or group<select id="who"></select></label>
     <label
@@ -277,9 +266,55 @@
     <label>From<input type="date" id="from" /></label><label>Through<input type="date" id="to" /></label
     ><button id="reset">Reset</button>
   </div>
+  <section id="recent" hidden>
+    <div class="line">
+      <h2>Recent AI Arena results</h2>
+      <select id="recentPeriod" aria-label="Recent games by upload time">
+        <option value="all">All recent games</option>
+        <option value="after">Since each entry’s last upload</option>
+        <option value="before">Before each entry’s last upload</option>
+      </select>
+      <select id="recentGroup" aria-label="Group recent games">
+        <option value="bot">By entry</option>
+        <option value="entry-match">By entry and matchup</option>
+        <option value="mu">By matchup</option>
+      </select>
+    </div>
+    <p id="refresh" class="small"></p>
+    <p id="recentTotal" aria-live="polite"></p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th id="recentLabel">Entry</th><th>AI Arena Elo</th><th>W / D / L</th><th>Net Elo</th><th>Last upload (UTC)</th><th>Games since upload</th></tr></thead>
+        <tbody id="recentRows"></tbody>
+      </table>
+    </div>
+    <details>
+      <summary>Review recent matches</summary>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Started (UTC)</th><th>Match</th><th>Entry</th><th>Race played</th><th>Opponent</th><th>Result</th><th>Elo change</th><th>Last upload</th></tr></thead>
+          <tbody id="recentGames"></tbody>
+        </table>
+      </div>
+    </details>
+    <p class="small">Net Elo sums recorded changes against other teams. The upload split compares game start times with each entry’s latest upload and cannot confirm which build played. Random games use the race rolled.</p>
+  </section>
+  <h2>Historical performance Elo</h2>
+  <p id="source"></p>
+  <details id="overview">
+    <summary>Historical matchup estimates beside the latest verified ratings</summary>
+    <p class="small" id="rating-date"></p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Entry</th><th>AI Arena</th><th>vs Protoss</th><th>vs Terran</th><th>vs Zerg</th></tr></thead>
+        <tbody id="matrix"></tbody>
+      </table>
+    </div>
+    <p class="small">Select an estimate to see the matchups below. Each cell shows estimated Elo and game count across the full archive. An asterisk marks fewer than ten games. Random entries combine all races rolled here.</p>
+  </details>
   <div class="numbers" id="stats" aria-live="polite"></div>
   <div class="line">
-    <h2>Performance Elo</h2>
+    <h2>Historical breakdown</h2>
     <select id="group" aria-label="Break down results by">
       <option value="mu">By matchup</option>
       <option value="theirs">By opponent archetype</option>
@@ -500,7 +535,56 @@
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       };
     }
+    function record(games) {
+      const counts = {win: 0, tie: 0, loss: 0};
+      let delta = 0, after = 0;
+      for (const g of games) {
+        counts[g.result]++;
+        delta += g.delta;
+        if (g.after_upload) after++;
+      }
+      return {wdl: [counts.win, counts.tie, counts.loss].join(" / "), delta, after};
+    }
+    const utc = (at) => at.slice(0, 19).replace("T", " ");
+    function showRecent() {
+      const recent = dataset.recent;
+      if (!recent) return;
+      byId("recent").hidden = false;
+      const period = byId("recentPeriod").value, mode = byId("recentGroup").value;
+      const games = recent.games.filter((g) => scope(g) && (period === "all" || (period === "after") === g.after_upload));
+      const total = record(games), groups = new Map();
+      byId("refresh").textContent = "Replay window from " + utc(recent.since) + " to " + utc(recent.at) + " UTC." +
+        (ladder ? " AI Arena ratings as of " + utc(ladder.at) + " UTC." : "");
+      byId("recentTotal").textContent = games.length
+        ? games.length + " external games · " + total.wdl + " W / D / L · " + signed(total.delta) + " Elo · " + total.after + " started since upload"
+        : "No verified external games for these filters.";
+      for (const g of games) {
+        const key = label(g, mode);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(g);
+      }
+      byId("recentLabel").textContent = {bot: "Entry", "entry-match": "Entry and matchup", mu: "Matchup"}[mode];
+      const rows = byId("recentRows"), list = byId("recentGames");
+      rows.replaceChildren();
+      list.replaceChildren();
+      for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+        const stats = record(group), tr = add(rows, "tr", "");
+        const bot = mode === "mu" ? null : group[0].bot;
+        add(tr, "td", key);
+        add(tr, "td", bot && ladder?.ratings[bot] ? fmt(ladder.ratings[bot]) : "N/A");
+        add(tr, "td", stats.wdl);
+        add(tr, "td", signed(stats.delta), stats.delta < 0 ? "low" : stats.delta > 0 ? "pos" : "");
+        add(tr, "td", bot ? utc(recent.uploads[bot]) : "Varies");
+        add(tr, "td", stats.after);
+      }
+      for (const g of games.reverse()) {
+        const tr = add(list, "tr", "");
+        for (const value of [utc(g.at), g.id, g.bot, g.mu, g.opp, g.result, signed(g.delta), g.after_upload ? "After" : "Before"])
+          add(tr, "td", value);
+      }
+    }
     function render() {
+      showRecent();
       const selected = all.filter(scope),
         total = estimate(selected),
         blocks = byId("stats");
@@ -544,13 +628,10 @@
         ? "* Provisional. Only groups with results are shown. Ratings pool all versions selected above."
         : "No eligible games for these filters.";
     }
-    byId("source").textContent =
-      all.length +
-      " archived AI Arena games · " +
-      day(all[0]) +
-      " to " +
-      day(all.at(-1)) +
-      ". These estimates describe past games.";
+    byId("source").textContent = all.length
+      ? all.length + " archived AI Arena games from " + day(all[0]) + " to " + day(all.at(-1)) +
+        ". Recent replay results lack opponent pregame ratings and are excluded from these estimates."
+      : "No archived games with verified opponent pregame ratings.";
     byId("excluded").textContent =
       "Excluded from the archived downloads after matching by game ID. " +
       Object.entries(dataset.excluded)
@@ -575,9 +656,9 @@
     for (const item of document.querySelectorAll("select,input")) item.onchange = render;
     const ladder = dataset.ladder;
     byId("rating-date").textContent = ladder
-      ? "Official ratings on " + day(ladder) + " UTC. Matchup estimates use archived games through " + day(all.at(-1)) + "."
-      : "See the dashboard for official ratings. Matchup estimates use archived games through " + day(all.at(-1)) + ".";
-    for (const bot of new Set([...Object.keys(ladder?.ratings || {}), ...all.map(g=>g.bot)])) {
+      ? "AI Arena ratings as of " + utc(ladder.at) + " UTC."
+      : "See the dashboard for official ratings.";
+    for (const bot of new Set([...Object.keys(ladder?.ratings || {}), ...all.map(g=>g.bot), ...(dataset.recent?.games || []).map(g=>g.bot)])) {
       const row=add(byId("matrix"),"tr","");
       add(row,"td",bot);
       add(row,"td",ladder?.ratings[bot] ? fmt(ladder.ratings[bot]) : "Unverified");
@@ -597,7 +678,7 @@
         };
       }
     }
-    byId("overview").open=!location.hash;
+    byId("overview").open=!location.hash && !dataset.recent?.games.length;
     byId("reset").onclick = () => {
       for (const item of document.querySelectorAll("select,input")) {
         if (item.tagName === "SELECT") item.selectedIndex = 0;

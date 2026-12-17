@@ -162,19 +162,134 @@ def collect(arena):
     }
 
 
+@lru_cache(maxsize=2)
+def event_headers(path, stamp, size):
+    # The smaller situations index omits the result cause. Discard the bulky
+    # tracker events after reading the replay-derived races and listing data.
+    rows = json.loads(path.read_bytes())
+    if not isinstance(rows, list):
+        raise TypeError("Invalid replay listing")
+    fields = (
+        "id",
+        "name",
+        "enemy",
+        "matchup",
+        "race",
+        "version",
+        "time",
+        "outcome",
+        "reason",
+        "delta",
+    )
+    return [
+        {k: row.get(k) for k in fields} if isinstance(row, dict) else {} for row in rows
+    ]
+
+
+def recent(snapshot):
+    """Return only recorded outcomes. The listing lacks opponent pregame Elo."""
+    from scorecard import ENTRIES, utc_time
+
+    at, coverage, bots, doc = snapshot
+    since = utc_time(doc.get("since"))
+    path = coverage.with_name("all-events.json")
+    if not since or since > at:
+        return None
+    try:
+        expected = {tuple(pair) for pair in doc["expected"]}
+        unverified = {(g["id"], g["name"]) for g in doc.get("listing_regressions", [])}
+        stat = path.stat()
+        events = event_headers(path, stat.st_mtime_ns, stat.st_size)
+    except (KeyError, TypeError, OSError, ValueError):
+        return None
+    uploaded = {b["name"]: utc_time(b["updated"]) for b in bots}
+    rejected = Counter()
+    games = {}
+    conflicts = set()
+    for r in events:
+        mid = r.get("id")
+        bot = r.get("name")
+        if (
+            type(mid) is not int
+            or mid < 1
+            or not isinstance(bot, str)
+            or bot not in ENTRIES
+        ):
+            rejected["Invalid entry"] += 1
+            continue
+        opp, mu = r["enemy"], r["matchup"]
+        if not isinstance(opp, str) or not opp.strip():
+            rejected["Invalid opponent"] += 1
+            continue
+        if opp.strip().lower().startswith("mothman-"):
+            rejected["Self-play perspectives"] += 1
+            continue
+        started = utc_time(r["time"])
+        if (
+            (mid, bot) not in expected
+            or (mid, bot) in unverified
+            or r["version"] != ENTRIES[bot]
+            or not started
+            or not since <= started <= at
+            or not isinstance(mu, str)
+            or not MATCHUP.fullmatch(mu)
+            or mu[0] != r["race"]
+            or (bot[8] != "X" and mu[0] != bot[8])
+            or type(r["delta"]) is not int
+            or r["outcome"] not in ("WIN", "TIE", "LOSS")
+            or (
+                r["reason"] != "TIE"
+                if r["outcome"] == "TIE"
+                else r["reason"] not in ("PLAYER1WIN", "PLAYER2WIN")
+            )
+        ):
+            rejected["Invalid or unverified result"] += 1
+            continue
+        game = {
+            "id": mid,
+            "bot": bot,
+            "opp": opp,
+            "at": started.isoformat(),
+            "mu": mu,
+            "result": r["outcome"].lower(),
+            "delta": r["delta"],
+            "after_upload": started >= uploaded[bot],
+        }
+        if mid in games and games[mid] != game:
+            conflicts.add(mid)
+        games[mid] = game
+    for mid in conflicts:
+        del games[mid]
+        rejected["Conflicting match copies"] += 1
+    return {
+        "since": since.isoformat(),
+        "at": at.isoformat(),
+        "uploads": {name: dt.isoformat() for name, dt in uploaded.items()},
+        "games": sorted(games.values(), key=lambda g: (g["at"], g["id"])),
+        "excluded": dict(rejected),
+    }
+
+
 def publish(root):
-    from scorecard import standings
+    from scorecard import replay_snapshot, standings
 
     root = root.resolve()
     data = collect(root.parent.parent)
-    if not data["games"]:
+    snapshot = replay_snapshot(root.parent.parent)
+    if snapshot:
+        data["recent"] = recent(snapshot)
+    report = standings(root, snapshot)
+    if not data["games"] and not report and not data.get("recent"):
         return
-    report = standings(root)
     if report:
         data["ladder"] = {
             "at": report["at"],
             "ratings": {b["name"]: b["elo"] for b in report["bots"]},
         }
+        if "source" in report:
+            data["ladder"]["uploads"] = {
+                b["name"]: b["updated"] for b in report["bots"]
+            }
     for g in data["games"]:
         if not (root / "play" / (g["sha"] + ".review.js")).is_file():
             g["sha"] = ""

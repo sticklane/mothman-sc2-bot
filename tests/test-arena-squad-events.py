@@ -55,7 +55,7 @@ class TestSquadEvents(unittest.TestCase):
 
     def test_open_before_round_or_close_after_round_cannot_label_another_drill(self):
         start = event("open", 3, 99)
-        partial = event("open", 4, 260)
+        partial = event("open", 4, 259)
         result = self.attach(
             "p1",
             event("open", 1, 19),
@@ -75,7 +75,7 @@ class TestSquadEvents(unittest.TestCase):
         end = event("close", 2, 70)
         empty = event("decision", 2, 70, workers=[])
         other = event("open", 3, 80)
-        partial = event("decision", 3, 100, workers=[])
+        partial = event("decision", 3, 99, workers=[])
         result = self.attach(
             "p1",
             start,
@@ -89,6 +89,61 @@ class TestSquadEvents(unittest.TestCase):
             event("decision", 4, 153),
         )
         self.assertEqual(result, [[start, decision, end, empty, other, partial], []])
+
+    def test_setup_contacts_wait_for_playable_roster_per_bot(self):
+        p1 = self.log.parent / "ready1"
+        p2 = self.log.parent / "ready2"
+        state = {"phase": "carrier_fill", "p1_start_cnt": 0}
+        arena.set_squad_playable(p1, state)
+        self.assertFalse(p1.exists())
+        state["phase"] = "fighting"
+        arena.set_squad_playable(p1, state)
+        self.assertFalse(p1.exists())
+        state["p1_start_cnt"] = 4
+        arena.set_squad_playable(p1, state)
+        arena.set_squad_playable(p2, state)
+        self.assertTrue(p1.exists() and p2.exists())
+        state["phase"] = "clearing"
+        arena.set_squad_playable(p1, state)
+        self.assertFalse(p1.exists())
+        self.assertTrue(p2.exists())
+        state["phase"] = "done"
+        arena.set_squad_playable(p2, state)
+        self.assertFalse(p2.exists())
+
+    def test_terminal_frame_can_close_but_cannot_submit_an_order(self):
+        start = event("open", 1, 20)
+        close = event("close", 1, 100)
+        rows = self.attach(
+            "p1", start, event("decision", 1, 100), close, event("open", 2, 100)
+        )
+        self.assertEqual(rows, [[start, close], []])
+
+    def test_injected_damage_censors_only_affected_opening_rosters(self):
+        self.rows[0].update(
+            p1_hp_override_tags=[41], fight_snapshots={"flags": ["energy_override"]}
+        )
+        for side, units in [("p1", "ally"), ("p2", "enemy")]:
+            first = event(
+                "open", 1, 20, **{units: [{"tag": 41}]}, wire=[{"result": False}]
+            )
+            other = event("open", 2, 20, **{units: [{"tag": 42}]})
+            later = event("open", 3, 24, **{units: [{"tag": 41}]})
+            close2 = event("close", 2, 100)
+            close3 = event("close", 3, 100)
+            rows = self.attach(
+                side, first, other, later, event("close", 1, 100), close2, close3
+            )
+            self.assertEqual(
+                rows[0],
+                [
+                    dict(first, health_override=True, energy_override=True),
+                    dict(other, energy_override=True),
+                    later,
+                    close2,
+                    close3,
+                ],
+            )
 
     def test_side_ids_are_local_to_one_bot_process(self):
         one = event("open", 5, 33)

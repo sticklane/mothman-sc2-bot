@@ -61,7 +61,10 @@
      (and row (hash-set row 'result result))]
     [_ #f]))
 
-(define ((squad-observer t) frame reset? fp deaths views defenders proposals admitted defense)
+(define ((squad-observer t [marker (getenv "MOTHMAN_TRACE_PLAYABLE")])
+         frame reset? fp deaths views defenders proposals admitted defense)
+  ;; Only local multi-drill proxies publish this gate. Never use it for play.
+  (define playable? (or (not marker) (file-exists? marker)))
   (define active (trace-active t))
   ;; Preserve unmatched opens as censored observations across drill boundaries.
   (when (or reset? (< frame (trace-last t))) (hash-clear! active) (set-trace-previous! t '()))
@@ -100,7 +103,7 @@
   ;; Keep this as context on the original window, never another training example.
   (define previous (trace-previous t))
   (define defense-window (hash-ref active 'worker-defense #f))
-  (when (and defense-window
+  (when (and playable? defense-window
              (for/or ([tag (in-list previous)]) (not (memv tag defenders))))
     (define tags (remove-duplicates (append previous defenders)))
     (define anchor (for/or ([tag (in-list tags)]) (hash-ref allies tag #f)))
@@ -116,21 +119,27 @@
         (hasheq 'event "close" 'id id 'frame frame 'dead (hash-keys dead)
                 'ally (units ours allies) 'enemy (units theirs enemies)
                 'defenders defenders))
-      (set-trace-pending! t (cons (cons #f close) (trace-pending t)))
+      ;; A terminal duel observation may have no subsequent action response.
+      (if playable?
+          (set-trace-pending! t (cons (cons #f close) (trace-pending t)))
+          (emit! t close))
       (hash-remove! active name)))
+  ;; The last observation can complete a window. Unfinished windows stay
+  ;; censored even if another drill starts without a runtime reset.
+  (unless playable? (hash-clear! active))
   (for ([sv (in-list views)]
-        #:when (and (pair? (squad-view-unit-tags sv))
+        #:when (and playable? (pair? (squad-view-unit-tags sv))
                     (not (hash-has-key? active (squad-view-id sv)))))
     (open! (squad-view-id sv) (squad-view-state sv) (squad-view-unit-tags sv)
            (squad-view-centroid-x sv) (squad-view-centroid-y sv) (squad-view-verdict sv)))
-  (when (and (pair? defenders) (not (hash-has-key? active 'worker-defense)))
+  (when (and playable? (pair? defenders) (not (hash-has-key? active 'worker-defense)))
     (define-values (x y n)
       (for/fold ([x 0.0] [y 0.0] [n 0]) ([tag (in-list defenders)]
                                          #:do [(define u (hash-ref allies tag #f))]
                                          #:when u)
         (values (+ x (hash-ref u 'x)) (+ y (hash-ref u 'y)) (add1 n))))
     (when (positive? n) (open! 'worker-defense 'defend defenders (/ x n) (/ y n) #f)))
-  (set-trace-previous! t defenders))
+  (set-trace-previous! t (if playable? defenders '())))
 
 (define (finish-squad-frame! t sent results)
   ;; SC2 returns one status per encoded action, including camera commands.
@@ -147,3 +156,34 @@
        (emit! t (hash-set row 'wire wire))]
       [else (emit! t row)]))
   (set-trace-pending! t '()))
+
+(module+ test
+  (require rackunit racket/file)
+  (define marker (make-temporary-file))
+  (define out (open-output-string))
+  (define t (make-squad-trace out))
+  (define observe (squad-observer t marker))
+  (define (step frame)
+    (define ally (hasheq 'id 1 'type 'probe 'x 40.0 'y 40.0 'hp 40))
+    (define enemy (hash-set* ally 'id 2 'type 'zergling))
+    (observe frame #f (build-frame-perception frame (list ally) '() (list enemy) '())
+             '() '() '(1) '() '() (hasheq)))
+  (dynamic-wind
+   void
+   (lambda ()
+     (delete-file marker)
+     (step 20)
+     (check-false (trace-pending? t))
+     (call-with-output-file marker void)
+     (step 36)
+     (check-true (trace-pending? t))
+     (finish-squad-frame! t '() '())
+     (delete-file marker)
+     (step 216)
+     (check-false (trace-pending? t))
+     (check-equal?
+      (for/list ([line (in-lines (open-input-string (get-output-string out)))])
+        (define e (string->jsexpr (substring line (string-length "[SCBOT_SQUAD] "))))
+        (list (hash-ref e 'event) (hash-ref e 'frame)))
+      '(("open" 36) ("close" 216))))
+   (lambda () (when (file-exists? marker) (delete-file marker)))))
