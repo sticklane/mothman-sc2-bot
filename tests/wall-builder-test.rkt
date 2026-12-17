@@ -26,7 +26,7 @@
                               #:map-grids grids #:enemy-x 132.5 #:enemy-y 32.5))
 (define (orders #:power [power 0.7] #:bank [bank 130] #:threat? [threat? #f]
                 #:site [site (hash-ref wall 'pylon)] #:enemy [enemy 'Zerg]
-                #:profile [profile #f])
+                #:profile [profile #f] #:funded-at [funded-at 820] #:danger-at [danger-at +inf.0])
   (define rt
     (if profile
         (make-live-bot-runtime #:bot-name 'Mothman-PC #:race 'Protoss
@@ -36,7 +36,7 @@
     (hash 'type 'pylon 'id 121 'x (car site) 'y (cdr site)
           'hp 175 'shield 175 'build-progress power))
   (define walker #f)
-  (for*/list ([f (in-range 700 844 4)]
+  (for*/list ([f (in-range 700 (+ funded-at 24) 4)]
               [cmd (in-list
                     (let* ([ready? (>= f 820)]
                            [progress (if ready? 1.0 power)]
@@ -47,12 +47,12 @@
                               (hash 'type 'probe 'id id 'hp 20 'shield 20
                                     'x (if arrived? (fairplay-unit-cmd-target-x walker) 30.0)
                                     'y (if arrived? (fairplay-unit-cmd-target-y walker) (+ 29.0 (* (- id 200) 0.4)))
-                                    'order-ability-id (if walking? 16 3666)
+                                    'order-ability-id (cond [arrived? 0] [walking? 16] [else 3666])
                                     'order-target-x (if walking? (fairplay-unit-cmd-target-x walker) 26.5)
                                     'order-target-y (if walking? (fairplay-unit-cmd-target-y walker) 32.5)))]
                            [obs
                             (hash 'frame f 'race 'Protoss 'enemy-race enemy 'opponent-requested-race enemy
-                                  'minerals (if ready? 240 bank) 'gas 0 'supply-used (if ready? 16 15)
+                                  'minerals (if (>= f funded-at) 240 bank) 'gas 0 'supply-used (if ready? 16 15)
                                   'supply-cap (if ready? 23 15) 'mineral-harvesters 15
                                   'base-x 32.5 'base-y 32.5 'natural-x 59.5 'natural-y 32.5
                                   'nat-x 59.5 'nat-y 32.5 'enemy-x 132.5 'enemy-y 32.5
@@ -60,16 +60,18 @@
                                   'expansion-pads '((32.5 . 32.5) (59.5 . 32.5) (132.5 . 32.5))
                                   'ally-buildings (list base (hash-set pylon 'build-progress progress))
                                   'ally-units workers 'enemy-buildings '()
-                                  'enemy-units (if threat?
+                                  'enemy-units (if (or threat? (>= f danger-at))
                                                    (list (hash 'type 'zergling 'id 501 'x (car site)
                                                                'y (cdr site) 'hp 35))
                                                    '()))]
                            [step (step-live-bot-runtime! rt obs)])
                       (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result))))]
               #:when (and (memv (fairplay-unit-cmd-ability-id cmd) '(16 883))
-                          (> (fairplay-unit-cmd-target-x cmd) 50.0)
+                          (or (> (fairplay-unit-cmd-target-x cmd) 50.0)
+                              (and walker (equal? (fairplay-unit-cmd-unit-tags cmd)
+                                                  (fairplay-unit-cmd-unit-tags walker))))
                           (< (fairplay-unit-cmd-target-x cmd) 78.0)))
-    (when (= (fairplay-unit-cmd-ability-id cmd) 16) (set! walker cmd))
+    (when (and (not walker) (= (fairplay-unit-cmd-ability-id cmd) 16)) (set! walker cmd))
     (list f (fairplay-unit-cmd-ability-id cmd) (fairplay-unit-cmd-unit-tags cmd)
           (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
 
@@ -82,6 +84,17 @@
     (define gate (findf (lambda (c) (= (second c) 883)) cmds))
     (check-equal? (third gate) (third (car walk)))
     (check-equal? (drop gate 3) (list (car (hash-ref wall 'slot-1)) (cdr (hash-ref wall 'slot-1)))))
+  (test-case "Keep an idle wall Probe on site while saving for the Gateway"
+    (define cmds (orders #:funded-at 852))
+    (define gate (findf (lambda (c) (= (second c) 883)) cmds))
+    (check-not-false gate)
+    (check-true (>= (first gate) 852))
+    (check-equal? (third gate) (third (car cmds)))
+    (check-equal? (takef cmds (lambda (c) (< (first c) (first gate)))) (list (car cmds))))
+  (test-case "Release the wall Probe if the site becomes unsafe while saving"
+    (define cmds (orders #:funded-at 868 #:danger-at 820))
+    (check-not-false (findf (lambda (c) (and (<= 820 (first c) 867) (= (second c) 16)
+                                              (< (fourth c) 50.0))) cmds)))
   (test-case "The shared timing opening also uses the PvZ wall"
     (define cmds (orders #:profile 'pvz-32p-8gate-chargelot-prism))
     (check-equal? (map second (before-power cmds)) '(16)))

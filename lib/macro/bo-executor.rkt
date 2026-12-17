@@ -1243,7 +1243,12 @@
   (define anchors (macro-step-input-anchors-xy input))
   (and (eq? (macro-step-input-race input) 'Protoss)
        (= (hash-ref totals 'pylon 0) 1)
-       (zero? (hash-ref (macro-step-input-ready-bldg-counts input) 'pylon 0))
+       ;; Power can arrive before the minerals. Keep the Probe assigned
+       ;; while the Gateway is first in line for funding.
+       (or (zero? (hash-ref (macro-step-input-ready-bldg-counts input) 'pylon 0))
+           (let ([rs (macro-step-output-reservations output)])
+             (and (pair? rs)
+                  (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'gateway))))
        (zero? (hash-ref totals 'gateway 0))
        (zero? (hash-ref totals 'forge 0))
        (frame-perception? fp) (hash? anchors)
@@ -1281,7 +1286,7 @@
   (define trip (/ (- distance stand-off) 3.94)) ; physics: Probe speed in tiles per second
   (define-values (income _) (compute-live-income-rates (sub1 miners) 0))
   (and (> distance 18.0) ; physics: same distant wall as the opening supply walk
-       (real? progress) (< 0.0 progress 1.0)
+       (real? progress) (< 0.0 progress) (<= progress 1.0)
        (<= (* (- 1.0 progress)
               (/ (sc2-tech-node-build-frames (lookup-sc2-tech-node 'pylon)) SC2-FASTER-FPS))
            trip)
