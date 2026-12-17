@@ -183,3 +183,24 @@
   (define supported (first (orders (list tank) #f)))
   (check-eq? (tactical-command-batch-ability-sym supported) 'attack)
   (check-true (< (tactical-command-batch-target-y supported) 57)))
+
+(test-case "Overlapping flight paths share weapon observations without sharing danger"
+  (define contacts (make-flight-threat-lookup))
+  (define first-pass (contacts line))
+  (define edge (contacts (take line 1)))
+  (define full (contacts battery))
+  (for ([u (list incoming incoming prism)]
+        [local (list line (take line 1) battery)]
+        [prepared (list first-pass edge full)])
+    (check-equal? (transport-emergency-order u prepared #f 200 '())
+                  (transport-emergency-order u local #f 200 '()))
+    (for ([y '(20.0 56.9 80.0)])
+      (check-equal? (transport-unsafe-route? u prepared 66.0 y)
+                    (transport-unsafe-route? u local 66.0 y))))
+  (check-true (transport-unsafe-route? incoming first-pass 66.0 20.0))
+  (check-false (transport-unsafe-route? incoming edge 66.0 20.0))
+  ;; Same tags on the next observation, but no active firing line.
+  (define next (make-flight-threat-lookup))
+  (define stale (next (map (lambda (e) (hash-set e 'snapshot? #t)) line)))
+  (check-false (transport-unsafe-route? incoming stale 66.0 20.0))
+  (check-false (transport-emergency-order incoming stale #f 204 '())))

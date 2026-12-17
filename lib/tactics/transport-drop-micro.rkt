@@ -151,6 +151,7 @@
  (struct-out danger-zone)
  (struct-out transport-directive)
  transport-emergency-order
+ make-flight-threat-lookup
  transport-unsafe-route?
 
  ;; Tracker Management & Accessors
@@ -1333,38 +1334,58 @@
 
 (: build-fleet-enemy-recs (-> (Listof Any) (Listof tr-enemy-rec)))
 (define (build-fleet-enemy-recs enemy-units)
-  (for/list : (Listof tr-enemy-rec)
-            ([e (in-list enemy-units)]
-             #:when (u-alive? e))
-    (define et (exact-unit-type e))
-    (define stats (cached-unit-combat-stats et))
-    (define gdps (safe-finite-real (hash-ref stats 'ground-dps (lambda () 0.0)) 0.0))
-    (define adps (safe-finite-real (hash-ref stats 'air-dps (lambda () 0.0)) 0.0))
-    (define grng (if (> gdps 0.0)
-                     (+ (max 1.5 (safe-finite-real (hash-ref stats 'ground-range (lambda () 0.0)) 0.0)) 0.75)
-                     0.0))
-    (define arng (if (> adps 0.0)
-                     (+ (max 1.5 (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)) 0.75)
-                     0.0))
-    (tr-enemy-rec (u-x e)
-                  (u-y e)
-                  (not (memq et '(larva egg observer overlord changeling)))
-                  (> gdps 0.0) grng (* grng grng)
-                  (> adps 0.0) arng (* arng arng)
-                  (and (static-aa-structure-sym? et) #t)
-                  (* adps (max flight-seconds
-                               (safe-finite-real (hash-ref stats 'weapon-period (lambda () 0.0)) 0.0)))
-                  ;; The transport radius depends on which hull is landing.
-                  (if (and (> adps 0.0) (u-completed? e)
-                           (or (not (eq? et 'photon-cannon))
-                               (dyn-hash-ref e 'powered? (dyn-hash-ref e 'is-powered #t)))
-                           (or (static-aa-structure-sym? et)
-                               (and (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
-                                    (equal? (dyn-hash-ref e 'display-type 1) 1)))
-                           (not (eq? (dyn-hash-ref e 'hallucination? #f) #t)))
-                      (+ (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)
-                         (unit-collision-radius et))
-                      0.0))))
+  (for/list : (Listof tr-enemy-rec) ([e (in-list enemy-units)] #:when (u-alive? e))
+    (fleet-enemy-rec e)))
+
+;; Each transport has its own local contacts. Share weapon calculations
+;; only for identical observations in this frame, never across frames.
+(struct flight-threats ([records : (Listof tr-enemy-rec)]))
+(define-type FlightContacts (U flight-threats (Listof Any)))
+(: make-flight-threat-lookup (-> (-> (Listof Any) flight-threats)))
+(define (make-flight-threat-lookup)
+  (define seen : (HashTable Any tr-enemy-rec) (make-hasheq))
+  (lambda ([enemies : (Listof Any)])
+    (flight-threats
+     (for/list : (Listof tr-enemy-rec) ([e (in-list enemies)] #:when (u-alive? e))
+       (hash-ref! seen e (lambda () (fleet-enemy-rec e)))))))
+
+(: flight-enemy-recs (-> FlightContacts (Listof tr-enemy-rec)))
+(define (flight-enemy-recs contacts)
+  (if (flight-threats? contacts)
+      (flight-threats-records contacts)
+      (or (current-fleet-enemy-recs) (build-fleet-enemy-recs contacts))))
+
+(: fleet-enemy-rec (-> Any tr-enemy-rec))
+(define (fleet-enemy-rec e)
+  (define et (exact-unit-type e))
+  (define stats (cached-unit-combat-stats et))
+  (define gdps (safe-finite-real (hash-ref stats 'ground-dps (lambda () 0.0)) 0.0))
+  (define adps (safe-finite-real (hash-ref stats 'air-dps (lambda () 0.0)) 0.0))
+  (define grng (if (> gdps 0.0)
+                   (+ (max 1.5 (safe-finite-real (hash-ref stats 'ground-range (lambda () 0.0)) 0.0)) 0.75)
+                   0.0))
+  (define arng (if (> adps 0.0)
+                   (+ (max 1.5 (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)) 0.75)
+                   0.0))
+  (tr-enemy-rec (u-x e)
+                (u-y e)
+                (not (memq et '(larva egg observer overlord changeling)))
+                (> gdps 0.0) grng (* grng grng)
+                (> adps 0.0) arng (* arng arng)
+                (and (static-aa-structure-sym? et) #t)
+                (* adps (max flight-seconds
+                             (safe-finite-real (hash-ref stats 'weapon-period (lambda () 0.0)) 0.0)))
+                ;; The transport radius depends on which hull is landing.
+                (if (and (> adps 0.0) (u-completed? e)
+                         (or (not (eq? et 'photon-cannon))
+                             (dyn-hash-ref e 'powered? (dyn-hash-ref e 'is-powered #t)))
+                         (or (static-aa-structure-sym? et)
+                             (and (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
+                                  (equal? (dyn-hash-ref e 'display-type 1) 1)))
+                         (not (eq? (dyn-hash-ref e 'hallucination? #f) #t)))
+                    (+ (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)
+                       (unit-collision-radius et))
+                    0.0)))
 
 (: covers-air? (-> tr-enemy-rec Float Float Float Boolean))
 (define (covers-air? e x y radius)
@@ -1414,9 +1435,9 @@
          (define k (min 1.0 (/ (* speed s) d)))
          (> (danger (+ x (* k (- tx x))) (+ y (* k (- ty y)))) here))))
 
-(: transport-unsafe-route? (-> Any (Listof Any) Float Float Boolean))
+(: transport-unsafe-route? (-> Any FlightContacts Float Float Boolean))
 (define (transport-unsafe-route? u enemies tx ty)
-  (define danger (flight-danger u (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemies))))
+  (define danger (flight-danger u (flight-enemy-recs enemies)))
   (approaching-fire? u danger (danger (u-x u) (u-y u)) tx ty))
 
 ;; An in-range load does not require the transport to fly to its passenger.
@@ -1426,12 +1447,12 @@
        (transport-unsafe-route? u enemies tx ty)))
 
 (struct flight-escape ([destination : point2d] [under-fire? : Boolean]))
-(: transport-breakaway (-> Any (Listof Any) (Option flight-escape)))
+(: transport-breakaway (-> Any FlightContacts (Option flight-escape)))
 (define (transport-breakaway u enemies)
   (define sym (exact-unit-type u))
   (and (memq sym '(medivac warp-prism overlord-transport))
        (let* ([x (u-x u)] [y (u-y u)]
-              [threats (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemies))]
+              [threats (flight-enemy-recs enemies)]
               [danger (flight-danger u threats)]
               [here (danger x y)]
               [tx (dyn-hash-ref u 'order-target-x #f)]
@@ -1463,7 +1484,7 @@
 ;; The fallback coordinates also let an offscreen ship escape until the
 ;; camera can issue a self-targeted unload.
 (: transport-emergency-order
-   (-> Any (Listof Any) (Option transport-tracker) Integer (Listof danger-zone)
+   (-> Any FlightContacts (Option transport-tracker) Integer (Listof danger-zone)
        (Option transport-directive)))
 (define (transport-emergency-order u enemies tr frame zones)
   (define tag (u-tag u))

@@ -3504,6 +3504,7 @@
    flying-only?
    ground-only?
    in-mineral-line?
+   exposed-workers
    worker-prio)
   #:transparent)
 
@@ -3630,7 +3631,7 @@
                  (fl+ (fl* 100.0 (exact->inexact exposed)) ; governor-param: prioritize actively raided worker lines
                       (fl+ (if has-drop? 500.0 0.0) ; governor-param: loaded drop transport intercept bonus
                            (fl- tv (fl* 10.0 min-db)))))) ; physics: higher threat & closer to base first
-          (home-breach-cluster bxy cx cy es tv av all-fly? (and (fl> tv 0.0) (fl<= av 0.0)) in-ml? prio))
+          (home-breach-cluster bxy cx cy es tv av all-fly? (and (fl> tv 0.0) (fl<= av 0.0)) in-ml? exposed prio))
         (define clusters
           (append
            (for/list ([(bidx es) (in-hash base-buckets)])
@@ -3638,6 +3639,12 @@
            (for/list ([ob (in-list outer-buckets)])
              (build-cluster #f (vector-ref ob 3)))))
         (sort clusters fl> #:key home-breach-cluster-worker-prio))))
+
+(define (mobile-defense-eta ee hx hy)
+  (define prof (lookup-sim-unit-profile (fp-entry-sym ee)))
+  (define spd (flmax 1.5 (sim-unit-profile-speed prof))) ; physics: 1.5 min unit movement speed
+  (fl+ (fl/ (dist2d (fp-entry-x ee) (fp-entry-y ee) hx hy) spd)
+       (if (hash-ref SLOW-NON-RETREATABLE-SYMS (fp-entry-sym ee) #f) 6.0 0.0))) ; governor-param: prefer fastest mobile edge units
 
 (define (peel-proportional-home-defenders!
          reg frame hx hy invading-val invading-fly-val
@@ -3690,17 +3697,12 @@
                   (fl+ (dist2d (fp-entry-x ee) (fp-entry-y ee) hx hy)
                        (if (hash-ref SLOW-SIEGE-NO-PEEL-SYMS (fp-entry-sym ee) #f) 50.0 0.0))))) ; governor-param: prefer mobile staging units first
   ;; Priority (c): fastest mobile edge units of 'main-army (STRICTLY excluding slow siege units!)
-  (define (main-mobile-eta ee)
-    (define prof (lookup-sim-unit-profile (fp-entry-sym ee)))
-    (define spd (flmax 1.5 (sim-unit-profile-speed prof))) ; physics: 1.5 min unit movement speed
-    (fl+ (fl/ (dist2d (fp-entry-x ee) (fp-entry-y ee) hx hy) spd)
-         (if (hash-ref SLOW-NON-RETREATABLE-SYMS (fp-entry-sym ee) #f) 6.0 0.0))) ; governor-param: prefer fastest mobile edge units
   (define main-sorted
     (sort (filter (lambda (ee)
                     (and (domain-ok? ee)
                          (not (hash-ref SLOW-SIEGE-NO-PEEL-SYMS (fp-entry-sym ee) #f))))
                   main-now)
-          fl< #:key main-mobile-eta))
+          fl< #:key (lambda (ee) (mobile-defense-eta ee hx hy))))
   (define picked (make-hasheqv))
   (define (can-peel-main? v sp pmv pms mrem)
     (and (> mrem min-main-keep)
@@ -6146,6 +6148,30 @@
                #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
                            (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))))
            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
+       ;; A lone guard can survive an air raid without stopping the
+       ;; attacker from killing workers. Pair it with the fastest mobile
+       ;; reinforcement before simulating the defense. Judge the attack
+       ;; at the staffed line independently of other perimeter contacts.
+       (when (and primary-breach-cluster
+                  (home-breach-cluster-flying-only? primary-breach-cluster)
+                  (positive? (home-breach-cluster-exposed-workers primary-breach-cluster))
+                  (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+                  (for/or ([enemy (in-list (home-breach-cluster-enemies primary-breach-cluster))])
+                    (positive? (sim-unit-profile-gnd-hits (lookup-sim-unit-profile (rec-sym enemy))))))
+         (define guards (filter ally-entry-has-aa-dps? (entries-for 'home-defense)))
+         (when (and (pair? guards) (null? (cdr guards))
+                    (fl< (entry-def-val (car guards))
+                         (fl* COUNTER-DROP-DEFENSE-POWER-MULT
+                              (home-breach-cluster-air-threat-val primary-breach-cluster))))
+           (define candidates
+             (for/list ([ee (in-list main-pre0)]
+                        #:when (and (ally-entry-has-aa-dps? ee)
+                                    (not (hash-ref SLOW-SIEGE-NO-PEEL-SYMS (fp-entry-sym ee) #f))))
+               ee))
+           (when (pair? candidates)
+             (define partner (argmin (lambda (ee) (mobile-defense-eta ee hd-enemy-x hd-enemy-y))
+                                     candidates))
+             (assign-tag! reg (fp-entry-tag partner) 'home-defense frame))))
        (define hd-tags (squad-registry-tags-for reg 'home-defense))
        (define hd-verdict
          (evaluate-perception-engagement fp hd-tags hd-enemy-x hd-enemy-y
@@ -9078,12 +9104,12 @@
                   (when (home-breach-cluster-in-mineral-line? best-cl)
                     (set! defended-line (home-breach-cluster-base-xy best-cl)))
                   ;; Carry this frame's assignment through both command paths.
-                  ;; Only contacts assigned to a different base are secondary.
+                  ;; Perimeter skirmishes can also pull a guard away from miners.
+                  ;; Micro can still engage a secondary contact in weapon reach.
                   (when (and defended-line (pair? (cdr breach-clusters)))
                     (set! secondary-raiders
                           (for*/hasheqv ([cl (in-list breach-clusters)]
-                                         #:when (and (not (eq? cl best-cl))
-                                                     (home-breach-cluster-base-xy cl))
+                                         #:unless (eq? cl best-cl)
                                          [he (in-list (home-breach-cluster-enemies cl))]
                                          [tag (in-value (if (fp-entry? he) (fp-entry-tag he)
                                                             (hash-ref he 'id 0)))]

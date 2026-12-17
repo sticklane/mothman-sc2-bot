@@ -771,6 +771,8 @@
   (define tr (squad-ability-state-transport-tracker st))
   (define batches '())
   (define routes (make-hasheqv))
+  (define threats-for (and (pair? (frame-perception-ally-transports fp))
+                           (make-flight-threat-lookup)))
   (for ([u (in-list (frame-perception-ally-transports fp))])
     (define tag (uh-tag u))
     (define sid (owner tag))
@@ -799,11 +801,12 @@
                        (lambda (entry _d2) (transport-race-accepts-unit? 'medivac (fp-entry-sym entry)))
                        #:include-bldgs? #f))]
            [else u]))
-       (define dir (and (pair? foes)
-                        (transport-emergency-order ship foes tr f
+       (define threats (and (pair? foes) (threats-for foes)))
+       (define dir (and threats
+                        (transport-emergency-order ship threats tr f
                                                    (collect-active-danger-zones foes effects f))))
-       (when (and (pair? foes) (not dir))
-         (hash-set! routes tag (cons ship foes)))
+       (when (and threats (not dir))
+         (hash-set! routes tag (cons ship threats)))
        (when dir
          (hash-set! acted tag #t)
          (define visible? (and (> on 0) (fairplay-tactical-budget-camera-fixated? budget)
