@@ -72,7 +72,7 @@ def _measure(events, player):
     }
 
 
-def measure(replay_path: Path, player: int) -> dict:
+def measure(replay_path: Path, player: int, *, name=None) -> dict:
     """Read one-based tracker player IDs, independently of replay user IDs.
 
     Starts include canceled attempts. Income requires a positive observed
@@ -83,6 +83,17 @@ def measure(replay_path: Path, player: int) -> dict:
         raise ValueError("Expected a positive tracker player ID")
     try:
         with _streams(Path(replay_path)) as (archive, header, protocol):
+            if name is not None:
+                details = protocol.decode_replay_details(
+                    archive.read_file("replay.details")
+                )
+                names = [p["m_name"] for p in details["m_playerList"]]
+                if (
+                    len(names) != 2
+                    or names.count(name.encode()) != 1
+                    or names[player - 1] != name.encode()
+                ):
+                    raise ValueError("Replay does not confirm the reviewed player")
             raw = archive.read_file("replay.tracker.events")
             if not raw:
                 raise ValueError("Replay missing tracker events")
@@ -156,9 +167,88 @@ def publish(summary):
     return data
 
 
+def ladder_window(games):
+    return [g for g in games if g.get("after_upload") is True][-12:]
+
+
+def ladder_income(folder, games):
+    """Cross-check the review side against the replay before reading income."""
+    for game in ladder_window(games):
+        mid = game["id"]
+        review = Path(game.get("review", "")).name
+        if review not in (f"{mid}-1.html", f"{mid}-2.html"):
+            continue
+        try:
+            game["gas"] = measure(
+                folder / f"{mid}.SC2Replay",
+                int(Path(review).stem[-1]),
+                name=game["bot"],
+            )
+        except ValueError:
+            continue
+
+
+def ladder_panel(root):
+    try:
+        report = json.loads((root / "performance.json").read_text())
+        recent = report["recent"]
+        games = ladder_window(recent["games"])
+        if not games:
+            return ""
+        rows = []
+        verified = collected = 0
+        for g in reversed(games):
+            gas = g.get("gas")
+            label = "Unverified"
+            if gas:
+                verified += 1
+                if gas["income"]:
+                    collected += 1
+                    label = "Collected"
+                elif gas["structures"]:
+                    label = "Started, no income observed"
+                else:
+                    label = "No start or income observed"
+            mid = int(g["id"])
+            link = g.get("review", "")
+            match = f"#{mid}"
+            if (
+                re.fullmatch(
+                    rf"\.\./\.\./replay-review-[\w-]+/situations/{mid}-[12]\.html", link
+                )
+                and (root / link).is_file()
+            ):
+                match = f'<a href="{escape(link)}">{match}</a>'
+            rows.append(
+                f"<tr><td>{escape(g['bot'])}</td><td>{escape(g['mu'])}</td>"
+                f"<td>{escape(g['opp'])}</td><td>{escape(g['result'])}</td>"
+                f"<td>{label}</td><td>{match}</td></tr>"
+            )
+        summary = (
+            f"Gas income appeared in <b>{collected} of {verified}</b> verified replays."
+            if verified
+            else "No verified gas readings yet."
+        )
+        if 0 < verified < len(rows):
+            summary += f" We could not verify the remaining {len(rows) - verified}."
+        return f"""<section class="series"><small>AI Arena · {escape(recent["at"])}</small>
+        <h2>Did the ladder bots collect gas?</h2>
+        <p>{summary} This covers up to 12 recent external
+        games that started at or after each entry’s upload.
+        The start time alone cannot verify which build played. Replays show gas income
+        and construction, but cannot tell us what the bot planned.</p>
+        <details{" open" if len(rows) <= 4 else ""}><summary>Review {len(rows)} games</summary>
+        <div style="overflow-x:auto"><table><thead><tr><th>Entry</th><th>Matchup</th>
+        <th>Opponent</th><th>Result</th><th>Gas</th><th>Game</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody></table></div></details></section>"""
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        return ""
+
+
 def panel(root):
     from result_pages import gas_page
 
+    ladder = ladder_panel(root)
     rows = []
     for path in sorted(
         (root / "runs").glob("*/candidate/gas-evidence.json"), reverse=True
@@ -196,8 +286,10 @@ def panel(root):
         except (OSError, KeyError, ValueError, TypeError):
             continue
     if not rows:
-        return ""
-    return f"""<section class="series"><small>Local SC2 · Candidate replays</small>
+        return ladder
+    return (
+        ladder
+        + f"""<section class="series"><small>Local SC2 · Candidate replays</small>
     <h2>Did workers collect gas?</h2>
     <p>Income comes from the collection rate in each replay, even when the bot spent all its gas.
     A scheduled building that never started deserves a look, including in wins. A game can also
@@ -205,3 +297,4 @@ def panel(root):
     <th>Run and revision</th><th>Income observed</th><th>Planned but never started</th>
     <th>Started without income</th><th>Unverified</th><th>Details</th>
     </tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>"""
+    )

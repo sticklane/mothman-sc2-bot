@@ -135,6 +135,56 @@ class ResourceEvidenceTests(unittest.TestCase):
                 measure(Path("irrelevant"), player)
 
 
+class LadderTests(unittest.TestCase):
+    def test_verified_side_required_even_if_opponent_collected_gas(self):
+        import json
+        import tempfile
+
+        from resource_evidence import ladder_income, panel
+
+        archive, protocol = Mock(), Mock()
+        protocol.decode_replay_details.return_value = {
+            "m_playerList": [{"m_name": b"Opponent"}, {"m_name": b"Mothman-P"}]
+        }
+        protocol.decode_replay_tracker_events.return_value = [
+            stats(50, 1, 150),
+            stats(50, 2, 0),
+        ]
+        hdr = {"m_version": {"m_baseBuild": 75689}}
+        game = {
+            "id": 1,
+            "bot": "Mothman-P",
+            "opp": "<guest>",
+            "result": "win",
+            "mu": "PvT",
+            "after_upload": True,
+            "review": "situations/1-2.html",
+        }
+        games = [
+            dict(game, after_upload=False),
+            dict(game, id=2, review="2-1.html"),
+            dict(game, id=3),
+            game,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch(
+                "resource_evidence._streams",
+                return_value=nullcontext((archive, hdr, protocol)),
+            ):
+                ladder_income(root, games)
+            self.assertEqual(["gas" in g for g in games], [False, False, False, True])
+            self.assertFalse(game["gas"]["income"])
+            (root / "performance.json").write_text(
+                json.dumps({"recent": {"at": "now", "games": games}})
+            )
+            text = panel(root)
+            self.assertIn("No start or income observed", text)
+            self.assertIn("&lt;guest&gt;", text)
+            self.assertEqual(text.count("Unverified"), 2)
+            self.assertEqual(text.count("Mothman-P"), 3)
+
+
 class ReportTests(unittest.TestCase):
     def test_publication_distinguishes_wins_missing_data_and_unobserved_plans(self):
         import json

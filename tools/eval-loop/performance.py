@@ -304,7 +304,11 @@ def publish(root):
         if index:
             data["review"] = index
             if data["recent"]:
-                link_reviews(root, index, data["recent"]["games"])
+                from resource_evidence import ladder_income
+
+                games = data["recent"]["games"]
+                link_reviews(root, index, games)
+                ladder_income(snapshot[1].parent, games)
     report = standings(root, snapshot)
     if not data["games"] and not report and not data.get("recent"):
         return
