@@ -28,6 +28,22 @@
 ;; 1. Transport Unload-Channel Lock & Wired Unload Cooldown
 ;; -----------------------------------------------------------------------------
 (let ()
+  (define (unit tag kind hp max-hp x)
+    (hasheq 'tag tag 'type kind 'x x 'y 50.0 'hp hp 'max-hp max-hp
+            'flying? (eq? kind 'medivac)))
+  (define (rescued x victims)
+    (define ships (list (unit 1 'medivac 150 150 x) (unit 2 'medivac 150 150 x)))
+    (sort (for/list ([dir (in-list (plan-transport-fleet-micro
+                                    (append ships victims) '() #:current-frame 200))]
+                     #:when (memq (transport-directive-action dir) '(load-unit approach-save-pickup)))
+            (transport-directive-target-tag dir)) <))
+  (define tank (unit 3 'siege-tank 15 175 50.0))
+  (define second (unit 4 'siege-tank 35 175 50.0))
+  (for ([x '(50.0 53.0)])
+    (check! (equal? (rescued x (list tank)) '(3)) "Only one transport claims a rescue")
+    (check! (equal? (rescued x (list tank second)) '(3 4)) "The next ship saves the other tank")))
+
+(let ()
   ;; 1a: Medivac emits ONE unload at t=40, then stays locked across t=44..80 (<44f)
   ;;     even when obs `order-ability-id` momentarily reads 16 (MOVE) or 0!
   (define tr (make-transport-tracker))

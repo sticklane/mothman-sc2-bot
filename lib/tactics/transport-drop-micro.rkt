@@ -4578,11 +4578,11 @@
                        home-x home-y zones enemy-units))
                     #f)])
           (parameterize ([current-fleet-enemy-recs e-recs]
-                         [current-fleet-save-cands s-cands]
                          [current-fleet-front-xy shared-front]
                          [current-fleet-safe-drop shared-safe])
             (for/fold ([acc : (Listof transport-directive) '()]
-                       [claimed : (Listof Integer) '()]
+                       [available : (Listof Any) ally-units]
+                       [saves : (Listof tr-save-cand) s-cands]
                        [tr-idx : Integer 0]
                        #:result (reverse acc))
                       ([a (in-list transports)])
@@ -4597,11 +4597,10 @@
               (define cliff-dir : (Option transport-directive)
                 (let* ([unclaimed-pool
                         (for/list : (Listof Any)
-                                  ([u (in-list ally-units)]
+                                  ([u (in-list available)]
                                    #:when (and (u-alive? u)
                                                (or (= (u-tag u) at-tag)
-                                                   (and (not (transport-unit-sym? (exact-unit-type u)))
-                                                        (not (memv (u-tag u) claimed))))))
+                                                   (not (transport-unit-sym? (exact-unit-type u))))))
                           u)]
                        [ldirs (plan-cliff-ladder-shuttle
                                unclaimed-pool enemy-units
@@ -4624,9 +4623,8 @@
                 (if (and (not cliff-dir)
                          (or worker-raid? (memq at-sym '(warp-prism warp-prism-phasing))))
                     (for/list : (Listof Any)
-                              ([u (in-list ally-units)]
+                              ([u (in-list available)]
                                #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
-                                           (not (memv (u-tag u) claimed))
                                            (transport-race-accepts-unit? at-sym (exact-unit-type u))
                                            (<= (dist-2d ax ay (u-x u) (u-y u)) 10.5))) ; physics: pickup approach radius
                       u)
@@ -4645,7 +4643,7 @@
                          (not emergency-dump-needed?)
                          (eq? at-sym 'warp-prism))
                     (let ([sb (plan-warp-prism-ht-storm-bus
-                               ally-units enemy-units
+                               available enemy-units
                                #:tracker tr #:current-frame current-frame
                                #:home-x home-x #:home-y home-y
                                #:danger-zones zones)])
@@ -4672,17 +4670,21 @@
                 (or cliff-dir
                     storm-bus-dir
                     active-evac-dir
-                    (evaluate-transport-micro/zones a ally-units enemy-units
-                                                    tr current-frame home-x home-y
-                                                    zones prefer-moving-drop?
-                                                    warp-in-complete? warp-in-requested?)))
-              (define next-claimed : (Listof Integer)
-                (if (and d
-                         (memq (transport-directive-action d) '(load-unit approach-save-pickup))
-                         (> (transport-directive-target-tag d) 0))
-                    (cons (transport-directive-target-tag d) claimed)
-                    claimed))
-              (values (if d (cons d acc) acc) next-claimed (+ tr-idx 1)))))))
+                    (parameterize ([current-fleet-save-cands saves])
+                      (evaluate-transport-micro/zones a available enemy-units
+                                                      tr current-frame home-x home-y
+                                                      zones prefer-moving-drop?
+                                                      warp-in-complete? warp-in-requested?))))
+              ;; A ship approaching a passenger has the same claim as one
+              ;; loading it. Remove that tag from both views for this step.
+              (define claim
+                (and d (memq (transport-directive-action d) '(load-unit approach-save-pickup))
+                     (positive? (transport-directive-target-tag d))
+                     (transport-directive-target-tag d)))
+              (values (if d (cons d acc) acc)
+                      (if claim (filter (lambda ([u : Any]) (not (= claim (u-tag u)))) available) available)
+                      (if claim (filter (lambda ([c : tr-save-cand]) (not (= claim (tr-save-cand-tag c)))) saves) saves)
+                      (+ tr-idx 1)))))))
   (define ovi-dirs
     (if has-overlord?
         (plan-overlord-transport-morphs ally-units enemy-units

@@ -2715,16 +2715,9 @@
                 (let ([ps (hash-ref tr-u 'passengers #f)]) (if (pair? ps) 1.0 0.0))))
            (when (fl<= tr-cargo 0.0)
              (hash-remove! mode-ht-a0 (cons tr-id 'cargo-first-seen)))
-           (define dir
-             (or (hash-ref fleet-dir-by-tag tr-id #f)
-                 (and tr-onscreen?
-                      (evaluate-transport-micro
-                       tr-u fleet-ally-hashes fleet-enemies-a0
-                       #:tracker (squad-ability-state-transport-tracker st)
-                       #:current-frame frame
-                       #:effects effects
-                       #:home-x map-home-x
-                       #:home-y map-home-y))))
+           ;; The fleet already checked every ship, including an idle one.
+           ;; Replanning here would lose its passenger claims and threat context.
+           (define dir (hash-ref fleet-dir-by-tag tr-id #f))
            (define dkind (and dir (transport-directive-action dir)))
            (define dreason (and dir (transport-directive-reason dir)))
            (define drop-ab (transport-unload-ability-sym tr-sym))
@@ -7229,7 +7222,7 @@
      (define out '())
      (define acted-transports (make-hasheqv))
 
-     ;; 0. On-Screen Combat Transport Backswing Rescue & Safe Drop (`evaluate-transport-micro`)
+     ;; 0. On-Screen Combat Transport Backswing Rescue & Safe Drop
      (when (and (pair? transport-units)
                 (fairplay-tactical-budget-camera-fixated? budget)
                 (> (fairplay-tactical-budget-max-onscreen-batches budget) 0))
@@ -7244,9 +7237,13 @@
            (fp-entry-unit ae)))
        (define enemy-hashes
          (map fp-entry-unit local-enemy-entries))
+       ;; A transport can also be present in the local grid.
+       (define local-tags (for/hasheqv ([u (in-list transport-units)]) (values (uh-tag u) #t)))
        (define det-fleet-dirs
          (plan-transport-fleet-micro
-          (append transport-units ally-hashes) enemy-hashes
+          (append transport-units
+                  (filter (lambda (u) (not (hash-ref local-tags (uh-tag u) #f))) ally-hashes))
+          enemy-hashes
           #:tracker (squad-ability-state-transport-tracker st)
           #:current-frame frame
           #:home-x map-home-x
@@ -7261,14 +7258,7 @@
          (define tr-id (uh-tag tr-u))
          (define-values (trx try) (uh-xy tr-u ref-x ref-y))
          (when (and (> tr-id 0) (point-in-budget-viewport? budget trx try))
-           (define dir
-             (or (hash-ref det-fleet-by-tag tr-id #f)
-                 (evaluate-transport-micro
-                  tr-u ally-hashes enemy-hashes
-                  #:tracker (squad-ability-state-transport-tracker st)
-                  #:current-frame frame
-                  #:home-x map-home-x
-                  #:home-y map-home-y)))
+           (define dir (hash-ref det-fleet-by-tag tr-id #f))
            (when dir
              (define dkind (transport-directive-action dir))
              (define dreason (transport-directive-reason dir))
