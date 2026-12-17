@@ -4089,51 +4089,82 @@
                                      1 0))
                                3))))))))) ; pro-data: >=3 enemy units within 12.0t of an allied TownHall
 
-(struct cannon-screen (x y contacts) #:transparent)
+(struct tower-screen (x y contacts) #:transparent)
 
-;; A direct attack follows a faster Zergling after it leaves Cannon range.
-;; Keep an unsupported Zealot screen near the last base. Release it as soon
-;; as the wave reaches the Cannon, workers, production or a defender.
-(define (zealot-screen-point fp sid tags)
+;; A direct attack follows a Zergling out of range of the last base's
+;; defenses. Keep Zealots at a Cannon and outnumbered Zerglings at a Spine.
+(define (home-screen-point fp sid tags)
   (define bases (and fp (frame-perception-ally-ths fp)))
   (and (eq? sid 'home-defense) (pair? tags)
        (pair? bases) (null? (cdr bases))
        (positive? (fp-enemy-count fp 'zergling))
-       (for/and ([tag (in-list tags)])
-         (define u (fp-ally-unit-by-tag fp tag))
-         (and u (eq? (uh-sym u) 'zealot)))
        (let-values ([(bx by) (uh-xy (car bases) 0.0 0.0)])
-         (define tower
-           (fp-grid-nearest
-            (frame-perception-ally-all-grid fp) bx by 12.0 ; physics: last base mineral line and ramp
-            #:pred (lambda (e)
-                     (define u (fp-entry-unit e))
-                     (and (eq? (fp-entry-sym e) 'photon-cannon)
-                          (not (fp-entry-hallucination? e))
-                          (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                          (hash-ref u 'powered? (hash-ref u 'is-powered #t))))))
-         (and tower (cannon-screen-point fp bx by tower)))))
+         (define defenders
+           (for/list ([tag (in-list tags)])
+             (define u (fp-ally-unit-by-tag fp tag))
+             (and u (uh-sym u))))
+         (define spine? (and (memq 'zergling defenders)
+                             (andmap (lambda (s) (memq s '(zergling queen))) defenders)))
+         (and (or spine? (andmap (lambda (s) (eq? s 'zealot)) defenders))
+              (cover-near-hall fp bx by spine?)))))
 
-(define (cannon-screen-point fp bx by tower)
+(define (cover-near-hall fp bx by spine?)
+  (define ag (frame-perception-ally-all-grid fp))
+  (define (tower ready?)
+    (fp-grid-nearest
+     ag bx by 12.0 ; physics: last base mineral line and ramp
+     #:pred (lambda (e)
+              (define u (fp-entry-unit e))
+              (and (eq? (fp-entry-sym e) (if spine? 'spine-crawler 'photon-cannon))
+                   (not (fp-entry-hallucination? e))
+                   (or (not ready?) (>= (uh-progress u) SC2-BUILD-COMPLETE-PROGRESS))
+                   (or spine? (hash-ref u 'powered? (hash-ref u 'is-powered #t)))))))
+  (define ready (tower #t))
+  (define anchor (or ready (and spine? (tower #f))))
+  ;; Before completion only a nearby Queen can cover the pack. Stage
+  ;; relative to the building so moving the Queen cannot move the rally.
+  (define support
+    (or ready
+        (and anchor
+             (fp-grid-nearest
+              ag (fp-entry-x anchor) (fp-entry-y anchor)
+              (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
+              #:pred (lambda (e) (and (eq? (fp-entry-sym e) 'queen)
+                                      (not (fp-entry-hallucination? e))))))))
+  (and support (tower-screen-point fp bx by anchor support spine?)))
+
+(define (tower-screen-point fp bx by tower support spine?)
   (define ag (frame-perception-ally-all-grid fp))
   (define eg (frame-perception-enemy-all-grid fp))
   (define cx (fp-entry-x tower))
   (define cy (fp-entry-y tower))
-  (define range (hash-ref (sc2-unit-combat-stats 'photon-cannon) 'ground-range))
-  (define reach (+ range (unit-collision-radius 'photon-cannon) (unit-collision-radius 'zergling)))
+  (define weapon (fp-entry-sym support))
+  (define range (hash-ref (sc2-unit-combat-stats weapon) 'ground-range))
+  (define reach (+ range (unit-collision-radius weapon) (unit-collision-radius 'zergling)))
+  ;; A wave can reach a second Spine or its Queen before the nearest tower.
+  (define spine-reach (+ (hash-ref (sc2-unit-combat-stats 'spine-crawler) 'ground-range)
+                         (unit-collision-radius 'spine-crawler) (unit-collision-radius 'zergling)))
+  (define queen-reach (+ (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
+                         (unit-collision-radius 'queen) (unit-collision-radius 'zergling)))
   ;; A Zergling one second from hitting a Gateway is already a threat.
   (define ling-stats (sc2-unit-combat-stats 'zergling))
   (define approach (+ (hash-ref ling-stats 'speed) (hash-ref ling-stats 'ground-range)
                       (unit-collision-radius 'zergling) 1.5)) ; physics: half a Gateway footprint
   (define (needs-defense? e)
     (or (<= (dist2d bx by (fp-entry-x e) (fp-entry-y e)) 12.0) ; physics: Town Hall breach
-        (<= (dist2d cx cy (fp-entry-x e) (fp-entry-y e)) reach)
+        (<= (dist2d (fp-entry-x support) (fp-entry-y support) (fp-entry-x e) (fp-entry-y e)) reach)
         (fp-grid-ormap-within
-         ag (fp-entry-x e) (fp-entry-y e) approach
+         ag (fp-entry-x e) (fp-entry-y e) (if spine? spine-reach approach)
          (lambda (a ad2)
-           (or (fp-entry-bldg? a) (fp-entry-true-worker? a)
-               (and (eq? (fp-entry-sym a) 'zealot)
-                    (<= ad2 (* 1.5 1.5)))))))) ; physics: Zealot melee contact
+           (or (and (<= ad2 (* approach approach))
+                    (or (fp-entry-bldg? a) (fp-entry-true-worker? a)))
+               (and spine?
+                    (case (fp-entry-sym a)
+                      [(spine-crawler) (>= (uh-progress (fp-entry-unit a)) SC2-BUILD-COMPLETE-PROGRESS)]
+                      [(queen) (<= ad2 (* queen-reach queen-reach))]
+                      [else #f]))
+               (and (eq? (fp-entry-sym a) (if spine? 'zergling 'zealot))
+                    (<= ad2 (* 1.5 1.5)))))))) ; physics: melee contact
   ;; Leave mixed fights to the normal target selector. When a wave splits,
   ;; keep the threats at the base and drop only the Zerglings outside it.
   (define enemies
@@ -4143,18 +4174,22 @@
       e))
   (and (pair? enemies)
        (andmap (lambda (e) (eq? (fp-entry-sym e) 'zergling)) enemies)
+       (or (not spine?)
+           (> (length enemies)
+              (fp-grid-count-within ag bx by HOME-DEFENSE-RADIUS-TILES
+                                    #:pred (lambda (e) (eq? (fp-entry-sym e) 'zergling)))))
        (let-values ([(inside outside) (partition needs-defense? enemies)])
          (define (distance e) (dist2d cx cy (fp-entry-x e) (fp-entry-y e)))
          (cond
            [(null? outside) #f]
            [(pair? inside)
             (define target (argmin distance inside))
-            (cannon-screen (fp-entry-x target) (fp-entry-y target) inside)]
+            (tower-screen (fp-entry-x target) (fp-entry-y target) inside)]
            [else
             ;; Half range leaves room for the minimap grid snap.
             (define ling (argmin distance outside))
             (define scale (/ (* 0.5 range) (distance ling)))
-            (cannon-screen (+ cx (* scale (- (fp-entry-x ling) cx)))
+            (tower-screen (+ cx (* scale (- (fp-entry-x ling) cx)))
                            (+ cy (* scale (- (fp-entry-y ling) cy))) '())]))))
 
 (define (fp-queen-spore-tether-info fp own-bldg-pts home-x home-y)
@@ -4549,7 +4584,7 @@
      (define screen-off
        (and (not urgent-retreat-off?) (not cohort-retreat-off?)
             (not (eq? st 'retreat)) (not (memv choke-door-tag tags))
-            (zealot-screen-point fp sid (or all-squad-tags tags))))
+            (home-screen-point fp sid (or all-squad-tags tags))))
      (define queen-recall-off
        (and queens-off? (not urgent-retreat-off?) (not cohort-retreat-off?)
             (positive? (fp-enemy-count fp 'reaper))
@@ -4582,7 +4617,7 @@
                  [dh (flmax 1.0 (flsqrt (fl+ (fl* dxh dxh) (fl* dyh dyh))))])
             (values (clamp-playable (fl+ home-x (fl* 8.4 (fl/ dxh dh))))
                     (clamp-playable (fl+ home-y (fl* 8.4 (fl/ dyh dh))))))]
-         [screen-off (values (cannon-screen-x screen-off) (cannon-screen-y screen-off))]
+         [screen-off (values (tower-screen-x screen-off) (tower-screen-y screen-off))]
          [queen-recall-off (values (car queen-recall-off) (cdr queen-recall-off))]
          [queen-spore-off
           (clamp-target-to-structure-pts raw-tx raw-ty (car queen-spore-off) 6.8)] ; physics: 6.8t + <=2.12t grid snap <= 9.5t Spore zone
@@ -4679,7 +4714,7 @@
      (define force-pure-move?
        (or all-unarmed-or-pure-caster?
            queen-recall-off
-           (and screen-off (null? (cannon-screen-contacts screen-off)))
+           (and screen-off (null? (tower-screen-contacts screen-off)))
            approaching-miners?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
@@ -6272,7 +6307,7 @@
                      (fl<= (min-dist-to-structure-pts scx scy own-bldg-pts-on) 30.0))))) ; physics: <=30.0t defending main-army leash
      (define screen-on
        (and (eq? sid 'home-defense) (not (eq? st 'retreat))
-            (zealot-screen-point fp sid (map uh-tag vis-units))))
+            (home-screen-point fp sid (map uh-tag vis-units))))
      (define nearby-enemies
        (if enforce-th-18t-filter?
            (filter (lambda (ee)
@@ -6280,8 +6315,8 @@
                    base-real-enemy-entries)
            base-real-enemy-entries))
      (define real-enemy-entries
-       (if (and screen-on (pair? (cannon-screen-contacts screen-on)))
-           (let ([keep (list->seteq (cannon-screen-contacts screen-on))])
+       (if (and screen-on (pair? (tower-screen-contacts screen-on)))
+           (let ([keep (list->seteq (tower-screen-contacts screen-on))])
              (filter (lambda (e) (or (not (eq? (fp-entry-sym e) 'zergling))
                                      (set-member? keep e)))
                      nearby-enemies))
@@ -8809,11 +8844,11 @@
                    (try-emit-point! 'batch-move 'move (list choke-door-tag) dx0 dy0)))
              rest-us)))
      (define raw-rem-after-door
-       (if (and screen-on (null? (cannon-screen-contacts screen-on)) (pair? after-door))
+       (if (and screen-on (null? (tower-screen-contacts screen-on)) (pair? after-door))
            (begin
              (when (> rem 0)
                (try-emit-point! 'batch-move 'move (map uh-tag after-door)
-                                (cannon-screen-x screen-on) (cannon-screen-y screen-on)))
+                                (tower-screen-x screen-on) (tower-screen-y screen-on)))
              '())
            after-door))
      (define queen-spore-on
