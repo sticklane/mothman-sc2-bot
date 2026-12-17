@@ -6538,25 +6538,26 @@
             (hash? nav-meta)
             (let ([sids (hash-ref nav-meta 'harass-worker-priority-sids '())])
               (and (list? sids) (memq sid sids)))))
-     ;; Keep the retreat decision with the squad controller. Only a
-     ;; committed Hellion group with visible miners can use the line.
-     (define flame-miners
+     ;; The squad controller owns entry and retreat. Only use miners that
+     ;; the current camera can see, including for movement during a reload.
+     (define raid-miners
        (and raid-priority? (eq? st 'commit)
-            (andmap (lambda (u) (eq? (uh-sym u) 'hellion)) vis-units)
+            (andmap (lambda (u) (memq (uh-sym u) '(hellion adept reaper))) vis-units)
             (for/list ([e (in-list enemy-entries)]
                        #:when (and (memq (fp-entry-sym e) '(scv drone probe))
                                    (positive? (fp-entry-tag e))
-                                   (not (fp-entry-hallucination? e))
-                                   (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
-                                   (not (hash-ref (fp-entry-unit e) 'snapshot? #f))
+                                   (live-weapon-contact? e)
                                    (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))))
               e)))
-     (define flame-center
-       (and (pair? flame-miners) (pair? (cdr flame-miners))
-            (let ([n (exact->inexact (length flame-miners))])
+     (define mineral-center
+       (and (pair? raid-miners) (pair? (cdr raid-miners))
+            (let ([n (exact->inexact (length raid-miners))])
               (for/fold ([x 0.0] [y 0.0] #:result (cons (fl/ x n) (fl/ y n)))
-                        ([w (in-list flame-miners)])
+                        ([w (in-list raid-miners)])
                 (values (fl+ x (fp-entry-x w)) (fl+ y (fp-entry-y w)))))))
+     (define flame-center
+       (and mineral-center (andmap (lambda (u) (eq? (uh-sym u) 'hellion)) vis-units)
+            mineral-center))
      (define harass-worker-focus-on?
        (or raid-priority?
            (and (memq sid '(harass-prong-a harass-prong-b))
@@ -7211,8 +7212,8 @@
                                            #:nuke-points active-nuke-pts
                                            #:harass-worker-priority? harass-worker-focus-on?)))
            (define fe
-             (if (and flame-center (memq normal-focus flame-miners))
-                 (hellion-line-focus flame-miners normal-focus scx scy
+             (if (and flame-center (memq normal-focus raid-miners))
+                 (hellion-line-focus raid-miners normal-focus scx scy
                                      (car flame-center) (cdr flame-center))
                  normal-focus))
            (define pure-tempest-core?
@@ -8439,14 +8440,23 @@
 
        (when (and (> rem 0) (pair? final-cooling-units))
          (cond
-           ;; Use reload time to close on the next volley. Pulling back
-           ;; toward home puts the miners outside weapon range again.
-           [(and flame-center
-                 (not (for/or ([e (in-list enemy-entries)])
-                        (and (not (fp-entry-true-worker? e)) (melee-enemy-entry? e)))))
-            (define dx (fl- (car flame-center) scx))
-            (define dy (fl- (cdr flame-center) scy))
-            (define d (dist2d scx scy (car flame-center) (cdr flame-center)))
+           ;; The closest enemy can be a worker. Backing away from it
+           ;; can carry us straight into pursuing guards. Hellions still
+           ;; line up their splash unless there is a melee screen. Other
+           ;; raiders only advance if the step leads away from the guards.
+           [(and mineral-center
+                 (for/and ([e (in-list enemy-entries)]
+                           #:unless (fp-entry-true-worker? e))
+                   (cond
+                     [flame-center (not (melee-enemy-entry? e))]
+                     [(not (unit-can-hit-ground? (fp-entry-unit e))) #t]
+                     [else
+                      (fl<= (fl+ (fl* (fl- (car mineral-center) scx) (fl- (fp-entry-x e) scx))
+                                 (fl* (fl- (cdr mineral-center) scy) (fl- (fp-entry-y e) scy)))
+                            0.0)])))
+            (define dx (fl- (car mineral-center) scx))
+            (define dy (fl- (cdr mineral-center) scy))
+            (define d (dist2d scx scy (car mineral-center) (cdr mineral-center)))
             (define scale (fl/ SHARED-KITE-STEP-TILES (flmax SHARED-KITE-STEP-TILES d)))
             (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
                              (fl+ scx (fl* scale dx)) (fl+ scy (fl* scale dy)))]

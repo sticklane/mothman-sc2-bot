@@ -35,7 +35,7 @@
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 tower 139.0 34.0 300)) '()))))
   (lambda (frame close? guards [seen workers] #:damage [damage 0] #:cooldown [cooldown 0.0]
-          #:miners [miners #f]
+          #:miners [miners #f] #:guards-at [guards-at '(140.0 . 35.0)]
           #:detector [detector #f] #:revealed? [revealed? #f])
     (define units
       (for/list ([i (in-range size)])
@@ -43,7 +43,7 @@
                           (+ (if close? 31.0 38.0) i) 90))
         (if (eq? type 'adept)
             (let ([remaining (if (zero? i) (- 140 damage) 140)])
-              (hash-set* u 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
+              (hash-set* u 'weapon-cooldown-frames cooldown 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
                          'shield (max 0 (- remaining 70))))
             (if (eq? type 'dark-templar)
                 (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))
@@ -53,7 +53,7 @@
                   (list (hash-set (entity 560 'overseer (car detector) (cdr detector) 200) 'flying? #t))
                   '())
               (for/list ([i (in-range guards)])
-                (entity (+ 600 i) guard (+ 140.0 i) 35.0 175))
+                (entity (+ 600 i) guard (+ (car guards-at) i) (cdr guards-at) 175))
               (for/list ([i (in-range seen)])
                 (define wx (if miners (car miners) 139.0))
                 (define wy (if miners (cdr miners) 28.0))
@@ -263,6 +263,33 @@
     (define-values (_s active? _cmds)
       (step f #t 2 16 #:detector (if covered? '(145.0 . 28.0) '(90.0 . 50.0))))
     (check-equal? (and active? #t) (not covered?))))
+
+;; A Probe can be the nearest enemy even while the Stalkers are behind us.
+;; A step away from that Probe used to walk the squad back into the guards.
+(for* ([type '(adept reaper)] [guard '(stalker zealot)] [behind? '(#t #f)])
+  (test-case (format "~a reloads with ~a guards behind the raid? ~a" type guard behind?)
+    (define adept? (eq? type 'adept))
+    (define step (raid #:type type #:size (if adept? 3 4) #:guard guard))
+    (define (advance f cd)
+      (define arrived? (>= f 232))
+      (define-values (state priority? cmds)
+        (step f arrived? (cond [(>= f 272) 6] [adept? 2] [else 1]) (if arrived? 12 0)
+              #:guards-at (if behind? '(135.0 . 34.0) '(142.0 . 30.0))
+              #:miners '(141.5 . 29.5) #:cooldown cd
+              #:damage (if (>= f 240) 52 0)))
+      (when arrived?
+        (check-eq? state (if (< f 272) 'commit 'retreat))
+        (check-equal? (and priority? #t) (< f 272)))
+      cmds)
+    (for ([f (in-range 212 236 4)]) (advance f 0.0))
+    (check-true (shoots-worker? (advance 236 0.0)))
+    (define move (findf (lambda (c) (= (fairplay-unit-cmd-ability-id c) 16))
+                        (advance 240 23.0)))
+    (check-not-false move)
+    (check-equal? (> (fairplay-unit-cmd-target-x move) 139.3) behind?)
+    (for ([f (in-range 244 260 4)]) (advance f (- 263.0 f)))
+    (check-true (shoots-worker? (advance 260 3.0)))
+    (check-false (shoots-worker? (advance 272 23.0)))))
 
 ;; Replay regression. A pack facing two Queens previously moved away from
 ;; the miners on every reload, then had to approach again to fire.
