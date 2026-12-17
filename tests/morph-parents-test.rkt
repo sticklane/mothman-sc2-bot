@@ -13,7 +13,8 @@
   (define fp (build-frame-perception 0 units '() enemy static #:race 'Zerg))
   (map (lambda (u) (hash-ref u 'id))
        (select-morph-parents fp target n claimed bound
-                             (lambda (u) (memv (hash-ref u 'id) visible)) owners
+                             (lambda (u) (memv (hash-ref u 'id) visible))
+                             (lambda (tag) (hash-has-key? owners tag))
                              #:storm-soon? storm
                              #:order-aids (lambda (u) (hash-ref u 'aids '())))))
 

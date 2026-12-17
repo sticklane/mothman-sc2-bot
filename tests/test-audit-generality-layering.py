@@ -303,6 +303,97 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             self.assertEqual(removed["duplicate-runtime-escrow"], 1)
             self.assertEqual(removed["ignores-escrow-override"], 1)
 
+    def test_squad_ownership_stays_in_registry(self) -> None:
+        diff = """+++ b/lib/bot-runtime.rkt
+@@ -1,0 +1,3 @@
++(define raw (squad-registry-tag-owner reg))
++(squad-registry-raiding? reg t)
++; squad-registry-tag-assigned-frame
++++ b/lib/tactics/squad-registry.rkt
+@@ -1,0 +1,1 @@
++(hash-set! (squad-registry-tag-owner reg) t id)
++++ b/lib/tactics/squad-micro.rkt
+@@ -1,0 +1,1 @@
++(set-squad-registry-tag-assigned-frame! reg table)
++++ b/sim/runner.rkt
+@@ -1,0 +1,1 @@
++(x:squad-registry-tag-owner reg)
+"""
+        violations, _ = AGL.audit_layering_ratchet(AGL.parse_unified_diff(diff))
+        self.assertEqual(
+            [(v["rule"], v["file"]) for v in violations],
+            [("raw-squad-ownership", p) for p in
+             ("lib/bot-runtime.rkt", "lib/tactics/squad-micro.rkt", "sim/runner.rkt")],
+        )
+
+    def test_runtime_geometry_rejects_new_calls_only(self) -> None:
+        diff = """+++ b/lib/bot-runtime.rkt
+@@ -2,1 +2,6 @@
+-(fast-dist2d ax ay bx by)
++  (fast-dist2d ax ay bx by) ; moved
++(define blocked? (< (fast-dist2d x y tx ty) 1.0))
++(define length (flsqrt (+ dx dy)))
++(log-info "(dist2d x y tx ty)") ; (sqrt 1)
++(stalled-expansion-order? worker request)
++(fast-dist2d ax ay bx by)
++++ b/lib/sc2-placement.rkt
+@@ -1,0 +1,1 @@
++(fast-dist2d x y tx ty)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_clean_mini_repo(root)
+            report = AGL.run_audit(root, diff)
+            self.assertFalse(report["passed"])
+            self.assertEqual(
+                [(v["rule"], v["line"]) for v in report["layering_ratchet"]["violations"]],
+                [("runtime-geometry", i) for i in (3, 4, 7)],
+            )
+
+    def test_tactical_unit_distance_scans(self) -> None:
+        diff = """+++ b/lib/tactics/squad-micro.rkt
+@@ -8,2 +8,8 @@
+ (for/or ([u (in-list retreat-shooters)])
+-  #f)
++  (for/or ([ee (in-list enemy-entries)])
++    (<= (dist2d ux uy ex ey) reach)))
++(filter (lambda (le)
++          (for/fold ([best +inf.0]) ([bu (in-list raw-bane-u)])
++            (min best (dist2d bx by lx ly))))
++        light-es-all)
++(for*/sum ([a (in-list (frame-perception-ally-workers fp))] [b (in-list enemies)]) (distance a b))
+"""
+        violations, _ = AGL.audit_layering_ratchet(AGL.parse_unified_diff(diff))
+        self.assertEqual([(v["rule"], v["line"]) for v in violations],
+                         [("tactical-nested-unit-scan", i) for i in (10, 13, 15)])
+
+    def test_tactical_scan_sees_outer_loop_beyond_hunk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_clean_mini_repo(root)
+            inner = "(for/or ([e (in-list enemies)]) (distance u e)))"
+            path = root / "lib/tactics/unit-mode-micro.rkt"
+            path.write_text("(for/or ([u (in-list ally-units)])\n" + "; unchanged\n" * 10 + inner + "\n")
+            diff = "+++ b/lib/tactics/unit-mode-micro.rkt\n@@ -12,1 +12,1 @@\n-#f)\n+" + inner
+            violations, _ = AGL.audit_layering_ratchet(AGL.parse_unified_diff(diff), root)
+            self.assertEqual([v["line"] for v in violations], [12])
+
+    def test_tactical_grid_queries_and_linear_traversals_allowed(self) -> None:
+        diff = """+++ b/lib/tactics/squad-micro.rkt
+@@ -1,0 +1,9 @@
++(for ([u (in-list ally-units)])
++  (fp-grid-ormap-within grid x y r (lambda (e d2) (< (distance u e) r))))
++(for/list ([e (in-list enemies)] [u (in-list units)]) (distance u e))
++(for/list ([u (in-list units)]) (distance u home))
++(for*/sum ([u (in-list allies)] [e (in-list enemies)]) (compatible? u e))
++(for* ([u (in-list units)] [p (in-list waypoints)]) (distance u p))
++(for ([e (in-list enemy-entries)]) ; (for ([u (in-list units)])
++  (log-info "(for ([u (in-list units)])")
++  (distance e home))
+"""
+        violations, _ = AGL.audit_layering_ratchet(AGL.parse_unified_diff(diff))
+        self.assertEqual(violations, [])
+
     def test_pmb_post_pred_count_full_tree_ratchet(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

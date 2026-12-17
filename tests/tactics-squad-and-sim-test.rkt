@@ -3419,6 +3419,37 @@
                       (tactics-step-result-command-batches res-rk-e))
                "Rock clearing must NEVER fire when an enemy is within 20.0t"))
 
+(test-case "Idle clearing preserves Banelings and leaves standing towers to the trap planner"
+  (define (obstacle type id)
+    (hasheq 'id 75812 'type type 'unit-type-id id 'x 64.0 'y 60.0 'hp 400.0))
+  (define (clearing-tags target n)
+    (define army
+      (append (for/list ([i (in-range 6)]) (mk-unit (+ 1 i) 'baneling 61.0 (+ 59.0 (* 0.4 i))))
+              (for/list ([i (in-range n)]) (mk-unit (+ 11 i) 'roach 60.0 (+ 59.0 (* 0.4 i))))))
+    (define fp (build-frame-perception 9500 army (list (mk-bldg 20 'hatchery 32.5 32.5))
+                                       '() '() #:race 'Zerg))
+    (define budget
+      (make-default-fairplay-tactical-budget #:frame 9500 #:cam-x 62.0 #:cam-y 60.0
+                                              #:camera-fixated? #t #:focused-squad-id 'main-army
+                                              #:max-onscreen-batches 4))
+    (define result
+      (parameterize ([current-tactical-neutral-units (list target)]
+                     [current-tactical-expansion-centers '((66.0 . 60.0))])
+        (step-tactics-engine! (make-tactics-engine-state) fp #f
+                              (make-default-macro-tactical-intent #:primary-objective-xy '(150.0 . 150.0))
+                              budget (make-order-ledger))))
+    (sort (append* (for/list ([b (in-list (tactics-step-result-command-batches result))]
+                              #:when (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                          (equal? (tactical-command-batch-target-tag b) 75812)))
+                     (tactical-command-batch-unit-tags b))) <))
+  (for ([target (list (obstacle 'unknown 629) (obstacle 'unknown 747)
+                      (obstacle 'collapsible-purifier-tower-debris 0))])
+    (check-equal? (clearing-tags target 4) '(11 12 13 14))
+    (check-equal? (clearing-tags target 3) '() "Count eligible attackers before forming the group"))
+  (for ([target (list (obstacle 'unknown 882) (obstacle 'collapsible-rock-tower-diagonal 0)
+                      (obstacle 'unknown 798) (obstacle 'unknown 602))])
+    (check-equal? (clearing-tags target 4) '())))
+
 (test-case "Wave 36 (1): 12-point dead-air corner sweep routed exclusively to flyers & cleared ONLY on <=9.0t arrival"
   (define ring-12 (compute-air-corner-sweep-ring 4.0 4.0 196.0 196.0))
   (check-equal? (length ring-12) 12 "Must generate 12 dead-air border, midpoint & quarter-corner waypoints")

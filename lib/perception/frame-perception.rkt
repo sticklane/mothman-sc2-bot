@@ -42,6 +42,7 @@
  build-frame-perception
  fp-unit-total-hp
  fp-unit-max-total-hp
+ fp-prismatic-aligned?
 
  ;; Shared Spatial Grid Queries
  fp-grid-count
@@ -175,7 +176,7 @@
 (define FLAG-CREEP-TUMOR        #x40000000) ;; creep-tumor* (excluded from offensive cloak threat)
 (define FLAG-CASTER-NONQUEEN    #x80000000) ;; infestor/viper/ht/archon/lurker/brood-lord
 (define FLAG-HALLUCINATION    #x0100000000) ;; per-instance dynamic flag set on fp-entry
-(define FLAG-IN-PROGRESS      #x0200000000) ;; per-instance dynamic flag for incomplete ally units
+(define FLAG-IN-PROGRESS      #x0200000000) ;; incomplete allied units and buildings
 (define FLAG-ALLY-BASE-SUPPORT #x0400000000) ; sc2-constant: ally base-support unit excluded from offensive army count
 
 ;; Combined masks for single-instruction spatial query checks
@@ -588,6 +589,7 @@
    enemy-counts
    ally-by-tag
    enemy-by-tag
+   prismatic-alignment-tags
    ;; Aggregate army & macro signals
    ally-army-supply
    ally-army-val
@@ -610,7 +612,8 @@
    threat-summary
    ;; Per-frame lazy splash-safety memo table (`(enemy-tag, r-centi) -> Boolean`)
    splash-safe-cache
-   visibility-ref)
+   visibility-ref
+   pathing-ref)
   #:transparent)
 
 ;; =============================================================================
@@ -1194,6 +1197,20 @@
 ;; 6. Single-Pass O(N) Frame Perception Builder
 ;; =============================================================================
 
+;; The observation owns activation and expiry, including for enemy Void Rays.
+(define (fp-prismatic-aligned? u)
+  (define (aligned? b)
+    (case b
+      [(122 void-ray-prismatic-alignment prismatic-alignment) #t] ; sc2-constant: VoidRaySwarmDamageBoost
+      [else #f]))
+  (define (active? buffs)
+    (cond [(list? buffs) (ormap aligned? buffs)]
+          [(vector? buffs) (for/or ([b (in-vector buffs)]) (aligned? b))]
+          [else #f]))
+  (and (hash? u)
+       (or (active? (hash-ref u 'buffs #f))
+           (active? (hash-ref u 'buff-ids #f)))))
+
 (define (build-frame-perception frame ally-units ally-bldgs enemy-units enemy-bldgs
                                 #:map-grids [map-grids #f]
                                 #:minerals [minerals 0]
@@ -1215,6 +1232,8 @@
   (define enemy-counts (make-hasheq))
   (define ally-by-tag (make-hasheqv))
   (define enemy-by-tag (make-hasheqv))
+  ;; Tags distinguish changes to individual squads even if the total is unchanged.
+  (define prismatic-alignment-tags '())
 
   ;; Pre-indexed 4.0t spatial grid builders
   (define ally-ground-cells (make-hasheqv))
@@ -1305,6 +1324,8 @@
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
             (hash-set! ally-by-tag tag u))
+          (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
+            (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (unless hall?
             (hash-inc! ally-total-counts sym)
             (if done?
@@ -1395,7 +1416,8 @@
                (when (fl< vit (fl* 0.35 exp-vit)) ; physics: critically damaged (<35% expected vitality)
                  (set! dying-in-prog-rev (cons b dying-in-prog-rev))))])
           (when has-xy?
-            (define entry (fp-entry tag x y val 0.0 air? #t sym b fl))
+            (define entry (fp-entry tag x y val 0.0 air? #t sym b
+                                    (if done? fl (fxior fl FLAG-IN-PROGRESS))))
             (grid-insert! ally-all-cells x y entry)
             (set! ally-all-rev (cons entry ally-all-rev)))
           (when (fx> (fxand fl FLAG-TH) 0)
@@ -1484,6 +1506,8 @@
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
             (hash-set! enemy-by-tag tag u))
+          (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
+            (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (hash-inc! enemy-counts sym)
           (when has-xy?
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
@@ -1832,6 +1856,7 @@
    enemy-counts
    ally-by-tag
    enemy-by-tag
+   prismatic-alignment-tags
    ally-army-supply
    ally-army-val
    enemy-visible-army-val
@@ -1854,6 +1879,9 @@
    (and (hash? map-grids)
         (hash-ref map-grids 'visibility-grid #f)
         (let ([ref (hash-ref map-grids 'visibility-ref #f)])
+          (and (procedure? ref) (procedure-arity-includes? ref 2) ref)))
+   (and (hash? map-grids)
+        (let ([ref (hash-ref map-grids 'pathing-ref #f)])
           (and (procedure? ref) (procedure-arity-includes? ref 2) ref)))))
 
 ;; =============================================================================

@@ -1,0 +1,72 @@
+#lang racket/base
+
+(require rackunit
+         racket/list
+         "../lib/fairplay/camera-scheduler.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/plan/worker-saturation-policy.rkt")
+
+;; A mined-out main is in view during home defense. The receiving mineral
+;; line is a full camera jump away. Alternate between the two combat bids
+;; for a minute before saturation asks to move the stranded workers.
+(define start 20184)
+(define groups '((101 102 103) (104 105 106) (107 108 109)))
+(define (run-transfer #:urgent? [urgent? #t] #:order [order 0] #:protect [protect #f])
+  (define ctrl (make-human-attention-controller #:initial-cam-x 169.3 #:initial-cam-y 81.3))
+  (define fp
+    (build-frame-perception
+     start
+     (for/list ([tag (append* groups)])
+       (hasheq 'id tag 'type 'scv 'x 175.0 'y 79.0 'order-ability-id order))
+     (list (hasheq 'id 1 'type 'orbital-command 'x 175.0 'y 76.0 'build-progress 1.0)
+           (hasheq 'id 4 'type 'orbital-command 'x 149.0 'y 74.0 'build-progress 1.0)
+           (hasheq 'id 5 'type 'orbital-command 'x 119.0 'y 69.0 'build-progress 1.0)
+           (hasheq 'id 6 'type 'orbital-command 'x 177.0 'y 123.0 'build-progress 1.0)
+           (hasheq 'id 2 'type 'command-center 'x 154.0 'y 104.0 'build-progress 1.0))
+     '() '() #:race 'Terran))
+  (define pending
+    (for/list ([tags groups] [patch (in-naturals 3004)])
+      (sat-cmd->intent-cmd
+       (sat-directive 'harvest-gather tags patch urgent? 'offline-base-evac)
+       (+ 154.0 (- patch 3004)) 110.0 #:base-id 'base-5)))
+  (define combat (list (camera-bid 'main-army 140.0 87.0 1.10 #t 12)
+                       (camera-bid 'home-defense 169.3 81.3 1.18 #t 12)))
+  (define last-jump #f)
+  (define sent '())
+  (for ([frame (in-range (- start 1344) (+ start 400) 4)])
+    (define r
+      (step-human-attention-controller!
+       ctrl fp frame (if (< frame start) '() pending)
+       (if (and protect (>= frame start)) (cons protect combat) combat)))
+    (define fb (fairplay-step-result-feedback r))
+    (define spm (attention-feedback-spm-rolling-60s fb))
+    (when (= frame start) (check-true (> spm URGENT-ECON-GLANCE-MAX-SPM)))
+    (check-true (<= spm (fairplay-profile-rolling-60s-spm-cap (attention-controller-profile ctrl))))
+    (when (fairplay-step-result-wire-camera-action r)
+      (when last-jump (check-true (>= (- frame last-jump) FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
+      (set! last-jump frame))
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands r))])
+      (check-true (attention-feedback-fixation-ready? fb))
+      (check-equal? (attention-feedback-focused-region-id fb) 'base-5)
+      (define patch (fairplay-unit-cmd-target-unit-tag cmd))
+      (define requested (findf (lambda (it) (= patch (intent-cmd-target-unit-tag it))) pending))
+      (check-not-false requested)
+      (check-equal? (fairplay-unit-cmd-unit-tags cmd) (intent-cmd-unit-tags requested))
+      (set! pending (remq requested pending))
+      (set! sent (cons (- frame start) sent))))
+  (reverse sent))
+
+(test-case "Staged idle transfers get spaced destination visits during sustained camera contention"
+  (define sent (run-transfer))
+  (check-equal? (length sent) (length groups))
+  (check-true (>= (first sent) URGENT-ECON-GLANCE-INTERVAL-LOOPS))
+  (check-true (>= (- (last sent) (first sent)) URGENT-ECON-GLANCE-INTERVAL-LOOPS)))
+
+(test-case "Routine saturation and workers with orders keep the regular glance budget"
+  (check-equal? (run-transfer #:urgent? #f) '())
+  (check-equal? (run-transfer #:order 295) '()))
+
+(test-case "Evacuation and retreat retain priority over a staged worker transfer"
+  (for ([region '(raid-evac nuke-evac urgent-retreat strategic-recall)])
+    (check-equal? (run-transfer #:protect (camera-bid region 169.3 81.3 1.20 #t 12)) '())))

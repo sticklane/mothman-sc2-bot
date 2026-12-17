@@ -13,6 +13,7 @@
          racket/promise
          racket/set
          (only-in "perception/frame-perception.rkt"
+                  frame-perception-enemy-combat-units
                   frame-perception-enemy-all-grid frame-perception-ally-all-grid
                   fp-grid-ormap-within fp-grid-for-each-within fp-grid-count-within fp-entry-unit fp-entry-sym
                   fp-entry-hallucination? fp-entry-true-worker? fp-entry-bldg? fp-entry-air?
@@ -68,7 +69,7 @@
  solve-hidden-proxy-site
  solve-nydus-main-corner-spot
  solve-bunker-choke-spot
- solve-spine-creep-spot
+ solve-spine-creep-spot recover-home-spine
 
  ;; Footprint Reservation, Terran Add-on Clearance & SimCity Build-Site Placement
  terran-addon-pad-pos
@@ -81,6 +82,7 @@
  make-wall-reserved-aabbs
  prune-expired-aabbs
  collect-placement-blocking-aabbs
+ make-base-structure-counter
  placement-point-overlaps-expansion-pad?
  placement-in-playable-bounds?
  sc2-grid-pathable?
@@ -89,6 +91,7 @@
  score-pro-deep-protoss-pylon-potential
  PROTOSS-SIMCITY-RAMP-CACHE
  PROTOSS-MATCHUP-WALL-CACHE
+ gridless-simcity-placement?
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
@@ -108,6 +111,8 @@
  update-worker-death-sites
  destroyed-site-lifetime
  select-uncamped-expansion-pad
+ update-expansion-sightings!
+ expansion-pad-threatened?
 
  ;; W15-P0-2: Symmetry-Agnostic Map Geometry & O(1) Dual Ground-BFS Voronoi Territory
  sc2-symmetry-reflect-point
@@ -4503,6 +4508,25 @@
                  (set! addon-pad-aabbs (cons (terran-addon-pad-aabb sx sy owner exp-f) addon-pad-aabbs))))]))
         (values physical-aabbs addon-pad-aabbs))))
 
+;; Each placement pass shares the frame grid and counts each base once.
+;; Split observations supply a deduplicated list including construction
+;; records that are absent from the grid.
+(define (make-base-structure-counter fp #:merged-buildings [merged #f])
+  (define memo (make-hash))
+  (define radius 14.0) ; physics: per-base SimCity footprint radius
+  (define (tumor? s) (memq s '(creep-tumor creep-tumor-queen creep-tumor-burrowed)))
+  (define (structure? e) (and (fp-entry-bldg? e) (not (tumor? (fp-entry-sym e)))))
+  (lambda (x y)
+    (hash-ref!
+     memo (cons x y)
+     (lambda ()
+       (if merged
+           (for/sum ([b (in-list merged)]
+                     #:when (and (hash? b) (not (tumor? (hash-ref b 'type #f)))
+                                 (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+             (if (<= (dist2d x y (hash-ref b 'x) (hash-ref b 'y)) radius) 1 0))
+           (fp-grid-count-within (frame-perception-ally-all-grid fp) x y radius #:pred structure?))))))
+
 ;; Returns #t if `(cx, cy)` encroaches within 4.5 Chebyshev tiles of any non-townhall expansion pad.
 (define (placement-point-overlaps-expansion-pad? cx cy expansion-pads [is-townhall? #f])
   (and (not is-townhall?)
@@ -5215,7 +5239,46 @@
       [(= frame (vector-ref prior 2)) pads]
       [else (cons (vector x y frame (add1 (vector-ref prior 3))) (remq prior pads))])))
 
-(define *placement-enemy-combat-sightings* (make-hash)) ; physics: per-match rolling 120s (2688f) combat-sighting memory for fogged pads
+(define pad-sighting-lifetime (SC2-SECONDS->FRAMES 120.0)) ; physics: two minutes of fog memory
+(define pad-threat-radius 18.0) ; physics: combat perimeter around the 5x5 foundation
+(define (pad-sighting-key px py)
+  (cons (exact-round (* 2 px)) (exact-round (* 2 py)))) ; physics: half-tile pad coordinates
+
+;; Observe even when no expansion is funded. Keep one timestamp per candidate
+;; in this match, so a large army cannot evict another site's evidence.
+(define (update-expansion-sightings! sightings fp pads frame #:reset? [reset? #f])
+  (when reset? (hash-clear! sightings))
+  (when (and (>= frame 2500) ; pro-data: post-opening fog memory of camping combat units
+             (pair? (frame-perception-enemy-combat-units fp)))
+    (define grid (frame-perception-enemy-all-grid fp))
+    (define (visible-combat? e _d2)
+      (and (not (fp-entry-hallucination? e))
+           (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+           (placement-combat-unit-record? (fp-entry-unit e))))
+    (for ([pad (in-list pads)])
+      (define xy (pad->xy pad))
+      (when (and xy (fp-grid-ormap-within grid (car xy) (cdr xy) pad-threat-radius
+                                           visible-combat? #:include-bldgs? #f))
+        (hash-set! sightings (pad-sighting-key (car xy) (cdr xy)) frame))))
+  sightings)
+
+(define (combat-rec-recent-within-18t? rec px py frame)
+  (define (near? x y seen)
+    (and (real? x) (real? y)
+         (<= (dist2d px py x y) pad-threat-radius)
+         (or (not (real? seen)) (<= frame 0) (<= 0 (- frame seen) pad-sighting-lifetime))))
+  (cond
+    [(and (vector? rec) (>= (vector-length rec) 3) (real? (vector-ref rec 2)))
+     (near? (vector-ref rec 0) (vector-ref rec 1) (vector-ref rec 2))]
+    [(placement-combat-unit-record? rec)
+     (near? (hash-ref rec 'x #f) (hash-ref rec 'y #f)
+            (or (hash-ref rec 'last-seen-frame #f) (hash-ref rec 'frame #f)))]
+    [else #f]))
+
+(define (expansion-pad-threatened? sightings owm-units frame px py)
+  (define seen (hash-ref sightings (pad-sighting-key px py) #f))
+  (or (and seen (<= 0 (- frame seen) pad-sighting-lifetime))
+      (for/or ([u (in-list owm-units)]) (combat-rec-recent-within-18t? u px py frame))))
 
 ;; Selects an unowned, uncamped expansion pad `(values x y)` avoiding proxy-blocked natural or enemy side.
 (define (select-uncamped-expansion-pad expansion-pads
@@ -5243,6 +5306,7 @@
                                        #:mineral-patches [mineral-patches '()]
                                        #:geysers [geysers '()]
                                        #:owm-enemy-units [owm-enemy-units '()]
+                                       #:pad-sightings [sightings #hash()]
                                        #:recent-building-losses [building-losses #f]
                                        #:worker-deaths [worker-deaths '()])
   (define e-units (if (list? enemy-units) enemy-units '()))
@@ -5254,22 +5318,6 @@
   (define gey-recs (if (list? geysers) geysers '()))
   (define owm-e-units (if (list? owm-enemy-units) owm-enemy-units '()))
   (define wk-deaths (if (list? worker-deaths) worker-deaths '()))
-  (define live-mem-sightings
-    (if (and live-obs? (>= frame 2500)) ; pro-data: >= 2500f post-opening fog memory of camping combat units
-        (let* ([mkey (list base-x base-y enemy-x enemy-y)]
-               [prev-entry (hash-ref *placement-enemy-combat-sightings* mkey #f)]
-               [prev-f (if (pair? prev-entry) (car prev-entry) -1)]
-               [prev-pts (if (and (pair? prev-entry) (<= prev-f frame)) (cdr prev-entry) '())]
-               [pruned (filter (lambda (v) (and (>= frame (vector-ref v 2)) (<= (- frame (vector-ref v 2)) 2688))) ; physics: 120.0s (2688f) memory
-                               prev-pts)]
-               [new-pts (for/list ([eu (in-list e-units)]
-                                   #:when (and (placement-combat-unit-record? eu)
-                                               (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
-                          (vector (exact->inexact (hash-ref eu 'x)) (exact->inexact (hash-ref eu 'y)) frame))]
-               [merged (take (append new-pts pruned) (min 256 (+ (length new-pts) (length pruned))))]) ; governor-param: bounded 256-entry ring
-          (hash-set! *placement-enemy-combat-sightings* mkey (cons frame merged))
-          merged)
-        '()))
   (define (combat-rec-supply rec)
     (define exp-s (and (hash? rec) (hash-ref rec 'supply #f)))
     (cond
@@ -5316,7 +5364,7 @@
                         (if (memq type '(tempest brood-lord)) reach (max 15.0 reach))))))))
     (or (ormap covers? e-units)
         (for/or ([u (in-list owm-e-units)])
-          (and (combat-rec-recent-within-18t? u px py) (covers? u)))
+          (and (combat-rec-recent-within-18t? u px py frame) (covers? u)))
         (ormap (lambda (eb)
                  (and (hash? eb)
                       (memq (sc2-canonical-structure-sym (unit-type-sym eb))
@@ -5381,18 +5429,6 @@
                    (<= (dist2d nat-x nat-y (hash-ref eu 'x 9999) (hash-ref eu 'y 9999))
                        SC2-NATURAL-BLOCK-RADIUS)))
             e-units))
-  (define (combat-rec-recent-within-18t? rec px py)
-    (cond
-      [(and (vector? rec) (>= (vector-length rec) 3)
-            (real? (vector-ref rec 0)) (real? (vector-ref rec 1)) (real? (vector-ref rec 2)))
-       (define rf (vector-ref rec 2))
-       (and (<= (dist2d px py (exact->inexact (vector-ref rec 0)) (exact->inexact (vector-ref rec 1))) 18.0) ; physics: 18.0t combat threat radius
-            (or (<= frame 0) (and (>= frame rf) (<= (- frame rf) 2688))))] ; physics: 120.0s (2688f) recent combat memory
-      [(placement-combat-unit-record? rec)
-       (define rf (or (hash-ref rec 'last-seen-frame #f) (hash-ref rec 'frame #f)))
-       (and (<= (dist2d px py (hash-ref rec 'x 9999.0) (hash-ref rec 'y 9999.0)) 18.0) ; physics: 18.0t combat threat radius
-            (or (not (real? rf)) (<= frame 0) (and (>= frame rf) (<= (- frame rf) 2688))))] ; physics: 120.0s (2688f) recent OWM memory
-      [else #f]))
   (define (pad-recent-worker-deaths-14t px py)
     (for/sum ([wd (in-list wk-deaths)])
       (cond
@@ -5428,9 +5464,8 @@
             [_ #f]))))
   (define (pad-threat-rejected? px py)
     (define enemy-combat-18t?
-      (or (ormap (lambda (eu) (combat-rec-recent-within-18t? eu px py)) e-units)
-          (ormap (lambda (ou) (combat-rec-recent-within-18t? ou px py)) owm-e-units)
-          (ormap (lambda (mv) (combat-rec-recent-within-18t? mv px py)) live-mem-sightings)))
+      (or (expansion-pad-threatened? sightings owm-e-units frame px py)
+          (ormap (lambda (eu) (combat-rec-recent-within-18t? eu px py frame)) e-units)))
     (and (or enemy-combat-18t?
              (and (pair? ths) (pair? wk-deaths)
                   (failed-expansion? px py)
@@ -7201,7 +7236,7 @@
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
   (define res-grid (build-aabb-spatial-grid res-aabbs))
-  (define-values (_has-mins? min-cx min-cy away-ux away-uy _lm _lg)
+  (define-values (has-local-mins? min-cx min-cy away-ux away-uy _lm _lg)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
                                    (/ (- ny-f by-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))))
@@ -7642,7 +7677,9 @@
               (or (memq placement-dir '(natural natural-wall))
                   (and (= nat-pylon-cnt 0) ; physics: 0 natural Pylons placed/reserved yet
                        (or has-nat-nexus?
-                           (and any-main-pylon?
+                           ;; Without a terrain grid or a Nexus, we have no
+                           ;; evidence the natural is usable for supply.
+                           (and grids-ok? any-main-pylon?
                                 (memq enemy-race '(Protoss Terran Zerg Random))))))))
        (define main-perimeter-cands
          (let ([base-ang (atan away-uy away-ux)])
@@ -7795,7 +7832,16 @@
          ;; (e) Dispersed `>= 6.0t` Dual-Pylon spine + Main drop-vision perimeter
          [else
           (define main-disp-cands (append spine-pylon-cands main-perimeter-cands))
-          (or (best-scored-pylon main-disp-cands main-h 2.0 proto-egress-corridors grids-ok? ; physics: 2.0t gap + >=6.0t anti-clump
+          ;; Without terrain, a perimeter point behind the mineral line may
+          ;; sit beyond the plateau. Prefer the interior for ordinary supply.
+          (define (interior? sx sy)
+            (and (non-clumped-6t? sx sy)
+                 (> (+ (* (- sx bx-f) away-ux) (* (- sy by-f) away-uy))
+                    1.0))) ; physics: half-width of a Pylon
+          (or (and (not grids-ok?) has-local-mins?
+                   (best-scored-pylon main-disp-cands main-h 2.0 proto-egress-corridors #f
+                                      #:extra-pred interior?))
+              (best-scored-pylon main-disp-cands main-h 2.0 proto-egress-corridors grids-ok? ; physics: 2.0t gap + >=6.0t anti-clump
                                  #:extra-pred non-clumped-6t?)
               (best-scored-pylon main-disp-cands main-h 1.75 proto-egress-corridors grids-ok? ; physics: 1.75t gap + >=6.0t anti-clump
                                  #:extra-pred non-clumped-6t?)
@@ -9173,6 +9219,13 @@
       (pick-from ordered-cands th-h grids-ok? #f)
       (pick-from ordered-cands #f grids-ok? #f)))
 
+;; Power and mineral line geometry remain available without map grids.
+(define (gridless-simcity-placement? canon direction mineral-patches)
+  (or (and (memq canon '(photon-cannon shield-battery)) (eq? direction 'main))
+      (and (memq canon '(spore-crawler supply-depot pylon))
+           (memq direction '(main auto))
+           (pair? mineral-patches))))
+
 ;; Computes pro-level SimCity `(values px py)` for Terran (`2x5` matrix + outer cliff perimeter depots),
 ;; Protoss (`Dual-Pylon` power matrix + `1`-tile Natural/Third flank wedges + rear mineral-shadow hidden tech),
 ;; and Zerg (mineral-pocket tech tuck + Natural/Third choke semi-wall + behind-wall SpineCrawler slots).
@@ -9289,6 +9342,10 @@
   (define target-outer-th
     (and outer-static-or-power-sym?
          (not (eq? placement-dir 'proxy))
+         ;; The home Pylon solver owns power recovery and Natural coverage.
+         ;; A third Nexus alone cannot turn the Main into an outer base.
+         ;; Explicit outer anchors arrive with choke walls disabled.
+         (not (and home-frame-dir? (eq? canon 'pylon)))
          ;; Enemy distance can put a lateral natural deeper than the main.
          (not (main-battery-order? canon placement-dir))
          (let ([near-th
@@ -10722,6 +10779,61 @@
              (set! best-sc sc)
              (set! best-pt (cons bx by))))))
      best-pt]))
+
+;; A clear pad on the far side of a fight can still cost the builder.
+;; Count the volleys available around the Hatchery before pulling a
+;; Drone across it. Workers would have to leave mining to cover the move.
+(define (ground-volley grid x y)
+  (define damage 0.0)
+  (fp-grid-for-each-within
+   grid x y SC2-BASE-RESOURCE-RADIUS
+   (lambda (e _)
+     (define sym (fp-entry-sym e))
+     (when (and (not (fp-entry-air? e))
+                (or (fp-entry-combat? e) (eq? sym 'spine-crawler))
+                (fp-entry-ready-ally? e)
+                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+                (sc2-unit-can-attack-ground? sym))
+       (define stats (sc2-unit-combat-stats sym))
+       (set! damage (+ damage (round (* (hash-ref stats 'ground-dps)
+                                        (hash-ref stats 'weapon-period))))))))
+  damage)
+
+;; Revalidate the final location against the current frame. The cached
+;; terrain solution can outlive the force that was guarding the natural.
+(define (recover-home-spine fp bx by nx ny ex ey px py grids patches geysers clear?)
+  (define enemies (frame-perception-enemy-all-grid fp))
+  (define allies (frame-perception-ally-all-grid fp))
+  (define (overrun?)
+    (and (<= (dist2d px py nx ny) SC2-BASE-RESOURCE-RADIUS)
+         (< (dist2d px py nx ny) (dist2d px py bx by))
+         (>= (- (ground-volley enemies nx ny) (ground-volley allies nx ny))
+             (hash-ref (sc2-unit-combat-stats 'drone) 'max-hp))
+         (not (fp-active-enemy-combat-within? fp bx by SC2-BASE-RESOURCE-RADIUS))
+         (fp-grid-ormap-within
+          allies bx by (unit-collision-radius 'hatchery)
+          (lambda (e _)
+            (and (fp-entry-ready-ally? e) (memq (fp-entry-sym e) '(hatchery lair hive)) #t)))))
+  (define (main-site)
+    (define-values (res ms gs index) (collect-simcity-resource-geometry+grid patches geysers))
+    (define lanes (collect-mining-corridors bx by ms gs))
+    (define-values (ok? w h path build height) (extract-map-grid-accessors grids))
+    (define level (and ok? (procedure? height)
+                       (grid-height-val height (exact-floor bx) (exact-floor by))))
+    (define reach (+ (hash-ref (sc2-unit-combat-stats 'spine-crawler) 'ground-range)
+                     (unit-collision-radius 'spine-crawler)))
+    (solve-spine-creep-spot
+     grids grids grids (cons bx by) (cons nx ny) (cons ex ey)
+     #:minerals patches
+     #:site-ok?
+     (lambda (x y)
+       (and (<= (dist2d bx by x y) reach)
+            (clear? x y)
+            (not (structure-site-under-fire? fp x y 'spine-crawler))
+            (simcity-site-valid? 'spine-crawler x y '() '() res '() ok? w h path build height level
+                                 #:res-grid index #:corridors lanes)))))
+  (or (and (overrun?) (extract-simcity-creep-ref grids) (main-site))
+      (cons px py)))
 
 ;; 5. Map-Analysis Creep-Backed Proxy Spine Spot Solver (2x2 on enemy creep, 3..6t Nat or Main ramp)
 (define (solve-spine-creep-spot

@@ -97,6 +97,18 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "Opening builders distinguish a waiting point from the center of a pad"
+  (define (needs-walk? structure x moving?)
+    (opening-builder-needs-move? structure (hash 'x x 'y 20.0) 60.0 20.0
+                                  (lambda (w tx ty radius)
+                                    (check-equal? radius (if (eq? structure 'gateway) 1.5 2.5))
+                                    moving?)))
+  (check-false (needs-walk? 'gateway 58.5 #f))
+  (check-true (needs-walk? 'gateway 58.0 #f))
+  (check-true (needs-walk? 'hatchery 58.5 #f))
+  (for ([structure '(gateway hatchery)])
+    (check-false (needs-walk? structure 30.0 #t))))
+
 (test-case "Hatch-first travel uses the head reservation, remaining miners and map distance"
   (define (opening minerals miners)
     (mk-bo-step-input #:race 'Zerg #:enemy-race 'Zerg #:frame 862 #:minerals minerals #:gas 0
@@ -712,6 +724,105 @@
                 'TvX-ANTI-PROXY-BUNKER-TANK)
   (check-true (orders-have-sym? (macro-step-output-orders out) 'marine))
   (check-false (orders-have-sym? (macro-step-output-orders out) 'reaper)))
+
+(test-case "Only the first planned Tank gets the handoff budget, and only while it can train safely"
+  (define opening (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
+  (define pb (struct-copy bo-playbook opening [steps '()]))
+  (define ready
+    (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3
+            'barracks 1 'factory 2 'factory-techlab 2))
+  (define slots (hasheq 'worker 20 'townhall-any 2 'barracks 1 'barracks-naked 1
+                        'factory 2 'factory-techlab 2))
+  (define units (hasheq 'scv 26 'marine 6))
+  (define input
+    (mk-bo-step-input #:frame 5800 #:race 'Terran #:minerals 175 #:gas 150
+                      #:supply-used 42 #:supply-cap 78 #:units units
+                      #:ready-bldgs ready #:total-bldgs ready #:open-slots slots
+                      #:override-playbook pb))
+  ;; The composition solver can also order Tanks. Count only the opening priority.
+  (define (priority in [st (make-macro-engine-state)])
+    (define out (step-macro-engine! st in))
+    (list (for/sum ([o (in-list (macro-step-output-orders out))]
+                    #:when (eq? (macro-order-reason o) 'first-siege-tank))
+            (macro-order-count o))
+          (for/sum ([rv (in-list (macro-step-output-reservations out))]
+                    #:do [(define r (ledger-reservation-req rv))]
+                    #:when (eq? (ledger-request-reason r) 'first-siege-tank))
+            (ledger-request-count r))))
+  (define st (make-macro-engine-state))
+  (check-equal? (priority (struct-copy macro-step-input input [minerals 120]) st) '(0 1))
+  (check-equal? (priority (struct-copy macro-step-input input [frame 5804]) st) '(1 0))
+  (check-equal? (priority (struct-copy macro-step-input input [frame 5808]
+                                      [unit-counts (hash-set units 'siege-tank-sieged 1)]) st) '(0 0))
+  (check-equal? (priority (struct-copy macro-step-input input [frame 5812]) st) '(0 0))
+  (define no-tanks
+    (struct-copy bo-playbook pb
+                 [handoff (struct-copy bo-handoff-spec (bo-playbook-handoff pb)
+                                       [base-comp (hasheq 'marine 1.0)])]))
+  (define air
+    (build-frame-perception 5800 '() '() (list (mk-fp-unit 101 'liberator 135.0 135.0))
+                            '() #:race 'Terran))
+  (define rush
+    (build-frame-perception 4200 '() (list (mk-fp-unit 102 'orbital-command 32.0 32.0))
+                            '() (list (mk-fp-unit 103 'bunker 42.0 32.0)) #:race 'Terran))
+  (define tvp
+    (struct-copy macro-step-input input [enemy-race 'Protoss]
+                 [override-playbook (struct-copy bo-playbook (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM)
+                                                 [steps '()])]))
+  (check-equal? (priority (struct-copy macro-step-input tvp [unit-counts (hash-set units 'medivac 1)]))
+                '(1 0))
+  (define third (hash-set ready 'orbital-command 3))
+  (for ([in (list (struct-copy macro-step-input input [override-playbook opening])
+                  (struct-copy macro-step-input input [override-playbook no-tanks])
+                  (struct-copy macro-step-input input [produced-unit-counts (hasheq 'siege-tank 1)])
+                  (struct-copy macro-step-input input [open-slots (hash-set slots 'factory-techlab 0)])
+                  (struct-copy macro-step-input input [unit-counts (hash-set units 'marine 5)])
+                  (struct-copy macro-step-input input [supply-cap 44])
+                  (struct-copy macro-step-input input [gas 124])
+                  (struct-copy macro-step-input input [minerals 99])
+                  (struct-copy macro-step-input input [perception air])
+                  tvp
+                  (struct-copy macro-step-input input [frame 4200] [perception rush])
+                  (struct-copy macro-step-input input [ready-bldg-counts third] [total-bldg-counts third]))]
+        [case-name '(opening no-tanks produced busy marines supply gas minerals air tvp bunker third)])
+    (check-equal? (priority in) '(0 0) (symbol->string case-name))))
+
+(test-case "A pair of Banshees over a covered base gets a mobile response before expansion"
+  (define (escort tech #:second-x [x 46.0] #:spore-x [sx 33.0] #:gas [gas 115]
+                  #:pending [pending #f] #:hydras [hydras 0] #:detector? [detector? #t])
+    (define frame 5600)
+    (define fp
+      (build-frame-perception
+       frame (if detector? (list (mk-fp-unit 10 'overseer 33.0 32.0)) '())
+       (list (mk-fp-unit 11 'lair 32.5 32.5) (mk-fp-unit 12 'hatchery 56.5 32.5)
+             (mk-fp-unit 13 'spore-crawler sx 34.0))
+       (list (mk-fp-unit 14 'banshee 45.0 32.5) (mk-fp-unit 15 'banshee x 33.5))
+       '() #:race 'Zerg))
+    (define base (hasheq 'lair 1 'hatchery 1 'spawning-pool 1 'spore-crawler 1))
+    (define ready (if tech (hash-set base tech 1) base))
+    (define inp
+      (mk-bo-step-input #:frame frame #:race 'Zerg #:minerals 160 #:gas gas
+                        #:supply-used 46 #:supply-cap 66 #:larva 2 #:perception fp
+                        #:ready-bldgs ready #:total-bldgs (if pending (hash-set ready pending 1) ready)
+                        #:units (hasheq 'drone 34 'queen 5 'overseer (if detector? 1 0) 'hydralisk hydras)
+                        #:open-slots (hasheq 'worker 28 'townhall-any 2 'larva 2)))
+    (define state (make-macro-engine-state))
+    (define ledger (make-resource-ledger inp))
+    (define-values (w scouts) (build-bo-eval-world-and-scouts state inp))
+    (run-bo-executor! state ledger inp w scouts)
+    (for/list ([r (in-list (ledger-committed-requests ledger))]
+               #:when (eq? (ledger-request-reason r) 'banshee-escort))
+      (ledger-request-id r)))
+  (check-equal? (escort #f) '(hydralisk-den))
+  (check-equal? (escort 'hydralisk-den) '(hydralisk))
+  (check-equal? (escort 'spire) '(corruptor))
+  (check-equal? (escort #f #:pending 'spire) '())
+  (check-equal? (escort #f #:pending 'hydralisk-den) '())
+  (check-equal? (escort #f #:second-x 110.0) '())
+  (check-equal? (escort #f #:spore-x 110.0) '())
+  (check-equal? (escort #f #:detector? #f) '())
+  (check-equal? (escort 'hydralisk-den #:hydras 1) '())
+  (check-equal? (escort 'spire #:gas 50) '()))
 
 (test-case "Warp Gate conversions do not advance the eight-Gateway opening"
   (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
@@ -1372,6 +1483,18 @@
               "W65-P0-2: Terran accelerates Factory Reactor once Hellion #1 stands under 3-Rax Reaper")
   (void ldg-kt)
 
+  (for* ([reapers '(0 1 2)] [marines '(0 6)])
+    (define marine-opening
+      (struct-copy macro-step-input inp-kosec-t
+                   [perception #f]
+                   [minerals 750] [gas 300]
+                   [owm (struct-copy opponent-world-summary owm-3rax-t
+                                     [known-unit-counts (hasheq 'marine marines 'reaper reapers)])]))
+    (define orders
+      (macro-step-output-orders (step-macro-engine! (make-macro-engine-state) marine-opening)))
+    (check-equal? (orders-have-sym? orders 'factory-reactor) (>= reapers 2))
+    (check-equal? (orders-have-sym? orders 'factory-techlab) (< reapers 2)))
+
   ;; Positive control: once >= 6 Marines + >= 4 Hellions (or >= 1 Cyclone) stand, Starport unlocks!
   (define fp-kosec-t-stab
     (build-frame-perception
@@ -1447,6 +1570,51 @@
      (hasheq 'worker 18 'gateway 1 'townhall-any 1)
      (hasheq) (hasheq) #f fp-kosec-p owm-3rax-p pb-pvt-sg
      (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  ;; One Reactor adds production capacity to an early three-Barracks
+  ;; opening. Test the scout report before any Reapers reach the base.
+  (define scout-frame (SC2-SECONDS->FRAMES 150))
+  (define early-rax
+    (struct-copy macro-step-input inp-kosec-p
+                 [frame scout-frame] [perception #f]
+                 [owm (opponent-world-summary
+                       scout-frame 'Terran 1 1 1 18 0 #f #f #f #f
+                       0 0 0 0 0 0 0 0 0 0 0 0 0 0 3 #f #f #f #f #f 0 0
+                       (hasheq) (hasheq 'barracks 3 'barracks-reactor 1))]))
+  (define early-orders
+    (macro-step-output-orders (step-macro-engine! (make-macro-engine-state) early-rax)))
+  (check-true (orders-have-sym? early-orders 'shield-battery))
+  (check-true (orders-have-sym? early-orders 'gateway))
+  (check-true (orders-have-sym? early-orders 'stalker))
+  (check-false (orders-have-sym? early-orders 'stargate))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 2 0 1))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 3 1 1))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss (SC2-SECONDS->FRAMES 260) (hasheq) 0 3 0 1))
+  ;; At 2:44 the first Adept is still training. The 160 mineral bank
+  ;; can start a second Gateway or a Battery, but cannot pay for both.
+  (define ready-pvt (hasheq 'nexus 2 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1))
+  (define busy-gate
+    (struct-copy macro-step-input early-rax
+                 [frame (SC2-SECONDS->FRAMES 164)]
+                 [override-playbook (lookup-default-playbook 'Protoss 'Terran)]
+                 [minerals 160] [gas 101] [supply-used 28] [supply-cap 46]
+                 [mineral-harvesters 18] [gas-harvesters 6]
+                 [ready-bldg-counts ready-pvt] [total-bldg-counts ready-pvt]
+                 [unit-counts (hasheq 'probe 24)] [produced-unit-counts (hasheq 'adept 1)]
+                 [pending-upgrades '(warp-gate-research)]
+                 [open-slots (hasheq 'worker 18 'gateway 0 'townhall-any 0)] [slot-next-free-sec (hasheq 'gateway 1.0)]))
+  (define response (step-macro-engine! (make-macro-engine-state) busy-gate))
+  (define defense (map macro-order-sym (macro-step-output-orders response)))
+  (check-equal? defense '(shield-battery)
+                "Start the Battery while the only Gateway is busy")
+  (check-equal? (macro-order-placement-directive (car (macro-step-output-orders response))) 'main)
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 3 0 1 1))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq 'stalker 6) 0 3 0 1))
+  (define quiet-orders
+    (macro-step-output-orders
+     (step-macro-engine! (make-macro-engine-state)
+                         (struct-copy macro-step-input busy-gate [owm #f]))))
+  (check-false (orders-have-sym? quiet-orders 'shield-battery)
+               "An unscouted opening does not force a Battery")
   (define out-kp (step-macro-engine! (make-macro-engine-state) inp-kosec-p))
   (define ords-kp (macro-step-output-orders out-kp))
   (define resv-kp (macro-step-output-reservations out-kp))
@@ -1571,6 +1739,50 @@
     (define threatened (start))
     (void (step-live-bot-runtime! threatened danger))
     (check-equal? (rt-cheese-phase threatened) 'fallback)))
+
+(test-case "A Phoenix scouting a defended natural cannot recall the committed Roach attack"
+  (define (phase incoming #:cover? [cover? #t] #:spore [spore #f])
+    (define rt (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t
+                                      #:cheese-profile 'zvp-19d-speedling-roach-ravager))
+    (define (group id type n x)
+      (for/list ([i (in-range n)]) (mk-fp-unit (+ id i) type (+ x (modulo i 5)) 32.0)))
+    (define obs
+      (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 32.0 'base-y 32.0
+            'natural-x 56.0 'natural-y 32.0 'enemy-x 145.0 'enemy-y 145.0
+            'minerals 100 'gas 40 'supply-used 47 'supply-cap 52
+            'mineral-harvesters 16 'gas-harvesters 3 'researched-upgrades '(metabolic-boost)
+            'ally-buildings (list (mk-fp-unit 1 'hatchery 32.0 32.0) (mk-fp-unit 2 'hatchery 56.0 32.0)
+                                  (mk-fp-unit 3 'spawning-pool 37.0 32.0) (mk-fp-unit 4 'roach-warren 39.0 32.0)
+                                  (mk-fp-unit 5 'extractor 28.0 32.0))
+            'ally-units (append (group 100 'drone 19 32.0) (group 200 'zergling 12 94.0)
+                                (group 300 'roach 6 91.0) (group 400 'ravager 2 90.0)
+                                (group 500 'overlord 4 35.0) (group 600 'queen 2 (if cover? 55.0 32.0)))
+            'enemy-buildings (list (mk-fp-unit 700 'nexus 145.0 145.0)
+                                   (mk-fp-unit 701 'nexus 130.0 137.0))))
+    (define base (if spore (hash-update obs 'ally-buildings (lambda (bs) (cons spore bs))) obs))
+    (for ([f '(4800 4928 5300)])
+      (void (step-live-bot-runtime! rt (hash-set* base 'frame f 'enemy-units '()))))
+    (check-equal? (rt-cheese-phase rt) 'commit)
+    (define last-line
+      (for/last ([f '(5412 5416 5424 5456)])
+        (define result (step-live-bot-runtime! rt (hash-set* base 'frame f 'enemy-units incoming)))
+        (hash-ref (hash-ref result 'telemetry) 'state-log-line)))
+    (when (eq? (rt-cheese-phase rt) 'fallback)
+      (check-true (string-contains? last-line " fallback=defend-rush") last-line))
+    (when (eq? (rt-cheese-phase rt) 'commit)
+      (check-equal? (macro-engine-state-last-posture (rt-macro-engine-state rt)) 'cheese-commit))
+    (rt-cheese-phase rt))
+  (define scout (mk-fp-unit 800 'phoenix 57.0 32.0))
+  (check-equal? (phase '()) 'commit)
+  (check-equal? (phase (list scout)) 'commit)
+  (check-equal? (phase (list (hash-set scout 'x 80.0))) 'commit)
+  (define spore (mk-fp-unit 803 'spore-crawler 53.0 32.0))
+  (check-equal? (phase (list scout) #:cover? #f #:spore spore) 'commit)
+  (check-equal? (phase (list scout) #:cover? #f #:spore (hash-set spore 'build-progress 0.4)) 'fallback)
+  (check-equal? (phase (list scout) #:cover? #f) 'fallback)
+  (check-equal? (phase (list scout (mk-fp-unit 804 'phoenix 58.0 32.0))) 'fallback)
+  (check-equal? (phase (list scout (mk-fp-unit 801 'stalker 58.0 32.0))) 'fallback)
+  (check-equal? (phase (list (mk-fp-unit 802 'oracle 57.0 32.0))) 'fallback))
 
 (test-case "ZvP can morph from the first four Roaches without spending beyond the bank"
   (define (wave-morphs gas bank)

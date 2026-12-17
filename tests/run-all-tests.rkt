@@ -10,7 +10,7 @@
 ;;      geometry/wall-in solvers, combat evaluation, Mirror-Mind, and OWM.
 ;;   3. All 4 race bot definitions (`bots/Mothman-{Z,P,T,R}.rkt`), replay decompiler,
 ;;      crash/contract self-checks, and live v2 `step-live-bot-runtime!`.
-;;   4. Full active v2 domain & wire unit suites (`builds`, `macro`, `tactics`,
+;;   4. With --full, all active v2 domain & wire unit suites (`builds`, `macro`, `tactics`,
 ;;      `fairplay`, `typed-commands`, `sc2-protobuf-ws`, `worker-saturation-policy`,
 ;;      `macro-ability-policy`, `mode-and-stealth-safety`, `frame-perception`,
 ;;      and `canonical-base-counting`).
@@ -48,18 +48,22 @@
 (define-runtime-path HERE ".")
 (current-directory (simplify-path (build-path HERE "..")))
 
-(define SUB-SUITE-FILES
+(define ALL-SUB-SUITES
   '("builds-dsl-and-validator-test.rkt"
     "goal-cortex-test.rkt"
     "macro-engine-test.rkt"
     "counter-comp-solver-test.rkt"
     "tactics-squad-and-sim-test.rkt"
+    "prismatic-alignment-test.rkt"
     "pro-spellcaster-micro-test.rkt"
     "squad-tactics-test.rkt"
     "fairplay-budget-test.rkt"
     "fairplay-controller-test.rkt"
+    "worker-transfer-attention-test.rkt"
+    "construction-route-test.rkt"
     "typed-commands-test.rkt"
     "worker-saturation-policy-test.rkt"
+    "expansion-relocation-test.rkt"
     "macro-ability-policy-test.rkt"
     "l66-mode-and-stealth-safety-test.rkt"
     "l89-frame-perception-test.rkt"
@@ -74,6 +78,9 @@
     "bo-executor-test.rkt"
     "infra-scaler-test.rkt"
     "resource-ledger-test.rkt"
+    "zerg-larva-budget-test.rkt"
+    "supply-governor-test.rkt"
+    "defender-before-research-test.rkt"
     "squad-abilities-test.rkt"
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"
@@ -84,6 +91,23 @@
     "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"
     "w76-harass-econ-queen-actuation-and-aa-test.rkt"
     "w77-pro-fairplay-scheduler-test.rkt"))
+
+;; The default command checks the core runtime and small policy suites.
+;; The release command also runs the simulations, training and wire tests.
+(define full? (member "--full" (vector->list (current-command-line-arguments))))
+(when (member "--list" (vector->list (current-command-line-arguments)))
+  (for ([file (in-list ALL-SUB-SUITES)])
+    (displayln (build-path HERE file)))
+  (exit 0))
+(define SUB-SUITE-FILES
+  (if full?
+      ALL-SUB-SUITES
+      '("builds-dsl-and-validator-test.rkt"
+        "squad-abilities-test.rkt"
+        "squad-micro-test.rkt"
+        "squad-registry-test.rkt"
+        "l89-frame-perception-test.rkt"
+        "l96b-canonical-base-counting-test.rkt")))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))
@@ -292,6 +316,6 @@
 (define total-elapsed-ms
   (inexact->exact (round (- (current-inexact-monotonic-milliseconds) suite-start-total-ms))))
 (printf "\n============================================================================\n")
-(printf "  ALL #lang sc-bot & v2 TESTS PASSED (~a core assertions + ~a sub-suites, ~a ms total)!\n"
-        total-assertions (length SUB-SUITE-FILES) total-elapsed-ms)
+(printf "  ~a #lang sc-bot & v2 TESTS PASSED (~a core assertions + ~a sub-suites, ~a ms total)!\n"
+        (if full? "ALL" "FAST") total-assertions (length SUB-SUITE-FILES) total-elapsed-ms)
 (printf "============================================================================\n")

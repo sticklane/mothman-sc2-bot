@@ -69,13 +69,18 @@ else
     python3 tools/audit-generality-layering.py --diff-file "$state/game.diff" --require-all-owm-dims --strict-pro-constants --require-perception
     zo=$(mktemp -d /tmp/lane_release_XXXXXXXX_zo)
     export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${head:0:12}"
-    tests=(tests/{counter-comp-solver,macro-engine,bo-executor,resource-ledger,worker-saturation-policy,worker-defense-rotation,l87-owm-full-belief-telemetry,owm-upgrade-evidence,evac-arrival,goal-cortex,terran-addon,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,squad-registry,pro-spellcaster-micro,squad-abilities,squad-micro,squad-tactics,tactics-squad-and-sim,w77-pro-fairplay-scheduler}-test.rkt)
-    raco make -j 3 ladder/build-aiarena-zip.rkt tests/{patch-valuation,chrono-priorities,first-wall-pylon}-test.rkt "${tests[@]}"
-    raco test tests/{patch-valuation,chrono-priorities,first-wall-pylon}-test.rkt
-    for f in "${tests[@]}"; do
-        racket "$f" 2>&1 | tee "$state/test.log"
-        if grep -Eq '^FAILURE|^ERROR|^FAIL |[1-9][0-9]* failed' "$state/test.log"; then exit 1; fi
-    done
+    # Compile the same dynamic sub-suites the full runner will load.
+    checks=(tests/{patch-valuation,chrono-priorities,first-wall-pylon,air-raid-shelter,spine-recovery,worker-defense-rotation,l87-owm-full-belief-telemetry,owm-upgrade-evidence,evac-arrival,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,wall-builder,proxy-production}-test.rkt)
+    raco make -j 3 ladder/build-aiarena-zip.rkt tests/run-all-tests.rkt
+    racket tests/run-all-tests.rkt --list >"$state/suites"
+    mapfile -t tests <"$state/suites"
+    raco make -j 3 "${checks[@]}" "${tests[@]}"
+    # Top-level RackUnit failures and custom runners must both stop packaging.
+    {
+        raco test --direct ++arg --full tests/run-all-tests.rkt &&
+        raco test "${checks[@]}"
+    } 2>&1 | tee "$state/test.log"
+    if grep -Eq '^FAILURE|^ERROR|^FAIL |[1-9][0-9]* failed|[1-9][0-9]* failure\(s\)' "$state/test.log"; then exit 1; fi
     show_release_step "Building $MOTHMAN_BUILD_VERSION and verifying SC2 startup"
     racket ladder/build-aiarena-zip.rkt --all-races
     show_release_step "Checking all four races and their cheese packages"

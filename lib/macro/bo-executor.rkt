@@ -24,6 +24,7 @@
          "../plan/pro-curves.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         "reaper-defense.rkt"
          (only-in "supply-governor.rkt" natural-covers-pool-defense?)
          "resource-ledger.rkt")
 
@@ -43,6 +44,7 @@
          opening-supply-walk-due?
          opening-hatchery-walk-due?
          opening-gateway-walk-target
+         opening-builder-needs-move?
          reaper-expand-window?
          zerg-reaper-defense-count
          run-bo-executor!)
@@ -286,28 +288,39 @@
 (define (fp-home-threat-values fp)
   (fp-inner-home-threat-values fp #f))
 
-;; Counts distinct live enemy combat units (excluding workers & non-combat scouts)
-;; inside `BO-HOME-PERIM-34-SQ` (`34.0t`) of our inner Main/Natural TownHalls.
-(define (fp-inner-home-enemy-combat-count fp [anchors-xy #f])
-  (if (not (frame-perception? fp))
-      0
-      (let ([th-pts (resolve-inner-home-th-pts fp anchors-xy)])
-        (if (null? th-pts)
-            0
-            (let* ([grid (frame-perception-enemy-all-grid fp)]
-                   [entries (spatial-grid-entries grid)]
-                   [n (spatial-grid-count grid)])
-              (for/sum ([i (in-range n)])
-                (define e (vector-ref entries i))
-                (if (and (fp-entry-combat? e)
-                         (not (fp-entry-bldg? e))
-                         (let ([ex (fp-entry-x e)]
-                               [ey (fp-entry-y e)])
-                           (for/or ([pt (in-list th-pts)])
-                             (<= (+ (sqr (- ex (car pt))) (sqr (- ey (cdr pt))))
-                                 BO-HOME-PERIM-34-SQ))))
-                    1
-                    0)))))))
+(define (hall-distance2 e pt)
+  (+ (sqr (- (fp-entry-x e) (car pt))) (sqr (- (fp-entry-y e) (cdr pt)))))
+
+;; Count each intruder once even where the bases' perimeters overlap.
+;; Retain the entry for a lone scout so we can check its nearest base.
+(define (inner-home-intruders fp th-pts)
+  (cond
+    [(null? th-pts) (values 0 #f)]
+    [else
+     (define grid (frame-perception-enemy-all-grid fp))
+     (define entries (spatial-grid-entries grid))
+     (for/fold ([count 0] [lone #f]) ([i (in-range (spatial-grid-count grid))])
+       (define e (vector-ref entries i))
+       (if (and (fp-entry-combat? e)
+                (for/or ([pt (in-list th-pts)])
+                  (<= (hall-distance2 e pt) BO-HOME-PERIM-34-SQ)))
+           (values (add1 count) (and (zero? count) e))
+           (values count lone)))]))
+
+;; A single Phoenix cannot shoot the Hatchery or the ground attack.
+;; Leave it to local anti-air even when its hallucination status is unknown.
+(define (covered-phoenix-at-home? fp th-pts e home-value)
+  (and e (eq? (fp-entry-sym e) 'phoenix)
+       (= home-value (fp-entry-val e)) ; No additional worker rush or siege structure.
+       (let ([pt (argmin (lambda (p) (hall-distance2 e p)) th-pts)])
+         (fp-grid-ormap-within
+          (frame-perception-ally-all-grid fp) (car pt) (cdr pt)
+          (hash-ref (sc2-unit-combat-stats 'queen) 'air-range)
+          (lambda (unit d2)
+            (define sym (fp-entry-sym unit))
+            (and (memq sym '(queen spore-crawler))
+                 (fp-entry-ready-ally? unit)
+                 (<= d2 (sqr (hash-ref (sc2-unit-combat-stats sym) 'air-range)))))))))
 
 (define (attack-reached-base? fp anchors)
   ;; Match the runtime arrival check. A scouting Overlord seeing defenders
@@ -813,10 +826,10 @@
        (let* ([kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
               [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
               [cu (owm-calibrated-unit-counts owm)]
-              [ecnt (lambda (sym)
+              [seen (lambda (sym)
                       (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
-                           (ht-int ku sym 0)
-                           (ht-int cu sym 0)))]
+                           (ht-int ku sym 0)))]
+              [observed-roaches? (positive? (+ (seen 'roach) (seen 'ravager)))]
               [rw-now? (> (max (if (frame-perception? fp) (fp-enemy-count fp 'roach-warren) 0)
                                (ht-int kb 'roach-warren 0))
                           0)]
@@ -827,7 +840,7 @@
                            (<= (tracked-enemy-bldg-start-frame rec) BO-ZERG-EARLY-RW-MAX-FRAME))))]
               [unit-inferred-early-rw?
                (and (<= frame BO-ZERG-EARLY-ROACH-MAX-FR)
-                    (>= (+ (ecnt 'roach) (ecnt 'ravager)) 1))]) ; physics: Roach/Ravager <= 270s proves <= 200s RoachWarren
+                    observed-roaches?)])
          (when (and (or (and (<= frame BO-ZERG-EARLY-RW-MAX-FRAME) rw-now?)
                         owm-early-rw?
                         unit-inferred-early-rw?)
@@ -859,7 +872,7 @@
                            (eqv? u 66)))))) ; sc2-constant: 66 MetabolicBoost upgrade ID
          (define speedling-flood?
            (and has-metabolic-boost?
-                (>= (ecnt 'zergling) 12) ; pro-data: >= 12 Speedlings <= 330s with cut Drones or >= 700 army val
+                (>= (max (seen 'zergling) (ht-int cu 'zergling 0)) 12) ; pro-data: >= 12 Speedlings <= 330s with cut Drones or >= 700 army val
                 (or (and (> bel-drones 0) (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
                     (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL))))
          (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
@@ -875,7 +888,15 @@
                                     (and (frame-perception? fp)
                                          (or (fp-enemy-near-th-38? fp)
                                              (>= (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))))
-                           (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL)))
+                           ;; A second Hatchery can fund a large forecast while
+                           ;; producing only Queens and Drones. Require evidence
+                           ;; of the wave before abandoning our expansion.
+                           (and (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL)
+                                (or (< (owm-control-signals-confirmed-bases sig) 2)
+                                    observed-roaches?
+                                    (and (frame-perception? fp)
+                                         (>= (fp-crossed-enemy-combat-val owm fp)
+                                             BO-EARLY-ATTACK-MIN-VAL))))))
                   speedling-flood?)))))
 
 (define (collect-enemy-air-or-cloak-tech? owm sum fp anchors)
@@ -1199,6 +1220,19 @@
        (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'pylon)
        (car rs)))
 
+;; The Gateway target is a waiting point beside the Pylon. The natural
+;; expansion target is the center of the pad itself. A Drone still
+;; gathering nearby needs its move even inside the Hatchery footprint.
+(define (opening-builder-needs-move? structure worker x y moving-near?)
+  (define radius
+    (case structure
+      [(gateway) 1.5] ; physics: half a Gateway footprint
+      [(hatchery) 2.5])) ; physics: half a Hatchery footprint
+  (and (not (moving-near? worker x y radius))
+       (or (eq? structure 'hatchery)
+           (> (+ (sqr (- (hash-ref worker 'x) x)) (sqr (- (hash-ref worker 'y) y)))
+              (sqr radius)))))
+
 ;; A Probe at the mineral line can spend the last part of the first
 ;; Pylon warp-in walking. The Gateway still needs a funded build order.
 (define (opening-gateway-walk-target input output)
@@ -1396,6 +1430,46 @@
                      [live-units lunits]
                      [produced-units punits]
                      [pending-upgrades pupgs]))))
+
+;; Spores cannot pursue raiders between bases. Once detection is covered,
+;; fund the first mobile escort before saving for another Hatchery.
+(define (respond-to-banshee-pair! ledger w fp anchors)
+  (define ready (bo-eval-world-ready-buildings w))
+  (define total (bo-eval-world-total-buildings w))
+  (define units (bo-eval-world-live-units w))
+  (define (visible-banshee? e)
+    (and (eq? (fp-entry-sym e) 'banshee)
+         (not (fp-entry-hallucination? e))
+         (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+  (when (and (positive? (count-equivalent-structures ready 'lair))
+             (positive? (fp-ally-count fp 'overseer))
+             (zero? (+ (count-equivalent-units units 'hydralisk)
+                       (count-equivalent-units units 'corruptor)))
+             (for/or ([pt (in-list (resolve-inner-home-th-pts fp anchors))])
+               (and (>= (fp-grid-count-within (frame-perception-enemy-all-grid fp)
+                                              (car pt) (cdr pt) (sqrt BO-HOME-PERIM-18-SQ)
+                                              #:include-bldgs? #f #:pred visible-banshee?)
+                        2) ; physics: two raiders threatening the same mineral line
+                    (fp-grid-ormap-within
+                     (frame-perception-ally-all-grid fp) (car pt) (cdr pt)
+                     16.0 ; physics: same mineral-line coverage as the static defense planner
+                     (lambda (e _d2) (and (eq? (fp-entry-sym e) 'spore-crawler)
+                                          (fp-entry-ready-ally? e)))))))
+    (define target
+      (cond
+        [(positive? (count-equivalent-structures ready 'hydralisk-den)) 'hydralisk]
+        [(positive? (count-equivalent-structures ready 'spire)) 'corruptor]
+        [(zero? (+ (count-equivalent-structures total 'hydralisk-den)
+                   (count-equivalent-structures total 'spire))) 'hydralisk-den]
+        [else #f]))
+    (when target
+      (define node (lookup-sc2-tech-node target))
+      (ledger-try-commit!
+       ledger
+       (ledger-request target 'bo 'T0-survival (tech-node-action-kind node)
+                       (sc2-tech-node-min-cost node) (sc2-tech-node-gas-cost node)
+                       (sc2-tech-node-supply-cost node) (sc2-tech-node-producer-slot node)
+                       (tech-node-slot-duration-sec node) 1 #f 'banshee-escort)))))
 
 ;; Opening quotas count production even after casualties. During a breach,
 ;; replace losses up to the smaller of the opening group and the local wave.
@@ -1796,7 +1870,7 @@
   (define e-ling-grad
     (max (if (frame-perception? fp) (fp-enemy-count fp 'zergling) 0)
          (if sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0)))
-  (define-values (_hv34-grad _hv18-grad _hs34-grad rht-grad?)
+  (define-values (hv34-grad _hv18-grad _hs34-grad rht-grad?)
     (fp-inner-home-threat-values fp anchors-bo))
   (define CROSS-REACTIVE-PB-IDS
     '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
@@ -1846,7 +1920,8 @@
          (not (memq (bo-cheese-meta-proxy-kind cm) '(none nydus-main)))
          (<= (exact->inexact (bo-cheese-meta-proxy-dispatch-sec cm)) BO-VC-PROXY-DISPATCH-MAX-S)
          (pair? (bo-cheese-meta-proxy-buildings cm))))
-  (define home-invade-combat-cnt (fp-inner-home-enemy-combat-count fp anchors-bo))
+  (define home-pts (if (frame-perception? fp) (resolve-inner-home-th-pts fp anchors-bo) '()))
+  (define-values (home-invade-combat-cnt lone-intruder) (inner-home-intruders fp home-pts))
   (define init-crossed-combat-low?
     (or (not (frame-perception? fp))
         (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))
@@ -1910,6 +1985,14 @@
         (collect-enemy-air-or-cloak-tech? owm sum fp anchors-bo)))
   (define cheese-committed-bo?
     (and (hash? anchors-bo) (eq? (hash-ref anchors-bo 'cheese-committed? #f) #t)))
+  (define local-air-scout?
+    (and cheese-committed-bo? (eq? race 'Zerg) (bo-cheese-meta? prelim-cm)
+         (>= (bo-eval-world-ready-bases world) 2)
+         lone-intruder
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+         (covered-phoenix-at-home? fp home-pts lone-intruder hv34-grad)))
   (define cheese-post-commit-sec-bo
     (if (and (hash? anchors-bo) (real? (hash-ref anchors-bo 'cheese-post-commit-sec #f)))
         (exact->inexact (hash-ref anchors-bo 'cheese-post-commit-sec))
@@ -1919,7 +2002,7 @@
   (define vc-commit-hold-bo?
     (and cheese-committed-bo?
          (< cheese-post-commit-sec-bo 35.0) ; pro-data: >=35.0s post-commit execution window before bailout
-         (not rht-grad?)
+         (or local-air-scout? (not rht-grad?))
          (not attack-force-wiped-bo?)))
   ;; Live production counts include queued units. Prefer the runtime's
   ;; observation history when present. Simulations can supply counts alone.
@@ -2361,13 +2444,18 @@
         (and (bo-scout-signals-enemy-early-pool? scouts)
              (< conf-eb-grad 2)))) ; physics: 1-base early pool warrants defensive Spine
   (define world-for-front
-    (if (and (bo-playbook? init-pb)
-             (eq? (bo-playbook-id init-pb) 'ZvX-ANTI-EARLY-RUSH)
-             (not zvx-spine-needed?)
-             (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'spine-crawler) 0))
-        (struct-copy bo-eval-world world
-                     [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
-        world))
+    (cond
+      ;; Only the active opening's branch check gets this exception.
+      ;; Keep the original threat assessment for expansion and defense.
+      [(and local-air-scout? (eq? init-pb prelim-pb))
+       (struct-copy bo-eval-world world [natural-safe? #t])]
+      [(and (bo-playbook? init-pb)
+            (eq? (bo-playbook-id init-pb) 'ZvX-ANTI-EARLY-RUSH)
+            (not zvx-spine-needed?)
+            (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'spine-crawler) 0))
+       (struct-copy bo-eval-world world
+                    [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])]
+      [else world]))
   (define init-cm (and (bo-playbook? init-pb) (bo-playbook-cheese-meta init-pb)))
   (define init-early-proxy-cheese? (early-proxy? init-cm))
   ;; W63-P0-1 + W71-P0-1: Throughout the active proxy foundation / pre-hit window
@@ -2796,11 +2884,10 @@
          (= home-invade-combat-cnt 0)
          (not under-home-pressure?)
          (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))))
+  (define reaper-response (terran-reaper-response input))
   (define confirmed-terran-reaper-rush-bo?
     (and (not active-unbreached-terran-cheese-bo?)
-         (terran-defer-starport-vs-reaper-rush?
-          race frame (bo-eval-world-live-units world)
-          e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo)))
+         (reaper-emergency? reaper-response)))
   (define hold-premature-tvp-ghost-academy?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
@@ -3000,26 +3087,11 @@
   ;;    mineral-line / cliff-edge Bunker when >= 3 enemy Reapers breach the Main!
   ;; 2. Protoss (`#5188737`): Schedule 1 Main mineral-line `shield-battery` under >= 3 early Reapers
   ;;    before 5:00 and prioritize Stalkers/Adepts over greedy Nexus or Stargate until stabilized.
-  (define prod-hellion-bo (ht-int (macro-engine-state-produced-units st) 'hellion 0))
   (define live-marines-bo (count-equivalent-units (bo-eval-world-live-units world) 'marine))
   (define live-hellions-bo
     (+ (count-equivalent-units (bo-eval-world-live-units world) 'hellion)
        (count-equivalent-units (bo-eval-world-live-units world) 'hellbat)))
-  (define live-fac-units-bo
-    (+ (ht-int (bo-eval-world-live-units world) 'hellion 0)
-       (ht-int (bo-eval-world-live-units world) 'hellbat 0)
-       (ht-int (bo-eval-world-live-units world) 'siege-tank 0)
-       (ht-int (bo-eval-world-live-units world) 'siege-tank-sieged 0)
-       (ht-int (bo-eval-world-live-units world) 'cyclone 0)))
-  (define defer-ftl-for-hellions?
-    (or confirmed-terran-reaper-rush-bo?
-        (and (eq? race 'Terran)
-             (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
-             (or (>= e-reaper-bo 2) ; pro-data: >= 2 Reapers require Hellions before locking Factory on TechLab
-                 (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Factory for Hellions
-             (or (< (ht-int (bo-eval-world-live-units world) 'hellion 0) 2) ; physics: >= 2 live completed Hellions on map
-                 (< prod-hellion-bo 2)
-                 (< live-fac-units-bo 3))))) ; pro-data: >= 2 produced Hellions and >= 3 Factory units
+  (define defer-ftl-for-hellions? reaper-response)
   (define defer-robo-vs-mass-reapers?
     (and (eq? race 'Protoss)
          (<= frame 10800) ; pro-data: <= 8:02 (10800f) anti-mass-Reaper Stalker/Battery stabilization window
@@ -3050,38 +3122,7 @@
       (define (speculative-pylon-req? rq)
         (and (eq? (ledger-request-id rq) 'pylon)
              (not (eq? (ledger-request-reason rq) 'supply-unblock))))
-      (define rev-ords-pr (reverse (resource-ledger-committed-orders ledger)))
-      (define kept-ords-pr
-        (for/fold ([acc '()]) ([rq (in-list rev-ords-pr)])
-          (cond
-            [(speculative-pylon-req? rq)
-             (set-resource-ledger-avail-min!
-              ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
-             (set-resource-ledger-avail-gas!
-              ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
-             (define pslot-pr (ledger-request-producer-slot rq))
-             (when (symbol? pslot-pr)
-               (define sl-pr (resource-ledger-open-slots ledger))
-               (hash-set! sl-pr pslot-pr (+ (ht-int sl-pr pslot-pr 0) (max 1 (ledger-request-count rq)))))
-             acc]
-            [else (cons rq acc)])))
-      (when (< (length kept-ords-pr) (length rev-ords-pr))
-        (set-resource-ledger-committed-orders! ledger kept-ords-pr))
-      (define cur-resv-pr (resource-ledger-reservations ledger))
-      (define kept-resv-pr
-        (filter (lambda (rv) (not (speculative-pylon-req? (ledger-reservation-req rv))))
-                cur-resv-pr))
-      (when (< (length kept-resv-pr) (length cur-resv-pr))
-        (define-values (_cm-pr _cg-pr rebuilt-pr)
-          (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-resv-pr)])
-            (define rq (ledger-reservation-req rv))
-            (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-            (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-            (values ncm ncg
-                    (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
-                          acc))))
-        (set-resource-ledger-reservations! ledger (reverse rebuilt-pr))
-        (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))))
+      (ledger-prune! ledger speculative-pylon-req?)))
   ;; A Forge opener can finish a Cannon before a new Gateway produces its
   ;; first Zealot. Only use the Forge after switching to home defense.
   (define ready-home-gates
@@ -3444,6 +3485,10 @@
                           (tech-node-slot-duration-sec dnode-hb) 1 main-xy-hb 'home-ramp-wall-depot))
         (unless (ledger-try-commit! ledger dreq-hb)
           (ledger-reserve! ledger dreq-hb)))))
+  (when (and (eq? race 'Zerg) (frame-perception? fp)
+             (>= (fp-enemy-count fp 'banshee) 2) ; physics: paired Banshees
+             (not (bo-scout-signals-enemy-worker-rush? scouts)))
+    (respond-to-banshee-pair! ledger (world-with-ledger-commits world ledger) fp anchors-bo))
   ;; Multi-Reaper openings call for a Queen on each mineral line, then
   ;; a third when the wave is confirmed. A single scout is insufficient.
   (when (and (eq? race 'Zerg)
@@ -4653,6 +4698,42 @@
                          (bo-front-result-energy-hints front)
                          (bo-front-result-handoff front))
         front))
+
+  ;; The opening may hand off with a ready Factory and no Tank. Establish
+  ;; the planned siege position before workers and secondary add-ons take
+  ;; the bank. Once the third is online, leave army priorities to the
+  ;; composition solver so a deferred Tank cannot displace late counters.
+  (when (and (eq? race 'Terran)
+             final-handoff?
+             (bo-handoff-spec? eff-handoff-spec)
+             (positive? (hash-ref (bo-handoff-spec-base-comp eff-handoff-spec) 'siege-tank 0))
+             (not (or reaper-response enemy-confirmed-air-bo? enemy-confirmed-cloak-bo?
+                      under-home-pressure?))
+             (not (memq eff-forced-posture '(cheese-commit defend-worker-rush defend-rush)))
+             (= (bo-eval-world-ready-bases world) 2) ; pro-data: two-base bio transition
+             (>= live-marines-bo TERRAN-REAPER-STAB-MARINES)
+             (or (eq? enemy-race 'Terran)
+                 (and (eq? enemy-race 'Protoss)
+                      (positive? (count-equivalent-units (bo-eval-world-live-units world) 'medivac))))
+             (zero? (count-equivalent-units (bo-eval-world-produced-units world) 'siege-tank))
+             (zero? (ledger-committed-unit-count ledger 'siege-tank))
+             (positive? (ledger-open-slot-count ledger 'factory-techlab))
+             (not (slot-has-active-reservation? ledger 'factory-techlab))
+             (tech-prereqs-ready? 'siege-tank (bo-eval-world-ready-buildings world)
+                                  (bo-eval-world-live-units world) (bo-eval-world-researched-upgrades world)))
+    (define tank (lookup-sc2-tech-node 'siege-tank))
+    (define cost (sc2-tech-node-min-cost tank))
+    (define gas (sc2-tech-node-gas-cost tank))
+    (define supply (sc2-tech-node-supply-cost tank))
+    (when (and (>= (resource-ledger-avail-gas ledger) gas)
+               (>= (resource-ledger-avail-supply ledger) supply)
+               (>= (resource-ledger-avail-min ledger)
+                   (- cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'scv)))))
+      (define req
+        (ledger-request 'siege-tank 'bo 'T1-core 'train cost gas supply 'factory-techlab
+                        (tech-node-slot-duration-sec tank) 1 #f 'first-siege-tank))
+      (unless (ledger-try-commit! ledger req)
+        (ledger-reserve! ledger req))))
 
   (bo-exec-outcome
    final-front

@@ -129,18 +129,53 @@
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
 (let ()
-  (define (bio enemy mrd reactor #:marines [marines 14] #:minerals [minerals 1100] #:bare [bare 0])
+  ;; Hold the cached scores constant while fresh observations change.
+  ;; An empty parent pool exercises seeding separately from morph orders.
+  (define (plan observed lings)
+    (define input
+      (mk-step-input #:race 'Zerg #:enemy-race 'Protoss #:minerals 1500 #:gas 800
+                     #:larva-count 8 #:supply-used 68 #:supply-cap 130
+                     #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'baneling-nest 1
+                                           'roach-warren 1 'extractor 4)
+                     #:open-slots (hasheq 'larva 8 'zergling lings 'worker 50)
+                     #:units (hasheq 'drone 50 'queen 4 'roach 3 'zergling lings)
+                     #:owm (mk-owm-summary #:enemy-race 'Protoss #:known-units observed)))
+    (define ledger (make-resource-ledger input))
+    (define out
+      (run-counter-comp-solver!
+       (make-macro-engine-state) ledger input #f
+       (worker-expand-plan 'defend-rush 50 2 42.0 12.0 0.0 #f 0.0 #f)
+       #:comp-memo-box (box (vector (hasheq 'zealot 13.0 'stalker 7.0)
+                                    (hasheq 'baneling 1.0 'roach 0.5) 0.0))))
+    (values (counter-comp-outcome-comp-mix out) (ledger-committed-requests ledger)))
+  (define (morph? req) (eq? (ledger-request-id req) 'baneling))
+  (define (seed? req)
+    (and (eq? (ledger-request-id req) 'zergling)
+         (eq? (ledger-request-reason req) 'morph-parent-feed)))
+  (for ([lings '(0 8)])
+    (define-values (mix orders) (plan (hasheq 'stalker 17 'adept 2 'immortal 1) lings))
+    (check-false (hash-has-key? mix 'baneling))
+    (check-= (for/sum ([v (in-hash-values mix)]) v) 1.0 1e-6)
+    (check-false (ormap morph? orders))
+    (check-false (ormap seed? orders))
+    (define-values (wave wave-orders) (plan (hasheq 'zealot 13 'stalker 7) lings))
+    (check-true (positive? (hash-ref wave 'baneling 0.0)))
+    (check-true (ormap (if (zero? lings) seed? morph?) wave-orders))))
+
+(let ()
+  (define (bio enemy mrd reactor #:marines [marines 14] #:minerals [minerals 1100]
+               #:gas [gas 680] #:bare [bare 0] #:labs [labs 2])
     (define st (make-macro-engine-state))
     (set-macro-engine-state-bo-handoff-active?! st #t)
     (define input
       (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Terran
-                     #:minerals minerals #:gas 680 #:supply-used (+ 70 marines (* mrd 2) (* 6 3)) #:supply-cap 200
+                     #:minerals minerals #:gas gas #:supply-used (+ 70 marines (* mrd 2) (* 6 3)) #:supply-cap 200
                      #:mineral-harvesters 48 #:gas-harvesters 12
                      #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 4
                                            'barracks (+ 5 bare) 'barracks-reactor 3 'barracks-techlab 2
                                            'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
                                            'engineering-bay 2 'armory 1)
-                     #:open-slots (hasheq 'townhall-any 0 'barracks-reactor reactor 'barracks-techlab 2 'barracks-naked bare
+                     #:open-slots (hasheq 'townhall-any 0 'barracks-reactor reactor 'barracks-techlab labs 'barracks-naked bare
                                           'factory-techlab 0 'starport-reactor 0 'engineering-bay 0 'armory 0 'worker 60)
                      #:units (hasheq 'scv 60 'marine marines 'marauder mrd 'siege-tank 6 'medivac 5)
                      #:researched-upgrades '(stimpack combat-shield concussive-shells
@@ -174,7 +209,22 @@
                 "A single Barracks type only fills once")
   (check-equal? (orders light 24 1 #:minerals 450) '((marine barracks-reactor 1))
                 "No extra orders when the ledger cannot afford the next Marine")
-  (check-equal? (orders (hasheq 'marauder 15 'siege-tank 6) 0 1)
+  (define armored (hasheq 'marauder 15 'siege-tank 6))
+  ;; Match 5208037 at 9:31 had 176 minerals and 3 gas. Vary the free
+  ;; queues independently. After the Refinery, two Marines fit the budget.
+  (define (tight reactor #:labs [labs 2] #:minerals [m 176] #:gas [gas 3])
+    (barracks-orders (bio armored 0 reactor #:minerals m #:gas gas #:labs labs)))
+  (check-equal? (tight 0) '((marine barracks-techlab 2)))
+  (check-equal? (tight 1) '((marine barracks-reactor 1) (marine barracks-techlab 1))
+                "Opening one Reactor queue must not reduce the two affordable Marines")
+  (check-equal? (tight 2) '((marine barracks-reactor 2)))
+  (check-equal? (tight 1 #:labs 0) '((marine barracks-reactor 1)))
+  (check-equal? (tight 1 #:minerals 250 #:gas 24)
+                '((marine barracks-reactor 1) (marine barracks-techlab 2))
+                "Both Tech Labs can fill the Marine deficit while short of Marauder gas")
+  (check-equal? (tight 1 #:minerals 250 #:gas 25) '((marine barracks-reactor 1))
+                "At Marauder cost, preserve the specialist priority on the second pass")
+  (check-equal? (orders armored 0 1)
                 '((marauder barracks-techlab 2) (marine barracks-reactor 1))
                 "Armored enemies retain both Tech Labs for the required Marauders"))
 
@@ -8457,6 +8507,47 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-w70-blk) 'blink)
               "w70-p0-3-blk1: Ready TwilightCouncil with Charge done & 6 Stalkers promptly starts Blink at 220M/170G")
 
+  ;; 5208622, 4:53. Charge is complete, both Nexuses are busy, and a second
+  ;; wave meets the escort outside the natural. Blink consumed the next warp-in.
+  (define (blink-defense bank #:slots [gates 3] #:stalkers [stalkers 1]
+                         #:count [count 5] #:enemy [enemy 'zergling] #:x [x 80.0]
+                         #:refused [refused #f])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (define ready (hasheq 'nexus 2 'pylon 3 'warp-gate 3 'assimilator 2 'cybernetics-core 1
+                          'robotics-facility 1 'twilight-council 1))
+    (define fp
+      (build-frame-perception
+       6560 (append (list (mk-fp-unit 1 'zealot 80.0 108.0) (mk-fp-unit 2 'zealot 59.0 138.0)
+                          (mk-fp-unit 3 'adept 80.0 108.0) (mk-fp-unit 4 'warp-prism 32.0 139.0))
+                    (for/list ([i (in-range stalkers)]) (mk-fp-unit (+ 10 i) 'stalker 80.0 108.0)))
+       (list (mk-fp-unit 20 'nexus 32.0 139.0) (mk-fp-unit 21 'nexus 59.0 138.0))
+       (for/list ([i (in-range count)]) (mk-fp-unit (+ 30 i) enemy x 108.0))
+       '() #:race 'Protoss #:minerals bank #:vespene 279 #:supply-used 44 #:supply-cap 54))
+    (step-macro-engine!
+     st (mk-step-input
+         #:frame 6560 #:race 'Protoss #:enemy-race 'Zerg #:minerals bank #:gas 279
+         #:supply-used 44 #:supply-cap 54 #:pending-supply 8 #:mineral-harvesters 30 #:gas-harvesters 2
+         #:ready-bldgs ready #:total-bldgs (hash-set* ready 'gateway 1 'pylon 4)
+         #:open-slots (hasheq 'worker 30 'townhall-any 0 'gateway 0 'warp-gate gates 'twilight-council 1 'robotics-facility 1)
+         #:units (hasheq 'probe 34 'zealot 2 'adept 1 'stalker stalkers 'warp-prism 1)
+         #:perception fp #:physical-refusals refused #:researched-upgrades '(warp-gate-research charge)
+         #:anchors-xy (hasheq 'main '(32.0 . 139.0) 'natural '(59.0 . 138.0))
+         #:owm (mk-owm-summary #:frame 6560 #:enemy-race 'Zerg #:confirmed-bases 2 #:est-workers 20
+                               #:believed-army-sup 18 #:believed-army-val 900 #:known-bldgs (hasheq 'hatchery 2)
+                               #:known-units (hasheq 'zergling 12)))))
+  (define thin (blink-defense 150))
+  (check-true (orders-have-sym? (macro-step-output-orders thin) 'zealot))
+  (check-false (orders-have-sym? (macro-step-output-orders thin) 'blink))
+  (check-false (reservations-have-sym? (macro-step-output-reservations thin) 'blink))
+  (define funded (blink-defense 250))
+  (check-true (orders-have-sym? (macro-step-output-orders funded) 'zealot))
+  (for ([out (list funded (blink-defense 150 #:slots 0) (blink-defense 150 #:refused '(zealot))
+                   (blink-defense 150 #:count 0) (blink-defense 150 #:count 1)
+                   (blink-defense 150 #:enemy 'baneling) (blink-defense 150 #:enemy 'hellion)
+                   (blink-defense 150 #:x 120.0) (blink-defense 150 #:stalkers 3))])
+    (check-true (orders-have-sym? (macro-step-output-orders out) 'blink)))
+
   ;; (3a) Zerg Glial Reconstitution prioritized ahead of speculative Hydra upgrades (0 live Hydras, 52w, >= 4 Roaches)
   (define st-w70-glial (make-macro-engine-state))
   (set-macro-engine-state-bo-handoff-active?! st-w70-glial #t)
@@ -9320,6 +9411,62 @@
                     (response #:other (hasheq 'ravager 6)))])
     (check-equal? (orders plan 'baneling) 0)
     (check-equal? (orders plan 'hatchery) 1)))
+
+(let ()
+  ;; Check only the home-defense request. Normal army composition can
+  ;; still call for a Baneling away from home.
+  (define (response #:x [x 72.0] #:wave [wave 18] #:display [display 1]
+                    #:hallucination? [illusory? #f] #:nest [nest 1] #:lings [lings 20]
+                    #:banes [banes 0] #:gas [gas 200] #:bank [bank 350]
+                    #:tanks [tanks 0] #:banshees [banshees 0] #:morphing [morphing 0])
+    (define fp
+      (build-frame-perception
+       7200 (for/list ([i (in-range lings)]) (mk-fp-unit (+ i 100) 'zergling 50.0 32.0))
+       (list (mk-fp-unit 201 'lair 32.5 32.5)
+             (mk-fp-unit 202 'hatchery 56.5 32.5)
+             (mk-fp-unit 203 'hatchery 32.5 64.5))
+       (append (for/list ([i (in-range wave)])
+                 (hash-set* (mk-fp-unit (+ i 900) 'marine x 32.0)
+                            'display-type display 'hallucination? illusory?))
+               (for/list ([i (in-range banshees)])
+                 (hash-set (mk-fp-unit (+ i 800) 'banshee 54.0 32.0) 'flying? #t)))
+       '() #:race 'Zerg))
+    (define input
+      (mk-step-input
+       #:frame 7200 #:race 'Zerg #:enemy-race 'Terran
+       #:minerals bank #:gas gas #:supply-used 60 #:supply-cap 90 #:larva-count 0
+       #:mineral-harvesters 28 #:gas-harvesters 12
+       #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4
+                             'baneling-nest nest)
+       #:open-slots (hasheq 'larva 0 'zergling lings 'worker 40)
+       #:units (hasheq 'drone 40 'baneling banes 'baneling-cocoon morphing
+                       'zergling lings 'queen 4 'overlord 4)
+       #:perception fp
+       #:owm (mk-owm-summary #:frame 7200 #:enemy-race 'Terran #:confirmed-bases 3
+                              #:believed-army-sup 18 #:believed-army-val 900
+                              #:known-units (hasheq 'marine 18 'siege-tank tanks 'banshee banshees))))
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st #t)
+    (for/sum ([o (in-list (macro-step-output-orders (step-macro-engine! st input)))]
+              #:when (eq? (macro-order-reason o) 'marine-wave-defense))
+      (check-equal? (macro-order-sym o) 'baneling)
+      (macro-order-count o)))
+  (check-equal? (response) 4)
+  (check-equal? (response #:lings 2) 1)
+  (check-equal? (response #:banes 3) 1)
+  (check-equal? (response #:gas 50) 2)
+  (check-equal? (response #:bank 75) 3)
+  (check-equal? (response #:x 130.0) 0)
+  (check-equal? (response #:hallucination? #t) 0)
+  (check-equal? (response #:display 2) 0)
+  (check-equal? (response #:wave 7) 0)
+  (check-equal? (response #:nest 0) 0)
+  (check-equal? (response #:lings 0) 0)
+  (check-equal? (response #:banes 4) 0)
+  (check-equal? (response #:gas 24) 0)
+  (check-equal? (response #:tanks 6) 0)
+  (check-equal? (response #:morphing 4) 0)
+  (check-equal? (response #:banshees 2) 0))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

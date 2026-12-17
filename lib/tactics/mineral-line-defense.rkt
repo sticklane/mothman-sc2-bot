@@ -29,6 +29,7 @@
 (require racket/flonum
          racket/format
          racket/list
+         racket/promise
          racket/math
          racket/set
          "../sc2-game-constants.rkt"
@@ -298,6 +299,18 @@
 ;; -----------------------------------------------------------------------------
 ;; Cohesive 3-Race Worker-Rush Batched Surround & FP-4b Post-Gather Guard
 ;; -----------------------------------------------------------------------------
+(define (raider-speed e sym stats)
+  (define speed (hash-ref stats 'speed))
+  (define buffs (hash-ref e 'buffs '()))
+  ;; Only project Stim while the buff is visible on this unit.
+  (if (and (list? buffs)
+           (case sym
+             [(marine) (memq 'stimpack buffs)]
+             [(marauder) (memq 'stimpack-marauder buffs)]
+             [else #f]))
+      (* speed 1.5) ; physics: Stim increases movement speed by 50%
+      speed))
+
 (define (faster-ranged-raider? e)
   (define sym (canon-unit-sym e))
   (define stats (sc2-unit-combat-stats sym))
@@ -306,7 +319,7 @@
        (not (sc2-unit-is-flying-sym? sym))
        (sc2-unit-can-attack-ground? sym)
        (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged fire
-       (> (hash-ref stats 'speed) (hash-ref (sc2-unit-combat-stats 'scv) 'speed)))) ; physics: same speed for all miners
+       (> (raider-speed e sym stats) (hash-ref (sc2-unit-combat-stats 'scv) 'speed)))) ; physics: same speed for all miners
 
 ;; A mobile defender must be able to hit the raider where it is now. A
 ;; Queen on the opposite side of the Hatchery may be too far away.
@@ -691,9 +704,10 @@
     (for/list ([e (in-list raiders)]
                #:do [(define sym (canon-unit-sym e))]
                #:when (or (melee-raider? sym) (faster-ranged-raider? e))
-               #:do [(define stats (sc2-unit-combat-stats sym))]
-               #:when (>= (hash-ref stats 'speed) speed))
-      (vector (- (hash-ref e 'x) sx) (- (hash-ref e 'y) sy) (hash-ref stats 'speed)
+               #:do [(define stats (sc2-unit-combat-stats sym))
+                     (define pursuit-speed (raider-speed e sym stats))]
+               #:when (>= pursuit-speed speed))
+      (vector (- (hash-ref e 'x) sx) (- (hash-ref e 'y) sy) pursuit-speed
               (+ (unit-collision-radius sym) (unit-collision-radius worker)
                  (hash-ref stats 'ground-range))
               (melee-raider? sym))))
@@ -744,6 +758,7 @@
          #:enemy-units enemy-units
          #:enemy-bldgs enemy-bldgs
          #:step-mps step-mps
+         #:legal-mineral? [legal-mineral? #f]
          #:claimed-builders claimed-builders
          #:leased-def-set leased-def-set
          #:proxy-wset-all proxy-wset-all
@@ -1033,6 +1048,16 @@
      (define (base-under-mine-quarantine? tid)
        (pair? (hash-ref mine-quarantine-ht tid '())))
 
+     ;; A reservation excludes the worker from ordinary jobs. Only a MOVE
+     ;; verified at emission can replace its last command frame and point.
+     (define (reserve-evac-worker! wid tid)
+       (define prior (hash-ref raid-evac-worker-ht wid #f))
+       (cond
+         [(and prior (= tid (vector-ref prior 0))) (vector-ref prior 1)]
+         [else
+          (hash-set! raid-evac-worker-ht wid (vector tid -1000 #f #f))
+          -1000]))
+
      (define (safer-adj-ths-for tid thx thy)
        (filter (lambda (oth)
                  (define otid (hash-ref oth 'id 0))
@@ -1042,18 +1067,21 @@
                       (not (hash-has-key? raid-evac-state-ht otid))
                       (not (base-under-mine-quarantine? otid))
                       (> (dist2d ox oy thx thy) 10.0) ; physics: >10.0t distinct adjacent base
-                      (not (ormap (lambda (e)
-                                    (and (hash? e)
-                                         (let ([es (canon-unit-sym e)])
-                                           (and (or (combat-unit-record? e #t)
-                                                    (adept-shade-rec? e)
-                                                    (widow-mine-sym? es)
-                                                    (memq es '(auto-turret locust locust-mp locust-mp-flying broodling)))
-                                                (<= (dist2d ox oy
-                                                            (safe-fl (hash-ref e 'x 9999.0) 9999.0)
-                                                            (safe-fl (hash-ref e 'y 9999.0) 9999.0))
-                                                    (if (long-range-raid-sym? es) 15.0 14.0))))))
-                                  enemy-units))
+                      (not (mineral-patch-in-hostile-effect-zone? ox oy zoned-keepout-circles))
+                      (for/and ([p (in-list active-nuke-pts)])
+                        (> (dist2d ox oy (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+                      (not (fp-grid-ormap-within
+                            raid-enemy-grid ox oy 15.0 ; physics: siege threat perimeter
+                            (lambda (entry d2)
+                              (define e (fp-entry-unit entry))
+                              (define es (canon-unit-sym e))
+                              (and (not (fp-entry-hallucination? entry))
+                                   (or (long-range-raid-sym? es) (<= d2 (sqr 14.0))) ; physics: standard raid perimeter
+                                   (or (combat-unit-record? e #t)
+                                       (adept-shade-rec? e)
+                                       (widow-mine-sym? es)
+                                       (memq es '(auto-turret locust locust-mp locust-mp-flying broodling)))))
+                            #:include-bldgs? #f))
                       (not (ormap (lambda (at)
                                     (<= (dist2d ox oy
                                                 (safe-fl (hash-ref at 'x 9999.0) 9999.0)
@@ -1084,6 +1112,7 @@
          (hash-remove! mine-quarantine-ht old-tid)))
 
      (define base-meta-ht (make-hasheqv))
+     (define patches-by-hall (make-hash))
      (define safe-arrivals (mutable-seteqv))
      (define rotate-only (mutable-seteqv))
      (define hit-with-cover (make-hasheqv))
@@ -1138,7 +1167,7 @@
      ;; Count shots that can land before the next move retry. A single
      ;; aircraft can kill a light worker in two shots even when its average
      ;; damage against an untyped target looks harmless.
-     (define (air-shots-before-retry e sym stats)
+     (define (shots-before-retry e sym stats)
        (define spec (sc2-ground-weapon sym))
        (define remaining
          (- worker-retry-sec (max 0.0 (safe-fl (hash-ref e 'weapon-cooldown 0.0) 0.0))
@@ -1148,8 +1177,8 @@
               (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0]
          [else (add1 (inexact->exact (floor (/ remaining (sc2-weapon-spec-period spec)))))]))
 
-     (define (air-damage-before-retry e sym stats w)
-       (define shots (air-shots-before-retry e sym stats))
+     (define (damage-before-retry e sym stats w)
+       (define shots (shots-before-retry e sym stats))
        (cond
          [(zero? shots) 0.0]
          ;; A single-target weapon cannot focus every full-health miner.
@@ -1230,13 +1259,28 @@
                (eqv? tid (air-rotation-base prev)) (eqv? attacker (air-rotation-raider prev)))
           (filter (lambda (w) (set-member? (air-rotation-tags prev) (hash-ref w 'id))) healthy)]
          [else
-          (define shots (air-shots-before-retry e sym (sc2-unit-combat-stats sym)))
+          (define shots (shots-before-retry e sym (sc2-unit-combat-stats sym)))
           (define (distance w)
             (dist2d (hash-ref w 'x) (hash-ref w 'y) (hash-ref e 'x) (hash-ref e 'y)))
           (remember (take (sort healthy < #:key distance #:cache-keys? #t) (min shots (length healthy))))]))
 
-     ;; A nearby casualty at the last base permits an individual rotation.
-     ;; Keep the ground crossfire rule and include lethal aircraft in reach.
+     ;; Count each melee attacker against just one miner. When the
+     ;; target is hidden, a closer defender can draw the blow instead.
+     (define melee-targets (make-hasheq))
+     (define (melee-target e)
+       (hash-ref! melee-targets e
+                  (lambda ()
+                    (define tag (hash-ref e 'engaged-target-tag 0))
+                    (cond
+                      [(exact-positive-integer? tag) tag]
+                      [else
+                       (define near
+                         (fp-grid-nearest (frame-perception-ally-ground-grid step-fp)
+                                          (hash-ref e 'x) (hash-ref e 'y) melee-contact-radius
+                                          #:include-bldgs? #f))
+                       (and near (fp-entry-tag near))]))))
+
+     ;; After a nearby death, step out before the next lethal volley.
      (define (under-lethal-fire? w)
        (define wr (unit-collision-radius (canon-unit-sym w)))
        (define hp (rec-total-hp-sh w))
@@ -1252,11 +1296,12 @@
           (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
           (and stats (univ-hostile-raider? e sym)
                (positive? (hash-ref stats 'speed)) ; exclude siege modes with dead zones
-               (> (hash-ref stats 'ground-range) 1.0) ; physics: no melee surround
+               (or (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged weapon
+                   (and (melee-raider? sym) (eqv? (melee-target e) (hash-ref w 'id))))
                (positive? (hash-ref stats 'ground-dps))
                (<= d2 (sqr (+ wr (unit-collision-radius sym) (hash-ref stats 'ground-range))))
-               (let ([amount (if (fp-entry-air? ee)
-                                 (air-damage-before-retry e sym stats w)
+               (let ([amount (if (or (fp-entry-air? ee) (melee-raider? sym))
+                                 (damage-before-retry e sym stats w)
                                  (* worker-retry-sec (hash-ref stats 'ground-dps)))])
                  (when (positive? amount)
                    (set! shooters (add1 shooters))
@@ -1287,6 +1332,8 @@
                                  (and (<= (abs dy) 12.0)
                                       (<= (+ (* dx dx) (* dy dy)) 144.0))))))) ; physics: <=12.0t owned mineral line
                  step-mps))
+       (when (and legal-mineral? (pair? near-mps))
+         (hash-set! patches-by-hall (cons thx thy) near-mps))
        (define-values (mcx mcy)
          (if (pair? near-mps)
              (let ([nm (exact->inexact (length near-mps))])
@@ -1500,12 +1547,11 @@
                               (<= (dist2d wx wy mcx mcy) 11.5))))) ; physics: <=11.5t mineral-line workers
                  workers))
 
-       ;; Pre-breach Natural / outer-base wall collapse check (#5197582, #5198877, #5201656):
-       ;; When an outer base (>16.0t from Main) has a defending wall/battery/bunker structure (<16.5t)
-       ;; actively taking damage (<=48f) below 45% HP+shields, detect enemy bust forces within 18.5t.
+       ;; At the main, count only attackers that can already hit the
+       ;; failing wall. Outer bases retain the wider approach warning.
+       (define outer-base? (> (dist2d thx thy base-x base-y) 16.0)) ; physics: main perimeter
        (define critical-wall-bldg
          (and (not single-line?)
-              (> (dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t non-Main outer/Natural TownHall
               (findf (lambda (ab)
                        (and (hash? ab)
                             (let ([bid (hash-ref ab 'id 0)]
@@ -1533,7 +1579,10 @@
              '()
              (for/list ([w (in-list local-ws)]
                         #:when (and (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
-                                    (zero? (safe-int (hash-ref w 'order-ability-id 0)))
+                                    (or (zero? (safe-int (hash-ref w 'order-ability-id 0)))
+                                        (and (memv (hash-ref w 'order-ability-id 0) '(166 295 298 1183 3666))
+                                             (for/or ([mp (in-list near-mps)])
+                                               (eqv? (hash-ref w 'order-target-id #f) (hash-ref mp 'id 0)))))
                                     (<= (min (dist2d thx thy (hash-ref w 'x) (hash-ref w 'y))
                                              (dist2d mcx mcy (hash-ref w 'x) (hash-ref w 'y)))
                                         4.0))) ; physics: escape move arrival radius at hall or mineral line
@@ -1564,7 +1613,7 @@
              v))
          (define local-worker-died-48f? (and local-loss #t))
 
-         (define-values (raiders-9.5 univ-raiders-10 hostile-raiders-16 raiders-13.0 dropships-10.5 wall-bust-enemies-18.5)
+         (define-values (raiders-9.5 univ-raiders-10 hostile-raiders-16 raiders-13.0 dropships-10.5 wall-attackers)
            (for/fold ([r9 '()] [ur10 '()] [h16 '()] [r13 '()] [ds10 '()] [wb18 '()]) ([e (in-list local-e-units)])
              (cond
                [(rec-hallucination? e)
@@ -1619,24 +1668,29 @@
                 (define add-ur10? (and univ-match? (if is-lr-raider? (<= d 14.5) (< d 10.0))))
                 (define add-h16? (and hostile-16t-match? (<= d 16.0)))
                 (define add-ds10? (and is-dropship? (<= d 10.5)))
-                (define add-wb18?
+                (define attacking-wall?
                   (and critical-wall-bldg
+                       (or outer-base? (sc2-unit-can-attack-ground? esym))
                        (univ-hostile-raider? e esym)
                        (<= (dist2d ex ey
                                    (safe-fl (hash-ref critical-wall-bldg 'x thx) thx)
                                    (safe-fl (hash-ref critical-wall-bldg 'y thy) thy))
-                           18.5))) ; physics: <=18.5t busting army firing on dying Natural wall
+                           (if outer-base?
+                               18.5 ; physics: outer wall pressure radius
+                               (+ (hash-ref (sc2-unit-combat-stats esym) 'ground-range)
+                                  (unit-collision-radius esym)
+                                  (unit-collision-radius (canon-struct-sym critical-wall-bldg)))))))
                 (define add-r13?
                   (or (and narrow-match? (<= d exit-r))
                       (and univ-match? (<= d (if is-lr-raider? 17.0 13.0)))
                       (and local-worker-died-48f? add-h16?)
-                      add-wb18?))
+                      attacking-wall?))
                 (values (if add-r9? (cons e r9) r9)
                         (if add-ur10? (cons e ur10) ur10)
                         (if add-h16? (cons e h16) h16)
                         (if add-r13? (cons e r13) r13)
                         (if add-ds10? (cons e ds10) ds10)
-                        (if add-wb18? (cons e wb18) wb18))])))
+                        (if attacking-wall? (cons e wb18) wb18))])))
 
          (define synthetic-quarantine-raiders
            (if base-mine-quarantined?
@@ -1648,7 +1702,7 @@
              [(pair? raiders-9.5) raiders-9.5]
              [(pair? univ-raiders-10) univ-raiders-10]
              [(and local-worker-died-48f? (pair? hostile-raiders-16)) hostile-raiders-16]
-             [(pair? wall-bust-enemies-18.5) wall-bust-enemies-18.5]
+             [(pair? wall-attackers) wall-attackers]
              [(pair? synthetic-quarantine-raiders) synthetic-quarantine-raiders]
              [else '()]))
          (hash-set! base-meta-ht tid
@@ -1688,7 +1742,7 @@
                      (pair? raiders-9.5)
                      (pair? univ-raiders-10)
                      (pair? dropships-10.5)
-                     (pair? wall-bust-enemies-18.5)
+                     (pair? wall-attackers)
                      (and local-worker-died-48f? (pair? hostile-raiders-16)))
                  (>= (length local-ws) 2)) ; pro-data: >=2 mineral workers for batched evac cohort
             (define air-rs
@@ -1872,9 +1926,13 @@
                    (hostile-list-beats-14t-def? hostile-raiders-16)))
             (define pre-breach-wall-enter?
               (and critical-wall-bldg
-                   (pair? wall-bust-enemies-18.5)
+                   (pair? wall-attackers)
+                   (or outer-base?
+                       (>= (for/sum ([e (in-list wall-attackers)])
+                             (univ-raider-supply (canon-unit-sym e)))
+                           3.0)) ; pro-data: same minimum force as universal raid entry
                    (pair? (safer-adj-ths-for tid thx thy))
-                   (let ([wb-val (for/sum ([e (in-list wall-bust-enemies-18.5)])
+                   (let ([wb-val (for/sum ([e (in-list wall-attackers)])
                                    (raid-unit-val (canon-unit-sym e)))])
                      (> wb-val (* 1.05 local-any-def-val-14t))))) ; pro-data: >1.05x busting army collapsing <45% wall triggers pre-breach evac (#5197582)
             (when (and (not single-line?)
@@ -1928,7 +1986,21 @@
 
      (define route-exposed?
        (make-worker-route-check step-fp (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
-     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f] #:raiders [raiders '()])
+     ;; A cohort already crossing to a clear base should not turn back
+     ;; just because a shorter route reopened. Ignore superseded orders.
+     (define (active-destination w tid)
+       (define prior (hash-ref raid-evac-worker-ht (hash-ref w 'id 0) #f))
+       (define x (hash-ref w 'order-target-x #f))
+       (define y (hash-ref w 'order-target-y #f))
+       (and prior (= (vector-ref prior 0) tid)
+            (<= 0 (vector-ref prior 1) frame)
+            (eqv? (hash-ref w 'order-ability-id #f) 16)
+            (real? x) (real? y)
+            (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5) ; physics: minimap MOVE snapping
+            (cons (vector-ref prior 2) (vector-ref prior 3))))
+
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
+                                  #:raiders [raiders '()] #:pursuers [pursuers raiders])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -1940,7 +2012,7 @@
        (define (clear? x y) (not (route-exposed? sx sy x y)))
        (define pursuit?
          (and (pair? miners) (pair? (cdr miners))
-              (make-intercept-check (canon-unit-sym (car miners)) raiders sx sy group-retry-sec)))
+              (make-intercept-check (canon-unit-sym (car miners)) pursuers sx sy group-retry-sec)))
        (define (escape-clear? x y)
          (and (clear? x y) (not (and pursuit? (pursuit? x y)))))
        ;; For a local rotation, step outside attack range for one move retry
@@ -1959,6 +2031,9 @@
                             [py (+ sy (* scale (- sy rcy)))])
                        (and (placement:placement-in-playable-bounds? px py)
                             (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                            (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
+                            (for/and ([p (in-list active-nuke-pts)])
+                              (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
                             (clear? px py)
                             (cons px py)))))))
        (define shelter
@@ -1985,13 +2060,26 @@
          [local-step local-step]
          [shelter shelter]
          [(pair? safe-adj-ths)
-          (define best-th
-            (argmin (lambda (oth)
-                      (define ox (safe-fl (hash-ref oth 'x base-x) base-x))
-                      (define oy (safe-fl (hash-ref oth 'y base-y) base-y))
-                      (+ (dist2d thx thy ox oy)
-                         (raid-path-hazard-score sx sy ox oy)))
-                    safe-adj-ths))
+          ;; Count actual moves, independent of selection order. A worker
+          ;; joining late should not turn back everyone already on the way.
+          (define continuing (and (pair? (cdr safe-adj-ths)) (make-hash)))
+          (define group-size (max 1 (length miners)))
+          (when continuing
+            (for ([w (in-list miners)])
+              (define pt (active-destination w tid))
+              (when (and pt (not (route-exposed? (hash-ref w 'x) (hash-ref w 'y)
+                                                 (hash-ref w 'order-target-x)
+                                                 (hash-ref w 'order-target-y))))
+                (hash-update! continuing pt add1 0))))
+          (define (score oth)
+            (define ox (safe-fl (hash-ref oth 'x base-x) base-x))
+            (define oy (safe-fl (hash-ref oth 'y base-y) base-y))
+            (define hazard (raid-path-hazard-score sx sy ox oy))
+            ;; Only the workers without a matching move need a new route.
+            ;; Keep the entire hazard penalty regardless of the group size.
+            (define committed (if continuing (hash-ref continuing (cons ox oy) 0) 0))
+            (+ hazard (/ (* (dist2d thx thy ox oy) (- group-size committed)) group-size)))
+          (define best-th (argmin score safe-adj-ths))
           (cons (safe-fl (hash-ref best-th 'x base-x) base-x)
                 (safe-fl (hash-ref best-th 'y base-y) base-y))]
          [else
@@ -2061,7 +2149,54 @@
                  (cons (+ rcx (* 14.5 (cos base-ang))) (+ rcy (* 14.5 (sin base-ang)))))])]))
 
      ;; Dispatch batched box-select MOVE (16) for each actively evacuated multi-base mineral line
-     (for ([(tid _stv) (in-hash raid-evac-state-ht)])
+     ;; A single MOVE to the spare base can funnel a whole mineral line
+     ;; into one missile. Fan out only when the visible Mine threatens
+     ;; the group now and both exits lead away from it.
+     (define (mine-escape-groups workers cx cy thx thy)
+       (define stats (sc2-unit-combat-stats 'widow-mine-burrowed))
+       (define reach (+ (hash-ref stats 'ground-range) (hash-ref stats 'radius)
+                        (unit-collision-radius (canon-unit-sym (car workers)))))
+       (define mine
+         (fp-grid-nearest
+          raid-enemy-grid cx cy reach #:include-bldgs? #f
+          #:pred (lambda (e)
+                   (and (widow-mine-sym? (fp-entry-sym e))
+                        (not (fp-entry-hallucination? e))
+                        (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))))
+       (and mine
+            (let* ([mx (fp-entry-x mine)] [my (fp-entry-y mine)]
+                   [ax (- cx mx)] [ay (- cy my)]
+                   [radius 12.5]) ; physics: raid exit clearance from the Mine
+              (define-values (left right)
+                (partition (lambda (w)
+                             (> (* ax (- (hash-ref w 'y) cy))
+                                (* ay (- (hash-ref w 'x) cx))))
+                           workers))
+              (define (exit group sign)
+                (define angle (+ (atan ay ax) (* sign (/ pi 4)))) ; physics: perpendicular escape lanes
+                (define px (+ mx (* radius (cos angle))))
+                (define py (+ my (* radius (sin angle))))
+                (and (placement:placement-in-playable-bounds? px py)
+                     (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                     (not (raid-point-has-enemy? px py 9.5)) ; physics: raid entry radius
+                     (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
+                     (for/and ([p (in-list active-nuke-pts)])
+                       (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+                     (for/and ([w (in-list group)])
+                       (define x (hash-ref w 'x))
+                       (define y (hash-ref w 'y))
+                       (define dx (- px x))
+                       (define dy (- py y))
+                       (and (>= (+ (* dx (- x mx)) (* dy (- y my))) 0.0)
+                            ;; Do not cut across the source TownHall.
+                            (>= (+ (* dx (- x thx)) (* dy (- y thy))) 0.0)
+                            (not (route-exposed? x y px py))))
+                     (cons group (cons px py))))
+              (and (pair? left) (pair? right)
+                   (let ([a (exit left 1)] [b (exit right -1)])
+                     (and a b (list a b)))))))
+
+     (for ([(tid raid-state) (in-hash raid-evac-state-ht)])
        (define bmeta (hash-ref base-meta-ht tid #f))
        (when (vector? bmeta)
          (define thx (vector-ref bmeta 0))
@@ -2070,22 +2205,45 @@
          (define mcy (vector-ref bmeta 3))
          (define local-ws (vector-ref bmeta 4))
          (define raiders-now (if (pair? (vector-ref bmeta 5)) (vector-ref bmeta 5) (vector-ref bmeta 6)))
+         ;; Keep reservations through a short loss of contact. A quiet
+         ;; observation alone must not send sheltered workers to a new base.
+         (define clearing? (and (vector-ref raid-state 1) (null? raiders-now)))
          (define-values (rcx rcy)
            (if (pair? raiders-now)
                (let ([nr (exact->inexact (length raiders-now))])
                  (values (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr)
                          (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr)))
                (values mcx mcy)))
-         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws #:raiders raiders-now))
-         (define dx-tgt (car dst-xy))
-         (define dy-tgt (cdr dst-xy))
-         (for ([w (in-list local-ws)])
+         ;; A siege unit can trigger evacuation alone. Include the full
+         ;; perimeter when checking who can cut off the escaping workers.
+         (define dst-xy
+           (and (not clearing?)
+                (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws
+                                     #:raiders raiders-now #:pursuers (vector-ref bmeta 6))))
+         (define dx-tgt (and dst-xy (car dst-xy)))
+         (define dy-tgt (and dst-xy (cdr dst-xy)))
+         (for ([w (in-list local-ws)] #:unless clearing?)
            (define wid (hash-ref w 'id 0))
            (when (> wid 0)
-             (define prev-wv (hash-ref raid-evac-worker-ht wid #f))
-             (define prev-cf (if (and (vector? prev-wv) (= (vector-ref prev-wv 0) tid)) (vector-ref prev-wv 1) -1000))
-             (hash-set! raid-evac-worker-ht wid (vector tid prev-cf dx-tgt dy-tgt))
+             (reserve-evac-worker! wid tid)
              (hash-remove! rel-def-ht wid)))
+         ;; A MOVE can stall in a crowd. Retry toward the same base with
+         ;; a mineral walk only after a confirmed MOVE and a clear route.
+         (define walk-tags '())
+         (define walk-patch
+           (delay
+             (and (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) (vector-ref bmeta 6))
+                  (for/first ([mp (in-list (hash-ref patches-by-hall dst-xy '()))]
+                              #:when (exact-positive-integer? (hash-ref mp 'id #f))
+                              #:do [(define x (hash-ref mp 'x)) (define y (hash-ref mp 'y))]
+                              #:when (and (<= (dist2d x y dx-tgt dy-tgt) SC2-BASE-RESOURCE-RADIUS)
+                                          (legal-mineral? x y (or (hash-ref mp 'mineral-contents #f)
+                                                                  (hash-ref mp 'minerals 0)))
+                                          (not (raid-point-has-enemy? x y 9.5)) ; physics: mineral raid radius
+                                          (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
+                                          (for/and ([p (in-list active-nuke-pts)])
+                                            (> (dist2d x y (car p) (cdr p)) 13.0)))) ; physics: nuke keep-out
+                    mp))))
          (define due-ws '())
          (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
            (define wv (hash-ref raid-evac-worker-ht wid #f))
@@ -2112,11 +2270,11 @@
                                    14.5
                                    10.5)))))
                 (define due-cmd?
-                  (and in-danger-zone?
+                  (and (not clearing?) in-danger-zone?
                        (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
-                ;; Return idle arrivals to normal saturation. Keep the source
+                ;; Return safe arrivals to normal saturation. Keep the source
                 ;; offline and retain workers that are still exposed or en route.
                 (cond
                   [(and (not in-danger-zone?) (set-member? safe-arrivals wid))
@@ -2124,7 +2282,32 @@
                   [else
                    (set-add! raid-evac-active-wset wid)
                    (hash-remove! rel-def-ht wid)
-                   (when due-cmd? (set! due-ws (cons w due-ws)))])])))
+                   (when due-cmd?
+                     (define patch (and (>= eff-cf 0) (force walk-patch)))
+                     (define (toward-patch?)
+                       (define x (hash-ref w 'order-target-x #f))
+                       (define y (hash-ref w 'order-target-y #f))
+                       (and (real? x) (real? y)
+                            (<= (dist2d x y (hash-ref patch 'x) (hash-ref patch 'y))
+                                10.0))) ; physics: walking transfer target tolerance
+                     (cond
+                       [(and patch (or (= w-ab 16) (memv w-ab '(166 295 298 1183 3666)))
+                             (not (route-exposed? wx wy (hash-ref patch 'x) (hash-ref patch 'y)))
+                             (if (= w-ab 16) (toward-patch?)
+                                 (eqv? (hash-ref w 'order-target-id #f) (hash-ref patch 'id))))
+                        (when (= w-ab 16) (set! walk-tags (cons wid walk-tags)))]
+                       [else (set! due-ws (cons w due-ws))]))])])))
+
+         (when (pair? walk-tags)
+           (define mp (force walk-patch))
+           (set! out-intents
+                 (cons (make-mld-intent
+                        #:source 'macro-scout #:priority 0
+                        #:squad-or-group-id (string->symbol (format "raid-walk-~a" tid))
+                        #:unit-tags walk-tags #:ability-id 3666 #:target-kind 'unit
+                        #:target-unit-tag (hash-ref mp 'id)
+                        #:target-x (hash-ref mp 'x) #:target-y (hash-ref mp 'y))
+                       out-intents)))
 
          (when (pair? due-ws)
            (define-values (on-vp-ws off-vp-ws)
@@ -2155,17 +2338,27 @@
               (set! out-cam-bids
                     (cons (mld-camera-spec 'raid-evac cam-tx cam-ty 1.24 #t (if (>= (length off-vp-ws) 4) 16 8))
                           out-cam-bids))
-              (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-ws))
-              (for ([ewid (in-list evac-tags)])
-                (set! out-raid-commits (cons (vector ewid tid dx-tgt dy-tgt) out-raid-commits)))
-              (set! out-intents
-                    (cons (make-mld-intent
-                           #:source 'macro-scout #:priority 0
-                           #:squad-or-group-id (string->symbol (format "raid-evac-~a" tid))
-                           #:unit-tags evac-tags
-                           #:ability-id 16 #:target-kind 'point
-                           #:target-x dx-tgt #:target-y dy-tgt)
-                          out-intents))]
+              (define groups
+                (or (and (pair? (cdr on-vp-ws))
+                         (base-under-mine-quarantine? tid)
+                         (mine-escape-groups on-vp-ws wcx wcy thx thy))
+                    (list (cons on-vp-ws dst-xy))))
+              (for ([group (in-list groups)] [index (in-naturals)])
+                (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) (car group)))
+                (define tx (cadr group))
+                (define ty (cddr group))
+                (for ([ewid (in-list evac-tags)])
+                  (set! out-raid-commits (cons (vector ewid tid tx ty) out-raid-commits)))
+                (set! out-intents
+                      (cons (make-mld-intent
+                             #:source 'macro-scout #:priority 0
+                             #:squad-or-group-id
+                             (string->symbol (if (zero? index) (format "raid-evac-~a" tid)
+                                                 (format "raid-evac-~a-split" tid)))
+                             #:unit-tags evac-tags
+                             #:ability-id 16 #:target-kind 'point
+                             #:target-x tx #:target-y ty)
+                            out-intents)))]
              [else
               (set! out-cam-bids
                     (cons (mld-camera-spec 'raid-evac wcx wcy 1.24 #t 16)
@@ -2237,9 +2430,27 @@
               (define nr (exact->inexact (length raiders-now)))
               (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
+              ;; A lone miner can step out of a melee without abandoning
+              ;; the mineral line. Aim away from the nearest attacker, even
+              ;; when the rest of the pack is on the other side of the hall.
+              (define contact
+                (and single-line? (null? (cdr wounded-ws))
+                     (andmap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now)
+                     (let ([w (car wounded-ws)])
+                       (define near
+                         (fp-grid-nearest raid-enemy-grid (hash-ref w 'x) (hash-ref w 'y)
+                                          melee-contact-radius #:include-bldgs? #f
+                                          #:pred (lambda (ee)
+                                                   (and (melee-raider? (fp-entry-sym ee))
+                                                        (not (fp-entry-hallucination? ee))))))
+                       (and near (fp-entry-unit near)))))
               (define dst-xy
-                (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy wounded-ws
-                                     (or lone-air (and (set-member? rotate-only tid) (car raiders-now)))))
+                (pick-raid-evac-dest tid thx thy mcx mcy
+                                     (if contact (hash-ref contact 'x) rcx)
+                                     (if contact (hash-ref contact 'y) rcy)
+                                     wounded-ws
+                                     (or contact lone-air
+                                         (and (set-member? rotate-only tid) (car raiders-now)))))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
@@ -2247,9 +2458,7 @@
                 (define wid (hash-ref w 'id 0))
                 (set-add! raid-evac-active-wset wid)
                 (hash-remove! rel-def-ht wid)
-                (define prev-wv (hash-ref raid-evac-worker-ht wid #f))
-                (define prev-cf (if (and (vector? prev-wv) (= (vector-ref prev-wv 0) tid)) (vector-ref prev-wv 1) -1000))
-                (hash-set! raid-evac-worker-ht wid (vector tid prev-cf dx-tgt dy-tgt))
+                (define prev-cf (reserve-evac-worker! wid tid))
                 (define eff-cf (if (< frame prev-cf) -1000 prev-cf))
                 (when (and (> (dist2d (safe-fl (hash-ref w 'x thx) thx)
                                       (safe-fl (hash-ref w 'y thy) thy)

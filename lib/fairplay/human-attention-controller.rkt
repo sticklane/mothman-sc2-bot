@@ -1530,6 +1530,24 @@
        (>= frame sf)
        (<= (- frame sf) STAGED-XFER-EXPIRE-LOOPS)))
 
+;; Age the actual selection, not the base's tour timer. A worker that has
+;; since received an order no longer needs a special destination glance.
+(define (staged-idle-transfer? fp staged-ht frame it)
+  (and (eq? (intent-cmd-source it) 'macro-sat)
+       (= (intent-cmd-priority it) 1) ; governor-param: urgent saturation only
+       (harvest-gather-intent? it)
+       (not (intent-cmd-queue? it))
+       (for/or ([tag (in-list (intent-cmd-unit-tags it))])
+         (define since (hash-ref staged-ht tag #f))
+         (and since
+              (>= (- frame since) URGENT-ECON-GLANCE-INTERVAL-LOOPS)
+              (let* ([e (hash-ref (frame-perception-ally-by-tag fp) tag #f)]
+                     [u (if (fp-entry? e) (fp-entry-unit e) e)])
+                (and (hash? u)
+                     (not (hash-ref u 'in-transit? #f))
+                     (zero? (hash-ref u 'order-ability-id 0)) ; physics: no active order
+                     (null? (hash-ref u 'orders '()))))))))
+
 (define (resolve-harvest-camera-bid-xy fp fp-live-units? staged-ht frame it ax ay)
   (cond
     [(or (not fp-live-units?)
@@ -1684,11 +1702,14 @@
                        [(= prio 0) ; governor-param: emergency P0 crisis glance dwell
                         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS]
                        [else routine-dwell])])
-               (cons (camera-bid reg
-                                 ax ay
-                                 bid-sal
-                                 (= prio 0) ; governor-param: P0 urgent crisis flag
-                                 bid-dwell)
+               (define make-bid
+                 (if (and fp-live-units? (= ax ax0) (= ay ay0)
+                          (staged-idle-transfer? fp staged-xfer-ht frame it))
+                     staged-idle-transfer-bid
+                     camera-bid))
+               (cons (make-bid reg ax ay bid-sal
+                               (= prio 0) ; governor-param: P0 urgent crisis flag
+                               bid-dwell)
                      acc))
              acc)]
         [else acc])))

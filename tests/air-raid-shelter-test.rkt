@@ -7,7 +7,8 @@
 ;; farther east than the detector. Compare actual group MOVE destinations.
 (define (retreat race tower #:x [x 49.0] #:progress [progress 1.0]
                   #:two-raiders? [two-raiders? #f] #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
-                  #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f])
+                  #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f]
+                  #:contact-gap? [gap? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
           [else (values 'probe 'nexus)]))
@@ -50,9 +51,10 @@
   ;; After the group has crossed the tower, the aircraft closes from
   ;; the west. Keep the workers still so any second departure is visible.
   (define (opposition f)
-    (if (and chase (>= f 11116))
-        (list (hash-set* (car enemies) 'x chase 'cloak (if hidden? 1 2)))
-        enemies))
+    (cond [(and gap? (<= 11052 f 11088)) '()]
+          [(and chase (>= f 11116))
+           (list (hash-set* (car enemies) 'x chase 'cloak (if hidden? 1 2)))]
+          [else enemies]))
   (define targets
     (for*/list ([f (in-range 11020 (if chase 11200 11100) 4)]
                 [cmd (in-list
@@ -82,6 +84,10 @@
 
 (test-case "Arriving under cover does not send the group on to the exposed expansion"
   (for ([p (in-list (retreat 'Terran 'missile-turret #:arrive? #t))])
+    (check-= (car p) 51.0 1.0)))
+
+(test-case "A brief gap in contact cannot turn a sheltered group toward the expansion"
+  (for ([p (in-list (retreat 'Terran 'missile-turret #:arrive? #t #:contact-gap? #t))])
     (check-= (car p) 51.0 1.0)))
 
 (test-case "An unpowered Cannon cannot protect fleeing Probes"

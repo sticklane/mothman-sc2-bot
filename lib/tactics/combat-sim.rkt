@@ -796,6 +796,7 @@
             (define u-ehp-frac (clamp-fl (fl/ (flmax 1.0 (fl+ hp sh)) u-max-ehp) 0.01 1.0))
             (define en (u-energy rec sym))
             (define tag (u-tag rec))
+            (define aligned? (and (eq? sym 'void-ray) (fp-prismatic-aligned? (u-raw-hash rec))))
             (define same-group?
               (and last-group (eq? (vector-ref last-group 0) prof)
                    (eq? (vector-ref last-group 9) undet?)
@@ -813,10 +814,12 @@
                   (vector-set! cur 6 (fl+ (vector-ref cur 6) z))
                   (vector-set! cur 7 (fl+ (vector-ref cur 7) en))
                   (vector-set! cur 8 (cons (cons ux uy) (vector-ref cur 8)))
+                  (when aligned? (vector-set! cur 12 (add1 (vector-ref cur 12))))
                   (when (and (> tag 0) (fl< u-ehp-frac (vector-ref cur 11)))
                     (vector-set! cur 10 tag)
                     (vector-set! cur 11 u-ehp-frac)))
-                (let ([fresh (vector prof 1 hp sh ux uy z en (list (cons ux uy)) undet? tag u-ehp-frac)])
+                (let ([fresh (vector prof 1 hp sh ux uy z en (list (cons ux uy)) undet? tag u-ehp-frac
+                                     (if aligned? 1 0))])
                   (hash-set! acc-ht key fresh)
                   (set! last-group fresh)))
             (unless same-group?
@@ -843,7 +846,17 @@
                           (define dy (fl- (cdr pt) cy))
                           (fl+ s (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
                         fcnt))))
-      (sim-bucket prof cnt (vector-ref v 2) (vector-ref v 3)
+      ;; Preserve the cached profile and its Armored masks. Only the observed
+      ;; fraction of this bucket gets the temporary bonus on either weapon.
+      (define aligned-count (vector-ref v 12))
+      (define effective-prof
+        (if (zero? aligned-count)
+            prof
+            (let ([bonus (fl/ (fl* 6.0 (exact->inexact aligned-count)) fcnt)]) ; physics: Prismatic Alignment +6 vs Armored
+              (struct-copy sim-unit-profile prof
+                           [gnd-bonus (fl+ (sim-unit-profile-gnd-bonus prof) bonus)]
+                           [air-bonus (fl+ (sim-unit-profile-air-bonus prof) bonus)]))))
+      (sim-bucket effective-prof cnt (vector-ref v 2) (vector-ref v 3)
                   cx cy cz mean-r (sim-unit-profile-flying? prof)
                   (vector-ref v 9) (vector-ref v 7) (vector-ref v 10) (vector-ref v 11))))
   (define sorted

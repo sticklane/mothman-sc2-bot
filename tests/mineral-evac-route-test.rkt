@@ -10,7 +10,8 @@
 
 ;; Workers at the west edge of the main. The nearest spare Hatchery lies
 ;; east. Vary the side of the attack without changing either base.
-(define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f])
+(define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f]
+                       #:pack [pack #f] #:observe [observe #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
   (define bases
@@ -38,12 +39,12 @@
           'ally-units workers 'enemy-units '()))
   (void (step-live-bot-runtime! rt obs))
   (define targets
-    (for*/list ([f (in-range 11020 11140 4)]
+    (for*/list ([f (in-range 11020 (if observe 11236 11140) 4)]
+                #:do [(define scene (hash-set* obs 'frame f 'enemy-units (or pack enemies)
+                                               'enemy-buildings (if building (list building) '())))]
                 [cmd (in-list
                       (fairplay-step-result-wire-unit-commands
-                       (hash-ref (step-live-bot-runtime!
-                                  rt (hash-set* obs 'frame f 'enemy-units enemies
-                                                'enemy-buildings (if building (list building) '())))
+                       (hash-ref (step-live-bot-runtime! rt (if observe (observe rt f scene) scene))
                                  'fairplay-step-result)))]
                 #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                             (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))))
@@ -193,16 +194,137 @@
      (check-equal? (gather-targets stalker #:idle? #t #:split? #t) (make-list 8 502)))
    (test-case "Transfer to another line when the preferred patch is cut off"
      (check-equal? (gather-targets stalker #:third? #t) (make-list 16 503)))
+   (test-case "A mobile Widow Mine can deploy before a distant crossing"
+     (define mine (hash-set* stalker 'type 'widow-mine 'x 64.0 'y 40.0))
+     (check-equal? (gather-targets mine) '())
+     (define fp (build-frame-perception 11000 '() '() (list mine) '() #:race 'Zerg))
+     (check-true (worker-route-exposed? fp 60.0 40.0 66.0 40.0)
+                 "Stopping inside the future firing circle is unsafe")
+     (check-false (worker-route-exposed? fp 60.0 40.0 59.0 40.0)
+                  "Keep the exit away from the mine open")
+     (check-false (worker-route-exposed? fp 35.0 40.0 90.0 40.0 #:threat? (lambda (_) #f)))
+     (check-equal? (gather-targets mine #:third? #t) (make-list 16 503))
+     (check-equal? (gather-targets (hash-set mine 'y 65.0) #:home detour) '())
+     (for ([safe (list (hash-set mine 'x 36.0) (hash-set mine 'x 34.0)
+                       (hash-set mine 'y 49.0) (hash-set mine 'hallucination? #t))])
+       (check-equal? (gather-targets safe) (make-list 16 502)))
+     (check-equal? (gather-targets (hash-set* mine 'type 'widow-mine-burrowed 'x 36.0)) '()))
+   (test-case "Mineral walks avoid a Baneling beside the route without trapping workers"
+     (for ([side '(-1.0 1.0)])
+       (define (offset dy)
+         (hash-set* stalker 'type 'baneling 'x 78.0 'y (+ 40.0 (* side dy))))
+       (define near (offset 2.0))
+       (check-equal? (gather-targets near #:third? #t) (make-list 16 503))
+       (check-equal? (gather-targets (hash-set near 'type 'baneling-burrowed) #:third? #t)
+                     (make-list 16 503))
+       (check-equal? (gather-targets (offset 4.0)) (make-list 16 502))
+       (check-equal? (gather-targets (hash-set near 'type 'zergling)) (make-list 16 502))
+       (check-equal? (gather-targets (hash-set near 'hallucination? #t)) (make-list 16 502))
+       (check-equal? (gather-targets (hash-set near 'x 34.0)) (make-list 16 502))))
    (test-case "Hallucinations, air-only units and distant attackers allow mining"
      (for ([e (list (hash-set stalker 'hallucination? #t) (hash-set stalker 'type 'phoenix)
                     (hash-set stalker 'y 48.0))])
        (check-equal? (gather-targets e) (make-list 16 502))))
+   (test-case "Stim lets infantry cut off a crossing outside current attack range"
+     (for ([sym '(marine marauder)] [buff '(stimpack stimpack-marauder)])
+       (define (escape buffs [support '()])
+         (escape-orders
+          #f #:pack
+          (append support
+                  (for/list ([i (in-range 5)])
+                    (hash 'id (+ 300 i) 'type sym 'x (+ 38.0 i) 'y 48.0 'buffs buffs
+                          'hp 35 'max-hp 45)))))
+       (define tank (hash 'id 310 'type 'siege-tank-sieged 'x 33.0 'y 52.0 'hp 175))
+       (for ([support (in-list (list '() (list tank)))])
+         (for ([pt (in-list (escape '() support))])
+           (check-true (near? pt 90.0 40.0)))
+         (for ([pt (in-list (escape (list buff) support))])
+           (check-false (near? pt 90.0 40.0))
+           (check-true (< (cdr pt) 40.0))))))
+   (test-case "A visible Mine beside a packed line sends workers down separate escape lanes"
+     (for ([kind '(widow-mine widow-mine-burrowed)])
+       (define mine (hash 'id 310 'type kind 'x 38.0 'y 40.0 'hp 90 'max-hp 90))
+       (define exits (escape-orders #f #:pack (list mine)))
+       (check-true (ormap (lambda (p) (and (< (car p) 35.0) (> (cdr p) 44.0))) exits))
+       (check-true (ormap (lambda (p) (and (< (car p) 35.0) (< (cdr p) 36.0))) exits))))
+   (test-case "A Mine escape cannot split workers into an occupied exit"
+     (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 38.0 'y 40.0 'hp 90 'max-hp 90))
+     (for ([y '(31.0 49.0)])
+       (define blocker (hash-set* stalker 'x 29.0 'y y))
+       (for ([pt (in-list (escape-orders #f #:pack (list mine blocker)))])
+         (check-false (near? pt 29.0 y)))))
+   (test-case "The evacuation order avoids a deploying mine between two bases"
+     (define (orders x [y 34.0])
+       (escape-orders #f #:third? #t #:pack
+                      (cons (hash 'id 310 'type 'widow-mine 'x x 'y 40.0 'hp 90 'max-hp 90)
+                            (for/list ([i (in-range 5)])
+                              (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ y i)
+                                    'hp 80 'max-hp 80 'shield 80 'max-shield 80)))))
+     (for ([pt (in-list (orders 64.0 38.0))])
+       (check-false (near? pt 90.0 40.0))
+       (check-false (near? pt 35.0 104.0)))
+     (for ([pt (in-list (orders 64.0))]) (check-true (near? pt 35.0 104.0) (format "~a" pt)))
+     (for ([pt (in-list (orders 130.0))]) (check-true (near? pt 90.0 40.0))))
    (test-case "A lone spare Hatchery behind the Stalkers is unsafe"
      (for ([pt (in-list (escape-orders 44.0))]) (check-true (< (car pt) 35.0))))
    (test-case "Workers can run out of range toward the spare base"
      (for ([pt (in-list (escape-orders 30.0))]) (check-true (near? pt 90.0 40.0))))
    (test-case "Take the longer clear route when a third base is available"
      (for ([pt (in-list (escape-orders 44.0 #:third? #t))]) (check-true (near? pt 35.0 104.0))))
+   (test-case "A newly open shortcut must not turn back a group already escaping safely"
+     (define (exercise interrupted-ids hazard expect-early?)
+       (define sent #f)
+       (define rerouted #f)
+       (define (observe rt frame obs)
+         (define table (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht #hasheqv()))
+         (define prior (hash-ref table 100 #f))
+         (when (and prior (>= (vector-ref prior 1) 0))
+           (unless sent (set! sent (vector-ref prior 1)))
+           ;; Coordinates and the frame must always belong to the same wire order.
+           (when (= sent (vector-ref prior 1))
+             (check-equal? (vector-ref prior 3) 104.0))
+           (when (= (vector-ref prior 2) 90.0)
+             (unless rerouted (set! rerouted (vector-ref prior 1)))))
+         (define cannon
+           (cond [(not sent) '(63.0 . 40.0)]
+                 [(and (eq? hazard 'cannon) (>= frame (+ sent 100))) '(35.0 . 75.0)]
+                 [else #f]))
+         (hash-set* obs 'enemy-buildings
+                    (if cannon
+                        (list (hash 'id 450 'type 'photon-cannon 'build-progress 1.0
+                                    'x (car cannon) 'y (cdr cannon)))
+                        '())
+                    'effects
+                    (if (and sent (eq? hazard 'liberator) (>= frame (+ sent 100)))
+                        (list (hash 'type 'liberator-defender-zone 'effect-id 9 'alliance 4
+                                    'x 35.0 'y 104.0 'radius 5.0 'friendly? #f))
+                        '())
+                    'ally-units
+                    (for/list ([w (in-list (hash-ref obs 'ally-units))])
+                      (if (and sent (not (member (hash-ref w 'id) interrupted-ids)))
+                          (hash-set* w 'order-ability-id 16 'order-target-x 35.0
+                                     'order-target-y 104.0 'y (+ 3.0 (hash-ref w 'y)))
+                          w))))
+       ;; The attack comes from the southwest. Both routes lead away from it.
+       (define pack
+         (for/list ([i (in-range 5)])
+           (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 (* i 0.5))
+                 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+       (define pts (escape-orders 30.0 #:third? #t #:observe observe #:pack pack))
+       (check-true (near? (car pts) 35.0 104.0))
+       (check-true (near? (last pts) 90.0 40.0))
+       (check-true (and sent rerouted (if expect-early?
+                                         (< rerouted (+ sent 100))
+                                         (>= rerouted (+ sent 100))))))
+     (exercise '() 'cannon #f)
+     (exercise '() 'liberator #f)
+     ;; An interrupted order on either end of the selection must not
+     ;; reverse the other eleven workers while their route remains safe.
+     (exercise '(100) 'cannon #f)
+     (exercise '(111) 'liberator #f)
+     ;; One remaining move cannot keep eleven workers on a longer route.
+     (exercise (range 101 112) 'cannon #t)
+     (exercise (range 100 112) 'cannon #t))
    (test-case "Only active ground defenses intercept workers between bases"
      (for ([t '(photon-cannon photon-cannon missile-turret)] [progress '(1.0 0.5 1.0)]
            [blocked? '(#t #f #f)])

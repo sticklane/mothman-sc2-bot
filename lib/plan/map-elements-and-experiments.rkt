@@ -20,6 +20,7 @@
          racket/string
          typed/racket/unsafe
          "../sc2-types.rkt"
+         "../tactics/obstacle-clearing.rkt"
          "../sc2-geometry.rkt"
          (except-in "../sc2-game-constants.rkt" aabb-overlaps?))
 
@@ -295,18 +296,6 @@
 (: STANDARD-GEYSER-TYPE-IDS (Listof Integer))
 (define STANDARD-GEYSER-TYPE-IDS '(342 343 344 608 880 881))
 
-(: COLLAPSIBLE-ROCK-TYPE-IDS (Listof Integer))
-(define COLLAPSIBLE-ROCK-TYPE-IDS '(480 482 588 589 590 591 594 595 596 597 598 599 600 601 602))
-
-;; L59-H2H (`#1553` Fix #2B): Exclude `UnbuildableRocks/Bricks/PlatesDestructible` (472, 473, 474)
-;; which are ground-level walkable plates, NOT path-blocking destructible rocks!
-(: UNBUILDABLE-PLATE-TYPE-IDS (Listof Integer))
-(define UNBUILDABLE-PLATE-TYPE-IDS '(472 473 474))
-
-(: DESTRUCTIBLE-ROCK-TYPE-IDS (Listof Integer))
-(define DESTRUCTIBLE-ROCK-TYPE-IDS
-  '(367 369 370 372 373 375 376 639 640 641 642 643 644 645 646 647 648 649 650 651 652 653 658))
-
 (: cache-miss-thunk (-> Symbol))
 (define (cache-miss-thunk) '__cache-miss__)
 
@@ -340,12 +329,6 @@
 (: GEYSER-SYM-CACHE (Mutable-HashTable Symbol Symbol))
 (define GEYSER-SYM-CACHE (make-hasheq))
 
-(: COLLAPSIBLE-ROCK-SYM-CACHE (Mutable-HashTable Symbol Symbol))
-(define COLLAPSIBLE-ROCK-SYM-CACHE (make-hasheq))
-
-(: DESTRUCTIBLE-ROCK-SYM-CACHE (Mutable-HashTable Symbol Symbol))
-(define DESTRUCTIBLE-ROCK-SYM-CACHE (make-hasheq))
-
 (: normalize-kebab-sym (-> Any Symbol))
 (define normalize-kebab-sym dyn-normalize-kebab-sym)
 
@@ -372,8 +355,6 @@
        [(memv tid '(341 483 884 885)) 'mineral-field]
        [(= tid 344) 'rich-vespene-geyser]
        [(memv tid '(342 343 608 880 881)) 'vespene-geyser]
-       [(memv tid COLLAPSIBLE-ROCK-TYPE-IDS) 'collapsible-rock-tower]
-       [(memv tid DESTRUCTIBLE-ROCK-TYPE-IDS) 'destructible-rocks]
        [(= tid 136) 'warp-prism-phasing]
        [(= tid 81) 'warp-prism]
        [(= tid 10) 'mothership]
@@ -647,48 +628,6 @@
 (: townhall-building? (-> Any Boolean))
 (define (townhall-building? u)
   (safe-boolean (memq (u-sym u) SC2-TOWNHALL-STRUCTURE-SYMS)))
-
-(: collapsible-rock-sym? (-> Symbol Boolean))
-(define (collapsible-rock-sym? sym)
-  (define cached (hash-ref COLLAPSIBLE-ROCK-SYM-CACHE sym cache-miss-thunk))
-  (if (eq? cached '__cache-miss__)
-      (let ([res (regexp-match? #rx"collapsible|rock-tower" (symbol->string sym))])
-        (hash-set! COLLAPSIBLE-ROCK-SYM-CACHE sym (if res '__t__ '__f__))
-        res)
-      (eq? cached '__t__)))
-
-(: collapsible-rock-unit? (-> Any Boolean))
-(define (collapsible-rock-unit? u)
-  (define sym (u-sym u))
-  (or (collapsible-rock-sym? sym)
-      (let ([tid (u-type-id u)])
-        (and (> tid 0) (safe-boolean (memv tid COLLAPSIBLE-ROCK-TYPE-IDS))))))
-
-(: unbuildable-plate-sym? (-> Symbol Boolean))
-(define (unbuildable-plate-sym? sym)
-  (regexp-match? #rx"unbuildable|plate|brick" (symbol->string sym)))
-
-(: destructible-rock-sym? (-> Symbol Boolean))
-(define (destructible-rock-sym? sym)
-  (define cached (hash-ref DESTRUCTIBLE-ROCK-SYM-CACHE sym cache-miss-thunk))
-  (if (eq? cached '__cache-miss__)
-      (let ([res (and (not (unbuildable-plate-sym? sym))
-                      (or (regexp-match? #rx"destructible" (symbol->string sym))
-                          (eq? sym 'rocks)))])
-        (hash-set! DESTRUCTIBLE-ROCK-SYM-CACHE sym (if res '__t__ '__f__))
-        res)
-      (eq? cached '__t__)))
-
-(: destructible-rock-unit? (-> Any Boolean))
-(define (destructible-rock-unit? u)
-  (define sym (u-sym u))
-  (define tid (u-type-id u))
-  (and (not (unbuildable-plate-sym? sym))
-       (not (and (> tid 0) (safe-boolean (memv tid UNBUILDABLE-PLATE-TYPE-IDS))))
-       (not (or (collapsible-rock-sym? sym)
-                (and (> tid 0) (safe-boolean (memv tid COLLAPSIBLE-ROCK-TYPE-IDS)))))
-       (or (destructible-rock-sym? sym)
-           (and (> tid 0) (safe-boolean (memv tid DESTRUCTIBLE-ROCK-TYPE-IDS))))))
 
 (: resolve-xy (-> Any (Option (Pairof Float Float))))
 (define (resolve-xy item)
@@ -1586,12 +1525,15 @@
         [(null? ns) (values (reverse col) (reverse std))]
         [else
          (define n (car ns))
+         (define kind
+           (neutral-obstacle-kind (u-type-id n) (u-sym n)
+                                  (eq? (dyn-hash-ref n 'destructible? #f) #t)))
          (cond
-           [(and (collapsible-rock-unit? n) (> (u-tag n) 0) (> (u-hp n) 0.0))
+           [(not (and (> (u-tag n) 0) (> (u-hp n) 0.0)))
+            (loop (cdr ns) col std)]
+           [(eq? kind 'tower)
             (loop (cdr ns) (cons n col) std)]
-           [(and (destructible-rock-unit? n)
-                 (> (u-tag n) 0)
-                 (> (u-hp n) 0.0)
+           [(and (eq? kind 'blocker)
                  (or (rock-near-expansion-or-highway? (u-x n) (u-y n)
                                                       expansion-pads
                                                       hx hy nx ny ex ey)
@@ -1612,6 +1554,13 @@
        (filter (lambda ([u : Any])
                  (and (combat-unit? u) (not (u-busy-important? u))))
                ally-combat))
+     ;; Preserve evacuation for every threatened ally, including Banelings.
+     (define attackers : (Listof Any)
+       (filter (lambda ([u : Any])
+                 (and (reusable-obstacle-attacker? (u-sym u))
+                      (not (u-burrowed? u))
+                      (> (u-ground-dps u) 0.0)))
+               usable-allies))
      (define used-tags : (Mutable-HashTable Integer Boolean) (make-hasheqv))
      (define out : (Listof MapElementDirective) '())
      (: emit! (-> MapElementDirective Void))
@@ -1686,10 +1635,8 @@
              (filter (lambda ([u : Any])
                        (define r (+ (u-max-range u) 12.0))
                        (and (not (hash-has-key? used-tags (u-tag u)))
-                            (not (u-burrowed? u))
-                            (> (u-total-dps u) 0.0)
                             (<= (dist-2d-sq (u-x u) (u-y u) tx ty) (* r r))))
-                     usable-allies)
+                     attackers)
              (lambda ([a : Any] [b : Any])
                (< (dist-2d-sq (u-x a) (u-y a) tx ty)
                   (dist-2d-sq (u-x b) (u-y b) tx ty)))))
@@ -1710,11 +1657,9 @@
             (sort
              (filter (lambda ([u : Any])
                        (and (not (hash-has-key? used-tags (u-tag u)))
-                            (not (u-burrowed? u))
-                            (> (u-ground-dps u) 0.0)
                             (<= (dist-2d-sq (u-x u) (u-y u) tx ty) 484.0)
                             (> (dist-2d-sq (u-x u) (u-y u) cx cy) 12.96)))
-                     usable-allies)
+                     attackers)
              (lambda ([a : Any] [b : Any])
                (< (dist-2d-sq (u-x a) (u-y a) tx ty)
                   (dist-2d-sq (u-x b) (u-y b) tx ty)))))
@@ -1741,13 +1686,11 @@
            (sort
             (filter (lambda ([u : Any])
                       (and (not (hash-has-key? used-tags (u-tag u)))
-                           (not (u-burrowed? u))
-                           (> (u-ground-dps u) 0.0)
                            (<= (dist-2d-sq (u-x u) (u-y u) rx ry) 784.0)
                            ;; Never distract an ally actively engaged near enemy combat
                            (not (for/or : Boolean ([e (in-list enemy-units)])
                                   (<= (dist-2d-sq (u-x u) (u-y u) (u-x e) (u-y e)) 196.0)))))
-                    usable-allies)
+                    attackers)
             (lambda ([a : Any] [b : Any])
               (< (dist-2d-sq (u-x a) (u-y a) rx ry)
                  (dist-2d-sq (u-x b) (u-y b) rx ry)))))

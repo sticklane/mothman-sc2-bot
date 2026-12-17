@@ -64,7 +64,6 @@
          PROTOSS-REAPER-TARGET-GATEWAYS
          confirmed-early-reaper-rush?
          terran-reaper-rush-stabilized?
-         terran-defer-starport-vs-reaper-rush?
          protoss-reaper-rush-ranged-count
          protoss-reaper-rush-stabilized?
          protoss-early-reaper-rush-active?
@@ -647,7 +646,8 @@
 (define TERRAN-REAPER-STAB-MARINES         6)    ; pro-data: >= 6 standing Marines + >= 4 Hellions stabilizes 3-Rax Mass Reaper
 (define TERRAN-REAPER-STAB-HELLIONS        4)    ; pro-data: >= 4 standing Hellions + >= 6 Marines stabilizes 3-Rax Mass Reaper
 (define TERRAN-REAPER-STAB-CYCLONES        1)    ; physics: >= 1 standing Cyclone Lock-On stabilizes 3-Rax Mass Reaper
-(define TERRAN-REAPER-ACCEL-RAX2-FRAME     4368) ; pro-data: <= 3:15 (4368f @ 22.4fps) accelerated 2nd Barracks vs 3-Rax Mass Reaper
+(define EARLY-REAPER-PRODUCTION-FRAME      4368) ; pro-data: accelerate defensive production through 3:15
+(define TERRAN-REAPER-ACCEL-RAX2-FRAME EARLY-REAPER-PRODUCTION-FRAME)
 (define TERRAN-REAPER-BUNKER-MIN-REAPERS   3)    ; physics: >= 3 enemy Reapers breaching Main triggers Main mineral-line / cliff-edge Bunker
 (define PROTOSS-REAPER-BATTERY-MIN-REAPERS 3)    ; physics: >= 3 enemy Reapers before 5:00 triggers Main mineral-line Shield Battery
 (define PROTOSS-REAPER-STAB-RANGED         6)    ; pro-data: >= 6 standing Stalkers/Adepts stabilizes 3-Rax Mass Reaper for Protoss
@@ -673,15 +673,6 @@
                   (count-equivalent-units units 'hellbat))
                TERRAN-REAPER-STAB-HELLIONS))))
 
-;; Returns #t while Terran must defer Starport / Viking / Medivac / non-Cyclone FactoryTechLab
-;; and suppress friendly Reapers under confirmed early Mass Reaper rush.
-(define (terran-defer-starport-vs-reaper-rush? race frame units en-reaper-cnt en-rax-cnt
-                                               [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
-  (and (eq? race 'Terran)
-       (confirmed-early-reaper-rush? frame en-reaper-cnt en-rax-cnt
-                                     en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt)
-       (not (terran-reaper-rush-stabilized? units))))
-
 ;; Standing Protoss anti-Reaper ranged Gateway defenders (Stalkers + Adepts).
 (define (protoss-reaper-rush-ranged-count units)
   (+ (count-equivalent-units units 'stalker)
@@ -692,15 +683,21 @@
   (>= (protoss-reaper-rush-ranged-count units)
       PROTOSS-REAPER-STAB-RANGED))
 
-;; Returns #t while Protoss faces >= 3 early Reapers (or >= 3 naked Barracks) before 5:00
-;; and has not yet stabilized >= 6 Stalkers/Adepts.
+;; A Reactor can train two Reapers at once. Adding one to an early
+;; three-Barracks opening should keep our defensive production active.
+;; Later, require direct evidence of Reapers or three bare Barracks.
 (define (protoss-early-reaper-rush-active? race frame units en-reaper-cnt
                                            [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
   (define naked-rax (max 0 (- en-rax-cnt (+ en-rax-tl-cnt en-rax-rx-cnt))))
   (and (eq? race 'Protoss)
        (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
        (or (>= en-reaper-cnt PROTOSS-REAPER-BATTERY-MIN-REAPERS)
-           (and (>= naked-rax 3) (= en-marauder-cnt 0))) ; pro-data: >= 3 naked enemy Barracks before 5:00 confirms 3-Rax Reaper
+           (and (zero? en-marauder-cnt)
+                (or (>= naked-rax 3) ; pro-data: three bare Barracks
+                    (and (<= frame EARLY-REAPER-PRODUCTION-FRAME)
+                         (>= en-rax-cnt 3) ; pro-data: early three-Barracks production
+                         (positive? en-rax-rx-cnt)
+                         (zero? en-rax-tl-cnt)))))
        (not (protoss-reaper-rush-stabilized? units))))
 
 ;; Returns #t when Protoss under active early Mass Reaper rush has < 4 standing Stalkers/Adepts

@@ -14,10 +14,42 @@ from situations import describe, encounters, grade, index_pro, shade_peers, shad
 
 
 class SituationTests(unittest.TestCase):
-    def test_scout_hallucinations_preserve_endpoints_but_never_score_as_army(self):
+    def parse_events(self, events):
         from types import SimpleNamespace
-        from clips import _deaths
         from play_review import parse
+        archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
+                                  read_file=lambda _: b"")
+        protocol = SimpleNamespace(
+            decode_replay_header=lambda _: {"m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": 13},
+            decode_replay_details=lambda _: {"m_title": b"Map", "m_playerList": [
+                {"m_observe": 0, "m_name": name, "m_result": 0} for name in ("A", "B")]},
+            decode_replay_tracker_events=lambda _: iter(events),
+        )
+        tools = SimpleNamespace(StdlibMPQArchive=lambda _: archive, StdlibS2Protocol=protocol,
+                                decode_versioned=lambda *_: ({}, 0))
+        with patch("play_review._replay_tools", return_value=tools):
+            return parse("test")
+
+    def test_delayed_kills_use_the_full_attacker_tag_after_reuse(self):
+        def event(kind, t, idx, recycle=1, **fields):
+            return dict(_event=kind, _gameloop=t, m_unitTagIndex=idx,
+                        m_unitTagRecycle=recycle, m_x=12, m_y=30, **fields)
+
+        game = self.parse_events([
+            event("SUnitBornEvent", 1, 9, m_unitTypeName=b"Baneling", m_controlPlayerId=2),
+            *(event("SUnitBornEvent", 2, i, m_unitTypeName=b"Drone", m_controlPlayerId=1)
+              for i in (1, 2, 3)),
+            event("SUnitDiedEvent", 3, 9, m_killerPlayerId=2),
+            event("SUnitPositionsEvent", 4, 0, m_firstUnitIndex=0, m_items=[9, 23, 20]),
+            event("SUnitBornEvent", 5, 9, 2, m_unitTypeName=b"Roach", m_controlPlayerId=2),
+            *(event("SUnitDiedEvent", 6, i, m_killerPlayerId=2,
+                    m_killerUnitTagIndex=9, m_killerUnitTagRecycle=i) for i in (1, 2, 3)),
+        ])
+        self.assertEqual(game["positions"], [])
+        self.assertEqual([kill[5] for kill in game["kills"]], ["Baneling", "Roach", ""])
+
+    def test_scout_hallucinations_preserve_endpoints_but_never_score_as_army(self):
+        from clips import _deaths
 
         def event(kind, t, idx=5, recycle=1, **fields):
             return dict(_event=kind, _gameloop=t, m_unitTagIndex=idx,
@@ -39,18 +71,7 @@ class SituationTests(unittest.TestCase):
             event("SUnitBornEvent", 11, 7, **oracle, m_creatorAbilityName=b"StargateTrain"),
             event("SUnitBornEvent", 12, 6, **oracle, m_creatorAbilityName=b"HallucinationOracle"),
         ]
-        archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
-                                  read_file=lambda _: b"")
-        protocol = SimpleNamespace(
-            decode_replay_header=lambda _: {"m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": 13},
-            decode_replay_details=lambda _: {"m_title": b"Map", "m_playerList": [
-                {"m_observe": 0, "m_name": name, "m_result": 0} for name in ("A", "B")]},
-            decode_replay_tracker_events=lambda _: iter(events),
-        )
-        tools = SimpleNamespace(StdlibMPQArchive=lambda _: archive, StdlibS2Protocol=protocol,
-                                decode_versioned=lambda *_: ({}, 0))
-        with patch("play_review._replay_tools", return_value=tools):
-            game = parse("test")
+        game = self.parse_events(events)
         self.assertEqual([r[0] for r in game["born"]], [1, 8, 11])
         self.assertEqual(game["positions"], [[9, 1, "Oracle", 24, 26, 5]])
         self.assertEqual(game["kills"], [[10, 1, "Oracle", 10, 30, "Queen", False]])
@@ -60,9 +81,6 @@ class SituationTests(unittest.TestCase):
         self.assertEqual([d.loop for d in _deaths(events, 13)], [10])
 
     def test_siege_fire_checks_owner_mode_and_recycled_tags(self):
-        from types import SimpleNamespace
-        from play_review import parse
-
         def unit(idx, side=1, name=b"Marine"):
             return dict(_event="SUnitBornEvent", _gameloop=1, m_unitTagIndex=idx,
                         m_unitTagRecycle=1, m_unitTypeName=name, m_controlPlayerId=side)
@@ -79,18 +97,7 @@ class SituationTests(unittest.TestCase):
                  m_unitTagRecycle=1, m_unitTypeName=b"SiegeTankSieged"),
             death(1), death(2), death(3, recycle=2), death(4, owner=2), death(9),
         ]
-        archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
-                                  read_file=lambda _: b"")
-        protocol = SimpleNamespace(
-            decode_replay_header=lambda _: {"m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": 13},
-            decode_replay_details=lambda _: {"m_title": b"Map", "m_playerList": [
-                {"m_observe": 0, "m_name": n, "m_result": 0} for n in ("A", "B")]},
-            decode_replay_tracker_events=lambda _: iter(events),
-        )
-        tools = SimpleNamespace(StdlibMPQArchive=lambda _: archive, StdlibS2Protocol=protocol,
-                                decode_versioned=lambda *_: ({}, 0))
-        with patch("play_review._replay_tools", return_value=tools):
-            game = parse("test")
+        game = self.parse_events(events)
         self.assertEqual(game["siege_fire"], [
             [10, 1, "Marine", 138, 42, 1, "9.1"], [10, 2, "Zergling", 138, 42, 1, "9.1"]])
         self.assertEqual([r[2] for r in game["kills"]], ["Zergling", "Marine"])

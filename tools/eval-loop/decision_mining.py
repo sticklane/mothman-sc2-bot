@@ -45,21 +45,27 @@ def local_sample(positions, t, x, y):
             yield tick, side, contact_type(name), idx
 
 
-def contacts(game, scene, positions=None):
+def contacts(game, scene, positions=None, *, full_game=False):
     """Only evidence through the decision tick can influence matching."""
     t, x, y, b = (scene[k] for k in ("t", "x", "y", "base"))
     seen = {1: {}, 2: {}}
     types = {1: set(), 2: set()}
     damage = Counter()
     worker_hits = {1: [], 2: []}
-    hit = Counter()
+    initial = {1: Counter(), 2: Counter()}
+    opening_losses = {1: [], 2: []}
+    later_losses = {1: [], 2: []}
     for event in scene["events"]:
         tick, p, name, _, _, src = event[:6]
+        if full_game and len(event) == 7:
+            losses = opening_losses if tick == t else later_losses
+            losses[p].append([tick, name, event[3], event[4], src])
         if tick == t:
             if len(event) == 6:
                 seen[p][src] = contact_type(name)
             else:
-                hit[p] += name in WORKERS
+                if name in WORKERS:
+                    initial[p][src or "Unknown"] += 1
                 if not event[6]:
                     types[p].add(contact_type(name))
                 if src:
@@ -131,10 +137,16 @@ def contacts(game, scene, positions=None):
             "ours": sorted(types[us]),
             "theirs": sorted(types[them]),
             "static": static,
-            "hit": hit[owner],
+            "hit": initial[owner].total(),
             "tags": sum(n == threat for n in seen[attackers].values()),
             "sample": [dict(sampled[us]), dict(sampled[them])],
         }
+        # Preserve the reference library's owner-relative hit count. Full
+        # reviews also need both sides' kill credit at the instant of contact.
+        if full_game and (initial[us] or initial[them]):
+            ctx["initialWorkerKillers"] = [dict(initial[us]), dict(initial[them])]
+        if opening_losses[us] or opening_losses[them]:
+            ctx["losses"] = [opening_losses[us], opening_losses[them]]
         if role == "loss":
             # Keep the actual casualties in the timeline for both players.
             # These are past events, never future damage or a scout label.
@@ -151,10 +163,12 @@ def contacts(game, scene, positions=None):
         }
         if worker_hits[us] or worker_hits[them]:
             outcome["workerHits"] = [worker_hits[us], worker_hits[them]]
+        if later_losses[us] or later_losses[them]:
+            outcome["losses"] = [later_losses[us], later_losses[them]]
         yield us, t, x, y, ctx, outcome
 
 
-def economy(game, us):
+def economy(game, us, *, full_game=False):
     buildings = [r for r in game["buildings"] if r[1] == us]
     bases = [b for b in buildings if b[2] in BASE]
 
@@ -171,7 +185,14 @@ def economy(game, us):
     natural = min(
         (r[0] for r in enemy if r[0] and r[2] == "Hatchery"), default=float("inf")
     )
-    for t in range(2 * WINDOW, min(game["end"], 20 * WINDOW + 1), WINDOW):
+    # Keep the opening sample stable for the reference library. Production
+    # reviews also need recovery and spending decisions after minute ten.
+    start, stop = (
+        (0, game["end"])
+        if full_game
+        else (2 * WINDOW, min(game["end"], 20 * WINDOW + 1))
+    )
+    for t in range(start, stop, WINDOW):
         # Opponent build is retrospective context for comparison only.
         opening = "unknown"
         if pool <= t and pool < natural:
@@ -208,16 +229,16 @@ def economy(game, us):
         )
 
 
-def extract(game):
+def extract(game, *, full_game=False):
     positions = sorted(game["positions"], key=lambda p: p[0])
     records = [
         r
         for scene in encounters(game, follow_base_loss=True)
-        for r in contacts(game, scene, positions)
+        for r in contacts(game, scene, positions, full_game=full_game)
     ]
     if len(game["bases"]) == 2:
         for side in (1, 2):
-            records.extend(economy(game, side))
+            records.extend(economy(game, side, full_game=full_game))
     for side, t, x, y, c, outcome in records:
         # Count other windows already opened. Later contacts never alter this state.
         recent = Counter(

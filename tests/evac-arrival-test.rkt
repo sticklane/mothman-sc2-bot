@@ -66,6 +66,71 @@
        [else (check-true (hash-has-key? evac 100))])]))
 (for-each exercise '(clear second-raid empty resume))
 
+;; Keep the group at the exit after an accepted MOVE, as happens when
+;; workers pile up against each other. The destination is off screen.
+(test-case "Mineral walk out of a melee crowd after the first evacuation move"
+  (define (exercise-retry mode)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define bases
+      (for/list ([x '(40.0 70.0)] [id '(200 201)])
+        (hash 'id id 'type 'nexus 'x x 'y 40.0 'hp 1000 'build-progress 1.0)))
+    (define minerals
+      (for*/list ([x '(34.0 76.0)] [i (in-range 8)])
+        (define contents (if (and (> x 70) (eq? mode 'depleted)) 0 1500))
+        (hash 'id (+ (if (< x 40) 8000 9000) i) 'type 'mineral-field
+              'x x 'y (+ 36.5 i) 'minerals contents 'mineral-contents contents)))
+    (define pack
+      (for/list ([id (in-range 300 310)])
+        (hash 'id id 'type 'zergling 'x 33.0 'y (+ 37.5 (* 0.5 (- id 300))) 'hp 35)))
+    (define walking (make-hasheqv))
+    (define saved (make-hasheqv))
+    (for ([f (in-range 7000 7316 4)])
+      (define workers
+        (for/list ([id (in-range 100 112)])
+          (define dest (hash-ref walking id #f))
+          (define patch (hash-ref saved id #f))
+          (hash 'id id 'type 'probe 'hp 20 'shield 20 'max-hp 20 'max-shield 20
+                'x (if (and patch (= f 7312)) 75.0 36.0) 'y (+ 37.25 (* 0.5 (- id 100)))
+                'order-ability-id (cond [patch 298] [dest 16] [else 3666])
+                'order-target-x (and dest (car dest)) 'order-target-y (and dest (cdr dest))
+                'order-target-id (or patch (if dest 0 8000)))))
+      (define enemies
+        (cond [(< f 7020) '()]
+              [(and (eq? mode 'blocked) (positive? (hash-count walking)))
+               (cons (hash 'id 500 'type 'stalker 'x 55.0 'y 40.0 'hp 80) pack)]
+              [else pack]))
+      (define obs
+        (hash 'race 'Protoss 'enemy-race 'Zerg 'frame f 'base-x 40.0 'base-y 40.0
+              'enemy-x 140.0 'enemy-y 140.0 'natural-x 70.0 'natural-y 40.0
+              'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
+              'expansion-pads '((40.0 . 40.0) (70.0 . 40.0))
+              'ally-buildings bases 'mineral-patches minerals 'ally-units workers 'enemy-units enemies))
+      (define result (step-live-bot-runtime! rt obs))
+      (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))]
+             [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
+             #:when (and (>= f 7020) (<= 100 id 111)))
+        (case (fairplay-unit-cmd-ability-id cmd)
+          [(16)
+           (check-false (hash-has-key? saved id) "Do not interrupt the mineral walk")
+           (define x (fairplay-unit-cmd-target-x cmd))
+           (when (< (abs (- x 70)) 3)
+             (hash-set! walking id (cons x (fairplay-unit-cmd-target-y cmd))))]
+          [(3666)
+           (define patch (fairplay-unit-cmd-target-unit-tag cmd))
+           (when (<= 9000 patch 9007)
+             (check-true (hash-has-key? walking id))
+             (check-false (hash-has-key? saved id))
+             (check-true (< f 7312))
+             (hash-set! saved id patch))])))
+    (define evac (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht))
+    (for ([id (in-hash-keys saved)])
+      (check-false (hash-has-key? evac id) "Resume saturation at the safe mineral line"))
+    (check-true (positive? (hash-count walking)))
+    (hash-count saved))
+  (check-equal? (exercise-retry 'clear) 12)
+  (check-equal? (exercise-retry 'blocked) 0)
+  (check-equal? (exercise-retry 'depleted) 0))
+
 ;; Exclusions must hold even when the returning-worker fallback is used.
 (test-case "Builder selection honors evacuation until defense releases a worker"
   (define team (for/list ([i (in-range 1 7)]) (hash 'id i)))

@@ -10,7 +10,7 @@
 
 ;; The ledger has funded the order. Choose complete groups of real, ready
 ;; parents without taking another producer already claimed this step.
-(define (select-morph-parents fp target count claimed bound visible? owners
+(define (select-morph-parents fp target count claimed bound visible? on-raid?
                               #:storm-soon? [storm-soon? #f]
                               #:order-aids order-aids)
   (define-values (parent per-out) (tech-node-morph-parent target))
@@ -51,7 +51,7 @@
       ;; Use selectable reserves before interrupting a runby. Keep the
       ;; raiders eligible if the remaining Zerglings require a camera move.
       [(eq? target 'baneling)
-       (define raiding? (memq (hash-ref owners tag #f) '(harass-prong-a harass-prong-b)))
+       (define raiding? (on-raid? tag))
        (cond [(= access 2) (if raiding? 5 4)]
              [raiding? (+ 2 access)]
              [else access])]

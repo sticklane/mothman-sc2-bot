@@ -19,6 +19,7 @@
          racket/math
          racket/set
          "../sc2-game-constants.rkt"
+         (only-in "../sc2-pathing.rkt" balanced-ground-point)
          "../perception/frame-perception.rkt"
          (only-in "../sc2-common.rkt" unit-in-stasis?)
          "../opponent-world-model.rkt"
@@ -30,6 +31,7 @@
                   COUNTER-DROP-DEFENSE-POWER-MULT
                   COUNTER-DROP-MAX-ARMY-PULL-FRACTION)
          (only-in "concave-positioning.rkt"
+                  STAGE-SPINE-ACTIVE-HARVESTERS
                   compute-active-mining-spine-anchor))
 
 (provide
@@ -80,6 +82,7 @@
  compute-behind-mineral-line-harass-xy
  compute-air-corner-sweep-ring
  squad-registry-owner-of
+ squad-registry-raiding?
  squad-registry-tags-for
  squad-registry-dispatch-counts
  confirmed-natural-door
@@ -631,6 +634,11 @@
 (define (squad-registry-owner-of reg tag)
   (hash-ref (squad-registry-tag-owner reg) tag #f))
 
+(define (squad-registry-raiding? reg tag)
+  (case (squad-registry-owner-of reg tag)
+    [(harass-prong-a harass-prong-b) #t]
+    [else #f]))
+
 (define (squad-registry-tags-for reg squad-id)
   (sort
    (for/list ([(t sid) (in-hash (squad-registry-tag-owner reg))]
@@ -1061,6 +1069,49 @@
   (define hx (car home-xy))
   (define hy (cdr home-xy))
   (sort base-pts fl< #:key (lambda (pt) (dist2d (car pt) (cdr pt) hx hy))))
+
+;; Cache only terrain in this game's registry. Recheck mining and threats.
+(define (cached-mining-stage memo walk a b)
+  (define key (list walk a b))
+  (define cached (hash-ref memo 'mining-line-stage #f))
+  (cond
+    [(and cached (equal? key (car cached))) (cdr cached)]
+    [else
+     (define pt (balanced-ground-point walk (car a) (cdr a) (car b) (cdr b)
+                                       26)) ; physics: home intercept perimeter
+     (hash-set! memo 'mining-line-stage (cons key pt))
+     pt]))
+
+;; With the main still mining, keep a resting army within a short ground
+;; march of both nearby expansions. A cliff can separate adjacent lines.
+(define (mining-line-stage fp home-xy memo)
+  (define walk (frame-perception-pathing-ref fp))
+  (define halls (frame-perception-ally-completed-ths fp))
+  (and walk (>= (length halls) 3)
+       (let ([staffed
+              (sort-bases-from-home
+               (for/list ([th (in-list halls)]
+                          #:when (and (grounded-ally-th? th)
+                                      (>= (or (hash-ref (rec-hash th) 'assigned-harvesters #f) 0)
+                                          STAGE-SPINE-ACTIVE-HARVESTERS)))
+                 (cons (rec-x th) (rec-y th)))
+               home-xy)])
+         (and (>= (length staffed) 3)
+              (let* ([a (second staffed)] [b (third staffed)]
+                     [ax (car a)] [ay (cdr a)] [bx (car b)] [by (cdr b)])
+                (and (fl<= (dist2d (caar staffed) (cdar staffed) (car home-xy) (cdr home-xy))
+                           4.0) ; physics: active starting town hall
+                     (fl<= (dist2d bx by (car home-xy) (cdr home-xy))
+                           OWN-TERRITORY-RADIUS-TILES)
+                     (fl> (dist2d ax ay bx by) 18.0) ; physics: distinct local defense zones
+                     (let ([pt (cached-mining-stage memo walk a b)])
+                       (and pt
+                            (not (fp-pad-contested? fp (car pt) (cdr pt) OFFBASE-MUSTER-ENEMY-CLEAR-DIST))
+                            (not (fp-grid-ormap-within
+                                  (frame-perception-ally-all-grid fp) (car pt) (cdr pt)
+                                  3.5 ; physics: room for a squad beside a building
+                                  (lambda (e _) (fp-entry-bldg? e))))
+                            pt))))))))
 
 (define (compute-safe-staging-anchor fp base-pts enemy-x enemy-y
                                      #:home-xy [home-xy-arg #f]
@@ -3965,11 +4016,31 @@
            (or (fl< (dist2d ex0 ey0 (car home-xy) (cdr home-xy)) 14.0) ; physics: <14.0t final Main TownHall breach
                (for/or ([cp (in-list core-prod-pts)])
                  (fl< (dist2d ex0 ey0 (car cp) (cdr cp)) 14.0)))))) ; physics: <14.0t core production breach
+  (define breach-base-anchors
+    (if (pair? live-th-pts)
+        live-th-pts
+        (if (pair? base-pts) (dedup-sweep-pts base-pts) (list home-xy))))
+  (define breach-clusters
+    (if home-breach?
+        (cluster-home-base-breaches
+         (if (pair? real-home-combat-enemies) real-home-combat-enemies home-enemies)
+         breach-base-anchors
+         (frame-perception-ally-workers fp)
+         home-xy)
+        '()))
+  (define primary-breach-cluster (and (pair? breach-clusters) (car breach-clusters)))
+  ;; The same raid must drive the force estimate and the intercept.
+  ;; Anchor the simulation on an actual member, even for a spread wave.
   (define siege-locus-xy
     (and (pair? real-home-combat-enemies)
-         (let ([he0 (car real-home-combat-enemies)])
-           (cons (rec-x he0 (car home-xy))
-                 (rec-y he0 (cdr home-xy))))))
+         (let ([he (if (and primary-breach-cluster (pair? (cdr breach-clusters)))
+                       (argmin (lambda (e)
+                                 (dist2d (rec-x e (car home-xy)) (rec-y e (cdr home-xy))
+                                         (home-breach-cluster-cx primary-breach-cluster)
+                                         (home-breach-cluster-cy primary-breach-cluster)))
+                               (home-breach-cluster-enemies primary-breach-cluster))
+                       (car real-home-combat-enemies))])
+           (cons (rec-x he (car home-xy)) (rec-y he (cdr home-xy))))))
   (define sup-used-pre (frame-perception-supply-used fp))
   (define pre-reinf-sup
     (for/fold ([rs 0.0]) ([ee (in-list eligible-entries)])
@@ -3981,17 +4052,6 @@
                (not (hash-has-key? leased-set (fp-entry-tag ee))))
           (fl+ rs (flmax 0.5 (fp-entry-sup ee)))
           rs)))
-  (define pre-def-main-sup
-    (for/fold ([ms 0.0]) ([ee (in-list eligible-entries)])
-      (define s (fp-entry-sym ee))
-      (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
-      (if (and (memq sid0 '(main-army home-defense))
-               (not (recon-only-entry? ee))
-               (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
-               (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS s #f))
-               (not (hash-has-key? leased-set (fp-entry-tag ee))))
-          (fl+ ms (flmax 0.5 (fp-entry-sup ee)))
-          ms)))
   (define guard-base
     (and (= grounded-th-cnt 1)
          (fl< (fp-ally-army-supply fp) 12.0) ; governor-param: release once a small army has formed
@@ -4027,7 +4087,7 @@
              (values (fl+ es (flmax 0.5 (fp-entry-sup se))) (+ hc hinc) ; physics: minimum half-supply unit
                      (if (and (near-guard-base? guard-base se) (fp-entry-combat? se))
                          (add1 ground) ground))]))))
-  (define pooled-def-val-pre
+  (define non-raid-def-val
     (for/fold ([av 0.0]) ([ee (in-list eligible-entries)])
       (define s (fp-entry-sym ee))
       (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
@@ -4048,19 +4108,6 @@
     (unless (and (hash-has-key? alive-map pt)
                  (eq? (squad-registry-owner-of reg pt) 'home-defense))
       (hash-remove! peeled-main-ht pt)))
-  (define breach-base-anchors
-    (if (pair? live-th-pts)
-        live-th-pts
-        (if (pair? base-pts) (dedup-sweep-pts base-pts) (list home-xy))))
-  (define breach-clusters
-    (if home-breach?
-        (cluster-home-base-breaches
-         (if (pair? real-home-combat-enemies) real-home-combat-enemies home-enemies)
-         breach-base-anchors
-         (frame-perception-ally-workers fp)
-         home-xy)
-        '()))
-  (define primary-breach-cluster (and (pair? breach-clusters) (car breach-clusters)))
   (define largest-breach-val
     (for/fold ([mv 0.0]) ([cl (in-list breach-clusters)])
       (flmax mv (home-breach-cluster-threat-val cl))))
@@ -4147,9 +4194,42 @@
         (and home-breach?
              (pair? breach-clusters)
              (not threatens-last-2-ths?)
-             (fl<= largest-breach-val (fl* 0.45 (flmax 1.0 pooled-def-val-pre))) ; governor-param: <=0.45x total mobile combat value bounded raid
+             (fl<= largest-breach-val (fl* 0.45 (flmax 1.0 non-raid-def-val))) ; governor-param: <=0.45x total mobile combat value bounded raid
              (or (fl<= eff-pre-main-val 0.0)
                  (fl<= combined-breach-val (fl* 0.45 (flmax 1.0 eff-pre-main-val))))))) ; governor-param: <=0.45x main-army bounded multi-prong raid
+  ;; A raid assignment can predate a push by just one observation. Count
+  ;; nearby fighters in the defense before evaluating how much help to send.
+  ;; Keep the same eligibility rule when choosing a new raiding group below.
+  (define ground-defense-base
+    (and primary-breach-cluster
+         (not bounded-local-raid?)
+         (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+         (not (home-breach-cluster-flying-only? primary-breach-cluster))
+         (home-breach-cluster-base-xy primary-breach-cluster)))
+  (define (needed-at-breach? ee)
+    (and ground-defense-base
+         (not (fp-entry-air? ee))
+         (ally-entry-has-gnd-dps? ee)
+         (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                       (car ground-defense-base) (cdr ground-defense-base))
+               OWN-TERRITORY-RADIUS-TILES)))
+  (define (available-raider? sid ee)
+    (and (eq? sid 'harass-prong-a) (needed-at-breach? ee)))
+  (define-values (pre-def-main-sup pooled-def-val-pre)
+    (for/fold ([ms 0.0] [value non-raid-def-val]) ([ee (in-list eligible-entries)])
+      (define s (fp-entry-sym ee))
+      (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
+      (define available? (available-raider? sid0 ee))
+      (if (and (or available? (memq sid0 '(main-army home-defense)))
+               (not (recon-only-entry? ee))
+               (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+               (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS s #f))
+               (not (hash-has-key? leased-set (fp-entry-tag ee))))
+          (values (fl+ ms (flmax 0.5 (fp-entry-sup ee)))
+                  (if available?
+                      (fl+ value (sim-unit-profile-value (lookup-sim-unit-profile s)))
+                      value))
+          (values ms value))))
   (define local-enemy-siege-val-pre
     (if (not (pair? siege-locus-xy))
         0.0
@@ -4190,7 +4270,8 @@
            (if (and (hash? uh)
                     (not (recon-only-entry? ee))
                     (or is-mob-det? (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f)))
-                    (not (memq sid0 '(harass-prong-a harass-prong-b recon-scout))))
+                    (or (available-raider? sid0 ee)
+                        (not (memq sid0 '(harass-prong-a harass-prong-b recon-scout)))))
                (cons (hash-set (hash-set uh 'x form-x) 'y form-y) acc)
                acc)))
        (define siege-ees
@@ -5824,6 +5905,13 @@
   (define proportional-home-peel-active? #f)
   (define home-peel-hyst-locked? #f)
 
+  ;; Keep the counterattack if even the full local army has to regroup.
+  (define recall-ground-raiders?
+    (and ground-defense-base (not outer-siege-regroup?) (not decisive-closeout-small-home-poke?)))
+  (when recall-ground-raiders?
+    (for ([ee (in-list (entries-for 'harass-prong-a))] #:when (needed-at-breach? ee))
+      (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
+
   (when home-breach?
     (define (non-worker-def-entry? ee)
       (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
@@ -6048,9 +6136,14 @@
                                #:winning-sweep-active? (or winning-endgame-sweep-active? late-zero-mobile-closeout?)
                                #:proportional-home-peel? proportional-home-peel-active?))
   (define stage-anchor
-    (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)
-                                 #:home-xy home-xy
-                                 #:under-siege-xy active-siege-xy))
+    (or (and (not home-breach?) (not home-recently-threatened?)
+             (not active-siege-xy)
+             (eq? (macro-tactical-intent-posture intent) 'macro-expand)
+             (not (macro-tactical-intent-timing-attack-ready? intent))
+             (mining-line-stage fp home-xy v-sweep-ht))
+        (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)
+                                     #:home-xy home-xy
+                                     #:under-siege-xy active-siege-xy)))
   ;; W64-P1-4 & W68-P0-2: Clamp any outer-base / off-base reinforcement or regroup muster anchor strictly outside <=14.0t enemy weapon range
   (define (clamp-muster-outside-enemy-14t cand-xy fallback-xy)
     (define px (car cand-xy))
@@ -6364,6 +6457,13 @@
                (flmax CONVOY-MIN-SUPPLY
                       (fl- 196.0 (fl- (exact->inexact sup-used-0) rsup)))) ; physics: supply-cap ceiling guard near 200/200
         CONVOY-MIN-SUPPLY))
+  ;; Centroid and P80 spread can hide an isolated straggler. Check each
+  ;; arrival both when forming a vanguard and when joining one in combat.
+  (define (arrived? ee x y [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
+    (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) x y) radius))
+  (define (all-at-main? [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
+    (for/and ([ee (in-list reinf-entries0)])
+      (arrived? ee mvx0 mvy0 radius)))
   ;; The proxy wave can already be beside its escort while the rest of
   ;; the staging squad is at home. Count only arrivals at the vanguard.
   (define cheese-wave-floor 4.0) ; pro-data: early cheese release size, one Immortal or two Stalkers
@@ -6374,8 +6474,7 @@
          (fl> (min-dist-to-own-bases mvx0 mvy0) 38.0) ; physics: outside home defense
          (not (fp-active-enemy-combat-within? fp mvx0 mvy0 OFFBASE-MUSTER-ENEMY-CLEAR-DIST))
          (for/and ([e (in-list arrived)])
-           (and (fl<= (dist2d (fp-entry-x e) (fp-entry-y e) mvx0 mvy0)
-                      CONVOY-ACTIVE-COMMIT-MERGE-DIST)
+           (and (arrived? e mvx0 mvy0)
                 (not (fp-active-enemy-combat-within? fp (fp-entry-x e) (fp-entry-y e)
                                                      OFFBASE-MUSTER-ENEMY-CLEAR-DIST))))))
   (define reinf-wave-floor-0
@@ -6467,7 +6566,8 @@
                     (pair? reinf-entries0)
                     (not corridor-blocked?)
                     (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) CONVOY-LINK-DIST-TILES)
-                    (fl<= rspread0 (fl+ reinf-cohere-r 6.0)))))
+                    (fl<= rspread0 (fl+ reinf-cohere-r 6.0))
+                    (all-at-main?))))
      (void)]
     [(and home-breach?
           (pair? reinf-entries0)
@@ -6497,8 +6597,7 @@
             (pair? base-pts)
             (fl> (min-dist-to-own-bases rvgx0 rvgy0) 30.0) ; physics: >30.0t forward vanguard already across map
             (for/or ([ee (in-list reinf-entries0)])
-              (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) rvgx0 rvgy0)
-                   CONVOY-ACTIVE-COMMIT-MERGE-DIST))))
+              (not (arrived? ee rvgx0 rvgy0)))))
      (define has-grounded-proxy-prod-0?
        (or (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
            (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
@@ -6517,8 +6616,14 @@
             (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0))) ; physics: >30.0t cohesive forward squad already on map
      (cond
        [split-forward-vanguard-only?
-        (for ([ee (in-list reinf-entries0)])
-          (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) rvgx0 rvgy0) 22.0) ; physics: 22.0t local vanguard cluster
+        ;; Only the units that can join count toward a viable wave.
+        (define ready (filter (lambda (ee) (arrived? ee rvgx0 rvgy0)) reinf-entries0))
+        (define ready-sup
+          (for/fold ([s 0.0]) ([ee (in-list ready)]
+                               #:unless (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f))
+            (fl+ s (flmax 0.5 (fp-entry-sup ee)))))
+        (when (fl>= ready-sup CONVOY-MIN-SUPPLY)
+          (for ([ee (in-list ready)])
             (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
        [(and (pair? reinf-entries0)
              (or already-forward-army?
@@ -6555,7 +6660,8 @@
           (or (not offbase-main-under-fire-14t?)
               (and (fl>= rsup0 CONVOY-MIN-SUPPLY) ; pro-data: require >=6.0 sup cohesive wave before merging into <=14t enemy fire
                    (fl<= rspread0 (flmin reinf-cohere-r OFFBASE-REINF-MERGE-RADIUS))))
-          (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
+          (fl<= rspread0 (fl+ reinf-cohere-r 6.0)) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
+          (all-at-main?))
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     ;; W74: Pull orphaned forward proxy remnants (>28t from own bases, beside a grounded proxy producer)
@@ -6589,17 +6695,13 @@
      (define full-cohesive-wave-16?
        (and (fl>= rsup0 reinf-wave-floor-0)
             (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0))) ; physics: <=12t tight cohesive wave spread
-            (for/and ([ee (in-list reinf-entries0)])
-              (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0)
-                    CONVOY-ACTIVE-COMMIT-MERGE-DIST))))
+            (all-at-main?)))
      (define active-merge-r
        (if (and offbase-main-under-fire-14t? (not full-cohesive-wave-16?))
            OFFBASE-REINF-MERGE-RADIUS
            CONVOY-ACTIVE-COMMIT-MERGE-DIST))
      (define arrived-16
-       (filter (lambda (ee)
-                 (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0)
-                       active-merge-r))
+       (filter (lambda (ee) (arrived? ee mvx0 mvy0 active-merge-r))
                reinf-entries0))
      (define arrived-sup
        (for/fold ([as 0.0]) ([ee (in-list arrived-16)])
@@ -6628,12 +6730,12 @@
           (or (not main-offbase-pre?)
               (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0)))) ; physics: <=12t off-base merge cohesion
           (fl>= rsup0 reinf-wave-floor-0)
-          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0)
-                (cond
-                  [(point-in-own-territory? mcx0 mcy0 base-pts) 30.0] ; physics: 30.0t own-base link-up
-                  [(and main-offbase-pre? (not winning-endgame-sweep-active?) (not late-zero-mobile-closeout?))
-                   OFFBASE-REINF-MERGE-RADIUS] ; physics: 12.0t tight off-base forward muster merge
-                  [else 24.0]))) ; physics: 24.0t out-of-combat endgame sweep link-up
+          (all-at-main?
+           (cond
+             [(point-in-own-territory? mcx0 mcy0 base-pts) 30.0] ; physics: 30.0t own-base link-up
+             [(and main-offbase-pre? (not winning-endgame-sweep-active?) (not late-zero-mobile-closeout?))
+              OFFBASE-REINF-MERGE-RADIUS] ; physics: 12.0t tight off-base forward muster merge
+             [else 24.0]))) ; physics: 24.0t out-of-combat endgame sweep link-up
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and (not main-commit-or-engaged?)
@@ -6650,7 +6752,7 @@
           OFFBASE-REINF-MERGE-RADIUS] ; physics: 12.0t tight off-base arrival merge
          [else 20.0])) ; physics: 20.0t endgame out-of-combat arrival
      (define arrived-ne
-       (filter (lambda (ee) (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0) link-r))
+       (filter (lambda (ee) (arrived? ee mvx0 mvy0 link-r))
                reinf-entries0))
      (define arrived-sup-ne
        (for/fold ([as 0.0]) ([ee (in-list arrived-ne)])
@@ -7896,12 +7998,15 @@
                                           (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed)))))
                                    (entries-for 'home-defense))
                            '())]
-                      [p10-pool
+                      [p10-candidates
                        (append (if (and pre10m-bypass-raider-ok? (null? pooled-runby-reinf-ents))
                                    (filter (lambda (ee) (not (unit-staging-hold? ee))) mp-reinf-ents)
                                    pooled-runby-reinf-ents)
                                mp-main-ents
                                p10-hd-pool)]
+                      [p10-pool (if recall-ground-raiders?
+                                    (filter-not needed-at-breach? p10-candidates)
+                                    p10-candidates)]
                       [p10-pool-sup
                        (for/fold ([ps 0.0]) ([ee (in-list p10-pool)])
                          (fl+ ps (flmax 0.5 (fp-entry-sup ee))))] ; physics: >=0.5 minimum unit supply
@@ -8792,6 +8897,7 @@
                   (let ([e (argmin (lambda (u) (dist2d cx cy (fp-entry-x u) (fp-entry-y u))) ents)])
                     (cons (fp-entry-x e) (fp-entry-y e))))))
        (define defended-line #f)
+       (define secondary-raiders #hasheqv())
        (define squad-obj
          (cond
            [raid-base raid-base]
@@ -8805,20 +8911,32 @@
                     (or home-def-trickle-muster-hold? outer-base-wave-muster-hold?))
                rear-muster-anchor]
               [(and (pair? squad-home-enemies) (not outer-siege-regroup?))
-               (define reach-clusters
-                 (filter (lambda (cl)
-                           (for/or ([he (in-list (home-breach-cluster-enemies cl))])
-                             (memq he squad-home-enemies)))
-                         breach-clusters))
+               ;; The registry already ranks breaches by exposed workers,
+               ;; threat and drop cargo. Filter that ranking by reachability.
+               (define reachable (list->seteq squad-home-enemies))
+               (define best-cl
+                 (for/first ([cl (in-list breach-clusters)]
+                             #:when (for/or ([he (in-list (home-breach-cluster-enemies cl))])
+                                      (set-member? reachable he)))
+                   cl))
                (cond
-                 [(pair? reach-clusters)
-                  (define best-cl
-                    (argmin (lambda (cl)
-                              (fl+ (if (home-breach-cluster-in-mineral-line? cl) 0.0 30.0) ; governor-param: mineral-line raiders first
-                                   (dist2d cx cy (home-breach-cluster-cx cl) (home-breach-cluster-cy cl))))
-                            reach-clusters))
+                 [best-cl
                   (when (home-breach-cluster-in-mineral-line? best-cl)
                     (set! defended-line (home-breach-cluster-base-xy best-cl)))
+                  ;; Carry this frame's assignment through both command paths.
+                  ;; Only contacts assigned to a different base are secondary.
+                  (when (and defended-line (pair? (cdr breach-clusters)))
+                    (set! secondary-raiders
+                          (for*/hasheqv ([cl (in-list breach-clusters)]
+                                         #:when (and (not (eq? cl best-cl))
+                                                     (home-breach-cluster-base-xy cl))
+                                         [he (in-list (home-breach-cluster-enemies cl))]
+                                         [tag (in-value (if (fp-entry? he) (fp-entry-tag he)
+                                                            (hash-ref he 'id 0)))]
+                                         #:when (exact-positive-integer? tag))
+                            (values tag #t)))
+                    (hash-update! (squad-registry-tether-map reg) 0
+                                  (lambda (meta) (hash-set meta 'secondary-raiders secondary-raiders))))
                   (cons (home-breach-cluster-cx best-cl)
                         (home-breach-cluster-cy best-cl))]
                  [else
@@ -8952,6 +9070,7 @@
        ;; Their centroid must not send the local guard back to that fight.
        (define raw-near-e
          (and nearest-contact
+              (not (hash-ref secondary-raiders (fp-entry-tag nearest-contact) #f))
               (or (not defended-line)
                   (fl<= (dist2d (fp-entry-x nearest-contact) (fp-entry-y nearest-contact)
                                 (car defended-line) (cdr defended-line))
@@ -9980,6 +10099,7 @@
          (hash-ref! *squad-sim-verdict-memo-ht* reg (lambda () (make-hasheq))))
        (define sim-memo-sig
          (vector tags
+                 (frame-perception-prismatic-alignment-tags fp)
                  (inexact->exact (round (* 2.0 cx))) ; physics: 0.5t squad centroid resolution
                  (inexact->exact (round (* 2.0 cy)))
                  (inexact->exact (round (* 2.0 eval-x))) ; physics: 0.5t eval target resolution

@@ -5939,9 +5939,7 @@
                                        (list uid) 0 #f #f #f))]
              ;; Void Ray Prismatic Alignment (2393) vs Armored within 7.5t
              [(and (eq? usym 'void-ray)
-                   (not (or (memq 'void-ray-prismatic-alignment u-buffs)
-                            (memq 'prismatic-alignment u-buffs)
-                            (memv 122 u-buffs)))
+                   (not (fp-prismatic-aligned? u))
                    (> (- frame (hash-ref mode-ht-sp (cons uid 'prismatic-alignment) -9999)) 314) ; physics: 14.0s (314f) Prismatic Alignment cycle
                    (for/or ([ee (in-list local-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
                      (and (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 7.5) ; physics: 6.0t Void Ray beam + 1.5t engage buffer

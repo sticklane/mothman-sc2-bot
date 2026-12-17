@@ -180,6 +180,31 @@
                (not (memv 312 all-cmd-tags)))
           (format "L66-WS(4): Sec 0b urgent coalesced evac + Sec 1 idle rescue skips excluded/leased (gds=~a)" gds)))
 
+;; 5208351 left 31 idle SCVs at an exhausted main. The two safe lines
+;; together have space, even when the first batch would cross a boundary.
+(let ()
+  (define patches
+    (for*/list ([base '(2 3)] [i (in-range 8)])
+      (mk-m (+ (* 100 base) i) (* 32.0 base) (+ 34.0 i) #:owner base)))
+  (define (assign first-open count extra)
+    (define dirs
+      (evaluate-worker-saturation-policy!
+       (make-worker-sat-state) #:loop 20048 #:race 'Terran #:minerals 150 #:gas 20 #:closed-loop? #t
+       #:workers (append (for/list ([i (in-range count)]) (mk-w (+ 800 i) 32.0 31.0 #:type 'scv))
+                         (for/list ([i (in-range extra)]) (mk-w (+ 900 i) 64.0 31.0 #:type 'scv)))
+       #:bases (list (mk-b 1 32.0 30.0 #:asgn 0 #:ideal 0)
+                     (mk-b 2 64.0 30.0 #:asgn (- 16 first-open) #:patches (range 200 208))
+                     (mk-b 3 96.0 30.0 #:asgn 0 #:patches (range 300 308)))
+       #:gas-buildings '() #:minerals-fields patches))
+    (define gathers (gather-dirs dirs))
+    (define tags (append-map sat-directive-unit-tags gathers))
+    (check! (= (length (remove-duplicates tags)) (length tags) (+ count extra))
+            "Assign each stranded worker once")
+    (for/sum ([d (in-list gathers)] #:when (< (sat-directive-target-tag d) 300))
+      (length (sat-directive-unit-tags d))))
+  (check! (= (assign 16 31 0) 16) "The second line receives the remaining 15 SCVs")
+  (check! (= (assign 4 6 2) 4) "Evacuation and idle recovery share the same four jobs"))
+
 ;; A raid can leave miners idle at several bases, some still holding cargo.
 (let ()
   (define bases (list (mk-b 1 32.0 30.0 #:asgn 12 #:patches '(501))

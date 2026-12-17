@@ -101,6 +101,107 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "Resting army covers both staffed expansions around a ridge and yields to a raid"
+     (define state (make-tactics-engine-state))
+     (define owm (make-opponent-world-model 'Terran))
+     (define intent
+       (make-default-macro-tactical-intent
+        #:primary-objective-xy '(32.0 . 40.0)
+        #:defend-bases-xy '((156.0 . 134.0) (158.0 . 104.0) (130.0 . 118.0))))
+     (define halls (list (mk-bldg 'nexus 156 134) (mk-bldg 'nexus 158 104) (mk-bldg 'nexus 130 118)))
+     (define buildings (list (mk-bldg 'gateway 150 107) (mk-bldg 'pylon 152 103)
+                             (mk-bldg 'shield-battery 150 104) (mk-bldg 'shield-battery 146 103)))
+     (define workers (append (mk-many 'probe 18 156 140 4.0) (mk-many 'probe 18 158 100 4.0)
+                             (mk-many 'probe 12 130 123 3.0)))
+     (define army (append (mk-many 'stalker 4 154 103 2.0) (mk-many 'immortal 2 154 103 2.0)
+                          (mk-many 'adept 2 154 103 3.0) (mk-many 'zealot 1 154 103 2.0)))
+     (define reads 0)
+     (define (ridge x y)
+       (set! reads (add1 reads))
+       (if (and (<= 140 x 146) (<= 109 y 117)) 0 1))
+     (define (step f bases [walk ridge] [foes null])
+       (define result
+         (step-tactics-engine!
+          state (build-frame-perception f (append workers army) (append bases buildings) foes '()
+                                        #:race 'Protoss #:map-grids (hasheq 'pathing-ref walk)
+                                        #:supply-used 80 #:supply-cap 93)
+          owm intent
+          (make-default-fairplay-tactical-budget
+           #:frame f #:cam-x 154.0 #:cam-y 103.0
+           #:assigned-control-groups (hasheq 'main-army 1 'home-defense 2))))
+       (tactics-step-result-command-batches result))
+     (define (move-xy batches)
+       (define b (findf (lambda (b) (eq? 'main-army (tactical-command-batch-squad-id b))) batches))
+       (check-equal? (tactical-command-batch-kind b) 'batch-move)
+       (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+     (for ([f (in-range 8000 8200 8)]) (step f (take halls 2)))
+     (for ([f (in-range 8200 8360 8)]) (step f halls))
+     (define initial-reads reads)
+     (define dest (move-xy (step 8360 halls)))
+     (check-true (positive? initial-reads))
+     (check-equal? reads initial-reads)
+     (check-true (< (d2 (car dest) (cdr dest) 130 118) 22))
+     (check-true (< (d2 (car dest) (cdr dest) 158 104) 22))
+     (check-equal? (ridge (floor (car dest)) (floor (cdr dest))) 1)
+     (define (at-natural? batches) (> (car (move-xy batches)) 151))
+     (check-true (at-natural? (step 8400 halls (lambda (x y) (if (= 144 x) 0 1)))))
+     (check-false (at-natural? (step 8440 halls)))
+     (define empty (list-set halls 2 (hash-set (third halls) 'assigned-harvesters 0)))
+     (check-true (at-natural? (step 8480 empty)))
+     (check-true (at-natural? (step 8496 (cons (mk-bldg 'gateway 143 107) halls))))
+     (check-true (at-natural? (step 8504 halls #f)))
+     (check-false (at-natural? (step 8520 halls)))
+     (define response (step 8560 halls ridge (mk-many 'reaper 2 122 116 1.0)))
+     (check-true (for/or ([b (in-list response)])
+                   (and (eq? 'batch-attack-pos (tactical-command-batch-kind b))
+                        (< (tactical-command-batch-target-x b) 130)))))
+
+   (test-case "A nearer raider cannot divert a mineral line intercept when the camera moves"
+     (define intent
+       (make-default-macro-tactical-intent
+        #:primary-objective-xy '(138.0 . 145.0)
+        #:defend-bases-xy '((38.0 . 34.0) (66.0 . 30.0) (30.0 . 62.0) (92.0 . 28.0))))
+     (define halls (list (mk-bldg 'hatchery 38 34) (mk-bldg 'hatchery 66 30)
+                         (mk-bldg 'hatchery 30 62) (mk-bldg 'hatchery 92 28)))
+     (define workers (append (mk-many 'drone 18 66 27 4.0) (mk-many 'drone 20 27 62 4.0)
+                             (mk-many 'drone 17 38 31 3.0)))
+     (define defenders (append (mk-many 'roach 6 60 50 2.0) (mk-many 'ravager 2 60 50 2.0)
+                               (mk-many 'zergling 11 60 50 4.0) (mk-many 'baneling 8 60 50 2.0)))
+     (define wave (mk-many 'roach 10 32 66 3.0))
+     (define poke (list (mk-unit 'zergling 69 36)))
+     (for ([camera (in-list '((60.0 . 50.0) (38.0 . 34.0)))])
+       (define state (make-tactics-engine-state))
+       (define owm (make-opponent-world-model 'Zerg))
+       (define (orders f foes)
+         (define res
+           (step-tactics-engine!
+            state (build-frame-perception f (append workers defenders) halls foes '() #:race 'Zerg
+                                          #:supply-used 87 #:supply-cap 104)
+            owm intent (make-default-fairplay-tactical-budget
+                        #:frame f #:cam-x (car camera) #:cam-y (cdr camera)
+                        #:assigned-control-groups (hasheq 'main-army 1 'home-defense 2))))
+         (filter (lambda (b) (eq? 'home-defense (tactical-command-batch-squad-id b)))
+                 (tactics-step-result-command-batches res)))
+       (define (check-front f foes x y)
+         (define batches (orders f foes))
+         (check-equal? (sort (append-map tactical-command-batch-unit-tags batches) <)
+                       (sort (map (lambda (u) (hash-ref u 'id)) defenders) <))
+         (for ([b (in-list batches)])
+           (check-true (< (d2 (tactical-command-batch-target-x b)
+                               (tactical-command-batch-target-y b) x y) 6.0)
+                       (format "camera ~a, frame ~a" camera f))))
+       (for ([f (in-range 9800 9900 8)]) (orders f '()))
+       (check-front 9904 wave 32.0 66.0)
+       (check-front 9936 (append poke wave) 32.0 66.0)
+       (check-front 9968 (append wave poke) 32.0 66.0)
+       (check-front 10000 poke 69.0 36.0)
+       (check-front 10032 (append (mk-many 'mutalisk 14 30 62 2.0) poke) 69.0 36.0)
+       (when (= (car camera) 60.0)
+         (define close (mk-unit 'zergling 61 44))
+         (check-true
+          (for/or ([b (in-list (orders 10064 (cons close wave)))])
+            (equal? (tactical-command-batch-target-tag b) (hash-ref close 'id)))))))
+
    (test-case "Stasis removes only unavailable fighters until they can act again"
      (define state (make-tactics-engine-state))
      (define owm (make-opponent-world-model 'Protoss))
@@ -710,6 +811,75 @@
                              owm-2b intent-2b))
      (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-low)
                   "W64-P1-4 negative guard: 2-base Zerg <36 combat supply holds main-army intact"))
+
+   (test-case "A forward group forms without drawing in its trailing combatant"
+     (define reg (make-squad-registry))
+     (define lead (mk-many 'roach 7 104 104 0.6))
+     (define tail (mk-unit 'roach 84 104))
+     (define intent
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(145.0 . 104.0)
+        #:defend-bases-xy '((32.0 . 32.0))))
+     (step-squad-registry!
+      reg
+      (build-frame-perception 9800 (cons tail (append lead (mk-many 'drone 44 34 34 2.0)))
+                              (list (mk-bldg 'hatchery 32 32))
+                              (mk-many 'marine 12 115 104 1.5)
+                              (list (mk-bldg 'command-center 145 104))
+                              #:supply-used 60 #:supply-cap 100 #:race 'Zerg)
+      (mk-owm-summary 9800 'Terran 44.0 1900.0 (hasheq 'command-center 3) 3)
+      intent)
+     (for ([u (in-list lead)])
+       (check-eq? (squad-registry-owner-of reg (hash-ref u 'id)) 'main-army))
+     (check-eq? (squad-registry-owner-of reg (hash-ref tail 'id)) 'reinforce-staging))
+
+   (test-case "An arriving convoy cannot pull a distant reinforcement into a fight"
+     (define state (make-tactics-engine-state))
+     (define reg (tactics-engine-state-registry state))
+     (define homes (list (mk-bldg 'hatchery 32 32) (mk-bldg 'hatchery 52 32)))
+     (define drones (mk-many 'drone 44 34 34 2.0))
+     (define main (mk-many 'roach 14 104 104 0.5))
+     (define front (mk-many 'roach 7 97 104 0.6))
+     (define rear (mk-unit 'roach 68 104))
+     (define enemies (mk-many 'marine 12 115 104 1.5))
+     (define production (list (mk-bldg 'command-center 145 104)))
+     (define intent
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(145.0 . 104.0)
+        #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+     (define (step frame reinforcements)
+       (step-tactics-engine!
+        state
+        (build-frame-perception frame (append drones main reinforcements)
+                                homes enemies production
+                                #:supply-used (+ 72 (* 2 (length reinforcements)))
+                                #:supply-cap 100 #:race 'Zerg)
+        (mk-owm-summary frame 'Terran 44.0 1900.0 (hasheq 'command-center 3) 3)
+        intent
+        (make-default-fairplay-tactical-budget
+         #:frame frame #:cam-x 104.0 #:cam-y 104.0
+         #:assigned-control-groups (hasheq 'main-army 1))))
+     (define (owner u) (squad-registry-owner-of reg (hash-ref u 'id)))
+     (step 9800 '())
+     (check-equal? (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army))
+                   'commit)
+     ;; The distant Roach cannot supply the missing third member of a wave.
+     (define partial (cons rear (take front 2)))
+     (step 9812 partial)
+     (for ([u (in-list partial)]) (check-eq? (owner u) 'reinforce-staging))
+     ;; Seven arrivals hide the eighth in the staging squad's P80 spread.
+     (define result (step 9824 (cons rear front)))
+     (for ([u (in-list front)]) (check-eq? (owner u) 'main-army))
+     (check-eq? (owner rear) 'reinforce-staging)
+     (for ([b (in-list (tactics-step-result-command-batches result))]
+           #:when (eq? (tactical-command-batch-squad-id b) 'main-army))
+       (check-false (memv (hash-ref rear 'id) (tactical-command-batch-unit-tags b))))
+     ;; The same tag can join a full wave once all three are in range.
+     (step 10020 (append front (mk-many 'roach 2 98 104 0.5)
+                         (list (hash-set rear 'x 98.0))))
+     (check-eq? (owner rear) 'main-army))
 
    ;; --------------------------------------------------------------------------
    ;; 5. W64-P1-4: Off-Base Reinforcement Muster Outside <=14t Enemy Weapon Range
@@ -1354,6 +1524,47 @@
      (define hsq-sb (hash-ref (squad-registry-squads reg-sb) 'harass-prong-a))
      (check-true (< (d2 (squad-record-objective-x hsq-sb) (squad-record-objective-y hsq-sb) 96.0 155.0) 10.0)
                  "harass-prong-a clamps opposite outer mineral line @(96, 155)"))
+
+   (test-case "Local raiders defend an expansion against a push and release after it clears"
+     (define intent
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #t
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (58.0 . 60.0))))
+     (define bases (list (mk-bldg 'nexus 32 32) (mk-bldg 'nexus 54 32) (mk-bldg 'nexus 58 60)))
+     (define targets (list (mk-bldg 'command-center 155 155) (mk-bldg 'command-center 150 95)))
+     (define core (append (mk-many 'probe 48 34 34 2.0) (mk-many 'stalker 4 54 36 1.0)
+                          (mk-many 'immortal 2 54 36 1.0)))
+     (define group (mk-many 'adept 4 55 36 1.0))
+     (define assault (append (mk-many 'marine 12 62 62 1.5) (mk-many 'marauder 4 62 62 2.0)))
+     (define (exercise attackers far? recall?)
+       (define state (make-tactics-engine-state))
+       (define reg (tactics-engine-state-registry state))
+       (define (step frame units enemies)
+         (step-tactics-engine! state
+                               (build-frame-perception frame (append core units) bases enemies targets
+                                                       #:supply-used 72 #:supply-cap 94 #:race 'Protoss)
+                               (mk-owm-summary frame 'Terran 22 1450 (hasheq 'command-center 2)) intent))
+       (define (owners)
+         (remove-duplicates
+          (for/list ([u (in-list group)]) (squad-registry-owner-of reg (hash-ref u 'tag)))))
+       (step 8760 group '())
+       (check-equal? (owners) '(harass-prong-a))
+       (define raiders
+         (if far?
+             (for/list ([u (in-list group)]) (hash-set* u 'x 148.0 'y 95.0))
+             group))
+       (step 8764 raiders attackers)
+       (check-equal? (owners) (if recall? '(home-defense) '(harass-prong-a)))
+       (when recall?
+         (step 8772 group '())
+         (check-equal? (owners) '(home-defense))
+         (step 9010 group '())
+         (check-false (memq 'home-defense (owners)))))
+     (exercise assault #f #t)
+     (exercise assault #t #f)
+     (exercise (list (mk-unit 'marine 62 62)) #f #f)
+     (exercise (mk-many 'banshee 6 62 62 1.5) #f #f))
 
    (test-case "Pre-10m CG2 behind-mineral-line worker harass (<0.85x commits onto workers; >=1.15x defenders pulls out in 0f dwell)"
      (define t-ths-hr

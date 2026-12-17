@@ -181,3 +181,60 @@ The first target run uses a fresh seed. Odd-numbered target jobs also draw a new
 The baseline requests the previous starts only for shared, previously valid scenarios. The runner, catalog, scenario definition, map bytes, image setting and step size must match. Newly selected scenarios take the game's assigned start. The candidate requests the actual baseline starts for the entire current batch. Only coordinates go into the runner's start file.
 
 Check the job's retest-plan.json for requested starts and retest.json for observed comparisons. The latter records both candidate results, their metrics, any control score change and exclusion reasons. A changed control result warns that the same setup can produce different play. The matched count excludes any mismatch in either arm across the two runs. An unavailable or incompatible archive leaves a reason in retest-skipped.json. The ordinary within-run comparison.json remains independent. Retests are diagnostic and never count as confirmation games.
+
+## Production replay review
+
+Use **Started after the latest upload across all entries** to compare games in a shared time window. This filter uses the newest upload time across the 12 entries, including when v1 stays unchanged. Games already underway during an upload stay in the full review. Start times cannot establish the package that the match runner loaded.
+
+Open `~/sc2-local-arena/replay-review-867078a6/situations/index.html`. The user timer checks AI Arena five minutes after each run. It covers all 12 bot entries in competition 38 since 2026-12-16 14:42 UTC. Each player has a separate review in games between Mothman bots. Version filters refer to bot entries. They cannot identify the exact uploaded build that played a given game.
+
+Install from the repository root with the existing arena Python dependencies in `~/sc2-local-arena/pylibs`. The service uses this checkout and writes only to the arena directory.
+
+    systemctl --user link "$PWD/tools/eval-loop/mothman-production-review.service"
+    systemctl --user enable --now "$PWD/tools/eval-loop/mothman-production-review.timer"
+
+Run an immediate check with `systemctl --user start mothman-production-review.service`. Check freshness with `journalctl --user -u mothman-production-review.service -n 10`. Stop polling with `systemctl --user disable --now mothman-production-review.timer`.
+
+The importer revisits unavailable replays and lists failures in `coverage.json`. Finished unrated games with replay files receive reviews. Initialization failures without files appear separately. The reviewer checks each expected match and player against the published index. Missing reviews, duplicate entries and analysis errors make the service fail and retry on the next timer run. A command decoding failure preserves the tracker timeline.
+
+The importer reuses tracker data only when both replay and decoder match. Losses exclude explicitly identified hallucinations and preserve kill credit after detonation. The reviewer requires exactly one economy sample at the start of every interval. It compares every friendly worker death loop from the selection decoder with the imported timeline, including simultaneous deaths. A mismatch appears as `WorkerEvidenceMismatch` and prevents a successful review.
+
+Both tracker decoders must agree on every opposing player kill used by the encounter extractor. The comparison uses the game loop, victim side and type, position, killer type and number of identical records. It follows changes in unit control and preserves the last type of a dead attacker by its full tag. A recycled index cannot inherit that credit. The dashboard counts verified combat losses once per match, excluding the temporary units in `play_review.OMIT`. The per-player timeline keeps the full imported totals. If the decoders disagree, the review reports the first conflicting loop and retries on the next poll.
+
+The same encounter extractor runs for library and production games. Production also records economy decisions in every 30-second interval through the final game loop, including quiet periods. Army value swings include new production. Opponent information is retrospective. Check scout vision and orders before attributing an outcome to policy.
+
+The reviewer keeps both players from a replay together and processes up to four matches at once during a backfill. Every poll checks each report against its saved digest and rebuilds missing or damaged pages. If evidence is missing, changed or incomplete, the reviewer reads the replay again.
+
+Every verified combat death must belong to exactly one encounter per perspective. The contact shows deaths on its opening loop in the context and subsequent deaths in the outcome. Each side lists the game loop, victim type, coordinates and killer type. Simultaneous identical deaths retain their full count.
+
+Open **Bases lost / destroyed** to check every town hall killed by the other player, including unfinished bases and attacks where all workers survived. **Town hall lost without nearby worker deaths** filters for losses with no friendly worker deaths within 18 tiles during the 30 seconds before and after the loss. The site is where the building died. Gaps and completed defenses use the evidence available 30 seconds earlier. Check native playback for troop position, power and movement of lifted structures.
+
+Use **Town hall lost by either side without enemy credit** to find completed halls that died without a tracker kill for the opposing player. These count toward the owner's bases lost, including in low-income intervals. They are excluded from enemy destruction totals and combat losses. The tracker records the final building type and location. Check playback before inferring a cause such as burning. An unknown enemy unit still counts as a verified combat loss when the tracker credits the opposing player. Uncredited unfinished halls are excluded because construction can be canceled.
+
+Select **Outside opponents only** to exclude games against the other listed Mothman bots. Under **Army value before worker losses**, use **First across all bases** to count each qualifying perspective once, even when several sites came under attack. The site groups below it can overlap. For a loss, check both the army committed and the income in the two minutes before the first qualifying interval, then follow the timestamps to examine the orders.
+
+Use **Compare recurring situations** to compare games by role, site and unit or opening. The game filters apply first. For example, search for `defend expansion` to find threats across expansions. Each timestamp opens the exact contact, including simultaneous contacts at different sites. Each bot perspective contributes one game result per group regardless of how many times the situation occurred. Groups overlap. Do not add their win and loss totals or interpret a game result as the outcome of an individual fight.
+
+Use **Army value before worker losses** to distinguish a sudden loss from a longer decline. It takes the first defense per site type and perspective where at least five of our workers died within the encounter, including its first game loop. A single blast can qualify. The encounter lasts up to 30 seconds. The army comparison uses the latest sample available at each interval boundary. A negative value means our total army was worth less. Open the earlier intervals to check spending and trades. Army value cannot establish what was visible or which force was stronger at the base.
+
+Each row shows separate kill credit for the first loop and for later deaths. The linked unit labels the initial contact using only evidence through that loop. The site total compares only later killers to that label. A sieged tank matches a Siege Tank contact. The tracker records finishing blows and can miss the killer. Unknown killers count toward losses and never match the contact. Other units of the same type can receive credit.
+
+Production review checks each side's worker deaths against the tracker by game loop, victim side, killer type and count. First-loop deaths appear in `context.initialWorkerKillers`. Each later death appears in `outcome.workerHits` with a positive offset from the contact loop. Missing, duplicated or mistimed deaths fail the review and trigger a retry on the next poll.
+
+The two-minute breakdown estimates army investment from each side's change in SC2 current army score plus army losses. The comparison also includes the change in army production in progress. This counts new commitments and avoids counting the completion of earlier orders twice. Economy and technology use the same calculation with their respective scores. Cancellations and morphs can produce negative changes. Active forces are a separate SC2 score.
+
+Each 30-second interval shows the same production comparison. Boundary scores use the latest available sample at or before each cutoff. The opening comparison starts from game loop one when both players have initial scores there. Income and bank averages use tracker samples after the start through the end of the interval. Supply counts exclude the 200 cap. Empty army production and capped supply are observations, and neither proves that a production order was possible. Missing boundary scores or no new sample on either side leave the comparison unavailable.
+
+Use **Sustained low income per worker** to find stretches of at least 30 seconds where every tracker sample shows at least 24 workers collecting under 32 combined minerals and gas per worker per minute. Runs cross interval boundaries and stop at a missing sample. The thresholds are for replay triage only. Check worker orders, depleted mineral lines, transfers, threats and open jobs in native playback before attributing the drop to idle workers. Worker and base losses cover the displayed time range.
+
+Use the shared Move filter to find a single Move that selected at least five workers killed within ten seconds while a completed town hall was alive. A lifted building counts. Each burst counts once even if the group received repeated orders. The game view lists complete same-loop selections before each worker death, including bursts after the last base fell. Missing selection evidence cannot rule out an order. The replay alone cannot establish that an order executed or what the bot saw.
+
+Three other filters use the same full selections across the whole replay, including games without a worker loss burst.
+
+- Obstacle orders count Attack commands selecting our Banelings and targeting a neutral obstacle at that loop. Repeated commands can select the same units.
+- Bunker losses count distinct SCVs killed by the enemy within 45 seconds after their last Bunker order. At least two must target the same point with no friendly Bunker start within one coordinate on each axis between each request and death. This catches repeated attempts at home as well as forward sites.
+- Air vs ground orders count direct attacks that include Corruptors, Phoenixes or fighter-mode Vikings against known enemy ground forms. Colossi are valid anti-air targets and are excluded. Check for temporary lifts and inspect selection tags before attributing a loss to the order.
+
+The dashboard warns when the displayed review is over 15 minutes old. If the feed drops a previously finished perspective or reports it as unfinished in the same review window, its earlier result stays visible. Publication reports the discrepancy as a coverage gap and returns a failure status. Check the next refresh for recovery.
+
+The shared destination change filter finds bursts where two or more later casualties share both an earlier point Move and a subsequent point Move toward a different target. The review matches full worker tags individually, including after a group splits. It compares successive recorded point Moves at the displayed precision. Intervening commands, pathing and changed hazards can make a new destination appropriate.

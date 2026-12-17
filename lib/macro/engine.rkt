@@ -101,6 +101,7 @@
     ;; Keep the solver centered on the attacked mineral line. Auto placement
     ;; can re-center a natural's hint on the main or choose a different base.
     (cond [(eq? (ledger-request-reason req) 'first-raid-detector) 'mineral-line]
+          [(eq? (ledger-request-reason req) 'home-static-anchor) 'in-main-safe]
           [(eq? (ledger-request-reason req) 'reaper-rush-main-battery) 'main]
           [(eq? (ledger-request-reason req) 'early-pool-wall-gateway) 'natural-wall]
           [dirs (bo-step-directives-placement dirs)]
@@ -1153,11 +1154,10 @@
     (run-counter-comp-solver! st ledger input bo-front we-plan
                               #:suppressed-units suppressed-t1
                               #:comp-memo-box comp-memo-box
-                              #:worker-train-thunk
+                              #:worker-training-allowed?
                               (lambda ()
-                                (unless (and reserve-air-hunter-eng?
-                                             (>= (ledger-used-sup-now) (- SC2-MAX-SUPPLY 8))) ; physics: 192/200 ground cap
-                                  (run-worker-training! ledger input we-plan)))
+                                (not (and reserve-air-hunter-eng?
+                                          (>= (ledger-used-sup-now) (- SC2-MAX-SUPPLY 8))))) ; physics: 192/200 ground cap
                               #:safe-infra-proc
                               (lambda (cm)
                                 (set! infra-ran? #t)

@@ -71,11 +71,18 @@
           [injured?
            (check-equal? (length moves) 1)
            (check-equal? (fairplay-unit-cmd-unit-tags (car moves)) '(107))
+           ;; One retry interval of travel plus minimap snapping should
+           ;; keep the defender close enough to rejoin the mineral line.
+           (check-true (< (abs (- (fairplay-unit-cmd-target-x (car moves)) (x -3.5))) 7.0)
+                       "Stay within reach of the mineral line")
            (check-true (negative? (* side (- (fairplay-unit-cmd-target-x (car moves)) (x -3.5)))))]
           [else (check-equal? moves '())]))
       (when injured?
         (for ([cmd (in-list cmds)] #:when (memv 107 (fairplay-unit-cmd-unit-tags cmd)))
           (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23)
+          (when (>= f 1852)
+            (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 16
+                              "Do not renew the escape after breaking contact"))
           (when (= (fairplay-unit-cmd-ability-id cmd) 3666) (set! returned? #t))))))
   (for ([f (in-range 1752 1892 4)]) (frame! f))
   (when injured?

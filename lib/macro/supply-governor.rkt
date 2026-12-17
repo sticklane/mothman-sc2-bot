@@ -13,6 +13,7 @@
          "../sc2-game-constants.rkt"
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
+                  frame-perception-ally-ths
                   frame-perception-ally-all-grid
                   frame-perception-enemy-all-grid
                   spatial-grid-entries
@@ -21,6 +22,7 @@
                   fp-entry-x
                   fp-entry-y
                   fp-entry-bldg?
+                  fp-entry-ready-ally?
                   fp-entry-combat?
                   fp-entry-unit
                   fp-grid-ormap-within)
@@ -354,6 +356,45 @@
                              #:include-bldgs? #t))
                        (cons ux uy))))))))
 
+;; A supply Pylon can power the next mineral line while its Nexus warps in.
+;; Use the actual foundation, since the order of expansions varies by spawn.
+(define (outer-supply-xy input free)
+  (define fp (macro-step-input-perception input))
+  (define anchors (macro-step-input-anchors-xy input))
+  (define (anchor key) (and (hash? anchors) (hash-ref anchors key #f)))
+  (define main (anchor 'main))
+  (define natural (anchor 'natural))
+  (define safe? (anchor 'outer-supply-safe?))
+  (define (point? pt) (and (pair? pt) (real? (car pt)) (real? (cdr pt))))
+  (define (near? x y pt radius)
+    (<= (+ (sqr (- x (car pt))) (sqr (- y (cdr pt)))) (sqr radius)))
+  (and (frame-perception? fp) (procedure? safe?) (point? main) (point? natural)
+       (let ([grid (frame-perception-ally-all-grid fp)]
+             [walking (hash-ref (or (anchor 'walking-sites) (hasheq)) 'pylon '())])
+         (define (covered? pt)
+           (fp-grid-ormap-within
+            grid (car pt) (cdr pt) 16.0 ; physics: Main and Natural placement zones
+            (lambda (e _d2) (and (eq? (fp-entry-sym e) 'pylon) (fp-entry-ready-ally? e)))))
+         (define radius 10.0) ; physics: same power anchor radius as outer static defense
+         (and (covered? main) (covered? natural)
+              (for/or ([th (in-list (frame-perception-ally-ths fp))]
+                       #:unless (hash-ref th 'in-transit? #f))
+                (define x (hash-ref th 'x #f))
+                (define y (hash-ref th 'y #f))
+                (define pt (cons x y))
+                (and (point? pt)
+                     (not (near? x y main 20.0)) ; physics: non-Main defense hint
+                     (not (near? x y natural 16.0)) ; physics: separate mineral line
+                     (not (fp-grid-ormap-within grid x y radius
+                                                (lambda (e _d2) (eq? (fp-entry-sym e) 'pylon))))
+                     (not (for/or ([site (in-list walking)]) (near? x y site radius)))
+                     ;; Leave a provider of headroom for a longer Probe walk.
+                     (or (>= free SC2-SUPPLY-PER-PROVIDER)
+                         (fp-grid-ormap-within grid x y radius
+                                               (lambda (e _d2) (eq? (fp-entry-sym e) 'probe))))
+                     (safe? pt)
+                     pt))))))
+
 (define (natural-covers-pool-defense? input early-pool?)
   ;; Hatch-first ZvZ against a scouted early Pool. The incoming six supply
   ;; can cover two Queens and another pair of Larvae after the first wave.
@@ -529,6 +570,10 @@
         (define dur (tech-node-slot-duration-sec node))
         (define m-cost (sc2-tech-node-min-cost node))
         (define g-cost (sc2-tech-node-gas-cost node))
+        (define first-hint
+          (or repower-xy
+              (and (eq? race 'Protoss) (eq? tier 'T1-core) (>= r-bases-conc 2)
+                   (outer-supply-xy input s-eff-free))))
 
         (let loop ([rem n-to-schedule] [scheduled 0])
           (if (<= rem 0)
@@ -544,7 +589,7 @@
                                           slot
                                           dur
                                           1
-                                          (if repower-first? repower-xy #f)
+                                          (and (zero? scheduled) first-hint)
                                           (cond
                                             [repower-first? 'repower-unpowered-bldg]
                                             [hard-blocked?  'supply-unblock]

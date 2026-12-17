@@ -50,6 +50,7 @@
  make-local-4conn-bfs
  bfs-distance-at
  compute-bfs-distance-grid
+ balanced-ground-point
  compute-flow-field-step
  compute-concave-arc
  compute-concave-surround-arc
@@ -618,6 +619,43 @@
     [([w : Integer] [h : Integer] [pref : Any] [start-x : Real] [start-y : Real]
       [blocked-rects : (Listof Any)])
      (compute-bfs-distance-grid-core w h pref start-x start-y blocked-rects)]))
+
+;; The straight midpoint between two bases often lies on a cliff. Minimize
+;; the longer ground trip and break ties by total walking distance. The
+;; local search is bounded by the caller's maximum one-way distance.
+(: balanced-ground-point (-> Any Real Real Real Real Positive-Integer
+                             (U False (Pairof Float Float))))
+(define (balanced-ground-point pref ax ay bx by radius)
+  (define x0 (- (exact-floor (/ (+ ax bx) 2)) radius))
+  (define y0 (- (exact-floor (/ (+ ay by) 2)) radius))
+  (define size (add1 (* 2 radius)))
+  (define (walk? [x : Integer] [y : Integer])
+    (and (>= (+ x0 x) 0) (>= (+ y0 y) 0)
+         (grid-cell-positive? (grid-call-2-fast pref (+ x0 x) (+ y0 y)))))
+  (define (field [x : Real] [y : Real])
+    (bfs-distance-grid-dists
+     (compute-bfs-distance-grid-core size size walk? (- x x0) (- y y0) '())))
+  (and (valid-grid-ref2 pref)
+       (<= (abs (- ax bx)) (* 2 radius))
+       (<= (abs (- ay by)) (* 2 radius))
+       (let ([a (field ax ay)] [b (field bx by)])
+         (define best : (U False (Pairof Float Float)) #f)
+         (define longest : Integer (* 10 radius)) ; physics: grid costs in tenths of a tile
+         (define total : Integer PATHING-INF-DIST)
+         (for* ([y (in-range 1 (sub1 size))] [x (in-range 1 (sub1 size))])
+           (define i (+ x (* size y)))
+           (define da (vector-ref a i))
+           (define db (vector-ref b i))
+           (define far (max da db))
+           (when (and (or (< far longest) (and (= far longest) (< (+ da db) total)))
+                      ;; Leave room for ground units to gather off the cliff edge.
+                      (for/and : Boolean ([dx (in-range -1 2)])
+                        (and (walk? (+ x dx) (sub1 y)) (walk? (+ x dx) y)
+                             (walk? (+ x dx) (add1 y)))))
+             (set! best (cons (+ 0.5 x0 x) (+ 0.5 y0 y)))
+             (set! longest far)
+             (set! total (+ da db))))
+         best)))
 
 (: compute-flow-field-step-xy (-> bfs-distance-grid Real Real Real point2d))
 (define (compute-flow-field-step-xy grid x y step-dist)
