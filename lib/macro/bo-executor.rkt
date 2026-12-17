@@ -42,6 +42,7 @@
          opening-supply-walk-placement
          opening-supply-walk-due?
          opening-hatchery-walk-due?
+         opening-gateway-walk-target
          reaper-expand-window?
          zerg-reaper-defense-count
          run-bo-executor!)
@@ -1197,6 +1198,64 @@
        (not (eq? (macro-step-output-posture output) 'defend-worker-rush))
        (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'pylon)
        (car rs)))
+
+;; A Probe at the mineral line can spend the last part of the first
+;; Pylon warp-in walking. The Gateway still needs a funded build order.
+(define (opening-gateway-walk-target input output)
+  (define fp (macro-step-input-perception input))
+  (define totals (macro-step-input-total-bldg-counts input))
+  (define front (macro-step-output-bo-front output))
+  (define miners (macro-step-input-mineral-harvesters input))
+  (define anchors (macro-step-input-anchors-xy input))
+  (and (eq? (macro-step-input-race input) 'Protoss)
+       (= (hash-ref totals 'pylon 0) 1)
+       (zero? (hash-ref (macro-step-input-ready-bldg-counts input) 'pylon 0))
+       (zero? (hash-ref totals 'gateway 0))
+       (zero? (hash-ref totals 'forge 0))
+       (frame-perception? fp) (hash? anchors)
+       (> miners 1) ; physics: leave a mineral income after dispatch
+       (bo-front-result? front) (not (bo-front-result-handoff-active? front))
+       (not (memq (macro-step-output-posture output) '(defend-worker-rush defend-rush)))
+       (not (for/or ([o (in-list (macro-step-output-orders output))])
+              (memq (macro-order-kind o) '(build expand))))
+       (let* ([pb (bo-front-result-active-playbook front)]
+              [st (and (bo-playbook? pb)
+                       (findf (lambda (s) (and (eq? (bo-step-kind s) 'build)
+                                               (not (eq? (bo-step-target-sym s) 'pylon))))
+                              (bo-playbook-steps pb)))]
+              [home (hash-ref anchors 'main #f)]
+              [nat (hash-ref anchors 'natural #f)])
+         (and st (eq? (bo-step-target-sym st) 'gateway)
+              (eq? (bo-step-directives-placement
+                    (opening-directives 'Protoss (macro-step-input-enemy-race input) pb st))
+                   'natural-wall)
+              (pair? home) (pair? nat)
+              (let ([p (fp-grid-nearest (frame-perception-ally-all-grid fp)
+                                        (exact->inexact (car nat)) (exact->inexact (cdr nat))
+                                        14.0 ; pro-data: first natural wall cluster in PvZ
+                                        #:pred (lambda (e) (eq? (fp-entry-sym e) 'pylon)))])
+                (and p (gateway-walk-point input fp p home miners)))))))
+
+(define (gateway-walk-point input fp p home miners)
+  (define x (fp-entry-x p))
+  (define y (fp-entry-y p))
+  (define dx (- (car home) x))
+  (define dy (- (cdr home) y))
+  (define distance (sqrt (+ (* dx dx) (* dy dy))))
+  (define progress (hash-ref (fp-entry-unit p) 'build-progress 0.0))
+  (define stand-off 2.0) ; physics: clear the Pylon footprint and Probe radius
+  (define trip (/ (- distance stand-off) 3.94)) ; physics: Probe speed in tiles per second
+  (define-values (income _) (compute-live-income-rates (sub1 miners) 0))
+  (and (> distance 18.0) ; physics: same distant wall as the opening supply walk
+       (real? progress) (< 0.0 progress 1.0)
+       (<= (* (- 1.0 progress)
+              (/ (sc2-tech-node-build-frames (lookup-sc2-tech-node 'pylon)) SC2-FASTER-FPS))
+           trip)
+       (>= (+ (macro-step-input-minerals input) (* trip income))
+           (sc2-tech-node-min-cost (lookup-sc2-tech-node 'gateway)))
+       (not (fp-enemy-hostile-near? fp x y))
+       (not (fp-enemy-hostile-near? fp (exact->inexact (car home)) (exact->inexact (cdr home))))
+       (cons (+ x (* stand-off (/ dx distance))) (+ y (* stand-off (/ dy distance))))))
 
 (define (opening-hatchery-walk-due? input output distance)
   ;; Only stage a Drone for a Hatch-first natural the build order is

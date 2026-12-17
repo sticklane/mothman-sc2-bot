@@ -73,7 +73,7 @@
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
          (only-in "macro/bo-executor.rkt" opening-supply-walk-placement opening-supply-walk-due?
-                  opening-hatchery-walk-due?)
+                  opening-hatchery-walk-due? opening-gateway-walk-target)
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/morph-parents.rkt"
@@ -10039,21 +10039,27 @@
        #:recent-building-losses recent-bldg-death-sites
        #:owm-enemy-units (owm-hidden-siege-tanks b-owm)
        #:posture cur-tac-pos))
-    ;; Use the funded order's safety checks, but never stage at a fallback
-    ;; site or count an unfunded walk as construction. Recheck every step.
+    ;; Reserve just the worker for this step. The normal build order
+    ;; checks funds, placement and power again when construction is due.
+    (define (stage-opening-worker! x y group radius)
+      (define bw (pick-builder-worker x y))
+      (when (and bw (not (v2-unit-has-move-order-near? bw x y radius))
+                 (or (eq? group 'base-expand)
+                     (> (fast-dist2d (hash-ref bw 'x base-x) (hash-ref bw 'y base-y) x y) radius)))
+        (set! macro-intents
+              (cons (fp2:make-intent-cmd
+                     #:source 'macro-build #:priority 1 ; governor-param: opening builder walk
+                     #:squad-or-group-id group #:unit-tags (list (hash-ref bw 'id))
+                     #:ability-id 16 ; physics: MOVE
+                     #:target-kind 'point #:target-x x #:target-y y)
+                    macro-intents))))
     (when (opening-hatchery-walk-due? m-in m-out (fast-dist2d base-x base-y nat-x nat-y))
       (define-values (nx ny) (expansion-site 'hatchery))
       (when (and nx ny (= nx nat-x) (= ny nat-y))
-        (define bw (pick-builder-worker nat-x nat-y))
-        (when (and bw (not (v2-unit-has-move-order-near? bw nat-x nat-y 2.5))) ; physics: half a Hatchery footprint
-          (set! macro-intents
-                (cons (fp2:make-intent-cmd
-                       #:source 'macro-build #:priority 1 ; governor-param: opening builder walk
-                       #:squad-or-group-id 'base-expand
-                       #:unit-tags (list (hash-ref bw 'id))
-                       #:ability-id 16 ; physics: MOVE
-                       #:target-kind 'point #:target-x nat-x #:target-y nat-y)
-                      macro-intents)))))
+        (stage-opening-worker! nx ny 'base-expand 2.5))) ; physics: half a Hatchery footprint
+    (define wall-walk (opening-gateway-walk-target m-in m-out))
+    (when wall-walk
+      (stage-opening-worker! (car wall-walk) (cdr wall-walk) 'base-build 1.5)) ; physics: half a Gateway footprint
     (for ([ord (in-list (m2:macro-step-output-orders m-out))])
       (define kind (m2:macro-order-kind ord))
       (define sym (m2:macro-order-sym ord))
