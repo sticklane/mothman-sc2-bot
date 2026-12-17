@@ -1172,6 +1172,37 @@
               #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
               #:target-shields (hash-ref w 'shield 0)))]))
 
+     ;; In 53c79d54 the next Probe often died before a wounded worker
+     ;; could leave. Require losses on separate observations in the same
+     ;; firing area and no answer from mobile or static anti-air. The
+     ;; existing casualty history expires after two move retries.
+     (define (sustained-air-raid? e miners)
+       (define sym (canon-unit-sym e))
+       (define stats (sc2-unit-combat-stats sym))
+       (define x (hash-ref e 'x))
+       (define y (hash-ref e 'y))
+       (define reach (+ (hash-ref stats 'ground-range) (unit-collision-radius sym)
+                        (unit-collision-radius (canon-unit-sym (car miners))))) ; physics: worker contact radius
+       (define first-loss #f)
+       (and (eqv? (hash-ref e 'display-type 1) 1)
+            (not (rec-hallucination? e))
+            (or (not (eq? sym 'oracle)) (positive? (safe-fl (hash-ref e 'energy #f) 0.0)))
+            (for/or ([v (in-list recent-worker-death-sites)]
+                     #:when (<= (dist2d x y (vector-ref v 0) (vector-ref v 1)) reach))
+              (define tick (vector-ref v 2))
+              (cond [first-loss (not (= first-loss tick))]
+                    [else (set! first-loss tick) #f]))
+            (unanswered-air-attack? e miners)))
+
+     ;; A shared destination can send workers on the far side straight
+     ;; through the attacker. Each group moves away on its dominant axis.
+     (define (escape-side e w)
+       (define dx (- (hash-ref w 'x) (hash-ref e 'x)))
+       (define dy (- (hash-ref w 'y) (hash-ref e 'y)))
+       (if (> (abs dx) (abs dy))
+           (if (positive? dx) 'east 'west)
+           (if (positive? dy) 'north 'south)))
+
      ;; A single-target aircraft cannot apply its entire volley to
      ;; every miner in reach. Preserve injured miners and prefer a live
      ;; target. Without a target, cover the closest possible victims,
@@ -2187,15 +2218,22 @@
                                  (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
                                      (and (recently-hit? w) (wounded? w))))))
                       local-ws))
-            (define wounded-ws
-              (if lone-air (focus-air-rotation tid last-line-loss lone-air at-risk) at-risk))
-            (define wounded-set (for/seteqv ([w (in-list wounded-ws)]) (hash-ref w 'id 0)))
+            (define spread? (and lone-air (pair? at-risk) (sustained-air-raid? lone-air at-risk)))
+            (define rotating
+              (if (and lone-air (not spread?))
+                  (focus-air-rotation tid last-line-loss lone-air at-risk)
+                  at-risk))
+            (define wounded-set (for/seteqv ([w (in-list rotating)]) (hash-ref w 'id 0)))
             (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
               (define wv (hash-ref raid-evac-worker-ht wid #f))
               (when (and (vector? wv) (= (vector-ref wv 0) tid) (not (set-member? wounded-set wid)))
                 (hash-remove! raid-evac-worker-ht wid)
                 (when (hash-has-key? workers-by-id wid) (hash-set! rel-def-ht wid frame))))
-            (when (pair? wounded-ws)
+            (define groups
+              (cond [(null? rotating) '()]
+                    [spread? (group-by (lambda (w) (escape-side lone-air w)) rotating)]
+                    [else (list rotating)]))
+            (for ([wounded-ws (in-list groups)])
               (define nr (exact->inexact (length raiders-now)))
               (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
@@ -2244,7 +2282,12 @@
                 (set! out-intents
                       (cons (make-mld-intent
                              #:source 'macro-scout #:priority 0
-                             #:squad-or-group-id (string->symbol (format "raid-evac-~a" tid))
+                             ;; The selection batcher averages all point moves in a squad.
+                             #:squad-or-group-id
+                             (string->symbol
+                              (if spread?
+                                  (format "raid-evac-~a-~a" tid (escape-side lone-air (car wounded-ws)))
+                                  (format "raid-evac-~a" tid)))
                              #:unit-tags wtags #:ability-id 16 #:target-kind 'point
                              #:target-x dx-tgt #:target-y dy-tgt)
                             out-intents))))]

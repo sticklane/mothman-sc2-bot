@@ -420,6 +420,74 @@
        (check-true (> (length (escape 9820 2.0 #:count 2)) 2))
        (check-equal? (escape 9900 2.0) '())
        (check-false (hash-has-key? state 'air-rotation))))
+   (test-case "Successive losses under an unanswered aircraft clear only its firing area"
+     (define (respond #:cover [cover '()] #:guards [guards '()] #:age [age 28]
+                      #:x [x 4.0] #:energy [energy 50] #:illusion? [illusion? #f]
+                      #:older-x [old-x 35.0] #:enemy [enemy 'oracle] #:worker [worker 'probe])
+       (define state (make-hasheq))
+       (hash-set! state 'v2-recent-worker-death-sites
+                  (list (vector 35.0 40.0 9800) (vector old-x 40.0 (- 9800 age))))
+       (breach #:scratch state #:frame 9800 #:worker worker #:defenses cover #:army guards
+               #:enemy enemy #:count 1 #:energy energy #:illusion? illusion?
+               #:distance x #:hit? #f #:damage 0 #:target 100))
+     (check-true (> (length (moved (respond))) 2))
+     (check-false (memv 111 (moved (respond))))
+     (check-true (> (length (moved (respond #:worker 'drone))) 2))
+     (check-true (> (length (moved (respond #:worker 'scv #:enemy 'banshee))) 2))
+     (define tower (hash 'id 501 'type 'photon-cannon 'x 37.0 'y 40.0 'build-progress 1.0))
+     (define guard (hash 'id 502 'type 'stalker 'x 40.0 'y 40.0 'hp 80))
+     (check-equal? (moved (respond #:cover (list tower))) '())
+     (check-true (> (length (moved (respond #:cover (list (hash-set tower 'powered? #f))))) 2))
+     (for ([r (list (respond #:age 0) (respond #:age 88) (respond #:older-x 62.0)
+                    (respond #:guards (list guard)))])
+       (check-equal? (moved r) '(100)))
+     (for ([r (list (respond #:energy 0.0) (respond #:illusion? #t) (respond #:x 6.0))])
+       (check-equal? (moved r) '())))
+   (test-case "Workers on opposite sides of the aircraft move apart"
+     (define state (make-hasheq))
+     (hash-set! state 'v2-recent-worker-death-sites
+                (list (vector 35.0 40.0 9800) (vector 35.0 40.0 9772)))
+     (define r (breach #:scratch state #:frame 9800 #:worker 'probe #:enemy 'oracle
+                       #:count 1 #:offset-y 2.2 #:distance 0.0 #:damage 0 #:hit? #f))
+     (check-equal? (moved r) '(100 101 102 103 104 105 106 107 108 109 110 111))
+     (for* ([i (in-list (mineral-line-defense-result-intents r))]
+            [tag (in-list (mld-intent-spec-unit-tags i))])
+       (define dy (- (mld-intent-spec-target-y i) 42.2))
+       (check-true (> (* dy (- (* 0.4 (- tag 100)) 2.2)) 0))))
+   (test-case "The wire keeps opposite escape orders separate after the second kill"
+     (define rt (make-live-bot-runtime #:race 'Protoss))
+     (define sent (mutable-seteqv))
+     (for ([f (in-range 9752 9856 4)])
+       (define n (cond [(< f 9772) 14] [(< f 9800) 13] [else 12]))
+       (define obs
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+               'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+               'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used n 'supply-cap 23
+               'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
+               'mineral-patches (for/list ([i (in-range 8)])
+                                  (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 38.5 i)
+                                        'minerals 1500 'mineral-contents 1500))
+               'ally-units (for/list ([i (in-range n)])
+                             (hash 'id (+ 100 i) 'type 'probe 'x 35.0
+                                   'y (if (>= i 12) 42.2 (+ 40.0 (* 0.4 i)))
+                                   'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))
+               'dead-unit-tags (case f [(9772) '(113)] [(9800) '(112)] [else '()])
+               'enemy-units (if (<= 9768 f 9820)
+                                (list (hash 'id 300 'type 'oracle 'flying? #t 'x 35.0 'y 42.2
+                                            'hp 100 'max-hp 100 'energy 50))
+                                '())))
+       (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+       (when (>= f 9800)
+         (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+                #:when (= 16 (fairplay-unit-cmd-ability-id cmd))
+                [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+                #:when (<= 100 tag 111))
+           (check-true (<= f 9820))
+           (define y (+ 40.0 (* 0.4 (- tag 100))))
+           (check-true (> (* (- (fairplay-unit-cmd-target-y cmd) y) (- y 42.2)) 0))
+           (set-add! sent tag))))
+     (check-equal? (set-count sent) 12)
+     (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht))))
    (test-case "The wire moves exposed miners after a death and releases them once safe"
      (for* ([attack '(marine oracle covered-oracle)]
             [(race worker hall hp shield)
