@@ -14,6 +14,8 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/order-ledger.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/squad-abilities.rkt")
 
 (define (mk-wm-unit id sym x y
@@ -193,6 +195,50 @@
                   "Detected reloading mine at full HP (not taking damage) must NOT qualify")
      (check-true (widow-mine-emergency-survival-unburrow? wm-reload-det-dmg #f 60.0 60.0)
                  "Detected + damaged reloading mine MUST qualify for emergency escape"))
+
+   (test-case "A newly burrowed Lurker covers retreat as the camera follows its escorts"
+     ;; 5207997: the camera shifted 11 tiles from the Lurker while
+     ;; Marines were firing. The escorts were still on screen.
+     (define escorts (for/list ([t '(2 3 4 5)]) (mk-wm-unit t 'roach (+ 77 t) 76)))
+     (define (retreat distance #:upgrades [upgrades '()] #:cam [cam 81.7]
+                      #:hp [hp 200] #:effects [effects '()] #:age [age 88])
+       (define reg (make-squad-registry))
+       (define st (make-squad-ability-state))
+       (define ledger (make-order-ledger))
+       (define tags '(1 2 3 4 5))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (define (step f mode cy buried? d)
+         (define lurker (mk-wm-unit 1 (if buried? 'lurker-burrowed 'lurker) 79.32 70.68
+                                    #:hp hp #:max-hp 200 #:burrowed? buried?))
+         (define foes (if d (list (mk-wm-unit 6 'marine 79.32 (- 70.68 d))) '()))
+         (define fp (build-frame-perception f (cons lurker escorts) '() foes '() #:race 'Zerg))
+         (set-squad-record-state! sq mode)
+         (define view (squad-view 'main-army mode tags #f 79.32 75.0 11.0 #f))
+         (define budget
+           (make-default-fairplay-tactical-budget
+            #:frame f #:cam-x 79.3 #:cam-y cy #:viewport-w 24.0 #:viewport-h 16.0
+            #:camera-fixated? #t #:focused-squad-id 'main-army
+            #:assigned-control-groups (hasheq 'main-army 1)
+            #:max-onscreen-batches 4 #:max-offscreen-batches 4))
+         (for/list ([b (in-list (step-squad-micro! reg st fp (list view) budget ledger
+                                                   #:ally-upgrades upgrades
+                                                   #:effects (if buried? effects '())))]
+                    #:when (memv 1 (tactical-command-batch-unit-tags b)))
+           (tactical-command-batch-ability-sym b)))
+       (check-not-false (memq 'lurker-burrow (step 15077 'commit 115.0 #f 6.0)))
+       (and (memq 'lurker-unburrow (step (+ 15077 age) 'retreat cam #t distance)) #t))
+     (for ([cam '(70.68 81.7)])
+       (check-false (retreat 6.0 #:cam cam))
+       (check-false (retreat 9.0 #:cam cam #:upgrades '(seismic-spines)))
+       (check-true (retreat #f #:cam cam)))
+     (check-true (retreat 9.0))
+     (check-true (retreat 6.0 #:age UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+     (check-true (retreat 6.0 #:hp 30))
+     (define zone (hasheq 'type 'liberator-defender-zone 'x 79.32 'y 70.68))
+     (check-false (retreat 6.0 #:effects (list (hash-set zone 'alliance 1))))
+     (check-true (retreat 6.0 #:effects (list (hash-set zone 'alliance 4))))
+     (check-true (retreat 6.0 #:effects (list (hasheq 'type 'corrosive-bile 'x 79.32 'y 70.68)))))
 
    (test-case "Non-retreating (and retreating) Widow Mine at 120f/350f dwell is blocked off-screen across ALL tactical states, unburrows at >=358f"
      (define vg-mars
