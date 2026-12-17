@@ -669,13 +669,58 @@
          f))
      (check-true (pair? attacks))
      (check-true (andmap (lambda (f) (>= f 13080)) attacks)))
+   (test-case "A forward defender cannot commit the mineral line into reinforcing fire"
+     (define rt (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #f))
+     (define (roach id x)
+       (hash 'id id 'type 'roach 'x x 'y 40.0 'hp 145 'max-hp 145))
+     (define committed (mutable-seteqv))
+     (define recalled (mutable-seteqv))
+     (for ([f (in-range 6500 6692 4)])
+       (define reinforced? (>= f 6564))
+       (define miners
+         (for/list ([i (in-range 18)])
+           (define id (+ 100 i))
+           (define in-contact? (and (= i 0) (>= f 6600)))
+           (hash 'id id 'type 'drone 'x (if in-contact? 46.0 35.0)
+                 'y (if in-contact? 40.0 (+ 37.0 (* i 0.35)))
+                 'hp 40 'max-hp 40
+                 'order-ability-id (if (and (set-member? committed id)
+                                             (not (set-member? recalled id))) 23 1183))))
+       (define obs
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg
+               'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+               'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
+               'supply-used 18 'supply-cap 30 'ally-units miners
+               'ally-buildings (list (hash 'id 200 'type 'hatchery 'x 40.0 'y 40.0
+                                           'build-progress 1.0))
+               'mineral-patches (for/list ([i (in-range 8)])
+                                  (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
+                                        'minerals 1500 'mineral-contents 1500))
+               'enemy-units (cons (roach 300 47.0)
+                                  (if reinforced?
+                                      (cons (hash 'id 304 'type 'zergling 'x 47.0 'y 40.5 'hp 35)
+                                            (list (roach 301 54.0) (roach 302 55.0) (roach 303 56.5)))
+                                      '()))))
+       (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+       (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+              [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
+              #:when (<= 101 id 117))
+         (case (fairplay-unit-cmd-ability-id cmd)
+           [(23)
+            (check-false reinforced? (format "Miner ~a committed at ~a" id f))
+            (set-add! committed id)]
+           [(1183 3666)
+            (when (and reinforced? (set-member? committed id))
+              (set-add! recalled id))])))
+     (check-false (set-empty? committed))
+     (check-false (set-empty? recalled)))
    (test-case "Do not chase a faster ranged group or one with a lethal approach"
      (define workers (list (hash 'id 100 'type 'scv 'x 35.0 'y 40.0 'hp 45)))
-     (define fp (build-frame-perception 3500 workers '() '() '() #:race 'Terran))
      (define reaper (hash 'id 300 'type 'reaper 'x 40.0 'y 40.0 'hp 60))
      (define marine (hash-set* reaper 'id 301 'type 'marine))
      (define (skip? units [bases '(main)] [emergency? #f])
-       (outpaced-by-raiders? fp units bases emergency?))
+       (define fp (build-frame-perception 3500 workers '() units '() #:race 'Terran))
+       ((make-worker-charge-check fp units bases emergency?) (car workers)))
      (define (wave sym n x)
        (for/list ([i (in-range n)])
          (hash-set* marine 'id (+ 400 i) 'type sym 'x x 'y (+ 38.5 (* 0.5 i)))))
@@ -685,11 +730,25 @@
          (check-true (skip? force))
          (check-false (skip? force '(main) #t))
          (check-false (skip? force '(main natural)))
-         (check-false (skip? (cons (hash-set marine 'type 'zergling) force)))
+         (define front (hash-set* marine 'type 'zergling 'x x))
+         (check-true (skip? (cons front force)))
+         (check-false (skip? (cons (hash-set front 'x 35.8) force)))
          (check-false (skip? (map (lambda (u) (hash-set u 'hallucination? #t)) force))))
        (check-false (skip? (wave unit 10 35.8))))
+     ;; Both trailing Roaches can fire during the first worker attack cycle.
+     (define lead (hash-set marine 'type 'roach))
+     (define support (wave 'roach 2 49.5))
+     (check-false (skip? (list lead (car support))))
+     (check-true (skip? (cons lead support)))
+     (check-false (skip? (cons lead (wave 'roach 2 55.0))))
      (check-false (skip? (wave 'marine 2 40.0)))
      (check-false (skip? (append (wave 'marine 2 40.0) (wave 'marine 8 52.0))))
+     (define contact (hash-set* (car workers) 'id 101 'x 39.0))
+     (define adjacent (hash-set* (car workers) 'id 102 'x 37.8))
+     (define group (list contact adjacent (car workers)))
+     (define nearby (build-frame-perception 3500 group '() (list reaper) '() #:race 'Terran))
+     (check-equal? (map (make-worker-charge-check nearby (list reaper) '(main) #f) group)
+                   '(#f #f #t))
      (check-true (skip? (list reaper)))
      (check-false (skip? (list (hash-set reaper 'x 35.8))))
      (check-false (skip? (list reaper marine)))

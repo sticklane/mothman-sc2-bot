@@ -26,12 +26,12 @@
 (define mining-pocket-radius 8.5) ; physics: hall footprint plus resource line
 
 (define (clear-of-mines? fp rushers patches threatens? #:engaged? [engaged? #f]
-                         #:minimum [minimum 3])
+                         #:minimum [minimum 3] #:weapon-range [weapon-range 0.0])
   ;; Keep a committed group together until the retreat clears the
   ;; defense perimeter. Use the same entry and release distances as
   ;; the pre-Pool surround to avoid recalling on every short step.
   (define hall-radius (if engaged? 11.0 mining-pocket-radius)) ; physics: extend to engaged melee
-  (define contact-radius (if engaged? 4.5 3.0)) ; physics: building footprint and melee contact
+  (define contact-radius (+ weapon-range (if engaged? 4.5 3.0))) ; physics: building footprint and reach
   (define halls (frame-perception-ally-ths fp))
   (define (near? point bx by radius)
     (define x (hash-ref point 'x #f))
@@ -240,21 +240,37 @@
     [(positive? larva) (decision #t 'larva-available)]
     [else (decision #f 'no-larva)]))
 
-;; A pack circling a lone base can draw nearly all workers away
-;; from their patches. Keep supporting allies already in melee.
-(define (lings-clear? fp enemies patches engaged?)
+;; A pack circling the last base can draw miners out of the pocket.
+;; Keep the pull active while a shooter can still hit a patch, building
+;; or friendly unit. Trailing shooters still count in the charge check.
+(define (raiders-clear? fp enemies patches engaged?)
+  (define (reach sym)
+    (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+    (cond
+      [(eq? sym 'zergling) 0.0]
+      [(and stats (positive? (hash-ref stats 'speed))
+            (positive? (hash-ref stats 'ground-dps))
+            (> (hash-ref stats 'ground-range) 1.0)) ; physics: ranged fire
+       (hash-ref stats 'ground-range)]
+      [else #f]))
+  (define (range-of e) (reach (hash-ref e 'type (hash-ref e 'unit-type #f))))
   (and (pair? patches) (pair? enemies)
        (for/and ([e (in-list enemies)])
-         (and (eq? (hash-ref e 'type (hash-ref e 'unit-type #f)) 'zergling)
-              (eqv? (hash-ref e 'display-type 1) 1)))
+         (and (range-of e) (eqv? (hash-ref e 'display-type 1) 1)))
        (clear-of-mines? fp enemies patches
-                        (lambda (e) (eq? (fp-entry-sym e) 'zergling))
-                        #:engaged? engaged? #:minimum 1) ; physics: a thinning pack can leave a single Ling
+                        (lambda (e) (reach (fp-entry-sym e)))
+                        #:weapon-range (apply max (map range-of enemies))
+                        #:engaged? engaged? #:minimum 1) ; physics: the final raider can leave alone
        (for/and ([e (in-list enemies)])
          (not (fp-grid-ormap-within
                (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
-               1.5 ; physics: worker melee reach between observations
-               (lambda (u _d2) (or (fp-entry-true-worker? u) (fp-entry-combat? u)))
+               (+ (range-of e) 1.5) ; physics: collision radii and movement between observations
+               (lambda (u _d2)
+                 ;; A miner chasing a withdrawing pack cannot keep the
+                 ;; entire line engaged once the pocket is clear.
+                 (if (fp-entry-true-worker? u)
+                     (not (eqv? (hash-ref (fp-entry-unit u) 'order-ability-id #f) 23)) ; physics: Attack
+                     (fp-entry-combat? u)))
                #:include-bldgs? #f)))))
 
 ;; Keep the established breach and proxy checks first. While a second base
@@ -279,7 +295,7 @@
   (define halls (frame-perception-ally-ths fp))
   (cond
     [(pair? bs) (append us bs)]
-    [(lings-clear? fp us patches engaged?) '()]
+    [(raiders-clear? fp us patches engaged?) '()]
     [(or (pair? us) (not (multiple? halls))
          (null? (frame-perception-ally-completed-ths fp))) us]
     [else

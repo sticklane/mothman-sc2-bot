@@ -48,7 +48,7 @@
          in-cannon-zone?
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
-         outpaced-by-raiders?
+         make-worker-charge-check
          harass-defender-count builder-contact?
          rotating-defender?
          worker-defense-targets
@@ -427,78 +427,93 @@
                               (hash-ref weapon 'ground-range))))))
         #:include-bldgs? #f)))
 
-;; Model the first miner's approach to the nearest attacker. Count only the
-;; part of that segment inside each attacker's range. This estimates exposure
-;; at base DPS, without assuming a free volley, upgrades or splash damage.
-(define (exposed-worker-charge? fp enemies)
-  (define n (length enemies))
-  (define-values (sx sy)
-    (for/fold ([x 0.0] [y 0.0]) ([e (in-list enemies)])
-      (values (+ x (hash-ref e 'x)) (+ y (hash-ref e 'y)))))
-  (define lead
-    (fp-grid-nearest (frame-perception-ally-ground-grid fp) (/ sx n) (/ sy n)
-                     32.0 ; physics: both groups within 16 tiles of the last base
-                     #:include-bldgs? #f #:pred fp-entry-true-worker?))
-  (and lead
-       (let* ([x (fp-entry-x lead)] [y (fp-entry-y lead)]
-              [worker (sc2-unit-combat-stats (fp-entry-sym lead))]
-              [wr (unit-collision-radius (fp-entry-sym lead))]
-              [target (argmin (lambda (e) (dist2d x y (hash-ref e 'x) (hash-ref e 'y))) enemies)]
-              [dx (- (hash-ref target 'x) x)] [dy (- (hash-ref target 'y) y)]
-              [d (sqrt (+ (sqr dx) (sqr dy)))]
-              [walk (- d wr (unit-collision-radius (canon-unit-sym target))
-                       (hash-ref worker 'ground-range))])
-         (and (positive? walk)
-              ;; Preserve a fight with melee units at the front. A melee
-              ;; unit behind the shooters cannot make the approach safer.
-              (for/and ([e (in-list enemies)])
-                (define sym (canon-unit-sym e))
-                (or (> (hash-ref (sc2-unit-combat-stats sym) 'ground-range) 1.0) ; physics: ranged fire
-                    (> (dist2d x y (hash-ref e 'x) (hash-ref e 'y))
-                       (+ d (unit-collision-radius sym)
-                          (unit-collision-radius (canon-unit-sym target))))))
-              (let ([damage
-                     (for/sum ([e (in-list enemies)])
-                       (define sym (canon-unit-sym e))
-                       (define stats (sc2-unit-combat-stats sym))
-                       (define reach (+ (hash-ref stats 'ground-range) wr (unit-collision-radius sym)))
-                       (define ex (- (hash-ref e 'x) x))
-                       (define ey (- (hash-ref e 'y) y))
-                       (define along (/ (+ (* ex dx) (* ey dy)) d))
-                       (define across (/ (- (* ex dy) (* ey dx)) d))
-                       (define half (sqrt (max 0.0 (- (sqr reach) (sqr across)))))
-                       (define exposed (max 0.0 (- (min walk (+ along half))
-                                                   (max 0.0 (- along half)))))
-                       (* (hash-ref stats 'ground-dps) (/ exposed (hash-ref worker 'speed))))])
-                (>= damage (+ (hash-ref worker 'max-hp) (hash-ref worker 'max-shield))))))))
-
-;; A worker attack lease excludes that miner from damage rotation. Retain
-;; contact defense, worker rushes, and attacks against unfinished structures.
-(define (outpaced-by-raiders? fp enemies bases worker-emergency?)
-  (and (not worker-emergency?)
-       (pair? bases)
-       (pair? enemies)
-       (for/and ([e (in-list enemies)])
-         (define sym (canon-unit-sym e))
-         (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
-         (and stats (not (rec-hallucination? e))
-              (not (sc2-unit-is-flying-sym? sym))
-              (positive? (hash-ref stats 'speed))
-              (positive? (hash-ref stats 'ground-dps))
-              (or (null? (cdr bases)) (> (hash-ref stats 'ground-range) 1.0)) ; physics: ranged fire
-              (not (fp-grid-ormap-within
-                    (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
-                    1.5 ; physics: worker contact and movement between observations
-                    (lambda (ee _d2) (fp-entry-true-worker? ee))
-                    #:include-bldgs? #f))))
+;; Search beyond the attackers eligible for a defense order. Reinforcements
+;; can reach a miner during the walk or its first attack cycle.
+;; Count a possible first volley or sustained exposure, whichever is larger.
+(define (exposed-worker-charge? grid w target pursuit-limit last-base?)
+  (define x (hash-ref w 'x))
+  (define y (hash-ref w 'y))
+  (define dx (- (fp-entry-x target) x))
+  (define dy (- (fp-entry-y target) y))
+  (define d (sqrt (+ (sqr dx) (sqr dy))))
+  (define sym (canon-unit-sym w))
+  (define worker (sc2-unit-combat-stats sym))
+  (define wr (unit-collision-radius sym))
+  (define speed (hash-ref worker 'speed))
+  (define walk (- d wr (unit-collision-radius (fp-entry-sym target))
+                  (hash-ref worker 'ground-range)))
+  (define time (+ (/ walk speed) (hash-ref worker 'weapon-period)))
+  (define remaining (rec-total-hp-sh w))
+  (cond
+    [(<= d melee-contact-radius) #f]
+    [(> d pursuit-limit) #t]
+    [(not last-base?) #f]
+    [else
+     (fp-grid-ormap-within
+      grid (+ x (* dx (/ walk d))) (+ y (* dy (/ walk d)))
+      16.0 ; physics: local combat perimeter around the point of contact
+      (lambda (entry d2)
+        (define es (fp-entry-sym entry))
+        (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE es #f))
+        (and stats (not (fp-entry-hallucination? entry))
+             (positive? (hash-ref stats 'ground-dps))
+             (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged support
+             (let* ([reach (+ (hash-ref stats 'ground-range) wr (unit-collision-radius es))]
+                    [move (raider-speed (fp-entry-unit entry) es stats)]
+                    [ex (- (fp-entry-x entry) x)]
+                    [ey (- (fp-entry-y entry) y)]
+                    [along (/ (+ (* ex dx) (* ey dy)) d)]
+                    [across (/ (- (* ex dy) (* ey dx)) d)]
+                    [half (sqrt (max 0.0 (- (sqr reach) (sqr across))))]
+                    [exposed (max 0.0 (- (min walk (+ along half))
+                                         (max 0.0 (- along half))))]
+                    [shot (if (<= d2 (sqr (+ reach (* move time))))
+                              (hash-ref stats 'weapon-period) 0.0)])
+               (set! remaining (- remaining (* (hash-ref stats 'ground-dps)
+                                                (max shot (/ exposed speed)))))
+               (<= remaining 0.0))))
+      #:include-bldgs? #f)]))
+;; Both new and retained attack leases remove a miner from damage rotation.
+;; Only a worker already in contact can skip its own approach check.
+(define (make-worker-charge-check fp enemies bases worker-emergency?)
+  (define last-base? (and (pair? bases) (null? (cdr bases))))
+  (define (mobile-attacker? e)
+    (define sym (canon-unit-sym e))
+    (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+    (and stats (not (rec-hallucination? e))
+         (not (sc2-unit-is-flying-sym? sym))
+         (positive? (hash-ref stats 'speed))
+         (positive? (hash-ref stats 'ground-dps))
+         (or last-base? (> (hash-ref stats 'ground-range) 1.0)))) ; physics: ranged fire
+  (cond
+    [(or worker-emergency? (null? bases) (null? enemies) (not (andmap mobile-attacker? enemies)))
+     (lambda (_w) #f)]
+    [else
+     (define faster? (if (or last-base? (pair? (cdr enemies)))
+                         (andmap faster-ranged-raider? enemies)
+                         (covered-skirmisher? fp (car enemies))))
+     ;; Adjacent miners may help a worker already fighting one skirmisher.
+     ;; The rest of the line must not chase it. Still check supporting fire.
+     (define pursuit-limit
        (cond
-         [(null? (cdr bases))
-          (or (andmap faster-ranged-raider? enemies)
-              (and (pair? (cdr enemies)) (exposed-worker-charge? fp enemies)))]
-         ;; Keep the whole line available for evacuation when a faster
-         ;; pack can kite the defenders between bases.
-         [(pair? (cdr enemies)) (andmap faster-ranged-raider? enemies)]
-         [else (covered-skirmisher? fp (car enemies))])))
+         [(not faster?) +inf.0]
+         [(and (null? (cdr enemies))
+               (fp-grid-ormap-within
+                (frame-perception-ally-ground-grid fp)
+                (hash-ref (car enemies) 'x) (hash-ref (car enemies) 'y)
+                melee-contact-radius (lambda (e _d2) (fp-entry-true-worker? e))
+                #:include-bldgs? #f))
+          (* 2 melee-contact-radius)] ; physics: one additional ring of workers
+         [else melee-contact-radius]))
+     (define grid (frame-perception-enemy-ground-grid fp))
+     (define targets (for/seteqv ([e (in-list enemies)]) (hash-ref e 'id)))
+     (define (candidate? e) (set-member? targets (fp-entry-tag e)))
+     (lambda (w)
+       (define target
+         (fp-grid-nearest grid (hash-ref w 'x) (hash-ref w 'y)
+                          38.0 ; physics: worker leash plus defense perimeter
+                          #:include-bldgs? #f #:pred candidate?))
+       (or (not target) (exposed-worker-charge? grid w target pursuit-limit last-base?)))]))
 
 ;; A lone scout at the wall can keep hitting an SCV while it builds.
 ;; Require a fresh hit and a real foundation. A build order alone can

@@ -13413,20 +13413,23 @@
             (or (pair? eff-in-base-enemies)
                 zerg-prepool-all-evac?
                 (and active-worker-rush-hold? (not pre-combat-worker-rush?) (pair? prev-sticky-def-tags)))
-            (pair? workers)
-            (not (mld:outpaced-by-raiders? step-fp eff-in-base-enemies plateau-th-recs
-                                           (or active-worker-rush-hold? zerg-prepool-all-evac?))))
+            (pair? workers))
+       (define unsafe-charge?
+         (mld:make-worker-charge-check step-fp eff-in-base-enemies plateau-th-recs
+                                       (or active-worker-rush-hold? zerg-prepool-all-evac?)))
        (define (available-defender? w allow-low-hp?)
          (and (def-worker-base-eligible? w #:allow-low-hp? allow-low-hp? #:min-hp def-worker-min-hp-now)
               (not (in-completed-cannon-zone? (hash-ref w 'x base-x) (hash-ref w 'y base-y)))
               (or active-worker-rush-hold? early-proxy-cannon-pull? zerg-prepool-all-evac?
                   (not (mld:rotating-defender? step-fp w frame ally-dmg-frame-ht (rt-l2-scratch rt))))))
-       (define elig-ws
+       ;; Miners unable to join this fight still count toward the reserve.
+       (define local-miners
          (filter (lambda (w)
                    (and (available-defender? w zerg-prepool-all-evac?)
                         (within-def-worker-leash? w #:fresh? #t)))
                  workers))
-       (define n-avail (length elig-ws))
+       (define n-avail (length local-miners))
+       (define elig-ws (filter-not unsafe-charge? local-miners))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
        (define worker-melee?
          (and pre-combat-worker-rush? prepool-pure-wr-no-armed-combat?
@@ -13495,6 +13498,7 @@
            (define pw (hash-ref workers-by-id pwid #f))
            (cond
              [(not (and pw (available-defender? pw (or zerg-prepool-all-evac? zerg-prepool-kite-preserve?)))) acc]
+             [(unsafe-charge? pw) acc]
              [(within-def-worker-leash? pw)
               (cons pwid acc)]
              [else
