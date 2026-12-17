@@ -4076,7 +4076,18 @@
 (struct tower-screen (x y contacts) #:transparent)
 
 ;; A direct attack follows a Zergling out of range of the last base's
-;; defenses. Keep Zealots at a Cannon and outnumbered Zerglings at a Spine.
+;; defenses. Keep Zealots and their escorts at a Cannon and outnumbered
+;; Zerglings at a Spine.
+(define (cannon-defender? sym)
+  (memq sym '(zealot adept sentry stalker immortal)))
+
+(define (powered-cannon? e)
+  (define u (fp-entry-unit e))
+  (and (eq? (fp-entry-sym e) 'photon-cannon)
+       (not (fp-entry-hallucination? e))
+       (>= (uh-progress u) SC2-BUILD-COMPLETE-PROGRESS)
+       (hash-ref u 'powered? (hash-ref u 'is-powered #t))))
+
 (define (home-screen-point fp sid tags)
   (define bases (and fp (frame-perception-ally-ths fp)))
   (and (eq? sid 'home-defense) (pair? tags)
@@ -4089,7 +4100,7 @@
              (and u (uh-sym u))))
          (define spine? (and (memq 'zergling defenders)
                              (andmap (lambda (s) (memq s '(zergling queen))) defenders)))
-         (and (or spine? (andmap (lambda (s) (eq? s 'zealot)) defenders))
+         (and (or spine? (and (memq 'zealot defenders) (andmap cannon-defender? defenders)))
               (cover-near-hall fp bx by spine?)))))
 
 (define (cover-near-hall fp bx by spine?)
@@ -4098,11 +4109,11 @@
     (fp-grid-nearest
      ag bx by 12.0 ; physics: last base mineral line and ramp
      #:pred (lambda (e)
-              (define u (fp-entry-unit e))
-              (and (eq? (fp-entry-sym e) (if spine? 'spine-crawler 'photon-cannon))
-                   (not (fp-entry-hallucination? e))
-                   (or (not ready?) (>= (uh-progress u) SC2-BUILD-COMPLETE-PROGRESS))
-                   (or spine? (hash-ref u 'powered? (hash-ref u 'is-powered #t)))))))
+              (if spine?
+                  (and (eq? (fp-entry-sym e) 'spine-crawler)
+                       (not (fp-entry-hallucination? e))
+                       (or (not ready?) (>= (uh-progress (fp-entry-unit e)) SC2-BUILD-COMPLETE-PROGRESS)))
+                  (powered-cannon? e)))))
   (define ready (tower #t))
   (define anchor (or ready (and spine? (tower #f))))
   ;; Before completion only a nearby Queen can cover the pack. Stage
@@ -4138,7 +4149,7 @@
     (or (<= (dist2d bx by (fp-entry-x e) (fp-entry-y e)) 12.0) ; physics: Town Hall breach
         (<= (dist2d (fp-entry-x support) (fp-entry-y support) (fp-entry-x e) (fp-entry-y e)) reach)
         (fp-grid-ormap-within
-         ag (fp-entry-x e) (fp-entry-y e) (if spine? spine-reach approach)
+         ag (fp-entry-x e) (fp-entry-y e) (if spine? spine-reach (max approach reach))
          (lambda (a ad2)
            (or (and (<= ad2 (* approach approach))
                     (or (fp-entry-bldg? a) (fp-entry-true-worker? a)))
@@ -4147,7 +4158,11 @@
                       [(spine-crawler) (>= (uh-progress (fp-entry-unit a)) SC2-BUILD-COMPLETE-PROGRESS)]
                       [(queen) (<= ad2 (* queen-reach queen-reach))]
                       [else #f]))
-               (and (eq? (fp-entry-sym a) (if spine? 'zergling 'zealot))
+               ;; The forward Cannon can cover an approach beyond the
+               ;; mineral line. Count it when the two towers protect each other.
+               (and (not spine?) (<= ad2 (* reach reach)) (powered-cannon? a)
+                    (<= (dist2d cx cy (fp-entry-x a) (fp-entry-y a)) reach))
+               (and (if spine? (eq? (fp-entry-sym a) 'zergling) (cannon-defender? (fp-entry-sym a)))
                     (<= ad2 (* 1.5 1.5)))))))) ; physics: melee contact
   ;; Leave mixed fights to the normal target selector. When a wave splits,
   ;; keep the threats at the base and drop only the Zerglings outside it.
@@ -6319,7 +6334,9 @@
                      (fl<= (min-dist-to-structure-pts scx scy own-bldg-pts-on) 30.0))))) ; physics: <=30.0t defending main-army leash
      (define screen-on
        (and (eq? sid 'home-defense) (not (eq? st 'retreat))
-            (home-screen-point fp sid (map uh-tag vis-units))))
+            ;; A minimap order can reach the whole squad even if only an
+            ;; escort is visible. Use the same membership as screen-off.
+            (home-screen-point fp sid (squad-view-unit-tags sv))))
      (define nearby-enemies
        (if enforce-th-18t-filter?
            (filter (lambda (ee)
@@ -8859,12 +8876,32 @@
                                               (list choke-door-tag) 0 #f #f #f)))
                    (try-emit-point! 'batch-move 'move (list choke-door-tag) dx0 dy0)))
              rest-us)))
+     ;; Hold fires without following a fleeing target. Keep a single move
+     ;; for the whole group if there is no budget for a separate volley.
+     (define (cannon-escort-shot? u)
+       (and (> rem 1)
+            (cannon-defender? (uh-sym u)) (not (eq? (uh-sym u) 'zealot))
+            (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+            (let-values ([(x y) (uh-xy u scx scy)])
+              (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+              (define reach (+ (current-ground-range p) (sim-unit-profile-radius p)
+                               (unit-collision-radius 'zergling)))
+              (fp-grid-ormap-within
+               (frame-perception-enemy-ground-grid fp) x y reach
+               (lambda (e _)
+                 (and (eq? (fp-entry-sym e) 'zergling)
+                      (not (fp-entry-hallucination? e))
+                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                      (can-unit-attack-entry? u e x y)))))))
      (define raw-rem-after-door
        (if (and screen-on (null? (tower-screen-contacts screen-on)) (pair? after-door))
-           (begin
-             (when (> rem 0)
-               (try-emit-point! 'batch-move 'move (map uh-tag after-door)
+           (let-values ([(ready moving) (partition cannon-escort-shot? after-door)])
+             (when (and (> rem 0) (pair? moving))
+               (try-emit-point! 'batch-move 'move (map uh-tag moving)
                                 (tower-screen-x screen-on) (tower-screen-y screen-on)))
+             (when (and (> rem 0) (pair? ready))
+               (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-hold
+                                                  'hold-position (map uh-tag ready) 0 #f #f #f)))
              '())
            after-door))
      (define queen-spore-on
@@ -10354,6 +10391,16 @@
           999.0))
     (cond
       [(zero? on-cnt) #f]
+      ;; A viewport move for the escort alone leaves the Zealots chasing.
+      ;; Recall the whole group only while the approach is clear.
+      [(and (eq? sid 'home-defense) (positive? rem-off)
+            (not (eq? (squad-view-state sv) 'retreat))
+            (< on-cnt (length stags)) (not (memv choke-door-tag stags))
+            (andmap (lambda (u) (and (cannon-defender? (uh-sym u))
+                                     (not (eq? (uh-sym u) 'zealot)))) vis-u)
+            (let ([screen (home-screen-point fp sid stags)])
+              (and screen (null? (tower-screen-contacts screen)))))
+       #f]
       ;; A lone defender in view can use up the squad's turn while the
       ;; larger group at the other base never gets an order. Use the
       ;; minimap for the crossing and resume local micro on arrival.
