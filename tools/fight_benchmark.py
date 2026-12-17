@@ -117,6 +117,18 @@ def summary(rows):
                 zero_trade_error=mean(abs(r["actual"]) / r["total_value"] for r in rows) if rows else None)
 
 
+def forecasts(inputs):
+    """Only opening observations go to the simulator. Bound memory per batch."""
+    for i in range(0, len(inputs), 256):
+        batch = inputs[i:i + 256]
+        requests = [{k: r[k] for s in SIDES for k in (s, s+"_upgrades")} for r in batch]
+        run = subprocess.run(["racket", HERE / "forecast-fights.rkt"], check=True,
+                             input="".join(json.dumps(r)+"\n" for r in requests),
+                             text=True, stdout=subprocess.PIPE, timeout=60)
+        for row, line in zip(batch, run.stdout.splitlines(), strict=True):
+            yield row, json.loads(line)
+
+
 def evaluate(source, tracker=False):
     inputs, excluded = [], []
     for row in source:
@@ -127,16 +139,11 @@ def evaluate(source, tracker=False):
         except (KeyError, TypeError, ValueError) as error:
             excluded.append(dict(id=row["id"], reason=str(error)))
     rows = []
-    if inputs:
-        requests = [{k: r[k] for s in SIDES for k in (s, s+"_upgrades")} for r in inputs]
-        run = subprocess.run(["racket", HERE / "forecast-fights.rkt"], check=True,
-                             input="".join(json.dumps(r)+"\n" for r in requests),
-                             text=True, stdout=subprocess.PIPE, timeout=60)
-        for row, line in zip(inputs, run.stdout.splitlines(), strict=True):
-            try:
-                rows.append(score(row, json.loads(line), tracker))
-            except (ValueError, KeyError, TypeError, ZeroDivisionError) as error:
-                excluded.append(dict(id=row["id"], reason=str(error)))
+    for row, pred in forecasts(inputs):
+        try:
+            rows.append(score(row, pred, tracker))
+        except (ValueError, KeyError, TypeError, ZeroDivisionError) as error:
+            excluded.append(dict(id=row["id"], reason=str(error)))
     breakdown = {}
     for field in ("category", "matchup", "action", "winner"):
         breakdown[field] = {
