@@ -32,6 +32,7 @@
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         "corruptor-demand.rkt"
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values
                   zerg-reaper-defense-count)
@@ -208,6 +209,10 @@
 
 (define (step-cmd-supply-cost sym node)
   (if (eq? sym 'archon) 0 (sc2-tech-node-supply-cost node)))
+
+(define (zvp-corruptor-floor dist)
+  (protoss-corruptor-floor-supply (ht-fl dist 'colossus) (ht-fl dist 'tempest)
+                                   (ht-fl dist 'void-ray) (ht-fl dist 'carrier)))
 
 (define (resolve-owm-summary owm)
   (cond
@@ -3187,23 +3192,11 @@
                   0.05) ; physics: 0 Colossus / 0 Lurker pure ground engagement
               (or (= n-sg-sc 0)
                   (and (= n-sg-sc 1) enemy-gnd-aa-vs-1sg-void?))))
-       (define zvp-cap-col-floor-sc?
-         (and (eq? race 'Zerg)
-              (eq? (macro-step-input-enemy-race input) 'Protoss)
-              (or (>= (ht-fl enemy-dist 'colossus 0.0) 3.0) ; physics: >= 3 Colossi warrant 1.5x Corruptor AA floor
-                  (>= (+ (ht-fl enemy-dist 'tempest 0.0)
-                         (ht-fl enemy-dist 'void-ray 0.0)
-                         (ht-fl enemy-dist 'carrier 0.0))
-                      3.0) ; physics: >= 3 Tempest/VoidRay/Carrier air ships warrant 1.5x Corruptor AA floor
-                  (>= (+ (ht-fl enemy-dist 'colossus 0.0)
-                         (ht-fl enemy-dist 'tempest 0.0)
-                         (ht-fl enemy-dist 'carrier 0.0))
-                      3.0)))) ; physics: >= 3 Colossus+Tempest+Carrier T3 anchors (excludes 1-Colossus + 2-VoidRay harass)
-       (define zvp-cap-col-sup-sc
-         (+ (* 6.0 (ht-fl enemy-dist 'colossus 0.0)) ; sc2-constant: 6.0 supply per Colossus (air-targetable)
-            (* 4.0 (ht-fl enemy-dist 'tempest 0.0))  ; sc2-constant: 4.0 supply per Tempest
-            (* 4.0 (ht-fl enemy-dist 'void-ray 0.0)) ; sc2-constant: 4.0 supply per Void Ray
-            (* 6.0 (ht-fl enemy-dist 'carrier 0.0)))) ; sc2-constant: 6.0 supply per Carrier
+       (define zvp-floor-supply-sc
+         (if (and (eq? race 'Zerg) (eq? (macro-step-input-enemy-race input) 'Protoss))
+             (zvp-corruptor-floor enemy-dist)
+             0.0))
+       (define zvp-cap-col-floor-sc? (positive? zvp-floor-supply-sc))
        (define zvt-heavy-tank-late-sc?
          (and (eq? race 'Zerg)
               (eq? (macro-step-input-enemy-race input) 'Terran)
@@ -4398,8 +4391,7 @@
          (if (and zvp-cap-col-floor-sc?
                   (eq? u 'corruptor)) ; physics: >= 3 Colossus/Tempest/VoidRay/Carrier demands 1.5x Corruptor supply floor
              (let* ([ally-cor-sup-sc (* 2.0 (exact->inexact (count-equivalent-units units 'corruptor)))] ; sc2-constant: 2.0 supply per Corruptor
-                    [floor-sup-sc (* 1.50 zvp-cap-col-sup-sc)] ; physics: 1.5x Corruptor AA supply floor vs Protoss capital-air + Colossus
-                    [cor-def-sc (max 0.0 (- floor-sup-sc ally-cor-sup-sc))])
+                    [cor-def-sc (max 0.0 (- zvp-floor-supply-sc ally-cor-sup-sc))])
                (if (> cor-def-sc 0.5)
                    (+ 1.25 (clamp-fl (/ cor-def-sc 12.0) 0.0 1.40)) ; physics: smooth ramp proportional to 1.5x Corruptor floor deficit
                    1.0))
@@ -5156,16 +5148,7 @@
             (< air-share 0.55) ; physics: ground/mixed Tank army
             (or (= frame 0) (>= frame 12096)))) ; pro-data: >= 9:00 (12096f @ 22.4fps) ZvT heavy-Tank Hive escalation window
      (define zvp-corruptor-floor-cm?
-       (and (eq? race 'Zerg)
-            (or (>= (ht-fl enemy-dist 'colossus 0.0) 3.0) ; physics: W55-P0-1C >= 3 Colossi pin 1.5x Corruptor AA floor (#5185745)
-                (>= (+ (ht-fl enemy-dist 'tempest 0.0)
-                       (ht-fl enemy-dist 'void-ray 0.0)
-                       (ht-fl enemy-dist 'carrier 0.0))
-                    3.0) ; physics: >= 3 Tempest/VoidRay/Carrier air ships pin 1.5x Corruptor AA floor
-                (>= (+ (ht-fl enemy-dist 'colossus 0.0)
-                       (ht-fl enemy-dist 'tempest 0.0)
-                       (ht-fl enemy-dist 'carrier 0.0))
-                    3.0)))) ; physics: >= 3 Colossus+Tempest+Carrier T3 anchors (excludes 1-Colossus + 2-VoidRay harass)
+       (and (eq? race 'Zerg) (positive? (zvp-corruptor-floor enemy-dist))))
      (define zealot-share-cm
        (if (> v-e 0.0)
            (/ (* (ht-fl enemy-dist 'zealot 0.0)
@@ -8103,32 +8086,11 @@
          (< air-share 0.55) ; physics: ground/mixed Tank army (never override pure air emergency)
          (>= r-bases 3)
          (>= workers 44))) ; pro-data: >= 44w on 3+ bases sustains InfestationPit -> Hive -> Spire -> GreaterSpire
-  (define zvp-cap-col-cnt-pre
-    (+ (ht-fl enemy-dist 'colossus 0.0)
-       (ht-fl enemy-dist 'tempest 0.0)
-       (ht-fl enemy-dist 'void-ray 0.0)
-       (ht-fl enemy-dist 'carrier 0.0)))
-  (define zvp-cap-col-sup-pre
-    (+ (* 6.0 (ht-fl enemy-dist 'colossus 0.0)) ; sc2-constant: 6.0 supply per Colossus (air-targetable)
-       (* 4.0 (ht-fl enemy-dist 'tempest 0.0))  ; sc2-constant: 4.0 supply per Tempest
-       (* 4.0 (ht-fl enemy-dist 'void-ray 0.0)) ; sc2-constant: 4.0 supply per Void Ray
-       (* 6.0 (ht-fl enemy-dist 'carrier 0.0)))) ; sc2-constant: 6.0 supply per Carrier
-  (define zvp-corruptor-floor-active?
-    (and (eq? race 'Zerg)
-         (eq? enemy-race 'Protoss)
-         (or (>= (ht-fl enemy-dist 'colossus 0.0) 3.0) ; physics: W55-P0-1C >= 3 Colossi demand 1.5x Corruptor AA floor (#5185745)
-             (>= (+ (ht-fl enemy-dist 'tempest 0.0)
-                    (ht-fl enemy-dist 'void-ray 0.0)
-                    (ht-fl enemy-dist 'carrier 0.0))
-                 3.0) ; physics: >= 3 Tempest/VoidRay/Carrier air ships demand 1.5x Corruptor AA floor
-             (>= (+ (ht-fl enemy-dist 'colossus 0.0)
-                    (ht-fl enemy-dist 'tempest 0.0)
-                    (ht-fl enemy-dist 'carrier 0.0))
-                 3.0)))) ; physics: >= 3 Colossus+Tempest+Carrier T3 anchors (excludes 1-Colossus + 2-VoidRay harass)
   (define zvp-corruptor-floor-sup
-    (if zvp-corruptor-floor-active?
-        (* 1.50 zvp-cap-col-sup-pre) ; physics: smooth 1.5x Corruptor AA supply floor vs enemy capital-air + Colossus supply
+    (if (and (eq? race 'Zerg) (eq? enemy-race 'Protoss))
+        (zvp-corruptor-floor enemy-dist)
         0.0))
+  (define zvp-corruptor-floor-active? (positive? zvp-corruptor-floor-sup))
   (define pvt-has-sg-main?
     (> (count-equivalent-structures tot 'stargate) 0))
   (define pvt-late-heavy-tank-main?
@@ -15622,7 +15584,7 @@
       [zvz-muta-flock-main?
        enemy-air-sup-main] ; physics: W54-P1-5 >= 4 ZvZ Mutalisks fast-tracks Corruptors on ready Spire
       [zvp-corruptor-floor-active?
-       (max enemy-air-sup-main zvp-cap-col-sup-pre)] ; physics: W55-P0-1C >= 3 Colossus/Tempest/VoidRay/Carrier drives 1.5x Corruptor AA floor (#5185745)
+       (max enemy-air-sup-main zvp-corruptor-floor-sup)] ; physics: W55-P0-1C >= 3 Colossus/Tempest/VoidRay/Carrier drives 1.5x Corruptor AA floor (#5185745)
       [(and zerg-low-share-air-harass-main?
             (< (ht-fl enemy-dist 'colossus 0.0) 3.0)) ; physics: < 25% harass air + < 3 Colossi covered by Queens/Hydras/Spores
        0.0]

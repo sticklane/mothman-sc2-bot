@@ -21,6 +21,7 @@
          "../opponent-world-model.rkt"
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
+         "corruptor-demand.rkt"
          "tech-dag.rkt")
 
 (provide (except-out (struct-out resource-ledger)
@@ -433,8 +434,17 @@
     (unless (and (hash? raw-open) (hash-has-key? raw-open tl-r))
       (define cur (ht-int slots tl-r 0))
       (hash-set! slots tl-r (max 0 (- cur (hash-ref busy-bays tl-r 0))))))
+  ;; Both Spires research flyer upgrades, but only a regular Spire can morph.
+  ;; Live frames report both slots, even at zero. Without observations,
+  ;; assign pending research to Greater Spires first, as in slot selection.
+  (when (and (eq? race 'Zerg) (not (hash-has-key? slots 'spire)))
+    (define pending (ht-int busy-bays 'spire))
+    (define greater (ht-int rdy 'greater-spire))
+    (ensure-slot! 'greater-spire (- greater pending))
+    (define busy-greater (max 0 (- greater (ht-int slots 'greater-spire))))
+    (ensure-slot! 'spire (- (ht-int rdy 'spire) (max 0 (- pending busy-greater)))))
   (for ([bay (in-list '(spawning-pool roach-warren baneling-nest evolution-chamber
-                        hydralisk-den lurker-den infestation-pit spire ultralisk-cavern
+                        hydralisk-den lurker-den infestation-pit ultralisk-cavern
                         engineering-bay armory ghost-academy fusion-core
                         forge cybernetics-core twilight-council robotics-bay
                         fleet-beacon templar-archive dark-shrine))])
@@ -446,6 +456,15 @@
   (for ([u (in-list '(roach zergling hydralisk corruptor overlord high-templar))])
     (ensure-slot! u (count-equivalent-units units u)))
 
+  ;; Only surplus parents are producers. Apply this once before any
+  ;; controller can bid, including the build order and late bank flush.
+  (when (and (eq? race 'Zerg) (positive? (ht-int slots 'corruptor)))
+    (define fp (macro-step-input-perception input))
+    (define live (if (frame-perception? fp) (fp-ally-count fp 'corruptor)
+                     (count-equivalent-units units 'corruptor)))
+    (hash-set! slots 'corruptor
+               (max 0 (- (min live (ht-int slots 'corruptor))
+                         (corruptor-escort-count input (ht-int slots 'hydralisk))))))
   slots)
 
 (define (make-resource-ledger input
@@ -534,6 +553,12 @@
        [(memq kind '(build expand)) 'worker]
        [(eq? kind 'research)
         (case raw-slot
+          [(spire)
+           (if (and (positive? (ledger-open-slot-count ledger 'greater-spire))
+                    (or (zero? (ledger-open-slot-count ledger 'spire))
+                        (not (slot-has-active-reservation? ledger 'greater-spire))))
+               'greater-spire
+               'spire)]
           [(barracks-techlab) 'barracks-techlab-research]
           [(factory-techlab)  'factory-techlab-research]
           [(starport-techlab) 'starport-techlab-research]
@@ -1159,6 +1184,9 @@
 ;; never imposes a 40-80s hard mineral freeze across combat and infrastructure queues.
 (define (ledger-reserve! ledger req)
   (cond
+    ;; A protected parent has no queue completion time.
+    [(and (eq? (ledger-request-producer-slot req) 'corruptor)
+          (> (ledger-request-count req) (ledger-open-slot-count ledger 'corruptor))) #f]
     [(research-blocked? ledger req) #f]
     [(premature-concurrent-tech-blocked? ledger req) #f]
     [else

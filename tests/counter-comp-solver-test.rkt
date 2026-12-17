@@ -3001,12 +3001,70 @@
   (define st-w48-2b (make-macro-engine-state))
   (set-macro-engine-state-bo-handoff-active?! st-w48-2b #t)
   (define out-w48-2b (step-macro-engine! st-w48-2b inp-w48-2b))
+  ;; Keep the last mobile anti-air line during a siege. Reuse the running
+  ;; engine so the memoized order cannot survive a sighting or a lost parent.
+  (define (siege-input frame threats live #:gas [gas 1100] #:queued [queued 0]
+                       #:forts [forts 6] #:fp [fp #f])
+    (struct-copy macro-step-input inp-w48-2b
+                 [frame frame] [gas gas] [perception fp]
+                 [open-slots (hasheq 'corruptor live 'larva 10 'worker 68)]
+                 [unit-counts (hasheq 'drone 68 'queen 6 'corruptor (+ live queued)
+                                      'hydralisk 20 'overlord 24 'overseer 2)]
+                 [owm (mk-owm-summary #:frame frame #:enemy-race 'Protoss
+                                      #:known-units threats
+                                      #:known-bldgs (hasheq 'photon-cannon forts))]))
+  (define (morph-count out)
+    (for/sum ([o (in-list (macro-step-output-orders out))]
+              #:when (eq? 'brood-lord (macro-order-sym o)))
+      (macro-order-count o)))
+  (define (check-protected input)
+    (define out (step-macro-engine! st-w48-2b input))
+    (check-equal? (morph-count out) 0)
+    (check-false (reservations-have-sym? (macro-step-output-reservations out) 'brood-lord)))
+  (check-equal? (morph-count out-w48-2b) 0)
+  (define flock (hasheq 'tempest 4))
+  (define (morphs frame ships n)
+    (morph-count (step-macro-engine! st-w48-2b (siege-input frame ships n))))
+  (check-true (positive? (morphs 18004 (hasheq) 6)))
+  (check-protected (siege-input 18008 flock 6))
+  (check-protected (siege-input 18012 flock 12 #:queued 4))
+  (check-protected (siege-input 18016 flock 12 #:gas 120))
+  (check-protected (siege-input 18020 flock 12 #:forts 0))
+  (check-equal? (morphs 18024 flock 13) 1 "One surplus parent across all passes")
+  (check-protected (siege-input 18028 flock 12))
+  (check-true (positive? (morphs 18032 (hasheq) 12)))
+  (check-protected (siege-input 18036 (hasheq 'carrier 1) 1))
+  (check-protected (siege-input 18040 (hasheq 'tempest 1) 1))
+  (check-protected (siege-input 18044 (hasheq) 0 #:queued 6))
+  (define visible-flock
+    (build-frame-perception
+     18048 (for/list ([i (in-range 6)]) (mk-fp-unit (+ i 40) 'corruptor 40.0 50.0))
+     '() (for/list ([i (in-range 4)]) (mk-fp-unit (+ i 60) 'tempest 85.0 60.0))
+     '()))
+  (check-protected (siege-input 18048 (hasheq) 6 #:fp visible-flock))
+  ;; The ledger clips batches for any controller. A refund can restore
+  ;; the one surplus slot but cannot release the protected twelve.
+  (define pool
+    (make-resource-ledger
+     (struct-copy macro-step-input (siege-input 18052 flock 13 #:queued 8)
+                  [slot-next-free-sec (hasheq 'corruptor 1.0)])))
+  (define attempt
+    (ledger-request 'brood-lord 'bo 'T1-core 'morph-unit 300 300 4
+                    'corruptor 24.0 2 #f 'test))
+  (check-equal? (ledger-max-committable-count pool attempt) 1)
+  (define funded (ledger-try-commit! pool attempt))
+  (check-equal? (ledger-request-count funded) 1)
+  (check-false (ledger-try-commit! pool attempt))
+  (check-false (ledger-reserve! pool funded))
+  (ledger-prune! pool (lambda (_) #t))
+  (check-equal? (ledger-max-committable-count pool attempt) 1)
+  (check-equal? (ledger-open-slot-count pool 'corruptor) 1)
+
   (check-false (orders-have-sym? (macro-step-output-orders out-w48-2b) 'zergling)
                "w48-open2b2: ZvP Cannon+Tempest endgame never dumps 1600M surplus into Zerglings")
   (check-true (or (orders-have-sym? (macro-step-output-orders out-w48-2b) 'corruptor)
-                  (orders-have-sym? (macro-step-output-orders out-w48-2b) 'viper)
-                  (orders-have-sym? (macro-step-output-orders out-w48-2b) 'brood-lord))
-              "w48-open2b3: ZvP Cannon+Tempest endgame funnels resources into Corruptor/Viper/BroodLord")
+                  (orders-have-sym? (macro-step-output-orders out-w48-2b) 'viper))
+              "w48-open2b3: ZvP Cannon+Tempest endgame reinforces Corruptors or Vipers before morphing")
 
   ;; (w48-open3) TvT Air-Control Viking Parity in Tank Wars (#5185510) + W47-OPEN-2b Preservation:
   (define owm-tvt-air-tank

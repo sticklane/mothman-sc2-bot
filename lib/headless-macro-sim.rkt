@@ -1036,9 +1036,14 @@
              (max 0 (- (hash-ref ready-ht 'stargate 0)
                        (hash-ref busy-slots 'stargate 0))))
 
+  ;; A Greater Spire can research but cannot start another Spire morph.
+  ;; Keep physical slots separate even though both satisfy Spire tech.
+  (for ([bay '(spire greater-spire)])
+    (hash-set! open-slots bay
+               (max 0 (- (hash-ref ready-ht bay 0) (hash-ref busy-slots bay 0)))))
   ;; Upgrade researcher bays
   (for ([bay (in-list '(spawning-pool roach-warren baneling-nest evolution-chamber
-                        hydralisk-den lurker-den infestation-pit spire ultralisk-cavern
+                        hydralisk-den lurker-den infestation-pit ultralisk-cavern
                         engineering-bay armory ghost-academy fusion-core
                         forge cybernetics-core twilight-council robotics-bay
                         fleet-beacon templar-archive dark-shrine))])
@@ -2310,3 +2315,16 @@
     (for ([d (in-list (hms-suite-report-failure-diagnostics rep))])
       (fprintf out "  - ~a\n" d)))
   (get-output-string out))
+
+(module+ test
+  (require rackunit)
+  (test-case "An upgraded Spire only exposes its own idle queue"
+    (define st (make-initial-hms-state 'Zerg 'peaceful-macro-mirror))
+    (define ready (hasheq 'hive 1 'greater-spire 1))
+    (define (slots)
+      (define-values (open _wait _etas) (hms-build-slots-and-etas st ready ready '() 12 0))
+      (list (hash-ref open 'spire) (hash-ref open 'greater-spire)))
+    (check-equal? (slots) '(0 1))
+    (set-hms-state-in-progress!
+     st (list (hms-in-progress 1 'zerg-flyer-weapons-2 'research 'upgrade 'greater-spire 0 2000 0.2 0)))
+    (check-equal? (slots) '(0 0))))

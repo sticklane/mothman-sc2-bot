@@ -6636,7 +6636,7 @@
                          starport starport-techlab starport-techlab-research starport-reactor starport-naked starport-bare
                          warp-gate gateway robotics-facility stargate
                          spawning-pool roach-warren baneling-nest evolution-chamber
-                         hydralisk-den lurker-den infestation-pit spire ultralisk-cavern
+                         hydralisk-den lurker-den infestation-pit spire greater-spire ultralisk-cavern
                          engineering-bay armory ghost-academy fusion-core
                          forge cybernetics-core twilight-council robotics-bay
                          fleet-beacon templar-archive dark-shrine))])
@@ -7026,6 +7026,7 @@
 
     (define unit-cnt-ht (make-hasheq))
     (define larva-recs '())
+    (define ordered-brood-parents '())
     (define (extract-record-order-aids rec)
       (define ords (hash-ref rec 'orders #f))
       (cond
@@ -7141,6 +7142,8 @@
              [else (void)]))]
         [else
          (define usym (fast-canonical-unit-sym raw-usym))
+         (when (and (eq? usym 'corruptor) (memv 1372 (extract-record-order-aids u))) ; sc2-constant: MORPH_BROODLORD
+           (set! ordered-brood-parents (cons (hash-ref u 'id 0) ordered-brood-parents)))
          (inc-ht! unit-cnt-ht usym 1)]))
 
     ;; Include active in-progress unit training orders on `non-tumor-ally-bldgs`
@@ -7148,49 +7151,12 @@
       (for ([aid (in-list (extract-record-order-aids b))])
         (record-train-aid! aid)))
 
-    ;; O6: Multi-step 32f (1.43s) in-flight morph TTL reservation for Zerg unit morphs
-    ;; (overseer, brood-lord, lurker, ravager) so consecutive steps never stack duplicate
-    ;; off-screen morph orders before the OverlordCocoon/Cocoon materializes in `ally-units`.
-    (define inflight-morph-ttl-ht
-      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht (lambda () (make-hasheq))))
-    (define inflight-morph-prev-cnt-ht
-      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-prev-cnt-ht (lambda () (make-hasheq))))
-    (define ally-unit-raw-sym-by-tag
-      (for/hasheqv ([u (in-list ally-units)] #:when (hash? u))
-        (values (hash-ref u 'id 0) (unit-type-sym u))))
-    (for ([mp (in-list '((overseer . overlord)
-                         (brood-lord . corruptor)
-                         (lurker . hydralisk)
-                         (ravager . roach)))])
-      (define msym (car mp))
-      (define psym (cdr mp))
-      (define cur-live-cnt (hash-ref unit-cnt-ht msym 0))
-      (define prev-live-cnt (hash-ref inflight-morph-prev-cnt-ht msym cur-live-cnt))
-      (define delta-new (max 0 (- cur-live-cnt prev-live-cnt)))
-      (hash-set! inflight-morph-prev-cnt-ht msym cur-live-cnt)
-      (define raw-entries (hash-ref inflight-morph-ttl-ht msym '()))
-      (when (pair? raw-entries)
-        (define n-xform 0)
-        (define kept-rev '())
-        (for ([ent (in-list raw-entries)] #:when (pair? ent))
-          (define ptag (car ent))
-          (define exp-f (cdr ent))
-          (define cur-rsym (hash-ref ally-unit-raw-sym-by-tag ptag #f))
-          (cond
-            [(or (> frame exp-f) (< frame (- exp-f 32))) (void)] ; physics: 32f TTL expired or rewind
-            [(not cur-rsym) (void)] ; physics: parent unit died/missing
-            [(eq? (fast-canonical-unit-sym cur-rsym) psym)
-             (set! kept-rev (cons ent kept-rev))]
-            [else
-             (set! n-xform (add1 n-xform))])) ; physics: parent tag transformed into cocoon/target
-        (define kept0 (reverse kept-rev))
-        (define extra-drop (max 0 (- delta-new n-xform)))
-        (define kept (if (> extra-drop 0) (drop kept0 (min extra-drop (length kept0))) kept0))
-        (if (pair? kept)
-            (begin
-              (hash-set! inflight-morph-ttl-ht msym kept)
-              (inc-ht! unit-cnt-ht msym (length kept)))
-            (hash-remove! inflight-morph-ttl-ht msym))))
+    (reconcile-morph-parents!
+     step-fp frame unit-cnt-ht open-slots-ht claimed-producers step-morphing-unit-tags
+     ordered-brood-parents
+     (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht make-hasheq)
+     (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-prev-cnt-ht make-hasheq)
+     (lambda (u) (fast-canonical-unit-sym (unit-type-sym u))))
 
     ;; Prefer Larva on-screen or within 7.5t of a bound CG 4 Hatchery/Lair/Hive first,
     ;; then closest to Main Base.
