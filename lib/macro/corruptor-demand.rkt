@@ -5,7 +5,7 @@
          "macro-types.rkt")
 
 (provide protoss-corruptor-floor-supply
-         corruptor-escort-count)
+         anti-air-morph-limits)
 
 (define heavy-ratio 1.50) ; physics: established Corruptor supply target against heavy Protoss formations
 
@@ -19,7 +19,7 @@
 
 ;; Predicted ships can attract production, but only sightings can keep a
 ;; live parent out of the morph pool. Current sightings overlap OWM memory.
-(define (corruptor-escort-count input live-hydras)
+(define (anti-air-morph-limits input live-corruptors live-hydras)
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define summary
@@ -35,7 +35,7 @@
   (define cruisers (seen 'battlecruiser))
   (define close (+ carriers cruisers))
   (cond
-    [(zero? (+ tempests close)) 0]
+    [(zero? (+ tempests close)) (values live-corruptors #f)]
     [else
      ;; Tempests can fire from outside ground AA range. Against shorter
      ;; range ships, Hydras can share the fight but cannot chase a retreat.
@@ -48,5 +48,13 @@
      (define ratio (if (positive? floor-supply) heavy-ratio 1.25)) ; physics: existing heavy and ordinary anti-air supply ratios
      (define siege (* ratio 4.0 tempests)) ; sc2-constant: four supply per Tempest
      (define mobile (* 2.0 close)) ; sc2-constant: two supply per Corruptor
-     (define supported (- (* ratio 6.0 close) (* 2.0 hydras))) ; sc2-constant: six per Carrier or BC, two per Hydra
-     (inexact->exact (ceiling (/ (+ siege (max mobile supported)) 2.0)))]))
+     (define support (* ratio 6.0 close)) ; sc2-constant: six supply per Carrier or BC
+     (define (parents supply)
+       (inexact->exact (ceiling (/ supply 2.0)))) ; sc2-constant: two per Corruptor or Hydra
+     ;; Restrict Corruptors separately, then cap both morphs together.
+     ;; The same Hydra cannot cover a Carrier and morph into a Lurker.
+     (define dedicated (parents (+ siege mobile)))
+     (define flexible (- (parents (+ siege support)) dedicated))
+     (define spare (max 0 (- live-corruptors dedicated)))
+     (values spare (and (positive? flexible)
+                        (max 0 (- (+ spare hydras) flexible))))]))

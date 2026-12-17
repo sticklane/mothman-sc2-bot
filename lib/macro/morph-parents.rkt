@@ -7,13 +7,22 @@
          (only-in "tech-dag.rkt" tech-node-morph-parent))
 
 (provide select-morph-parents
+         record-ordered-parent!
          reconcile-morph-parents!)
+
+(define (record-ordered-parent! ordered sym u order-aids)
+  (define ability
+    (case sym
+      [(corruptor) 1372] ; sc2-constant: MORPH_BROODLORD
+      [(hydralisk) 2332] ; sc2-constant: MORPH_LURKER
+      [else #f]))
+  (when (and ability (memv ability (order-aids u)))
+    (hash-set! ordered sym (cons (hash-ref u 'id 0) (hash-ref ordered sym '())))))
 
 ;; Reconcile previously emitted morphs with current orders before pricing
 ;; new batches. Completed units and cocoons already appear in counts.
 (define (reconcile-morph-parents! fp frame counts slots claimed morphing ordered
                                   pending previous unit-sym)
-  (define brood-tags (list->mutable-seteqv ordered))
   (for ([mp (in-list '((overseer . overlord)
                        (brood-lord . corruptor)
                        (lurker . hydralisk)
@@ -24,35 +33,37 @@
     (define gained (- current (hash-ref previous target current)))
     (hash-set! previous target current)
     (define entries (hash-ref pending target '()))
+    (define anti-air? (memq parent '(corruptor hydralisk)))
+    (define transformed 0)
+    (define waiting
+      (for/list ([entry (in-list entries)]
+                 #:when (and (pair? entry) (<= (- (cdr entry) 32) frame (cdr entry))) ; physics: 32 frames for morph confirmation
+                 #:do [(define u (fp-ally-unit-by-tag fp (car entry)))]
+                 #:when u
+                 #:when (or (eq? parent (unit-sym u))
+                            (begin (set! transformed (add1 transformed)) #f)))
+        entry))
+    ;; A result elsewhere cannot release an anti-air parent whose own
+    ;; tag is still visible. Wait for transformation, death or timeout.
+    (define kept
+      (if anti-air?
+          waiting
+          (drop waiting (min (length waiting) (max 0 (- gained transformed))))))
     (when (pair? entries)
-      (define transformed 0)
-      (define waiting
-        (for/list ([entry (in-list entries)]
-                   #:when (and (pair? entry) (<= (- (cdr entry) 32) frame (cdr entry))) ; physics: 32 frames for morph confirmation
-                   #:do [(define u (fp-ally-unit-by-tag fp (car entry)))]
-                   #:when u
-                   #:when (or (eq? parent (unit-sym u))
-                              (begin (set! transformed (add1 transformed)) #f)))
-          entry))
-      ;; A Brood Lord arriving elsewhere cannot release a still-visible
-      ;; Corruptor. Its own tag must change type, disappear or time out.
-      (define kept
-        (if (eq? target 'brood-lord)
-            waiting
-            (drop waiting (min (length waiting) (max 0 (- gained transformed))))))
-      (if (pair? kept) (hash-set! pending target kept) (hash-remove! pending target))
-      (cond [(eq? target 'brood-lord)
-             (for ([entry (in-list kept)]) (set-add! brood-tags (car entry)))]
-            [(pair? kept) (hash-set! counts target (+ current (length kept)))])))
-  (for ([tag (in-set brood-tags)])
-    (set-add! claimed tag)
-    (set-add! morphing tag))
-  (define used (set-count brood-tags))
-  (when (positive? used)
-    (hash-set! counts 'corruptor (max 0 (- (hash-ref counts 'corruptor 0) used)))
-    (hash-set! counts 'brood-lord (+ (hash-ref counts 'brood-lord 0) used)))
-  ;; Eggs contribute to composition but cannot defend or morph yet.
-  (hash-set! slots 'corruptor (max 0 (- (fp-ally-count fp 'corruptor) used))))
+      (if (pair? kept) (hash-set! pending target kept) (hash-remove! pending target)))
+    (cond
+      [anti-air?
+       (define tags (remove-duplicates (append (hash-ref ordered parent '()) (map car kept)) eqv?))
+       (for ([tag (in-list tags)])
+         (set-add! claimed tag)
+         (set-add! morphing tag))
+       (define used (length tags))
+       (when (positive? used)
+         (hash-set! counts parent (max 0 (- (hash-ref counts parent 0) used)))
+         (hash-set! counts target (+ current used)))
+       ;; Eggs contribute to composition but cannot defend or morph yet.
+       (hash-set! slots parent (max 0 (- (fp-ally-count fp parent) used)))]
+      [(pair? kept) (hash-set! counts target (+ current (length kept)))])))
 
 ;; The ledger has funded the order. Choose complete groups of real, ready
 ;; parents without taking another producer already claimed this step.

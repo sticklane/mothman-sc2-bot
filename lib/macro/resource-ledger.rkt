@@ -462,9 +462,10 @@
     (define fp (macro-step-input-perception input))
     (define live (if (frame-perception? fp) (fp-ally-count fp 'corruptor)
                      (count-equivalent-units units 'corruptor)))
-    (hash-set! slots 'corruptor
-               (max 0 (- (min live (ht-int slots 'corruptor))
-                         (corruptor-escort-count input (ht-int slots 'hydralisk))))))
+    (define-values (air-limit shared)
+      (anti-air-morph-limits input (min live (ht-int slots 'corruptor)) (ht-int slots 'hydralisk)))
+    (hash-set! slots 'corruptor air-limit)
+    (when shared (limit-anti-air-morphs! slots shared)))
   slots)
 
 (define (make-resource-ledger input
@@ -604,6 +605,14 @@
       2 ; physics: 2 High Templar merge into 1 Archon
       1))
 
+(define (limit-anti-air-morphs! slots remaining)
+  (hash-set! slots 'anti-air-morphs remaining)
+  (for ([parent '(corruptor hydralisk)])
+    (hash-set! slots parent (min remaining (ht-int slots parent)))))
+
+(define (shared-anti-air-slot? slots slot)
+  (and (memq slot '(corruptor hydralisk)) (hash-has-key? slots 'anti-air-morphs)))
+
 ;; Computes remaining open count on `target-slot` if `req` commits `commit-cnt` items on `slot-b`,
 ;; modeling Terran/Zerg TownHall sub-pools (`'townhall-any` draws non-bare TownHalls first!).
 (define (remaining-slots-after-commit slots slot-b used-b target-slot)
@@ -611,6 +620,9 @@
   (cond
     [(eq? slot-b target-slot)
      (- cur-target used-b)]
+    [(and (shared-anti-air-slot? slots slot-b)
+          (memq target-slot '(corruptor hydralisk)))
+     (min cur-target (- (ht-int slots 'anti-air-morphs) used-b))]
     [(and (eq? slot-b 'townhall-any)
           (memq target-slot '(townhall-bare townhall-hatch townhall-lair)))
      (define tot-any (ht-int slots 'townhall-any 0))
@@ -866,6 +878,8 @@
   (define cur (ht-int slots slot-b 0))
   (hash-set! slots slot-b (max 0 (- cur used-b)))
   (cond
+    [(shared-anti-air-slot? slots slot-b)
+     (limit-anti-air-morphs! slots (max 0 (- (ht-int slots 'anti-air-morphs) used-b)))]
     [(eq? slot-b 'townhall-any)
      (hash-set! slots 'townhall (ht-int slots 'townhall-any 0))
      (for ([sub (in-list '(townhall-bare townhall-hatch townhall-lair))])
@@ -1185,8 +1199,9 @@
 (define (ledger-reserve! ledger req)
   (cond
     ;; A protected parent has no queue completion time.
-    [(and (eq? (ledger-request-producer-slot req) 'corruptor)
-          (> (ledger-request-count req) (ledger-open-slot-count ledger 'corruptor))) #f]
+    [(and (memq (ledger-request-producer-slot req) '(corruptor hydralisk))
+          (> (ledger-request-count req)
+             (ledger-open-slot-count ledger (ledger-request-producer-slot req)))) #f]
     [(research-blocked? ledger req) #f]
     [(premature-concurrent-tech-blocked? ledger req) #f]
     [else

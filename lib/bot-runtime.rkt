@@ -7026,7 +7026,7 @@
 
     (define unit-cnt-ht (make-hasheq))
     (define larva-recs '())
-    (define ordered-brood-parents '())
+    (define ordered-parents (make-hasheq))
     (define (extract-record-order-aids rec)
       (define ords (hash-ref rec 'orders #f))
       (cond
@@ -7142,8 +7142,7 @@
              [else (void)]))]
         [else
          (define usym (fast-canonical-unit-sym raw-usym))
-         (when (and (eq? usym 'corruptor) (memv 1372 (extract-record-order-aids u))) ; sc2-constant: MORPH_BROODLORD
-           (set! ordered-brood-parents (cons (hash-ref u 'id 0) ordered-brood-parents)))
+         (record-ordered-parent! ordered-parents usym u extract-record-order-aids)
          (inc-ht! unit-cnt-ht usym 1)]))
 
     ;; Include active in-progress unit training orders on `non-tumor-ally-bldgs`
@@ -7153,7 +7152,7 @@
 
     (reconcile-morph-parents!
      step-fp frame unit-cnt-ht open-slots-ht claimed-producers step-morphing-unit-tags
-     ordered-brood-parents
+     ordered-parents
      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht make-hasheq)
      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-prev-cnt-ht make-hasheq)
      (lambda (u) (fast-canonical-unit-sym (unit-type-sym u))))

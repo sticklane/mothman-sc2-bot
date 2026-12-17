@@ -3059,6 +3059,27 @@
   (ledger-prune! pool (lambda (_) #t))
   (check-equal? (ledger-max-committable-count pool attempt) 1)
   (check-equal? (ledger-open-slot-count pool 'corruptor) 1)
+  ;; With one Carrier, four Corruptors and three Hydras, only three
+  ;; parents can be spared across both morphs in the same frame.
+  (for ([first '(corruptor hydralisk)])
+    (define second (if (eq? first 'corruptor) 'hydralisk 'corruptor))
+    (define joint
+      (make-resource-ledger
+       (struct-copy macro-step-input (siege-input 18056 (hasheq 'carrier 1) 4)
+                    [open-slots (hasheq 'corruptor 4 'hydralisk 3)])))
+    (define (bid parent)
+      (if (eq? parent 'corruptor)
+          (ledger-request 'brood-lord 'counter-comp 'T1-core 'morph-unit 450 450 6
+                          'corruptor 24.0 3 #f 'test)
+          (ledger-request 'lurker 'counter-comp 'T1-core 'morph-unit 150 300 3
+                          'hydralisk 18.0 3 #f 'test)))
+    (check-equal? (ledger-try-commit! joint (bid first)) (bid first))
+    (check-equal? (ledger-open-slot-count joint second) 0)
+    (check-false (ledger-try-commit! joint (bid second)))
+    (check-false (ledger-reserve! joint (bid second)))
+    (ledger-prune! joint (lambda (_) #t))
+    (check-equal? (ledger-max-committable-count joint (bid second)) 3))
+
 
   (check-false (orders-have-sym? (macro-step-output-orders out-w48-2b) 'zergling)
                "w48-open2b2: ZvP Cannon+Tempest endgame never dumps 1600M surplus into Zerglings")
