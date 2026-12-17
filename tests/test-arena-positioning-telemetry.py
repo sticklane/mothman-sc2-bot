@@ -42,6 +42,65 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.arena = _load_arena_module()
 
+    def test_surviving_hp_loss_ignores_dead_units_and_later_summons(self):
+        units = [
+            types.SimpleNamespace(tag=1, health=55, shield=10),
+            types.SimpleNamespace(tag=2, health=75, shield=5),
+            types.SimpleNamespace(tag=3, health=40, shield=0),
+        ]
+        self.assertEqual(self.arena.survivor_hp_shortfall(units, {1: 90, 2: 70, 4: 100}), 25)
+
+    def test_energy_or_a_temporary_weapon_cannot_secure_a_knockout(self):
+        a = self.arena
+        ground = [_mk_proto_unit(110, 0, 0) for _ in range(12)] + [_mk_proto_unit(109, 1, 0)]
+        for uid, energy in ((56, 50), (495, 30), (78, 75)):
+            flyers = [_mk_proto_unit(uid, 5, i) for i in range(2)]
+            for u in flyers:
+                u.energy = energy
+            self.assertTrue(a.side_can_damage_other(flyers, ground))
+            for left, right in ((ground, flyers), (flyers, ground)):
+                self.assertEqual(a.combat_stop(left, right, False, 280), (None, 0))
+        turret = _mk_proto_unit(31, 2, 0)
+        self.assertIn(turret.unit_type, a.COMBAT_IDS)
+        self.assertEqual(a.units_total_value([turret]), 0)
+        self.assertEqual(a.units_type_counts([turret]), {"auto-turret": 1})
+        spent = _mk_proto_unit(56, 3, 0)
+        spent.energy = 0
+        self.assertEqual(a.combat_stop([spent, turret], ground, True, 280), (None, 0))
+        self.assertEqual(a.combat_stop([spent], ground, True, 280), ("mutual_incapable", 0))
+        self.assertEqual(a.combat_stop([turret], [_mk_proto_unit(82, 0, 0)], True, 280), (None, 0))
+
+    def test_sustained_weapon_must_reach_every_remaining_target(self):
+        a = self.arena
+        banshee = _mk_proto_unit(55, 2, 0)
+        roach = _mk_proto_unit(110, 0, 0)
+        observer = _mk_proto_unit(82, 1, 0)
+        self.assertEqual(a.combat_stop([banshee], [roach, observer], True, 280), (None, 0))
+        self.assertEqual(a.combat_stop([banshee], [roach], True, 280), ("ko_incapable_survivors", 1))
+        self.assertEqual(a.combat_stop([roach], [banshee], True, 280), ("ko_incapable_survivors", 2))
+        self.assertEqual(a.combat_stop([roach], [banshee], True, 8), (None, 0))
+        marine = _mk_proto_unit(48, 3, 0)
+        self.assertEqual(a.combat_stop([marine], [observer], True, 280), ("ko_unarmed_only", 1))
+        self.assertEqual(a.combat_stop([observer], [observer], True, 280), ("mutual_unarmed", 0))
+        self.assertEqual(a.combat_stop([roach], [marine], True, 280), (None, 0))
+        self.assertEqual(a.combat_stop([], [marine], True, 280), ("ko_eliminated", 2))
+        self.assertEqual(a.combat_stop([marine], [], True, 280), ("ko_eliminated", 1))
+        self.assertEqual(a.combat_stop([], [], True, 280), ("mutual_eliminated", 0))
+        self.assertEqual(a.combat_stop([marine], [observer], True, 100, True), (None, 0))
+
+    def test_ground_attack_must_be_observed_before_crediting_a_transformation_or_spray(self):
+        a = self.arena
+        cor = _mk_proto_unit(112, 2, 0)
+        nexus = _mk_proto_unit(59, 0, 0)
+        probe = _mk_proto_unit(84, 1, 0)
+        self.assertEqual(a.combat_stop([cor], [nexus, probe], True, 48), (None, 0))
+        viking = _mk_proto_unit(35, 3, 0)
+        overseer = _mk_proto_unit(129, 5, 0)
+        ultra = _mk_proto_unit(109, 1, 0)
+        self.assertEqual(a.combat_stop([viking], [overseer, ultra], True, 48), (None, 0))
+        bane = _mk_proto_unit(9, 3, 0)
+        self.assertEqual(a.combat_stop([bane], [nexus], True, 48), (None, 0))
+
     def test_stasis_records_unique_victims_and_penalizes_mass_freezes(self) -> None:
         seen = {}
         spec = types.SimpleNamespace(non_combat_objective="stasis-and-utility",

@@ -129,6 +129,18 @@ class TacticsTests(unittest.TestCase):
         self.assertEqual(row["baseline_provenance"]["commit_id"], "baseline")
         self.assertEqual(len(row["provenance"]["sha256"]), 64)
 
+    def test_surviving_forces_are_outcomes_and_not_fixture_requirements(self):
+        base = scenario(scoring_mode="combat", win_type="points", end_reason="max_loops",
+                        p1_end_types={"raven": 2}, p2_end_types={"roach": 11},
+                        p1_survivor_hp_shortfall=0, p2_survivor_hp_shortfall=35)
+        other = dict(base, p1_end_types={"raven": 2, "marine": 9},
+                     p2_end_types={"roach": 12}, p2_survivor_hp_shortfall=140)
+        [pair] = self.pair(report(other), report(base))
+        self.assertEqual(pair["delta"], 0)
+        self.assertEqual(pair["baseline_metrics"]["p1_end_types"], {"raven": 2})
+        self.assertEqual(pair["metrics"]["p2_survivor_hp_shortfall"], 140)
+        self.assertEqual(pair["baseline_metrics"]["p2_survivor_hp_shortfall"], 35)
+
     def test_mining_measurements_stay_with_their_arm(self):
         base = scenario(minerals_gathered=450, max_idle_cargo_loops=0,
                         idle_mineral_carriers_end=0, mining_uptime_basis="active-order")

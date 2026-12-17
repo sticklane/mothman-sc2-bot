@@ -120,6 +120,7 @@ UNIT_IDS: dict[str, int] = {
     "hellbat": 484,
     "ghost": 50,
     "raven": 56,
+    "auto-turret": 31,
     "thor": 52,
     "thor-ap": 691,
     "viking-fighter": 35,
@@ -246,6 +247,7 @@ UNIT_VALUES: dict[int, float] = {
     484: 100.0,   # hellbat
     50: 337.5,    # ghost
     56: 400.0,    # raven
+    31: 0.0,      # Auto-Turret costs energy only
     52: 600.0,    # thor
     691: 600.0,   # thor-ap (high-impact payload)
     35: 262.5,    # viking-fighter
@@ -497,7 +499,7 @@ def strip_hidden_enemy_townhall_from_obs(
 
 TOWNHALL_IDS = {18, 59, 86, 100, 101, 130, 132}
 STRUCTURE_IDS = {
-    130, 132, 18, 23, 24, 19, 47, 21, 27, 28, 29, 25,
+    31, 130, 132, 18, 23, 24, 19, 47, 21, 27, 28, 29, 25,
     59, 66, 60, 1910, 62, 133, 72, 69, 67, 71,
     86, 100, 101, 92, 90, 99, 98, 142, 95,
 }
@@ -599,7 +601,7 @@ GROUND_ONLY_WEAPON_IDS = {
 }
 AIR_ONLY_WEAPON_IDS = {112, 23, 99}  # corruptor, missile-turret, spore-crawler
 BOTH_WEAPON_IDS = {
-    48, 50, 52, 691, 498, 500, 692, 57,                  # Terran G+A (incl. thor-ap)
+    31, 48, 50, 52, 691, 498, 500, 692, 57,                  # Terran G+A (incl. thor-ap)
     74, 77, 141, 80, 79, 496, 10, 66,                    # Protoss G+A (incl. mothership, photon-cannon)
     688, 690, 107, 117, 108, 126, 125,                   # Zerg G+A
 }
@@ -730,6 +732,62 @@ def side_can_damage_other(atk_units: list[Any], def_units: list[Any], is_dummy: 
                 ):
                     return True
     return False
+
+
+def survivor_hp_shortfall(units: list[Any], start_hp: dict[int, float]) -> float:
+    """Net missing HP and shields on visible survivors. Includes self costs such as Stim."""
+    return round(sum(
+        max(0.0, start_hp[u.tag] - u.health - u.shield) for u in units if u.tag in start_hp
+    ), 1)
+
+
+def can_finish_survivors(attackers: list[Any], defenders: list[Any]) -> bool:
+    """Require repeatable fire in the current mode against every surviving target."""
+    ground = air = False
+    for unit in attackers:
+        uid = int(unit.unit_type)
+        if uid in (9, 115, 31, 489, 693):  # Banelings self-destruct. Turrets and Locusts expire.
+            continue
+        if uid not in UNIT_VALUES:
+            continue
+        # A future spell, unload or transformation must actually happen first.
+        cg, ca = _uid_attack_caps_basic(uid, 0.0, attackers, is_dummy=True)
+        ground |= cg
+        air |= ca
+        if ground and air:
+            return True
+    return all(
+        air if getattr(d, "is_flying", False) or int(d.unit_type) in AIR_UNIT_IDS else ground
+        for d in defenders
+    )
+
+
+def combat_stop(p1u: list[Any], p2u: list[Any], p2_is_dummy: bool,
+                fight_elapsed: int, spell_wait_hold: bool = False) -> tuple[str | None, int]:
+    """Resolve eliminations now. Leave conditional advantages to the combat clock."""
+    if not p1u and not p2u:
+        return "mutual_eliminated", 0
+    if not p2u:
+        return "ko_eliminated", 1
+    if not p1u:
+        return "ko_eliminated", 2
+    if spell_wait_hold:
+        return None, 0
+    p1_can = side_can_damage_other(p1u, p2u)
+    p2_can = side_can_damage_other(p2u, p1u, is_dummy=p2_is_dummy)
+    if p1_can and p2_can:
+        return None, 0
+    if not p1_can and not p2_can:
+        if not count_combat_capable(p1u) and not count_combat_capable(p2u, p2_is_dummy):
+            return "mutual_unarmed", 0
+        return ("mutual_incapable", 0) if fight_elapsed >= 24 else (None, 0)
+    attackers, defenders = (p1u, p2u) if p1_can else (p2u, p1u)
+    if not can_finish_survivors(attackers, defenders):
+        return None, 0
+    side = 1 if p1_can else 2
+    if not count_combat_capable(defenders, is_dummy=p1_can and p2_is_dummy):
+        return "ko_unarmed_only", side
+    return ("ko_incapable_survivors", side) if fight_elapsed >= 24 else (None, 0)
 
 
 # -----------------------------------------------------------------------------
@@ -4699,6 +4757,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "p2_start_cnt": 0,
                         "p1_start_types": {},
                         "p2_start_types": {},
+                        "last_forces": ([], []),
+                        "start_hp": {},
                         "p1_start_val": 0.0,
                         "p2_start_val": 0.0,
                         "p1_alive_cnt": 0,
@@ -5876,6 +5936,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
                             "p2_start_types": dstate["p2_start_types"],
+                            "p1_end_types": units_type_counts(dstate["last_forces"][0]),
+                            "p2_end_types": units_type_counts(dstate["last_forces"][1]),
+                            "p1_survivor_hp_shortfall": survivor_hp_shortfall(dstate["last_forces"][0], dstate["start_hp"]),
+                            "p2_survivor_hp_shortfall": survivor_hp_shortfall(dstate["last_forces"][1], dstate["start_hp"]),
                             "p1_alive_cnt": dstate["p1_alive_cnt"],
                             "p2_alive_cnt": dstate["p2_alive_cnt"],
                             "p1_combat_alive_cnt": dstate["p1_combat_alive_cnt"],
@@ -7168,6 +7232,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_ability_counts"] = {}
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
+                                        dstate["last_forces"] = ([], [])
                                         dstate["cover_observation"] = {}
                                         dstate["p2_start_cnt"] = 0
                                         dstate["p1_start_val"] = 0.0
@@ -7298,6 +7363,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["prev_unit_hp_map"] = {
                                                 u.tag: float(u.health) + float(u.shield) for u in (p1u + p2u)
                                             }
+                                            # Initial health overrides below update this map in place.
+                                            # Subsequent combat ticks replace the previous-frame map.
+                                            dstate["start_hp"] = dstate["prev_unit_hp_map"]
                                             dstate["p1_start_cnt"] = p1_tot_c
                                             dstate["p2_start_cnt"] = p2_tot_c
                                             dstate["p1_start_types"] = units_type_counts(p1u)
@@ -7506,6 +7574,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["p2_pre_cloak_pending"] = True
                                         if dstate["p1_start_cnt"] > 0:
                                             p2_is_dummy = (opp_mode != "self")
+                                            dstate["last_forces"] = (p1u, p2u)
                                             dstate["p1_alive_cnt"] = p1_tot_c
                                             dstate["p2_alive_cnt"] = p2_tot_c
                                             dstate["p1_combat_alive_cnt"] = count_combat_capable(p1u, is_dummy=False)
@@ -7714,27 +7783,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     end_reason = "non_combat_objective_complete"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "non_combat_complete"
-                                            elif not p1u and not p2u:
-                                                end_reason = "mutual_eliminated"
-                                            elif not p2u:
-                                                end_reason, ko_side = "ko_eliminated", 1
-                                            elif not p1u:
-                                                end_reason, ko_side = "ko_eliminated", 2
-                                            elif dstate["p1_combat_alive_cnt"] == 0 and dstate["p2_combat_alive_cnt"] == 0 and not spell_wait_hold:
-                                                end_reason = "mutual_unarmed"
-                                            elif dstate["p2_combat_alive_cnt"] == 0 and dstate["p1_combat_alive_cnt"] > 0 and not spell_wait_hold:
-                                                end_reason, ko_side = "ko_unarmed_only", 1
-                                            elif dstate["p1_combat_alive_cnt"] == 0 and dstate["p2_combat_alive_cnt"] > 0 and not spell_wait_hold:
-                                                end_reason, ko_side = "ko_unarmed_only", 2
-                                            elif fight_elapsed >= 24 and not spell_wait_hold:
-                                                p1_can = side_can_damage_other(p1u, p2u, is_dummy=False)
-                                                p2_can = side_can_damage_other(p2u, p1u, is_dummy=p2_is_dummy)
-                                                if not p1_can and not p2_can:
-                                                    end_reason = "mutual_incapable"
-                                                elif p1_can and not p2_can:
-                                                    end_reason, ko_side = "ko_incapable_survivors", 1
-                                                elif p2_can and not p1_can:
-                                                    end_reason, ko_side = "ko_incapable_survivors", 2
+                                            else:
+                                                end_reason, ko_side = combat_stop(
+                                                    p1u, p2u, p2_is_dummy, fight_elapsed, spell_wait_hold
+                                                )
 
                                             if end_reason is None and scen.scoring_mode not in ("mineral-defense", "worker-runby", "non-combat"):
                                                 has_live_locust_wave = any(u.unit_type in (489, 693) for u in p2u)
