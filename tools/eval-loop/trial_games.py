@@ -118,3 +118,6 @@ def after_external(source, snapshots, run_pair):
         record("failed", 1)
         raise
     record("completed", 0)
+    from rollout import after_batch
+
+    after_batch(release)

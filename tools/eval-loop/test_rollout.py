@@ -38,6 +38,13 @@ class RolloutTests(unittest.TestCase):
     def advance(self):
         return rollout.advance(self.state, Path("."), "b" * 40)[0]
 
+    def test_worker_finishes_without_waiting_for_timer(self):
+        self.paired.update(gained=8, lost=1)
+        rollout.after_batch(self.state)
+        self.assertFalse(read(self.state / "trial.json")["active"])
+        self.assertIn("48/48", read(self.state / "status.json")["message"])
+        self.assertTrue(read(self.state / "decision.json")["eligible"])
+
     def test_holds_one_change_while_main_moves(self):
         self.paired.update(pairs=16, eligible=False, reasons=["need games"])
         self.assertEqual(self.advance(), "hold")

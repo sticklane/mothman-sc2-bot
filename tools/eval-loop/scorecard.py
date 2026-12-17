@@ -274,7 +274,7 @@ def recent_summary(root, latest):
     return (
         f"<p>Since {since:%Y-%m-%d %H:%M} UTC · {len(games)} games against other teams · "
         f"{counts['win']}W / {counts['tie']}D / {counts['loss']}L · {counts['delta']:+d} net Elo. "
-        f"{counts['after']} games started since each bot’s latest upload.</p>"
+        f"{counts['after']} {'game' if counts['after'] == 1 else 'games'} started after the respective bot’s latest upload.</p>"
     )
 
 

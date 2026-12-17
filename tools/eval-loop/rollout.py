@@ -1,5 +1,6 @@
 """Keep one reference and one challenger fixed while ordinary development continues."""
 
+import fcntl
 import re
 import sys
 from pathlib import Path
@@ -41,6 +42,43 @@ def decision(state, trial, reference):
     }
 
 
+def record(state, trial, reference):
+    report = decision(state, trial, reference)
+    local = report["local"]
+    if local["pairs"] >= SAMPLE:
+        trial.update(active=False, qualified=local["eligible"])
+        release.save(state / "trial.json", trial)
+    release.save(state / "decision.json", dict(**report, trial=trial, at=release.now()))
+    return report
+
+
+def after_batch(state):
+    """A timer check and a worker completion must never replace each other's state."""
+    with (state / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not (state / "reference.json").exists():
+            return
+        trial = read(state / "trial.json")
+        if not trial.get("active"):
+            return
+        report = record(state, trial, read(state / "reference.json"))
+        local = report["local"]
+        message = (
+            f"Paired SC2 games · {local['pairs']}/{SAMPLE} complete · "
+            f"{local['gained']} improved and {local['lost']} worsened. "
+        )
+        if local["pairs"] < SAMPLE:
+            message += "Keeping the same two builds for the next batch."
+        elif report["reasons"]:
+            message += report["reasons"][0]
+        else:
+            message += "Ready for v2 package checks."
+        release.save(state / "status.json", {"at": release.now(), "message": message})
+
+
 def advance(state, source, head):
     """Select a frozen change once. Keep the last decision visible between checks."""
     path = state / "trial.json"
@@ -68,12 +106,8 @@ def advance(state, source, head):
             "head": head,
         }
         release.save(path, trial)
-    report = decision(state, trial, reference)
+    report = record(state, trial, reference)
     local = report["local"]
-    if local["pairs"] >= SAMPLE:
-        trial.update(active=False, qualified=local["eligible"])
-        release.save(path, trial)
-    release.save(state / "decision.json", dict(**report, trial=trial, at=release.now()))
     if not report["eligible"]:
         return (
             "hold",
@@ -148,6 +182,8 @@ def prepare(state, source, head):
     import arena_policy as policy
 
     if policy.prior_packages(head) == policy.BROKEN:
+        if not (state / "trial.json").is_file():
+            return "hold", "Waiting for the verified repair snapshot"
         # Keep the emergency release on the original repair while main evolves.
         trial = read(state / "trial.json")
         require(
