@@ -5,6 +5,7 @@ Only count full raw API selections recorded on the command's own game loop.
 """
 
 import sys
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,8 +226,8 @@ def describe(event):
     return name, target
 
 
-def selected_orders(events, user):
-    """Share one selection decoder across all detectors for the full game."""
+def selected_orders(events, user, camera):
+    """Decode selected orders and retain the user's camera centers in one pass."""
     selected = set()
     selection_tick = None
     for event in expand_commands(events):
@@ -234,7 +235,12 @@ def selected_orders(events, user):
         if (event.get("_userid") or {}).get("m_userId") != user:
             continue
         kind = event["_event"].rsplit(".", 1)[-1]
-        if kind == "SSelectionDeltaEvent" and event["m_controlGroupId"] == 10:
+        if kind == "SCameraUpdateEvent" and event.get("m_target"):
+            point = event["m_target"]
+            if camera and camera[-1][0] == tick:
+                camera.pop()
+            camera.append((tick, point["x"] / 256, point["y"] / 256))
+        elif kind == "SSelectionDeltaEvent" and event["m_controlGroupId"] == 10:
             selection_tick = tick
             delta = event["m_delta"]
             selected = (
@@ -295,6 +301,22 @@ def changed_destinations(orders):
 # Keep the follow-up horizon aligned with the dashboard's economy periods.
 FOLLOW_UP = round(30 * FPS)
 GATHER = {"SCV": (119, 0), "Probe": (120, 0), "Drone": (184, 0)}
+
+
+def camera_window(camera, target, start, end):
+    """Hold the last center across loops. Before the first center, view is unknown."""
+    index = bisect_right(camera, start, key=lambda p: p[0])
+    result = {"known_at_start": index > 0, "first": None}
+    x, y = target
+    for i in range(max(0, index - 1), len(camera)):
+        tick, cx, cy = camera[i]
+        if tick > end:
+            break
+        # Match the 23 x 15 tile inset used by human-attention-controller.
+        if abs(x - cx) <= 11.5 and abs(y - cy) <= 7.5:
+            result["first"] = max(start, tick)
+            break
+    return result
 
 
 class WorkerMoves:
@@ -379,7 +401,8 @@ def collect(events, user, facts):
     killed = {tag: tick for tick, tag in facts.deaths}
     attacks, attempts, air_focus = [], {}, []
     transfers = WorkerMoves(facts)
-    for tick, selected, event in selected_orders(events, user):
+    camera = []
+    for tick, selected, event in selected_orders(events, user, camera):
         ability = event.get("m_abil") or {}
         code = ability.get("m_abilLink"), ability.get("m_abilCmdIndex")
         data = event.get("m_data") or {}
@@ -447,6 +470,14 @@ def collect(events, user, facts):
                 )
     for row in rows:
         row["redirects"] = changed_destinations(row["orders"])
+    for move in transfers.moves:
+        start, target = move["tick"], move["target"]
+        end = start + FOLLOW_UP
+        move["camera"] = camera_window(camera, target, start, end)
+        move["camera_after_10s"] = camera_window(
+            camera, target, start + round(10 * FPS), end
+        )
+        move["first_resource"] = min(move["gather"].values(), default=None)
     return OrderEvidence(
         rows,
         attacks,

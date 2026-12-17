@@ -150,6 +150,14 @@ if(data.games){
  update()
 }else{
  const g=data.summary
+ function workerMove(m){
+  const delay=t=>((t-m.tick)/22.4).toFixed(1)
+  const coverage=c=>c?.first!=null?delay(c.first)+(c.known_at_start?'':'*'):c?.known_at_start?'Never':'Unknown'
+  const orders=Object.values(m.gather).sort((a,b)=>a-b)
+  const first=m.first_resource??orders[0]
+  return [time(m.tick/22.4),m.target.map(x=>x.toFixed(1)).join(', '),m.workers,orders.length+m.waiting.length,
+   coverage(m.camera),coverage(m.camera_after_10s),first==null?'None':delay(first),orders.map(delay).join(', '),m.waiting.join(', ')]
+ }
  function encounter(c){
   const events=[c.context,c.outcome].flatMap(part=>
    (part.losses||[]).flatMap((losses,i)=>losses.map(([tick,unit,x,y,killer])=>
@@ -173,7 +181,8 @@ if(data.games){
  table(['Time','Owner','Town hall','Location','Killer','Worker / army gap','Nearby structures','Workers lost before / after'],data.hall_losses.map(h=>[
   '<a href="#t'+Math.max(0,Math.floor((h.tick-672)/672)*30)+'">'+time(h.tick/22.4)+'</a>',h.ours?'Ours':'Enemy',esc(h.unit)+' · '+esc(h.phase),h.at.join(', '),hallCredit(h.killer),h.gap?h.gap.join(' / '):'?',h.nearby?counts(h.nearby):'?',h.workers.join(' / ')]))+'</details>':'')+
  (data.worker_moves?.length?'<details id="recovery"><summary>Group Moves · '+g.delayed_workers+' worker observations without Gather within 30s</summary><p>Moves with five or more workers and 30 seconds of follow-up. Count only survivors still owned as workers. Each tag waits for its first recorded Gather or Smart order on minerals or gas. Further Moves during that wait do not restart the clock. A missing order can reflect building, fighting or an incomplete selection. It does not prove idle time.</p>'+
- table(['Time','Destination','Workers moved','Tracked survivors','Gather delays (s)','Tags without Gather'],data.worker_moves.map(m=>[time(m.tick/22.4),m.target.map(x=>x.toFixed(1)).join(', '),m.workers,Object.keys(m.gather).length+m.waiting.length,Object.values(m.gather).sort((a,b)=>a-b).map(t=>((t-m.tick)/22.4).toFixed(1)).join(', '),m.waiting.join(', ')]))+'</details>':'')+
+ '<p>Times are seconds from Move. Camera columns show when the destination first appears within the 23 × 15 tile inset in each window. The last recorded center carries forward until the next update. This does not establish worker visibility, selection or mining. Never means the destination stayed outside. Unknown or * means the initial center was missing. First resource is the earliest recorded resource order for any tracked survivor.</p>'+
+ table(['Time','Destination','Workers moved','Tracked survivors','In inset (0 to 30s)','In inset (10 to 30s)','First resource (s)','Gather delays (s)','Tags without Gather'],data.worker_moves.map(workerMove))+'</details>':'')+
  (g.low_income?'<details id="mining"><summary>Sustained low income per worker · '+g.low_income+'</summary><p>Each sample over at least 30 seconds shows 24 or more workers and less than 32 minerals plus gas per worker per minute. Check threats, transfers and depleted resources in playback. The tracker does not report idle orders.</p>'+
  '<p>Town halls include depleted and lifted bases. Completions show when additional halls finished during the interval.</p>'+
  table(['Start','End','Samples','Workers at start / end','Mean income per worker / min','Town halls ready / building at start','Completions','Workers lost','Bases lost'],data.low_income.map(r=>[

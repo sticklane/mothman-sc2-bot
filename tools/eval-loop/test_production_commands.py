@@ -112,6 +112,50 @@ class ProductionCommandTests(unittest.TestCase):
         self.assertEqual(row["workers"], 8)
         self.assertEqual(row["waiting"], [4, 5])
         self.assertEqual(row["gather"], {1: 130, 2: 130, 3: 132, 6: 100 + FOLLOW_UP})
+        self.assertEqual(row["first_resource"], 130)
+        self.assertEqual(row["camera"], {"known_at_start": False, "first": None})
+
+    def test_move_camera_uses_only_recorded_centers_for_the_moving_player(self):
+        facts = Tracker(2, last_tick=1000)
+        for tag in range(5):
+            facts.history[tag] = [(0, 2, "Probe")]
+
+        def center(tick, x, y, uid=1):
+            point = {"x": int(x * 256), "y": int(y * 256)}
+            return event("SCameraUpdateEvent", tick, uid, m_target=point)
+
+        def view(*updates):
+            events = [select(100, list(range(5))), move(100), *updates]
+            events.sort(key=lambda e: e["_gameloop"])
+            (row,) = collect(events, 1, facts).worker_moves
+            return row
+
+        # Move destination is (60, 57). A zoom change leaves the center alone.
+        row = view(
+            center(90, 71.5, 49.5), event("SCameraUpdateEvent", 95, m_target=None)
+        )
+        self.assertEqual(row["camera"], {"known_at_start": True, "first": 100})
+        self.assertEqual(
+            row["camera_after_10s"], {"known_at_start": True, "first": 324}
+        )
+        self.assertIsNone(row["first_resource"])
+
+        row = view(
+            center(98, 60, 57, uid=0),
+            center(101, 71.51, 57),
+            center(400, 60, 49.49),
+            center(101 + FOLLOW_UP, 60, 57),
+        )
+        self.assertEqual(row["camera"], {"known_at_start": False, "first": None})
+        self.assertEqual(
+            row["camera_after_10s"], {"known_at_start": True, "first": None}
+        )
+
+        row = view(
+            center(101, 60, 57), center(324, 40, 57), center(100 + FOLLOW_UP, 60, 57)
+        )
+        self.assertEqual(row["camera"], {"known_at_start": False, "first": 101})
+        self.assertEqual(row["camera_after_10s"]["first"], 100 + FOLLOW_UP)
 
     def test_worker_reconciliation_preserves_simultaneous_deaths(self):
         facts = Tracker(2, deaths=[(91, 1), (91, 2)])
