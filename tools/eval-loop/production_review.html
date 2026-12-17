@@ -42,7 +42,7 @@ if(data.games){
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="uploaded"> Updated entries only, started after this bot’s latest upload</label>'+
  '<label><input type="checkbox" id="reversals"> Rapid returns to an earlier Move target</label>'+
- '<label><input type="checkbox" id="opposed"> Both changes exceed 90° from a sampled position</label>'+
+ '<label><input type="checkbox" id="opposed"> Both changes exceed 90° with at least half the group sampled</label>'+
  '<label><input type="checkbox" id="trains"> Grouped Barracks or Larva train commands</label>'+
  '<label><input type="checkbox" id="obstacles"> Banelings attacking obstacles</label>'+
  '<label><input type="checkbox" id="morphs"> Brood Lord morphs against capital ships</label>'+
@@ -233,10 +233,10 @@ if(data.games){
  (data.shades?.length?'<details id="shades"><summary>Adept shade raids · '+data.shades.length+'</summary>'+
  table(['Time','Base','Location','Shades','Ended nearby','Unresolved','Workers killed','Adepts lost','Window'],data.shades.map(w=>[
  time(w.start/22.4),esc(w.base),w.at.join(', '),w.shades,w.ended_near,w.unresolved,w.worker_kills,w.adept_losses,(w.window/22.4).toFixed(1)+'s']))+'</details>':'')+
- (g.reversals?'<details id="reversals"><summary>Rapid returns to an earlier Move target · '+g.reversals+'</summary><p>At least four of the same nonworker units received three recorded Move destinations within two seconds. Each change was at least 12 tiles and the third target was within two tiles of the first. Windows may overlap. Angles compare the three targets from one group center sampled in the three seconds up to the last order. We require at least half the group and at least three units. Short and long clicks can point the same way. The terrain may force a different route.</p>'+
+ (g.reversals?'<details id="reversals"><summary>Rapid returns to an earlier Move target · '+g.reversals+'</summary><p>At least four of the same nonworker units received three recorded Move destinations within two seconds. Each change was at least 12 tiles and the third target was within two tiles of the first. Windows may overlap. Angles compare the three targets from one group center sampled from three seconds before the middle order through the last order. We show samples of at least three units. The angle filter requires at least half the group. Short and long clicks can point the same way. The terrain may force a different route.</p>'+
  table(['Time','Loops','Destinations','Sample center and loop','Changes in bearing','Units','Lost to enemy within 10s','Unit tags'],data.reversals.map(r=>[
  time(r.orders[0][0]/22.4),r.orders.map(o=>o[0]).join(' / '),r.orders.map(o=>o[1].map(n=>n.toFixed(1)).join(', ')).join(' → '),
- r.sample?r.sample.center.join(', ')+' at '+r.sample.tick+' ('+r.sample.count+' units)':'Unknown',
+ r.sample?r.sample.center.join(', ')+' at '+r.sample.tick+' ('+r.sample.count+' of '+r.tags.length+' units)':'Unknown',
  r.sample?r.sample.angles.join('° / ')+'°':'Unknown',
  Object.entries(r.units).map(([u,n])=>n+' '+esc(u)).join(', '),r.lost.length+' / '+r.tags.length,r.tags.join(', ')]))+'</details>':'')+
  (g.train_commands?'<details id="trains"><summary>Grouped training commands · '+g.grouped_trains+' of '+g.train_commands+' observed Barracks or Larva commands</summary>'+

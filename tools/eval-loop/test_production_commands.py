@@ -46,10 +46,10 @@ class ProductionCommandTests(unittest.TestCase):
             facts.indices[tag] = tag + 10
             facts.history[tag].append((100, 1, "Marine"))
 
-        def sample(x):
-            row = dict(tags=[1, 2, 3, 4], orders=[(115, (20, 40)), (131, (60, 40)), (147, (20, 40))])
+        def sample(x, tick=115, size=4):
+            row = dict(tags=list(range(1, size+1)), orders=[(115, (20, 40)), (131, (60, 40)), (147, (20, 40))])
             points = [(99, 1, "Marine", 99, 40, tag + 10) for tag in range(1, 5)]
-            points += [(115, 1, "Marine", x, 40, tag + 10) for tag in range(1, 4)]
+            points += [(tick, 1, "Marine", x, 40, tag + 10) for tag in range(1, 4)]
             points.append((115, 2, "Marine", 90, 40, 14))
             attach_directions([row], facts, points)
             return row.get("sample")
@@ -57,6 +57,9 @@ class ProductionCommandTests(unittest.TestCase):
         self.assertEqual(sample(30)["angles"], [180, 180])
         self.assertTrue(sample(30)["opposed"])
         self.assertFalse(sample(10)["opposed"])
+        self.assertIsNone(sample(30, tick=149))
+        self.assertFalse(sample(30, size=9)["opposed"])
+        self.assertEqual(sample(30, size=9)["count"], 3)
         self.assertIsNone(sample(20))
         facts.history[3][0] = (130, 1, "Marine")
         self.assertIsNone(sample(30))

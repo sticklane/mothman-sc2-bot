@@ -582,7 +582,9 @@ def attach_directions(rows, facts, positions):
         groups = defaultdict(dict)
         for tag in row["tags"]:
             points = samples.get(facts.indices.get(tag), ())
-            start = max(facts.history[tag][0][0], end - round(3 * FPS))
+            if not points:
+                continue
+            start = max(facts.history[tag][0][0], orders[1][0] - round(3 * FPS))
             i = bisect_right(points, (end, math.inf))
             while i and points[i - 1][0] >= start:
                 i -= 1
@@ -593,7 +595,7 @@ def attach_directions(rows, facts, positions):
             continue
         tick = max(groups, key=lambda t: (len(groups[t]), t))
         seen = groups[tick]
-        if len(seen) < 3 or len(seen) * 2 < len(row["tags"]):
+        if len(seen) < 3:
             continue
         x, y = (sum(axis) / len(seen) for axis in zip(*seen.values()))
         vectors = [(a - x, b - y) for _, (a, b) in orders]
@@ -605,7 +607,7 @@ def attach_directions(rows, facts, positions):
             for (a, b), (c, d) in zip(vectors, vectors[1:])
         ]
         row["sample"] = dict(tick=tick, count=len(seen), center=[round(x, 1), round(y, 1)],
-                             angles=[round(a, 1) for a in angles], opposed=min(angles) > 90)
+                             angles=[round(a, 1) for a in angles], opposed=min(angles) > 90 and len(seen) * 2 >= len(row["tags"]))
 
 
 def review_orders(path, side, expected_ticks, positions=()):
