@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+from pathlib import Path
 
 
 def saved_upload(api_get, bot_id, expected_md5):
@@ -40,7 +41,10 @@ def push_targets(specs, before):
         text=True,
     )
     changed = set(diff.splitlines())
-    # Each race ZIP backs three entries. Keep the existing upload order for
-    # v2 and cheese, then update the originals in this same workflow run.
-    targets = [s for s in specs if s[3] in changed and s[2] in {"v1", "v2", "vc"}]
+    if not changed.intersection(s[3] for s in specs):
+        return []
+    from tools.arena_policy import prior_packages, select
+
+    cohorts = select(Path.cwd(), prior_packages(before), changed)
+    targets = [s for s in specs if s[3] in changed and s[2] in cohorts]
     return sorted(targets, key=lambda s: s[2] == "v1")
