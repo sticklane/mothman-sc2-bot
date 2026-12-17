@@ -55,6 +55,20 @@ class TacticsTests(unittest.TestCase):
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
 
+    def test_compare_only_verified_cloaked_starts(self):
+        setup = dict(expected=4, roster_ok=True, observed=4)
+        row = scenario(scoring_mode="combat", win_type="ko", cloak_setup=setup, detector_attack_orders={})
+        new = dict(row, detector_attack_orders={"35": 4, "50": 1})
+        [pair] = self.pair(report(new), report(row))
+        self.assertEqual(pair["delta"], 0)
+        self.assertIn("5 direct attack orders on detectors (4 from Viking fighters)", pair["diagnostic"])
+        self.assertEqual(pair["metrics"]["detector_attack_orders"], new["detector_attack_orders"])
+        for failure in (dict(observed=None), dict(observed=3), dict(roster_ok=False)):
+            bad = dict(row, cloak_setup=dict(setup, **failure))
+            [pair] = self.pair(report(bad), report(bad))
+            self.assertIsNone(pair["delta"])
+            self.assertIn("cloak", pair["diagnostic"])
+
     def test_focus_requires_matching_positions_and_reports_changes_on_losses(self):
         stats = dict(survivors=0, before_loss=1, cooldown_rises=3, first_target="widow-mine",
                      first_loss_loop=40, guards_lost=0, cleared=False)

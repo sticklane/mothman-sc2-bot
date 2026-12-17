@@ -2494,6 +2494,61 @@
        (eqv? (hash-ref u 'display-type 1) 1)
        (not (hash-ref u 'snapshot? #f))))
 
+;; The general engagement filter ignores unarmed scouts. A detector can
+;; still expose a local fighter even when that fighter is busy channeling.
+(define (exposes-fighter? fp detector)
+  (fp-grid-ormap-within
+   (frame-perception-ally-all-grid fp)
+   (fp-entry-x detector) (fp-entry-y detector) SIM-DETECTOR-RADIUS
+   (lambda (ally _d2)
+     (define u (fp-entry-unit ally))
+     (and (not (fp-entry-hallucination? ally))
+          (or (memv (hash-ref u 'cloak 0) '(1 2 4))
+              (hash-ref u 'cloaked #f)
+              (hash-ref u 'burrowed #f))
+          (or (unit-can-hit-air? u) (unit-can-hit-ground? u))))
+   #:include-bldgs? #f))
+
+;; Use spare air-only weapons. Keep the ordinary combat plan when other
+;; air targets or anti-air fire compete for the wing.
+(define (detector-volley fp budget units contacts threats)
+  (and (pair? (frame-perception-enemy-detectors fp))
+       (ormap unit-air-only? units)
+       (not (for/or ([e (in-list threats)])
+              (or (fp-entry-air? e) (eq? (fp-entry-sym e) 'colossus)
+                  (unit-can-hit-air? (fp-entry-unit e)))))
+       (let ()
+         (define ready
+           (for/hasheqv ([u (in-list units)]
+                         #:when (and (unit-air-only? u)
+                                     (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)))
+             (values (uh-tag u) #t)))
+         (for/fold ([best #f] [count 0] #:result best)
+                   ([e (in-list contacts)]
+                    #:break (zero? (hash-count ready))
+                    #:when (and (memq (fp-entry-sym e) MOBILE-DETECTOR-COVER-SYMS)
+                                (positive? (fp-entry-tag e)) (fp-entry-air? e)
+                                (live-weapon-contact? e)
+                                (not (eqv? (hash-ref (fp-entry-unit e) 'cloak 0) 1))
+                                (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                                (exposes-fighter? fp e)))
+           (define tags '())
+           ;; Viking range bounds the air-only weapons, plus both hulls.
+           (define pad (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym e))))
+           (define viking (lookup-sim-unit-profile 'viking))
+           (fp-grid-for-each-within
+            (frame-perception-ally-all-grid fp) (fp-entry-x e) (fp-entry-y e)
+            (+ (current-air-range viking) (sim-unit-profile-radius viking) pad)
+            (lambda (ally d2)
+              (when (hash-ref ready (fp-entry-tag ally) #f)
+                (define p (lookup-sim-unit-profile (uh-mode-sym (fp-entry-unit ally))))
+                (when (<= d2 (sqr (+ (current-air-range p) (sim-unit-profile-radius p) pad)))
+                  (set! tags (cons (fp-entry-tag ally) tags)))))
+            #:include-bldgs? #f)
+           (if (> (length tags) count)
+               (values (cons (fp-entry-tag e) tags) (length tags))
+               (values best count))))))
+
 ;; Phoenixes can shoot while moving. Keep the wing together when a shorter
 ;; range flier can close to firing distance before the next micro beat.
 (define (phoenix-moving-shot wing enemies)
@@ -6878,6 +6933,9 @@
                                (fp-entry-x ae0) (fp-entry-y ae0))]
              [(null? enemy-entries)
               (try-emit-point! 'batch-attack-pos 'attack (map uh-tag air-only-u) ex ey)]
+             [(and (pair? main-u) (= rem 1))
+              ;; Air has nothing to shoot. Save the last command for ground combat.
+              (void)]
              [else
               ;; Only ground enemies present -> keep >=4 air-only units safely 3.0t behind army
               (try-emit-point! 'batch-move 'move (map uh-tag air-only-u)
@@ -9163,6 +9221,16 @@
                  (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u))))
                          rem-units)))))
 
+     (define (fire-on-detector!)
+       (when (> rem 0)
+         (define shot (detector-volley fp budget rem-units raw-enemy-entries enemy-entries))
+         ;; Reserve an order for the rest of the squad, including ground withdrawal.
+         (when (and shot (or (> rem 1) (= (length (cdr shot)) (length rem-units))))
+           (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                              (cdr shot) (car shot) #f #f #f))
+           (set! rem-units (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u))))
+                                   rem-units)))))
+
      ;; Priority 2 & 3: State-Driven Group Micro
      (when (and (> rem 0) (pair? rem-units))
        (cond
@@ -9211,6 +9279,8 @@
                  sq sid fp budget frame rem-units enemy-entries ex ey home-x home-y
                  neutral-units try-emit! try-emit-point! (lambda () rem)
                  #:nat-x nat-x #:nat-y nat-y #:known-enemy-pts known-enemy-pts))
+          (when (and (memq st '(commit stage)) (not early-wipe-disengage-arg?))
+            (fire-on-detector!))
           (when (and (> rem 0) (pair? rem-units))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
@@ -9343,6 +9413,12 @@
                    (and ret-has-home-base?
                         (not kite-back-speed-range-adv?)
                         ret-genuinely-losing?)))
+             ;; Ground pursuers cannot force flying escorts off an immediate shot.
+             ;; Keep a forced group withdrawal intact and never hold up the movers.
+             (when (and (not cohort-retreat-on?)
+                        (not retreating-from-artillery?)
+                        (or (not hard-disengage?) bio-melee-retreat?))
+               (fire-on-detector!))
              (define req-art-standoff
                (if ret-verdict
                    (flmax 18.5 (sim-verdict-standoff-radius ret-verdict)) ; physics: >=18.5t Tempest / >=17.5t Tank safe clearance

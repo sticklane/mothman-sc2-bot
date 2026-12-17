@@ -50,6 +50,7 @@ OPTIONAL_FIXTURE = (
     "feint_setup",
     "focus_check",
     "focus_setup",
+    "cloak_setup",
     "arena_cx",
     "arena_cy",
     "p2_bot",
@@ -93,6 +94,7 @@ METRICS = (
     "non_combat_score",
     "p1_blinks",
     "p1_weapon_activity",
+    "detector_attack_orders",
     "expected_ability_attempted",
     "expected_ability_accepted",
     "p1_ability_accepted",
@@ -178,6 +180,11 @@ def _verdict(report, row):
         or (win_type.endswith("_fail") and result != "loss")
     ):
         return "fault", "contradictory arena verdict"
+    if "cloak_setup" in row:
+        setup = row["cloak_setup"] or {}
+        if (setup.get("roster_ok") is not True or not setup.get("expected")
+                or setup.get("observed") != setup["expected"]):
+            return "excluded", "starting cloak did not cover the requested units"
     if "focus_check" in row and (
         row.get("focus_valid") is not True or not row.get("focus_setup")
         or not row.get("focus_check") or not row.get("focus")
@@ -202,6 +209,13 @@ def _verdict(report, row):
             details += f", workers lost {row['workers_lost']}"
     elif isinstance(row.get("trade_ratio"), (int, float)):
         details += f", trade {row['trade_ratio']:g}x"
+    if "cloak_setup" in row:
+        details += f", {row['cloak_setup']['observed']} started cloaked"
+        if "detector_attack_orders" in row:
+            orders = row["detector_attack_orders"]
+            details += f", {sum(orders.values())} direct attack orders on detectors"
+            if orders.get("35"):
+                details += f" ({orders['35']} from Viking fighters)"
     if "focus_check" in row:
         check, stats = row["focus_check"], row["focus"]
         details += f", first observed target {stats['first_target'] or 'unknown'}"

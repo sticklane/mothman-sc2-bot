@@ -40,6 +40,7 @@
          "tactics-types.rkt")
 
 (provide
+ SIM-DETECTOR-RADIUS
  SIM-STEP-DT-SEC
  SIM-STEPS
  SIM-HORIZON-SEC

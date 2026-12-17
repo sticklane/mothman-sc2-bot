@@ -92,6 +92,42 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
                                           moving_transitions=0, moving_cooldown_rises=0))
         self.assertNotIn("p1_weapon_activity", arena.OrderEvidence().report())
 
+    def test_precloak_uses_first_later_observation_of_each_original_unit(self):
+        roster = [("ghost", 2, 0, 0), ("banshee", 1, 0, 0)]
+        def force(loop, states):
+            units = [NS(tag=tag, unit_type=kind, alliance=1, cloak=state)
+                     for (tag, kind), state in zip([(1, 50), (2, 50), (3, 55)], states)]
+            return NS(game_loop=loop, raw_data=NS(units=units))
+
+        start = force(100, [3, 3, 3])
+        for states, expected in [([4, 2, 1], 3), ([3, 4, 4], 2), ([4], 1)]:
+            ev = arena.OrderEvidence()
+            ev.expect_cloak(100, roster, start.raw_data.units)
+            ev.observe_cloak(start)
+            self.assertIsNone(ev.report()["cloak_setup"]["observed"])
+            ev.observe_cloak(force(104, states))
+            ev.observe_cloak(force(108, [4, 4, 4]))
+            self.assertEqual(ev.report()["cloak_setup"], dict(expected=3, observed=expected, roster_ok=True))
+        self.ev.expect_cloak(100, roster, start.raw_data.units[:-1])
+        self.assertFalse(self.ev.report()["cloak_setup"]["roster_ok"])
+
+    def test_precloak_does_not_require_the_bot_to_cast_cloak_again(self):
+        rows = json.loads(Path(arena.__file__).with_name("arena-scenarios.json").read_text())["scenarios"]
+        spells = {r["id"].split("-")[2]: r.get("expected_abilities") for r in rows
+                  if r.get("p1_pre_cloaked") and "ghost" in [u[0] for u in r["p1_units"]]}
+        self.assertEqual(spells, {"d12": [2714], "d13": [2714], "d14": [1628]})
+
+    def test_count_only_accepted_direct_detector_attacks_by_shooter(self):
+        obs = self.ev.observation
+        caster, target = obs.raw_data.units
+        caster.unit_type, target.unit_type = 35, 129
+        self.ev.expect_cloak(30, [("ghost", 1, 0, 0)], [NS(tag=1, unit_type=50, alliance=1)])
+        self.ev.record(self.state, [order(23, 31, 92, 99), order(23, 31), order(2714, 31)], [1, 2, 1])
+        self.ev.record(self.state, [order(23, 31)], [])
+        target.display_type = 2
+        self.ev.record(self.state, [order(23, 31)], [1])
+        self.assertEqual(self.ev.report()["detector_attack_orders"], {"35": 1})
+
     def test_moving_fire_needs_displacement_and_move_at_both_samples(self):
         def sample(loop, x, cd, order=16, kind=78):
             u = NS(tag=1, unit_type=kind, alliance=1, weapon_cooldown=cd,

@@ -424,6 +424,31 @@ class OrderEvidence:
     weapons: dict = field(default_factory=dict)
     last_weapons: dict = field(default_factory=dict)
     last_weapon_loop: int = -1
+    cloak_start: int = -1
+    cloak_tags: dict = field(default_factory=dict)
+    cloak_setup: dict | None = None
+    detector_orders: Counter = field(default_factory=Counter)
+
+    def expect_cloak(self, loop, roster, units):
+        self.cloak_start = loop
+        self.cloak_tags = {u.tag: u.unit_type for u in units if u.alliance == 1 and u.unit_type in (50, 55)}
+        expected = Counter()
+        for name, n, _, _ in roster:
+            if name in ("ghost", "banshee"):
+                expected[UNIT_IDS[name]] += n
+        self.cloak_setup = dict(expected=sum(expected.values()), observed=None,
+                                roster_ok=bool(expected) and Counter(self.cloak_tags.values()) == expected)
+
+    def observe_cloak(self, obs):
+        # The setup command is external. Check the original units exactly once
+        # on the first later observation, before a later re-cloak could hide a miss.
+        if (self.cloak_setup is not None and self.cloak_setup["observed"] is None
+                and obs.game_loop > self.cloak_start):
+            cloaked = {u.tag for u in obs.raw_data.units
+                       if u.alliance == 1 and self.cloak_tags.get(u.tag) == u.unit_type
+                       and u.cloak in (1, 2, 4)}
+            self.cloak_setup["observed"] = len(cloaked)
+
 
     def observe_weapons(self, obs):
         # Compare consecutive observations of the same tag in the same mode.
@@ -468,6 +493,7 @@ class OrderEvidence:
     def observe(self, obs):
         """Measure the next observed movement separately from command acceptance."""
         self.observation = obs
+        self.observe_cloak(obs)
         self.observe_weapons(obs)
         if not self.pending_blinks:
             return
@@ -548,6 +574,12 @@ class OrderEvidence:
                 target = units.get(cmd.target_unit_tag)
                 target_type = target.unit_type if target is not None else None
                 self.unit_targets[cmd.ability_id, target_type, code] += count
+                if (code == 1 and cmd.ability_id in (23, 3674) and target_type in DETECTOR_IDS
+                        and target.alliance == 4 and target.display_type == 1):
+                    for uid in cmd.unit_tags:
+                        shooter = units.get(uid)
+                        if shooter is not None and shooter.alliance == 1:
+                            self.detector_orders[str(shooter.unit_type)] += 1
                 if key in self.samples:
                     continue
             tag = cmd.unit_tags[0] if cmd.unit_tags else None
@@ -600,6 +632,8 @@ class OrderEvidence:
         ]
         return {"p1_order_samples": list(self.samples.values()),
                 "p1_unit_targets": targets,
+                **({"cloak_setup": self.cloak_setup,
+                    "detector_attack_orders": dict(self.detector_orders)} if self.cloak_setup is not None else {}),
                 **({"p1_weapon_activity": {kind: dict(counts) for kind, counts in self.weapons.items()}}
                    if self.weapons else {}),
                 **({"p1_blinks": self.blinks} if self.blinks else {}),
@@ -2715,6 +2749,9 @@ def format_stream_jsonl_record(
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):
             payload[key] = rec.get(key)
+    if "cloak_setup" in rec:
+        payload["cloak_setup"] = rec["cloak_setup"]
+        payload["detector_attack_orders"] = rec["detector_attack_orders"]
     if "focus_check" in rec:
         for key in ("focus_check", "focus_setup", "focus_valid", "focus"):
             payload[key] = rec.get(key)
@@ -8026,6 +8063,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     ]
                                                     await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=g_acts)))
                                             if scen.p1_pre_cloaked:
+                                                dstate["order_evidence"].expect_cloak(gl, scen.p1_units, p1u)
                                                 await _issue_pre_cloak(sc2_ws, obs)
                                             if scen.p2_pre_cloaked:
                                                 dstate["p2_pre_cloak_pending"] = True
