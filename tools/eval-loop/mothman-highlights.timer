@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for new Mothman highlights
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

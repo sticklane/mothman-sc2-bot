@@ -344,50 +344,60 @@ def comparison(root, job):
     )
 
 
+def game_video(folder, key, title):
+    """Reserve inline playback and its poster for frames from the SC2 client."""
+    if not re.fullmatch(r"[a-z0-9-]+", key):
+        return ""
+    video = folder / (key + ".game.mp4")
+    if not video.is_file() or not video.stat().st_size:
+        return ""
+    poster = video.with_suffix(".jpg")
+    preview = f' poster="highlights/{poster.name}"' if poster.is_file() else ""
+    return (f'<video controls playsinline preload="none" aria-label="{escape(title)}"'
+            f'{preview} src="highlights/{video.name}"></video>')
+
+
 def order_panel(root):
     folder = root / "highlights"
     study = document(folder / "orders.json")
     cards = []
+    players = 0
     for row in study.get("examples", []):
         key = row["video"]
-        if len(key) != 64 or not all(c in "0123456789abcdef" for c in key):
+        if not re.fullmatch(r"[a-f0-9]{64}", key):
             return ""
-        if not (folder / (key + ".mp4")).is_file():
-            return ""
-        title = escape(row["title"])
+        video = game_video(folder, key, row["title"])
+        players += bool(video)
         ours, theirs = row["losses"]
         cards.append(f"""<article><small>{escape(row["label"])} · {clock(row["loop"])}</small>
-        <h3>{title}</h3><p>{escape(row["decision"])}</p>
-        <video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{key}.mp4"></video>
-        <p><b>{ours} defenders and {theirs} attackers lost</b> in this view.</p>
+        <h3>{escape(row["title"])}</h3><p>{escape(row["decision"])}</p>{video}
+        <p><b>{ours} defenders and {theirs} attackers lost</b> in the next {int(study["seconds"])} seconds nearby.</p>
         <p>{escape(row["note"])}</p>
         <a href="play/index.html#{escape(row["sha"])}:{int(row["side"])}">Review the replay</a></article>""")
     if len(cards) != 2:
         return ""
-    return f"""<section id="decisions"><small>Decision review · Tactical replays</small>
-    <h2>{escape(study["question"])}</h2>
-    <p>Both clips start at the order marked in gold. Green shows the defenders. Crosses mark deaths over the next {int(study["seconds"])} seconds.</p>
-    <div class="filters"><button id="play-pair">Play both from the start</button></div>
+    play = ('<div class="filters"><button id="play-pair">Play both from the start</button></div>'
+            if players == 2 else "")
+    return f"""<section id="decisions"><small>Decision review</small>
+    <h2>{escape(study["question"])}</h2>{play}
     <div class="clips">{"".join(cards)}</div><p>{escape(study["test"])}</p></section>"""
 
 
 def featured_clips(root):
-    """Keep selected replay studies visible when the live playlist rotates."""
+    """Keep annotated diagrams and replay notes in their own studies."""
     folder = root / "highlights"
     cards = []
     for item in document(folder / "studies.json").get("items", []):
         key = item.get("key", "")
         if not re.fullmatch(r"[a-z][a-z0-9-]+", key):
             continue
-        if not all((folder / (key + ext)).is_file() for ext in (".mp4", ".jpg")):
-            continue
         report = item.get("report", "")
         if not re.fullmatch(r"situations-[0-9]+[.]html", report) or not (root / report).is_file():
             continue
-        title = escape(item["title"])
+        video = game_video(folder, key, item["title"])
         cards.append(f"""<article id="{key}"><small>Replay study</small>
-        <h3>{title}</h3><video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{key}.mp4"></video>
-        <p>{escape(item["caption"])}</p><a href="{report}#{key}">See the replay and analysis</a></article>""")
+        <h3><a href="{report}#{key}">{escape(item["title"])}</a></h3>{video}
+        <p>{escape(item["caption"])}</p></article>""")
     return cards
 
 
@@ -396,21 +406,22 @@ def gallery(root):
     cards = []
     for job in document(out / "playlist.json").get("items", []):
         key = job["key"]
-        native = out / (key + ".game.mp4")
-        video = native if native.exists() else out / (key + ".mp4")
-        if not video.is_file():
+        if not re.fullmatch(r"[a-z0-9-]+", key):
             continue
-        label = "SC2 footage" if video == native else "Tactical replay"
-        title = escape(job["title"])
+        video = game_video(out, key, job["title"])
+        label = "SC2 footage" if video else "Replay analysis"
         note, link = comparison(root, job)
-        cards.append(f"""<article><small>{label} · {escape(job["revision"][:8])} · {job["result"]}</small>
-        <h3>{title}</h3><video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{video.name}"></video>
+        cards.append(f"""<article><small>{label} · {escape(job["revision"][:8])} · {escape(job["result"])}</small>
+        <h3>{escape(job["title"])}</h3>{video}
         <p>{escape(job["caption"])}</p>{note}{link}</article>""")
-    cards.extend(featured_clips(root))
-    if not cards:
+    studies = featured_clips(root)
+    if not cards and not studies:
         return ""
-    return f"""<section id="clips"><h2>Fights from this run</h2><p>Tactical replays show recorded losses and building sites. Pro comparisons cover a local 30-second window that can extend beyond the clip. Use fullscreen for a closer look.</p>
-    <div class="clips">{"".join(cards)}</div></section>"""
+    archive = (f'<details><summary>Replay studies and annotated diagrams ({len(studies)})</summary>'
+               f'<div class="clips">{"".join(studies)}</div></details>' if studies else "")
+    return f"""<section id="clips"><h2>Fights from this run</h2>
+    <p>SC2 footage uses observer vision. Pro comparisons cover a local 30-second window that can extend beyond the clip.</p>
+    <div class="clips">{"".join(cards)}</div>{archive}</section>"""
 
 
 def new_references(root):

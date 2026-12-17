@@ -63,7 +63,7 @@ class ReviewTest(unittest.TestCase):
             request.assert_called_once()
         self.assertEqual(path.read_bytes(), data)
 
-    def test_order_review_needs_both_clips(self):
+    def test_order_review_needs_both_native_clips_for_synchronized_playback(self):
         folder = self.root / "highlights"
         folder.mkdir()
         rows = [
@@ -91,10 +91,14 @@ class ReviewTest(unittest.TestCase):
             )
         )
         (folder / (rows[0]["video"] + ".mp4")).touch()
-        self.assertEqual(order_panel(self.root), "")
+        self.assertNotIn("<video", order_panel(self.root))
+        (folder / (rows[0]["video"] + ".game.mp4")).write_bytes(b"native")
+        self.assertNotIn('id="play-pair"', order_panel(self.root))
+        (folder / (rows[1]["video"] + ".game.mp4")).write_bytes(b"native")
         (folder / (rows[1]["video"] + ".mp4")).touch()
         html = order_panel(self.root)
         self.assertEqual(html.count("<video"), 2)
+        self.assertIn('id="play-pair"', html)
         self.assertIn("A &amp; B", html)
         self.assertIn("6 defenders and 2 attackers", html)
 
@@ -280,11 +284,13 @@ class ReviewTest(unittest.TestCase):
         ]}))
         (self.root / row["report"]).touch()
         (folder / "early-pull.mp4").touch()
-        self.assertEqual(gallery(self.root), "")
+        self.assertNotIn("<video", gallery(self.root))
         (folder / "early-pull.jpg").touch()
         (folder / "playlist.json").write_text('{"items":[]}')
         html = gallery(self.root)
-        self.assertEqual(html.count("<video"), 1)
+        self.assertNotIn("<video", html)
+        (folder / "early-pull.game.mp4").write_bytes(b"native")
+        self.assertEqual(gallery(self.root).count("<video"), 1)
         self.assertIn("A &amp; B", html)
         self.assertIn("&lt;tag&gt;", html)
         self.assertIn('href="situations-2.html#early-pull"', html)
@@ -323,7 +329,30 @@ class ReviewTest(unittest.TestCase):
         out.mkdir()
         (out / "playlist.json").write_text(json.dumps({"items": [job]}))
         (out / "game.mp4").touch()
-        self.assertIn("Tactical replay", gallery(self.root))
+        self.assertNotIn("<video", gallery(self.root))
         (out / "game.game.mp4").touch()
+        self.assertNotIn("<video", gallery(self.root))
+        (out / "game.game.mp4").write_bytes(b"native")
+        (out / "game.game.jpg").write_bytes(b"frame")
         self.assertIn("SC2 footage", gallery(self.root))
+        self.assertIn('poster="highlights/game.game.jpg"', gallery(self.root))
+        self.assertIn('src="highlights/game.game.mp4"', gallery(self.root))
         self.assertIn("A &amp; B", gallery(self.root))
+
+
+class NativeCameraTests(unittest.TestCase):
+    def test_camera_tracks_cluster_even_if_another_base_is_under_attack(self):
+        from run_clips import camera_track
+
+        events = [
+            (80, 1, "SCV", 27, 125),
+            (100, 1, "SCV", 28, 124),
+            (100, 2, "Tank", 45, 160),
+            (510, 1, "SCV", 42, 123),
+            (530, 1, "SCV", 40, 125),
+        ]
+        aim = camera_track(events)
+        self.assertEqual(aim(100), (27.5, 124.5))
+        self.assertEqual(aim(500), (41, 124))
+        with self.assertRaises(ValueError):
+            camera_track([])

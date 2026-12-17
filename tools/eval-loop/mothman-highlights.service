@@ -1,0 +1,13 @@
+[Unit]
+Description=Render Mothman dashboard highlights in the SC2 client
+ConditionPathExists=/dev/dri
+ConditionPathExists=%h/sc2-local-arena/eval-loop/runtime/highlights/playlist.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sc2-local-arena/eval-loop
+Environment=TMPDIR=%h/sc2-local-arena
+ExecStart=/usr/bin/python3 -Bu run_clips.py --playlist
+TimeoutStartSec=30min
+Nice=15
+UMask=0077

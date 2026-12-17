@@ -22,3 +22,17 @@ if ! systemctl --user is-active --quiet mothman-local-eval.service; then
 fi
 systemctl --user enable --now mothman-local-eval.service
 systemctl --user is-active mothman-local-eval.service
+
+if [[ -d /dev/dri ]]; then
+  systemd-analyze --user verify ./mothman-highlights.service ./mothman-highlights.timer
+  for item in mothman-highlights.service mothman-highlights.timer; do
+    target="$HOME/.config/systemd/user/$item"
+    if [[ -e "$target" ]] && ! cmp -s "$item" "$target"; then
+      echo "A different unit already exists at $target" >&2
+      exit 1
+    fi
+    install -m 644 "$item" "$target"
+  done
+  systemctl --user daemon-reload
+  systemctl --user enable --now mothman-highlights.timer
+fi

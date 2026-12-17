@@ -63,6 +63,14 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Dashboard footage and results
+
+Open `runtime/index.html` to review paired results. Both the schedule and the history open an offline comparison page. Read exclusions before comparing results. The scheduler data downloads remain available below the schedule.
+
+On a host with graphics support, `start-host.sh` enables `mothman-highlights.timer`. Its separate worker renders the current playlist through the local SC2 client. It retries incomplete footage without holding the replay reviewer or scheduler. Check `journalctl --user -u mothman-highlights.service` for errors. To refresh immediately run `systemctl --user start --no-block mothman-highlights.service`. Replay studies retain their annotated diagrams. Only SC2 video and frames from that video appear in the main players.
+
+For each fight, watch how units arrive, whether support stays in range and where survivors move. Compare the recorded orders with deaths, production and the matching pro windows. Verify the camera follows the group described, especially during simultaneous raids. Use the actual build on each side, since a frozen opponent may still have a defect that was fixed later.
+
 ## Mining after an evacuation
 
 For mineral-defense drills, compare minerals_gathered and workers_lost on both arms before interpreting the win or loss. With mining_uptime_basis set to active-order, mining_uptime_pct counts observations where the first order is a mining or return command, divided by observations of the starting number of workers. A move with cargo or a queued gather behind a move earns no credit. Older reports counted carrying minerals alone. Keep those percentages separate.

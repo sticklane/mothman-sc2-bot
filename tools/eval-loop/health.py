@@ -6,9 +6,9 @@ from html import escape
 from pathlib import Path
 
 from games import document, logged, overview, verdict
-from ladder_worker import reviewed_pairs
 from loop import read
 from progress import progress
+from result_pages import result_page
 from roach_review import panel as roach_panel
 from scorecard import gallery, ladder, new_references, order_panel, scorecard
 
@@ -228,8 +228,8 @@ def history(root, revision):
                 result = "Run failed. No verdict on the bot."
                 file = "worker.log"
             else:
-                file = "comparison.json"
-                result = outcome(lane, reviewed_pairs(path, read(path / file)))
+                page, result = result_page(path, lane, NAMES[lane], outcome)
+                file = page.name
                 current |= version == revision
             review = (
                 f' · <a href="{rel}/review/index.html">Review games</a>'
@@ -352,11 +352,15 @@ def render(state, lanes, root, filename="index.html"):
                     else "Earlier result"
                 )
                 if path.is_file():
-                    evidence.append(link(path, text))
+                    try:
+                        page, _ = result_page(out, lane, NAMES[lane], outcome)
+                        evidence.append(link(page, text))
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        evidence.append("Comparison unavailable")
                 if (out / "review/index.html").exists():
                     evidence.append(link(out / "review/index.html", "Review"))
                 if (out / "report_error.json").exists():
-                    evidence.append(link(out / "report_error.json", "Report error"))
+                    evidence.append("Game review failed")
             rows.append(
                 f"<tr><td>{NAMES[lane]}</td><td>{label}</td><td>{' &nbsp; '.join(evidence) or 'No result'}</td></tr>"
             )
@@ -375,30 +379,80 @@ def render(state, lanes, root, filename="index.html"):
     )
     page = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Mothman • Local evaluation</title><style>
-body{margin:3vw auto;max-width:1040px;padding:0 5vw;background:#10191e;color:#e0eceb;font:16px/1.6 system-ui}
-h1{font-size:clamp(34px,5vw,56px);letter-spacing:-.05em;margin:.1em 0}small,th{letter-spacing:.1em;text-transform:uppercase;font-size:12px;color:#91b3bc}
-table{border-collapse:collapse;width:100%;text-align:left}td,th{padding:13px 8px;border-bottom:1px solid #2b434c}a,b{color:#71dec0}code{overflow-wrap:anywhere}
-.warn{color:#ffcb83;padding:14px;background:#34291e;border-left:3px solid #ffcb83}section{overflow-x:auto}p{color:#b7caca}
-
-.panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:20px 0}
-td{vertical-align:top;white-space:pre-line}td:first-child{white-space:nowrap}code{color:#a2bcc5}
-ul{padding-left:1.1em;color:#d1dfdf}article{display:flex;flex-direction:column}article p{margin:0 0 10px}.active .note{margin-top:auto;padding-top:10px}
-article{padding:20px 24px;border:1px solid #385059;border-radius:12px;background:#17242a}
-.active{border-color:#71dec0}.active small{color:#71dec0}h2{margin:.25em 0 .45em;line-height:1.25}
+*{box-sizing:border-box}
+html{scroll-padding-top:4.5rem}
+body{max-width:1200px;margin:24px auto 80px;padding:0 clamp(12px,4vw,40px);background:#0d151b;color:#e0eceb;font:16px/1.5 system-ui;overflow-wrap:anywhere}
+h1{font-size:clamp(30px,4vw,48px);line-height:1.15;letter-spacing:-.045em;margin:12px 0}
+h2{font-size:clamp(21px,3vw,24px);margin:28px 0 10px;line-height:1.25}h3{margin:22px 0 8px}
+small,th{letter-spacing:.08em;text-transform:uppercase;font-size:12px;color:#91b3bc}
+p{margin:8px 0 14px;color:#b7caca}a,b{color:#71dec0}a{text-underline-offset:3px}code{color:#a2bcc5}
+ul{padding-left:1.1em;color:#d1dfdf}
+.warn{color:#ffcb83;padding:14px;background:#34291e;border-left:3px solid #ffcb83}
+.mast,nav,.filters,.pair,.game header,.updates{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mast,.pair,.game header{justify-content:space-between}
+nav{gap:4px 18px;margin:12px 0 18px}
+nav a{display:flex;align-items:center;text-decoration:none;font-weight:600;min-height:40px}
+nav a:hover{text-decoration:underline}
+:focus-visible{outline:3px solid #edc071;outline-offset:3px}
+table{border-collapse:collapse;width:100%;text-align:left}
+td,th{padding:13px 8px;border-bottom:1px solid #2b434c;vertical-align:top}
+td{white-space:pre-line}td:first-child{min-width:8em}
+time,.legend,.note,.updates,output{color:#a8c1cf}.legend,.note,.updates,output{font-size:14px}.note{margin:4px 0}
+.updates{position:sticky;top:0;z-index:5;padding:6px 0;background:#0d151b;border-bottom:1px solid #28414e}
+.updates span{flex:1}.updates button{padding:6px 12px}
+.panels,.cards,.stages,.sides,.clips{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.panels,.sides{grid-template-columns:repeat(2,minmax(0,1fr))}
+.panels{margin:20px 0;gap:14px}
+article{display:flex;flex-direction:column;padding:20px 24px;border:1px solid #385059;border-radius:12px;background:#17242a}
+article h2{margin-top:8px}article p{margin:0 0 10px}.active .note{margin-top:auto;padding-top:10px}
+.active{border-color:#71dec0}.active small{color:#71dec0}
 .track{height:8px;background:#344952;border-radius:6px;overflow:hidden}.track div{height:100%;background:#71dec0}
-.note{font-size:13px;color:#a2bcc5;margin:4px 0;overflow-wrap:anywhere}.pair{display:flex;justify-content:space-between;margin:8px 0 4px}
-@media(max-width:680px){.panels{grid-template-columns:1fr}th,td{font-size:12px;padding:9px 4px}}
-body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h1{font-size:clamp(30px,4vw,48px);margin:12px 0}h2{margin:28px 0 10px}h3{margin:22px 0 8px}p{margin:8px 0 14px}a{ text-underline-offset:3px}nav,.filters{display:flex;flex-wrap:wrap;gap:8px 18px;margin:18px 0}nav a{text-decoration:none;font-weight:600}
-.stages,.sides{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}.stages>div{border-top:5px solid #405563;padding:10px 4px;color:#9ab3c3;font-size:14px}.stages strong{font-size:16px;color:#edf6f7}.stages .ok{border-color:#64d9b6;color:#64d9b6}.stages .now{border-color:#94caff;color:#94caff}
-.series,.edits{padding:20px 24px;background:#14212a;border-radius:14px;margin:18px 0;border:1px solid #28414e}.series h2,.edits h2{margin:4px 0 14px}.series li,.edits li{margin-bottom:6px}.meter{display:grid;grid-template-columns:100px 1fr 68px;align-items:center;gap:10px;margin:8px 0;font-size:14px}.meter>div{display:flex;gap:4px}.meter i{flex:1;height:20px;border-radius:4px;background:#edc071}.meter .Win{background:#62d6b3}.meter .Loss{background:#f28f85}.meter .Draw{background:#91bcf9}.meter .Pending{background:#425867}.legend,.note{font-size:14px;color:#a8c1cf}
-.cards{display:grid;gap:12px}.game{background:#0d171e;padding:16px 20px;border-left:4px solid #698194;border-radius:8px;overflow-wrap:anywhere}.game header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px}.game b{color:#b7cad2;font-size:15px}.game.loss{border-color:#f28f85}.loss b{color:#f28f85}.game.win{border-color:#62d6b3}.win b{color:#62d6b3}.game.excluded{border-color:#edc071}.excluded b{color:#edc071}.sides{grid-template-columns:1fr 1fr;gap:24px;margin-top:14px}.sides p{font-size:15px;margin:4px 0}.sides a{font-size:13px;margin-left:6px}summary,button{cursor:pointer;color:#86e6ca}button{border:1px solid #466371;border-radius:24px;background:transparent;font:inherit;font-size:14px;padding:7px 14px}button[aria-pressed=true]{color:#0b2522;background:#84e5c8}.filters{gap:8px}.series[hidden],.game[hidden]{display:none}details{margin:14px 0}summary{padding:6px 0}article h2{margin-top:8px}td{overflow-wrap:anywhere}
-@media(max-width:700px){.stages{grid-template-columns:repeat(2,1fr)}.sides{grid-template-columns:1fr;gap:12px}.series,.edits,.game{padding:12px}.meter{grid-template-columns:70px 1fr 46px;font-size:12px;gap:4px}.meter>div{gap:2px}.game header{font-size:16px}body{padding:0 12px}.legend{font-size:12px}.sides small{font-size:11px}}
-.clips{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr))}.clips article{padding:14px}.clips video{width:100%;aspect-ratio:16/9;object-fit:contain;background:#0a111b}.clips p{font-size:14px}.clips a{margin-top:auto}
+.pair{margin:8px 0 4px;gap:2px 12px}
+.stages{grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.stages>div{border-top:5px solid #405563;padding:10px 4px;color:#9ab3c3;font-size:14px}
+.stages strong{font-size:16px;color:#edf6f7}.stages .ok{border-color:#64d9b6;color:#64d9b6}.stages .now{border-color:#94caff;color:#94caff}
+.series,.edits{padding:20px 24px;background:#14212a;border-radius:14px;margin:18px 0;border:1px solid #28414e}
+.series h2,.edits h2{margin:4px 0 14px}.series li,.edits li{margin-bottom:6px}
+.meter{display:grid;grid-template-columns:100px minmax(0,1fr) 68px;align-items:center;gap:10px;margin:8px 0;font-size:14px}
+.meter>div{display:flex;gap:4px}.meter i{flex:1;height:20px;border-radius:4px;background:#edc071}
+.meter .Win{background:#62d6b3}.meter .Loss{background:#f28f85}.meter .Draw{background:#91bcf9}.meter .Pending{background:#425867}
+.game{background:#0d171e;padding:16px 20px;border-left:4px solid #698194;border-radius:8px}
+.game header{font-size:18px}.game b{color:#b7cad2;font-size:15px}
+.game.loss{border-color:#f28f85}.loss b{color:#f28f85}.game.win{border-color:#62d6b3}.win b{color:#62d6b3}
+.game.excluded{border-color:#edc071}.excluded b{color:#edc071}
+.sides{gap:24px;margin-top:14px}.sides p{font-size:15px;margin:4px 0}.sides a{font-size:14px;margin-left:6px}
+summary,button{cursor:pointer;color:#86e6ca}button{border:1px solid #466371;border-radius:24px;background:transparent;font:inherit;font-size:14px;padding:7px 14px;min-height:40px}
+button:hover{border-color:#84e5c8}button[aria-pressed=true]{color:#0b2522;background:#84e5c8}
+.filters{margin:18px 0 10px}output{display:block;margin-bottom:12px}
+[hidden]{display:none!important}details{margin:14px 0}summary{padding:10px 0}
+.clips{grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr))}
+.clips article{padding:14px;min-width:0}.clips video{width:100%;max-width:100%;aspect-ratio:16/9;object-fit:contain;background:#0a111b}
+.clips p{font-size:14px}.clips a{margin-top:auto}
 .window{display:grid;gap:4px;border-top:1px solid #28414e;padding-top:10px;margin:8px 0;color:#a8c1cf;font-size:13px}
 .window a{margin:0;font-size:15px}.focus{padding:15px 20px;margin:12px 0;background:#142a2d;border-left:4px solid #71dec0}
 .focus small,.focus strong{color:#91eace}.focus ul{padding:0;list-style:none;margin:4px 0}.focus li+li{margin-top:8px}
-.mast{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}time{color:#a8c1cf}
-nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;outline-offset:4px}
+@media(max-width:760px){
+ body{margin-top:14px}
+ .stages{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+ .stages>div{padding:6px 0}.stages strong{font-size:14px}
+ .panels,.sides{grid-template-columns:minmax(0,1fr);gap:12px}
+ .series,.edits,.game,article,.focus{padding:14px}
+ .game header{font-size:16px}.legend{font-size:13px}
+ .meter{grid-template-columns:1fr auto;gap:4px}.meter>div{grid-row:2;grid-column:1/-1;gap:2px}
+ .meter i{height:12px}.sides>div+div{border-top:1px solid #28414e;padding-top:8px}
+ nav{gap:0 14px}button,nav a,summary{min-height:44px}
+ .series .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .filters button{padding:7px}
+ .responsive,.responsive tbody{display:block}
+ .responsive thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ .responsive tbody tr{display:block;padding:8px 0;border-bottom:1px solid #385059}
+ .responsive tbody :is(td,th){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.8fr);gap:12px;border:0;padding:5px 0;font-size:15px}
+ .responsive tbody th{letter-spacing:normal;text-transform:none;color:#e0eceb}
+ .responsive [data-label]::before{content:attr(data-label);color:#91b3bc;font-size:13px;font-weight:500}
+ .responsive td:first-child,.responsive th{font-weight:700}
+}
+@media(max-width:420px){nav a{font-size:14px}.updates{gap:4px;font-size:13px}.updates button{padding:6px 10px}}
+@media(max-height:480px){.updates{position:static}}
 </style>"""
     try:
         flow = diagram(state)
@@ -436,7 +490,9 @@ nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;o
 {alerts}
 {release_status}
 {stages}
-<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
+<div class="updates"><span id="update-message">Auto-refresh every 10s</span>
+<button type="button" id="to-top" hidden>Top</button>
+<button type="button" id="refresh">Refresh</button></div>
 <div id="live">{flow}</div>
 {scorecard(root, state.get("revision", ""), NAMES)}
 <div id="ratings">{ladder(root)}</div>
@@ -452,29 +508,87 @@ nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;o
 <p>A better score across a complete first set of matchups unlocks follow-up games.</p>
 <section><table><thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></section>
-<a href="status.json">Scheduler state</a> &nbsp; <a href="events.jsonl">History</a>
-<script>
-const pairButton=document.getElementById('play-pair');
-if(pairButton)pairButton.onclick=()=>{{
-  for(const clip of document.querySelectorAll('#decisions video')){{
-    clip.currentTime=0;
-    clip.play().catch(()=>{{pairButton.textContent='Use the video controls to play each clip'}});
-  }}
-}};
-for(const group of document.querySelectorAll('.series')){{
- const buttons=group.querySelectorAll('button[data-filter]');
- for(const button of buttons)button.onclick=()=>{{
-  for(const other of buttons)other.setAttribute('aria-pressed',String(other===button));
-  const filter=button.dataset.filter;
-  let visible=0;
-  for(const card of group.querySelectorAll('.game')){{
-   card.hidden=filter!=='all' && !card.classList.contains(filter);
-   if(!card.hidden)visible++;
-  }}
-  group.querySelector('.empty').hidden=visible>0;
- }};
-}}
-const time=document.querySelector('time'), stamp=new Date(time.textContent);time.textContent='Updated '+stamp.toLocaleTimeString();if(Date.now()-stamp>90000)document.getElementById('mode').textContent='STALE HEARTBEAT';function tick(){{for(const node of document.querySelectorAll('[data-start]')){{const t=Math.max(0,Math.floor(Date.now()/1000-Number(node.dataset.start)));node.textContent=Math.floor(t/60)+'m '+t%60+'s'}}}}tick();setInterval(tick,1000);setInterval(()=>{{if(!document.hidden && !Array.from(document.querySelectorAll('video')).some(v=>!v.paused || v.currentTime>0 && !v.ended) && window.scrollY===0 && !document.querySelector('details[open],button[aria-pressed="true"]:not([data-filter="all"])') && !document.getSelection().toString())location.reload()}},10000)</script></html>"""
+<details><summary>Download scheduler data</summary><a download href="status.json">Status (JSON)</a> &nbsp; <a download href="events.jsonl">Events (JSONL)</a></details>
+"""
+    page += """<script>
+for (const link of document.querySelectorAll('nav a[href^="#"]')) {
+  const target = document.getElementById(link.hash.slice(1));
+  if (!target?.textContent.trim()) link.hidden = true;
+}
+// Keep a table's own headings next to its values on narrow screens.
+for (const table of document.querySelectorAll('table')) {
+  const titles = Array.from(table.tHead?.rows[0]?.cells || [], cell => cell.textContent.trim());
+  if (!titles.length) continue;
+  for (const cell of table.querySelectorAll('tbody tr > :is(td,th)')) {
+    cell.dataset.label = titles[cell.cellIndex] || '';
+    const value = document.createElement('div');
+    value.append(...cell.childNodes);
+    cell.append(value);
+  }
+  table.classList.add('responsive');
+}
+const pairButton = document.getElementById('play-pair');
+if (pairButton) pairButton.onclick = () => {
+  for (const clip of document.querySelectorAll('#decisions video')) {
+    clip.currentTime = 0;
+    clip.play().catch(() => { pairButton.textContent = 'Use the video controls to play each clip'; });
+  }
+};
+for (const group of document.querySelectorAll('.series')) {
+  const buttons = group.querySelectorAll('button[data-filter]');
+  if (!buttons.length) continue;
+  const cards = group.querySelectorAll('.game');
+  const empty = group.querySelector('.empty');
+  const count = document.createElement('output');
+  buttons[0].parentElement.after(count);
+  function filterBy(button) {
+    for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+    const filter = button.dataset.filter;
+    let visible = 0;
+    for (const card of cards) {
+      card.hidden = filter !== 'all' && !card.classList.contains(filter);
+      if (!card.hidden) visible++;
+    }
+    count.textContent = 'Showing ' + visible + ' of ' + cards.length + ' games';
+    if (empty) empty.hidden = visible > 0;
+  }
+  for (const button of buttons) button.onclick = () => filterBy(button);
+  filterBy(group.querySelector('[data-filter][aria-pressed="true"]') || buttons[0]);
+}
+const time = document.querySelector('.mast time');
+const stamp = new Date(time.textContent);
+if (Number.isFinite(stamp.getTime())) time.textContent = 'Updated ' + stamp.toLocaleTimeString();
+const updateMessage = document.getElementById('update-message');
+const toTop = document.getElementById('to-top');
+const refresh = document.getElementById('refresh');
+refresh.onclick = () => location.reload();
+toTop.onclick = () => window.scrollTo(0, 0);
+function canRefresh() {
+  return !document.hidden && window.scrollY === 0 &&
+    !document.querySelector('details[open],button[data-filter][aria-pressed="true"]:not([data-filter="all"]),:focus-visible') &&
+    !document.getSelection()?.toString() &&
+    !Array.from(document.querySelectorAll('video')).some(v => !v.paused || v.currentTime > 0 && !v.ended);
+}
+function showUpdates() {
+  const atTop = window.scrollY === 0;
+  if (toTop.hidden !== atTop) toTop.hidden = atTop;
+  const label = canRefresh() ? 'Auto-refresh every 10s' : 'Auto-refresh paused';
+  if (updateMessage.textContent !== label) updateMessage.textContent = label;
+}
+function tick() {
+  const mode = document.getElementById('mode');
+  if (Date.now() - stamp > 90000 && mode.textContent !== 'STALE HEARTBEAT') mode.textContent = 'STALE HEARTBEAT';
+  for (const node of document.querySelectorAll('[data-start]')) {
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(node.dataset.start)));
+    node.textContent = Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's';
+  }
+  showUpdates();
+}
+tick();
+window.addEventListener('scroll', showUpdates, {passive: true});
+setInterval(tick, 1000);
+setInterval(() => { if (canRefresh()) location.reload(); }, 10000);
+</script></html>"""
     tmp = root / f"{filename}.tmp"
     tmp.write_text(page)
     tmp.replace(root / filename)

@@ -35,6 +35,7 @@ Exports:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import concurrent.futures
 import importlib.util
 import io
@@ -1208,6 +1209,7 @@ async def render_replay_clip(
     p2_race: str | None = None,
     p1_color: tuple[int, int, int] | None = None,
     p2_color: tuple[int, int, int] | None = None,
+    camera_target: Callable[[int], tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Render one real-3D SC2 key-moment highlight clip -> H.264 `.mp4` (or WebP) + 960x720 Peak-Clash PNG."""
     from s2clientprotocol import common_pb2, sc2api_pb2
@@ -1271,11 +1273,18 @@ async def render_replay_clip(
         # Fast-forward in bounded chunks so 30-minute replays never hit single-RPC timeout
         ff_rem = max(16, int(start_loop) - 8)
         while ff_rem > 0:
-            chunk = min(4000, ff_rem)
+            chunk = min(2000, ff_rem)
             step_r = await sc2.rpc(sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=chunk)), timeout=180.0)
             ff_rem -= chunk
             if step_r.status != sc2api_pb2.in_replay:
                 break
+            if ff_rem:
+                # SC2 defers rendering until observation. Drain each seek chunk
+                # so the first visible frame does not wait for an entire game.
+                await sc2.rpc(
+                    sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation(disable_fog=True)),
+                    timeout=180.0,
+                )
 
         obs_r = await sc2.rpc(
             sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation(disable_fog=True)),
@@ -1283,6 +1292,8 @@ async def render_replay_clip(
         )
         obs = obs_r.observation.observation
         cur_cam, _, prev_combat, _ = _extract_combat_state(obs, {}, focus_hint=focus_hint)
+        if camera_target is not None:
+            cur_cam = camera_target(int(start_loop))
         if cur_cam is not None:
             await sc2.move_camera(cur_cam[0], cur_cam[1], distance=camera_distance)
         await sc2.rpc(sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=8)))
@@ -1316,6 +1327,8 @@ async def render_replay_clip(
             last_loop = gl
 
             centroid, intensity, prev_combat, _ = _extract_combat_state(obs, prev_combat, focus_hint=focus_hint)
+            if camera_target is not None:
+                centroid = camera_target(gl + step)
             cur_cam = _smooth_camera_step(cur_cam, centroid, alpha=0.26, max_step_tiles=2.4)
 
             rd = obs.render_data

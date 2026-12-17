@@ -1,6 +1,7 @@
 """Render timestamped casualty maps, or use native SC2 footage on a graphics host."""
 
 import argparse
+import fcntl
 import hashlib
 import math
 import os
@@ -202,9 +203,8 @@ def prepare(root=ROOT):
             if len(items) == 1 and items[0]["result"] == result:
                 continue
             key = hashlib.sha256(path.read_bytes()).hexdigest()
-            video = out / (key + ".mp4")
             info = out / (key + ".json")
-            if not video.exists() or document(info).get("tracker") != TRACKER_VERSION:
+            if document(info).get("tracker") != TRACKER_VERSION:
                 game = parse(path)
                 if game["names"][0] != row["bot1"]:
                     continue
@@ -232,7 +232,6 @@ def prepare(root=ROOT):
                     "focus_hint": [x, y],
                     "events": events,
                 }
-                tactical(game, job, video)
                 count = Counter(e[1] for e in events)
                 workers = sum(e[1] == 1 and e[2] in WORKERS for e in events)
                 caption = f"{clock(start)} to {clock(stop)} · {count[1]} losses for {row['bot1']}, {count[2]} for {row['bot2']}."
@@ -257,7 +256,7 @@ def prepare(root=ROOT):
             break
         if len(items) >= 3:
             break
-    if items:
+    if items and items != document(out / "playlist.json").get("items"):
         save(out / "playlist.json", encode({"items": items}))
     return items
 
@@ -321,6 +320,70 @@ def order_review(spec, root=ROOT):
     save(folder / "orders.json", encode(dict(spec, examples=items)))
 
 
+def camera_track(events):
+    """Follow a recorded fight even when a larger army is fighting elsewhere."""
+    if not events:
+        raise ValueError("Missing camera cues")
+    # Choose a real event in the densest neighborhood of the next casualty.
+    # Keep outlying losses across cliffs from dragging the camera between bases.
+    samples = []
+    for tick, _, _, x, y, *_ in events:
+        local = [(a, b) for t, _, _, a, b, *_ in events
+                 if abs(t - tick) <= 3 * FPS and math.hypot(x - a, y - b) <= 12]
+        samples.append((tick, len(local), sum(a for a, _ in local) / len(local),
+                        sum(b for _, b in local) / len(local)))
+
+    def target(loop):
+        _, _, x, y = max(samples, key=lambda p: p[1] / (1 + ((p[0] - loop) / (2 * FPS)) ** 2))
+        return x, y
+    return target
+
+
+def render_job(job, folder, render):
+    key = job["key"]
+    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("Invalid replay digest")
+    file = folder / (key + ".game.mp4")
+    stamp = folder / (key + ".camera")
+    poster = file.with_suffix(".jpg")
+    if stamp.is_file() and file.is_file() and file.stat().st_size and poster.is_file() and poster.stat().st_size:
+        return
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        tmp = Path(scratch) / file.name
+        if not stamp.is_file() or not file.exists() or not file.stat().st_size:
+            replay = Path(job["replay_path"])
+            if hashlib.sha256(replay.read_bytes()).hexdigest() != key:
+                raise ValueError("Replay changed")
+            render(
+                replay_path=str(replay),
+                out_video=tmp,
+                out_png=tmp.with_suffix(".png"),
+                title=job["title"],
+                start_loop=job["start_loop"],
+                step=2,
+                fps=11,
+                num_frames=(job["stop"] - job["start_loop"]) // 2,
+                focus_hint=job["focus_hint"],
+                camera_target=camera_track(job["events"]),
+                camera_distance=34.0,
+            )
+        source = tmp if tmp.exists() else file
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(source), "-f", "null", "-"],
+            check=True, timeout=90,
+        )
+        # A poster must come from the same game footage, including on upgrades.
+        frame = tmp.with_suffix(".jpg")
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+             "-frames:v", "1", "-q:v", "2", str(frame)], check=True, timeout=30,
+        )
+        frame.replace(poster)
+        if source == tmp:
+            tmp.replace(file)
+        stamp.touch()
+
+
 def native(items):
     if not Path("/dev/dri").exists():
         raise RuntimeError("SC2 requires a graphics device for native rendering")
@@ -331,39 +394,38 @@ def native(items):
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     from sc2_3d_renderer import render_replay_clip_sync
 
-    for job in items:
-        file = ROOT / "highlights" / (job["key"] + ".game.mp4")
-        if file.exists():
-            continue
-        with tempfile.TemporaryDirectory(dir=file.parent) as scratch:
-            tmp = Path(scratch) / file.name
-            render_replay_clip_sync(
-                replay_path=job["replay_path"],
-                out_video=tmp,
-                out_png=tmp.with_suffix(".png"),
-                title=job["title"],
-                start_loop=job["start_loop"],
-                step=2,
-                fps=11,
-                num_frames=(job["stop"] - job["start_loop"]) // 2,
-                focus_hint=job["focus_hint"],
-            )
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-xerror", "-i", str(tmp), "-f", "null", "-"],
-                check=True,
-            )
-            tmp.replace(file)
+    folder = ROOT / "highlights"
+    failures = []
+    with (folder / "render.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        for job in items:
+            try:
+                render_job(job, folder, render_replay_clip_sync)
+            except Exception as error:  # noqa: BLE001 - retry each replay independently
+                failures.append(job.get("key"))
+                print(job.get("title"), error, file=sys.stderr)
+    if failures:
+        raise RuntimeError(f"Unable to render {len(failures)} highlights")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--playlist", action="store_true", help="Render the published highlights without rescanning games")
     parser.add_argument(
         "--orders", type=Path, help="Pair of annotated local replay moments"
     )
     opts = parser.parse_args()
     if opts.orders:
         order_review(document(opts.orders))
+        sys.exit(0)
+    if opts.playlist:
+        items = document(ROOT / "highlights/playlist.json").get("items", [])
+        if items:
+            native(items)
         sys.exit(0)
     selected = prepare()
     if opts.native:
