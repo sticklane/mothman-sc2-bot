@@ -4,9 +4,10 @@ Selections establish neither successful execution nor what the bot saw.
 Only count full raw API selections recorded on the command's own game loop.
 """
 
+import math
 import sys
 from bisect import bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -87,6 +88,7 @@ class OrderEvidence(NamedTuple):
     brood_morphs: list
     worker_moves: list
     trains: list
+    reversals: list
 
 
 @dataclass
@@ -94,6 +96,7 @@ class Tracker:
     side: int
     history: dict = field(default_factory=lambda: defaultdict(list))
     bunkers: list = field(default_factory=list)
+    enemy_kills: dict = field(default_factory=dict)
     deaths: list = field(default_factory=list)
     illusions: set = field(default_factory=set)
     last_tick: int = 0
@@ -128,12 +131,10 @@ def read_tracker(events, side, unit_tag):
         if kind == "SUnitDiedEvent":
             units.pop(tag, None)
             facts.history[tag].append((event["_gameloop"], None, None))
-            if (
-                owner == side
-                and unit in WORKERS
-                and event.get("m_killerPlayerId") == 3 - side
-            ):
-                facts.deaths.append((event["_gameloop"], tag))
+            if owner == side and event.get("m_killerPlayerId") == 3 - side:
+                facts.enemy_kills[tag] = event["_gameloop"]
+                if unit in WORKERS:
+                    facts.deaths.append((event["_gameloop"], tag))
         elif kind in (
             "SUnitBornEvent",
             "SUnitInitEvent",
@@ -408,6 +409,41 @@ def training_selection(facts, tick, selected, code):
     }
 
 
+class GroupMoves:
+    """Flag repeated destinations in observed orders, independent of pathing."""
+
+    def __init__(self, facts):
+        self.facts = facts
+        self.history = defaultdict(lambda: deque(maxlen=3))
+        self.rows = []
+
+    def observe(self, tick, selected, code, data):
+        point = data.get("TargetPoint") if code == (42, 0) else None
+        groups = defaultdict(dict)
+        for tag in selected:
+            owner, name = self.facts.unit_at(tag, tick - 1)
+            if (not point or owner != self.facts.side or not name
+                    or name in WORKERS or tag in self.facts.illusions):
+                self.history.pop(tag, None)
+                continue
+            recent = self.history[tag]
+            recent.append((tick, (point["x"] / 4096, point["y"] / 4096)))
+            if len(recent) < 3:
+                continue
+            (first, a), (middle, b), (_, c) = recent
+            # A review filter. These distances do not set gameplay thresholds.
+            if (first < middle < tick and tick - first <= 2 * FPS
+                    and math.dist(a, c) <= 2 and min(math.dist(a, b), math.dist(b, c)) >= 12):
+                groups[tuple(recent)][tag] = name
+        for orders, members in groups.items():
+            if len(members) >= 4:
+                self.rows.append(dict(
+                    orders=orders, tags=sorted(members), units=Counter(members.values()),
+                    lost=sorted(tag for tag in members
+                                if tick < self.facts.enemy_kills.get(tag, 0) <= tick + WINDOW),
+                ))
+
+
 def collect(events, user, facts):
     windows = list(bursts(facts.deaths))
     rows = [
@@ -424,6 +460,7 @@ def collect(events, user, facts):
     killed = {tag: tick for tick, tag in facts.deaths}
     attacks, attempts, air_focus = [], {}, []
     trains = []
+    reversals = GroupMoves(facts)
     transfers = WorkerMoves(facts)
     camera = []
     for tick, selected, event in selected_orders(events, user, camera):
@@ -434,6 +471,7 @@ def collect(events, user, facts):
             train = training_selection(facts, tick, selected, code)
             if train:
                 trains.append(train)
+        reversals.observe(tick, selected, code, data)
         transfers.observe(tick, selected, code, data)
         if code == (45, 0) and "TargetUnit" in data:
             tag = data["TargetUnit"]["m_tag"]
@@ -514,6 +552,7 @@ def collect(events, user, facts):
         list(brood_morphs(facts)),
         transfers.moves,
         trains,
+        reversals.rows,
     )
 
 

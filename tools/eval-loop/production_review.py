@@ -636,8 +636,10 @@ def review_match(job):
                     brood_morphs=evidence.brood_morphs,
                     worker_moves=evidence.worker_moves,
                     trains=evidence.trains,
+                    reversals=evidence.reversals,
                 )
                 data["summary"].update(
+                    reversals=len(evidence.reversals),
                     train_commands=len(evidence.trains),
                     grouped_trains=sum(len(t["tags"]) > 1 for t in evidence.trains),
                     shared_redirects=sum(

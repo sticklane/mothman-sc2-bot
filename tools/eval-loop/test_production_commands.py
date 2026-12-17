@@ -39,6 +39,31 @@ def move(tick, uid=1):
 
 
 class ProductionCommandTests(unittest.TestCase):
+    def test_group_reversals_follow_the_same_units_and_limit_loss_window(self):
+        facts = Tracker(1)
+        for tag in range(1, 10):
+            facts.history[tag].append((0, 2 if tag == 8 else 1,
+                                       "Drone" if tag == 7 else "Queen"))
+        facts.illusions.add(9)
+        facts.enemy_kills.update({1: 254, 2: 255, 3: 30})
+
+        def order(tick, x, tags=range(1, 10)):
+            command = move(tick)
+            command["m_data"]["TargetPoint"]["x"] = x * 4096
+            return [select(tick, list(tags)), command]
+
+        start = order(10, 12) + order(20, 30, [1, 2, 3, 4, 7, 8, 9])
+        end = order(30, 13)
+        (row,) = collect(start + end, 1, facts).reversals
+        self.assertEqual(row["tags"], [1, 2, 3, 4])
+        self.assertEqual(row["lost"], [1])
+        self.assertEqual(row["units"], {"Queen": 4})
+        stop = move(24)
+        stop["m_abil"]["m_abilLink"] = 45
+        for suffix in (order(30, 18), order(55, 12), order(20, 12),
+                       order(25, 16, [2]) + end, [select(24, [2]), stop] + end):
+            self.assertFalse(collect(start + suffix, 1, facts).reversals)
+
     def test_train_selections_use_ownership_before_the_egg_transition(self):
         facts = Tracker(2)
         facts.history.update({
