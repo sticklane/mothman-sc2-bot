@@ -39,6 +39,35 @@ def move(tick, uid=1):
 
 
 class ProductionCommandTests(unittest.TestCase):
+    def test_train_selections_use_ownership_before_the_egg_transition(self):
+        facts = Tracker(2)
+        facts.history.update({
+            1: [(1, 2, "Larva"), (10, 2, "Egg")],
+            2: [(1, 2, "Larva")],
+            3: [(1, 1, "Larva")],
+            4: [(1, 2, "Barracks")],
+        })
+
+        def order(tick, link, idx=0):
+            return event(
+                "SCmdEvent", tick, m_abil={"m_abilLink": link, "m_abilCmdIndex": idx},
+                m_data={"None": None},
+            )
+
+        evidence = collect([
+            select(10, [2, 1]), order(10, 193),
+            select(11, [1, 2]), order(11, 193),
+            select(12, [2, 3]), order(12, 193),
+            select(13, [2]), order(13, 193, 9),
+            select(14, [4]), order(14, 159), order(15, 159),
+            select(16, [2, 4]), order(16, 159),
+            select(17, [4]), order(17, 42),
+        ], 1, facts)
+        self.assertEqual(
+            [(t["tick"], t["product"], t["tags"]) for t in evidence.trains],
+            [(10, "Drone", [1, 2]), (13, "Roach", [2]), (14, "Marine", [4])],
+        )
+
     def test_brood_morphs_count_live_units_after_simultaneous_changes(self):
         facts = Tracker(2)
         facts.history.update(
