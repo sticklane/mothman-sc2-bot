@@ -10,12 +10,22 @@ from play_library import import_packs
 from play_review import encode, exclusion, played_year, separate_warp_ins, warp_arrivals
 from replay_archive import VERSION, connect, inventory, load, migrate_warp_ins, scan
 from report import shade_table, warp_reviews, warp_table
-from situations import describe, encounters, grade, index_pro, shade_peers, shade_raids, shade_signature
+from situations import (
+    describe,
+    encounters,
+    grade,
+    hall_sites,
+    index_pro,
+    shade_peers,
+    shade_raids,
+    shade_signature,
+)
 
 
 class SituationTests(unittest.TestCase):
     def parse_events(self, events):
         from types import SimpleNamespace
+
         from play_review import parse
         archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
                                   read_file=lambda _: b"")
@@ -29,6 +39,42 @@ class SituationTests(unittest.TestCase):
                                 decode_versioned=lambda *_: ({}, 0))
         with patch("play_review._replay_tools", return_value=tools):
             return parse("test")
+
+    def test_lift_closes_only_that_site_until_grounded_evidence(self):
+        def event(kind, tick, idx, recycle=1, **fields):
+            return dict(_event=kind, _gameloop=tick, m_unitTagIndex=idx,
+                        m_unitTagRecycle=recycle, **fields)
+
+        def born(tick, idx, x, recycle=1):
+            return event("SUnitBornEvent", tick, idx, recycle, m_controlPlayerId=1,
+                         m_unitTypeName=b"CommandCenter", m_x=x, m_y=10)
+
+        def position(tick, x):
+            return {"_event": "SUnitPositionsEvent", "_gameloop": tick,
+                    "m_firstUnitIndex": 2, "m_items": [0, x, 10]}
+
+        game = self.parse_events([
+            born(0, 1, 10), born(1, 2, 40),
+            event("SUnitTypeChangeEvent", 2, 2, m_unitTypeName=b"CommandCenterFlying"),
+            position(3, 55),
+            event("SUnitTypeChangeEvent", 4, 2, m_unitTypeName=b"CommandCenter"),
+            position(5, 80),
+            event("SUnitTypeChangeEvent", 6, 2, m_unitTypeName=b"OrbitalCommand"),
+            position(7, 80),
+            event("SUnitTypeChangeEvent", 8, 2, m_unitTypeName=b"OrbitalCommandFlying"),
+            event("SUnitTypeChangeEvent", 9, 2, m_unitTypeName=b"OrbitalCommand"),
+            event("SUnitDiedEvent", 10, 2, m_x=120, m_y=10, m_killerPlayerId=2),
+            born(11, 2, 150, recycle=2),
+        ])
+        sites = list(hall_sites(game))
+        self.assertEqual([(first, stop, b[3], b[6]) for first, stop, b in sites], [
+            (0, float("inf"), 10, None), (1, 2, 40, None), (5, 8, 80, None),
+            (10, float("inf"), 120, 10), (11, float("inf"), 150, None),
+        ])
+        self.assertEqual(game["buildings"][1][3:7], [40, 10, 1, 10])
+        game["shades"] = [[tick, 2, x, 10, None, None, None]
+                          for tick, x in ((2, 40), (3, 55), (4, 80), (5, 80), (9, 120))]
+        self.assertEqual([r["start"] for r in shade_raids(game, 2)], [5])
 
     def test_delayed_kills_use_the_full_attacker_tag_after_reuse(self):
         def event(kind, t, idx, recycle=1, **fields):

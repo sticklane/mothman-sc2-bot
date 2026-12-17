@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from clips import WORKERS
-from play_review import BASE, FPS, peer_priority
+from play_review import BASE, FLYING_HALLS, FPS, HALLS, peer_priority
 
 WINDOW = 672
 RADIUS = 18
@@ -29,6 +29,40 @@ STATIC = {
 }
 
 
+def hall_sites(game):
+    """Yield (first loop, exclusive relocation cutoff, original hall at site).
+
+    Only the final grounded site can become a fallen base. Preserve the
+    construction loop for main/expansion labels and leave build history intact.
+    """
+    updates = defaultdict(list)
+    for tick, side, name, x, y, idx in game.get("positions", ()):
+        if name in FLYING_HALLS:
+            updates[side, idx].append((tick, None, None))
+        elif name in HALLS:
+            updates[side, idx].append((tick, x, y))
+    for tick, side, idx, x, y in game.get("hall_moves", ()):
+        updates[side, idx].append((tick, x, y))
+    for b in game["buildings"]:
+        if b[2] not in BASE:
+            continue
+        first = b[0]
+        site = b
+        if b[2] == "CommandCenter" and len(b) > 7:
+            for tick, x, y in sorted(updates[b[1], b[7]], key=lambda a: a[0]):
+                # Tracker indices can be recycled after a building dies.
+                if tick < b[0] or (b[6] is not None and tick > b[6]):
+                    continue
+                if site and (x, y) == (site[3], site[4]):
+                    continue
+                if site and first < tick:
+                    yield first, tick, [*site[:6], None, *site[7:]]
+                site = [*b[:3], x, y, *b[5:]] if x is not None else None
+                first = tick
+        if site:
+            yield first, float("inf"), site
+
+
 def shade_raids(game, side):
     """Group simultaneous shade starts at the same live enemy base.
 
@@ -36,7 +70,8 @@ def shade_raids(game, side):
     whether the Adept transferred or cancelled. Nearby losses are local
     outcomes, since the tracker does not identify each shade's caster.
     """
-    bases = [b for b in game["buildings"] if b[1] == 3 - side and b[2] in BASE]
+    sites = [(start, stop, b) for start, stop, b in hall_sites(game) if b[1] == 3 - side]
+    bases = [b for _, _, b in sites]
 
     def distance_sq(b, x, y):
         return (b[3] + 0.5 - x) ** 2 + (b[4] + 0.5 - y) ** 2
@@ -45,8 +80,9 @@ def shade_raids(game, side):
     for tick, owner, x, y, end, ex, ey in game.get("shades", []):
         if owner != side:
             continue
-        live = [i for i, b in enumerate(bases)
-                if b[5] is not None and b[5] <= tick and (b[6] is None or tick < b[6])]
+        live = [i for i, (start, stop, b) in enumerate(sites)
+                if start <= tick < stop and b[5] is not None and b[5] <= tick
+                and (b[6] is None or tick < b[6])]
         idx = min(live, key=lambda i: distance_sq(bases[i], x, y), default=None)
         if idx is None or distance_sq(bases[idx], x, y) > 16**2:
             continue
@@ -131,7 +167,7 @@ def unit(name):
 
 def encounters(game, *, follow_base_loss=False):
     """Non-overlapping time windows per place. Two bases may fight simultaneously."""
-    bases = [b for b in game["buildings"] if b[2] in BASE]
+    sites = list(hall_sites(game))
     pockets = []
     active = []
     for event in sorted(game["positions"] + game["kills"], key=lambda e: e[0]):
@@ -141,8 +177,8 @@ def encounters(game, *, follow_base_loss=False):
         death = len(event) == 7
         nearby = [
             b
-            for b in bases
-            if b[0] <= t
+            for first, stop, b in sites
+            if first <= t < stop
             and (b[6] is None or b[6] >= t)
             and (x - b[3]) ** 2 + (y - b[4]) ** 2 <= RADIUS**2
         ]
@@ -163,7 +199,7 @@ def encounters(game, *, follow_base_loss=False):
             (
                 a
                 for a in active
-                if a["base"] == anchor
+                if a["base"] is anchor
                 and (x - a["x"]) ** 2 + (y - a["y"]) ** 2 <= RADIUS**2
             ),
             None,
@@ -189,7 +225,7 @@ def encounters(game, *, follow_base_loss=False):
                 anchor = min(
                     (
                         b
-                        for b in bases
+                        for _, _, b in sites
                         if b[6] is not None
                         and t - WINDOW < b[6] < t
                         and (x - b[3]) ** 2 + (y - b[4]) ** 2 <= RADIUS**2

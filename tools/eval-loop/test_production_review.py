@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from decision_mining import economy, extract
+from decision_recovery import local_losses
 from play_review import parse
 from production_review import (
     analyze,
@@ -28,6 +29,40 @@ from situations import WINDOW
 
 
 class ProductionReviewTests(unittest.TestCase):
+    def test_relocated_orbital_anchors_defense_only_after_grounded_sighting(self):
+        # 5207675. A CC built at (125,57) lifted at 5589. Tracker positions
+        # confirm an Orbital at (95,50) before the expansion fell at 19040.
+        game = {
+            "bases": {},
+            "buildings": [[2876, 1, "CommandCenter", 125, 57, 4476, 19040, 250]],
+            "hall_moves": [[5589, 1, 250, None, None]],
+            "positions": [[5400, 2, "Roach", 125, 57, 11],
+                          [12480, 2, "Roach", 95, 50, 11],
+                          [12480, 1, "OrbitalCommand", 95, 50, 250],
+                          [18960, 2, "Roach", 95, 50, 11]],
+            "kills": [[5590, 1, "SCV", 125, 57, "Roach", False],
+                      [12200, 1, "SCV", 95, 50, "Roach", False],
+                      [19040, 1, "OrbitalCommand", 95, 50, "Roach", True]]
+            + [[19041, 1, "SCV", 95, 50, "Roach", False]] * 9
+            + [[19664, 1, "SCV", 125, 57, "Roach", False]],
+            "upgrades": [],
+        }
+        row = {"sec": 1008, "us": [], "them": [], "deaths": []}
+        records = list(extract(game, full_game=True))
+        periods = timeline(row, game, 1, records)
+        self.assertEqual(verify_combat_contacts(periods, game, 1), len(game["kills"]))
+        self.assertEqual(verify_worker_contacts(periods, game, 1), 12)
+        self.assertEqual([(t, x, y, c["role"]) for s, t, x, y, c, _ in records if s == 1], [
+            (5400, 125, 57, "defend"), (5590, 125, 57, "field"),
+            (12200, 95, 50, "field"), (12480, 95, 50, "defend"),
+            (18960, 95, 50, "defend"), (19664, 125, 57, "field"),
+        ])
+        self.assertEqual([c["role"] for s, t, _, _, c, _ in records if s == 2 and t == 18960],
+                         ["raid"])
+        defense = defense_context(periods, row)["expansion"]
+        self.assertEqual((defense["tick"], defense["total"]), (18960, 9))
+        self.assertEqual(len(local_losses(game)[1, 95, 50]), 9)
+
     def test_simultaneous_fights_preserve_exact_losses_and_separate_future_evidence(self):
         game = {
             "bases": {}, "buildings": [], "positions": [],

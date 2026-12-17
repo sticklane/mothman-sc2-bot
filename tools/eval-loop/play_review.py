@@ -12,8 +12,8 @@ from pro import DEFAULT_REFERENCE, _replay_tools
 
 ROOT = Path(__file__).resolve().parent / "runtime"
 FPS = 22.4
-# Rebuild earlier recordings that dropped kill credit after detonation.
-TRACKER_VERSION = 5
+# Earlier tracker records lack the identity of a lifting town hall.
+TRACKER_VERSION = 6
 WARP_INS = {
     "Adept",
     "Archon",
@@ -32,6 +32,7 @@ HALLS = set(BASE) | {
     "CommandCenterFlying",
     "OrbitalCommandFlying",
 }
+FLYING_HALLS = {"CommandCenterFlying", "OrbitalCommandFlying"}
 PROS = {
     "Bly",
     "Bunny",
@@ -341,6 +342,10 @@ def parse(path, *, include_uncredited_halls=False):
                 units[idx] = (side, new, tag)
                 if tag in buildings:
                     game["upgrades"].append([tick, side, name + " → " + new])
+                    if new in FLYING_HALLS:
+                        # A type change has no destination. Wait for a grounded
+                        # position before assigning another defense to this hall.
+                        game.setdefault("hall_moves", []).append([tick, side, idx, None, None])
                 elif new not in OMIT:
                     game["born"].append([tick, side, new, None, None, idx])
             elif kind == "SUnitOwnerChangeEvent":
@@ -357,6 +362,10 @@ def parse(path, *, include_uncredited_halls=False):
                     k = retired.get(killer_tag)
                 if tag in buildings:
                     buildings[tag][6] = tick
+                    if name in HALLS and name not in FLYING_HALLS and buildings[tag][2] == "CommandCenter":
+                        # A grounded death may be the first location after a
+                        # lift. It can anchor this loop and subsequent losses.
+                        game.setdefault("hall_moves", []).append([tick, side, idx, x, y])
                 # Keep friendly splash out of enemy-kill scores. A cancelled
                 # structure can also report its own player as the killer.
                 if (

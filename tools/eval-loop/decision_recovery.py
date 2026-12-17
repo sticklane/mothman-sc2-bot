@@ -10,9 +10,9 @@ from pathlib import Path
 from statistics import median
 
 from clips import WORKERS
-from play_review import BASE, FPS, encode, peer_limit, peer_priority, save
+from play_review import FPS, encode, peer_limit, peer_priority, save
 from replay_archive import load
-from situations import RADIUS, SCOUTS, WINDOW
+from situations import RADIUS, SCOUTS, WINDOW, hall_sites
 
 HORIZON = round(10 * FPS)
 VERSION = 1
@@ -20,14 +20,15 @@ VERSION = 1
 
 def local_losses(game):
     """Assign a death to one site. Keep counting during a base collapse."""
-    bases = [b for b in game["buildings"] if b[2] in BASE]
+    sites = list(hall_sites(game))
     losses = defaultdict(list)
     for t, side, name, x, y, killer, _ in game["kills"]:
         if name not in WORKERS:
             continue
         nearby = []
-        for start, owner, _, bx, by, _, end, *_ in bases:
-            if owner != side or t < start or (end is not None and end <= t - WINDOW):
+        for first, stop, base in sites:
+            start, owner, _, bx, by, _, end, *_ = base
+            if owner != side or not first <= t < stop or (end is not None and end <= t - WINDOW):
                 continue
             distance = (x - bx) ** 2 + (y - by) ** 2
             if distance <= RADIUS**2:
