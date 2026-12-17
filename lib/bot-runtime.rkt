@@ -89,6 +89,7 @@
          "tactics/expansion-recon.rkt"
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
+         (only-in "tactics/transport-drop-micro.rkt" transport-fit-for-pickup?)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (only-in "tactics/recall-geometry.rkt" make-recall-geometry)
          (prefix-in cannon: "tactics/cannon-defense.rkt")
@@ -15845,7 +15846,7 @@
             [(eq? usym 'ultralisk) 8] ; physics: 8-cargo Ultralisk
             [else 0])) ; physics: 0 non-passenger
     (for ([u (in-list step-ally-transports)]
-          #:when (and (hash? u)
+          #:when (and (hash? u) (transport-fit-for-pickup? u)
                       (memq (fast-canonical-unit-sym (unit-type-sym u))
                             '(medivac warp-prism overlord-transport))))
       (define tr-id (hash-ref u 'id 0)) ; physics: 0 null tag

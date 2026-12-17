@@ -26,14 +26,15 @@
 ;;      `should-morph-overlord-transport?` gated on Lair/Hive readiness,
 ;;      Roach/Hydra/Lurker/Bane/Queen combat supply `>= 16`, and active `< 2`.
 ;;
-;; Architecture Guard: Zero cyclic `require` (only `typed/racket/base`, stdlib,
-;; `../sc2-types.rkt`, `../sc2-geometry.rkt`, `../sc2-game-constants.rkt`).
+;; Flight safety reads observed debuffs from shared perception.
 ;; =============================================================================
 
 (require racket/list
          racket/math
          typed/racket/unsafe
          "../sc2-types.rkt"
+         (only-in "../perception/frame-perception-typed.rkt"
+                  fp-cyclone-lock-active? fp-medivac-boosted? FP-CYCLONE-TETHER-BREAK-RANGE)
          "../sc2-geometry.rkt"
          (except-in "../sc2-game-constants.rkt" aabb-overlaps?))
 
@@ -151,6 +152,8 @@
  (struct-out danger-zone)
  (struct-out transport-directive)
  transport-emergency-order
+ transport-fit-for-pickup?
+ transport-can-board?
  make-flight-threat-lookup
  transport-unsafe-route?
 
@@ -1314,6 +1317,7 @@
    [aeff-r : Float]
    [aeff-r2 : Float]
    [static-aa? : Boolean]
+   [cyclone? : Boolean]
    [channel-damage : Float]
    [landing-aa-range : Float]))
 
@@ -1373,6 +1377,7 @@
                 (> gdps 0.0) grng (* grng grng)
                 (> adps 0.0) arng (* arng arng)
                 (and (static-aa-structure-sym? et) #t)
+                (eq? et 'cyclone)
                 (* adps (max flight-seconds
                              (safe-finite-real (hash-ref stats 'weapon-period (lambda () 0.0)) 0.0)))
                 ;; The transport radius depends on which hull is landing.
@@ -1406,7 +1411,17 @@
 ;; would require an emergency dump. Existing cargo still needs drop orders.
 (: transport-fit-for-pickup? (-> Any Boolean))
 (define (transport-fit-for-pickup? u)
-  (>= (u-hp-ratio u) EMERGENCY-DUMP-HP-RATIO))
+  (and (not (fp-cyclone-lock-active? u))
+       (>= (u-hp-ratio u) EMERGENCY-DUMP-HP-RATIO)
+       (not (transport-has-active-unload-order? u))))
+
+;; Passenger-driven rescues share the carrier's admissibility checks.
+(: transport-can-board? (-> Any Symbol Boolean))
+(define (transport-can-board? u passenger)
+  (and (transport-race-accepts-unit? (exact-unit-type u) passenger)
+       (<= (+ (u-cargo-space-taken u) (unit-cargo-size passenger))
+           TRANSPORT-MAX-CARGO-CAPACITY)
+       (transport-fit-for-pickup? u)))
 
 (: flight-danger (-> Any (Listof tr-enemy-rec) (-> Float Float Float)))
 (define (flight-danger u threats)
@@ -1449,9 +1464,7 @@
            (worse-at? (* speed flight-seconds))
            (and (eq? sym 'medivac)
                 (> d (* speed flight-seconds))
-                (let ([buffs (dyn-hash-ref u 'buffs '())])
-                  (and (list? buffs)
-                       (or (memq 'medivac-speed-boost buffs) (memv 89 buffs)))) ; physics: Ignite Afterburners
+                (fp-medivac-boosted? u)
                 (worse-at? (* 5.95 flight-seconds)))))) ; physics: boosted Medivac tiles per second
 
 (: transport-unsafe-route? (-> Any FlightContacts Float Float Boolean))
@@ -1474,9 +1487,18 @@
               [threats (flight-enemy-recs enemies)]
               [danger (flight-danger u threats)]
               [here (danger x y)]
+              ;; The buff identifies the victim. Only extend the reach
+              ;; of a visible Cyclone that could be sustaining this lock.
+              [locked? (fp-cyclone-lock-active? u)]
               [tx (dyn-hash-ref u 'order-target-x #f)]
               [ty (dyn-hash-ref u 'order-target-y #f)])
+         (define (tether? [e : tr-enemy-rec]) : Boolean
+           (and locked? (tr-enemy-rec-cyclone? e)
+                (> (tr-enemy-rec-landing-aa-range e) 0.0)
+                (<= (dist-2d x y (tr-enemy-rec-x e) (tr-enemy-rec-y e))
+                    FP-CYCLONE-TETHER-BREAK-RANGE)))
          (and (or (> here 0.0)
+                  (and locked? (ormap tether? threats))
                   (and (memv (dyn-hash-ref u 'order-ability-id 0) '(16 19 23 3674 3794))
                        (real? tx) (real? ty)
                        (approaching-fire? u danger here (->float tx) (->float ty))))
@@ -1487,7 +1509,10 @@
                   (for/fold ([d : Float +inf.0]) ([e (in-list threats)]
                                                   #:when (> (tr-enemy-rec-landing-aa-range e) 0.0))
                     (min d (- (dist-2d px py (tr-enemy-rec-x e) (tr-enemy-rec-y e))
-                              (tr-enemy-rec-landing-aa-range e)))))
+                              (if (tether? e) FP-CYCLONE-TETHER-BREAK-RANGE
+                                  (tr-enemy-rec-landing-aa-range e))))))
+                (define drop? (or (> here 0.0)
+                                  (and locked? (<= (u-hp-ratio u) EMERGENCY-DUMP-HP-RATIO))))
                 (for/fold ([best : (Option flight-escape) #f] [score : Float -inf.0] #:result best)
                           ([i (in-range 8)]) ; geometry: eight compass directions
                   (define rad (* i 0.7853981633974483)) ; geometry: pi / 4
@@ -1497,7 +1522,7 @@
                   (define py (point2d-y pt))
                   (define s (+ (clearance (+ x (/ (- px x) 3.0)) (+ y (/ (- py y) 3.0)))
                                (clearance px py))) ; geometry: first cell and final cell
-                  (if (> s score) (values (flight-escape pt (> here 0.0)) s) (values best score))))))))
+                  (if (> s score) (values (flight-escape pt drop?) s) (values best score))))))))
 
 ;; Resolve this before raid, ferry or rescue planners can reserve a passenger.
 ;; The fallback coordinates also let an offscreen ship escape until the
@@ -4472,6 +4497,7 @@
                      #:when (and (u-alive? a)
                                  (> (u-tag a) 0)
                                  (eq? (exact-unit-type a) 'warp-prism)
+                                 (transport-fit-for-pickup? a)
                                  (>= (u-hp-ratio a) 0.45)
                                  (<= (dist-2d front-x front-y (u-x a) (u-y a)) 24.0))) ; physics: <= 24.0t army escort reach
             a))

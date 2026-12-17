@@ -33,6 +33,10 @@
 
   ;; Constants & grid math
   [FP-GRID-CELL-SIZE Float]
+  [FP-CYCLONE-LOCK-ON-BUFF-ID Integer]
+  [FP-CYCLONE-TETHER-BREAK-RANGE Float]
+  [fp-cyclone-lock-active? (-> Any Boolean)]
+  [fp-medivac-boosted? (-> Any Boolean)]
   [FP-DEFAULT-SPLASH-CHECK-RADIUS Float]
   [fp-coord->cell (-> Float Integer)]
   [fp-grid-cell-key (-> Integer Integer Integer)]
@@ -199,6 +203,8 @@
                 fp-entry?
                 threat-summary?
          FP-GRID-CELL-SIZE
+         FP-CYCLONE-LOCK-ON-BUFF-ID FP-CYCLONE-TETHER-BREAK-RANGE
+         fp-cyclone-lock-active? fp-medivac-boosted?
          FP-DEFAULT-SPLASH-CHECK-RADIUS
          fp-coord->cell
          fp-grid-cell-key

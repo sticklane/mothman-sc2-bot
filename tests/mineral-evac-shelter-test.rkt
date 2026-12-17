@@ -42,11 +42,13 @@
   (define initial (append* (for/list ([f (in-range 13452 13472 4)]) (step f workers first-foes))))
   (define moved
     (for/list ([u workers])
-      (hash-set* u 'x 35.7 'y (+ 39.5 (- (hash-ref u 'y) y))
-                 'order-ability-id (if (eq? order 'idle) 0 16)
-                 'order-target-x (if (eq? order 'interrupted) 55.0 35.7) 'order-target-y 39.5)))
+      (if (eq? order 'stalled)
+          (hash-set u 'order-ability-id 0)
+          (hash-set* u 'x 35.7 'y (+ 39.5 (- (hash-ref u 'y) y))
+                     'order-ability-id (if (eq? order 'idle) 0 16)
+                     'order-target-x (if (eq? order 'interrupted) 55.0 35.7) 'order-target-y 39.5))))
   (define later
-    (append* (for/list ([f (in-range 13472 (if next-foes 13548 13472) 4)]) (step f moved next-foes))))
+    (append* (for/list ([f (in-range 13472 (if next-foes (if (eq? order 'stalled) 13616 13548) 13472) 4)]) (step f moved next-foes))))
   (list initial later))
 
 (define (pack x y)
@@ -77,6 +79,37 @@
     (check-true (pair? threatened))
     (for ([move threatened]) (check-true (> (car move) 40.0))))
   (check-true (pair? (run 'interrupted shifted))))
+
+(test-case "A worker charge dislodges a confirmed shelter behind a guarded crossing"
+  ;; In replay 5208853 workers pursued the miners behind their own
+  ;; minerals while the ranged army stayed at the town hall.
+  (define (run foes #:walkable? [walkable? pocket?] #:order [order 'idle])
+    (define result
+      (escape 40.0 44.0 (wall 45.0 51.1) (append foes (wall 45.0 51.5)) walkable?
+              #:order order))
+    (check-equal? (length (car result)) 1)
+    (check-true (< (caar (car result)) 37.0))
+    (cadr result))
+  (define pursuers
+    (list (unit 380 'scv 35.5 39.5 45) (unit 381 'scv 34.5 39.5 45)))
+  (for ([order '(idle moving)])
+    (define moves (run pursuers #:order order))
+    (check-true (pair? moves))
+    (for ([move moves])
+      (check-true (> (car move) 40.0))))
+  (check-equal? (run (list (unit 380 'scv 28.0 39.5 45))) '())
+  (check-equal? (run (list (hash-set (car pursuers) 'hallucination? #t))) '())
+  ;; No safe tile remains. An unchecked fallback must not put the
+  ;; entire mineral line on top of the pursuers.
+  (check-equal? (run pursuers #:walkable? (lambda (x y) (and (<= 35 x 36) (= y 39)))) '()))
+
+(test-case "A confirmed MOVE that made no progress gets a different destination"
+  (define attack (wall 45.0 51.1))
+  (define result (escape 40.0 44.0 attack attack pocket? #:order 'stalled))
+  (check-equal? (length (car result)) 1)
+  (check-true (< (caar (car result)) 37.0))
+  (check-true (pair? (cadr result)))
+  (for ([move (in-list (cadr result))]) (check-true (> (car move) 40.0))))
 
 (test-case "A local escape can interrupt a short mining shuttle"
   ;; Replay 5208742. A synthetic blocker represents the exposed crossing.

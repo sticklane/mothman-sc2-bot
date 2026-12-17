@@ -6310,12 +6310,11 @@
                 (for/or ([ee (in-list local-enemy-entries)]
                          #:when (and (not (fp-entry-bldg? ee)) (not (fp-entry-air? ee))))
                   (define eu (fp-entry-unit ee))
-                  (define ebuffs (let ([v (and (hash? eu) (hash-ref eu 'buffs '()))]) (if (list? v) v '())))
                   (define etag (fp-entry-tag ee))
                   (and (memq (fp-entry-sym ee)
                              '(immortal siege-tank siege-tank-sieged lurker lurker-mp lurker-burrowed
                                lurker-mp-burrowed ravager cyclone high-templar infestor disruptor queen))
-                       (not (or (memv 5 ebuffs) (memq 'graviton-beam ebuffs)))
+                       (not (fp-graviton-beam? eu))
                        (> (- frame (hash-ref mode-ht-sp (cons 'graviton-tgt etag) -9999)) 224) ; physics: 10s lift target dedup
                        (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 6.0) ; physics: 4.0t Graviton Beam + 2.0t approach
                        (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))
@@ -7270,6 +7269,7 @@
            (define vu (or (and (frame-perception? fp) (fp-ally-unit-by-tag fp uid))
                           (onscreen-unit-by-tag uid)))
            (when (and tr-u vu
+                      (transport-can-board? tr-u (uh-sym vu))
                       (or (not budget)
                           (let-values ([(trx try) (uh-xy tr-u scx scy)]
                                        [(vx vy) (uh-xy vu scx scy)])

@@ -8771,11 +8771,7 @@
          (let* ([ag (frame-perception-ally-all-grid fp)]
                 [av (spatial-grid-entries ag)])
            (for/or ([i (in-range (spatial-grid-count ag))])
-             (define uh (fp-entry-unit (vector-ref av i)))
-             (and (hash? uh)
-                  (pair? (hash-ref uh 'buffs '()))
-                  (for/or ([bf (in-list (hash-ref uh 'buffs '()))])
-                    (or (memq bf '(graviton-beam gravitonbeam)) (equal? bf 28)))))))) ; sc2-constant: BuffId 28 GravitonBeam
+             (fp-graviton-beam? (fp-entry-unit (vector-ref av i)))))))
   (define lone-unverified-phoenix-discount?
     (and (eq? enemy-race 'Protoss)
          (= (enemy-bldg-cnt 'stargate) 0)

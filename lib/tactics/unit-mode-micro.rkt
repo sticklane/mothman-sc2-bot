@@ -26,8 +26,7 @@
 ;;      unslowed non-massive ground enemies in 6.0-7.5-tile range, preserving
 ;;      lethal-finish (`<= 35` HP+shield) and massive-only exceptions.
 ;;
-;; Architecture Guard: Zero cyclic `require` (only `typed/racket/base`, stdlib,
-;; `../sc2-types.rkt`, `../sc2-geometry.rkt`, `../sc2-game-constants.rkt`).
+;; The transport planner owns eligibility even for Lock On rescues.
 ;; =============================================================================
 
 (require racket/fixnum
@@ -38,7 +37,8 @@
          "../sc2-types.rkt"
          "../sc2-geometry.rkt"
          (except-in "../sc2-game-constants.rkt" aabb-overlaps?)
-         "../perception/frame-perception-typed.rkt")
+         "../perception/frame-perception-typed.rkt"
+         (only-in "transport-drop-micro.rkt" transport-can-board? transport-pickup-range))
 
 ;; Safe dynamic hash boundary for untyped observation hashes (`sc2-unit` / `hasheq`).
 (module dyn-hash-ops racket/base
@@ -495,11 +495,11 @@
 (: MORPH-VIKING-FIGHTER-ABILITY-ID Integer)
 (define MORPH-VIKING-FIGHTER-ABILITY-ID 405)
 
+(define CYCLONE-LOCK-ON-BUFF-ID FP-CYCLONE-LOCK-ON-BUFF-ID)
+(define CYCLONE-TETHER-BREAK-RANGE FP-CYCLONE-TETHER-BREAK-RANGE)
+
 (: CYCLONE-LOCK-ON-ABILITY-ID Integer)
 (define CYCLONE-LOCK-ON-ABILITY-ID 2350)
-
-(: CYCLONE-LOCK-ON-BUFF-ID Integer)
-(define CYCLONE-LOCK-ON-BUFF-ID 116)
 
 ;; 1. Thor Constants
 (: THOR-MODE-DWELL-FRAMES Integer)
@@ -648,9 +648,6 @@
 
 (: CYCLONE-TETHER-MAX-RECLOSE Float)
 (define CYCLONE-TETHER-MAX-RECLOSE 11.5)
-
-(: CYCLONE-TETHER-BREAK-RANGE Float)
-(define CYCLONE-TETHER-BREAK-RANGE 15.0)
 
 (: CYCLONE-CLOSE-THREAT-RADIUS Float)
 (define CYCLONE-CLOSE-THREAT-RADIUS 7.0)
@@ -1230,22 +1227,6 @@
     [(dyn-hash-has-key? u 'progress)
      (>= (safe-finite-real (dyn-hash-ref u 'progress 1.0) 1.0) 1.0)]
     [else #t]))
-
-(: u-has-buff? (-> Any (U Integer Symbol) Boolean))
-(define (u-has-buff? u buff-id)
-  (define b1 (dyn-hash-ref u 'buffs #f))
-  (define b2 (dyn-hash-ref u 'buff-ids #f))
-  (define b3 (dyn-hash-ref u 'buff_ids #f))
-  (: list-has-buff? (-> Any Boolean))
-  (define (list-has-buff? lst)
-    (and (list? lst)
-         (for/or : Boolean ([b (in-list lst)])
-           (or (equal? b buff-id)
-               (and (eqv? buff-id CYCLONE-LOCK-ON-BUFF-ID)
-                    (not (not (memq b '(lock-on lock-on-ground lockon)))))))))
-  (or (list-has-buff? b1)
-      (list-has-buff? b2)
-      (list-has-buff? b3)))
 
 (: u-weapon-range (-> Any Float))
 (define (u-weapon-range u)
@@ -3297,9 +3278,7 @@
   (define atag (u-tag a))
   (define ax (u-x a))
   (define ay (u-y a))
-  (define has-lock-buff?
-    (or (u-has-buff? a CYCLONE-LOCK-ON-BUFF-ID)
-        (eq? (dyn-hash-ref a 'locked-on? #f) #t)))
+  (define has-lock-buff? (fp-cyclone-lock-active? a))
   (define cyclones
     (for/list : (Listof Any) ([e (in-list enemy-units)]
                               #:when (and (u-alive? e)
@@ -3414,13 +3393,15 @@
                        #:when (and (u-alive? tr-u)
                                    (> (u-tag tr-u) 0)
                                    (memq (exact-unit-type tr-u) '(medivac warp-prism overlord-transport))
-                                   (< (safe-nonneg-int (dyn-hash-ref tr-u 'cargo-space-taken 0) 0) 8)
+                                   (transport-can-board? tr-u at)
                                    (or (not tr)
                                        (= (unit-mode-tracker-transport-load-cooldown
                                            tr (u-tag tr-u) current-frame)
                                           0))))
               (define td (dist-2d ax ay (u-x tr-u) (u-y tr-u)))
-              (if (<= td bd) (values tr-u td) (values best td)))))
+              (if (and (<= td bd) (<= td (transport-pickup-range (exact-unit-type tr-u))))
+                  (values tr-u td)
+                  (values best bd)))))
      (define can-blink?
        (and (eq? at 'stalker)
             (if (eq? blink-ready-kw 'auto)

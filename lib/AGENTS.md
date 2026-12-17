@@ -33,6 +33,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - **No redundant per-frame raw-list scans:** Do not write new `O(N^2)` radius scans, bespoke spatial grids, or repeated `(count (lambda ...) ally-units)` loops in L2/L3/L4 when Layer 1 exposes (or can cleanly expose) that signal. If a new per-frame signal is needed by multiple consumers, add it once in Layer 1.
   - When a group's center is unwalkable, anchor the route at the nearest reachable member in Layer 1. Test the issued moves with a guarded crossing and again after it opens.
   - Use the same ground distances and corner rules for approaches between any two bases. Cache terrain by map and destination. Recheck weapons on every segment against the current frame. Test a guarded detour away from the starting base and a changed crossing.
+  - Normalize active buffs in Layer 1 for all consumers, including typed tactics. Check numeric IDs against live game data and test both symbols and raw IDs through activation, expiration and a different effect on the same target.
   - Attribute reveals by alliance and coverage in Layer 1. Use the live effect radius or spell specification. A hostile scan can expose our units but cannot confirm an enemy base is empty. Test both sides, partial coverage, movement and expiry, including reused squad verdicts.
   - Typed Racket modules MUST consume Layer 1 through `frame-perception-typed.rkt` (`#:opaque`) so typed/untyped boundaries incur zero chaperone overhead.
   - Keep `frame-perception.rkt` a leaf module (only `racket/base`, `racket/flonum`, `racket/fixnum`, `racket/vector`; zero cyclic requires).
@@ -125,6 +126,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Compare weapon reach before pursuing support units. Test an available shot on a guard, visible cargo, an in-range transport and an unguarded approach.
   - Check transport survival before a passenger claim or a group order. A ship that cannot safely pick up a unit must leave it available to another ship. Respect an active unload and check issued orders on both sides of the camera boundary, including an empty ship and a partial unload.
   - Apply the emergency unload threshold before every new pickup or approach. Damage to a transport alone cannot justify loading a healthy passenger. Test raid extraction, shuttles and drops with empty and loaded ships.
+  - Use the same transport eligibility checks before a passenger requests rescue, a ship reserves a pickup or staging replaces a move. Test an active tether outside weapon range, an ongoing unload and a second carrier that can accept the passenger.
   - Route loaded emergency flights through the existing retreat budget on the assigned control group. Verify both a withheld click and the first permitted retreat.
   - Plan pickups once per fleet. Honor the same passenger claims for approaches and loads across all rescue candidates. An idle ship does not trigger a second independent evaluation. Test two ships with one and two passengers.
   - Never make macro/economy spend decisions inside Layer 4.
@@ -134,6 +136,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - End evacuation per worker at the safe receiving line even while the origin is threatened. Test arrivals beside outer mineral patches, workers still moving and a second attack. Verify that saturation regains control through an emitted Gather order.
   - Once a wave reaches a worker, compare its supporting force with local cover before the first casualty. Test the same lead group with and without support and outside weapon range.
   - Check whether a lone attacker can catch or kill a miner before calling for a full evacuation. Test injured workers, reinforcements, splash and a recent casualty.
+  - Check the escape route and shelter for hostile workers already in pursuit. Measure progress from confirmed departures. Do not alternate between failed shelters while a worker is stuck. Test renewed movement, a distant scout and a rejected order.
   - When every exit is covered, check nearby shelter. Preserve a confirmed shelter while it stays safe. Test a small change in attacker position, an interrupted order, a short mining shuttle and a direct attack on the shelter.
   - Close mineral and gas jobs together during evacuation. Recheck sheltered workers for a clear route to a working line. Test a blocked crossing, its reopening and the return to mining while the original attack continues.
   - At an admitted evacuation destination, check idle workers behind the hall as well as those near live patches. Keep workers in transit under defense control. Test a withheld move and a different destination.

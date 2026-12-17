@@ -1,5 +1,6 @@
 #lang racket/base
 (require rackunit racket/list
+         (prefix-in mode: "../lib/tactics/unit-mode-micro.rkt")
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/perception/frame-perception.rkt"
@@ -175,6 +176,48 @@
   (hash-set* incoming 'type 'warp-prism 'unit-type 'warp-prism 'hp 80.0 'max-hp 80.0
              'shield 100.0 'max-shield 100.0 'passengers '(5 6 7 8)))
 (define battery (append line (for/list ([i (in-range 4)]) (unit (+ 80 i) 'stalker (+ 64.5 i) 46.0))))
+
+(define cyclone (unit 91 'cyclone 66.0 46.0))
+(define empty-prism
+  (hash-set* prism 'order-ability-id 0 'cargo-space-taken 0 'passengers '()))
+(define trapped
+  (hash-set* (unit 3 'immortal 66.0 56.0 4.0) 'max-hp 200.0 'buffs '(lock-on)))
+
+(test-case "A locked rescue ship cannot take a second locked unit aboard"
+  (define (rescue fleet)
+    (mode:break-enemy-cyclone-lock-on trapped (cons trapped fleet) (list cyclone)))
+  (define spare (hash-set* empty-prism 'tag 2 'id 2 'x 69.0))
+  (for ([unfit (list (hash-set empty-prism 'buffs '(lock-on))
+                     (hash-set empty-prism 'buff-ids '(116))
+                     (hash-set empty-prism 'order-ability-id 913)
+                     (hash-set* empty-prism 'shield 0.0 'hp 8.0)
+                     (hash-set empty-prism 'cargo-space-taken 6)
+                     (hash-set ship 'hp 150.0))])
+    (check-eq? (mode:unit-mode-directive-reason (rescue (list unfit))) 'break-cyclone-lock-on-retreat)
+    (check-equal? (mode:unit-mode-directive-target-tag (rescue (list spare unfit))) 2))
+  (check-equal? (mode:unit-mode-directive-target-tag (rescue (list empty-prism))) 1))
+
+(test-case "Tether damage persists outside weapon range only for the locked transport"
+  (define (order ship)
+    (transport-emergency-order ship (list cyclone) #f 200 '()))
+  (check-false (order empty-prism))
+  (for ([b '((116) (lock-on))])
+    (define locked (hash-set empty-prism 'buffs b))
+    (define retreat (order locked))
+    (check-not-false retreat)
+    (check-true (> (transport-directive-ty retreat) 57.0))
+    (check-false (order (hash-set locked 'buffs '())))
+    (check-false (evaluate-save-pickup locked (list trapped locked) '()))
+    (for ([local? '(#t #f)])
+      (define moves
+        (filter (lambda (cmd) (member 1 (fairplay-unit-cmd-unit-tags cmd)))
+                (wire locked local? (list cyclone))))
+      (check-equal? (map fairplay-unit-cmd-ability-id moves) '(16))
+      (check-true (> (fairplay-unit-cmd-target-y (first moves)) 57.0)))
+    (define dying (hash-set* locked 'hp 8.0 'shield 20.0 'cargo-space-taken 4 'passengers '(3)))
+    (check-eq? (transport-directive-action (order dying)) 'transport-drop-moving)
+    (check-eq? (transport-directive-action (order (hash-set dying 'ground-safe? #f))) 'hold-and-reposition)
+    (check-false (order (hash-set dying 'order-ability-id 913)))))
 
 (test-case "A squad with two endangered transports keeps each escape direction"
   (define (ship-at tag x)

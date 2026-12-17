@@ -121,6 +121,8 @@
    pending-effect-commits)   ;; list of #(wid tid dx dy) for v2-effect-circle-dodge-ht commit
   #:transparent)
 
+(struct escape-attempt (order origin previous) #:transparent)
+
 (struct worker-rush-surround-result
   (injured-pull-wset         ;; mutable-seteqv of injured pulled-back defender worker tags
    handled-surround?         ;; boolean: #t if cohesive surround handled leased-def-worker-tags directly
@@ -278,6 +280,7 @@
     (hash-remove! l2s 'v2-raid-evac-worker-ht)
     (hash-remove! l2s 'v2-raid-evac-last-frame)
     (hash-remove! l2s 'v2-raid-prev-worker-pos-ht)
+    (hash-remove! l2s 'raid-move-origins)
     (hash-remove! l2s 'v2-recent-worker-death-sites)
     (hash-remove! l2s 'v2-mine-quarantine-ht)
     (hash-remove! l2s 'v2-recent-dropship-near-th-ht)
@@ -1009,6 +1012,27 @@
   (hash-set! raid-evac-l2s 'v2-recent-worker-death-sites recent-worker-death-sites)
   (when (or cold-init-or-rewind? (< frame prev-raid-evac-f) (null? recent-worker-death-sites))
     (hash-remove! raid-evac-l2s 'air-rotation))
+  ;; Remember the two exits tried from a stuck worker's position. Both
+  ;; must come from admitted moves. A change of position or raid drops
+  ;; the history, so a worker can use a clear route again after moving.
+  (define attempts (hash-ref! raid-evac-l2s 'raid-move-origins make-hasheqv))
+  (define (at-origin? w attempt)
+    (define origin (escape-attempt-origin attempt))
+    (<= (dist2d (hash-ref w 'x) (hash-ref w 'y) (vector-ref origin 0) (vector-ref origin 1))
+        (unit-collision-radius (canon-unit-sym w))))
+  (for ([(wid attempt) (in-hash attempts)])
+    (define w (hash-ref workers-by-id wid #f))
+    (unless (and w (hash-has-key? raid-evac-worker-ht wid) (at-origin? w attempt))
+      (hash-remove! attempts wid)))
+  (for ([(wid order) (in-hash raid-evac-worker-ht)]
+        #:when (and (>= prev-raid-evac-f 0) (= (vector-ref order 1) prev-raid-evac-f))
+        #:do [(define origin (hash-ref prev-worker-pos-ht wid #f))]
+        #:when origin)
+    (define old (hash-ref attempts wid #f))
+    (define previous (and old (escape-attempt-order old)))
+    (hash-set! attempts wid
+               (escape-attempt order origin
+                               (and previous (= (vector-ref previous 0) (vector-ref order 0)) previous))))
   (hash-clear! prev-worker-pos-ht)
   (for ([w (in-list workers)] #:when (hash? w))
     (define wid (hash-ref w 'id 0))
@@ -2230,7 +2254,20 @@
           (if (raid-point-has-enemy? (+ sx (* 0.68 (- px sx))) (+ sy (* 0.68 (- py sy))) 10.5) 1000.0 0.0)))
 
      (define home-grid (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f)))
-     (define route-exposed? (make-worker-route-check step-fp home-grid))
+     ;; Enemy miners do not start a raid. During an escape they can block
+     ;; the route or reach a stationary group before its next MOVE.
+     (define worker-reach
+       (+ melee-contact-radius (* worker-retry-sec (hash-ref (sc2-unit-combat-stats 'scv) 'speed))))
+     (define (worker-pursuit? x y [radius worker-reach])
+       (fp-grid-ormap-within
+        raid-enemy-grid x y radius
+        (lambda (e d2)
+          (and (fp-entry-true-worker? e) (not (fp-entry-hallucination? e))
+               (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))) ; physics: visible units
+        #:include-bldgs? #f))
+     (define exposed? (make-worker-route-check step-fp home-grid))
+     (define (route-exposed? x y tx ty #:escaping? [escaping? #f])
+       (exposed? x y tx ty #:include-workers? #t #:escaping? escaping?))
      ;; A cohort already crossing to a clear base should not turn back
      ;; just because a shorter route reopened. Ignore superseded orders.
      (define (active-destination w tid)
@@ -2283,7 +2320,8 @@
              (values mcx mcy)
              (worker-group-origin home-grid miners)))
        (define (clear? x y)
-         (and (not (and avoid (= x (car avoid)) (= y (cdr avoid))))
+         (and (not (and avoid (<= (dist2d x y (car avoid) (cdr avoid)) 2.5))) ; physics: minimap MOVE snapping
+              (not (worker-pursuit? x y))
               (not (route-exposed? sx sy x y))))
        (define pursuit?
          (and (pair? miners) (pair? (cdr miners))
@@ -2464,6 +2502,7 @@
                    (define py (+ rcy (* r (sin (+ base-ang da)))))
                    (and (placement:placement-in-playable-bounds? px py)
                         (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                        (not (worker-pursuit? px py))
                         (cons px py)))
                  (cons (+ rcx (* 14.5 (cos base-ang))) (+ rcy (* 14.5 (sin base-ang)))))])]))
 
@@ -2497,6 +2536,7 @@
                 (define py (+ my (* radius (sin angle))))
                 (and (placement:placement-in-playable-bounds? px py)
                      (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                     (not (worker-pursuit? px py))
                      (not (raid-point-has-enemy? px py 9.5)) ; physics: raid entry radius
                      (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
                      (for/and ([p (in-list active-nuke-pts)])
@@ -2589,14 +2629,22 @@
                 (define retry?
                   (and (not clearing?)
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
-                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
+                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec))
+                                (not (= w-ab 16))
+                                ;; After a confirmed group escape, a stopped
+                                ;; miner outside weapon reach can wait for
+                                ;; its group. Interrupt active shuttles now.
+                                (or (not (zero? w-ab))
+                                    (not (hash-has-key? attempts wid))
+                                    (raid-point-has-enemy? wx wy danger-radius)
+                                    (worker-pursuit? wx wy melee-contact-radius))))))
                 ;; Preserve a confirmed crossing while it remains clear, even
                 ;; when a tower is still closer than the receiving hall.
                 (define active (and retry? (active-destination w tid)))
                 (define crossing?
                   (and active
                        (let ([x (hash-ref w 'order-target-x)] [y (hash-ref w 'order-target-y)])
-                         (define (clear? x y) (not (route-exposed? wx wy x y)))
+                         (define (clear? x y) (not (or (worker-pursuit? x y) (route-exposed? wx wy x y))))
                          (if (hash-has-key? patches-by-hall active)
                              (and (or (not (member dst-xy (force clear-halls)))
                                       (not (clear? dx-tgt dy-tgt)))
@@ -2661,19 +2709,34 @@
          ;; A clear path from the center can cross fire from one flank.
          ;; Search once more for that flank, then check each member again.
          (define (escape-groups workers target)
+           (define (stalled? w pt)
+             (define wid (hash-ref w 'id))
+             (define attempt (hash-ref attempts wid #f))
+             (define (same? order) (and order (evac-target? (car pt) (cdr pt) order)))
+             (and attempt
+                  (eq? (escape-attempt-order attempt) (hash-ref raid-evac-worker-ht wid #f))
+                  (zero? (hash-ref w 'order-ability-id 0))
+                  (not (member pt (force clear-halls)))
+                  (at-origin? w attempt)
+                  (or (same? (escape-attempt-order attempt)) (same? (escape-attempt-previous attempt)))))
            (define (clear? w pt)
-             (not (route-exposed? (hash-ref w 'x) (hash-ref w 'y) (car pt) (cdr pt)
-                                  #:escaping? #t)))
-           (define-values (direct exposed) (partition (lambda (w) (clear? w target)) workers))
+             (and (not (stalled? w pt))
+                  (not (route-exposed? (hash-ref w 'x) (hash-ref w 'y) (car pt) (cdr pt)
+                                       #:escaping? #t))))
+           (define occupied? (worker-pursuit? (car target) (cdr target)))
+           (define-values (direct exposed)
+             (if occupied? (values '() workers) (partition (lambda (w) (clear? w target)) workers)))
            (define alternate (and (pair? exposed) (escape-destination exposed target)))
-           (cond
-             [(or (not alternate) (equal? alternate target)) (list (cons workers target))]
-             [else
-              (define-values (split trapped) (partition (lambda (w) (clear? w alternate)) exposed))
-              ;; With no clear exit, retain the original emergency move.
-              (define primary (append direct trapped))
-              (append (if (pair? primary) (list (cons primary target)) '())
-                      (if (pair? split) (list (cons split alternate)) '()))]))
+           (define-values (split trapped)
+             (if (and alternate (not (equal? alternate target)))
+                 (partition (lambda (w) (clear? w alternate)) exposed)
+                 (values '() exposed)))
+           ;; Keep the emergency move if no route is clear, unless it leads
+           ;; into a melee or repeats an order that never moved the worker.
+           (define primary
+             (if occupied? '() (append direct (filter-not (lambda (w) (stalled? w target)) trapped))))
+           (append (if (pair? primary) (list (cons primary target)) '())
+                   (if (pair? split) (list (cons split alternate)) '())))
          (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
              (partition (lambda (w)

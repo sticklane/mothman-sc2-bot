@@ -1695,6 +1695,28 @@
                 "w44-7a4: With 1 open Larva at 175G, hive-gas-guard parity preserves that Larva for Ultralisk instead of flushing Zerglings")
 
   ;; 7b1-7b2 (W44-P1-3 & W44-P1-4): Bayesian Sentry-Hallucinated Phoenix 0.25x discount vs GravitonBeam verification
+  (define (phoenix-evidence! model frame ally)
+    (step-opponent-world-model!
+     model
+     (hash 'frame frame 'enemy-race 'Protoss 'our-race 'Zerg
+           'ally-units (list ally) 'ally-buildings '() 'enemy-buildings '()
+           'enemy-units (list (hash 'id 901 'type 'phoenix 'x 42.0 'y 40.0 'flying? #t))))
+    (owm-real-phoenix-verified? model))
+  (define target (hash 'id 10 'type 'drone 'x 40.0 'y 40.0 'hp 40.0 'max-hp 40.0))
+  (for ([buffs (in-list '((5) (graviton-beam) ("GravitonBeam") #(5)))])
+    (check-true (phoenix-evidence! (make-opponent-world-model 'Protoss) 6200
+                                   (hash-set target 'buffs buffs))))
+  (check-true (phoenix-evidence! (make-opponent-world-model 'Protoss) 6200
+                                 (hash-set target 'buff-ids '(5))))
+  (for ([storm (in-list '(28 psi-storm))])
+    (define m (make-opponent-world-model 'Protoss))
+    (define (flyer hp buffs)
+      (hash 'id 12 'type 'overlord 'x 40.0 'y 40.0 'hp hp 'max-hp 200.0 'buffs buffs))
+    (check-false (phoenix-evidence! m 6200 (hash-set target 'buffs (list storm))))
+    (check-false (phoenix-evidence! m 6204 (flyer 180.0 (list storm))))
+    (check-false (phoenix-evidence! m 6208 (flyer 180.0 '())))
+    (check-true (phoenix-evidence! m 6212 (flyer 160.0 '()))))
+
   (define owm-halluc-phx (make-opponent-world-model 'Protoss))
   (define sum-halluc-phx
     (step-opponent-world-model!
@@ -1713,19 +1735,34 @@
                 "w44-7b1b: Lone unverified Protoss Phoenix does not imply phantom Stargate in OWM")
   (define st-phx-disc (make-macro-engine-state))
   (set-macro-engine-state-bo-handoff-active?! st-phx-disc #t)
-  (define out-phx-disc
-    (step-macro-engine!
-     st-phx-disc
+  (define phx-input
      (mk-step-input #:frame 6200 #:race 'Zerg #:enemy-race 'Protoss
                     #:minerals 400 #:gas 120 #:supply-used 52 #:supply-cap 76
                     #:larva-count 4 #:mineral-harvesters 30 #:gas-harvesters 6
                     #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 2)
                     #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 36)
                     #:units (hasheq 'drone 36 'queen 3 'roach 4 'zergling 8 'overlord 8)
-                    #:owm owm-halluc-phx)))
+                    #:owm owm-halluc-phx))
+  (define out-phx-disc (step-macro-engine! st-phx-disc phx-input))
   (check-false (or (orders-have-sym? (macro-step-output-orders out-phx-disc) 'spore-crawler)
                    (reservations-have-sym? (macro-step-output-reservations out-phx-disc) 'spore-crawler))
                "w44-7b1c: 0.25x Bayesian discount on lone unverified Phoenix avoids ordering or reserving blind Spores")
+
+  ;; Hold the belief fixed while only the current frame changes.
+  (define (spores-from-frame? buff)
+    (define state (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! state #t)
+    (define fp
+      (build-frame-perception
+       6200 (list (hash-set (mk-fp-unit 10 'drone 40.0 40.0) 'buff-ids (list buff)))
+       (list (mk-fp-unit 11 'hatchery 32.0 32.0))
+       (list (mk-fp-unit 901 'phoenix 42.0 40.0) (mk-fp-unit 902 'sentry 110.0 110.0))
+       '() #:race 'Zerg #:minerals 400 #:vespene 120 #:supply-used 52 #:supply-cap 76))
+    (define out (step-macro-engine! state (struct-copy macro-step-input phx-input [perception fp])))
+    (or (orders-have-sym? (macro-step-output-orders out) 'spore-crawler)
+        (reservations-have-sym? (macro-step-output-reservations out) 'spore-crawler)))
+  (check-false (spores-from-frame? 28))
+  (check-true (spores-from-frame? 5))
 
   (void (step-opponent-world-model!
          owm-halluc-phx

@@ -42,7 +42,9 @@
  build-frame-perception
  fp-unit-total-hp
  fp-unit-max-total-hp
- fp-prismatic-aligned?
+ fp-prismatic-aligned? fp-graviton-beam? fp-psi-storm?
+ fp-cyclone-lock-active? fp-medivac-boosted?
+ FP-CYCLONE-LOCK-ON-BUFF-ID FP-CYCLONE-TETHER-BREAK-RANGE
  fp-scan-side fp-scan-radius fp-explicitly-detected?
 
  ;; Shared Spatial Grid Queries
@@ -1206,19 +1208,51 @@
 ;; 6. Single-Pass O(N) Frame Perception Builder
 ;; =============================================================================
 
-;; The observation owns activation and expiry, including for enemy Void Rays.
-(define (fp-prismatic-aligned? u)
-  (define (aligned? b)
-    (case b
-      [(122 void-ray-prismatic-alignment prismatic-alignment) #t] ; sc2-constant: VoidRaySwarmDamageBoost
-      [else #f]))
+(define (fp-active-buff? u matches?)
   (define (active? buffs)
-    (cond [(list? buffs) (ormap aligned? buffs)]
-          [(vector? buffs) (for/or ([b (in-vector buffs)]) (aligned? b))]
+    (cond [(list? buffs) (ormap matches? buffs)]
+          [(vector? buffs) (for/or ([b (in-vector buffs)]) (matches? b))]
           [else #f]))
   (and (hash? u)
        (or (active? (hash-ref u 'buffs #f))
-           (active? (hash-ref u 'buff-ids #f)))))
+           (active? (hash-ref u 'buff-ids #f))
+           (active? (hash-ref u 'buff_ids #f)))))
+
+(define FP-CYCLONE-LOCK-ON-BUFF-ID 116) ; physics: Lock On
+(define FP-CYCLONE-TETHER-BREAK-RANGE 15.0) ; physics: Cyclone tether in tiles
+
+;; The buff belongs to the target. Leaving ordinary weapon range
+;; or losing sight of a Cyclone does not establish that the lock ended.
+(define (fp-cyclone-lock-active? u)
+  (or (and (hash? u) (eq? (hash-ref u 'locked-on? #f) #t))
+      (fp-active-buff? u (lambda (b)
+                           (or (eqv? b FP-CYCLONE-LOCK-ON-BUFF-ID)
+                               (and (memq b '(lock-on lock-on-ground lockon)) #t))))))
+
+(define (fp-medivac-boosted? u)
+  (fp-active-buff? u (lambda (b)
+                       (or (eqv? b 89) (eq? b 'medivac-speed-boost))))) ; physics: Ignite Afterburners
+
+;; The observation owns activation and expiry, including for enemy Void Rays.
+(define (fp-prismatic-aligned? u)
+  (fp-active-buff? u (lambda (b)
+                       (case b
+                         [(122 void-ray-prismatic-alignment prismatic-alignment) #t] ; sc2-constant: VoidRaySwarmDamageBoost
+                         [else #f]))))
+
+(define (fp-graviton-beam? u)
+  (fp-active-buff? u (lambda (b)
+                       (case b
+                         [(5 graviton-beam gravitonbeam) #t] ; sc2-constant: GravitonBeam
+                         [else (and (string? b) (or (string-ci=? b "GravitonBeam")
+                                                    (string-ci=? b "graviton-beam")))]))))
+
+(define (fp-psi-storm? u)
+  (fp-active-buff? u (lambda (b)
+                       (case b
+                         [(28 psi-storm psistorm) #t] ; sc2-constant: PsiStorm
+                         [else (and (string? b) (or (string-ci=? b "PsiStorm")
+                                                    (string-ci=? b "psi-storm")))]))))
 
 ;; A reveal belongs to the player who can see the target. An effect with
 ;; no ownership evidence must not give either player free detection.

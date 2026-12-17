@@ -31,6 +31,7 @@
          "sc2-game-constants.rkt"
          (only-in "perception/frame-perception.rkt"
                   frame-perception? fp-scan-side fp-scan-radius
+                  fp-graviton-beam? fp-psi-storm?
                   frame-perception-enemy-near-th-38?
                   fp-ally-army-supply
                   fp-ally-combat-centroid
@@ -2224,13 +2225,7 @@
   (define ally-flyer-hp-ht (hash-ref! ring-st 'ally-flyer-hp-ht (lambda () (make-hasheqv))))
   (define graviton-or-phoenix-air-dmg?
     (for/fold ([hit? #f]) ([au (in-list ally-units)] #:when (hash? au))
-      (define abuffs (hash-ref au 'buffs '()))
-      (define grav?
-        (and (pair? abuffs)
-             (for/or ([bf (in-list abuffs)])
-               (or (memq bf '(graviton-beam gravitonbeam))
-                   (equal? bf 28) ; sc2-constant: BuffId 28 GravitonBeam
-                   (and (string? bf) (member (string-downcase bf) '("graviton-beam" "gravitonbeam")))))))
+      (define grav? (fp-graviton-beam? au))
       (define fly? (ally-flying-scout? au))
       (define atag (hash-ref au 'id 0))
       (define cur-hp (exact->inexact (hash-ref au 'hp 100.0)))
@@ -2246,9 +2241,10 @@
                (for/or ([pt (in-list vis-phoenix-pts)])
                  (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: <= 8.5t^2 Anion Phoenix weapon envelope
       (define took-air-dmg?
-        (and near-phx?
+        ;; Keep tracking HP through Storm so an old wound cannot verify a Phoenix on expiry.
+        (and near-phx? (not (fp-psi-storm? au))
              (or (and (real? prev-ehp) (< cur-ehp (- prev-ehp 0.5)))
-                 (and (hash-has-key? au 'max-hp)
+                 (and (not prev-ehp) (hash-has-key? au 'max-hp)
                       (< cur-hp (- (exact->inexact (hash-ref au 'max-hp cur-hp)) 0.5))))))
       (or hit? grav? took-air-dmg?)))
   (define friendly-scans

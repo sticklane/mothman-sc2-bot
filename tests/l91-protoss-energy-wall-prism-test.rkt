@@ -388,6 +388,17 @@
   (check-eq "storm-bus-negative-guard-requires-main-army" bus-neg-no-army #f)
 
   ;; Positive Storm-Bus cycle: Preload 90e HT -> Stage > 11.5t outside Ghost EMP -> Drop in range -> 14f Re-pickup!
+  (define locked-bus (hash-set prism-bus 'buffs '(lock-on)))
+  (define backup-bus (hash-set* prism-bus 'id 899 'x 74.0))
+  (define (preload-with carriers)
+    (plan-warp-prism-ht-storm-bus
+     (append carriers (cons full-ht main-stalkers)) ghosts-2
+     #:tracker (make-transport-tracker) #:current-frame 500 #:home-x 32.0 #:home-y 80.0))
+  (check-eq "a locked prism cannot claim the templar" (preload-with (list locked-bus)) #f)
+  (define rescue-bus (preload-with (list locked-bus backup-bus)))
+  (check-true "the next eligible prism takes the templar"
+              (and rescue-bus (= (transport-directive-transport-tag rescue-bus) 899)
+                   (= (transport-directive-ability-id rescue-bus) LOAD-TRANSPORT-ABILITY-ID)))
   (define bus-preload
     (plan-warp-prism-ht-storm-bus
      (cons prism-bus (cons full-ht main-stalkers)) ghosts-2
