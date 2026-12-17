@@ -421,9 +421,45 @@ class OrderEvidence:
     last_blink: dict = field(default_factory=dict)
     pending_blinks: dict = field(default_factory=dict)
 
+    weapons: dict = field(default_factory=dict)
+    last_weapons: dict = field(default_factory=dict)
+    last_weapon_loop: int = -1
+
+    def observe_weapons(self, obs):
+        # Compare consecutive observations of the same tag in the same mode.
+        # Cooldown increases are evidence of weapon activity, not confirmed hits.
+        if obs.game_loop <= self.last_weapon_loop:
+            return
+        current = {}
+        for unit in obs.raw_data.units:
+            if unit.alliance != 1 or not _is_positioning_combat_uid(unit.unit_type):
+                continue
+            key = (unit.tag, unit.unit_type)
+            cd = unit.weapon_cooldown
+            current[key] = cd
+            kind = str(unit.unit_type)
+            if kind not in self.weapons:
+                self.weapons[kind] = Counter()
+            row = self.weapons[kind]
+            row["unit_samples"] += 1
+            if key in self.last_weapons:
+                row["transitions"] += 1
+                if cd > self.last_weapons[key]:
+                    row["cooldown_rises"] += 1
+                    row.setdefault("first_rise_loop", obs.game_loop)
+            if unit.orders:
+                order = unit.orders[0].ability_id
+                if order == 16 and cd == 0:
+                    row["move_order_zero_cooldown"] += 1
+                elif order == 23:
+                    row["attack_order_samples"] += 1
+        self.last_weapon_loop = obs.game_loop
+        self.last_weapons = current
+
     def observe(self, obs):
         """Measure the next observed movement separately from command acceptance."""
         self.observation = obs
+        self.observe_weapons(obs)
         if not self.pending_blinks:
             return
         units = {u.tag: u for u in obs.raw_data.units}
@@ -555,6 +591,8 @@ class OrderEvidence:
         ]
         return {"p1_order_samples": list(self.samples.values()),
                 "p1_unit_targets": targets,
+                **({"p1_weapon_activity": {kind: dict(counts) for kind, counts in self.weapons.items()}}
+                   if self.weapons else {}),
                 **({"p1_blinks": self.blinks} if self.blinks else {}),
                 "p1_ability_unconfirmed": dict(self.unconfirmed)}
 

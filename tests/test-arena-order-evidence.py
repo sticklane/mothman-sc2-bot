@@ -70,10 +70,30 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(report["p1_order_samples"]), 4)
         self.assertEqual(arena.OrderEvidence().report()["p1_unit_targets"], [])
 
+    def test_activity_counts_consecutive_observations_without_claiming_hits(self):
+        def observe(loop, *units):
+            self.ev.observe(NS(game_loop=loop, raw_data=NS(units=units)))
+
+        def unit(tag, cd, order, kind=49, alliance=1):
+            return NS(tag=tag, unit_type=kind, alliance=alliance, weapon_cooldown=cd,
+                      orders=[NS(ability_id=order)] if order else [])
+
+        observe(40, unit(1, 0, 16), unit(2, 6, 16), unit(3, 0, 23, 53, 4))
+        observe(40, unit(1, 8, 23))
+        observe(44, unit(1, 9, 23), unit(2, 2, None))
+        observe(48, unit(1, 17, 23, 53))
+        observe(52, unit(2, 10, 23))
+        rows = json.loads(json.dumps(self.ev.report()))["p1_weapon_activity"]
+        self.assertEqual(rows["49"], dict(unit_samples=5, move_order_zero_cooldown=1,
+                                          transitions=2, cooldown_rises=1,
+                                          first_rise_loop=44, attack_order_samples=2))
+        self.assertEqual(rows["53"], dict(unit_samples=1, attack_order_samples=1))
+        self.assertNotIn("p1_weapon_activity", arena.OrderEvidence().report())
+
     def test_blink_tracks_each_stalker_against_the_same_visible_enemy_position(self):
         def unit(tag, owner, kind, x, display=1):
             return NS(tag=tag, alliance=owner, unit_type=kind, pos=NS(x=x, y=0),
-                      display_type=display, energy=0)
+                      display_type=display, energy=0, weapon_cooldown=0, orders=[])
 
         def observe(loop, *units):
             self.ev.observe(NS(game_loop=loop, raw_data=NS(

@@ -85,6 +85,7 @@ METRICS = (
     "pass_workers_killed_min",
     "non_combat_score",
     "p1_blinks",
+    "p1_weapon_activity",
     "expected_ability_attempted",
     "expected_ability_accepted",
     "p1_ability_accepted",

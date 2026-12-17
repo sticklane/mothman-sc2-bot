@@ -99,6 +99,13 @@ class TacticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paired_starts(base, manifest)
 
+    def test_weapon_activity_is_kept_separate_for_each_side(self):
+        old = {"49": {"unit_samples": 10, "move_order_zero_cooldown": 10}}
+        new = {"49": {"unit_samples": 10, "cooldown_rises": 2}}
+        [pair] = self.pair(report(scenario(p1_weapon_activity=new)), report(scenario(p1_weapon_activity=old)))
+        self.assertEqual(pair["metrics"]["p1_weapon_activity"], new)
+        self.assertEqual(pair["baseline_metrics"]["p1_weapon_activity"], old)
+
     def test_keep_ability_evidence_when_both_sides_lose(self):
         base = scenario(expected_ability_attempted={"2358": 1}, expected_ability_accepted={"2358": 1},
                         p1_ability_accepted={"2358": 1, "401": 2}, spell_verified=True)

@@ -1537,10 +1537,17 @@
          (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
          (not (eqv? (hash-ref (fp-entry-unit ee) 'cloak 0) 1))))) ; sc2-constant: undetected cloak
 
+(struct shooter (tag x y reach speed radius cooldown))
+
 (define (retreat-volley movers enemies in-view?)
   ;; Only target a pursuer already in range. Count eligible shooters from
   ;; the current formation, including the collision radii at both ends.
   (define melee (filter melee-enemy-entry? enemies))
+  (define n (length movers))
+  ;; Keep two pairs together in a small skirmish. Larger forces still
+  ;; require four shooters and four movers for a split.
+  (define small? (and (< n 8) (null? melee))) ; governor-param: two groups of four
+  (define group-min (if small? 2 4)) ; governor-param: never leave a lone mover
   (define ready
     (for/list ([u (in-list movers)]
                #:when (and (not (uh-flying? u))
@@ -1562,27 +1569,26 @@
                         (fl+ (fl+ radius (sim-unit-profile-radius ep))
                              (fl+ (sim-unit-profile-gnd-range ep)
                                   (fl* exposed-sec (sim-unit-profile-speed ep)))))))
-           (vector (uh-tag u) x y (fl+ radius (current-ground-range p))))))
+           (shooter (uh-tag u) x y (fl+ radius (current-ground-range p))
+                    (sim-unit-profile-speed p) radius (uh-weapon-cooldown-frames u)))))
   (define candidates (filter values ready))
-  (define n (length movers))
-  ;; With one to three units out of range, keep the rear rank moving
-  ;; with them. Select the nearest shooters only after choosing a target.
+  ;; Keep the rear rank moving with units that cannot shoot.
   (define (group best)
     (and best
          (let* ([ee (car best)]
                 [units (cdr best)]
                 [k (length units)]
                 [choose
-                 (if (or (= n k) (>= (- n k) 4)) ; governor-param: four-unit movement group
+                 (if (or (= n k) (>= (- n k) group-min))
                      units
                      (take (sort units <
                                  #:key (lambda (u)
-                                         (dist2d (vector-ref u 1) (vector-ref u 2)
+                                         (dist2d (shooter-x u) (shooter-y u)
                                                  (fp-entry-x ee) (fp-entry-y ee)))
                                  #:cache-keys? #t)
-                           (- n 4)))]) ; governor-param: leave four mobile units together
-           (cons ee (map (lambda (u) (vector-ref u 0)) choose)))))
-  (and (>= (length candidates) 4) ; governor-param: minimum number of shooters
+                           (- n group-min)))])
+           (cons ee (map shooter-tag choose)))))
+  (and (>= (length candidates) group-min)
        (for/fold ([best #f] [size 0] #:result (group best))
                  ([ee (in-list enemies)]
                   #:break (= size n)
@@ -1591,16 +1597,30 @@
                               (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                               (not (eqv? (hash-ref (fp-entry-unit ee) 'cloak 0) 1)) ; sc2-constant: undetected cloak
                               (in-view? (fp-entry-x ee) (fp-entry-y ee))))
-         (define er (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym ee))))
+         (define enemy (lookup-sim-unit-profile (fp-entry-sym ee)))
+         (define er (sim-unit-profile-radius enemy))
+         (define enemy-reach (fl+ er (current-ground-range enemy)))
          (define shots
            (for/list ([u (in-list candidates)]
-                      #:when (fl<= (dist2d (vector-ref u 1) (vector-ref u 2)
+                      #:when (fl<= (dist2d (shooter-x u) (shooter-y u)
                                            (fp-entry-x ee) (fp-entry-y ee))
-                                   (fl+ er (vector-ref u 3))))
+                                   (fl+ er (shooter-reach u))))
              u))
-         (define k (length shots))
-         (if (and (> k size) (>= k 4) (or (= k n) (>= n 8))) ; governor-param: four shooters and four movers, or one whole group
-             (values (cons ee shots) k)
+         ;; A small group should turn only if the opponent can already
+         ;; shoot back and match its speed. Do not wait out a cooldown.
+         (define firing
+           (if (or (not small?) (and (>= n 4) (= (length shots) n)))
+               shots
+               (for/list ([u (in-list shots)]
+                          #:when (and (fl= (shooter-cooldown u) 0.0)
+                                      (fl>= (sim-unit-profile-speed enemy) (shooter-speed u))
+                                      (fl<= (dist2d (shooter-x u) (shooter-y u)
+                                                    (fp-entry-x ee) (fp-entry-y ee))
+                                            (fl+ enemy-reach (shooter-radius u)))))
+                 u)))
+         (define k (length firing))
+         (if (and (> k size) (>= k group-min) (or (= k n) (>= n (* 2 group-min))))
+             (values (cons ee firing) k)
              (values best size)))))
 
 (define (melee-swarm-closing-on-bio? pool enemy-entries scx scy)
@@ -9409,7 +9429,7 @@
                     (null? hazards) (null? retreat-shooters)
                     (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999))
                         (* 2 ONSCREEN-MICRO-BEAT-FRAMES)) ; physics: leave a movement beat after the shot
-                    (>= (length retreat-movers) 4) ; governor-param: minimum firing group
+                    (>= (length retreat-movers) 2) ; governor-param: a pair can fire together
                     (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
              ;; If melee is closing, only stop when the whole moving
              ;; group can hit the same target before contact.
