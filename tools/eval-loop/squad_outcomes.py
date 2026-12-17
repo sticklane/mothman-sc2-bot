@@ -5,7 +5,9 @@ another action would have achieved. Use only the open observation for features.
 """
 
 import argparse
+import gzip
 import json
+import logging
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -103,6 +105,8 @@ def roster(event):
 
 def validate(start, end, before):
     """Missing visibility is censored. Death requires an explicit tag."""
+    if start.get("health_override"):
+        return "scripted_health", sorted(before), None
     if not end:
         return "missing_close", sorted(before), None
     if end["frame"] <= start["frame"]:
@@ -248,6 +252,8 @@ def read_arena(path, issues):
         for side in ("p1", "p2"):
             for row in read_events(scenario.get(side + "_squad_events", []), path, issues):
                 row.update(scenario=scenario["id"], side=side)
+                if "p1_hp_override_tags" not in scenario:
+                    row["legacy_setup"] = True
                 rows.append(row)
         # IDs are local to each bot, but the same physical fight can appear on both sides.
         yield from independent_windows(rows)
@@ -302,6 +308,8 @@ def handoff_counts(decision):
 def report(root, output=None):
     issues, validation, stages = Counter(), Counter(), Counter()
     handoffs = Counter()
+    contacts = Counter()
+    legacy = 0
     logs = total = independent = overlaps = ambiguous = 0
     for path, replay in sources(root):
         if not path.is_file():
@@ -312,6 +320,15 @@ def report(root, output=None):
         for row in read(path, issues):
             total += 1
             validation[row["validation"]] += 1
+            if row.get("legacy_setup"):
+                legacy += 1
+            if row["independent"]:
+                if any(c["exact_accepted"] for c in row["orders"]):
+                    contacts["accepted"] += 1
+                elif any(c["proposed"] for c in row["orders"]):
+                    contacts["unconfirmed"] += 1
+                else:
+                    contacts["no_proposal"] += 1
             independent += row["independent"]
             overlaps += row["overlap"]
             ambiguous += row["ambiguous"]
@@ -333,14 +350,39 @@ def report(root, output=None):
     return {
         "logs": logs,
         "windows": total,
+        "legacy_windows": legacy,
         "independent": independent,
         "overlap": overlaps,
         "ambiguous": ambiguous,
         "validation": validation,
         "actor_orders": stages,
+        "independent_openings": contacts,
         "worker_handoffs": handoffs,
         "issues": issues,
     }
+
+
+def publish(source):
+    """Record one finished arm separately. A failed review cannot change the match result."""
+    root = source.parent
+    data = root / "contacts.jsonl.gz"
+    status = root / "contacts.json"
+    pending = data.with_suffix(".tmp")
+    summary = status.with_suffix(".new")
+    try:
+        with gzip.open(pending, "wt", encoding="utf-8", compresslevel=1) as out:
+            counts = report(source, out)
+        pending.replace(data)
+        summary.write_text(json.dumps(counts, indent=2) + "\n")
+        summary.replace(status)
+    except Exception:
+        logging.getLogger(__name__).exception("Cannot publish squad observations for %s", source)
+    finally:
+        for path in (pending, summary):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).exception("Cannot remove temporary report %s", path)
 
 
 if __name__ == "__main__":

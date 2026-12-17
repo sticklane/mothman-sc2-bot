@@ -330,11 +330,63 @@ def latest_report(root, target):
     )
 
 
+def contacts_panel(root):
+    """Keep different snapshots and test types separate, including older revisions."""
+    events = root / "events.jsonl"
+    if not events.exists():
+        return ""
+    rows = []
+    seen = set()
+    for line in reversed(events.read_text().splitlines()):
+        try:
+            job = json.loads(line)
+            if job["event"] != "completed" or job["lane"] not in LADDER | {"target", "drill"}:
+                continue
+            folder = Path(job["path"])
+            if folder in seen or folder.resolve().parent != (root / "runs").resolve():
+                continue
+            seen.add(folder)
+            counts = document(folder / "candidate/contacts.json")
+            if not counts.get("windows"):
+                continue
+            valid = counts["independent"]
+            opened = counts["independent_openings"]
+            name = escape(f"{job['lane'].title()} {job['number']}")
+            if counts.get("legacy_windows"):
+                name += " (setup unverified)"
+            link = escape(f"runs/{folder.name}/candidate/contacts.json")
+            rows.append(
+                f'<tr><td><a href="{link}">{name}</a> · {escape(job["revision"][:8])}</td>'
+                f'<td>{int(counts["windows"])}</td><td>{int(valid)}</td>'
+                f'<td>{int(opened.get("accepted", 0))}</td>'
+                f'<td>{int(opened.get("unconfirmed", 0))}</td>'
+                f'<td>{int(opened.get("no_proposal", 0))}</td></tr>'
+            )
+            if len(rows) == 6:
+                break
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    if not rows:
+        return ""
+    return f"""<section class="series"><small>Local SC2 · Latest tested bots with squad observations</small>
+    <h2>Did the squad’s orders reach the game?</h2>
+    <p>Each row covers one run. We can score a contact when the same units can be tracked,
+    no other observation shares them during that time and the orders are unambiguous.</p>
+    <div style="overflow-x:auto"><table><thead><tr><th>Run and revision</th><th>Contacts</th>
+    <th>Scorable</th><th>Order accepted</th><th>Unconfirmed</th><th>No new order</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody></table></div>
+    <p>For each scorable contact we check the first observation. Accepted means SC2 confirmed
+    at least one proposed order for the same unit and target. Changed or deferred orders may
+    be unconfirmed. An existing order can continue without a new one. These counts measure
+    execution and do not tell us whether the decision helped. Older drills with unverified
+    setup can include scripted damage. Use them for diagnosis only.</p></section>"""
+
+
 def ladder(root, target=1700):
     root = root.resolve()
     report = latest_report(root, target)
     if report:
-        return report[1]
+        return report[1] + contacts_panel(root)
     source = root.parent.parent / "prod_aiarena"
     latest = {}
     for path in source.glob("run_*/aiarena-replays/*_meta.json"):

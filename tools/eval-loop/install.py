@@ -26,6 +26,8 @@ FILES = (
     "mothman-highlights.timer",
     "games.py",
     "scorecard.py",
+    "squad_outcomes.py",
+    "test_squad_outcomes.py",
     "worker_drills.py",
     "run_clips.py",
     "host_replays.py",

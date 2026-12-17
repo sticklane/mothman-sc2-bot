@@ -323,6 +323,9 @@ def run(
             )
             row["scenario_sha256"] = scenario_digest(manifest, spec)
         write_json(report, result)
+        from squad_outcomes import publish as publish_contacts
+
+        publish_contacts(report)
         # Both arms use the same frozen forecaster. Keep failures and model
         # discrepancies out of game scoring and promotion decisions.
         benchmark = runner.with_name("fight_benchmark.py")

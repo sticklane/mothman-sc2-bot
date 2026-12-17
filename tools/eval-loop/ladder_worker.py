@@ -52,7 +52,7 @@ def check_participation(summary):
     for row in summary["matches"]:
         try:
             missing = check_commands(Path(row["replay_path"]))
-        except Exception as error:  # A bad replay should only exclude its own game.
+        except Exception as error:  # noqa: BLE001 - a bad replay should only exclude its own game.
             row["command_issue"] = "Unverified commands"
             row["command_error"] = str(error)[:240]
         else:
@@ -421,6 +421,9 @@ def run(
     _write(temporary, summary)
     final = outdir / "summary.json"
     temporary.replace(final)
+    from squad_outcomes import publish as publish_contacts
+
+    publish_contacts(final)
     return final
 
 

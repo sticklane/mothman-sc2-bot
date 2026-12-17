@@ -57,6 +57,58 @@ class OutcomeTests(unittest.TestCase):
         self.file.write_text(log(*events))
         return list(read_log(self.file))
 
+    def test_automatic_contact_report_and_dashboard(self):
+        import gzip
+
+        from scorecard import contacts_panel
+        from squad_outcomes import publish
+
+        arm = self.root / "runs/123-target/candidate"
+        arm.mkdir(parents=True)
+        path = arm / "arena.json"
+        events = [
+            start(proposal=[cmd(1)], admitted=[cmd(1)], wire=[cmd(1, result=1)]),
+            end(),
+            start(2, 180, proposal=[cmd(1)]), end(2, 360),
+            start(3, 360), end(3, 540),
+            dict(start(4, 540), health_override=True), end(4, 720),
+        ]
+        path.write_text(json.dumps({"scenarios": [{"id": "a", "p1_hp_override_tags": [], "p1_squad_events": events}]}))
+        publish(path)
+        data = json.loads((arm / "contacts.json").read_text())
+        self.assertEqual(data["validation"], {"complete": 3, "scripted_health": 1})
+        self.assertEqual(data["independent_openings"], {
+            "accepted": 1, "unconfirmed": 1, "no_proposal": 1
+        })
+        with gzip.open(arm / "contacts.jsonl.gz", "rt") as stream:
+            rows = [json.loads(line) for line in stream]
+        self.assertEqual(len(rows), 4)
+        self.assertIsNone(rows[-1]["retained_hp"])
+        event = {"event": "completed", "path": str(arm.parent), "lane": "target",
+                     "revision": "12345678extra", "number": 45}
+        log_path = self.root / "events.jsonl"
+        log_path.write_text((json.dumps(event) + "\n") * 2 + "{")
+        html = contacts_panel(self.root)
+        self.assertEqual(html.count("Target 45"), 1)
+        self.assertIn("12345678</td><td>4</td><td>3</td>", html)
+        self.assertIn("runs/123-target/candidate/contacts.json", html)
+
+    def test_full_game_contacts_and_failed_input(self):
+        from squad_outcomes import publish
+
+        self.file.write_text(log(start(), end()))
+        path = self.root / "summary.json"
+        path.write_text(json.dumps({"matches": [{"our_log_path": self.file.name}]}))
+        publish(path)
+        report_path = self.root / "contacts.json"
+        self.assertEqual(json.loads(report_path.read_text())["independent"], 1)
+        report_path.unlink()
+        path.write_text("bad")
+        with self.assertLogs(level="ERROR"):
+            publish(path)
+        self.assertFalse(report_path.exists())
+        self.assertFalse(list(self.root.glob("*.tmp")))
+
     def test_batch_split_and_exact_result(self):
         events = start(
             proposal=[cmd(2, 1, 3)],
@@ -254,6 +306,7 @@ class OutcomeTests(unittest.TestCase):
         summary = report(self.root)
         self.assertEqual(summary["validation"], {"complete": 3})
         self.assertEqual(summary["overlap"], 2)
+        self.assertEqual(summary["legacy_windows"], 3)
         self.assertEqual(summary["independent"], 1)
 
     def test_no_cross_file_joins_or_double_counting(self):
