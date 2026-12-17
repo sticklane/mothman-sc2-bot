@@ -33,12 +33,15 @@
 ;; =============================================================================
 
 (require "../perception/worker-route.rkt"
+         (only-in "../perception/frame-perception.rkt"
+                  frame-perception-enemy-all-grid fp-grid-for-each-within
+                  fp-entry-bldg? fp-entry-unit fp-entry-sym fp-entry-hallucination?)
          racket/flonum
          racket/list
          racket/math
          racket/set
          (only-in "../sc2-game-constants.rkt"
-                  SC2-SECONDS->FRAMES sc2-min-cost sc2-supply-cost
+                  SC2-SECONDS->FRAMES sc2-min-cost sc2-supply-cost sc2-unit-total-cost-pair
                   SC2-IDEAL-WORKERS-PER-MINERAL-LINE
                   SC2-IDEAL-WORKERS-PER-GEYSER
                   SC2-BASE-RESOURCE-RADIUS
@@ -48,6 +51,7 @@
                   safe-real))
 
 (provide
+ mineral-line-pressure
  worker-rush-defender-cost worker-rush-miner-floor pool-miner-reserve
  worker-defense-miner-reserve
  (struct-out worker-sat-state)
@@ -71,6 +75,46 @@
  SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST
  SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST
  mineral-legal-for-gather?)
+
+;; Apply the same weapon eligibility to the immediate mining line and
+;; the wider siege perimeter. A nearby flight must not close the only
+;; destination to which mineral-line defense can send workers.
+(define (mineral-line-pressure fp x y combat-unit-record?)
+  (define workers 0)
+  (define inner 0.0)
+  (define outer 0.0)
+  (fp-grid-for-each-within
+   (frame-perception-enemy-all-grid fp) x y 16.0 ; physics: outer siege radius
+   (lambda (entry d2)
+     (define near? (fl<= d2 169.0)) ; physics: 13 tile anti-worker radius squared
+     (define unit (fp-entry-unit entry))
+     (define sym (fp-entry-sym entry))
+     (cond
+       [(fp-entry-hallucination? entry) (void)]
+       [(fp-entry-bldg? entry)
+        (when (and (memq sym '(photon-cannon bunker spine-crawler planetary-fortress))
+                   (>= (hash-ref unit 'build-progress 1.0) 0.85)) ; pro-data: active static threat
+          (set! outer (+ outer (if (eq? sym 'planetary-fortress) 400.0 200.0))) ; physics: static siege weight
+          (when near? (set! inner (+ inner 200.0))))] ; physics: static pressure weight
+       [(air-only-weapons? sym) (void)]
+       [(memq sym '(probe scv drone))
+        (when near? (set! workers (add1 workers)))]
+       [(eq? sym 'disruptor-phased)
+        (set! outer (+ outer 300.0)) ; physics: purification nova
+        (when near? (set! inner (+ inner 300.0)))]
+       [else
+        (define cost (sc2-unit-total-cost-pair sym '(100 . 0)))
+        (define value (max 50.0 (+ (car cost) (* 1.5 (cdr cost))))) ; physics: gas-weighted combat value
+        (when (combat-unit-record? unit #f) (set! outer (+ outer value)))
+        (when (and near?
+                   (not (memq sym '(overlord overseer overseer-siege-mode overlord-transport
+                                    observer observer-siege-mode warp-prism warp-prism-phasing
+                                    medivac viper raven larva egg cocoon adept-phase-shift
+                                    changeling changeling-zealot changeling-marine
+                                    changeling-marine-shield changeling-zergling changeling-zergling-wings))))
+          (set! inner (+ inner value)))])))
+  (values (+ inner (if (>= workers 3) (* 40.0 workers) 0.0)) ; pro-data: ignore isolated enemy workers
+          outer workers))
 
 ;; Macro assigns builders before defense updates its worker assignments.
 ;; An evacuating worker stays unavailable until defense releases it, even

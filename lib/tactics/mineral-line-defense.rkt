@@ -779,6 +779,10 @@
          #:eff-cam-x eff-cam-x
          #:eff-cam-y eff-cam-y
          #:combat-unit-record? combat-unit-record?)
+  ;; Score weapons against the workers on the ground. Transports, mines
+  ;; and spell effects retain their separate warning and evacuation rules.
+  (define (worker-combat-threat? unit sym)
+    (and (combat-unit-record? unit #t) (not (air-only-weapons? sym))))
   (define raid-evac-state-ht
     (hash-ref! raid-evac-l2s 'v2-raid-evac-state-ht (lambda () (make-hasheqv))))
   (define raid-evac-worker-ht
@@ -864,7 +868,7 @@
                    (define eu (fp-entry-unit ee))
                    (and (hash? eu)
                         (not (rec-hallucination? eu))
-                        (or (combat-unit-record? eu #t)
+                        (or (worker-combat-threat? eu (canon-unit-sym eu))
                             (memq (canon-unit-sym eu) '(medivac warp-prism warp-prism-phasing overlord-transport
                                                         widow-mine widow-mine-burrowed)))))
                  #:include-bldgs? #f))
@@ -1015,7 +1019,7 @@
      (define (univ-hostile-raider? e esym)
        (and (hash? e)
             (not (rec-hallucination? e))
-            (or (combat-unit-record? e #t)
+            (or (worker-combat-threat? e esym)
                 (widow-mine-sym? esym)
                 (memq esym '(auto-turret locust locust-mp locust-mp-flying broodling)))))
      (define (univ-raider-supply esym)
@@ -1038,8 +1042,6 @@
        (memq asym '(marine viking-fighter cyclone thor ghost widow-mine battlecruiser
                     queen hydralisk corruptor mutalisk
                     stalker phoenix void-ray archon carrier tempest sentry high-templar)))
-     (define (ally-air-only-combat-sym? asym)
-       (memq asym '(viking-fighter phoenix corruptor)))
      (define (ally-ranged-mine-clearer-sym? asym)
        ;; Units with >= 5.0 ground range capable of clearing detected Widow Mines outside 5.0t trigger
        (memq asym '(stalker immortal colossus disruptor tempest archon
@@ -1078,7 +1080,7 @@
                               (define es (canon-unit-sym e))
                               (and (not (fp-entry-hallucination? entry))
                                    (or (long-range-raid-sym? es) (<= d2 (sqr 14.0))) ; physics: standard raid perimeter
-                                   (or (combat-unit-record? e #t)
+                                   (or (worker-combat-threat? e es)
                                        (adept-shade-rec? e)
                                        (widow-mine-sym? es)
                                        (memq es '(auto-turret locust locust-mp locust-mp-flying broodling)))))
@@ -1857,11 +1859,12 @@
                 (define in-12t? (<= dau 12.0))
                 (set! local-any-def-val-14t (+ local-any-def-val-14t aval))
                 (set! local-mobile-any-def-val-14t (+ local-mobile-any-def-val-14t aval))
-                (unless (ally-air-only-combat-sym? asym)
+                (unless (air-only-weapons? asym)
                   (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t aval))
-                  (set! local-mobile-gnd-def-val-14t (+ local-mobile-gnd-def-val-14t aval)))
+                  (set! local-mobile-gnd-def-val-14t (+ local-mobile-gnd-def-val-14t aval))
+                  (when in-12t?
+                    (set! local-gnd-def-val (+ local-gnd-def-val aval))))
                 (when in-12t?
-                  (set! local-gnd-def-val (+ local-gnd-def-val aval))
                   (when (ally-ranged-mine-clearer-sym? asym)
                     (set! local-ranged-mine-def-val (+ local-ranged-mine-def-val aval))))
                 (when (ally-aa-combat-sym? asym)
@@ -1983,7 +1986,7 @@
               (define eu (fp-entry-unit ee))
               (and (hash? eu)
                    (not (rec-hallucination? eu))
-                   (or (combat-unit-record? eu #t)
+                   (or (worker-combat-threat? eu (canon-unit-sym eu))
                        (widow-mine-sym? (canon-unit-sym eu)))
                    (not (and tower (tower-protects-workers? step-fp tower ee d2 px py)))))
             #:include-bldgs? #f)

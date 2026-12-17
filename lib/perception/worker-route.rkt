@@ -4,7 +4,12 @@
          "../sc2-game-constants.rkt")
 
 (provide worker-route-exposed? make-worker-route-check melee-blocks-repair?
-         armed-cannon? cannon-worker-range)
+         armed-cannon? cannon-worker-range air-only-weapons?)
+
+;; A flight can threaten buildings or other aircraft without firing on
+;; miners. Keep transports, casters and mines eligible for hazard checks.
+(define (air-only-weapons? sym)
+  (and (sc2-unit-can-attack-air? sym) (not (sc2-unit-can-attack-ground? sym))))
 
 ;; A clear destination can still put a whole mineral line under fire.
 ;; Check each segment against the threats visible on this frame.

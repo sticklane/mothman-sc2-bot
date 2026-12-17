@@ -14105,7 +14105,6 @@
                    (if (runtime-mineral-legal-for-gather? mx my mc)
                        (cons (vector mid mx my mc) acc)
                        acc)))))))
-    (define e-grid-sat (frame-perception-enemy-all-grid step-fp))
     (define a-grid-sat (frame-perception-ally-all-grid step-fp))
     (define th-schmitt-ht
       (hash-ref! (rt-l2-scratch rt) 'v2-th-threat-schmitt-ht (lambda () (make-hasheqv))))
@@ -14130,56 +14129,8 @@
                                        (cons (vector-ref mv 0) mtags)
                                        mtags))])
                         (hash-set! near-mp-by-tid-ht tid mts) mts)]))
-        (define ew-13t-cnt 0) ; physics: 0 initial enemy workers within 13t
-        (define nonw-enemy-aw-val 0.0) ; physics: 0.0 initial enemy anti-worker threat
-        (define enemy-combat-16t-val 0.0) ; physics: 0.0 initial 16.0t outer-base siege threat value
-        (fp-grid-for-each-within
-         e-grid-sat thx thy 16.0 ; physics: 16.0t outer-base siege & 13.0t anti-worker scan radius
-         (lambda (ee d2)
-           (define in-13t? (fl<= d2 169.0)) ; physics: 13.0t^2 inner anti-worker radius
-           (define er (fp-entry-unit ee))
-           (cond
-             [(fp-entry-bldg? ee)
-              (define ebsym (fast-canonical-structure-sym (unit-type-sym er)))
-              (when (and (memq ebsym '(photon-cannon bunker spine-crawler planetary-fortress))
-                         (>= (exact->inexact (hash-ref er 'build-progress 1.0)) 0.85)) ; pro-data: >=0.85 active enemy static threat
-                (define bval (if (eq? ebsym 'planetary-fortress) 400.0 200.0)) ; physics: offensive static threat weight
-                (set! enemy-combat-16t-val (+ enemy-combat-16t-val bval))
-                (when in-13t?
-                  (set! nonw-enemy-aw-val (+ nonw-enemy-aw-val 200.0))))] ; physics: 200.0 enemy static threat weight
-             [else
-              (define esym (fast-canonical-unit-sym (unit-type-sym er)))
-              (define halluc?
-                (or (eq? (hash-ref er 'is-hallucination #f) #t)
-                    (eq? (hash-ref er 'hallucination? #f) #t)))
-              (when (and (not halluc?) (eq? esym 'disruptor-phased))
-                (set! enemy-combat-16t-val (+ enemy-combat-16t-val 300.0))) ; physics: 300.0 Nova threat
-              (when (and (not halluc?) (combat-unit-record? er #f))
-                (define cp16 (sc2-unit-total-cost-pair esym '(100 . 0)))
-                (set! enemy-combat-16t-val
-                      (+ enemy-combat-16t-val
-                         (max 50.0 (+ (exact->inexact (car cp16)) (* 1.5 (exact->inexact (cdr cp16)))))))) ; physics: 1.5x gas weight
-              (when in-13t?
-                (cond
-                  [(memq esym '(probe scv drone))
-                   (set! ew-13t-cnt (add1 ew-13t-cnt))]
-                  [(or halluc?
-                       (memq esym '(overlord overseer overseer-siege-mode overlord-transport
-                                    observer observer-siege-mode warp-prism warp-prism-phasing
-                                    medivac viper corruptor phoenix viking-fighter raven
-                                    larva egg cocoon adept-phase-shift changeling changeling-zealot
-                                    changeling-marine changeling-marine-shield changeling-zergling changeling-zergling-wings)))
-                   (void)]
-                  [(eq? esym 'disruptor-phased)
-                   (set! nonw-enemy-aw-val (+ nonw-enemy-aw-val 300.0))] ; physics: 300.0 Purification Nova threat
-                  [else
-                   (define cp (sc2-unit-total-cost-pair esym '(100 . 0)))
-                   (set! nonw-enemy-aw-val
-                         (+ nonw-enemy-aw-val
-                            (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))))]))])))
-        (define enemy-aw-val
-          (+ nonw-enemy-aw-val
-             (if (>= ew-13t-cnt 3) (* 40.0 (exact->inexact ew-13t-cnt)) 0.0))) ; pro-data: ignore <3 passive enemy workers
+        (define-values (enemy-aw-val enemy-combat-16t-val ew-13t-cnt)
+          (wsat:mineral-line-pressure step-fp thx thy combat-unit-record?))
         (define ally-def-val 0.0) ; physics: 0.0 initial local defender value
         (define miner-hp-loss-48f? #f)
         (when (or (> enemy-aw-val 0.0) (>= enemy-combat-16t-val 600.0) (not (hash-empty? ally-dmg-frame-ht)) (hash-has-key? th-schmitt-ht tid)) ; physics: skip 15t ally grid scan when base has 0 local threats & 0 damage

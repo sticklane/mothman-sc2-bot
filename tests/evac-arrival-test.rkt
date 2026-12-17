@@ -1,10 +1,11 @@
 #lang racket/base
 (require rackunit racket/set "../lib/plan/worker-saturation-policy.rkt"
+         "../lib/perception/frame-perception.rkt"
          "../lib/bot-runtime.rkt" "../lib/fairplay/fairplay-types.rkt")
 
 ;; The raid persists at the main. Some workers finish the move to the
 ;; natural, one remains in transit and the others have yet to leave.
-(define (exercise mode)
+(define (exercise mode #:flight [flight #f])
   (define rt (make-live-bot-runtime #:race 'Protoss))
   (define bases
     (for/list ([x '(40.0 70.0)] [id '(200 201)])
@@ -16,6 +17,11 @@
             'x x 'y (+ 36.5 i) 'minerals contents 'mineral-contents contents)))
   (define (oracle tag x)
     (hash 'id tag 'type 'oracle 'x x 'y 40.0 'hp 100 'flying? #t))
+  (define aircraft
+    (if flight
+        (for/list ([i (in-range 6)])
+          (hash-set (oracle (+ 400 i) (+ (if (eq? mode 'flyover) 34.0 71.0) i)) 'type flight))
+        '()))
   (define (step frame arrived?)
     (define workers
       (for/list ([i (in-range 12)])
@@ -32,7 +38,8 @@
     (define attackers
       (cond [(or (= frame 9000) (and (eq? mode 'resume) (>= frame 9200))) '()]
             [(and arrived? (eq? mode 'second-raid)) (list (oracle 300 34.0) (oracle 301 75.0))]
-            [else (list (oracle 300 34.0))]))
+            [(eq? mode 'flyover) aircraft]
+            [else (cons (oracle 300 34.0) aircraft)]))
     (define obs
       (hash 'race 'Protoss 'enemy-race 'Protoss 'frame frame
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
@@ -42,10 +49,20 @@
             'ally-buildings bases 'mineral-patches minerals 'ally-units workers 'enemy-units attackers))
     (fairplay-step-result-wire-unit-commands
      (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
-  (void (step 9000 #f) (step 9004 #f))
+  (void (step 9000 #f))
+  (define first-orders (step 9004 #f))
   (define evac (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht))
-  (check-true (hash-has-key? evac 100))
+  (unless (eq? mode 'flyover) (check-true (hash-has-key? evac 100)))
   (cond
+    [(eq? mode 'flyover)
+     (define moved
+       (for*/set ([frame (in-range 9004 9120 4)]
+                  [cmd (in-list (if (= frame 9004) first-orders (step frame #f)))]
+                  #:when (= (fairplay-unit-cmd-ability-id cmd) 16)
+                  [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+                  #:when (<= 100 tag 111))
+         tag))
+     (list (hash-count evac) (set-count moved))]
     [(eq? mode 'resume)
      ;; Keep the workers in place and fund a Pylon during the raid.
      ;; Once the attackers leave, construction should resume.
@@ -75,6 +92,33 @@
         (check-true (hash-has-key? evac 100))
         (check-true (hash-has-key? evac 104))])]))
 (for-each exercise '(clear edge depleted-edge second-raid empty resume))
+
+(test-case "Air-only weapons neither displace miners nor close an escape destination"
+  (for ([unit '(corruptor viking-fighter phoenix)])
+    (check-equal? (exercise 'flyover #:flight unit) '(0 0) (symbol->string unit))
+    (exercise 'clear #:flight unit)))
+
+(test-case "Ground fire and possible drops still cause a full evacuation"
+  (for ([unit '(mutalisk brood-lord medivac)])
+    (check-equal? (exercise 'flyover #:flight unit) '(12 12) (symbol->string unit))))
+
+(test-case "The siege perimeter counts nearby grounded Vikings without counting the escort"
+  (define (pressure types distance)
+    (define units
+      (for/list ([sym types] [i (in-naturals 300)])
+        (hash 'id i 'type sym 'x (+ 50.0 distance) 'y 50.0 'hp 80)))
+    (define fp (build-frame-perception 9000 '() '() units '() #:race 'Terran))
+    (define-values (near outer workers)
+      (mineral-line-pressure fp 50.0 50.0 (lambda (u enemy?) #t)))
+    (list near outer workers))
+  (define mixed '(corruptor phoenix viking-fighter viking-assault))
+  (check-equal? (pressure mixed 8.0) (pressure '(viking-assault) 8.0))
+  (check-true (positive? (car (pressure mixed 8.0))))
+  (check-equal? (car (pressure mixed 15.0)) 0.0)
+  (check-true (positive? (cadr (pressure mixed 15.0))))
+  (check-equal? (pressure mixed 17.0) '(0.0 0.0 0))
+  (check-equal? (pressure '(scv scv) 8.0) '(0.0 0.0 2))
+  (check-equal? (pressure '(scv scv scv) 8.0) '(120.0 0.0 3)))
 
 ;; Keep the group at the exit after an accepted MOVE, as happens when
 ;; workers pile up against each other. The destination is off screen.
