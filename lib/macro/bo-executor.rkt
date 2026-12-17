@@ -1106,8 +1106,11 @@
   ;; In 21 pro TvT openings from 2024 with this production by 1:40,
   ;; all made at least three Reapers by 3:30. Use observed buildings
   ;; before reserving the natural. Do not count predicted production.
+  ;; In PvT the same scout preceded repeated Reaper waves. Switch to
+  ;; the defensive opening so the Core can start before the Nexus.
+  ;; Buildings alone do not trigger the emergency battery or unit counts.
   (define early-double-rax-gas?
-    (and (eq? race 'Terran) (eq? enemy-race 'Terran)
+    (and (memq race '(Terran Protoss)) (eq? enemy-race 'Terran)
          (<= frame (SC2-SECONDS->FRAMES 100.0)) ; pro-data: before the usual natural
          (= t-bases 1)
          (<= conf-enemy-bases 1)

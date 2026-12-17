@@ -821,6 +821,61 @@
                    (recover short #:bases 1) (recover short #:pool 0) (recover short #:cap 24))])
     (check-false (saved? out))))
 
+(test-case "PvT moves the Core ahead of a planned Nexus after scouting double Barracks and gas"
+  (define opening '(command-center barracks barracks refinery refinery))
+  (define (input buildings frame minerals #:started? [started? #f])
+    (define fp
+      (build-frame-perception
+       frame '() '() '()
+       (for/list ([sym buildings] [tag (in-naturals 1)])
+         (mk-fp-unit tag sym (+ 120.0 (* tag 4.0)) 130.0
+                     #:bp (if (= tag 3) 0.4 1.0)))
+       #:race 'Protoss))
+    (define total (hasheq 'nexus 1 'pylon 1 'assimilator 1 'gateway 1))
+    (define ready? (>= frame 2000))
+    (mk-bo-step-input
+     #:frame frame #:race 'Protoss #:enemy-race 'Terran
+     #:minerals minerals #:gas 30 #:supply-used 19 #:supply-cap 23
+     #:ready-bldgs (if ready? total (hash-remove total 'gateway))
+     #:total-bldgs (if started? (hash-set total 'cybernetics-core 1) total)
+     #:units (hasheq 'probe 19) #:open-slots (hasheq 'worker 16 'gateway (if ready? 1 0))
+     #:perception fp #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(54.0 . 32.0))))
+  (define (reserved? out)
+    (for/or ([r (in-list (macro-step-output-reservations out))])
+      (eq? 'nexus (ledger-request-id (ledger-reservation-req r)))))
+  (define st (make-macro-engine-state))
+  (define model (make-opponent-world-model 'Terran))
+  (define (step frame bank seen #:started? [started? #f])
+    (define summary
+      (step-opponent-world-model!
+       model (hasheq 'frame frame 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0
+                     'natural-x 54.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                     'enemy-exp-x 142.0 'enemy-exp-y 150.0
+                     'ally-units (if (= frame 1792) (list (mk-fp-unit 9 'probe 158.0 158.0)) '())
+                     'enemy-units '() 'enemy-buildings seen)))
+    (define x (input '() frame bank #:started? started?))
+    (step-macro-engine! st (struct-copy macro-step-input x [owm summary])))
+  (define scout
+    (for/list ([sym opening] [tag (in-naturals 200)]
+               [x '(160.0 154.0 162.0 165.0 153.0)] [y '(160.0 155.0 154.0 163.0 166.0)])
+      (mk-fp-unit tag sym x y #:bp (if (= tag 202) 0.4 1.0))))
+  (check-true (reserved? (step 1696 285 '())))
+  (check-false (reserved? (step 1792 325 scout)))
+  ;; The scout has left by the time we can afford to expand.
+  (check-false (orders-have-sym? (macro-step-output-orders (step 1920 420 '())) 'nexus))
+  (define orders (macro-step-output-orders (step 2000 425 '())))
+  (check-true (orders-have-sym? orders 'cybernetics-core))
+  (check-false (orders-have-sym? orders 'nexus))
+  ;; An expansion clears the warning before the opening window expires.
+  (define cc (mk-fp-unit 500 'command-center 142.0 150.0 #:bp 0.4))
+  (define later (step 2150 425 (list cc) #:started? #t))
+  (check-true (orders-have-sym? (macro-step-output-orders later) 'nexus))
+  (define expanded (append opening '(command-center)))
+  (for ([other (list (remove 'barracks opening) (remove 'refinery opening) expanded
+                     (append opening '(factory)) (append opening '(barracks-reactor)))])
+    (define out (step-macro-engine! (make-macro-engine-state) (input other 2000 425)))
+    (check-true (orders-have-sym? (macro-step-output-orders out) 'nexus) (format "~a" other))))
+
 (test-case "TvT scouts two Barracks and two Refineries before the first Reaper arrives"
   (define opening '(command-center barracks barracks refinery refinery))
   (define (input buildings #:sec [sec 90] #:bases [bases 1])
