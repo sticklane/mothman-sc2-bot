@@ -7921,7 +7921,8 @@
       (and (not (eq? placement-dir 'proxy))
            (not (memq cb '(photon-cannon shield-battery spine-crawler spore-crawler
                            missile-turret bunker planetary-fortress)))
-           (or (and (eq? cb 'pylon) (not (zero-enemy-combat-within-18t? cx cy)))
+           (or (and (eq? cb 'pylon) (or (not (zero-enemy-combat-within-18t? cx cy))
+                                        (placement:pylon-site-under-fire? step-fp cx cy)))
                (>= (enemy-combat-val-within-18t cx cy) 100.0) ; governor-param: >=100.0 enemy combat value threat floor
                (corpse-site-within-12t? cx cy))))
     (define (structure-half-width-fb cs)
@@ -8115,7 +8116,11 @@
                                (exact->inexact (hash-ref eu 'y 9999.0)))))) ; physics: 9999 sentinel
       (define (safer-main-rear-site qx qy req-hw?)
         (if (not (eq? race 'Terran))
-            (cons qx qy)
+            (if (eq? canon-b0 'pylon)
+                (placement:recover-home-pylon
+                 step-fp base-x base-y qx qy map-grids step-mps step-geysers recent-bldg-death-sites
+                 (lambda (x y) (build-fallback-site-clear? bsym x y #:require-home-wall? req-hw?)))
+                (cons qx qy))
             (let ()
               (define static-def-sym?
                 (memq canon-b0 '(shield-battery photon-cannon bunker spine-crawler spore-crawler missile-turret)))

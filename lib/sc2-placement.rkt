@@ -12,6 +12,11 @@
          racket/flonum
          racket/promise
          racket/set
+         (only-in "perception/frame-perception.rkt"
+                  frame-perception-enemy-all-grid frame-perception-ally-all-grid
+                  fp-grid-ormap-within fp-grid-for-each-within fp-grid-count-within fp-entry-unit fp-entry-sym
+                  fp-entry-hallucination? fp-entry-true-worker? fp-entry-bldg? fp-entry-air?
+                  fp-entry-x fp-entry-y)
          "sc2-types.rkt"
          (except-in "sc2-geometry.rkt" aabb-overlaps?)
          (except-in "sc2-pathing.rkt"
@@ -86,7 +91,7 @@
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
- pylon-powers-point?
+ pylon-powers-point? pylon-site-under-fire? recover-home-pylon
  emergency-inmain-supply-anchor
  select-pylon-power-anchor
 
@@ -4611,6 +4616,75 @@
                             (hash-ref b 'y -9999.0))
                     power-radius)))
          (if (list? ally-bldgs) ally-bldgs '())))
+
+;; Placement checks the foundation, including the radii of both objects.
+;; A hostile Bunker's passengers can be hidden from the builder.
+(define (pylon-site-under-fire? fp x y)
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y 18.0 ; physics: siege range plus collision radii
+   (lambda (e d2)
+     (define sym (fp-entry-sym e))
+     (define u (fp-entry-unit e))
+     (and (not (fp-entry-hallucination? e))
+          (not (fp-entry-true-worker? e))
+          (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+          (sc2-unit-can-attack-ground? sym)
+          (or (not (fp-entry-bldg? e))
+              (and (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                   (not (fp-entry-air? e))
+                   (hash-ref u 'powered? (hash-ref u 'is-powered #t))))
+          (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats sym) 'ground-range)
+                         (unit-collision-radius sym) (unit-collision-radius 'pylon))))))))
+
+;; Keep the planned site unless the enemy can already shoot it or it
+;; repeats a recent loss. Try to restore production from the safe side.
+(define (recover-home-pylon fp bx by px py grids patches geysers lost clear?)
+  (define (exposed? x y)
+    (or (pylon-site-under-fire? fp x y)
+        (for/or ([site (in-list lost)])
+          (<= (dist2d x y (vector-ref site 0) (vector-ref site 1)) 2.5)))) ; physics: same-pad replacement
+  (cond
+    [(not (exposed? px py)) (cons px py)]
+    [else
+     (define-values (ok? w h path build height) (extract-map-grid-accessors grids))
+     (define level (and ok? (procedure? height)
+                        (grid-height-val height (exact-floor bx) (exact-floor by))))
+     (define-values (res ms gs index) (collect-simcity-resource-geometry+grid patches geysers))
+     (define lanes (collect-mining-corridors bx by ms gs))
+     (define allies (frame-perception-ally-all-grid fp))
+     (define (unpowered? e)
+       (and (fp-entry-bldg? e)
+            (sc2-structure-requires-pylon-power? (fp-entry-sym e))
+            (not (hash-ref (fp-entry-unit e) 'powered? #t))))
+     (define best #f)
+     (define best-count -1)
+     (define best-dist +inf.0)
+     (define (consider x y)
+       (define d (dist2d x y bx by))
+       (define restored
+         (fp-grid-count-within allies x y 6.45 #:pred unpowered?)) ; physics: safe Pylon power radius
+       (when (and (<= d 15.0) ; physics: home supply placement limit
+                  (or (> restored best-count) (and (= restored best-count) (< d best-dist)))
+                  (not (exposed? x y))
+                  (simcity-site-valid? 'pylon x y '() '() res '() ok? w h path build height level
+                                       #:res-grid index #:corridors lanes)
+                  (clear? x y))
+         (set! best-count restored)
+         (set! best-dist d)
+         (set! best (cons x y))))
+     ;; Sample the existing repower ring on the 2x2 building lattice.
+     (define (ring x y r)
+       (for ([k (in-range 16)]) ; physics: same angular resolution as the power solver
+         (define a (* k (/ pi 8.0)))
+         (consider (round (+ x (* r (cos a)))) (round (+ y (* r (sin a)))))))
+     (fp-grid-for-each-within
+      allies bx by 18.0 ; physics: main production area
+      (lambda (e _)
+        (when (unpowered? e)
+          (ring (fp-entry-x e) (fp-entry-y e) 5.5)))) ; physics: allow for tile snapping inside power range
+     (unless (positive? best-count)
+       (for ([r '(6.0 9.0 12.0)]) (ring bx by r))) ; physics: main supply rings outside Nexus footprint
+     (or best (cons px py))]))
 
 ;; Computes an open in-main anchor near `(base-x, base-y)` stepping away from mineral patches.
 ;; W12-P0-3-wire: Optionally accepts `#:enemy-pts` and `#:map-grids` so emergency rush placement
