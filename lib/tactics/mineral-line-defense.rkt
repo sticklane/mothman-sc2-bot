@@ -1446,6 +1446,25 @@
            (if (positive? dx) 'east 'west)
            (if (positive? dy) 'north 'south)))
 
+     ;; When every miner is on the same side, a single exit lets the
+     ;; aircraft follow the entire line. Separate the two flanks along
+     ;; the ray from the attacker through the group, without crossing it.
+     (define (air-exit-groups e ws)
+       (define sides (group-by (lambda (w) (escape-side e w)) ws))
+       (cond
+         [(or (null? (cdr ws)) (pair? (cdr sides))) (values sides #f)]
+         [else
+          (define-values (x y) (worker-group-origin home-grid ws))
+          (define dx (- x (hash-ref e 'x)))
+          (define dy (- y (hash-ref e 'y)))
+          (define-values (left right)
+            (partition (lambda (w)
+                         (> (* dx (- (hash-ref w 'y) y)) (* dy (- (hash-ref w 'x) x))))
+                       ws))
+          (if (and (pair? left) (pair? right))
+              (values (list left right) #t)
+              (values sides #f))]))
+
      ;; A single-target aircraft cannot apply its entire volley to
      ;; every miner in reach. Preserve injured miners and prefer a live
      ;; target. Without a target, cover the closest possible victims,
@@ -2328,10 +2347,10 @@
               (and (not (route-exposed? x y mx my))
                    (not (route-exposed? mx my x y))))))
 
-     (define (safe-exit? px py safe?)
+     (define (safe-exit? px py safe? #:clearance? [clearance? #t])
        (and (placement:placement-in-playable-bounds? px py)
             (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-            (not (raid-point-has-enemy? px py 12.5)) ; physics: local shelter clearance
+            (or (not clearance?) (not (raid-point-has-enemy? px py 12.5))) ; physics: local shelter clearance
             (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
             (for/and ([p (in-list active-nuke-pts)])
               (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
@@ -2340,7 +2359,7 @@
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
                                   #:raiders [raiders '()] #:pursuers [pursuers raiders]
                                   #:from-shelter? [resume? #f] #:sustained? [sustained? #f]
-                                  #:avoid [avoid #f])
+                                  #:avoid [avoid #f] #:flank [flank 0])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -2375,13 +2394,25 @@
                      (let* ([scale (/ (max step (- (+ reach buffer) d)) d)]
                             [px (+ sx (* scale (- sx rcx)))]
                             [py (+ sy (* scale (- sy rcy)))])
-                       (and (placement:placement-in-playable-bounds? px py)
-                            (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                            (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
-                            (for/and ([p (in-list active-nuke-pts)])
-                              (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
-                            (clear? px py)
-                            (cons px py)))))))
+                       (define (exit x y)
+                         (and (placement:placement-in-playable-bounds? x y)
+                              (or (not map-grids) (placement:sc2-grid-pathable? map-grids x y #t))
+                              (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
+                              (for/and ([p (in-list active-nuke-pts)])
+                                (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+                              (clear? x y)
+                              (cons x y)))
+                       ;; Offset each exit by one firing radius. Keep the
+                       ;; radial exit if either click would expose a miner.
+                       (or (and (not (zero? flank))
+                                (let* ([shift (/ (* flank reach) d)]
+                                       [x (- px (* shift (- sy rcy)))]
+                                       [y (+ py (* shift (- sx rcx)))])
+                                  (and (for/and ([w (in-list miners)])
+                                         (not (move-exposed? (hash-ref w 'x) (hash-ref w 'y)
+                                                             x y #:escaping? #t)))
+                                       (exit x y))))
+                           (exit px py)))))))
        ;; A shifting enemy centroid can rotate the search past a
        ;; perfectly safe shelter. Keep the most supported confirmed
        ;; destination while workers are following it or resting there.
@@ -2507,21 +2538,35 @@
              ;; A narrow shelf beside the workers can fall between all the
              ;; rays from the enemy center. Check one worker step locally
              ;; before accepting an interception or an unguarded exit.
-             (define (short-exit)
+             (define (short-exit #:second-step? [second? #f])
                (define speed (hash-ref (sc2-unit-combat-stats (canon-unit-sym (car miners))) 'speed))
-               (define step (* speed worker-retry-sec))
+               (define step (* speed worker-retry-sec (if second? 2 1)))
                (define octant (/ pi 4.0)) ; physics: cardinal and diagonal grid directions
                (define away (round (/ base-ang octant)))
                (for/or ([offset (in-list '(0 1 -1 2 -2))])
                  (define heading (* octant (+ away offset)))
                  (define px (+ 0.5 (floor (+ sx (* step (cos heading))))))
                  (define py (+ 0.5 (floor (+ sy (* step (sin heading))))))
-                 (and (safe-exit? px py escape-clear?) (cons px py))))
+                 ;; At a minimap rounding boundary, opposite halves of
+                 ;; one walkable tile can send the group on different routes.
+                 (define (try x y)
+                   (and (safe-exit? x y escape-clear? #:clearance? (not second?)) (cons x y)))
+                 (or (try px py)
+                     (and second?
+                          (for*/or ([x (in-list (list px (- px 0.25) (+ px 0.25)))] ; physics: half-tile centers
+                                    [y (in-list (list py (- py 0.25) (+ py 0.25)))]
+                                    #:when (or (not (= (minimap-coordinate x) (minimap-coordinate px)))
+                                               (not (= (minimap-coordinate y) (minimap-coordinate py)))))
+                            (try x y))))))
              (define group? (and (pair? miners) (pair? (cdr miners)) (not step-away-from)))
              (or (and group? (held-exit (lambda (x y) (safe-exit? x y escape-clear?))))
                  (find-exit escape-clear?)
                  (and group? (short-exit))
                  (and pursuit? (find-exit clear?))
+                 ;; When a wall cuts off the distant exits, check the
+                 ;; second worker step for an open shelf. Keep the weapon,
+                 ;; pursuit and terrain checks even inside the raid perimeter.
+                 (and group? (short-exit #:second-step? #t))
                  ;; A second choice must improve on the original escape.
                  avoid
                  ;; Relax the shelter clearance before relaxing the
@@ -2931,11 +2976,12 @@
               (when (and (vector? wv) (= (vector-ref wv 0) tid) (not (set-member? wounded-set wid)))
                 (hash-remove! raid-evac-worker-ht wid)
                 (when (hash-has-key? workers-by-id wid) (hash-set! rel-def-ht wid frame))))
-            (define groups
-              (cond [(null? rotating) '()]
-                    [spread? (group-by (lambda (w) (escape-side lone-air w)) rotating)]
-                    [else (list rotating)]))
-            (for ([wounded-ws (in-list groups)])
+            (define-values (groups fork?)
+              (cond [(null? rotating) (values '() #f)]
+                    [spread? (air-exit-groups lone-air rotating)]
+                    [else (values (list rotating) #f)]))
+            (for ([wounded-ws (in-list groups)] [index (in-naturals)])
+              (define flank (cond [(not fork?) 0] [(zero? index) 1] [else -1]))
               (define nr (exact->inexact (length raiders-now)))
               (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
@@ -2960,7 +3006,7 @@
                                      wounded-ws
                                      (or contact lone-air
                                          (and (set-member? rotate-only tid) (car raiders-now)))
-                                     #:sustained? spread?))
+                                     #:sustained? spread? #:flank flank))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
@@ -3006,9 +3052,9 @@
                              ;; The selection batcher averages all point moves in a squad.
                              #:squad-or-group-id
                              (string->symbol
-                              (if spread?
-                                  (format "raid-evac-~a-~a" tid (escape-side lone-air (car wounded-ws)))
-                                  (format "raid-evac-~a" tid)))
+                              (cond [fork? (format "raid-evac-~a-flank-~a" tid flank)]
+                                    [spread? (format "raid-evac-~a-~a" tid (escape-side lone-air (car wounded-ws)))]
+                                    [else (format "raid-evac-~a" tid)]))
                              #:unit-tags wtags #:ability-id 16 #:target-kind 'point
                              #:target-x dx-tgt #:target-y dy-tgt)
                             out-intents))))]

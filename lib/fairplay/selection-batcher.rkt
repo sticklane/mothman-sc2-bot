@@ -1979,6 +1979,37 @@
   (define apm-5s (selection-batcher-rolling-5s-events sb frame))
   (define strag-wait-ht (selection-batcher-straggler-wait-since-ht sb))
 
+  ;; Below the eight-unit audit threshold, two distinct groups can
+  ;; deadlock. Neither three-unit order can earn credit toward an
+  ;; eight-unit average. Require disjoint orders for the entire army,
+  ;; with a defensive move outside the attacking group's viewport.
+  (define split-orders
+    (and (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
+         (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR)
+         (let ()
+           (define (group-order group ability)
+             (for/first ([p (in-list ordered-batches)]
+                         #:do [(define c (cdr p))
+                               (define ts (fairplay-unit-cmd-unit-tags c))]
+                         #:when (and (= (fairplay-unit-cmd-ability-id c) ability)
+                                     (eq? (fairplay-unit-cmd-target-kind c) 'point)
+                                     (not (fairplay-unit-cmd-queue? c))
+                                     (pair? ts) (pair? (cdr ts))
+                                     (for/and ([t (in-list ts)])
+                                       (and (eq? (hash-ref tag->group-ht t #f) group)
+                                            (single-combat-straggler-tag? sb fp t live-combat-cnt frame)))))
+               c))
+           (define back (group-order 'home-defense 16))
+           (define front (group-order 'main-army 23))
+           (and back front
+                (= live-combat-cnt (set-count (list->seteqv
+                                              (append (fairplay-unit-cmd-unit-tags back)
+                                                      (fairplay-unit-cmd-unit-tags front)))))
+                (> (fairplay-dist2d (fairplay-unit-cmd-target-x back) (fairplay-unit-cmd-target-y back)
+                                    (fairplay-unit-cmd-target-x front) (fairplay-unit-cmd-target-y front))
+                   FAIRPLAY-VIEWPORT-WIDTH)
+                (list back front)))))
+
   (define p0-burst-starved? #f)
   (define admitted '())
   (for ([prio+cmd (in-list ordered-batches)])
@@ -2013,7 +2044,8 @@
              [(>= cur-avg8 6.0) 12] ; pro-data: 12f (0.54s) specialist/pullback cadence when running mean >= 6.0
              [(>= cur-avg8 4.8) SUB4-8PLUS-MIN-GAP-LOOPS] ; governor-param: 24f (1.07s) cadence when running mean 4.8..6.0
              [else 48])) ; governor-param: 48f (2.14s) protective gap when running mean approaches 4.6 floor
-         (or (and siege-focus?
+         (or (and split-orders (memq cmd split-orders))
+             (and siege-focus?
                   (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
                   (>= (length tags) 2)) ; physics: 2..3 Sieged Tank/Lib splash-safety redirects when live-combat < 8
              (and (> tot8 0) ; governor-param: require >= 4-tag combat batch first when army >= 8

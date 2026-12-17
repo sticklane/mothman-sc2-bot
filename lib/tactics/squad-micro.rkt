@@ -4559,6 +4559,7 @@
                                #:all-squad-tags [all-squad-tags #f]
                                #:nav-meta [nav-meta #f]
                                #:main-sv [main-sv #f]
+                               #:leave-front? [leave-front? #f]
                                #:early-wipe-disengage? [early-wipe-disengage-off? #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
@@ -4932,6 +4933,7 @@
                                                    (squad-record-objective-y sq))))))))
      (define force-pure-move?
        (or all-unarmed-or-pure-caster?
+           leave-front?
            queen-recall-off
            (and screen-off (null? (tower-screen-contacts screen-off)))
            approaching-miners?
@@ -10621,6 +10623,39 @@
   (define main-sv
     (for/or ([sv (in-list squad-views)])
       (and (eq? (squad-view-id sv) 'main-army) sv)))
+  ;; A clipped attack at the edge of the current camera can strand
+  ;; returning anti-air units in the same fight as the ground squad.
+  ;; Use the minimap to break contact while the main army covers them.
+  (define leave-front?
+    (and breach-target-xy main-sv (pair? (squad-view-unit-tags main-sv))
+         (eq? (squad-view-state main-sv) 'commit)
+         (for/or ([sv (in-list squad-views)]
+                  #:when (and (eq? (squad-view-id sv) 'home-defense)
+                              (eq? (squad-view-state sv) 'commit)
+                              (pair? (squad-view-unit-tags sv))))
+           (define x (squad-view-centroid-x sv))
+           (define y (squad-view-centroid-y sv))
+           (define tx (car breach-target-xy))
+           (define ty (cdr breach-target-xy))
+           (and (fl<= (dist2d x y (squad-view-centroid-x main-sv) (squad-view-centroid-y main-sv))
+                      9.0) ; physics: local engagement radius
+                (fl> (dist2d x y tx ty) 24.0) ; physics: separate viewports
+                (fp-active-enemy-combat-within? fp x y 9.0)
+                (let ([raider
+                       (fp-grid-nearest
+                        (frame-perception-enemy-all-grid fp) tx ty 6.0 ; physics: mineral line around the intercept
+                        #:include-bldgs? #f
+                        #:pred (lambda (e)
+                                 (and (fp-entry-air? e) (fp-entry-combat? e)
+                                      (not (fp-entry-hallucination? e))
+                                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                                      (sc2-unit-can-attack-ground? (fp-entry-sym e)))))])
+                  (and raider
+                       (for/and ([t (in-list (squad-view-unit-tags sv))])
+                         (define u (fp-ally-unit-by-tag fp t))
+                         (and u (can-unit-attack-entry? u raider x y)
+                              (let-values ([(ux uy) (uh-xy u tx ty)])
+                                (fl> (dist2d ux uy tx ty) 18.0)))))))))) ; physics: outside the engagement perimeter
   (define main-worker-raid?
     (and main-sv (eq? (squad-view-state main-sv) 'commit)
          (hash? nav-meta)
@@ -10657,6 +10692,7 @@
           999.0))
     (cond
       [(zero? on-cnt) #f]
+      [(and leave-front? (eq? sid 'home-defense)) #f]
       ;; A viewport move for the escort alone leaves the Zealots chasing.
       ;; Recall the whole group only while the approach is clear.
       [(and (eq? sid 'home-defense) (positive? rem-off)
@@ -11760,6 +11796,7 @@
                                    #:all-squad-tags (squad-view-unit-tags sv)
                                    #:nav-meta nav-meta
                                    #:main-sv main-sv
+                                   #:leave-front? (and leave-front? (eq? sid 'home-defense))
                                    #:early-wipe-disengage?
                                    (and (squad-registry? reg)
                                         (let ([vht (squad-registry-visited-sweep-pads reg)])
