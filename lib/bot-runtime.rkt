@@ -13915,10 +13915,11 @@
   (define quarantined-th-set (mld:mineral-line-defense-result-quarantined-th-set mld-res))
   (define quarantine-hazard-pts (mld:mineral-line-defense-result-quarantine-hazard-pts mld-res))
   (define zoned-keepout-circles (mld:mineral-line-defense-result-zoned-keepout-circles mld-res))
+  (define return-options
+    (retreat:return-patch-options step-mps runtime-mineral-legal-for-gather?
+                                  active-nuke-pts zoned-keepout-circles quarantine-hazard-pts))
   (define return-patches
-    (retreat:visible-return-patches step-mps runtime-mineral-legal-for-gather?
-                                    active-nuke-pts zoned-keepout-circles quarantine-hazard-pts
-                                    eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
+    (retreat:onscreen-patches return-options eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
   (define surround-orders
     (retreat:worker-surround-orders wr-surround-res step-fp prepool-pure-wr-no-armed-combat?
                                     return-patches base-x base-y))
@@ -14017,41 +14018,29 @@
                                     (if co-fit? (* 0.5 (+ owy mpy0)) (if staged-ready? mpy0 owy))
                                     1.19 #t 8) ; governor-param: 1.19 urgent co-screen mineral-walk recall glance
                     macro-cam-bids))))
-    (when (and (pair? rel-onscreen-wids) rel-ref-xy (pair? step-mps))
-      (define onscreen-legal-mps (force return-patches))
+    (when (and (pair? step-mps)
+               (or (pair? rel-onscreen-wids)
+                   (and (not rush-recall?) (positive? (hash-count rel-def-ht))
+                        (> frame 336) ; physics: opening patch lock
+                        (fp2:attention-feedback-fixation-ready? fb-pre))))
+      (define-values (orders focus)
+        (retreat:released-worker-orders step-fp (hash-keys rel-def-ht)
+                                        rel-onscreen-wids real-ready-th-pts
+                                        (force return-options) per-base-macro-id-at
+                                        eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
       (cond
-        [(pair? onscreen-legal-mps)
+        [(pair? orders)
          (when rush-recall?
            (set! macro-cam-bids
-                 (cons (fp2:camera-bid 'home-defense eff-cam-x eff-cam-y 1.19 #t 8) ; governor-param: hold co-screen viewport during recall click
+                 (cons (fp2:camera-bid 'home-defense eff-cam-x eff-cam-y 1.19 #t 8) ; governor-param: hold recall viewport
                        macro-cam-bids)))
-         (define sorted-rel-mps
-          (sort onscreen-legal-mps <
-                #:key (lambda (mp)
-                        (fast-dist2d (car rel-ref-xy) (cdr rel-ref-xy)
-                                     (exact->inexact (hash-ref mp 'x base-x))
-                                     (exact->inexact (hash-ref mp 'y base-y))))))
-        (set! pending-released-def-wids rel-onscreen-wids)
-        (let loop-rel ([rem-wids rel-onscreen-wids] [mp-idx 0]) ; physics: 0 initial mineral index
-          (when (pair? rem-wids)
-            (define chunk-n (min 4 (length rem-wids))) ; governor-param: <= 4 workers per mineral patch resume batch
-            (define chunk-wids (take rem-wids chunk-n))
-            (define rmp (list-ref sorted-rel-mps (modulo mp-idx (length sorted-rel-mps))))
-            (define rmx (exact->inexact (hash-ref rmp 'x base-x)))
-            (define rmy (exact->inexact (hash-ref rmp 'y base-y)))
-            (set! macro-intents
-                  (cons (fp2:make-intent-cmd
-                         #:source 'macro-ability
-                         #:priority 1 ; governor-param: P1 immediate post-defense mineral resume
-                         #:squad-or-group-id (per-base-macro-id-at rmx rmy)
-                         #:unit-tags chunk-wids
-                         #:ability-id 3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-                         #:target-kind 'unit
-                         #:target-x rmx
-                         #:target-y rmy
-                          #:target-unit-tag (hash-ref rmp 'id 0)) ; physics: 0 null tag
-                         macro-intents))
-             (loop-rel (drop rem-wids chunk-n) (add1 mp-idx))))]
+         (set! pending-released-def-wids
+               (append (append-map mld:mld-intent-spec-unit-tags orders) pending-released-def-wids))
+         (set! macro-intents (append (mld-intents->fp2 orders) macro-intents))]
+        [focus
+         (set! macro-cam-bids
+               (cons (fp2:camera-bid 'home-defense (car focus) (cdr focus) 1.19 #t 8) ; governor-param: recall glance
+                     macro-cam-bids))]
         [rush-recall?
          (define mp0 (pick-wr-main-mp rel-ref-xy))
          (when mp0
