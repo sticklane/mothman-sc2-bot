@@ -8,6 +8,7 @@ from production_commands import (
     attach_directions,
     collect,
     read_tracker,
+    selected_orders,
     verify_worker_deaths,
 )
 
@@ -99,6 +100,48 @@ class RepairTests(unittest.TestCase):
 
 
 class ProductionCommandTests(unittest.TestCase):
+    def test_incremental_worker_attacks_preserve_each_selection(self):
+        # Replay 5209528 grows a single Roach target's attackers from 5 to 12.
+        events = []
+        for tick, first, last in [(6557, 1, 5), (6569, 6, 7), (6577, 8, 9), (6585, 10, 12)]:
+            events.append(select(tick, list(range(first, last + 1)),
+                                 None if first == 1 else {"None": None}))
+            events.append(event(
+                "SCmdEvent", tick, m_abil={"m_abilLink": 45, "m_abilCmdIndex": 0},
+                m_data={"TargetUnit": {"m_tag": 76808193}},
+            ))
+        events.extend([select(6585, [30]), move(6585)])
+        orders = list(selected_orders(events, 1, []))
+        self.assertEqual([tags for _, tags, _ in orders],
+                         [set(range(1, size + 1)) for size in (5, 7, 9, 12)] + [{30}])
+
+    def test_selection_growth_drops_prior_deaths_but_keeps_same_loop_tags(self):
+        facts = Tracker(1, deaths=[(100, i) for i in range(1, 6)])
+        facts.history[6] = [(1, 1, "Drone"), (54, None, None)]
+        facts.history[7] = [(1, 1, "Roach"), (55, None, None)]
+        events = [select(53, [1, 6, 7]), move(53),
+                  select(55, [2, 3], {"None": None}), move(55),
+                  select(56, [4], {"None": None}), move(56)]
+        (row,) = collect(events, 1, facts).worker_orders
+        self.assertEqual([order["selected"] for order in row["orders"]], [3, 4, 4])
+
+    def test_additions_require_a_known_selection_and_a_same_loop_update(self):
+        add = {"None": None}
+        events = [
+            select(1, [1], add), move(1),
+            select(2, []), select(2, [2, 2], add), move(2),
+            select(3, [2, 3], {"OneIndices": []}), move(3), move(4),
+            select(5, [4], {"ZeroIndices": [0]}), select(5, [5], add), move(5),
+            select(6, [6]), event("SControlGroupUpdateEvent", 6),
+            select(6, [7], add), move(6),
+            select(7, [8]), event("SCommandManagerResetEvent", 7),
+            select(7, [9], add), move(7),
+            select(8, [10]), event("SControlGroupUpdateEvent", 8, uid=0),
+            select(8, [11], add), move(8),
+        ]
+        self.assertEqual([(t, s) for t, s, _ in selected_orders(events, 1, [])],
+                         [(2, {2}), (3, {2, 3}), (8, {10, 11})])
+
     def test_group_bearings_keep_recycled_and_stale_positions_out(self):
         facts = Tracker(1)
         for tag in range(1, 5):

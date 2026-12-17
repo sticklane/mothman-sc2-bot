@@ -1,7 +1,7 @@
 """Match recorded orders to unit histories and worker casualties in production replays.
 
 Selections establish neither successful execution nor what the bot saw.
-Only count full replay selections recorded on the command's own game loop.
+Only count fully known selections updated on the command's own game loop.
 """
 
 import math
@@ -270,7 +270,8 @@ def describe(event):
 
 def selected_orders(events, user, camera):
     """Decode selected orders and retain the user's camera centers in one pass."""
-    selected = set()
+    # None means unknown. A known empty selection can still accept additions.
+    selected = None
     selection_tick = None
     for event in expand_commands(events):
         tick = event["_gameloop"]
@@ -285,13 +286,17 @@ def selected_orders(events, user, camera):
         elif kind == "SSelectionDeltaEvent" and event["m_controlGroupId"] == 10:
             selection_tick = tick
             delta = event["m_delta"]
-            selected = (
-                set(delta["m_addUnitTags"])
-                if delta["m_removeMask"] == {"ZeroIndices": []}
-                else set()
-            )
-        elif kind == "SControlGroupUpdateEvent":
-            selected = set()
+            mask = delta["m_removeMask"]
+            if mask == {"ZeroIndices": []}:
+                selected = set(delta["m_addUnitTags"])
+            elif selected is not None and mask in ({"None": None}, {"OneIndices": []}):
+                # Preserve previously yielded selections as the group grows.
+                selected = selected.union(delta["m_addUnitTags"])
+            else:
+                # Indexed removals require exact subgroup ordering.
+                selected = None
+        elif kind in ("SControlGroupUpdateEvent", "SCommandManagerResetEvent"):
+            selected = None
         elif event["_event"] == COMMAND and tick == selection_tick and selected:
             yield tick, selected, event
 
@@ -617,7 +622,16 @@ def collect(events, user, facts, positions=()):
     reversals = GroupMoves(facts)
     transfers = WorkerMoves(facts)
     camera = []
+    # A killed unit leaves its selection without an indexed removal.
+    # Preserve same-loop tags because tracker and command order is unknown.
+    died = {
+        tag: history[-1][0] for tag, history in facts.history.items()
+        if history and history[-1][1:] == (None, None)
+    }
     for tick, selected, event in selected_orders(events, user, camera):
+        selected = {tag for tag in selected if died.get(tag, tick) >= tick}
+        if not selected:
+            continue
         ability = event.get("m_abil") or {}
         code = ability.get("m_abilLink"), ability.get("m_abilCmdIndex")
         data = event.get("m_data") or {}
