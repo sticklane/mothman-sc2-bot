@@ -21,6 +21,28 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <nav><a href="../../dashboard.html#games">← Game summaries</a> · <a href="../index.html">Replay library</a> · <a href="recovery.html">After a worker dies</a> · <a href="walls.html">Terran walls</a></nav>
 <h1>What else was happening?</h1>
 <p id="coverage"></p>
+<details id="exposure" hidden>
+<summary id="ex-title">Which situations are new?</summary>
+<p>Each visit counts a distinct situation once per candidate replay in a verified local pair. Baselines, self-play and incomplete windows stay out. These are encounters in games. A visit does not imply a neural weight update.</p>
+<p id="ex-trend"></p>
+<div class="row">
+<select id="ex-split" aria-label="Replay split"><option value="train">Training split</option><option value="validation">Validation split</option></select>
+<select id="ex-entry" aria-label="Bot"><option value="">All bots</option></select>
+<select id="ex-match" aria-label="Matchup"><option value="">All matchups</option></select>
+<select id="ex-role" aria-label="Situation"><option value="">All situations</option></select>
+<select id="ex-parallel" aria-label="Other contacts"><option value="">Any workload</option><option value="true">With other contacts</option><option value="false">Isolated</option></select>
+<input type="search" id="ex-query" placeholder="Filter threats or openings" aria-label="Filter threats or openings">
+</div>
+<p id="ex-total"></p>
+<div style="display:flex;height:13px;border-radius:4px;overflow:hidden" id="ex-bar"></div>
+<p id="ex-change"></p>
+<div class="scroll"><table><thead><tr><th>Latest example</th><th>Games</th><th>Opponents</th><th>Fixtures</th><th>Visits</th><th>New details</th><th>Pro games</th><th>Scored</th><th>Better / Same / Worse</th></tr></thead>
+<tbody id="ex-body"></tbody></table></div>
+<p><button id="ex-more">Show more</button></p>
+<small>New means absent from earlier training batches for this bot and game build. The broad match uses matchup, role, threat, base type and phase (before or after four minutes). Details include other simultaneous contacts, opening where known, sampled unit types and counts in bands of 1, 2 to 3, 4 to 7 and up. Economy also uses time, bases and worker production. Sparse tracker evidence can make similar encounters look different.</small>
+<p><small>Fixtures count different opponent, map and seed combinations. Pro games count distinct references across each row. Only some visits can be scored against them. Follow a link to see a recent example.</small></p>
+<small>For repeated raids and defenses against the same opponent in the same detailed situation, compare the first and latest batches in this split. Use the first visit in each batch and count workers killed or saved over the next 30 seconds. Different seeds and bot versions can affect results.</small>
+</details>
 <details id="costly-wins" hidden><summary id="win-count"></summary>
 <p>Each row shows at least five workers lost in the 30 seconds after a home contact in a local win against an outside opponent. The first unit seen can differ from the killers. Several bases may be fighting at once. This review includes held-out games and never assigns practice.</p>
 <div id="win-groups"></div></details>
@@ -69,7 +91,7 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p>Economy windows start every 30 seconds from 1 to 10 minutes. Peers share timing, matchup, base counts, recent worker loss status, pressure at home and observed Zerg opening category. Recent worker production may differ by up to three. The opening uses enemy buildings already started in the replay. A pool by 30 seconds does not establish the supply count.</p>
 <p>We favor 2025 and 2026 when local situations are similarly close. We also use 2024. We exclude 5.0.16 and games without 12 starting workers per side. Economy and field scores require matching builds. Across builds, worker losses can suggest a drill. Scores require a full window and at least three distinct reference games. The closest eight can contribute, with up to three links shown. Whole replays are assigned to training or validation by content hash. Only training references supply comparisons. Sparse evidence, different patches, maps, strategies and unit counts limit interpretation. A gap is a reason to investigate.</p></details>
 </main>
-<script src="../library.js"></script><script src="review.js"></script>
+<script src="../library.js"></script><script src="review.js"></script><script src="exposure.js"></script>
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const tm=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
@@ -103,6 +125,47 @@ function evidence(e){
  return e?esc(e.games)+'<small>'+(e.recent?esc(e.recent)+' from 2025 or 2026':'2024 only')+'</small>':'Unavailable'
 }
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
+ const section=$('exposure'), data=EXPOSURE.rows
+ const sum=(rows,k)=>rows.reduce((n,r)=>n+r[k],0)
+ const num=n=>n.toLocaleString(), pct=(n,d)=>d?(100*n/d).toFixed(1)+'%':'n/a'
+ const fields=['entry','match','role']
+ for(const k of fields){
+  for(const value of [...new Set(data.map(r=>r[k]))].sort())
+   $('ex-'+k).add(new Option(k==='role'?roles[value]:value,value))
+ }
+ const train=EXPOSURE.history.filter(r=>r.split==='train').slice(-10)
+ $('ex-title').textContent='Which situations are new? '+pct(sum(train,'unfamiliar'),sum(train,'visits'))+' new types across the last '+train.length+' training batches'
+ const previous=EXPOSURE.history.filter(r=>r.split==='train').slice(-20,-10)
+ const period=h=>num(sum(h,'games'))+' games, '+num(sum(h,'visits'))+' visits, '+pct(sum(h,'unfamiliar'),sum(h,'visits'))+' new types, '+pct(sum(h,'novel'),sum(h,'visits'))+' new details or types.'
+ $('ex-trend').textContent='Latest '+train.length+' training batches across all bots · '+period(train)+(previous.length?' Previous '+previous.length+' · '+period(previous):'')
+ section.hidden=false
+ let limit=40
+ function renderExposure(){
+  const get=k=>$('ex-'+k).value
+  const rows=data.filter(r=>['split',...fields,'parallel'].every(k=>!get(k)||get(k)===String(r[k])) &&
+   [r.threat,r.opening,r.site,r.phase].join(' ').toLowerCase().includes(get('query').trim().toLowerCase()))
+  const total=sum(rows,'visits'), fresh=sum(rows,'unfamiliar'), newDetail=sum(rows,'novel')
+  const parts=[[fresh,'new type','#ffbc86'],[newDetail-fresh,'familiar type with new details','#83bddf'],[total-newDetail,'previously seen','#86e6cb']]
+  $('ex-total').textContent=total?num(total)+' visits · '+parts.map(([n,label])=>pct(n,total)+' '+label).join(' · '):'No visits match this selection.'
+  $('ex-bar').innerHTML=parts.map(([n,label,color])=>'<div style="flex:'+n+';background:'+color+'" title="'+num(n)+' '+label+'"></div>').join('')
+  $('ex-bar').style.display=total?'flex':'none'
+  const counts=['better','same','worse'].map(k=>sum(rows,k))
+  $('ex-change').textContent=total?num(sum(rows,'supported'))+' visits had at least three pro references. '+num(sum(rows,'scored'))+' received a pro score. '+(counts.some(Boolean)?'On repeat raids and defenses, '+counts[0]+' improved, '+counts[1]+' stayed level and '+counts[2]+' worsened.':'No comparable repeat raids or defenses.'):''
+  rows.sort((a,b)=>b.games-a.games || b.visits-a.visits)
+  $('ex-body').innerHTML=rows.slice(0,limit).map(r=>{
+   const description=[r.entry,r.match,roles[r.role],r.threat].join(' · ')
+   const detail=[r.phase,r.site,r.parallel?'parallel':'isolated',r.role!=='economy'&&r.opening!=='unknown'?r.opening:''].filter(Boolean).join(' · ')
+   return '<tr><td>'+link(...r.link,description)+'<small>'+esc(detail)+'</small></td>'+
+    ['games','opponents','fixtures','visits','novel','pros','scored'].map(k=>'<td>'+num(r[k])+'</td>').join('')+
+    '<td>'+(r.better+r.same+r.worse?[r.better,r.same,r.worse].join(' / '):'n/a')+'</td></tr>'
+  }).join('')
+  $('ex-more').hidden=rows.length<=limit
+ }
+ for(const k of ['split',...fields,'parallel','query']) $('ex-'+k).oninput=()=>{limit=40;renderExposure()}
+ $('ex-more').onclick=()=>{limit+=80;renderExposure()}
+ renderExposure()
+}
 const withheld=new Set()
 if(stats.attribution?.train){
  const train=stats.attribution.train
@@ -209,6 +272,7 @@ $('next').onclick=()=>{page++;fill()}
 $('game').onchange=()=>location.hash=$('game').value
 $('filter').onchange=draw
 function route(){
+ if(location.hash==="#exposure") $("exposure").open=true
  if(location.hash==='#costly-wins'){
   $('costly-wins').open=true
   $('costly-wins').querySelector('details')?.setAttribute('open','')

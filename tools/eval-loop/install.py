@@ -54,6 +54,8 @@ FILES = (
     "test_walls.py",
     "decision_risk.py",
     "decision_review.py",
+    "situation_exposure.py",
+    "test_situation_exposure.py",
     "decision_review.html",
     "test_decisions.py",
     "performance.py",

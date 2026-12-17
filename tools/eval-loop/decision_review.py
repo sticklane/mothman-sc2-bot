@@ -22,6 +22,7 @@ from decision_walls import publish as publish_walls
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
 from replay_archive import OUTPUT, load
+from situation_exposure import encounters, summarize
 
 CATALOG = Path(__file__).resolve().parent.parent / "arena-scenarios.json"
 if not CATALOG.exists():
@@ -674,7 +675,12 @@ def refresh_locked(out, folder, force=False):
                 CATALOG.stat().st_mtime_ns,
                 [
                     [str(p.relative_to(out.parent)), p.stat().st_mtime_ns]
-                    for p in sorted((out.parent / "runs").glob("*/*/summary.json"))
+                    for pattern in (
+                        "*/*/summary.json",
+                        "*/comparison.json",
+                        "*/*/command-checks.json",
+                    )
+                    for p in sorted((out.parent / "runs").glob(pattern))
                 ],
             ]
         )
@@ -686,6 +692,9 @@ def refresh_locked(out, folder, force=False):
             or updates
             or matches
             or not (folder / "review.js").exists()
+            or not (folder / "exposure.js").exists()
+            or (folder / "exposure.js").stat().st_mtime_ns
+            < Path(__file__).with_name("situation_exposure.py").stat().st_mtime_ns
             or not (folder / "walls.html").exists()
             or not (folder / "walls.json").exists()
             or any(
@@ -729,6 +738,10 @@ def refresh_locked(out, folder, force=False):
                         "parallel": json.loads((folder / "parallel.json").read_text()),
                     }
                 ),
+            )
+            save(
+                folder / "exposure.js",
+                "const EXPOSURE=" + encode(summarize(encounters(db, out.parent))),
             )
             save(inputs, stamp)
             print(stats, risk.get("validation"), flush=True)

@@ -1,6 +1,7 @@
 """Check that isolated order trials cannot leak into routine runs."""
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from copy import deepcopy
@@ -24,6 +25,148 @@ def report(arm, shift=0):
             for unit in row["fight_snapshots"][phase][side]:
                 unit["tag"] += shift
     return {"opponent_mode": "dummy", "scenarios": [row]}
+
+
+class RotationTests(unittest.TestCase):
+    def test_only_sampled_training_groups_and_reviewed_local_games(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "play/decisions/decisions.sqlite"
+            path.parent.mkdir(parents=True)
+            db = sqlite3.connect(path)
+            self.addCleanup(db.close)
+            # No outcomes in this fixture. The source replay may have had
+            # other units of a supported type outside the position sample.
+            db.executescript("""
+                create table games(sha,source,split,error);
+                create table game_builds(sha,year,baseBuild);
+                create table sides(sha,side,matchup,bot);
+                create table cases(sha,side,seq,tick,x,y,role,context);
+            """)
+
+            def add(
+                sha,
+                source="pro",
+                year=2025,
+                split="train",
+                enemy="Zergling",
+                count=4,
+                static=False,
+                reverse=False,
+                role="field",
+                bot=1,
+            ):
+                db.execute("insert into games values(?,?,?,null)", (sha, source, split))
+                db.execute("insert into game_builds values(?,?,75689)", (sha, year))
+                db.execute(
+                    "insert into sides values(?,1,?,?)",
+                    (sha, "ZvP" if reverse else "PvZ", bot),
+                )
+                sample = [{"Stalker": count}, {enemy: 3}]
+                if reverse:
+                    sample.reverse()
+                context = {
+                    "sample": sample,
+                    "static": ["Cannon"] if static else [],
+                    "ours": list(sample[0]),
+                    "theirs": list(sample[1]),
+                }
+                if not reverse:
+                    context["ours"].append("Zealot")
+                db.execute(
+                    "insert into cases values(?,1,2,350,8,9,?,?)",
+                    (sha, role, json.dumps(context)),
+                )
+
+            add("pro")
+            add("old", year=2023)
+            add("validation", split="validation")
+            add("air", enemy="Mutalisk")
+            add("caster", enemy="Queen")
+            add("wrong", enemy="Marine")
+            add("static", static=True)
+            add("large", count=11)
+            add("small", count=1)
+            add("base", role="base")
+            add("reverse", year=2026, count=8, reverse=True)
+            for game in ("local", "reserved", "unchecked", "enemy"):
+                add(game, "loop", bot=int(game != "enemy"))
+            db.commit()
+            local = [
+                {"sha": game, "held_out": game == "reserved"}
+                for game in ("local", "reserved", "enemy")
+            ]
+            with patch.object(order_pairs.owm_dataset, "examples", return_value=local):
+                rows = {r["sha"]: r for r in order_pairs.field_cases(root)}
+            self.assertEqual(set(rows), {"local", "pro", "reverse"})
+            for key in ("family", "family_fold"):
+                self.assertEqual(rows["pro"][key], rows["reverse"][key])
+            self.assertNotEqual(rows["pro"]["id"], rows["reverse"]["id"])
+            spec = order_pairs.synthetic(rows["pro"])
+            self.assertEqual(spec["p1_units"], [["stalker", 4, -4.5, 0]])
+            self.assertEqual(spec["p2_units"], [["zergling", 3, 3.5, 0]])
+            self.assertEqual(spec["p1_upgrades"], [])
+            self.assertEqual(spec["terrain"], "open")
+
+    def test_history_counts_plans_without_results_and_preserves_controls(self):
+        pool = []
+        for race in "PTZ":
+            for source in ("pro", "loop"):
+                for j in range(3):
+                    key = f"{source}{race}{j}"
+                    pool.append(
+                        {
+                            "source": source,
+                            "sha": key,
+                            "id": key,
+                            "family": key,
+                            "family_fold": j,
+                            "matchup": race + "v" + "PTZ"[j],
+                            "sample": [{}, {}],
+                            "side": 1,
+                            "seq": 0,
+                            "year": 2024 + j,
+                        }
+                    )
+        self.assertEqual(
+            order_pairs.rotate(pool, [], 7), order_pairs.rotate(pool[::-1], [], 7)
+        )
+        one_per_slot = pool[::3]
+        previous = dict(one_per_slot[0], family_fold=4)
+        self.assertEqual(order_pairs.rotate(one_per_slot, [previous], 7), [])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(order_pairs, "field_cases", return_value=pool),
+        ):
+            root = Path(tmp)
+            snap = root / "snapshot"
+
+            def launch(n):
+                folder = root / "order-trials" / str(n)
+                folder.mkdir(parents=True)
+                catalog, ids = order_pairs.plan_batch(
+                    snap, folder, 7, ["attack", "retreat"]
+                )
+                if n == 0 or n == 3:
+                    self.assertEqual(ids, list(order_pairs.PILOT))
+                    self.assertEqual(catalog, snap / "tools/arena-scenarios.json")
+                    return
+                rows = order_pairs.read(folder / "plan.json")["cases"]
+                self.assertEqual(catalog.parent, folder)
+                self.assertEqual(
+                    [r["id"] for r in order_pairs.read(catalog)["scenarios"]], ids
+                )
+                self.assertEqual(len(set(ids)), 6)
+                self.assertEqual(len({r["matchup"] for r in rows}), 6)
+                self.assertEqual(len({(r["source"], r["matchup"][0]) for r in rows}), 6)
+                return {r["sha"] for r in rows}
+
+            launch(0)
+            first = launch(1)
+            self.assertTrue(all(not game.endswith("0") for game in first))
+            self.assertFalse(first & launch(2))
+            pool.clear()
+            launch(3)
 
 
 class OrderPairTests(unittest.TestCase):

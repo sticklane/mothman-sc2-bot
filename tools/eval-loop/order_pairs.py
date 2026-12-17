@@ -1,8 +1,13 @@
 """Small, isolated opening-order experiment. Never enters the promotion data."""
 
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
 from copy import deepcopy
 
 import drill_worker
+import owm_dataset
 from freeze import index
 from loop import digest, read, require, sha
 from order_score import compare
@@ -17,6 +22,175 @@ PILOT = (
     "sc2-real-z01-lings-vs-marines-open",
     "sc2-real-z03-hydra-roach-vs-stalker-zealot",
 )
+
+
+# Only plain ground combat at zero research. No activated abilities, transports,
+# active modes, burrowed forms, workers, air units or spellcasters.
+RACES = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
+UNITS = {
+    "P": {"Zealot", "Stalker", "Immortal", "Archon"},
+    "T": {"Marine", "Marauder"},
+    "Z": {"Zergling", "Roach", "Hydralisk", "Ultralisk"},
+}
+FIELD = """
+select g.source, j.year, j.baseBuild, c.sha, c.side, c.seq, c.tick,
+       c.x, c.y, s.matchup, c.context
+from games g join game_builds j using(sha) join sides s using(sha)
+join cases c using(sha,side)
+where g.split='train' and coalesce(g.error,'')='' and c.role='field'
+  and ((g.source='pro' and j.year between 2024 and 2026)
+       or (g.source='loop' and s.bot=1))
+"""
+
+
+def field_cases(runtime):
+    path = runtime / "play/decisions/decisions.sqlite"
+    if not path.is_file():
+        return
+    reviewed = {r["sha"] for r in owm_dataset.examples(runtime) if not r["held_out"]}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        for row in db.execute(FIELD):
+            source, year, build, game, side, seq, tick, x, y, matchup, raw = row
+            if source == "loop" and game not in reviewed:
+                continue
+            races = matchup.split("v")
+            if len(races) != 2 or not all(r in UNITS for r in races):
+                continue
+            ctx = json.loads(raw)
+            groups = ctx.get("sample")
+            if (
+                ctx.get("static") != []
+                or not isinstance(groups, list)
+                or len(groups) != 2
+            ):
+                continue
+            if not all(
+                isinstance(group, dict)
+                and (group.keys() | set(types)) <= UNITS[race]
+                and all(type(n) is int and n > 0 for n in group.values())
+                and 2 <= sum(group.values()) <= 10
+                for race, group, types in zip(
+                    races, groups, (ctx["ours"], ctx["theirs"])
+                )
+            ):
+                continue
+            family = " vs ".join(sorted("+".join(sorted(group)) for group in groups))
+            yield {
+                "source": source,
+                "year": year,
+                "baseBuild": build,
+                "sha": game,
+                "side": side,
+                "seq": seq,
+                "tick": tick,
+                "x": x,
+                "y": y,
+                "matchup": matchup,
+                "sample": groups,
+                "family": family,
+                "family_fold": int(digest(family), 16) % 5,
+                "id": "field-" + digest(groups)[:20],
+            }
+
+
+def rotate(pool, prior, seed):
+    """One slot per source and controlled race. Count plans, including skips."""
+    exposure = {
+        key: Counter(row[key] for row in prior)
+        for key in ("sha", "id", "family", "matchup")
+    }
+    # A single replay can contain several different families. Never allow
+    # that replay to supply a training case and a held-out case in one fold.
+    folds = {row["sha"]: row["family_fold"] for row in prior}
+    chosen = []
+    used = {key: set() for key in exposure}
+
+    def priority(row):
+        # Prefer fresh starts and families, then underrepresented matchups.
+        return (
+            row["family"] in used["family"],
+            row["matchup"] in used["matchup"],
+            *(exposure[k][row[k]] for k in exposure),
+            -row["year"],
+            digest([seed, row["sha"], row["side"], row["seq"]]),
+        )
+
+    slots = [(source, race) for source in ("pro", "loop") for race in RACES]
+    for source, race in sorted(slots, key=lambda slot: digest([seed, slot])):
+        options = [
+            r
+            for r in pool
+            if r["source"] == source
+            and r["matchup"][0] == race
+            and folds.get(r["sha"], r["family_fold"]) == r["family_fold"]
+            and r["sha"] not in used["sha"]
+            and r["id"] not in used["id"]
+        ]
+        if not options:
+            return []
+        pick = min(options, key=priority)
+        chosen.append(pick)
+        for key, values in used.items():
+            values.add(pick[key])
+    return chosen
+
+
+def synthetic(case):
+    def units(group, sign):
+        return [
+            [
+                name.lower(),
+                count,
+                sign * (3.5 if name in {"Zealot", "Zergling", "Ultralisk"} else 4.5),
+                2 * i - (len(group) - 1),
+            ]
+            for i, (name, count) in enumerate(sorted(group.items()))
+        ]
+
+    ours, theirs = case["sample"]
+    return {
+        "id": case["id"],
+        "our_race": RACES[case["matchup"][0]],
+        "enemy_race": RACES[case["matchup"][-1]],
+        "description": case["family"],
+        "terrain": "open",
+        "category": "kiting-concave",
+        "scoring_mode": "combat",
+        "max_loops": 960,
+        "p1_upgrades": [],
+        "p2_upgrades": [],
+        "p1_units": units(ours, -1),
+        "p2_units": units(theirs, 1),
+    }
+
+
+def plan_batch(snapshot, folder, seed, arms):
+    # Replay the original controls once with the wider terrain search.
+    history = [read(path) for path in sorted(folder.parent.glob("*/plan.json"))]
+    cases = []
+    mode = "controls"
+    catalog = snapshot / "tools/arena-scenarios.json"
+    if any("rotation" in plan for plan in history):
+        prior = [row for plan in history for row in plan.get("cases", [])]
+        cases = rotate(list(field_cases(folder.parent.parent)), prior, seed)
+        mode = "sampled" if cases else "insufficient samples"
+    if cases:
+        catalog = folder / "catalog.json"
+        drill_worker.write_json(
+            catalog, {"schema_version": 3, "scenarios": [synthetic(c) for c in cases]}
+        )
+    ids = [c["id"] for c in cases] or list(PILOT)
+    drill_worker.write_json(
+        folder / "plan.json",
+        {
+            "seed": seed,
+            "arms": arms,
+            "scenario_ids": ids,
+            "rotation": mode,
+            "cases": cases,
+        },
+    )
+    return catalog, ids
 
 
 def canonical(row):
@@ -101,12 +275,12 @@ def run(snapshot, arena, folder, number, workers, *, lane="drill"):
     arms = ["attack", "retreat"]
     if number % 2:
         arms.reverse()
-    drill_worker.write_json(plan, {"seed": seed, "arms": arms, "scenario_ids": PILOT})
+    catalog, ids = plan_batch(snapshot, folder, seed, arms)
     manifest, selected, data = drill_worker.prepare(
         snapshot,
         arena,
         None,
-        snapshot / "tools/arena-scenarios.json",
+        catalog,
         0,
         drill_worker.DEFAULT_IMAGE,
         plan,
@@ -131,7 +305,7 @@ def run(snapshot, arena, folder, number, workers, *, lane="drill"):
             "changed report or snapshot",
         )
         reports[arm] = read(reference)
-    result = analyze(reports, PILOT)
+    result = analyze(reports, ids)
     result.update(candidate=snapshot.name, seed=seed, order=arms)
     drill_worker.write_json(folder / "comparison.json", result)
     return result
