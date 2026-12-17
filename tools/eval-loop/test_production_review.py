@@ -52,6 +52,16 @@ class ProductionReviewTests(unittest.TestCase):
         worst = worst_worker_interval(periods)
         self.assertEqual((worst["end"], worst["prior_bases"], worst["gaps"][120]), (164, 2, -70))
 
+    def test_long_worker_history_preserves_early_army_lead(self):
+        periods = [
+            dict(start=t, end=t + 30, before=[[t, 40, 600 - t], [t, 50, 500]],
+                 workers=[{}, {}], bases=[[], []])
+            for t in range(0, 481, 30)
+        ]
+        periods[-1]["workers"][0] = {"Marine": 4}
+        self.assertEqual(worst_worker_interval(periods)["gaps"],
+                         {480: 100, 360: -20, 240: -140, 120: -260, 60: -320, 30: -350, 0: -380})
+
     def test_splash_stays_separate_across_sides_and_interval_boundaries(self):
         # 5208077 had two distinct groups of Probe deaths in one interval.
         report = [[], ["Disruptor"], [

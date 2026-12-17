@@ -208,10 +208,10 @@ def production_window(row, start, end):
     return changes
 
 
-def army_gaps(periods, n):
+def army_gaps(periods, n, offsets=(4, 2, 1, 0)):
     """Compare the same pre-interval snapshots for contacts and whole-map losses."""
     gaps = {}
-    for offset in (4, 2, 1, 0):
+    for offset in offsets:
         if n >= offset:
             ours, theirs = periods[n - offset]["before"]
             if ours and theirs:
@@ -230,7 +230,7 @@ def worst_worker_interval(periods):
         "end": periods[n]["end"],
         "lost": losses[n],
         "prior_bases": sum(len(p["bases"][0]) for p in periods[:n]),
-        "gaps": army_gaps(periods, n),
+        "gaps": army_gaps(periods, n, (16, 12, 8, 4, 2, 1, 0)),
     }
 
 

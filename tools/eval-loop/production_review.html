@@ -76,16 +76,18 @@ if(data.games){
   const offsets=[120,60,30,0]
   const minimum=Math.max(1,document.querySelector('#minimum').valueAsNumber||1)
   const worst=rows.filter(g=>g.worst_workers?.lost>=minimum).sort((a,b)=>b.worst_workers.lost-a.worst_workers.lost)
-  const trends=offsets.map(t=>{
+  const history=[480,360,240,...offsets]
+  const heading=t=>t===0?'Interval start':(t>=60?t/60+'m':t+'s')+' earlier'
+  const trends=history.map(t=>{
    const known=worst.filter(g=>Number.isFinite(g.worst_workers.gaps[t]))
-   return (t?t+'s earlier':'Interval start')+' · behind in '+known.filter(g=>g.worst_workers.gaps[t]<0).length+' of '+known.length
+   return heading(t)+' · behind in '+known.filter(g=>g.worst_workers.gaps[t]<0).length+' of '+known.length
   })
   document.querySelector('#worst').innerHTML='<p>'+worst.length+' of '+rows.length+' perspectives · '+worst.filter(g=>g.worst_workers.prior_bases>0).length+' had already lost a town hall</p><p>'+trends.join('<br>')+'</p>'+
-   table(['Match','Bot','Outcome','Interval','Workers killed','Town halls lost earlier','120s earlier','60s earlier','30s earlier','Interval start'],worst.map(g=>{
+   table(['Match','Bot','Outcome','Interval','Workers killed','Town halls lost earlier',...history.map(heading)],worst.map(g=>{
     const d=g.worst_workers
     const link=(t,label)=>'<a href="'+esc(g.key)+'.html#t'+(d.start-t)+'">'+label+'</a>'
     return [esc(g.id),esc(g.name),esc(g.outcome),link(0,time(d.start)+' to '+time(d.end)),d.lost,d.prior_bases,
-     ...offsets.map(t=>Number.isFinite(d.gaps[t])?link(t,d.gaps[t]):'?')]
+     ...history.map(t=>Number.isFinite(d.gaps[t])?link(t,d.gaps[t]):'?')]
    }))
   document.querySelector('#defenses').innerHTML=[...sites].map(([site,entries])=>{
    const trend=offsets.map(t=>{
