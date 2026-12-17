@@ -25,6 +25,7 @@
          "squad-abilities.rkt"
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
+                  MORPH-LIBERATOR-AG-ABILITY-ID
                   unit-mode-tracker-set-owm-enemy-counts!)
          (only-in "pro-spellcaster-micro.rkt"
                   plan-stalker-blink-micro
@@ -1452,6 +1453,13 @@
   (and (hash? u)
        (for/or ([aid (in-list (unit-order-ability-ids-micro u))])
          (not (not (memv aid MICRO-CHANNEL-ORDER-IDS))))))
+
+;; SC2 still reports the airborne type while a Liberator moves into
+;; position. Only its current order establishes that deployment is active.
+(define (liberator-deploying? u)
+  (and (hash? u)
+       (eq? (uh-sym u) 'liberator)
+       (eqv? (hash-ref u 'order-ability-id #f) MORPH-LIBERATOR-AG-ABILITY-ID)))
 
 ;; A group move or attack can interrupt deployment before the Prism's
 ;; type changes. Only protect an active order. Hazard dodges run first,
@@ -4210,6 +4218,7 @@
     (filter (lambda (t)
               (define u (and fp (fp-ally-unit-by-tag fp t)))
               (and (not (unit-channeling-order? u))
+                   (not (liberator-deploying? u))
                    (not (prism-deploying-safely? fp u))
                    (not (mobile-move-excluded-unit? u))))
             (squad-view-unit-tags sv)))
@@ -10570,6 +10579,11 @@
                                       (min rem-on 2) total-combat-cnt ; governor-param: <=2 batches for 2-wing AoE split
                                       #:dist-to-main p0-dist-to-main
                                       #:include-baneling? #f)))
+      ;; Dodge immediate hazards first. Keep the rest of the squad free
+      ;; to act without replacing the Liberator's point order.
+      (for ([tag (in-list (squad-view-unit-tags sv))]
+            #:when (liberator-deploying? (fp-ally-unit-by-tag fp tag)))
+        (hash-set! p0-haz-acted tag #t))
       (for ([(t v) (in-hash global-acted-tags)] #:when v)
         (hash-set! p0-haz-acted t #t))
       (for ([(t v) (in-hash p0-haz-acted)] #:when v)
