@@ -321,6 +321,135 @@ def drone_orders(path, scene):
     return {"orders": groups, "economy": samples}
 
 
+def reaper_opening(game, early, racks):
+    """Compare defensive production against two early Barracks at home."""
+    if len(racks) != 2 or sum(r[2] in ("Refinery", "RefineryRich") for r in early) < 2:
+        return None
+    if any(
+        r[2]
+        in {
+            "CommandCenter",
+            "Factory",
+            "Starport",
+            "BarracksTechLab",
+            "BarracksReactor",
+            "TechLab",
+            "Reactor",
+        }
+        for r in early
+    ):
+        return None
+    # Require a full scoring interval. A quick end cannot imply zero losses.
+    stop = round(300 * FPS)
+    if game["end"] < stop:
+        return None
+    reapers = [
+        t
+        for t, side, unit, *_ in game["born"]
+        if side == 2 and unit == "Reaper" and t <= 210 * FPS
+    ]
+    if len(reapers) < 3:
+        return None
+
+    def first(name, field):
+        return min(
+            (
+                r[field]
+                for r in game["buildings"]
+                if r[1] == 1
+                and r[2] == name
+                and r[0] > 0
+                and r[field]
+                and r[field] <= stop
+            ),
+            default=None,
+        )
+
+    defenders = ("Stalker", "Adept")
+    ranged = sorted(
+        t
+        for t, side, unit, *_ in game["born"]
+        if side == 1 and unit in defenders and t <= stop
+    )
+    losses = [
+        (side, unit, killer)
+        for t, side, unit, _, _, killer, _ in game["kills"]
+        if t <= stop
+    ]
+    nexus = first("Nexus", 0)
+    core = first("CyberneticsCore", 0)
+    return {
+        "module": GATEWAY,
+        "context": [
+            "P",
+            "T",
+            "home Barracks",
+            "Reaper",
+            *game["bases"]["1"][1:],
+            *game["bases"]["2"][1:],
+        ],
+        "third_reaper": sorted(reapers)[2],
+        "reapers_by_210s": len(reapers),
+        "nexus_start": nexus,
+        "core_start": core,
+        "core": first("CyberneticsCore", 5),
+        "first_ranged": ranged[0] if ranged else None,
+        "battery_ready": first("ShieldBattery", 5),
+        "ranged_ready_by_300s": len(ranged),
+        "ranged_lost_by_300s": sum(s == 1 and u in defenders for s, u, _ in losses),
+        "probes_lost_by_300s": sum(s == 1 and u == "Probe" for s, u, _ in losses),
+        "probes_to_reapers_by_300s": losses.count((1, "Probe", "Reaper")),
+        "reapers_lost_by_300s": sum(s == 2 and u == "Reaper" for s, u, _ in losses),
+        "flagged": nexus is not None and (core is None or nexus < core),
+    }
+
+
+def scout_frame(replay, bot, scene):
+    """The tracker sees both armies. Require the bot's own earlier scout report."""
+    if not re.fullmatch(r"Mothman-[PX]2?", bot) or replay.parent.name != "replays":
+        return None
+    log = replay.parents[1] / "logs" / f"{replay.stem}_{bot}.log"
+    if not log.is_file():
+        return None
+    with log.open(errors="replace") as stream:
+        for line in stream:
+            match = re.match(
+                r"^\[SCBOT_OWM\] f=(\d+) b=1/\d+ g=2/\d+ .*?prod=\(([^)]*)\)", line
+            )
+            if match and "barracks:2" in match[2].split(","):
+                tick = int(match[1])
+                if tick <= 100 * FPS and all(
+                    t is None or tick < t
+                    for t in (scene["core_start"], scene["nexus_start"])
+                ):
+                    return tick
+    return None
+
+
+def reaper_result(before, after, replay, bot):
+    tick = scout_frame(replay, bot, after)
+    if tick is None:
+        return "scout unverified", {}
+    if abs(before["third_reaper"] - after["third_reaper"]) > 10 * FPS:
+        return "different wave timing", {"scout_frame": tick}
+    delta = {
+        key: after[key] - before[key]
+        for key in (
+            "core_start",
+            "core",
+            "first_ranged",
+            "battery_ready",
+            "ranged_ready_by_300s",
+            "ranged_lost_by_300s",
+            "probes_lost_by_300s",
+            "probes_to_reapers_by_300s",
+            "reapers_lost_by_300s",
+        )
+        if before[key] is not None and after[key] is not None
+    }
+    return "matched opening", {"scout_frame": tick, "delta": delta}
+
+
 def opening_pressure(game):
     """Measure the local decision and its context, even when the game was won."""
     own = game["bases"]["1"][0]
@@ -371,6 +500,8 @@ def opening_pressure(game):
     racks = [r for r in early if r[2] == "Barracks"]
     if not racks or not any(r[2] == "Refinery" for r in early):
         return None
+    if all(math.hypot(r[3] - x, r[4] - y) <= 44 for r in racks):
+        return reaper_opening(game, early, racks)
     if any(math.hypot(r[3] - x, r[4] - y) <= 44 for r in racks):
         return None
     core = next((r[5] for r in structures if r[2] == "CyberneticsCore"), None)
@@ -567,6 +698,11 @@ def pressure_repeat(runtime, snapshots, identity, pool, scheduled, maps, policy)
                     "changed": changed,
                     "scene": scene,
                 }
+                if "third_reaper" in scene:
+                    tick = scout_frame(replay, match["bot"], scene)
+                    if tick is None:
+                        continue
+                    evidence["scout_frame"] = tick
                 if module == INTERCEPT:
                     evidence["defense"] = drone_orders(replay, scene)
                     if not evidence["defense"]["orders"]:
@@ -605,7 +741,9 @@ def pressure_result(evidence, folder, comparison, docs):
     details = {}
     status = "different or unobserved situation"
     if scene and scene["context"] == evidence["scene"]["context"]:
-        if scene["module"] == INTERCEPT:
+        if "third_reaper" in scene:
+            status, details = reaper_result(evidence["scene"], scene, replay, fixture[0])
+        elif scene["module"] == INTERCEPT:
             old = evidence["scene"]
             if (
                 abs(scene["contact"] - old["contact"]) <= 10 * FPS

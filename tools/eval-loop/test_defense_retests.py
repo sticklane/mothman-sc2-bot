@@ -445,6 +445,117 @@ class DefenseRetests(unittest.TestCase):
         game["positions"] = [[1100, 2, "Probe", 30, 41, 57]]
         self.assertFalse(opening_pressure(game)["flagged"])
 
+    def reaper_setup(self):
+        self.pressure_setup()
+        self.scene.update(
+            end=8100,
+            buildings=[
+                [0, 2, "CommandCenter", 0, 0, 0, None],
+                [900, 2, "Barracks", 11, 12, 1940, None],
+                [1550, 2, "Barracks", 10, 3, 2590, None],
+                [950, 2, "Refinery", 3, 6, 1430, None],
+                [1150, 2, "Refinery", 4, 5, 1630, None],
+                [2050, 1, "Nexus", 85, 80, 3650, None],
+                [2450, 1, "CyberneticsCore", 100, 90, 3250, None],
+                [4120, 1, "ShieldBattery", 91, 91, 4760, None],
+            ],
+            born=[
+                [2760, 2, "Reaper"],
+                [3310, 2, "Reaper"],
+                [3520, 2, "Reaper"],
+                [3900, 1, "Adept"],
+                [4610, 1, "Stalker"],
+            ],
+            kills=[
+                [3900, 1, "Probe", 99, 101, "Reaper", False],
+                [4200, 1, "Adept", 90, 92, "Reaper", False],
+                [4700, 2, "Reaper", 90, 92, "Stalker", False],
+                [5000, 1, "Probe", 99, 101, "Marine", False],
+                [6800, 1, "Probe", 99, 101, "Reaper", False],
+            ],
+        )
+
+    def test_reaper_scout_must_precede_spending(self):
+        from defense_retests import scout_frame
+
+        logs = self.root / "logs"
+        logs.mkdir()
+        log = logs / "005_Mothman-P2.log"
+        replay = self.root / "replays/005.SC2Replay"
+        scene = {"core_start": 2450, "nexus_start": 2050}
+
+        def sighting(tick=1792, gas=2, racks=2):
+            log.write_text(
+                f"[SCBOT_OWM] f={tick} b=1/1 g={gas}/2 w=17/16 prod=(barracks:{racks})\n"
+            )
+            return scout_frame(replay, "Mothman-P2", scene)
+
+        self.assertIsNone(scout_frame(replay, "Mothman-P2", scene))
+        self.assertEqual(sighting(), 1792)
+        self.assertIsNone(sighting(gas=1))
+        self.assertIsNone(sighting(racks=1))
+        self.assertIsNone(sighting(tick=2050))
+        self.assertIsNone(sighting(tick=2110))
+
+    def test_reaper_retest_needs_full_observation_and_home_production(self):
+        from defense_retests import opening_pressure
+
+        self.reaper_setup()
+        first = opening_pressure(self.scene)
+        self.assertTrue(first["flagged"])
+        self.assertEqual(first["ranged_ready_by_300s"], 2)
+        self.assertEqual(first["ranged_lost_by_300s"], 1)
+        self.assertEqual(first["probes_lost_by_300s"], 2)
+        self.assertEqual(first["probes_to_reapers_by_300s"], 1)
+        self.assertEqual(first["reapers_lost_by_300s"], 1)
+        self.assertIsNone(opening_pressure(dict(self.scene, end=6100)))
+        self.assertIsNone(
+            opening_pressure(dict(self.scene, born=self.scene["born"][1:]))
+        )
+        buildings = self.scene["buildings"]
+        buildings.append([1550, 2, "Factory", 15, 11, 2490, None])
+        self.assertIsNone(opening_pressure(self.scene))
+        buildings.pop()
+        buildings[2][3] = 91
+        self.assertIsNone(opening_pressure(self.scene))
+
+    @patch("defense_retests.scout_frame")
+    def test_rescore_core_before_nexus_only_for_same_start_and_wave(self, scout):
+        from defense_retests import pressure_result
+
+        self.reaper_setup()
+        scout.return_value = None
+        self.assertNotIn("pressure_recheck", self.dispatch())
+        scout.return_value = 1792
+        evidence = self.dispatch()["pressure_evidence"]
+        self.assertEqual(evidence["scout_frame"], 1792)
+        docs = {
+            arm: read(self.run / arm / "summary.json")
+            for arm in ("candidate", "baseline")
+        }
+        (self.run / "candidate/game").write_text("new")
+        docs["candidate"]["repo_commit"] = "candidate-b"
+        comparison = read(self.run / "comparison.json")
+
+        def review():
+            return pressure_result(evidence, self.run, comparison, docs)
+
+        self.scene["buildings"][6][0] = 2010
+        self.scene["born"][3][0] = 3490
+        self.scene["kills"].pop(0)
+        new = review()
+        self.assertEqual(new["status"], "matched opening")
+        self.assertFalse(new["scene"]["flagged"])
+        self.assertEqual(new["delta"]["first_ranged"], -410)
+        self.assertEqual(new["delta"]["probes_lost_by_300s"], -1)
+        scout.return_value = None
+        self.assertEqual(review()["status"], "scout unverified")
+        scout.return_value = 1792
+        self.scene["born"][2][0] += 500
+        self.assertEqual(review()["status"], "different wave timing")
+        self.scene["bases"]["1"][1] = 93
+        self.assertEqual(review()["status"], "different or unobserved situation")
+
     def natural_setup(self):
         from clips import RENDERER_BUILD
         from defense_retests import CLOCK, INTERCEPT
