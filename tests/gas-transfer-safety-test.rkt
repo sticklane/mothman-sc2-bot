@@ -3,6 +3,7 @@
 (require rackunit
          (only-in "../lib/sc2-protobuf-ws.rkt" compute-ground-bfs-distances sc2-image-grid)
          "../lib/perception/worker-route.rkt"
+         "../lib/tactics/worker-escape.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/plan/worker-saturation-policy.rkt")
 
@@ -110,3 +111,29 @@
   (check-true (route-blocked? 90.0 46.0 36.0 40.0))
   (check-equal? (choose workers 90.0 46.0 'geyser) (car workers))
   (check-false (choose workers 90.0 46.0 'construction)))
+
+(for ([race '(Protoss Terran Zerg)] [worker '(probe scv drone)]
+      [hall '(nexus command-center hatchery)] [gas '(assimilator refinery extractor)]
+      [ability '(298 295 1183)])
+  (test-case (format "~a interrupts a gas transfer when a patrol reaches the crossing" race)
+    (define (unit id type x y)
+      (hash 'id id 'type type 'x x 'y y 'hp 40 'build-progress 1.0))
+    (define halls (list (unit 10 hall 40.0 40.0) (unit 11 hall 90.0 40.0)))
+    (define building (unit 20 gas 90.0 46.0))
+    (define crossing
+      (hash-set* (unit 30 worker 62.0 46.0) 'order-ability-id ability 'order-target-id 20))
+    (define miners
+      (list crossing (hash-set* crossing 'id 31 'x 88.0)
+            (hash-set* crossing 'id 32 'order-target-id 11)))
+    (define guard (unit 50 'reaper 71.0 46.0))
+    (define (dispatch enemies [site building])
+      (define fp (build-frame-perception 8500 miners (cons site halls) enemies null #:race race))
+      (worker-escapes fp (hash 'our-ground-bfs pad) miners null (hasheqv) (lambda (_) #t)
+                      (hasheqv) #:halls halls))
+    (check-true (hash-empty? (dispatch null)))
+    (define escapes (dispatch (list guard)))
+    (check-equal? (hash-keys escapes) '(30))
+    (check-true (< (car (hash-ref escapes 30)) 62.0))
+    (check-true (hash-empty? (dispatch (list (hash-set guard 'y 60.0)))))
+    (check-true (hash-empty? (dispatch (list guard) (hash-set building 'build-progress 0.5))))
+    (check-true (hash-empty? (dispatch null)))))

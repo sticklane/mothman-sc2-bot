@@ -173,3 +173,51 @@
                        (list (hash-set foe 'display-type 2))
                        (list (hash-set foe 'is-hallucination #t)))])
     (check-true (hash-empty? (orders enemies)))))
+
+;; A transfer can be safe on departure and intercepted outside the raid
+;; perimeter of either base. Keep the original mining order until contact.
+(define cross-patches
+  (for*/list ([x '(35.0 125.0)] [i (in-range 8)])
+    (hash 'id (+ (if (< x 80) 700 800) i) 'x x 'y (+ 36.5 i)
+          'minerals 1500 'mineral-contents 1500)))
+(define (transfer id y)
+  (hash-set* (unit id 'probe 80.0 y) 'order-ability-id 298 'order-target-id 803))
+(define contact (unit 901 'reaper 89.0 40.0))
+(define halls (list (unit 500 'nexus 40.0 40.0) (unit 501 'nexus 120.0 40.0)))
+
+(for ([camera '(40.0 80.0)])
+  (test-case (format "Intercept mining transfers between two safe bases from camera ~a" camera)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Terran 'base-x 40.0 'base-y 40.0
+            'natural-x 120.0 'natural-y 40.0 'enemy-x 150.0 'enemy-y 150.0
+            'minerals 0 'gas 0 'supply-used 12 'supply-cap 32
+            'mineral-patches cross-patches
+            'ally-buildings (cons (unit 502 'assimilator 120.0 46.0) halls)))
+    (define ws
+      (for/list ([id (in-range 100 106)])
+        (define w (transfer id (+ 39.0 (* 0.3 (- id 100)))))
+        (case id
+          [(100) (hash-set w 'order-target-id 502)]
+          [(101) (move (hash-remove w 'order-target-id) 120.0 40.0)]
+          [else w])))
+    (define (step f foes miners)
+      (define r (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units foes 'ally-units miners)
+                                        #:skip-sexp-roundtrip? #t))
+      (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+    (define (confirmed) (hash-ref (rt-l2-scratch rt) 'v2-effect-circle-dodge-ht))
+    (step 12000 null ws)
+    (reset-human-attention-controller! (rt-attention-controller rt)
+                                       #:initial-cam-x camera #:initial-cam-y 40.0)
+    (define seen (mutable-seteqv))
+    (for ([f (in-range 12004 12052 4)] #:break (= (set-count seen) (length ws)))
+      (for* ([cmd (step f (list contact) ws)]
+             [id (fairplay-unit-cmd-unit-tags cmd)] #:when (<= 100 id 105))
+        (check-equal? (fairplay-unit-cmd-ability-id cmd) 16)
+        (check-true (< (fairplay-unit-cmd-target-x cmd) 80.0))
+        (check-equal? (vector-ref (hash-ref (confirmed) id) 1) f)
+        (set-add! seen id))
+      (check-equal? (hash-count (confirmed)) (set-count seen)))
+    (check-equal? (set-count seen) (length ws))
+    (step 12056 null (map (lambda (w) (move w 74.0 40.0)) ws))
+    (check-true (hash-empty? (confirmed)))))

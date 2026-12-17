@@ -37,6 +37,11 @@
   (define by-tag
     (delay (for/hasheqv ([p (in-list patches)] #:when (hash? p))
              (values (hash-ref p 'id #f) p))))
+  (define (gas-target tag)
+    (define b (fp-ally-unit-by-tag fp tag))
+    (and b (memq b (frame-perception-ally-gas-bldgs fp))
+         (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+         b))
   (define (near-hall? x y)
     (for/or ([h (in-list halls)])
       (<= (distance x y (hash-ref h 'x) (hash-ref h 'y)) SC2-BASE-RESOURCE-RADIUS)))
@@ -48,14 +53,19 @@
          (or (and (real? tx) (real? ty))
              (eq? (sc2-canonical-order-ability ab) 'harvest-gather))
          (not (near-hall? x y))
-         (let* ([patch (and (not tx) (hash-ref (force by-tag) (hash-ref w 'order-target-id 0) #f))]
-                [px (or tx (and patch (hash-ref patch 'x #f)))]
-                [py (or ty (and patch (hash-ref patch 'y #f)))])
+         (let* ([tag (and (not tx) (hash-ref w 'order-target-id #f))]
+                [gas (and tag (gas-target tag))]
+                [resource (or gas (and tag (hash-ref (force by-tag) tag #f)))]
+                [px (or tx (and resource (hash-ref resource 'x #f)))]
+                [py (or ty (and resource (hash-ref resource 'y #f)))])
            (and (real? px) (real? py) (near-hall? px py)
                 ;; Identify the guard on the actual path. A nearer
                 ;; enemy behind the worker can be off that path.
                 (let/ec found
-                  (exposed? x y px py #:threat? (lambda (e) (and (nearby? e) (found e))))
+                  ;; Match the approach to the blocked geyser footprint
+                  ;; used when saturation issued the original order.
+                  (exposed? x y px py #:gas-end (and gas 'destination)
+                            #:threat? (lambda (e) (and (nearby? e) (found e))))
                   #f)))))
   (define groups (make-hash))
   (define escapes (make-hasheqv))
