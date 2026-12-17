@@ -19,7 +19,10 @@ show_release_step() {
 }
 finish_release() {
     code=$?
-    if [[ -n "${zo:-}" ]]; then rm -rf -- "$zo"; fi
+    if [[ -n "${zo:-}" ]]; then
+        rm -rf -- "$zo"
+        rm -f -- "$workspace/ladder/.cache/mothman_standalone_elf"
+    fi
     if ((code != 0)); then
         python3 -B "$loop/arena_release.py" status "$state" "Held during $step. See the mothman-release service log."
     fi
@@ -60,15 +63,24 @@ else
     if ! cmp -s "$state/main" "$state/base"; then
         jj new main
     fi
-    if [[ "$mode" == build ]] && python3 -B "$loop/arena_release.py" seen "$state"; then
-        show_release_step "No gameplay changes since the last verified upload"
-        exit 0
+    python3 -B "$loop/rollout.py" prepare "$state" "$head" >"$state/selection"
+    read -r selection <"$state/selection"
+    if [[ "$selection" == hold ]]; then exit 0; fi
+    files=(ladder/Mothman-{Z,T,P,X}.zip)
+    build=$head
+    if [[ "$selection" == repair ]]; then
+        build=a548758c6715f8db62264c16b53a106171b117f6
+    else
+        [[ "$selection" =~ ^[a-f0-9]{40}$ ]]
+        build=$selection
+        files+=(ladder/challenger.json)
     fi
+    if [[ "$build" != "$head" ]]; then jj new "$build"; fi
     show_release_step "Reviewing gameplay changes and running bot tests"
-    jj diff --git --from main@origin --to main lib builds bots sim >"$state/game.diff"
+    jj diff --git --from main@origin --to "$build" lib builds bots sim >"$state/game.diff"
     python3 tools/audit-generality-layering.py --diff-file "$state/game.diff" --require-all-owm-dims --strict-pro-constants --require-perception
     zo=$(mktemp -d /tmp/lane_release_XXXXXXXX_zo)
-    export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${head:0:12}"
+    export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${build:0:12}"
     # Compile the same dynamic sub-suites the full runner will load.
     checks=(tests/{patch-valuation,chrono-priorities,first-wall-pylon,air-raid-shelter,spine-recovery,worker-defense-rotation,l87-owm-full-belief-telemetry,owm-upgrade-evidence,evac-arrival,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,wall-builder,proxy-production}-test.rkt)
     raco make -j 3 ladder/build-aiarena-zip.rkt tests/run-all-tests.rkt
@@ -85,25 +97,38 @@ else
     racket ladder/build-aiarena-zip.rkt --all-races
     show_release_step "Checking all four races and their cheese packages"
     python3 -B "$loop/arena_release.py" smoke "$state" "$MOTHMAN_BUILD_VERSION"
+    if [[ "$selection" != repair ]]; then
+        python3 -B "$loop/rollout.py" certify "$state" "$head"
+    fi
     jj status
     jj diff --summary >"$state/changes"
-    python3 -B - "$state/changes" <<'PY'
+    python3 -B - "$state/changes" "$selection" <<'PY'
 from pathlib import Path
 import sys
-if set(Path(sys.argv[1]).read_text().splitlines()) != {"M ladder/Mothman-" + k + ".zip" for k in "ZPTX"}:
+files = set(Path(sys.argv[1]).read_text().splitlines())
+if sys.argv[2] != "repair":
+    if not ({"A ladder/challenger.json", "M ladder/challenger.json"} & files):
+        sys.exit("Missing release evidence")
+    files = {name for name in files if not name.endswith(" ladder/challenger.json")}
+if files != {"M ladder/Mothman-" + k + ".zip" for k in "ZPTX"}:
     sys.exit("Unexpected package changes")
 PY
     jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/current"
     cmp "$state/main" "$state/current"
-    jj commit -m "Release verified Mothman packages from $MOTHMAN_BUILD_VERSION" ladder/Mothman-{Z,T,P,X}.zip
+    if [[ "$build" != "$head" ]]; then
+        jj rebase -r @ -d "$head"
+        jj log -r '@ & conflicts()' --no-graph -T commit_id >"$state/conflicts"
+        [[ ! -s "$state/conflicts" ]]
+    fi
+    jj commit -m "Release verified Mothman packages from $MOTHMAN_BUILD_VERSION" "${files[@]}"
     jj bookmark set main -r @-
     jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/main"
     read -r head <"$state/main"
-    python3 -B "$loop/arena_release.py" pending "$state" "$head" "$MOTHMAN_BUILD_VERSION"
+    python3 -B "$loop/arena_release.py" pending "$state" "$head" "$MOTHMAN_BUILD_VERSION" "$selection"
 fi
 show_release_step "Pushing verified packages and checking GitHub Actions"
 jj git push --bookmark main
 show_release_step "Verifying all twelve uploads and refreshing official ratings"
 python3 -B "$loop/arena_release.py" verify "$state" "$head"
-show_release_step "Verified all 12 active AI Arena bots at ${head:0:12}"
+show_release_step "Checked all 12 active AI Arena bots after ${head:0:12}"
 

@@ -100,6 +100,7 @@ def evaluate(
     min_per_race=4,
     max_race_loss=0.05,
     alpha=0.05,
+    limit=None,
 ) -> dict:
     """Score changes are in points per game. The sign test is a fixed-look
     diagnostic, not a sequential confidence guarantee under repeated polling.
@@ -124,6 +125,8 @@ def evaluate(
         lines = []
         reasons.append("No readable ladder event log")
     for line in lines:
+        if limit is not None and len(seen) >= limit:
+            break
         try:
             event = json.loads(line)
             if (
@@ -153,6 +156,8 @@ def evaluate(
             excluded["unreadable_or_mismatched"] += 1
             continue
         for key, race, delta, digests in games:
+            if limit is not None and len(seen) >= limit:
+                break
             if key in seen or len(digests) != 2 or replays & digests:
                 excluded["duplicates"] += 1
                 continue

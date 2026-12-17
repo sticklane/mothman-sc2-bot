@@ -76,7 +76,7 @@ def select(root, prior, changed):
         == local["baseline"]
         and local["eligible"] is True
         and not local["reasons"]
-        and local["pairs"] >= 24
+        and local["pairs"] >= 48
         and local["gained"] > local["lost"]
         and local["p_value"] <= 0.05
         and live["eligible"] is True

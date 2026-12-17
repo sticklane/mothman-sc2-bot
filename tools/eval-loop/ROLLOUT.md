@@ -1,0 +1,19 @@
+# Testing changes while the ladder stays stable
+
+Keep pushing verified source to main. Leave the four ZIPs alone until the release worker has evidence for a challenger. A ZIP push without matching evidence fails upload selection. Manual dispatch is a separate recovery tool and skips automatic selection.
+
+The original Protoss, Terran, Zerg and Random entries are the reference. Their four v2 counterparts test a challenger. The four cheese entries keep their builds through a normal rollout. A general ladder result cannot establish a cheese improvement.
+
+## How to read a trial
+
+The release worker pins the reference and candidate in runtime/release/trial.json. Source work continues independently. A normal external batch finishes first. The same SC2 worker slot runs another matched comparison with the two frozen snapshots and that batch's fixtures. This consumes more SC2 time per rotation without increasing peak parallelism. Look in runtime/release/trials for jobs, summaries, replays and the event log. Trial results stay separate from ordinary reports.
+
+At the first 48 valid external pairs, compare both versions once. Count an improved result as a gain, a worse one as a loss. Require positive average score change and a one-sided exact sign test at 0.05. Each actual race needs four pairs, with no drop exceeding five percentage points. Random counts under the race played. Common opponents and maps can make outcomes dependent. This is a screening rule and cannot establish an Elo gain.
+
+The release timer checks runtime/release/decision.json and refreshes it when evaluating a challenger. All 12 entries need at least ten verified external games started after their respective uploads. The latest listing must be complete and at most 30 minutes old. A timestamp establishes activity only. An upload change, insufficient evidence or a broken read holds promotion.
+
+## What moves
+
+The release worker tests the frozen revision and attaches hashes and evidence in ladder/challenger.json. Only v2 changes on this push. Verification reads back all 12 checksums and active flags. After another exposure check, a negative external Elo change on any v2 entry keeps v1 unchanged. Otherwise the worker dispatches v1 with the same verified archives and checks all 12 again. A negative check ends that trial. Interrupted v1 dispatches require reconciliation against the recorded job to avoid a second upload.
+
+The one-time recovery replaces the exact four broken gas archives with the tested gas fix. All subsequent package sets follow the challenger path. Check runtime/release/reference.json, pending.json and verified.json before investigating an interrupted release.

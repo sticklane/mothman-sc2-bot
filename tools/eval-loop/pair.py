@@ -562,10 +562,13 @@ def review_legacy_plan(lane, base, candidate, plan, out, *, batch=None):
     return derived
 
 
-def arena_pair(lane, snaps, out, n, plan, dry=False):
+def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
-    plan = review_legacy_plan(lane, base, cand, plan, out, batch=n)
+    if trial_fixtures is None:
+        plan = review_legacy_plan(lane, base, cand, plan, out, batch=n)
+    else:
+        require(lane == "external" and not dry, "invalid trial lane")
     if not dry:
         from compile_snapshot import compile_snapshot
 
@@ -606,9 +609,11 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         if dry:
             args += ["--plan-only"]
     else:
-        fixtures = ladder_manifest(lane, plan, n, cand)
-        # Pin both limits before either arm starts, including for old runners.
-        fixtures["game_minutes"] = 45 if lane == "confirm" else 30
+        fixtures = trial_fixtures
+        if fixtures is None:
+            fixtures = ladder_manifest(lane, plan, n, cand)
+            # Pin both limits before either arm starts, including for old runners.
+            fixtures["game_minutes"] = 45 if lane == "confirm" else 30
         save(out / "fixtures.json", fixtures)
         args = [out / "fixtures.json", "--baseline", base]
         if dry:
@@ -658,6 +663,8 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
     manifest = read(out / "fixtures.json")
     comparison = compare(left, right, manifest)
     save(out / "comparison.json", comparison)
+    if trial_fixtures is not None:
+        return  # Trial results stay out of routine reports and recheck rotation.
     if "pressure_evidence" in manifest:
         from defense_retests import pressure_result
 
@@ -690,6 +697,18 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         save(out / "report_error.json", {"error": str(exc)})
 
 
+def arena_job(lane, snaps, out, n, plan, dry=False):
+    arena_pair(lane, snaps, out, n, plan, dry)
+    if lane == "external" and not dry and out.parent == HOME / "runtime/runs":
+        # Keep the existing SC2 worker slot. No second scheduler or nested lock.
+        try:
+            from trial_games import after_external
+
+            after_external(out, ROOT, arena_pair)
+        except Exception as exc:  # noqa: BLE001 - the ordinary pair already succeeded
+            print("Release trial skipped or failed", exc, flush=True)
+
+
 if __name__ == "__main__":
     lane, base, candidate, out, n, plan = sys.argv[1:7]
     snaps = [("baseline", Path(base)), ("candidate", Path(candidate))]
@@ -707,4 +726,4 @@ if __name__ == "__main__":
                 print("Replay catch-up failed", error, flush=True)
                 save(Path(out) / "replay_error.json", {"error": str(error)})
     else:
-        arena_pair(lane, snaps, Path(out), int(n), Path(plan), "--dry-run" in sys.argv)
+        arena_job(lane, snaps, Path(out), int(n), Path(plan), "--dry-run" in sys.argv)

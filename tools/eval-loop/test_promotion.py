@@ -107,6 +107,10 @@ class PromotionTest(unittest.TestCase):
     def score(self, **kwargs):
         return evaluate(self.root, self.c, self.b, **kwargs)
 
+    def test_fixed_sample_stops_at_limit(self):
+        self.run_batch(n=30)
+        self.assertEqual(evaluate(self.root, self.c, self.b, limit=24)["pairs"], 24)
+
     def test_must_be_completed_and_exact(self):
         self.run_batch("bad", "external", status=1)
         self.run_batch("sim", "macro")

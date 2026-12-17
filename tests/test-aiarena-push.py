@@ -123,7 +123,7 @@ class PushTests(unittest.TestCase):
                 "local": {
                     "eligible": True,
                     "reasons": [],
-                    "pairs": 24,
+                    "pairs": 48,
                     "gained": 7,
                     "lost": 0,
                     "p_value": 0.01,

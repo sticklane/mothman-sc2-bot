@@ -209,6 +209,8 @@ def release_mode(state, head):
         r"[a-f0-9]{40}", head
     ):
         raise ValueError("Invalid release revision")
+    if receipt.get("scope") == "v1" and (not receipt.get("push_run") or old != head):
+        raise RuntimeError("Reconcile the interrupted v1 dispatch before another release")
     if old == head:
         return "resume"
     ancestor = subprocess.check_output(
@@ -242,7 +244,7 @@ def verify(state, head):
                 DEPLOY,
                 head,
                 "workflow_dispatch",
-                bots="all",
+                bots="v2" if receipt.get("scope") == "v2" else "all",
                 request_matches="0",
                 activate_competition="true",
             )
@@ -255,7 +257,14 @@ def verify(state, head):
                 save(pending, receipt)
                 raise
         save(pending, receipt)
-    expected = uploaded(receipt["push_run"], NAMES, NAMES - BASE)
+    if receipt.get("scope") == "v1":
+        expected = {**receipt["prior_md5"], **uploaded(receipt["push_run"], BASE)}
+    elif receipt.get("scope") == "v2":
+        # All eight stable checksums must survive a challenger upload.
+        v2 = {name + "2" for name in BASE}
+        expected = {**receipt["prior_md5"], **uploaded(receipt["push_run"], v2)}
+    else:
+        expected = uploaded(receipt["push_run"], NAMES, NAMES - BASE)
     # Releases started before the combined workflow uploaded only v2 and cheese.
     if set(expected) == NAMES - BASE:
         if "original_run" not in receipt:
@@ -277,6 +286,22 @@ def verify(state, head):
     check_head(head)
     save(state.parent / "ratings" / (run + ".json"), ratings)
     receipt.update(at=ratings["at"], ratings_run=run, verified=len(ratings["bots"]))
+    if receipt.get("scope") in ("repair", "v1", "v2"):
+        if receipt["scope"] in ("repair", "v1"):
+            reference = {"snapshot": receipt["snapshot"], "source": receipt["source"]}
+            if (state / "trial.json").exists():
+                trial = json.loads((state / "trial.json").read_text())
+                trial.update(active=False, qualified=False)
+                save(state / "trial.json", trial)
+        else:
+            reference = json.loads((state / "reference.json").read_text())
+            reference["review"] = True
+            reference["challenger_source"] = receipt["source"]
+            trial = json.loads((state / "trial.json").read_text())
+            trial.update(active=False, qualified=False)
+            save(state / "trial.json", trial)
+        reference.update(md5=expected, uploads={b["name"]: b["updated"] for b in ratings["bots"]})
+        save(state / "reference.json", reference)
     save(state / "verified.json", receipt)
     pending.unlink()
     print("Verified all 12 AI Arena uploads", head, run)
@@ -302,9 +327,16 @@ if __name__ == "__main__":
             else 1
         )
     elif action == "pending":
-        save(
-            state / "pending.json",
-            {"head": args[0], "version": args[1], "source": gameplay(Path.cwd())},
-        )
+        receipt = {"head": args[0], "version": args[1]}
+        if args[2] == "repair":
+            trial = json.loads((state / "trial.json").read_text())
+            if trial["head"][:12] != args[1]:
+                raise ValueError("Unrecognized gas recovery build")
+            receipt.update(scope="repair", source=trial["source"], snapshot=trial["candidate"])
+        else:
+            trial = json.loads((state / "trial.json").read_text())
+            reference = json.loads((state / "reference.json").read_text())
+            receipt.update(scope="v2", source=trial["source"], prior_md5=reference["md5"])
+        save(state / "pending.json", receipt)
     else:
         sys.exit("unknown action")
