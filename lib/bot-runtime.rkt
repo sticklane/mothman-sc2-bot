@@ -6857,7 +6857,10 @@
     ;; ONLY when not already covered by an `'in-transit? #t` building on `ally-bldgs`!
     (define walking-escrow-min 0) ; physics: 0M initial walking-builder escrow
     (define walking-escrow-gas 0) ; physics: 0G initial walking-builder escrow
-    (define walking-bldg-cnt-ht (make-hasheq))
+    (define walking-sites (hasheq))
+    (define (record-walk! sym x y)
+      (set! walking-sites (hash-update walking-sites sym (lambda (pts) (cons (cons x y) pts)) '())))
+    (define (walk-count sym) (length (hash-ref walking-sites sym '())))
     (for ([(_ck crec) (in-hash ctable)] #:when (vector? crec))
       (define c-state (vector-ref crec 0)) ; governor-param: lifecycle state slot
       (when (memq c-state '(walking-to-reveal issued-build))
@@ -6888,7 +6891,7 @@
         (unless covered-in-transit?
           (set! walking-escrow-min (+ walking-escrow-min c-mcost))
           (set! walking-escrow-gas (+ walking-escrow-gas c-gcost))
-          (inc-ht! walking-bldg-cnt-ht c-sym 1)))) ; physics: +1 unmatched walking build
+          (record-walk! c-sym c-tx c-ty))))
 
     ;; Reconcile pre-wire off-screen `'base-expand` escrow (`<= 96f` TTL while camera / minimap
     ;; confirms `MOVE 16` or `BUILD_*`) so unit training never spends expansion minerals mid-glance!
@@ -6934,7 +6937,7 @@
                   (set-add! claimed-builders p-wid)
                   (set! walking-escrow-min (+ walking-escrow-min p-mcost))
                   (set! walking-escrow-gas (+ walking-escrow-gas p-gcost))
-                  (inc-ht! walking-bldg-cnt-ht p-sym 1) ; physics: +1 pre-wire pending expansion
+                  (record-walk! p-sym p-tx p-ty)
                   (record-min-eta! in-progress-etas-ht p-sym (+ (tech-build-sec p-sym 30.0) 6.0)) ; physics: build_sec + 6.0s approach
                   pe])))))
 
@@ -6987,7 +6990,7 @@
                   (set-add! claimed-builders p-wid)
                   (set! walking-escrow-min (+ walking-escrow-min p-mcost))
                   (set! walking-escrow-gas (+ walking-escrow-gas p-gcost))
-                  (inc-ht! walking-bldg-cnt-ht p-sym 1) ; physics: +1 pre-wire pending build
+                  (record-walk! p-sym p-tx p-ty)
                   (record-min-eta! in-progress-etas-ht p-sym (+ (tech-build-sec p-sym 25.0) 3.0)) ; physics: build_sec + 3.0s glance
                   pb-esc])))))
 
@@ -6995,7 +6998,7 @@
     (for ([bsym (in-list KNOWN-BUILDING-ORDER-SYMS)])
       (define pend
         (max (order-ledger-pending-count-for-type oledger bsym frame)
-             (hash-ref walking-bldg-cnt-ht bsym 0))) ; physics: 0 default count
+             (walk-count bsym)))
       (when (> pend 0) ; physics: >=1 pending build
         (define cur-in-prog
           (max 0 (- (hash-ref tot-bldg-ht bsym 0) (hash-ref rdy-bldg-ht bsym 0)))) ; physics: >=0 in-progress count
@@ -7238,7 +7241,7 @@
                  in-prog-supply-providers))]))
     (define pending-supply
       (max (+ base-pending-supply-pts
-              (* 8 (hash-ref walking-bldg-cnt-ht supply-sym 0))) ; physics: 8 supply points per walking supply builder
+              (* 8 (walk-count supply-sym))) ; physics: 8 supply points per walking supply builder
            (* 8 (order-ledger-pending-count-for-type oledger supply-sym frame)) ; physics: 8 supply points per ledger supply order
            (* 8 in-prog-supply-providers))) ; physics: 8 supply points per in-progress provider
 
@@ -7467,6 +7470,7 @@
                'map-mp-count (if mps-covers-bases? (length step-mps) 0) ; physics: total map mineral patch count
                'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
                'proxy-spine-xy spine-site
+               'walking-sites walking-sites
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
                'cheese-signature-spawned? (and (rt-cheese-mode? rt)

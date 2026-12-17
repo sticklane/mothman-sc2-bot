@@ -5179,7 +5179,8 @@
 
 ;; A raid at a mineral line is time critical. Fund the first static detector
 ;; at the threatened base before discretionary opening and gas commitments.
-;; The normal per-base planner handles scouting evidence and follow-up sites.
+;; A detector at a different base cannot reveal this mineral line.
+;; The normal per-base planner still handles scouting evidence.
 (define (schedule-first-raid-detector! ledger input)
   (define fp (macro-step-input-perception input))
   (define race (macro-step-input-race input))
@@ -5188,7 +5189,6 @@
              (fp-enemy-near-th-14? fp)
              (pair? (frame-perception-ally-workers fp))
              (positive? (count-equivalent-units (macro-step-input-unit-counts input) (race-worker-sym race)))
-             (zero? (count-equivalent-structures (macro-step-input-total-bldg-counts input) tower))
              (tech-prereqs-ready? tower (macro-step-input-ready-bldg-counts input)
                                   (macro-step-input-unit-counts input)
                                   (macro-step-input-researched-upgrades input)))
@@ -5197,6 +5197,20 @@
            (not (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 2)) ; sc2-constant: exclude fog snapshots
            (memq (fp-entry-sym e) '(banshee dark-templar widow-mine-burrowed lurker-burrowed))))
     (define allies (frame-perception-ally-all-grid fp))
+    (define anchors (macro-step-input-anchors-xy input))
+    (define walking
+      (if (hash? anchors) (hash-ref (hash-ref anchors 'walking-sites (hasheq)) tower '()) '()))
+    ;; A command can precede its foundation. Keep the existing hold when
+    ;; the order ledger has a pending detector with no known destination.
+    (define unlocated?
+      (> (count-equivalent-structures (macro-step-input-total-bldg-counts input) tower)
+         (+ (fp-ally-total-count fp tower) (length walking))))
+    (define (already-planned? x y)
+      (define radius 16.0) ; physics: same local radius as per-base static defense
+      (or unlocated?
+          (fp-grid-ormap-within allies x y radius (lambda (e _d2) (eq? (fp-entry-sym e) tower)))
+          (for/or ([pt (in-list walking)])
+            (<= (+ (sqr (- x (car pt))) (sqr (- y (cdr pt)))) (sqr radius)))))
     (define site
       (for/or ([th (in-list (frame-perception-ally-ths fp))]
                #:when (and (hash? th)
@@ -5207,6 +5221,7 @@
         (define y (hash-ref th 'y #f))
         (and (real? x) (real? y)
              (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) x y 14.0 raider?) ; physics: inner TH perimeter
+             (not (already-planned? x y))
              (or (not (eq? race 'Protoss))
                  (fp-grid-ormap-within
                   allies x y 10.0 ; physics: same local power check as per-base static defense

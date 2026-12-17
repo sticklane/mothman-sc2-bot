@@ -1,6 +1,10 @@
 #lang racket/base
 
-(require racket/list racket/match racket/math "../lib/bot-runtime.rkt")
+(require rackunit racket/list racket/match racket/math "../lib/bot-runtime.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/macro/resource-ledger.rkt"
+         (only-in "../lib/macro/worker-and-expand-governor.rkt" schedule-first-raid-detector!))
 
 ;; Two staffed bases on a flat map. Give the bot exactly enough for one
 ;; detector and check the actual build action after normal camera arbitration.
@@ -34,10 +38,15 @@
        [(Protoss) (cons (unit 204 'pylon 31.0 25.0)
                         (if (eq? where 'unpowered) '() (list (unit 205 'pylon 57.0 25.0))))]
        [else '()])
-     (if (eq? where 'underway) (list (unit 208 detector 54.0 39.0 0.4)) '())
+     (case where
+       [(underway) (list (unit 208 detector 54.0 39.0 0.4))]
+       [(covered) (list (unit 208 detector 54.0 39.0))]
+       [(main-covered) (list (unit 208 detector 30.0 39.0))]
+       [(natural-building) (list (unit 208 detector 54.0 39.0 0.4))]
+       [else '()])
      (if (eq? where 'no-tech) '() (list (unit 207 tech 36.0 38.0)))))
   (define raider
-    (hash-set* (unit 901 threat (case where [(remote) 120.0] [(main) 34.0] [else 54.0]) 32.5)
+    (hash-set* (unit 901 threat (case where [(remote) 120.0] [(main natural-building) 34.0] [else 54.0]) 32.5)
                'flying? (eq? threat 'banshee) 'hallucination? (eq? where 'illusion)
                'display-type (if (eq? where 'snapshot) 2 1)
                'cloak (if (eq? threat 'marine) 3 2)))
@@ -54,7 +63,7 @@
   (define first (step-live-bot-runtime! rt (hash-set obs 'frame 5800)))
   (define summary (hash-ref (hash-ref first 'telemetry) 'priority-summary))
   (define planned (hash-ref summary 'scheduled-ids))
-  (define urgent? (and (memq where '(main natural)) (not (eq? threat 'marine))))
+  (define urgent? (and (memq where '(main natural main-covered natural-building)) (not (eq? threat 'marine))))
   (unless (if urgent? (equal? planned (list detector)) (not (memq detector planned)))
     (error 'raid-detector "~a ~a ~a unexpected first budget ~a" race where threat planned))
   (when (and (eq? where 'short) (not (eq? (hash-ref summary 'saving-for) detector)))
@@ -68,17 +77,40 @@
 (for ([spec '((Terran scv orbital-command engineering-bay missile-turret 100)
               (Protoss probe nexus forge photon-cannon 150)
               (Zerg drone hatchery spawning-pool spore-crawler 75))])
-  (for* ([where '(main natural)] [threat '(banshee dark-templar)])
+  (for* ([where '(main natural main-covered natural-building)] [threat '(banshee dark-templar)])
     (define action (run spec where threat))
-    (define main? (eq? where 'main))
+    (define main? (memq where '(main natural-building)))
     (define (near? x y radius)
       (and action (<= (+ (sqr (- x (caddr action))) (sqr (- y (cadddr action)))) (sqr radius))))
     (unless (and (near? (if main? 27.9 61.1) 27.9 11.0)
                  (or (not (eq? (car spec) 'Protoss)) (near? (if main? 31.0 57.0) 25.0 6.5)))
       (error 'raid-detector "~a ~a ~a failed coverage or power check, got ~a" (car spec) where threat action)))
-  (for ([where '(remote no-tech underway short illusion snapshot)])
+  (for ([where '(remote no-tech underway covered short illusion snapshot)])
     (when (run spec where) (error 'raid-detector "unexpected ~a build for ~a" (car spec) where)))
   (when (or (run spec 'natural 'marine)
             (and (eq? (car spec) 'Protoss) (run spec 'unpowered)))
     (error 'raid-detector "unexpected ~a response without a threat or power" (car spec))))
+(test-case "Walking detector builders protect their own base in the ledger"
+  (define workers (for/list ([i (in-range 24)]) (unit (+ 1 i) 'drone (if (< i 12) 32.0 60.0) 33.0)))
+  (define homes (list (unit 50 'hatchery 32.5 32.5) (unit 51 'hatchery 60.5 32.5)))
+  (define ready (hasheq 'hatchery 2 'spawning-pool 1))
+  (define (response sites raid-xs)
+    (define enemies (for/list ([x raid-xs] [i (in-naturals 90)]) (unit i 'banshee x 34.0)))
+    (define fp (build-frame-perception 6400 workers homes enemies '() #:race 'Zerg))
+    (define input
+      (macro-step-input
+       6400 'Zerg 'Terran 340 125 34 62 0 0 24 0
+       ready (hash-set ready 'spore-crawler (max 1 (length sites))) (hasheq 'drone 24)
+       #f '() '() (hasheq 'worker 24) (hasheq) (hasheq) #f fp #f #f
+       (hasheq 'walking-sites (hasheq 'spore-crawler sites))))
+    (define ledger (make-resource-ledger input))
+    (schedule-first-raid-detector! ledger input)
+    (list (resource-ledger-avail-min ledger)
+          (map ledger-request-hint-xy (ledger-committed-requests ledger))))
+  (define at-natural '((56.0 . 40.0)))
+  (check-equal? (response at-natural '(34.0 61.0)) '(265 ((32.5 . 32.5))))
+  (check-equal? (response at-natural '(61.0)) '(340 ()))
+  (check-equal? (response '((56.0 . 40.0) (30.0 . 40.0)) '(34.0 61.0)) '(340 ()))
+  (check-equal? (response '() '(34.0)) '(340 ())))
+
 (displayln "Raid detector checks passed for Terran, Protoss and Zerg")
