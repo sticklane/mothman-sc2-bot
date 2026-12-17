@@ -1,5 +1,5 @@
 #lang racket/base
-(require racket/list racket/math
+(require racket/list racket/math racket/promise
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt"
          "../sc2-game-constants.rkt"
@@ -14,7 +14,8 @@
        (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
 
 (define (worker-escapes fp grids workers effects returning available? proposed
-                        #:coordinate [coordinate round])
+                        #:coordinate [coordinate round]
+                        #:patches [patches null] #:halls [halls null])
   (define home (and (hash? grids) (hash-ref grids 'our-ground-bfs #f)))
   (define exposed? (make-worker-route-check fp home #:circles effects))
   (define blocked? (make-worker-route-check fp home #:circles effects #:weapons? #f))
@@ -31,6 +32,31 @@
   (define (armed? e)
     (and (visible? e) (fp-entry-combat? e) (not (fp-entry-true-worker? e))
          (sc2-unit-can-attack-ground? (fp-entry-sym e))))
+  ;; A legal transfer can become unsafe long after the Gather was issued.
+  ;; Leave local mining, scouts and unrelated point moves to their owners.
+  (define by-tag
+    (delay (for/hasheqv ([p (in-list patches)] #:when (hash? p))
+             (values (hash-ref p 'id #f) p))))
+  (define (near-hall? x y)
+    (for/or ([h (in-list halls)])
+      (<= (distance x y (hash-ref h 'x) (hash-ref h 'y)) SC2-BASE-RESOURCE-RADIUS)))
+  (define (transfer-threat w ab x y tx ty)
+    (define (nearby? e)
+      (and (armed? e)
+           (<= (distance x y (fp-entry-x e) (fp-entry-y e)) 16.0))) ; physics: mineral defense breach perimeter
+    (and (pair? halls)
+         (or (and (real? tx) (real? ty))
+             (eq? (sc2-canonical-order-ability ab) 'harvest-gather))
+         (not (near-hall? x y))
+         (let* ([patch (and (not tx) (hash-ref (force by-tag) (hash-ref w 'order-target-id 0) #f))]
+                [px (or tx (and patch (hash-ref patch 'x #f)))]
+                [py (or ty (and patch (hash-ref patch 'y #f)))])
+           (and (real? px) (real? py) (near-hall? px py)
+                ;; Identify the guard on the actual path. A nearer
+                ;; enemy behind the worker can be off that path.
+                (let/ec found
+                  (exposed? x y px py #:threat? (lambda (e) (and (nearby? e) (found e))))
+                  #f)))))
   (define groups (make-hash))
   (define escapes (make-hasheqv))
   (for ([w (in-list workers)] #:when (available? w))
@@ -60,8 +86,9 @@
                                     x y (* 2.0 blast) #:pred fp-entry-true-worker?) 1)
            nearby))
     (define threat
-      (or caster (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
-                      (fp-grid-nearest grid x y 16.0 #:pred armed?)))) ; physics: mineral defense breach perimeter
+      (or caster (and (not hit) (not next) (transfer-threat w ab x y tx ty))
+          (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
+               (fp-grid-nearest grid x y 16.0 #:pred armed?)))) ; physics: mineral defense breach perimeter
     (when (or threat hit)
       (define hx (if hit (vector-ref hit 0) (fp-entry-x threat)))
       (define hy (if hit (vector-ref hit 1) (fp-entry-y threat)))

@@ -3052,13 +3052,14 @@
             (not (eqv? id active-scout-wid-now))
             (not (eqv? id pending-scout-wid))))
      (when (and allow-raid-evac?
-                (or (pair? effects) (not (hash-empty? ret-wht))
+                (or (pair? effects) (not (hash-empty? ret-wht)) (pair? enemy-units)
                     (positive? (fp-enemy-count step-fp 'high-templar))))
        (define proposed
          (for/hasheqv ([v (in-list out-raid-commits)])
            (values (vector-ref v 0) (cons (vector-ref v 2) (vector-ref v 3)))))
        (define escapes (worker-escapes step-fp map-grids workers effects ret-wht available? proposed
-                                       #:coordinate minimap-coordinate))
+                                       #:coordinate minimap-coordinate
+                                       #:patches step-mps #:halls ready-gnd-ths))
        (unless (hash-empty? escapes)
          ;; A competing proposal can claim a tag even when no click is
          ;; admitted. Remove both that proposal and its pending commit.

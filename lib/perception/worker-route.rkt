@@ -102,7 +102,7 @@
             (memq (fp-entry-sym e) SC2-TOWNHALL-STRUCTURE-SYMS)))))
   (define corners (and fp (make-ground-detour home hall?)))
   (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f]
-                       #:gas-end [gas-end #f])
+                       #:gas-end [gas-end #f] #:threat? [threat? #f])
     (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty #:gas-end gas-end))]
                [remaining mine-deploy-distance])
       (cond
@@ -112,13 +112,13 @@
          (define dx (- (car p) x))
          (define dy (- (cdr p) y))
          (or (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
-             (and weapons? (segment-exposed? fp x y (car p) (cdr p) remaining #t #f include-workers? (and escaping? (= x sx) (= y sy))))
+             (and weapons? (segment-exposed? fp x y (car p) (cdr p) remaining #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
              (loop (car p) (cdr p) (cdr pts)
                    (if (positive? remaining)
                        (max 0.0 (- remaining (sqrt (+ (* dx dx) (* dy dy)))))
                        0.0)))]
         [else (or (and (pair? circles) (worker-route-hazard circles x y tx ty))
-                  (and weapons? (segment-exposed? fp x y tx ty remaining #f #f include-workers? (and escaping? (= x sx) (= y sy)))))]))))
+                  (and weapons? (segment-exposed? fp x y tx ty remaining #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.
@@ -184,7 +184,6 @@
                ;; Unknown structures must not inherit default Marine stats.
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
                (or deploying? (sc2-unit-can-attack-ground? sym))
-               (or (not threat?) (threat? entry))
                (let* ([stats (sc2-unit-combat-stats sym)]
                       [contact (+ worker-radius (hash-ref stats 'radius))]
                       ;; A Baneling can detonate beside a mineral walk
@@ -206,4 +205,6 @@
                                          (<= (+ (* ex ex) (* ey ey)) (* reach reach))
                                          (<= (* dot dot) (* len2 contact contact))
                                          (> (+ (* (- ex dx) (- ex dx)) (* (- ey dy) (- ey dy)))
-                                            (* reach reach)))))))))))))
+                                            (* reach reach))))))))
+               ;; Report only enemies that can hit this segment.
+               (or (not threat?) (threat? entry)))))))
