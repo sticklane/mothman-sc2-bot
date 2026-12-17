@@ -60,7 +60,7 @@
 ;; are away from the starting base. Carry deployment time across turns.
 (define (make-worker-route-check fp home)
   (define corners (and fp (make-ground-detour home)))
-  (lambda (sx sy tx ty #:include-workers? [include-workers? #f])
+  (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f])
     (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty))]
                [remaining mine-deploy-distance])
       (cond
@@ -68,12 +68,12 @@
          (define p (car pts))
          (define dx (- (car p) x))
          (define dy (- (cdr p) y))
-         (or (segment-exposed? fp x y (car p) (cdr p) remaining #t #f include-workers?)
+         (or (segment-exposed? fp x y (car p) (cdr p) remaining #t #f include-workers? (and escaping? (= x sx) (= y sy)))
              (loop (car p) (cdr p) (cdr pts)
                    (if (positive? remaining)
                        (max 0.0 (- remaining (sqrt (+ (* dx dx) (* dy dy)))))
                        0.0)))]
-        [else (segment-exposed? fp x y tx ty remaining #f #f include-workers?)]))))
+        [else (segment-exposed? fp x y tx ty remaining #f #f include-workers? (and escaping? (= x sx) (= y sy)))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.
@@ -98,7 +98,7 @@
                                #:include-workers? [include-workers? #f])
   (segment-exposed? fp sx sy tx ty mine-deploy-distance #f threat? include-workers?))
 
-(define (segment-exposed? fp sx sy tx ty remaining corner? threat? include-workers?)
+(define (segment-exposed? fp sx sy tx ty remaining corner? threat? include-workers? [escaping? #f])
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
@@ -151,5 +151,14 @@
                  ;; exit. Allow the workers to run out from under it.
                  (and (<= separation2 (* reach reach))
                       (not (and (fp-entry-air? entry)
-                                (<= (+ (* ex ex) (* ey ey)) (* contact contact))
-                                (> len2 (* reach reach)))))))))))
+                                (> len2 (* reach reach))
+                                (or (<= (+ (* ex ex) (* ey ey)) (* contact contact))
+                                    ;; An escaping worker beside the flier may
+                                    ;; need to pass it by less than one body
+                                    ;; length. Only allow this on the first
+                                    ;; segment and when leaving its range.
+                                    (and escaping?
+                                         (<= (+ (* ex ex) (* ey ey)) (* reach reach))
+                                         (<= (* dot dot) (* len2 contact contact))
+                                         (> (+ (* (- ex dx) (- ex dx)) (* (- ey dy) (- ey dy)))
+                                            (* reach reach)))))))))))))

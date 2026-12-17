@@ -12,7 +12,7 @@
 ;; east. Vary the side of the attack without changing either base.
 (define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f]
                        #:defenders [defenders '()] #:expect-move? [expect-move? #t]
-                       #:pack [pack #f] #:observe [observe #f] #:split? [split? #f])
+                       #:pack [pack #f] #:observe [observe #f] #:split? [split? #f] #:wire [wire void])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
   (define bases
@@ -47,8 +47,9 @@
                       (fairplay-step-result-wire-unit-commands
                        (hash-ref (step-live-bot-runtime! rt (if observe (observe rt f scene) scene))
                                  'fairplay-step-result)))]
-                #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
-                            (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))
+                #:when (= (fairplay-unit-cmd-ability-id cmd) 16)
+                #:do [(wire cmd)]
+                #:when (and (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))
                             (ormap (lambda (tag) (<= 100 tag 111))
                                    (fairplay-unit-cmd-unit-tags cmd))))
       (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
@@ -305,17 +306,26 @@
        (check-equal? (gather-targets e) (make-list 16 502))))
    (test-case "Stim lets infantry cut off a crossing outside current attack range"
      (for ([sym '(marine marauder)] [buff '(stimpack stimpack-marauder)])
-       (define (escape buffs [support '()])
+       (define (escape buffs support [wire void])
          (escape-orders
-          #f #:pack
+          #f #:wire wire #:pack
           (append support
                   (for/list ([i (in-range 5)])
                     (hash 'id (+ 300 i) 'type sym 'x (+ 38.0 i) 'y 48.0 'buffs buffs
                           'hp 35 'max-hp 45)))))
        (define tank (hash 'id 310 'type 'siege-tank-sieged 'x 33.0 'y 52.0 'hp 175))
        (for ([support (in-list (list '() (list tank)))])
-         (for ([pt (in-list (escape '() support))])
-           (check-true (near? pt 90.0 40.0)))
+         ;; Without Stim, only the near flank is already in range.
+         ;; The far flank can still reach the base before interception.
+         (define seen (make-hash))
+         (define (record cmd)
+           (define pt (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))
+           (for ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 100 tag 111))
+             (hash-set! seen tag pt)
+             (when (<= tag 107) (check-true (near? pt 90.0 40.0)))
+             (when (= tag 111) (check-true (< (cdr pt) 40.0)))))
+         (escape '() support record)
+         (check-equal? (hash-count seen) 12)
          (for ([pt (in-list (escape (list buff) support))])
            (check-false (near? pt 90.0 40.0))
            (check-true (< (cdr pt) 40.0))))))
@@ -349,6 +359,55 @@
      (for ([pt (in-list (escape-orders 30.0))]) (check-true (near? pt 90.0 40.0))))
    (test-case "Take the longer clear route when a third base is available"
      (for ([pt (in-list (escape-orders 44.0 #:third? #t))]) (check-true (near? pt 35.0 104.0))))
+   (test-case "Passing beside a flier already overhead only applies when escaping"
+     (define (route type)
+       (define enemy (hash 'id 300 'type type 'x 36.0 'y 42.0 'hp 100))
+       (make-worker-route-check (build-frame-perception 11020 '() '() (list enemy) '() #:race 'Zerg) #f))
+     (define air (route 'oracle))
+     (check-true (air 35.5 40.0 65.0 40.0))
+     (check-false (air 35.5 40.0 65.0 40.0 #:escaping? #t))
+     (check-true (air 35.5 40.0 36.0 40.0 #:escaping? #t))
+     (check-true (air 31.0 40.0 65.0 40.0 #:escaping? #t))
+     (check-true ((route 'stalker) 35.5 40.0 65.0 40.0 #:escaping? #t)))
+   (test-case "A clear group center cannot send the exposed flank through a cannon"
+     (define pack
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 (* i 0.5))
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (define cannon (hash 'id 450 'type 'photon-cannon 'x 47.0 'y 31.2 'build-progress 1.0))
+     (define moves (make-hash))
+     (define (record cmd)
+       (for ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 100 tag 111))
+         (hash-set! moves tag (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))))
+     (escape-orders 30.0 #:third? #t #:split? #t #:pack pack #:building cannon #:wire record)
+     (for ([tag (in-range 100 112)])
+       (define pt (hash-ref moves tag))
+       (check-true (if (< tag 106) (near? pt 35.0 104.0) (near? pt 90.0 40.0))
+                   (format "worker ~a sent to ~a" tag pt)))
+     ;; Only one exposed worker is still following its confirmed exit.
+     ;; Keep that command while issuing new orders to both flanks.
+     (define held #f)
+     (define (observe rt frame obs)
+       (define orders (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht #hasheqv()))
+       (define prior (hash-ref orders 100 #f))
+       (when (and prior (>= (vector-ref prior 1) 0))
+         (unless held
+           (set! held (vector-ref prior 1))
+           (hash-clear! moves))
+         (check-equal? (vector-ref prior 1) held))
+       (if held
+           (hash-update obs 'ally-units
+                        (lambda (ws)
+                          (cons (hash-set* (car ws) 'order-ability-id 16
+                                           'order-target-x 35.0 'order-target-y 104.0)
+                                (cdr ws))))
+           obs))
+     (escape-orders 30.0 #:third? #t #:split? #t #:pack pack #:building cannon
+                    #:wire record #:observe observe)
+     (check-not-false held)
+     (check-false (hash-has-key? moves 100))
+     (check-true (near? (hash-ref moves 101) 35.0 104.0))
+     (check-true (near? (hash-ref moves 111) 90.0 40.0)))
    (test-case "A newly open shortcut must not turn back a group already escaping safely"
      (define (exercise interrupted-ids hazard expect-early?)
        (define sent #f)

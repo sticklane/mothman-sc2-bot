@@ -2217,16 +2217,28 @@
               (and (not (route-exposed? x y mx my))
                    (not (route-exposed? mx my x y))))))
 
+     (define (safe-exit? px py safe?)
+       (and (placement:placement-in-playable-bounds? px py)
+            (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+            (not (raid-point-has-enemy? px py 12.5)) ; physics: local shelter clearance
+            (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
+            (for/and ([p (in-list active-nuke-pts)])
+              (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
+            (safe? px py)))
+
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
                                   #:raiders [raiders '()] #:pursuers [pursuers raiders]
-                                  #:from-shelter? [resume? #f] #:sustained? [sustained? #f])
+                                  #:from-shelter? [resume? #f] #:sustained? [sustained? #f]
+                                  #:avoid [avoid #f])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
          (if (null? miners)
              (values mcx mcy)
              (worker-group-origin home-grid miners)))
-       (define (clear? x y) (not (route-exposed? sx sy x y)))
+       (define (clear? x y)
+         (and (not (and avoid (= x (car avoid)) (= y (cdr avoid))))
+              (not (route-exposed? sx sy x y))))
        (define pursuit?
          (and (pair? miners) (pair? (cdr miners))
               (make-intercept-check (canon-unit-sym (car miners)) pursuers sx sy group-retry-sec)))
@@ -2374,14 +2386,6 @@
                  [(> (dist2d thx thy base-x base-y) 16.0) (atan (- base-y rcy) (- base-x rcx))]
                  [(> (dist2d thx thy rcx rcy) 0.5) (atan (- thy rcy) (- thx rcx))]
                  [else (atan (- thy mcy) (- thx mcx))]))
-             (define (safe-exit? px py safe?)
-               (and (placement:placement-in-playable-bounds? px py)
-                    (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                    (not (raid-point-has-enemy? px py 12.5)) ; physics: local shelter clearance
-                    (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
-                    (for/and ([p (in-list active-nuke-pts)])
-                      (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
-                    (safe? px py)))
              (define (find-exit safe?)
                (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
                          [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
@@ -2406,6 +2410,8 @@
                  (find-exit escape-clear?)
                  (and group? (short-exit))
                  (and pursuit? (find-exit clear?))
+                 ;; A second choice must improve on the original escape.
+                 avoid
                  (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))]
                            [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
                    (define px (+ rcx (* r (cos (+ base-ang da)))))
@@ -2483,8 +2489,8 @@
                (values mcx mcy)))
          ;; A siege unit can trigger evacuation alone. Include the full
          ;; perimeter when checking who can cut off the escaping workers.
-         (define (escape-destination ws)
-           (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy ws
+         (define (escape-destination ws [avoid #f])
+           (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy ws #:avoid avoid
                                 #:raiders raiders-now #:pursuers (vector-ref bmeta 6)))
          (define dst-xy (and (not clearing?) (escape-destination local-ws)))
          (define dx-tgt (and dst-xy (car dst-xy)))
@@ -2542,11 +2548,15 @@
                 ;; when a tower is still closer than the receiving hall.
                 (define active (and retry? (active-destination w tid)))
                 (define crossing?
-                  (and active (hash-has-key? patches-by-hall active)
-                       (not (member dst-xy (force clear-halls)))
-                       (member active (force clear-halls))
-                       (not (route-exposed? wx wy (hash-ref w 'order-target-x)
-                                            (hash-ref w 'order-target-y)))))
+                  (and active
+                       (let ([x (hash-ref w 'order-target-x)] [y (hash-ref w 'order-target-y)])
+                         (define (clear? x y) (not (route-exposed? wx wy x y)))
+                         (if (hash-has-key? patches-by-hall active)
+                             (and (or (not (member dst-xy (force clear-halls)))
+                                      (not (clear? dx-tgt dy-tgt)))
+                                  (member active (force clear-halls))
+                                  (clear? x y))
+                             (and (not (clear? dx-tgt dy-tgt)) (safe-exit? x y clear?))))))
                 (define due-cmd?
                   (and retry? in-danger-zone? (not crossing?)
                        ;; A nearby idle worker has arrived. A miner with an
@@ -2602,6 +2612,22 @@
                         #:target-x (hash-ref mp 'x) #:target-y (hash-ref mp 'y))
                        out-intents)))
 
+         ;; A clear path from the center can cross fire from one flank.
+         ;; Search once more for that flank, then check each member again.
+         (define (escape-groups workers target)
+           (define (clear? w pt)
+             (not (route-exposed? (hash-ref w 'x) (hash-ref w 'y) (car pt) (cdr pt)
+                                  #:escaping? #t)))
+           (define-values (direct exposed) (partition (lambda (w) (clear? w target)) workers))
+           (define alternate (and (pair? exposed) (escape-destination exposed target)))
+           (cond
+             [(or (not alternate) (equal? alternate target)) (list (cons workers target))]
+             [else
+              (define-values (split trapped) (partition (lambda (w) (clear? w alternate)) exposed))
+              ;; With no clear exit, retain the original emergency move.
+              (define primary (append direct trapped))
+              (append (if (pair? primary) (list (cons primary target)) '())
+                      (if (pair? split) (list (cons split alternate)) '()))]))
          (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
              (partition (lambda (w)
@@ -2635,7 +2661,7 @@
                 (or (and (pair? (cdr on-vp-ws))
                          (base-under-mine-quarantine? tid)
                          (mine-escape-groups on-vp-ws wcx wcy thx thy))
-                    (list (cons on-vp-ws dst-xy))))
+                    (escape-groups on-vp-ws dst-xy)))
               (for ([group (in-list groups)] [index (in-naturals)])
                 (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) (car group)))
                 (define tx (cadr group))

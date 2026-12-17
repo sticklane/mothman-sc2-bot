@@ -71,6 +71,50 @@
   (check-equal? (plan-raid-evac-and-rotate (list ship tank) enemies) '())
   (check-false (evaluate-save-pickup ship (list ship (hash-set tank 'hp 12.0)) infantry)))
 
+(test-case "A ship below emergency dump health cannot claim new passengers"
+  (define marine (hash-set* (unit 3 'marine 66.0 56.0 55.0) 'max-hp 55.0 'terrain-z 1.0))
+  (define tr (make-transport-tracker))
+  (define (cliff u m)
+    (plan-cliff-ladder-shuttle (list u m) '() #:tracker tr #:current-frame 200
+                               #:dest-x 66.0 #:dest-y 51.0 #:dest-z 3.0))
+  (define (raid u m)
+    (plan-transport-fleet-micro (list u m) workers #:tracker tr #:current-frame 200
+                                #:home-x 10.0 #:home-y 10.0))
+  (for* ([hp '(4.0 17.0)] [m (list marine (hash-set marine 'y 53.0))])
+    (define fragile (hash-set ship 'hp hp))
+    (check-equal? (raid fragile m) '())
+    (check-equal? (cliff fragile m) '())
+    (check-equal? (transport-tracker-unload-cooldown tr 1 200) 0))
+  (check-equal? (raid ship marine) '())
+  (define damaged (hash-set ship 'hp 4.0))
+  (define carrying (hash-set* damaged 'cargo-space-taken 1 'passengers '(5)))
+  (define d (first (plan-transport-fleet-micro (list carrying marine) workers #:current-frame 200)))
+  (check-eq? (transport-directive-reason d) 'emergency-low-hp-dump)
+  (define helper (hash-set* ship 'tag 2 'id 2 'hp 150.0))
+  (check-eq? (transport-directive-reason (first (cliff helper marine))) 'cliff-ladder-load)
+  (define rescue (plan-transport-fleet-micro (list damaged helper (hash-set tank 'hp 10.0)) workers))
+  (check-equal? (map transport-directive-transport-tag rescue) '(2))
+  (check-equal? (map transport-directive-action rescue) '(load-unit)))
+
+(test-case "A sound ship can rescue the raider before a Baneling lands"
+  (define marine (hash-set (unit 3 'marine 66.0 56.0 55.0) 'max-hp 55.0))
+  (define helper (hash-set* ship 'tag 2 'id 2 'hp 150.0))
+  (define orders
+    (plan-transport-fleet-micro (list (hash-set ship 'hp 4.0) helper marine)
+                                (cons (unit 82 'baneling 66.0 54.0) workers)
+                                #:home-x 10.0 #:home-y 10.0))
+  (check-equal? (map transport-directive-transport-tag orders) '(2))
+  (check-equal? (map transport-directive-reason orders) '(raid-evac-pickup)))
+
+(test-case "Mini drops reserve cargo only for fit transports"
+  (define (mini hp)
+    (plan-multi-angle-mini-overlord-drops
+      (cons (hash-set (unit 1 'overlord-transport 66.0 57.0 hp) 'flying? #t)
+            (for/list ([i (in-range 4)]) (unit (+ 10 i) 'zergling 66.0 56.0)))
+      '() #:enemy-targets (list (cons 160.0 150.0))))
+  (check-equal? (mini 4.0) '())
+  (check-equal? (map transport-directive-action (mini 150.0)) '(load-unit)))
+
 (test-case "The next eligible transport can claim the same passenger"
   (define healthy (hash-set* ship 'tag 2 'id 2 'hp 150.0))
   (for ([x '(66.0 69.0)])
@@ -133,7 +177,8 @@
 (define battery (append line (for/list ([i (in-range 4)]) (unit (+ 80 i) 'stalker (+ 64.5 i) 46.0))))
 
 (test-case "A new firing line across the observed route requires a turn before damage"
-  (for ([u (list incoming prism)] [foes (list line battery)])
+  (define empty-prism (hash-set* prism 'cargo-space-taken 0 'passengers '()))
+  (for ([u (list incoming prism empty-prism)] [foes (list line battery battery)])
     (for ([visible? '(#t #f)])
       (define cmds (wire u visible? foes))
       (define ours (filter (lambda (c) (member 1 (fairplay-unit-cmd-unit-tags c))) cmds))
@@ -170,6 +215,8 @@
                #:when (= 3 (transport-directive-target-tag d)))
       (transport-directive-transport-tag d)))
   (check-equal? (rescue line) '(2))
+  ;; A ship that can survive a few shots must still refuse a lethal crossing.
+  (check-equal? (rescue battery) '())
   (check-equal? (rescue (list (unit 95 'zealot 66.0 51.0))) '(1)))
 
 (test-case "An empty Medivac can support ground troops but cannot lead the attack alone"

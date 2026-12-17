@@ -1402,6 +1402,12 @@
 (define (transport-loaded? u)
   (or (positive? (u-cargo-space-taken u)) (pair? (extract-passenger-tags u))))
 
+;; Do not approach or reserve a new passenger when the next observation
+;; would require an emergency dump. Existing cargo still needs drop orders.
+(: transport-fit-for-pickup? (-> Any Boolean))
+(define (transport-fit-for-pickup? u)
+  (>= (u-hp-ratio u) EMERGENCY-DUMP-HP-RATIO))
+
 (: flight-danger (-> Any (Listof tr-enemy-rec) (-> Float Float Float)))
 (define (flight-danger u threats)
   (define sym (exact-unit-type u))
@@ -1417,7 +1423,9 @@
                 ([e (in-list threats)] #:when (covers-air? e x y radius))
         (values (+ total (tr-enemy-rec-channel-damage e))
                 (or fixed? (tr-enemy-rec-static-aa? e)))))
-    (if (or fragile? isolated? (and loaded? (>= damage health))
+    ;; Entering lethal fire to collect the first passenger has the
+    ;; same cost as crossing it with cargo already aboard.
+    (if (or fragile? isolated? (>= damage health)
             (and fixed? empty-support?))
         damage 0.0)))
 
@@ -1814,7 +1822,7 @@
     [(or (not (u-alive? tr-u))
          (<= tr-tag 0)
          (not (eq? tr-sym 'warp-prism))
-         (< (u-hp-ratio tr-u) EMERGENCY-DUMP-HP-RATIO))
+         (not (transport-fit-for-pickup? tr-u)))
      #f]
     [else
      (define zones
@@ -1935,7 +1943,7 @@
         (define d (dist-2d (u-x tr-u) (u-y tr-u) vx vy))
         (define p-range (transport-pickup-range tr-sym))
         (cond
-          [(or (< (u-hp-ratio tr-u) EMERGENCY-DUMP-HP-RATIO)
+          [(or (not (transport-fit-for-pickup? tr-u))
                (and tr (> (transport-tracker-load-cooldown tr tr-tag current-frame) 0)))
            #f]
           [(<= d p-range)
@@ -3454,6 +3462,7 @@
                                    (if (eq? edge-lbl 'left-edge)
                                        'mini-dropperlord-inward-left-angle
                                        'mini-dropperlord-inward-right-angle))])]
+          [(not (transport-fit-for-pickup? dl)) #f]
           ;; Empty / < 4 cargo -> load compact 4-8 cargo slice (4 Lings / 2 Banes / 2 Roaches)
           [else
            (define-values (ptags _slots cx cy)
@@ -4055,7 +4064,8 @@
               ([a (in-list ally-units)]
                #:when (and (u-alive? a)
                            (> (u-tag a) 0)
-                           (transport-unit-sym? (exact-unit-type a))))
+                           (transport-unit-sym? (exact-unit-type a))
+                           (transport-fit-for-pickup? a)))
       a))
   (define latch-ht (and tr (get-cliff-shuttle-dest-ht tr)))
   (define has-active-latch?
@@ -4310,13 +4320,16 @@
       (and (>= (length local-enemies) 2)
            (> local-enemy-pwr 0.0)
            (< local-ally-pwr (* (drop-profile-evac-ratio prof) local-enemy-pwr))))
-    (define danger-evac?
+    (define raiders-in-danger?
       (or outnumbered?
           baneling-threat-near-raiders?
           (>= aa-cnt 3)
           (and (>= aa-cnt 2) (< (u-hp-ratio tr-u) 0.72))
-          (< (u-hp-ratio tr-u) 0.50)
           (and archon-evac-target #t)))
+    ;; Hull damage calls for withdrawing existing cargo. It says nothing
+    ;; about whether a ground unit needs to be picked up.
+    (define danger-evac?
+      (or raiders-in-danger? (and (> cargo-used 0) (< (u-hp-ratio tr-u) 0.50))))
     (define next-rotate-base : (Option (Pair Float Float))
       (and (drop-profile-rotate-base? prof)
            (>= (u-hp-ratio tr-u) 0.55)
@@ -4328,8 +4341,8 @@
       (cond
         [(or (not danger-evac?)
              (and (not (current-fleet-enemy-recs)) (transport-breakaway tr-u enemy-units))) #f]
-        ;; Priority 1: Scoop surviving raiders if cargo space remains!
-        [(and (or archon-evac-target (pair? local-raiders)) (> cargo-free 0))
+        [(and raiders-in-danger? (pair? local-raiders) (> cargo-free 0)
+              (transport-fit-for-pickup? tr-u))
          (define pick-cand : (Option Any)
            (or (and archon-evac-target (<= (unit-cargo-size 'archon) cargo-free) archon-evac-target)
                (let ([fits (filter (lambda ([a : Any]) (<= (unit-cargo-size (exact-unit-type a)) cargo-free))
@@ -4792,7 +4805,7 @@
                     (for/or : Boolean ([u (in-list near-raiders)])
                       (eq? (exact-unit-type u) 'archon))))
               (define emergency-dump-needed? : Boolean
-                (and (> a-cargo 0) (< (u-hp-ratio a) 0.25)))
+                (and (> a-cargo 0) (not (transport-fit-for-pickup? a))))
               (define recent-load? : Boolean
                 (let ([last-l (hash-ref (transport-tracker-transport-last-load tr) at-tag (lambda () #f))])
                   (and last-l (<= (- current-frame last-l) 240))))
