@@ -146,10 +146,28 @@ class LoopTests(unittest.TestCase):
             arm(our_telemetry={}),
         ]:
             self.assertEqual(compare(arm(), b)["valid"], 0)
-        # The declared opponent stays Random. Use only the observed starts
-        # stamped from each arm's own replay and reject stale evidence.
         from unittest.mock import patch
 
+        from ladder_worker import check_participation
+
+        for players, issue in [
+            ([("A", "Zerg"), ("B", "Protoss")], None),
+            ([("A", "Zerg"), ("B", "Terran")], "Replay race mismatch"),
+            ([("A", "Terran"), ("B", "Protoss")], "Replay race mismatch"),
+            ([("B", "Zerg"), ("A", "Protoss")], "Replay player mismatch"),
+            (None, "Unverified matchup"),
+        ]:
+            doc = arm(bot1_race="R", replay_path="game.SC2Replay")
+            with (
+                patch("clips.check_commands", return_value=[]),
+                patch("ladder_worker.replay_players", return_value=players),
+            ):
+                check_participation(doc)
+            self.assertEqual(doc["matches"][0].get("command_issue"), issue)
+            self.assertEqual(compare(arm(), doc)["valid"], int(issue is None))
+
+        # The declared opponent stays Random. Use only the observed starts
+        # stamped from each arm's own replay and reject stale evidence.
         def random_arm(path, bases, names=None):
             game = {
                 "names": names or ["A", "B"],

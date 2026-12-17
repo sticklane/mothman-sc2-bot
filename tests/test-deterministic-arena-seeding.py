@@ -280,6 +280,27 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
             replay.unlink()
             self.assertFalse(self.rla.reference_starts([row]))
 
+    def test_match_enforces_roster_races_at_join(self) -> None:
+        rla = self.rla
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "logs").mkdir()
+            task = rla.MatchTask(1, rla.BotSpec("A", "R", "python", root),
+                                 rla.BotSpec("B", "P", "python", root), "map", "match")
+
+            class StopBeforeLaunch(BaseException):
+                pass
+
+            with (mock.patch.object(rla, "clone_bot_dir"),
+                  mock.patch.object(rla.subprocess, "Popen", side_effect=StopBeforeLaunch) as launch,
+                  self.assertRaises(StopBeforeLaunch)):
+                rla.run_single_match(task, 1, root, root, root, "source", "image", "runtime",
+                                     900, 40320, 50, 3, False, False, "test")
+            cmd = launch.call_args.args[0]
+            self.assertIn("--validate-race", cmd)
+            self.assertEqual(cmd[cmd.index("--bot1-race") + 1], "R")
+            self.assertEqual(cmd[cmd.index("--bot2-race") + 1], "P")
+
     def test_opponent_start_uses_only_own_units_at_loop_zero(self) -> None:
         import asyncio
         from types import SimpleNamespace as NS

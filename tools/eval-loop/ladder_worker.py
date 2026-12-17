@@ -47,14 +47,50 @@ def mark_timeouts(folder, summary):
             )
 
 
+def replay_players(path):
+    from clips import _streams
+
+    with _streams(path) as (archive, _, protocol):
+        details = protocol.decode_replay_details(archive.read_file("replay.details"))
+        return [
+            (player["m_name"].decode(), player["m_race"].decode())
+            for player in details["m_playerList"]
+        ]
+
+
+def check_matchup(row):
+    """Verify both roster slots after play, including games from frozen runners."""
+    players = replay_players(Path(row["replay_path"]))
+    if [name for name, _ in players] != [row["bot1"], row["bot2"]]:
+        return "Replay player mismatch"
+    row["replay_races"] = [race for _, race in players]
+    for slot, (_, race) in enumerate(players, 1):
+        requested = row[f"bot{slot}_race"]
+        if race not in ("Protoss", "Terran", "Zerg") or requested not in (
+            "R",
+            "Random",
+            race,
+            race[0],
+        ):
+            return "Replay race mismatch"
+    if row["our_telemetry"]["actual_race_played"] != players[0][1]:
+        return "Replay race mismatch"
+    return None
+
+
 def check_participation(summary):
     from clips import check_commands
 
     for row in summary["matches"]:
+        missing = None
         try:
             missing = check_commands(Path(row["replay_path"]))
+            if not missing and (issue := check_matchup(row)):
+                row["command_issue"] = issue
         except Exception as error:  # noqa: BLE001 - a bad replay should only exclude its own game.
-            row["command_issue"] = "Unverified commands"
+            row["command_issue"] = (
+                "Unverified commands" if missing is None else "Unverified matchup"
+            )
             row["command_error"] = str(error)[:240]
         else:
             if missing:

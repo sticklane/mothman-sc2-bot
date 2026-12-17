@@ -1731,6 +1731,7 @@ def run_single_match(
     cmd.extend([
         image,
         "/harness/sc2-match-proxy.py",
+        "--validate-race",  # Enforce the roster even if a bot requests Random.
         "--bot1-name", bot1_alias,
         "--bot1-race", task.bot1.race,
         "--bot1-type", task.bot1.bot_type,
