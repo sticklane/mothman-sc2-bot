@@ -61,6 +61,23 @@ class ProductionReviewTests(unittest.TestCase):
         losses = transport_losses(game, 1, [{"start": 0}])
         self.assertEqual(losses[0]["possible"], {"HighTemplar": 1})
 
+    def test_following_losses_are_distinct_from_passengers(self):
+        game = dict(kills=[
+            [671, 1, "Medivac", 9, 7, "Stalker", False],
+            [671, 1, "Ghost", 9, 7, "", False],
+            [672, 2, "Probe", 9, 7, "Marine", False],
+            [673, 1, "SCV", 9, 8, "Stalker", False],
+            [674, 1, "Bunker", 9, 7, "Stalker", True],
+            [715, 1, "Marine", 9, 7, "Stalker", False],
+            [716, 1, "Marine", 9, 7, "Stalker", False],
+        ], untagged_losses=[[671, 1, "Ghost", 9, 7]])
+        periods = [{"start": 0}, {"start": 30}]
+        ship, = transport_losses(game, 1, periods)
+        self.assertEqual(ship["possible"], {"Ghost": 1})
+        self.assertEqual(ship["subsequent"], [dict(tick=715, unit="Marine", killer="Stalker")])
+        game["kills"].append([671, 1, "Medivac", 9, 7, "Stalker", False])
+        self.assertFalse(any(s["subsequent"] for s in transport_losses(game, 1, periods)))
+
     def test_transport_candidates_require_one_ship_same_side_loop_and_tile(self):
         game = dict(
             kills=[

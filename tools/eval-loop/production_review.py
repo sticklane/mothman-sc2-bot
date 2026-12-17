@@ -502,11 +502,28 @@ def transport_losses(game, side, periods):
         if owner == side and name not in TRANSPORTS and by_site[tick, x, y] == 1:
             nearby[tick, x, y][name] += 1
 
+    # A unit that got out can die moments later. Associate it with the
+    # most recent ship on that tile for review, never as cargo evidence.
+    times = defaultdict(list)
+    for tick, x, y in sorted(by_site):
+        times[x, y].append(tick)
+    after = defaultdict(list)
+    for tick, owner, unit, x, y, killer, building in game["kills"]:
+        if owner != side or building or unit in TRANSPORTS or (x, y) not in times:
+            continue
+        ticks = times[x, y]
+        i = bisect_right(ticks, tick)
+        if i and 0 < tick - ticks[i - 1] <= 2 * FPS:
+            site = (ticks[i - 1], x, y)
+            if by_site[site] == 1:
+                after[site].append(dict(tick=tick, unit=unit, killer=killer))
+
     losses = []
     for tick, name, x, y, killer in ships:
         index = min(int(tick // (FPS * PERIOD)), len(periods) - 1)
         losses.append(dict(tick=tick, period=periods[index]["start"], unit=name, x=x, y=y,
-                           killer=killer, possible=nearby.get((tick, x, y), {})))
+                           killer=killer, possible=nearby.get((tick, x, y), {}),
+                           subsequent=after.get((tick, x, y), [])))
     return losses
 
 
@@ -567,6 +584,7 @@ def analyze(row, game, decisions, *, income=None):
     ]
     transports = transport_losses(game, side, periods)
     summary["transport_losses"] = len(transports)
+    summary["subsequent_losses"] = sum(len(s["subsequent"]) for s in transports)
     summary["possible_cargo"] = sum(bool(s["possible"]) for s in transports)
     summary["turret_losses"] = sum(s["killer"] == "MissileTurret" for s in transports)
     summary["quiet_losses"] = sum(h["ours"] and not any(h["workers"]) for h in halls)
