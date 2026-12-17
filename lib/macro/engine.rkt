@@ -963,6 +963,11 @@
 
   ;; Stage 1: Supply Lead-Time Governor
   (run-supply-governor! ledger input #:bo-owns-pre16-supply? pre16-owned?
+                        #:wall-pressure?
+                        (and (not (macro-engine-state-bo-handoff-active? st))
+                             (early-pool-wall-pressure?
+                              (macro-engine-state-active-playbook st) fp
+                              (and sum (opponent-world-summary-known-unit-counts sum))))
                         #:early-pool? (bo-scout-signals-enemy-early-pool? bo-scouts)
                         #:reaper-expand? (and (not real-home-threat?)
                                               (not (macro-engine-state-bo-handoff-active? st))

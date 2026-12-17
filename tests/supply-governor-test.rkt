@@ -1,6 +1,6 @@
 #lang racket/base
 
-(require rackunit racket/math
+(require rackunit racket/math (only-in racket/list take)
          "../lib/bot-runtime.rkt"
          "../lib/macro/engine.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -131,3 +131,30 @@
     (check-equal? (requests 0 #:cash cash) 1))
   ;; Losing six more points still calls for a second Overlord.
   (check-equal? (requests 8 #:cap 22) 1))
+
+(test-case "The first wall guard may defer forecast supply, never a real block or repower"
+  (define (supply-order bank used #:pressure? [pressure? #t] #:powered? [powered? #t]
+                        #:guard? [guard? #f] #:busy? [busy? #f])
+    (define wall
+      (list (unit 1 'nexus 32.5 32.5) (unit 2 'pylon (if powered? 61.0 38.0) 30.0)
+            (hash-set (unit 3 'gateway 64.5 32.5) 'powered? powered?)
+            (unit 4 'gateway 64.5 36.5 0.05)))
+    (define fp (build-frame-perception 1864 (take probes 18) wall '() '() #:race 'Protoss))
+    (define ready (hasheq 'nexus 1 'pylon 1 'gateway 1))
+    (define input
+      (macro-step-input
+       1864 'Protoss 'Zerg bank 0 used 23 0 0 15 3
+       ready (hash-set ready 'gateway 2) (hasheq 'probe 18 'zealot (if guard? 1 0)) #f '() '()
+       (hasheq 'worker 18 'gateway (if busy? 0 1)) (hasheq) (hasheq 'gateway 44.0) #f fp #f #f
+       (hasheq 'main main 'natural nat)))
+    (define ledger (make-resource-ledger input))
+    (run-supply-governor! ledger input #:wall-pressure? pressure?)
+    (map ledger-request-id (ledger-committed-requests ledger)))
+  (check-equal? (supply-order 100 21) '())
+  (check-equal? (supply-order 199 21) '())
+  (check-equal? (supply-order 200 21) '(pylon))
+  (check-equal? (supply-order 100 22) '(pylon))
+  (check-equal? (supply-order 100 21 #:powered? #f) '(pylon))
+  (check-equal? (supply-order 100 21 #:guard? #t) '(pylon))
+  (check-equal? (supply-order 100 21 #:busy? #t) '(pylon))
+  (check-equal? (supply-order 100 21 #:pressure? #f) '(pylon)))

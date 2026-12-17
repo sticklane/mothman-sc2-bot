@@ -431,6 +431,7 @@
 (define (run-supply-governor! ledger input
                               #:reaper-expand? [reaper-expand? #f]
                               #:early-pool? [early-pool? #f]
+                              #:wall-pressure? [wall-pressure? #f]
                               #:bo-owns-pre16-supply? [bo-owns-pre16-supply? #f]
                               #:worker-target [worker-target 44])
   (define race (macro-step-input-race input))
@@ -477,6 +478,23 @@
     ;; At 200 max cap (without an unpowered Protoss structure), zero providers needed
     [(and (not repower-xy) (>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY)) 0]
     [(natural-covers-pool-defense? input early-pool?) 0]
+    ;; A second Gateway increases predicted supply demand before the first
+    ;; can train. If supply already covers the first guard, protect its cost
+    ;; during the Pylon lead time as well as on the first idle frame.
+    [(and wall-pressure? (not repower-xy)
+          (= (count-equivalent-structures tot 'nexus) 1)
+          (zero? (count-equivalent-structures tot 'cybernetics-core))
+          (or (positive? (ht-int (resource-ledger-open-slots ledger) 'gateway))
+              (and (zero? (count-equivalent-structures rdy 'gateway))
+                   (positive? (count-equivalent-structures tot 'gateway))
+                   (<= (ht-fl etas 'gateway +inf.0) t-sup)))
+          (zero? (ht-int (macro-step-input-unit-counts input) 'zealot))
+          (let* ([guard (lookup-sc2-tech-node 'zealot)]
+                 [cost (sc2-tech-node-min-cost guard)]
+                 [bank (resource-ledger-avail-min ledger)])
+            (and (>= (- sup-cap sup-used) (sc2-tech-node-supply-cost guard))
+                 (< bank (+ cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'pylon)))))))
+     0]
     ;; Yield pre-16 supply to `bo-executor` for exact 14-Depot / 14-Pylon / 14-Overlord openings
     [(and (not repower-xy)
           (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield

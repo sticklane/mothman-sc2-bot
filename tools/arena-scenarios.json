@@ -17751,12 +17751,13 @@
       "fast_core": false,
       "source": "replay-review",
       "origin_match_id": "b7e8f1a2d0b8a12cdef97cc39335687a1610c146b8269a8019caabad4977e050",
-      "terrain": "open",
+      "terrain": "mineral-line-harass",
+      "use_main_base": true,
       "scoring_mode": "combat",
       "patterns": ["focus-fire", "widow-mine-detection"],
       "focus_check": {"shooter": "queen", "guard": "marine", "target": "widow-mine", "guard_reach": 2, "target_reach": 0},
-      "p1_units": [["queen", 1, 0, -2], ["queen", 1, 0, 2], ["queen", 1, -11, -2], ["overseer", 1, -1, 3]],
-      "p2_units": [["marine", 1, 4, 2], ["marine", 1, 4, 1], ["marine", 1, 5, 2], ["marine", 1, 4, 3], ["marine", 1, 5, 3], ["marine", 1, 5, -1], ["marine", 1, 5, -2], ["marine", 1, 6, -2], ["widow-mine", 1, 8, 4]],
+      "p1_units": [["queen", 1, 8, -2], ["queen", 1, 8, 2], ["queen", 1, -3, -2], ["overseer", 1, 7, 3]],
+      "p2_units": [["marine", 1, 12, 2], ["marine", 1, 12, 1], ["marine", 1, 13, 2], ["marine", 1, 12, 3], ["marine", 1, 13, 3], ["marine", 1, 13, -1], ["marine", 1, 13, -2], ["marine", 1, 14, -2], ["widow-mine", 1, 16, 4]],
       "max_loops": 480
     },
     {
@@ -17769,12 +17770,13 @@
       "fast_core": false,
       "source": "replay-review",
       "origin_match_id": "b7e8f1a2d0b8a12cdef97cc39335687a1610c146b8269a8019caabad4977e050",
-      "terrain": "open",
+      "terrain": "mineral-line-harass",
+      "use_main_base": true,
       "scoring_mode": "combat",
       "patterns": ["focus-fire", "widow-mine-detection"],
       "focus_check": {"shooter": "queen", "guard": "marine", "target": "widow-mine", "guard_reach": 2, "target_reach": 2},
-      "p1_units": [["queen", 1, 0, -2], ["queen", 1, 0, 2], ["queen", 1, -11, -2], ["overseer", 1, -1, 3]],
-      "p2_units": [["marine", 1, 4, 2], ["marine", 1, 4, 1], ["marine", 1, 5, 2], ["marine", 1, 4, 3], ["marine", 1, 5, 3], ["marine", 1, 5, -1], ["marine", 1, 5, -2], ["marine", 1, 6, -2], ["widow-mine", 1, 4, 0]],
+      "p1_units": [["queen", 1, 8, -2], ["queen", 1, 8, 2], ["queen", 1, -3, -2], ["overseer", 1, 7, 3]],
+      "p2_units": [["marine", 1, 12, 2], ["marine", 1, 12, 1], ["marine", 1, 13, 2], ["marine", 1, 12, 3], ["marine", 1, 13, 3], ["marine", 1, 13, -1], ["marine", 1, 13, -2], ["marine", 1, 14, -2], ["widow-mine", 1, 12, 0]],
       "max_loops": 480
     }
   ]

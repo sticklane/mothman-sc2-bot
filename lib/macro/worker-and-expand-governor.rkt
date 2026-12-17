@@ -43,6 +43,7 @@
                   verified-enemy-stopped-expanding?))
 
 (provide (struct-out worker-expand-plan)
+         early-pool-wall-pressure?
          construction-walk-expired?
          expansion-pad-claimed?
          record-fatal-expansion-walk!
@@ -144,6 +145,15 @@
               (>= (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost weapons))
               (>= (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost guard))
               cost))))
+
+;; Use the same sightings for economic recovery and second Gateway funding.
+;; An inferred army alone cannot interrupt an economic recovery.
+(define (early-pool-wall-pressure? pb fp known)
+  (and (bo-playbook? pb)
+       (eq? (bo-playbook-id pb) 'PvZ-ANTI-EARLY-POOL)
+       (frame-perception? fp)
+       (>= (max (fp-enemy-count fp 'zergling) (ht-int known 'zergling 0))
+           4))) ; pro-data: early Pool scout threshold
 
 ;; The unit table already includes training orders. PlayerCommon gives a
 ;; second count even when workers are missing from raw units. Only add the
@@ -2111,6 +2121,13 @@
              (>= sec (+ own-nat-pro-sec 35.0))))) ; pro-data: >= 35s past pro natural on 1 ready base = delayed graduation
   (define post-pressure-catchup?
     (and graduated-early-pressure?
+         ;; The main can look safe while the first wave crosses the map.
+         ;; Release this hold when the first Gateway can train a defender.
+         (not (and (eq? forced-p 'defend-rush)
+                   (not handoff-active?) (= t-bases 1)
+                   (zero? (count-equivalent-structures rdy 'gateway))
+                   (positive? (count-equivalent-structures tot 'gateway))
+                   (early-pool-wall-pressure? pb fp owm-known-units)))
          (not (eq? forced-p 'defend-worker-rush))
          (< home-val-34 WE-CATCHUP-SAFE-HOME-VAL)
          (or (< r-bases 2)

@@ -382,6 +382,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         a = self.arena
         specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
         far, close = [s for s in specs if s.focus_check]
+        self.assertTrue(far.use_main_base and close.use_main_base)
         self.assertEqual(far.p1_units, close.p1_units)
         self.assertEqual(far.p2_units[:-1], close.p2_units[:-1])
         self.assertEqual(a.validate_scenarios([far, close]), [])
@@ -457,7 +458,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         cannon.is_powered = True
 
         def start(speed=True, dummy=True):
-            return a.start_feint(drill, site, ours, lings, [89] if speed else [], dummy)
+            return a.start_feint(drill, site, ours, lings, [66] if speed else [], dummy)
 
         state = start()
         direct = start()
@@ -466,6 +467,10 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(a.format_stream_jsonl_record(dict(direct, p2_feint_loops=0))["p2_feint_loops"], 0)
         self.assertTrue(state["feint_valid"])
         self.assertFalse(start(False)["feint_valid"])
+        self.assertFalse(a.start_feint(drill, site, ours, lings, [89], True)["feint_valid"])
+        live = {"ZerglingMovementSpeed": (166, 1253)}
+        self.assertTrue(a.start_feint(drill, site, ours, lings, [166], True, live)["feint_valid"])
+        self.assertFalse(a.start_feint(drill, site, ours, lings, [66], True, live)["feint_valid"])
         self.assertFalse(start(dummy=False)["feint_valid"])
         cannon.is_powered = False
         self.assertFalse(start()["feint_valid"])

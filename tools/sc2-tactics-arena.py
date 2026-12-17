@@ -1662,7 +1662,7 @@ class FocusEvidence:
         }
 
 
-def start_feint(scen, site, ours, theirs, upgraded, dummy):
+def start_feint(scen, site, ours, theirs, upgraded, dummy, catalog=None):
     """Capture the setup before the first scripted order, independently of the outcome."""
     home = (site.cx, site.cy)
     target = (site.cx + 23 * site.ux, site.cy + 23 * site.uy)
@@ -1670,9 +1670,14 @@ def start_feint(scen, site, ours, theirs, upgraded, dummy):
     tower = (towers[0].pos.x, towers[0].pos.y) if towers else None
     army = sorted((u.unit_type, u.pos.x, u.pos.y) for u in ours if u.unit_type not in WORKER_IDS)
     lings = sorted((u.pos.x, u.pos.y) for u in theirs if u.unit_type == UNIT_IDS["zergling"])
+    # Match the research ability to the resulting upgrade. The structure
+    # that performs research has its own, unrelated unit type ID.
+    by_ability = {ability: uid for uid, ability in (catalog or {}).values() if ability}
+    by_ability.setdefault(1253, 66)  # Zergling movement speed on SC2 4.10
+    expected = [by_ability.get(UPGRADE_SPECS[name][2]) for name in scen.p2_upgrades]
     valid = (
         dummy and len(towers) == 1 and towers[0].is_powered
-        and all(UPGRADE_SPECS[name][1] in upgraded for name in scen.p2_upgrades)
+        and all(uid is not None and uid in upgraded for uid in expected)
         and Counter(u.unit_type for u in ours) == Counter(
             UNIT_IDS[name] for name, n, *_ in scen.p1_units for _ in range(n)
         )
@@ -7804,12 +7809,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if scen.focus_check is not None:
                                                 visible = {u.tag for u in obs.raw_data.units
                                                            if u.alliance == 4 and u.display_type == 1}
-                                                dstate["focus"] = FocusEvidence(scen, p1u, p2u, visible)
+                                                focus = FocusEvidence(scen, p1u, p2u, visible)
+                                                if scen.use_main_base and dstate["p1_main_mineral_site"] is None:
+                                                    focus.valid = False
+                                                dstate["focus"] = focus
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
                                                     dstate["p2_upgrade_ids_obs"],
                                                     opp_mode == "dummy" and dstate["p1_main_mineral_site"] is not None,
+                                                    dstate["research_catalog"],
                                                 )
                                             dstate["p2_start_types"] = units_type_counts(p2u)
                                             dstate["p1_start_val"] = units_total_value(p1u)

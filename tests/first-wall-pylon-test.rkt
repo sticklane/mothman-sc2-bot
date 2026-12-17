@@ -156,16 +156,22 @@
     ;; This natural wall is outside the 32-tile radius of the only Nexus.
     (check-true (> (car gate) (+ 32.5 32)))
     (define (dispatch bank progress #:lings [lings 4] #:first [first gate]
-                      #:second? [second? #f] #:breach? [breach? #f])
-      (define rt (make-live-bot-runtime #:race 'Protoss))
+                      #:second? [second? #f] #:breach? [breach? #f]
+                      #:fallback? [fallback? #f] #:workers [workers 19]
+                      #:follow-through? [follow? #f])
+      (define rt
+        (if fallback?
+            (make-live-bot-runtime #:bot-name 'Mothman-PC #:race 'Protoss
+                                   #:cheese-mode? #t #:cheese-profile timing)
+            (make-live-bot-runtime #:race 'Protoss)))
       (define buildings
         (list base (unit 120 'pylon (hash-ref wall 'pylon))
               (hash-set (unit 121 'gateway first) 'build-progress progress)
               (unit 127 'assimilator '(39.5 . 35.5))))
       (define obs
         (hash 'enable-opponent-world-model #t 'race 'Protoss 'enemy-race 'Zerg
-              'opponent-requested-race 'Zerg 'minerals bank 'gas 12 'supply-used 20 'supply-cap 23
-              'mineral-harvesters 16 'gas-harvesters 3
+              'opponent-requested-race 'Zerg 'minerals bank 'gas 12 'supply-used (add1 workers) 'supply-cap 23
+              'mineral-harvesters (- workers 3) 'gas-harvesters 3
               'base-x 32.5 'base-y 32.5 'natural-x 59.5 'natural-y 32.5
               'nat-x 59.5 'nat-y 32.5 'enemy-x 132.5 'enemy-y 32.5
               'map-width 160 'map-height 90 'map-grids grids 'mineral-patches patches
@@ -174,19 +180,42 @@
                                   (cons (hash-set (unit 122 'gateway second-slot)
                                                   'build-progress 0.1) buildings)
                                   buildings)
-              'ally-units (for/list ([i (in-range 19)])
+              'ally-units (for/list ([i (in-range workers)])
                             (unit (+ 200 i) 'probe (cons 30.0 (+ 29.0 (* i 0.4)))))
               'enemy-buildings (list (unit 996 'hatchery '(132.5 . 32.5))
                                      (unit 995 'spawning-pool '(128.5 . 32.5)))
               'enemy-units (for/list ([i (in-range lings)])
                              (unit (+ 1000 i) 'zergling (cons (+ (if breach? 40.5 132.5) i) 32.5)))))
+      (define issued? #f)
       (define (commands frame)
-        (define result (step-live-bot-runtime! rt (hash-set obs 'frame frame)))
+        ;; Observe the second foundation and debit the Gateway. The first
+        ;; production slot opens with only 190 minerals in the bank.
+        (define current
+          (if (and follow? issued?)
+              (hash-set* obs
+                         'minerals (if (< frame 1864) 160 190)
+                         'ally-buildings
+                         (list base (unit 120 'pylon (hash-ref wall 'pylon))
+                               (hash-set (unit 121 'gateway first) 'build-progress
+                                         (if (< frame 1864) 0.96 1.0))
+                               (hash-set (unit 122 'gateway second-slot) 'build-progress 0.05)
+                               (unit 127 'assimilator '(39.5 . 35.5))))
+              obs))
+        (define result
+          (step-live-bot-runtime!
+           rt (hash-set* current 'frame frame
+                         'enemy-units (if (< frame 1792) '() (hash-ref obs 'enemy-units)))))
         (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
-      (for*/first ([frame (in-range 1792 1812 4)]
+      (for*/first ([frame (in-range (if fallback? 1736 1792) (if follow? 1868 1812) 4)]
                    [cmd (in-list (commands frame))]
-                   #:when (= 883 (fairplay-unit-cmd-ability-id cmd)))
-        (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
+                   [ability (in-value (fairplay-unit-cmd-ability-id cmd))]
+                   #:do [(when (= 883 ability)
+                           (when follow? (check-false issued?))
+                           (set! issued? #t))]
+                   #:when (= (if follow? 916 883) ability))
+        (if follow?
+            (list issued? frame (fairplay-unit-cmd-unit-tags cmd))
+            (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))))
     (check-equal? (dispatch 310 0.71) second-slot)
     (check-false (dispatch 310 0.71 #:lings 0))
     (check-false (dispatch 310 0.71 #:first '(38.5 . 38.5)))
@@ -194,4 +223,14 @@
     (check-false (dispatch 410 0.71 #:second? #t))
     ;; At 99% there is no time to mine the Zealot cost after the Pylon and Gateway.
     (check-false (dispatch 310 0.99))
-    (check-equal? (dispatch 350 0.99) second-slot)))
+    (check-equal? (dispatch 350 0.99) second-slot)
+    ;; The Pool is seen before the lings. Economic recovery after dropping
+    ;; our timing must not override a confirmed wave at an unfinished wall.
+    (check-equal? (dispatch 310 0.93 #:fallback? #t #:workers 18) second-slot)
+    (check-equal? (dispatch 310 0.93 #:fallback? #t #:workers 18 #:follow-through? #t)
+                  '(#t 1864 (121)))
+    (check-false (dispatch 310 1.0 #:fallback? #t #:workers 18))
+    (check-equal? (dispatch 350 0.93 #:fallback? #t) second-slot)
+    (check-false (dispatch 350 0.93 #:fallback? #t #:lings 0))
+    (check-false (dispatch 350 0.93 #:fallback? #t #:second? #t))
+    (check-false (dispatch 310 0.99 #:fallback? #t))))

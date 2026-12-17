@@ -2399,12 +2399,7 @@
            (= t-bases 1) (= cur-prim 1) (= pend-prim 1)
            (zero? (count-equivalent-structures tot 'cybernetics-core))
            (not handoff-active?)
-           (bo-playbook? (bo-front-result-active-playbook bo-front))
-           (eq? (bo-playbook-id (bo-front-result-active-playbook bo-front)) 'PvZ-ANTI-EARLY-POOL)
-           (frame-perception? fp)
-           (>= (max (fp-enemy-count fp 'zergling)
-                    (ht-int en-known-u 'zergling 0))
-               4) ; pro-data: early Pool scout threshold
+           (early-pool-wall-pressure? (bo-front-result-active-playbook bo-front) fp en-known-u)
            (can-add-wall-gateway? ledger input fp)))
     (define protoss-cyber-started-or-emergency?
       (or wall-gateway?
