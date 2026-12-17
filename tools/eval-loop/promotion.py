@@ -113,6 +113,7 @@ def evaluate(
     alpha=0.05,
     limit=None,
     min_per_entry=0,
+    include_fixtures=False,
 ) -> dict:
     """Score changes are in points per game. The sign test is a fixed-look
     diagnostic, not a sequential confidence guarantee under repeated polling.
@@ -214,4 +215,5 @@ def evaluate(
         p_value=p,
         excluded=dict(excluded),
         runs=len(runs),
+        **({"fixtures": sorted(seen)} if include_fixtures else {}),
     )

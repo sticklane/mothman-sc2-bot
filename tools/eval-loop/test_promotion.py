@@ -129,6 +129,24 @@ class PromotionTest(unittest.TestCase):
         self.run_batch(n=30)
         self.assertEqual(evaluate(self.root, self.c, self.b, limit=24)["pairs"], 24)
 
+    def test_trial_reuses_only_accepted_pairs_from_the_same_two_builds(self):
+        from trial_games import challenger_fixtures
+
+        def invalidate_first(a, b):
+            b["matches"][0]["timed_out"] = True
+
+        self.run_batch("older", n=4, status=1)
+        self.run_batch("latest", n=3, edit=invalidate_first)
+        schedule = json.loads((self.root / "runs/older/fixtures.json").read_text())
+        schedule["game_minutes"] = 30
+        schedule["matches"][1]["bot"] = "Mothman-TC"
+        previous = self.score(include_fixtures=True)
+        remaining = challenger_fixtures(schedule, previous["fixtures"])
+        self.assertEqual([r["random_seed"] for r in remaining["matches"]], [1, 4])
+        self.assertNotIn("fixtures", self.score())
+        other = evaluate(self.root, "different", self.b, include_fixtures=True)
+        self.assertEqual(other["fixtures"], [])
+
     def test_must_be_completed_and_exact(self):
         self.run_batch("bad", "external", status=1)
         self.run_batch("sim", "macro")

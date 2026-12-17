@@ -39,10 +39,10 @@ def frozen(root, name):
     return snap
 
 
-def challenger_fixtures(fixtures):
+def challenger_fixtures(fixtures, completed=()):
     """Use the same opponent, starting conditions and map for both standard builds."""
     matches = []
-    seen = set()
+    seen = set(completed)
     for row in fixtures["matches"]:
         match = re.fullmatch(r"Mothman-([PTZX])(?:2|C)?", row["bot"])
         if not match or row["opponent"].lower().startswith("mothman-"):
@@ -89,9 +89,6 @@ def after_external(source, snapshots, run_pair):
         fixtures["matches"] and fixtures["game_minutes"] == 30,
         "invalid external fixtures",
     )
-    fixtures = challenger_fixtures(fixtures)
-    if not fixtures["matches"]:
-        return
     trials = release / "trials"
     require(
         not any(
@@ -99,6 +96,16 @@ def after_external(source, snapshots, run_pair):
         ),
         "redirected trial output",
     )
+    # Screening and external schedules overlap. Skip only pairs already
+    # accepted for these two snapshots. Failed or invalid games may retry.
+    from promotion import evaluate
+
+    previous = evaluate(
+        trials, trial["candidate"], trial["baseline"], include_fixtures=True
+    )
+    fixtures = challenger_fixtures(fixtures, previous["fixtures"])
+    if not fixtures["matches"]:
+        return
     # Claim the rotation's unique timestamp only once. Each subsequent job
     # brings its own selected opponents, maps, seeds and Random start pairing.
     folder = trials / "runs" / source.name
