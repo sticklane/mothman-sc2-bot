@@ -2,7 +2,7 @@
 
 (require "../../builds/schema.rkt"
          (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates solve-hidden-proxy-site
-                  sc2-ground-bfs-dist-at
+                  sc2-ground-bfs-dist-at gateway-proxy-site
                   solve-spine-creep-spot solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
 (provide proxy-spine-site prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
@@ -89,14 +89,22 @@
             (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
             #:map-grids grids #:expansion-pads expansions
             #:require-east-addon? addon? #:site-ok? reachable?))
-         ;; If the sampled offsets miss, search the full production
-         ;; footprint before sending the builder across the map.
-         (or (and (pair? candidates) (car candidates))
-             (let ([site (solve-hidden-proxy-site
-                          grids grids grids enemy enemy-natural home
-                          #:all-expansions expansions #:require-east-addon? addon?
-                          #:site-ok? reachable?)])
-               (and site (hash-ref site 'proxy-pt))))]))
+         ;; Search the full production footprint if both sides of
+         ;; the usual approach are blocked. Keep that site in the ranking.
+         (define sites
+           (if (pair? candidates)
+               candidates
+               (let ([site (solve-hidden-proxy-site
+                            grids grids grids enemy enemy-natural home
+                            #:all-expansions expansions #:require-east-addon? addon?
+                            #:site-ok? reachable?)])
+                 (if site (list (hash-ref site 'proxy-pt)) '()))))
+         (define enemy-bfs (hash-ref obs 'enemy-ground-bfs #f))
+         (or (and enemy-bfs (memq 'gateway buildings)
+                  (andmap (lambda (b) (memq b '(pylon gateway))) buildings)
+                  (gateway-proxy-site sites home natural enemy enemy-natural
+                                      grids expansions bfs enemy-bfs))
+             (and (pair? sites) (car sites)))]))
     (when (and (eq? kind 'off-path-mid) (not pt))
       ;; No legal forward site. Use the existing home build and release
       ;; the worker instead of walking toward an unverified midpoint.

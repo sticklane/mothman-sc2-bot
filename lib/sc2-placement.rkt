@@ -62,7 +62,7 @@
 
  ;; Off-Path Stealth Proxy Placement & Loop 87D Map-Analysis Cheese Spot Solvers
  compute-off-path-proxy-candidates
- compute-off-path-proxy-site
+ compute-off-path-proxy-site gateway-proxy-site
  solve-cannon-rush-wall-spots
  solve-hidden-proxy-site
  solve-nydus-main-corner-spot
@@ -5014,6 +5014,48 @@
         (define fb-x (max min-x (min max-x (snap-3x3-coord (+ emx (* 0.40 vx) (* 26.0 px-pos))))))
         (define fb-y (max min-y (min max-y (snap-3x3-coord (+ emy (* 0.40 vy) (* 26.0 py-pos))))))
         (list (cons fb-x fb-y))])]))
+
+;; A short walk for the Probe can leave the first Zealots on the wrong
+;; side of a cliff. Compare both legs using the existing distance fields.
+(define (gateway-proxy-site candidates home natural enemy enemy-natural grids pads ours theirs)
+  (define (ground field p)
+    (sc2-ground-bfs-dist-at field (car p) (cdr p)))
+  (define probe-speed (hash-ref (sc2-unit-combat-stats 'probe) 'speed))
+  (define zealot-speed (hash-ref (sc2-unit-combat-stats 'zealot) 'speed))
+  (define forward
+    (compute-off-path-proxy-candidates
+     (car home) (cdr home) (car natural) (cdr natural)
+     (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
+     #:map-grids grids #:expansion-pads pads #:proxy-profile 'forward-mid
+     #:site-ok? (lambda (x y)
+                  (and (sc2-ground-bfs-dist-at ours x y)
+                       (sc2-ground-bfs-dist-at theirs x y)))))
+  (define (off-route? p a b)
+    (>= (point-to-segment-dist (car p) (cdr p) (car a) (cdr a) (car b) (cdr b))
+        16.0)) ; physics: minimum off-path separation for hidden production
+  ;; The original candidates have already passed their path and pad
+  ;; checks. Apply the same minimum corridor clearance to the new set.
+  (define alternatives
+    (filter (lambda (p) (and (off-route? p home enemy) (off-route? p natural enemy-natural)))
+            forward))
+  (define (travel p)
+    (define d1 (ground ours p))
+    (define d2 (ground theirs p))
+    (if (and d1 d2)
+        (+ (/ d1 probe-speed) (/ d2 zealot-speed))
+        +inf.0))
+  ;; The actual Gateway can sit anywhere inside the power field. Keep
+  ;; the original hiding spot if that offset could erase the saving.
+  (define original (and (pair? candidates) (car candidates)))
+  (define margin (/ 6.5 zealot-speed)) ; physics: Pylon power radius
+  (define threshold (if original (- (travel original) margin) +inf.0))
+  (for/fold ([best (and original (< threshold +inf.0) original)]
+             [time threshold] #:result best)
+            ([p (in-list (append candidates alternatives))])
+    (define seconds (travel p))
+    (if (< seconds time)
+        (values p seconds)
+        (values best time))))
 
 ;; Selects the `variant-idx`-th 6x6-clear off-path stealth proxy coordinate `(values px py)`.
 (define (compute-off-path-proxy-site
