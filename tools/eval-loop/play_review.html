@@ -41,7 +41,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p class="note">North is up. Coordinates are tracker map units. Building markers use initial sites, including unfinished structures. Positions come from the preceding 12 seconds. Sparse samples cannot prove a sealed wall, exact movement path, vision or attack orders.</p>
 <h2 id="ledger">Builds and combat</h2>
 <p class="note">Both sides of each game. Times use game speed Faster when available. A missing completion can mean a canceled building or missing data. Distance is measured from the original main.</p>
-<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="kills">Combat losses</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
+<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="hallucinations">Hallucinations</button><button data-tab="kills">Combat losses</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
 <div class="grid" id="tables"></div>
 <details id="method"><summary>Coverage and interpretation</summary>
 <p id="counts"></p>
@@ -246,6 +246,13 @@ function draw(){
   for(const b of game.buildings)if(b[0]<=tick&&(b[6]==null||b[6]>tick))mark(b,'site')
   for(const b of points)mark(b,'sample')
   for(const b of deaths)mark(b,'loss')
+  for(const [start,p,unit,x,y,,end,ex,ey,enemy,path] of game.hallucinations||[]){
+   if(start>tick)continue
+   const label='Hallucinated '+unit
+   if(tick-start<=269)mark([start,p,label,x,y],'cast')
+   for(const [t,sx,sy] of path)if(t<=tick&&tick-t<=269)mark([t,p,label,sx,sy],'cast')
+   if(end!=null&&end<=tick&&tick-end<=269)mark([end,p,label,ex,ey],enemy?'intercepted':'ended')
+  }
   if(a?.shade)for(const [start,p,x,y,end,ex,ey] of game.shades||[]){
    if(p!==who.side||start!==a.t+shift||start>tick)continue
    mark([start,p,'Shade',x,y],'cast')
@@ -273,13 +280,14 @@ $('stage').oninput=draw
 for(const id of ['home','action','world'])$(id).onclick=()=>{zoom=id;draw()}
 $('sync').onclick=()=>{offset=0;draw()}
 function ledger(){
- const cols={buildings:['Start','Side','Building','X, Y','From main','Ready','Gone'],born:['Time','Side','Unit or form','X, Y'],kills:['Time','Side lost','Loss','X, Y','Killer'],positions:['Time','Side','Unit','X, Y','Tag index'],upgrades:['Time','Side','Upgrade or change']}
+ const cols={hallucinations:['Cast','Side','Hallucination','Start','End','Last location','Enemy kill'],buildings:['Start','Side','Building','X, Y','From main','Ready','Gone'],born:['Time','Side','Unit or form','X, Y'],kills:['Time','Side lost','Loss','X, Y','Killer'],positions:['Time','Side','Unit','X, Y','Tag index'],upgrades:['Time','Side','Upgrade or change']}
  $('tables').innerHTML=pair().map(([game,who])=>{
- const rows=game[tab].map(([t,p,name,x,y,v,z])=>{
+ const rows=(game[tab]||[]).map(([t,p,name,x,y,v,z,ex,ey,enemy])=>{
   let row=[tm(t),p===who.side?'Us':'Them',name]
   if(tab!=='upgrades')row.push(x==null?'—':x+', '+y)
   const base=game.bases[p]
   if(tab==='buildings')row.push(base?Math.hypot(x-base[1],y-base[2]).toFixed(1):'—',tm(v),tm(z))
+  if(tab==='hallucinations')row.push(tm(z),ex==null?'Unknown':ex+', '+ey,enemy==null?'Unknown':enemy?'Yes':'No')
   if(tab==='kills'||tab==='positions')row.push(v||'—')
   return row
  })

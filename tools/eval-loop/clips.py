@@ -217,7 +217,16 @@ def check_commands(path):
         )
 
 
+def hallucinated(event):
+    """Only use explicit creator evidence. A missing Stargate proves nothing."""
+    ability = event.get("m_creatorAbilityName")
+    if isinstance(ability, bytes):
+        ability = ability.decode("ascii", errors="replace")
+    return isinstance(ability, str) and ability.lower().startswith("hallucination")
+
+
 def _deaths(events, total: int) -> list[_Death]:
+    illusions = set()
     units = {}
     deaths = []
     for event in events:
@@ -231,6 +240,12 @@ def _deaths(events, total: int) -> list[_Death]:
         }:
             continue
         tag = (event["m_unitTagIndex"], event["m_unitTagRecycle"])
+        if kind == "SUnitBornEvent" and hallucinated(event):
+            illusions.add(tag)
+        if tag in illusions:
+            if kind == "SUnitDiedEvent":
+                illusions.remove(tag)
+            continue
         name, owner = units.get(tag, ("", 0))
         if kind == "SUnitDiedEvent":
             units.pop(tag, None)

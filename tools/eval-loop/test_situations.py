@@ -14,6 +14,51 @@ from situations import describe, encounters, grade, index_pro, shade_peers, shad
 
 
 class SituationTests(unittest.TestCase):
+    def test_scout_hallucinations_preserve_endpoints_but_never_score_as_army(self):
+        from types import SimpleNamespace
+        from clips import _deaths
+        from play_review import parse
+
+        def event(kind, t, idx=5, recycle=1, **fields):
+            return dict(_event=kind, _gameloop=t, m_unitTagIndex=idx,
+                        m_unitTagRecycle=recycle, m_x=t, m_y=30, **fields)
+
+        oracle = dict(m_unitTypeName=b"Oracle", m_controlPlayerId=1)
+        enemy = dict(m_killerPlayerId=2, m_killerUnitTagIndex=9, m_killerUnitTagRecycle=1)
+        events = [
+            event("SUnitBornEvent", 1, 9, m_unitTypeName=b"Queen", m_controlPlayerId=2),
+            event("SUnitBornEvent", 2, **oracle, m_creatorAbilityName=b"HallucinationOracle"),
+            event("SUnitBornEvent", 3, 8, **oracle, m_creatorAbilityName="HallucinationOracle"),
+            event("SUnitPositionsEvent", 4, m_firstUnitIndex=0, m_items=[5, 20, 21]),
+            event("SUnitDiedEvent", 5, recycle=2, **enemy),  # stale tag
+            event("SUnitDiedEvent", 6, **enemy),
+            event("SUnitDiedEvent", 7, 8, m_killerPlayerId=1),
+            event("SUnitBornEvent", 8, recycle=2, **oracle),
+            event("SUnitPositionsEvent", 9, m_firstUnitIndex=0, m_items=[5, 24, 26]),
+            event("SUnitDiedEvent", 10, recycle=2, **enemy),
+            event("SUnitBornEvent", 11, 7, **oracle, m_creatorAbilityName=b"StargateTrain"),
+            event("SUnitBornEvent", 12, 6, **oracle, m_creatorAbilityName=b"HallucinationOracle"),
+        ]
+        archive = SimpleNamespace(header={"user_data_header": {"content": b""}},
+                                  read_file=lambda _: b"")
+        protocol = SimpleNamespace(
+            decode_replay_header=lambda _: {"m_version": {"m_baseBuild": 75689}, "m_elapsedGameLoops": 13},
+            decode_replay_details=lambda _: {"m_title": b"Map", "m_playerList": [
+                {"m_observe": 0, "m_name": name, "m_result": 0} for name in ("A", "B")]},
+            decode_replay_tracker_events=lambda _: iter(events),
+        )
+        tools = SimpleNamespace(StdlibMPQArchive=lambda _: archive, StdlibS2Protocol=protocol,
+                                decode_versioned=lambda *_: ({}, 0))
+        with patch("play_review._replay_tools", return_value=tools):
+            game = parse("test")
+        self.assertEqual([r[0] for r in game["born"]], [1, 8, 11])
+        self.assertEqual(game["positions"], [[9, 1, "Oracle", 24, 26, 5]])
+        self.assertEqual(game["kills"], [[10, 1, "Oracle", 10, 30, "Queen", False]])
+        self.assertEqual([r[6:] for r in game["hallucinations"]], [
+            [6, 6, 30, True, [[4, 20, 21]]], [7, 7, 30, False, []],
+            [None, None, None, None, []]])
+        self.assertEqual([d.loop for d in _deaths(events, 13)], [10])
+
     def setUp(self):
         self.game = {
             "build": 75689,

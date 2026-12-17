@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from coach import run
-from play_review import encode, parse, references, save
+from play_review import TRACKER_VERSION, encode, parse, references, save
 from replay_archive import OUTPUT, connect, scan
 from roach_review import publish_roaches
 
@@ -336,7 +336,7 @@ def review_completed(out=OUTPUT):
         inbox = out.parent.parent / "inputs" / "pro-packs"
         sources = completed + sorted(inbox.glob("*.zip")) + sorted(inbox.glob("*/*.SC2Replay"))
         checkpoint = out / "completed-inputs.json"
-        stamp = encode([[str(f), f.stat().st_mtime_ns] for f in sources])
+        stamp = encode([TRACKER_VERSION, [[str(f), f.stat().st_mtime_ns] for f in sources]])
         if not sources or (
             checkpoint.exists() and checkpoint.read_text() == stamp
             and not (decisions / "pending").exists()

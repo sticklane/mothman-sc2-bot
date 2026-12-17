@@ -7,13 +7,13 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-from clips import WORKERS
+from clips import WORKERS, hallucinated
 from pro import DEFAULT_REFERENCE, _replay_tools
 
 ROOT = Path(__file__).resolve().parent / "runtime"
 FPS = 22.4
-# Older caches discarded shade events and cannot recover their endpoints.
-TRACKER_VERSION = 3
+# Earlier recordings omitted the ability that created a hallucination.
+TRACKER_VERSION = 4
 WARP_INS = {
     "Adept",
     "Archon",
@@ -237,6 +237,7 @@ def parse(path):
         "born": [],
         "kills": [],
         "shades": [],
+        "hallucinations": [],
         "positions": [],
         "upgrades": [],
         "bases": {},
@@ -244,6 +245,7 @@ def parse(path):
     units = {}
     buildings = {}
     shades = {}
+    illusions = {}
     for event in protocol.decode_replay_tracker_events(
         archive.read_file("replay.tracker.events")
     ):
@@ -255,8 +257,10 @@ def parse(path):
             for j in range(0, len(items) - 2, 3):
                 idx += items[j]
                 if idx in units:
-                    side, name, _ = units[idx]
-                    if name not in OMIT:
+                    side, name, live_tag = units[idx]
+                    if live_tag in illusions:
+                        illusions[live_tag][10].append([tick, items[j + 1], items[j + 2]])
+                    elif name not in OMIT:
                         game["positions"].append(
                             [tick, side, name, items[j + 1], items[j + 2], idx]
                         )
@@ -275,6 +279,13 @@ def parse(path):
                 continue
             name = clean(event["m_unitTypeName"])
             units[idx] = (side, name, tag)
+            if kind == "SUnitBornEvent" and hallucinated(event):
+                # Keep the path and endpoint for scouting review, separate from
+                # paid units and combat. Recycled indices can later be real units.
+                row = [tick, side, name, x, y, idx, None, None, None, None, []]
+                illusions[tag] = row
+                game["hallucinations"].append(row)
+                continue
             if name == "AdeptPhaseShift":
                 # Expiration and cancellation have no enemy killer. Keep both
                 # out of casualty counts and match endpoints by recycled tag.
@@ -304,6 +315,13 @@ def parse(path):
                 game["born"].append([tick, side, name, x, y, idx])
         elif idx in units and units[idx][2] == tag:
             side, name, _ = units[idx]
+            if tag in illusions:
+                if kind == "SUnitDiedEvent":
+                    # The caster is often credited for expiration.
+                    enemy = event.get("m_killerPlayerId") == 3 - side
+                    illusions.pop(tag)[6:10] = [tick, x, y, enemy]
+                    del units[idx]
+                continue
             if kind == "SUnitDoneEvent" and tag in buildings:
                 buildings[tag][5] = tick
             elif kind == "SUnitTypeChangeEvent":

@@ -4,7 +4,7 @@ import hashlib
 import os
 from concurrent.futures import ProcessPoolExecutor
 
-from play_review import encode, profile, references, save, standard_start
+from play_review import TRACKER_VERSION, encode, profile, references, save, standard_start
 from replay_archive import OUTPUT, connect, load
 from situations import describe, encounters, grade, index_pro, shade_peers, shade_raids, shade_signature
 
@@ -100,7 +100,7 @@ def run(out, workers=6):
         "create table if not exists review(sha text primary key, profiles text,error text,model integer)"
     )
     refs, INDEX, SHADES = professional(out)
-    model = MODEL + int(hashlib.sha256(encode(refs).encode()).hexdigest()[:12], 16)
+    model = MODEL + int(hashlib.sha256(encode([TRACKER_VERSION, refs]).encode()).hexdigest()[:12], 16)
     todo = [
         (sha, out)
         for (sha,) in db.execute(
