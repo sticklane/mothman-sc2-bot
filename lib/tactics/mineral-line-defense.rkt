@@ -2143,8 +2143,32 @@
             (following-evacuation? w frame prior)
             (cons (vector-ref prior 2) (vector-ref prior 3))))
 
+     (define (usable-patch? mp hx hy)
+       (define x (hash-ref mp 'x))
+       (define y (hash-ref mp 'y))
+       (and (exact-positive-integer? (hash-ref mp 'id #f))
+            (<= (dist2d x y hx hy) SC2-BASE-RESOURCE-RADIUS)
+            (legal-mineral? x y (or (hash-ref mp 'mineral-contents #f) (hash-ref mp 'minerals 0)))
+            (not (raid-point-has-enemy? x y 9.5)) ; physics: mineral raid radius
+            (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
+            (for/and ([p (in-list active-nuke-pts)])
+              (> (dist2d x y (car p) (cdr p)) 13.0)))) ; physics: nuke keep-out
+
+     ;; Leave a safe stop only for a working base with a clear mining shuttle.
+     (define (receiving-line? th)
+       (define x (hash-ref th 'x))
+       (define y (hash-ref th 'y))
+       (and (< (hash-ref th 'assigned-harvesters 0)
+               (hash-ref th 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
+            (for/or ([mp (in-list (hash-ref patches-by-hall (cons x y) '()))]
+                     #:when (usable-patch? mp x y))
+              (define mx (hash-ref mp 'x))
+              (define my (hash-ref mp 'y))
+              (and (not (route-exposed? x y mx my))
+                   (not (route-exposed? mx my x y))))))
+
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
-                                  #:raiders [raiders '()] #:pursuers [pursuers raiders])
+                                  #:raiders [raiders '()] #:pursuers [pursuers raiders] #:from-shelter? [resume? #f])
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
        (define-values (sx sy)
@@ -2204,7 +2228,7 @@
                (values p n)
                (values best count))))
        (define shelter
-         (and (pair? miners)
+         (and (not resume?) (pair? miners)
               (air-raid-shelter
                step-fp sx sy rcx rcy raiders canon-unit-sym
                (lambda (x y tower)
@@ -2222,7 +2246,9 @@
                #:held-exit held-exit)))
        (define safe-adj-ths
          (and (not local-step) (not shelter)
-              (filter (lambda (th) (escape-clear? (hash-ref th 'x) (hash-ref th 'y)))
+              (filter (lambda (th)
+                        (and (or (not resume?) (receiving-line? th))
+                             (escape-clear? (hash-ref th 'x) (hash-ref th 'y))))
                       (safer-adj-ths-for tid thx thy))))
        (cond
          [local-step local-step]
@@ -2250,6 +2276,7 @@
           (define best-th (argmin score safe-adj-ths))
           (cons (safe-fl (hash-ref best-th 'x base-x) base-x)
                 (safe-fl (hash-ref best-th 'y base-y) base-y))]
+         [resume? #f]
          [else
           (define safe-turrets
             (filter (lambda (ab)
@@ -2420,18 +2447,14 @@
            (delay
              (and (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) (vector-ref bmeta 6))
                   (for/first ([mp (in-list (hash-ref patches-by-hall dst-xy '()))]
-                              #:when (exact-positive-integer? (hash-ref mp 'id #f))
-                              #:do [(define x (hash-ref mp 'x)) (define y (hash-ref mp 'y))]
-                              #:when (and (<= (dist2d x y dx-tgt dy-tgt) SC2-BASE-RESOURCE-RADIUS)
-                                          (legal-mineral? x y (or (hash-ref mp 'mineral-contents #f)
-                                                                  (hash-ref mp 'minerals 0)))
-                                          (not (raid-point-has-enemy? x y 9.5)) ; physics: mineral raid radius
-                                          (not (mineral-patch-in-hostile-effect-zone? x y zoned-keepout-circles))
-                                          (for/and ([p (in-list active-nuke-pts)])
-                                            (> (dist2d x y (car p) (cdr p)) 13.0)))) ; physics: nuke keep-out
+                              #:when (usable-patch? mp dx-tgt dy-tgt))
                     mp))))
+         (define clear-halls
+           (delay (for/list ([th (in-list (safer-adj-ths-for tid thx thy))])
+                    (cons (hash-ref th 'x) (hash-ref th 'y)))))
          (define due-ws '())
          (define stopped-ws '())
+         (define sheltered '())
          (define danger-radius
            (if (ormap (lambda (e) (long-range-raid-sym? (canon-unit-sym e))) raiders-now)
                14.5
@@ -2461,8 +2484,17 @@
                   (and (not clearing?)
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
+                ;; Preserve a confirmed crossing while it remains clear, even
+                ;; when a tower is still closer than the receiving hall.
+                (define active (and retry? (active-destination w tid)))
+                (define crossing?
+                  (and active (hash-has-key? patches-by-hall active)
+                       (not (member dst-xy (force clear-halls)))
+                       (member active (force clear-halls))
+                       (not (route-exposed? wx wy (hash-ref w 'order-target-x)
+                                            (hash-ref w 'order-target-y)))))
                 (define due-cmd?
-                  (and retry? in-danger-zone?
+                  (and retry? in-danger-zone? (not crossing?)
                        ;; A nearby idle worker has arrived. A miner with an
                        ;; active shuttle can still walk back into the raid.
                        (or (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
@@ -2480,6 +2512,15 @@
                    (when (and retry? (zero? w-ab) (not in-danger-zone?)
                               (raid-point-has-enemy? wx wy danger-radius))
                      (set! stopped-ws (cons w stopped-ws)))
+                   (when (and retry? (zero? w-ab) (not due-cmd?)
+                              (>= eff-cf 0) (>= (vector-length wv) 4)
+                              (real? (vector-ref wv 2)) (real? (vector-ref wv 3))
+                              (not (hash-has-key? patches-by-hall (cons (vector-ref wv 2) (vector-ref wv 3))))
+                              (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
+                              (not (set-member? safe-arrivals wid))
+                              (not (raid-point-has-enemy? wx wy danger-radius))
+                              (<= (dist2d wx wy (vector-ref wv 2) (vector-ref wv 3)) 4.0)) ; physics: confirmed arrival
+                     (set! sheltered (cons w sheltered)))
                    (when due-cmd?
                      (define patch (and (>= eff-cf 0) (force walk-patch)))
                      (define (toward-patch?)
@@ -2562,6 +2603,19 @@
                     (cons (mld-camera-spec 'raid-evac wcx wcy 1.24 #t 16)
                           out-cam-bids))]))
          (when (pair? due-ws) (dispatch-escape! due-ws dst-xy ""))
+         (when (pair? sheltered)
+           (define target
+             (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy sheltered
+                                  #:raiders raiders-now #:pursuers (vector-ref bmeta 6)
+                                  #:from-shelter? #t))
+           (when target
+             (define ready
+               (for/list ([w (in-list sheltered)]
+                          #:do [(define x (hash-ref w 'x)) (define y (hash-ref w 'y))]
+                          #:when (> (dist2d x y (car target) (cdr target)) 4.0) ; physics: arrival radius
+                          #:unless (route-exposed? x y (car target) (cdr target)))
+                 w))
+             (when (pair? ready) (dispatch-escape! ready target "-resume"))))
          ;; Recheck the path from the stopped workers. Their original line
          ;; can be on the other side of the attackers by now.
          (when (pair? stopped-ws)

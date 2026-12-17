@@ -7664,15 +7664,14 @@
     (define proxy-wtags (rt-cheese-proxy-worker-tags rt))
     (define select-builder
       (wsat:make-builder-selector step-fp our-ground-bfs base-x base-y worker-carrying-minerals-or-gas?))
+    (define (available-builders pool prefer-proxy?)
+      (wsat:builder-candidates
+       pool frame claimed-builders raid-evac-worker-ht
+       (hash-ref scout-st-top 'v2-scout-worker-id #f) pending-scout-wid proxy-wtags
+       prefer-proxy? ret-wht failed-builder-cd-ht))
     (define (pick-builder-worker tx ty [prefer-proxy? #f] #:pool [pool workers]
                                  #:mission [mission (if prefer-proxy? 'proxy 'construction)])
-      (define active-scout-wid (hash-ref scout-st-top 'v2-scout-worker-id #f))
-      (define cands
-        (wsat:builder-candidates
-         pool frame claimed-builders raid-evac-worker-ht
-         active-scout-wid pending-scout-wid proxy-wtags
-         prefer-proxy? ret-wht failed-builder-cd-ht))
-      (define best (select-builder cands tx ty mission))
+      (define best (select-builder (available-builders pool prefer-proxy?) tx ty mission))
       (when best (set-add! claimed-builders (hash-ref best 'id)))
       best)
 
@@ -8106,12 +8105,17 @@
           (min md (fast-dist2d qx qy
                                (exact->inexact (hash-ref eu 'x 9999.0)) ; physics: 9999 sentinel
                                (exact->inexact (hash-ref eu 'y 9999.0)))))) ; physics: 9999 sentinel
+      (define (recover-site? x y)
+        (or (eq? placement-dir 'in-main-safe)
+            (placement:home-pylon-order? canon-b0 placement-dir base-x base-y x y)))
       (define (safer-main-rear-site qx qy req-hw?)
         (if (not (eq? race 'Terran))
             (if (eq? canon-b0 'pylon)
-                (placement:recover-home-pylon
-                 step-fp base-x base-y qx qy map-grids step-mps step-geysers recent-bldg-death-sites
-                 (lambda (x y) (build-fallback-site-clear? bsym x y #:require-home-wall? req-hw?)))
+                (let ([candidates (available-builders workers #f)])
+                  (placement:recover-home-pylon
+                   step-fp base-x base-y qx qy map-grids step-mps step-geysers recent-bldg-death-sites
+                   (lambda (x y) (build-fallback-site-clear? bsym x y #:require-home-wall? req-hw?))
+                   #:reachable? (lambda (x y) (select-builder candidates x y 'construction))))
                 (cons qx qy))
             (let ()
               (define static-def-sym?
@@ -8436,7 +8440,7 @@
                          step-fp base-x base-y nat-x nat-y enemy-x enemy-y
                          fx fy map-grids step-mps step-geysers
                          (lambda (x y) (build-fallback-site-clear? bsym x y #:require-home-wall? #t)))]
-                       [(eq? placement-dir 'in-main-safe)
+                       [(recover-site? fx fy)
                         (safer-main-rear-site fx fy enforce-home-wall-guard?)]
                        [else (cons fx fy)])]
                     [fx (car solved-pt)]
@@ -8504,7 +8508,7 @@
          (if (and (not (eq? placement-dir 'in-main-safe))
                   (non-def-build-site-unsafe? bsym placement-dir fx fy))
              (resolve-structure-xy bsym 'in-main-safe #f)
-             (let* ([solved-pt (if (eq? placement-dir 'in-main-safe)
+             (let* ([solved-pt (if (recover-site? fx fy)
                                    (safer-main-rear-site fx fy enforce-home-offline-guard?)
                                    (cons fx fy))]
                     [fx (car solved-pt)]
@@ -14162,19 +14166,19 @@
                (>= enemy-combat-16t-val 800.0) ; governor-param: >=800.0 heavy enemy siege camp value within 16.0t
                (> enemy-combat-16t-val ally-def-val))) ; governor-param: enemy siege value exceeds local defense
         (define mine-quarantined-th? (set-member? quarantined-th-set tid))
+        ;; An active evacuation closes all jobs, including emergency gas fills.
+        (define lethal-threat?
+          (or (hash-has-key? raid-evac-state-ht tid)
+              mine-quarantined-th? outer-heavy-siege? nuke-on-base?))
         (define enter-thr?
-          (or (and (> enemy-aw-val 50.0) (> enemy-aw-val (* 1.25 ally-def-val))) ; governor-param: >1.25x enemy parity upper Schmitt band
-              (hash-has-key? raid-evac-state-ht tid)
-              mine-quarantined-th?
-              outer-heavy-siege?
-              base-hp-loss-48f?
-              nuke-on-base?))
+          (or lethal-threat? base-hp-loss-48f?
+              (and (> enemy-aw-val 50.0) (> enemy-aw-val (* 1.25 ally-def-val))))) ; governor-param: >1.25x enemy parity upper Schmitt band
         (define prev-thr-until (hash-ref th-schmitt-ht tid #f))
         (define thr?
           (cond
             [enter-thr?
              (when (> tid 0) (hash-set! th-schmitt-ht tid (+ frame (if (or outer-heavy-siege? mine-quarantined-th?) 224 112)))) ; pro-data: 224f siege/mine / 112f poke evacuation hysteresis
-             (if (or nuke-on-base? outer-heavy-siege? mine-quarantined-th?) 'lethal #t)]
+             (if lethal-threat? 'lethal #t)]
             [(and prev-thr-until (< frame prev-thr-until))
              (if (and (> (fast-dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t outer TownHall
                       (>= enemy-combat-16t-val 600.0) ; governor-param: >=600.0 sustained siege Schmitt band

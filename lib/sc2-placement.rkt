@@ -95,7 +95,7 @@
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
- pylon-powers-point? pylon-site-under-fire? recover-home-pylon
+ pylon-powers-point? pylon-site-under-fire? home-pylon-order? recover-home-pylon
  emergency-inmain-supply-anchor
  select-pylon-power-anchor
 
@@ -4664,15 +4664,23 @@
 (define (pylon-site-under-fire? fp x y)
   (structure-site-under-fire? fp x y 'pylon))
 
-;; Keep the planned site unless the enemy can already shoot it or it
-;; repeats a recent loss. Try to restore production from the safe side.
-(define (recover-home-pylon fp bx by px py grids patches geysers lost clear?)
+(define HOME-PYLON-RADIUS 15.0) ; physics: main supply placement limit
+
+(define (home-pylon-order? canon direction bx by x y)
+  (and (eq? canon 'pylon)
+       (memq direction '(main auto))
+       (<= (dist2d x y bx by) HOME-PYLON-RADIUS)))
+
+;; A clear foundation can still be on the far side of a hostile force.
+;; Preview access without claiming a Probe until the site is final.
+(define (recover-home-pylon fp bx by px py grids patches geysers lost clear?
+                            #:reachable? [reachable? (lambda (_x _y) #t)])
   (define (exposed? x y)
     (or (pylon-site-under-fire? fp x y)
         (for/or ([site (in-list lost)])
           (<= (dist2d x y (vector-ref site 0) (vector-ref site 1)) 2.5)))) ; physics: same-pad replacement
   (cond
-    [(not (exposed? px py)) (cons px py)]
+    [(and (not (exposed? px py)) (reachable? px py)) (cons px py)]
     [else
      (define-values (ok? w h path build height) (extract-map-grid-accessors grids))
      (define level (and ok? (procedure? height)
@@ -4691,12 +4699,13 @@
        (define d (dist2d x y bx by))
        (define restored
          (fp-grid-count-within allies x y 6.45 #:pred unpowered?)) ; physics: safe Pylon power radius
-       (when (and (<= d 15.0) ; physics: home supply placement limit
+       (when (and (<= d HOME-PYLON-RADIUS)
                   (or (> restored best-count) (and (= restored best-count) (< d best-dist)))
                   (not (exposed? x y))
                   (simcity-site-valid? 'pylon x y '() '() res '() ok? w h path build height level
                                        #:res-grid index #:corridors lanes)
-                  (clear? x y))
+                  (clear? x y)
+                  (reachable? x y))
          (set! best-count restored)
          (set! best-dist d)
          (set! best (cons x y))))

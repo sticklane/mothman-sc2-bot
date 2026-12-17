@@ -2759,6 +2759,35 @@
         (max sum-hatch-larva (length larva-pts) fp-larva)))
   (values per-hatch-ht tot-larva))
 
+;; Keep an observed intercept until the aircraft leaves the base or the
+;; Queen changes orders. Other Queens remain free to inject.
+(define (queen-intercepting-raider? fp q)
+  (and q (memv (hash-ref q 'order-ability-id 0) '(23 3674))
+       (fp-enemy-near-th-26? fp)
+       (pair? (frame-perception-enemy-air-combat fp))
+       (let* ([tag (hash-ref q 'order-target-id 0)]
+              [direct? (and (exact-positive-integer? tag) #t)]
+              [target (and direct? (fp-enemy-unit-by-tag fp tag))]
+              [x (if direct? (and target (hash-ref target 'x #f)) (hash-ref q 'order-target-x #f))]
+              [y (if direct? (and target (hash-ref target 'y #f)) (hash-ref q 'order-target-y #f))])
+         (and (real? x) (real? y)
+              (fp-grid-ormap-within
+               (frame-perception-enemy-all-grid fp) x y
+               4.0 ; physics: attack point rounding and aircraft movement
+               (lambda (e _d2)
+                 (and (or (not direct?) (equal? tag (fp-entry-tag e)))
+                      (fp-entry-air? e)
+                      (not (fp-entry-hallucination? e))
+                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                      (sc2-unit-can-attack-ground? (fp-entry-sym e))
+                      (fp-grid-ormap-within
+                       (frame-perception-ally-all-grid fp) (fp-entry-x e) (fp-entry-y e)
+                       18.0 ; physics: mineral line and approach
+                       (lambda (base _d2)
+                         (and (memq (fp-entry-sym base) '(hatchery lair hive))
+                              (fp-entry-ready-ally? base))))))
+               #:include-bldgs? #f)))))
+
 (define (plan-zerg-queen-macro-abilities
          #:queens queens
          #:hatcheries hatcheries
@@ -2784,8 +2813,9 @@
                #:when info)
       (if (and (frame-perception? fp)
                (not (macro-queen-info-close-combat? info))
-               (fp-active-enemy-combat-within? fp (macro-queen-info-x info) (macro-queen-info-y info)
-                                               10.0)) ; physics: same combat radius as the list input
+               (or (fp-active-enemy-combat-within? fp (macro-queen-info-x info) (macro-queen-info-y info)
+                                                   10.0) ; physics: same combat radius as the list input
+                   (queen-intercepting-raider? fp (fp-ally-unit-by-tag fp (macro-queen-info-tag info)))))
           (struct-copy macro-queen-info info [close-combat? #t])
           info)))
   (define h-infos

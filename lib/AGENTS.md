@@ -115,6 +115,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - End evacuation per worker at the safe receiving line even while the origin is threatened. Test arrivals beside outer mineral patches, workers still moving and a second attack. Verify that saturation regains control through an emitted Gather order.
   - Check whether a lone attacker can catch or kill a miner before calling for a full evacuation. Test injured workers, reinforcements, splash and a recent casualty.
   - When every exit is covered, check nearby shelter. Preserve a confirmed shelter while it stays safe. Test a small change in attacker position, an interrupted order, a short mining shuttle and a direct attack on the shelter.
+  - Close mineral and gas jobs together during evacuation. Recheck sheltered workers for a clear route to a working line. Test a blocked crossing, its reopening and the return to mining while the original attack continues.
   - At an admitted evacuation destination, check idle workers behind the hall as well as those near live patches. Keep workers in transit under defense control. Test a withheld move and a different destination.
   - Always gate version-specific SC2 abilities (`4.10` vs. `5.0+`, e.g. Interference Matrix, Microbial Shroud) against live game data; never spam channeled/unload/toggle orders without channel-lock cooldowns.
 

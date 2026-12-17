@@ -51,7 +51,8 @@
 
 (module+ test
   (require "../lib/perception/frame-perception.rkt"
-           (only-in "../lib/sc2-placement.rkt" pylon-site-under-fire? recover-home-pylon))
+           (only-in "../lib/plan/worker-saturation-policy.rkt" make-builder-selector)
+           (only-in "../lib/sc2-placement.rkt" pylon-site-under-fire? home-pylon-order? recover-home-pylon))
   (define (scene units buildings)
     (build-frame-perception 4800 '() '() units buildings #:race 'Protoss))
   (test-case "Range includes the Pylon footprint and excludes inactive weapons"
@@ -64,6 +65,34 @@
     (check-false (danger (list (hash-set (unit 905 'marine 42.0 40.0) 'hallucination? #t)) '()))
     (check-true (danger (list (unit 906 'marine 46.0 40.0)) '()))
     (check-false (danger (list (unit 906 'marine 47.0 40.0)) '())))
+  (test-case "Home recovery respects remote and explicit wall orders"
+    (define (local? direction x) (home-pylon-order? 'pylon direction 32.5 32.5 x 35.0))
+    (check-true (local? 'auto 46.0))
+    (check-true (local? 'main 37.0))
+    (check-false (local? 'auto 60.0))
+    (check-false (local? 'natural-wall 43.0))
+    (check-false (local? 'proxy 41.0)))
+  (test-case "A safe foundation across a firing lane needs a reachable builder"
+    (define preferred '(44.0 . 33.0))
+    (define probe (unit 7 'probe 29.0 35.0))
+    (define gateway (hash-set (unit 8 'gateway 38.5 30.5) 'powered? #f))
+    (define (pick enemy)
+      (define fp (build-frame-perception 4800 (list probe) (list gateway) enemy '() #:race 'Protoss))
+      (define select (make-builder-selector fp #f 32.5 32.5 (lambda (_) #f)))
+      (define (reachable? x y) (select (list probe) x y 'construction))
+      (define (clear? x y)
+        (and (> (+ (sqr (- x 38.5)) (sqr (- y 30.5))) (sqr 3.5))
+             (> (+ (sqr (- x 32.5)) (sqr (- y 32.5))) (sqr 4.5))))
+      (check-false (pylon-site-under-fire? fp (car preferred) (cdr preferred)))
+      (define site
+        (recover-home-pylon fp 32.5 32.5 (car preferred) (cdr preferred) #f '() '() '() clear?
+                            #:reachable? reachable?))
+      (check-true (clear? (car site) (cdr site)))
+      (check-equal? (reachable? (car site) (cdr site)) probe)
+      (check-true (<= (+ (sqr (- (car site) 38.5)) (sqr (- (cdr site) 30.5))) (sqr 6.45)))
+      site)
+    (check-not-equal? (pick (list (unit 9 'marine 36.0 35.0))) preferred)
+    (check-equal? (pick '()) preferred))
   (test-case "A recent loss changes the site even after the raider leaves"
     (define (pick lost clear?)
       (recover-home-pylon (scene '() '()) 32.5 32.5 40.0 38.0 #f '() '() lost clear?))

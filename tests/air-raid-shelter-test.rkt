@@ -8,7 +8,8 @@
 (define (retreat race tower #:x [x 49.0] #:progress [progress 1.0]
                   #:two-raiders? [two-raiders? #f] #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
                   #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f]
-                  #:contact-gap? [gap? #f])
+                  #:contact-gap? [gap? #f] #:receiving? [receiving? #f]
+                  #:blocked? [blocked? #f] #:reopen? [reopen? #f] #:finish? [finish? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
           [else (values 'probe 'nexus)]))
@@ -33,9 +34,16 @@
     (hash 'frame 11000 'race race 'enemy-race 'Terran
           'base-x 44.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
           'natural-x 90.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
-          'expansion-pads '((44.0 . 40.0) (90.0 . 40.0)) 'mineral-patches minerals
+          'expansion-pads '((44.0 . 40.0) (90.0 . 40.0)) 'mineral-patches
+          (if receiving?
+              (append minerals
+                      (for/list ([i (in-range 8)])
+                        (hash-set (point (+ 8100 i) 'mineral-field 95.0 (+ 36.5 i) 1500)
+                                  'mineral-contents 1500)))
+              minerals)
           'ally-buildings (list (point 1 hall 44.0 40.0 1500)
-                                (point 2 hall 90.0 40.0 1500)
+                                (hash-set (point 2 hall 90.0 40.0 1500)
+                                          'ideal-harvesters (if receiving? 16 0))
                                 (hash-set* (point 3 tower x 40.0 200)
                                            'build-progress progress 'powered? powered?))
           'ally-units workers 'enemy-units '()))
@@ -44,29 +52,47 @@
     (for/list ([w (in-list workers)])
       (hash-set* w 'x (if (and edge? (= (hash-ref w 'id) 104)) 47.5 51.0)
                  'order-ability-id 0)))
+  (define departure #f)
+  (define mining? #f)
   (define (workers-at f)
-    (cond [(and chase (>= f 11116)) arrived]
+    (cond [(and finish? departure)
+           (for/list ([w (in-list arrived)])
+             (define elapsed (- f departure))
+             (if (< elapsed 224)
+                 (hash-set* w 'x (+ 51.0 (* elapsed 0.16)) 'order-ability-id 16
+                            'order-target-x 90.0 'order-target-y 40.0)
+                 (hash-set w 'x 88.0)))]
+          [(and chase (>= f 11116)) arrived]
           [(and arrive? (>= f 11052)) arrived]
           [else workers]))
   ;; After the group has crossed the tower, the aircraft closes from
   ;; the west. Keep the workers still so any second departure is visible.
   (define (opposition f)
-    (cond [(and gap? (<= 11052 f 11088)) '()]
+    (cond [(and blocked? (or (not reopen?) (< f 11132)))
+           (cons (point 535 'marine 72.0 40.0 45) enemies)]
+          [(and gap? (<= 11052 f 11088)) '()]
           [(and chase (>= f 11116))
            (list (hash-set* (car enemies) 'x chase 'cloak (if hidden? 1 2)))]
           [else enemies]))
   (define targets
-    (for*/list ([f (in-range 11020 (if chase 11200 11100) 4)]
+    (for*/list ([f (in-range 11020 (cond [finish? 11520] [(or chase receiving?) 11200] [else 11100]) 4)]
                 [cmd (in-list
                       (fairplay-step-result-wire-unit-commands
                        (hash-ref (step-live-bot-runtime!
                                   rt (hash-set* obs 'frame f 'enemy-units (opposition f)
                                                  'ally-units (workers-at f)))
                                  'fairplay-step-result)))]
+                #:do [(when (and finish? departure (>= (- f departure) 224)
+                                 (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                                 (<= 8100 (fairplay-unit-cmd-target-unit-tag cmd) 8107))
+                        (set! mining? #t))]
                 #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                             (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))
                             (andmap (lambda (id) (<= 100 id 111)) (fairplay-unit-cmd-unit-tags cmd))))
+      (when (and finish? (> (fairplay-unit-cmd-target-x cmd) 85.0))
+        (unless departure (set! departure f)))
       (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
+  (when finish? (check-true mining?))
   (check-not-equal? targets '())
   targets)
 
@@ -202,3 +228,60 @@
       (check-true (> (max (abs (- x 142.5)) (abs (- y 33.5))) 2.875))
       (check-true (> (cdr (target #:progress 0.8)) 50.0))
       (check-true (> (cdr (target #:hidden? #t)) 50.0)))))
+
+(test-case "Shelter buys time to reach a working mineral line"
+  (define (path blocked? reopen?)
+    (retreat 'Zerg 'spore-crawler #:arrive? #t #:receiving? #t
+             #:blocked? blocked? #:reopen? reopen?))
+  (define (reaches? path)
+    (and (< 49.0 (caar path) 52.0)
+         (for/or ([p (in-list path)]) (< (abs (- (car p) 90.0)) 1.0))))
+  (check-true (reaches? (path #f #f)))
+  (check-false (reaches? (path #t #f)))
+  (check-true (reaches? (path #t #t))))
+
+(test-case "A sheltered group finishes the crossing and mines while the Banshee stays"
+  (define path (retreat 'Zerg 'spore-crawler #:arrive? #t #:receiving? #t #:finish? #t))
+  (check-= (caar path) 51.0 1.0)
+  ;; The controller can retry the first move before the workers arrive.
+  (define crossed? #f)
+  (for ([p (in-list path)])
+    (when (> (car p) 85.0) (set! crossed? #t))
+    (check-= (car p) (if crossed? 90.0 51.0) 1.0))
+  (check-true crossed?))
+
+(test-case "An evacuated base cannot recall miners to gas until the raid clears"
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define (point id type x y hp)
+    (hash 'id id 'type type 'x x 'y y 'hp hp 'max-hp hp))
+  (define ws
+    (for/list ([i (in-range 28)])
+      (define home? (< i 12))
+      (hash-set* (point (+ 100 i) 'drone (if home? 39.0 87.0) (+ 37.25 (* 0.5 (modulo i 12))) 40)
+                 'order-ability-id 3666 'order-target-tag (if home? 8000 8100))))
+  (define obs
+    (hash 'race 'Zerg 'enemy-race 'Terran
+          'base-x 44.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+          'natural-x 90.0 'natural-y 40.0 'minerals 200 'gas 0 'supply-used 28 'supply-cap 40
+          'expansion-pads '((44.0 . 40.0) (90.0 . 40.0))
+          'mineral-patches
+          (for*/list ([tag '(8000 8100)] [i (in-range 8)])
+            (hash-set (point (+ tag i) 'mineral-field (if (= tag 8000) 38.0 95.0) (+ 36.5 i) 1500)
+                      'mineral-contents 1500))
+          'ally-buildings
+          (list (point 1 'hatchery 44.0 40.0 1500)
+                (hash-set* (point 2 'hatchery 90.0 40.0 1500) 'assigned-harvesters 16 'ideal-harvesters 16)
+                (point 3 'spore-crawler 49.0 40.0 200)
+                (point 4 'spawning-pool 44.0 33.0 1000)
+                (hash-set* (point 5 'extractor 49.0 45.0 500)
+                           'vespene-contents 1500 'assigned-harvesters 0 'ideal-harvesters 3))
+          'ally-units ws))
+  (define enemies (list (hash-set* (point 501 'banshee 34.0 40.0 140) 'flying? #t 'cloak 1)))
+  (define (gas-orders first last contacts)
+    (for*/list ([f (in-range first last 8)]
+                #:do [(define step (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units contacts)))]
+                [cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result)))]
+                #:when (eqv? 5 (fairplay-unit-cmd-target-unit-tag cmd)))
+      (list f (fairplay-unit-cmd-unit-tags cmd))))
+  (check-equal? (gas-orders 11020 11320 enemies) '())
+  (check-not-equal? (gas-orders 11320 11800 '()) '()))
