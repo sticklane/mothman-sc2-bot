@@ -27,6 +27,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
 - **Rules:**
   - `build-frame-perception` MUST be called **once per frame** at runtime step entry and passed/consumed across L2, L3, and L4 (`PERCEPTION_WIRED=OK`).
   - **No redundant per-frame raw-list scans:** Do not write new `O(N^2)` radius scans, bespoke spatial grids, or repeated `(count (lambda ...) ally-units)` loops in L2/L3/L4 when Layer 1 exposes (or can cleanly expose) that signal. If a new per-frame signal is needed by multiple consumers, add it once in Layer 1.
+  - Attribute reveals by alliance and coverage in Layer 1. Use the live effect radius or spell specification. A hostile scan can expose our units but cannot confirm an enemy base is empty. Test both sides, partial coverage, movement and expiry, including reused squad verdicts.
   - Typed Racket modules MUST consume Layer 1 through `frame-perception-typed.rkt` (`#:opaque`) so typed/untyped boundaries incur zero chaperone overhead.
   - Keep `frame-perception.rkt` a leaf module (only `racket/base`, `racket/flonum`, `racket/fixnum`, `racket/vector`; zero cyclic requires).
 
@@ -92,6 +93,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Check weapon eligibility per member before a direct attack consumes the squad's order budget. A mixed selection can contain units that cannot hit the chosen target. Preserve legal shots at targets vulnerable to both air and ground weapons.
   - When holding distance, use the same range and readiness checks to form the firing group and issue its volley. Test an escort already in range, one outside range and a mixed group on cooldown. For caster approaches, a reserved target can still fire at the next caster.
   - Keep reservations separate from confirmed orders. A proposal may reserve a worker. Only a matching emitted order can update the confirmed frame and destination together. Recheck current orders and hazards before retaining a route. Test lost contact, a safe route reopening and a new threat closing the active route through the live command path.
+  - Check the same weapon range and live hazards on both sides of the camera boundary. Test a retreat with only the escorts in view, an uncovered retreat, an expiring mode commitment and an immediate escape.
   - Plan pickups once per fleet. Honor the same passenger claims for approaches and loads across all rescue candidates. An idle ship does not trigger a second independent evaluation. Test two ships with one and two passengers.
   - Never make macro/economy spend decisions inside Layer 4.
   - Rank evacuation destinations from current hazards and each worker's confirmed active order. A partial selection must not erase other workers' progress. Test interruptions at both ends of the selection, a fully interrupted group and a new threat on the active route.

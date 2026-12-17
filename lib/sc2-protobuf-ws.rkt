@@ -3279,6 +3279,7 @@
 (define (fallback-effect-radius sym)
   (sc2-live-effect-radius
    sym (case sym
+         [(scanner-sweep) (sc2-spell-effect-radius sym)]
          [(liberator-defender-zone-setup liberator-defender-zone) 5.0] ; physics: Defender Zone radius
          [else 1.5]))) ; physics: existing Psi Storm fallback
 

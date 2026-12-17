@@ -25,6 +25,7 @@
          "obstacle-clearing.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
+         "live-hazards.rkt"
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   MORPH-LIBERATOR-AG-ABILITY-ID
@@ -192,22 +193,6 @@
 (define SALIENCE-MAIN-STAGE 0.55)          ; governor-param: pre-contact concave/siege staging salience
 (define SALIENCE-TRANSIT 0.15)             ; governor-param: low salience for routine transit/regroup
 (define VIEWPORT-EDGE-STEP-TILES 7.5)      ; physics: 7.5t in-viewport step vector when minimap cd is active
-
-(define LIVE-HAZARD-EFFECT-SYMS
-  (hasheq 'psi-storm #t 'psionic-storm #t
-          'purification-nova #t 'disruptor-nova #t 'purification-nova-explosion #t
-          'corrosive-bile #t 'blinding-cloud #t 'nuke-persistent #t
-          'liberator-defender-zone #t 'liberator-defender-zone-setup #t
-          'lurker-spines #t 'parasitic-bomb #t
-          'guardian-shield #t))
-
-(define GROUND-ONLY-HAZARD-SYMS
-  (hasheq 'liberator-defender-zone #t 'liberator-defender-zone-setup #t
-          'blinding-cloud #t 'purification-nova #t 'disruptor-nova #t
-          'purification-nova-explosion #t 'lurker-spines #t 'baneling #t))
-
-(define AIR-ONLY-HAZARD-SYMS
-  (hasheq 'parasitic-bomb #t))
 
 (define HAZARD-SPLIT-DEBOUNCE-FRAMES 8)    ; pro-data: 8f 2-box hazard split debounce aligned with FAIRPLAY-2BOX-SPLIT-CD-LOOPS
 (define HAZARD-NEW-AOE-RESPLIT-FRAMES 6)   ; pro-data: <=6f fast re-split when a distinct new AoE lands on units
@@ -451,31 +436,6 @@
 ;; 3. Camera Salience Requests (`camera-salience-request`)
 ;; -----------------------------------------------------------------------------
 
-(define (effect-friendly-in-micro? ef)
-  (or (eq? (hash-ref ef 'friendly? #f) #t)
-      (let ([al (hash-ref ef 'alliance #f)])
-        (or (eqv? al 1) (eqv? al 2) (eq? al 'self) (eq? al 'ally) ; physics: Alliance.Self and Alliance.Ally
-            (equal? al "Self") (equal? al "Ally")))))
-
-(define (default-hazard-effect-radius et)
-  (case et
-    [(liberator-defender-zone liberator-defender-zone-setup) 5.0] ; physics: 5.0t Liberator Defender Zone radius
-    [(nuke-persistent) 8.0] ; physics: 8.0t Tactical Nuke blast radius
-    [(parasitic-bomb) 3.0]  ; physics: 3.0t SC2 Parasitic Bomb air splash radius
-    [(corrosive-bile) 1.5]  ; physics: 0.5t splash + 1.0t step buffer
-    [else 2.0]))            ; physics: 2.0t Psi Storm / Blinding Cloud radius
-
-(define (disruptor-phased-fp-entry? fe)
-  (define sym (fp-entry-sym fe))
-  (or (eq? sym 'disruptor-phased)
-      (and (not (fp-entry-bldg? fe))
-           (memq sym '(unknown unit other))
-           (let ([u (fp-entry-unit fe)])
-             (and (hash? u)
-                  (or (equal? (hash-ref u 'unit_type #f) 733) ; physics: SC2 733 DisruptorPhased
-                      (equal? (hash-ref u 'type-id #f) 733) ; physics: SC2 733 DisruptorPhased
-                      (equal? (hash-ref u 'unit-type-id #f) 733))))))) ; physics: SC2 733 DisruptorPhased
-
 (define (parasitic-bomb-dummy-fp-entry? fe)
   (define sym (fp-entry-sym fe))
   (or (eq? sym 'parasitic-bomb-dummy)
@@ -507,23 +467,11 @@
                    (fl<= (dist2d px py (first hz) (second hz)) 0.75))) ; physics: 0.75t Parasitic Bomb center dedup
       (set! out (cons (list px py 3.0 'parasitic-bomb) out)))) ; physics: 3.0t SC2 Parasitic Bomb splash radius
   (for ([ef (in-list effects)] #:when (hash? ef))
-    (define raw-et (hash-ref ef 'type (hash-ref ef 'name 'none)))
-    (define et
-      (if (and (eq? raw-et 'none) (eqv? (hash-ref ef 'effect-id (hash-ref ef 'id 0)) 7)) ; physics: SC2 EffectId 7 NukePersistent
-          'nuke-persistent
-          raw-et))
-    (define friendly? (effect-friendly-in-micro? ef))
-    (define ignore-effect?
-      (or (eq? et 'guardian-shield) ; friendly/enemy Guardian Shield is an armor aura, never a flee hazard
-          (and friendly?
-               (memq et '(blinding-cloud liberator-defender-zone liberator-defender-zone-setup parasitic-bomb lurker-spines)))))
-    (when (and (hash-ref LIVE-HAZARD-EFFECT-SYMS et #f)
-               (not ignore-effect?))
+    (define et (live-hazard-type ef))
+    (when et
       (define ex (to-fl (hash-ref ef 'x cx) cx))
       (define ey (to-fl (hash-ref ef 'y cy) cy))
-      (define def-r (default-hazard-effect-radius et))
-      (define raw-r (to-fl (hash-ref ef 'radius def-r) def-r))
-      (define er (flmax 1.2 (if (fl> raw-r 0.0) raw-r def-r))) ; physics: 1.2t minimum AoE radius floor
+      (define er (live-hazard-radius ef et))
       (when (point-in-hazard-scan? ex ey er)
         (set! out (cons (list ex ey er et) out)))))
   ;; Include live enemy and allied Purification Novas (`disruptor-phased`) and Parasitic Bomb dummies/buff-132 flyers

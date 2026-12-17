@@ -20,6 +20,7 @@
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
+         "live-hazards.rkt"
          (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq)
          "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point)
@@ -2105,10 +2106,36 @@
      (or (fl< req-e-val SIEGE-FORWARD-UNSIEGE-MIN-ENEMY-VAL)
          (fl>= ally-screen-val (fl* SIEGE-FORWARD-UNSIEGE-SCREEN-RATIO req-e-val)))]))
 
+(define (lurker-weapon-range seismic?)
+  (if seismic? LURKER-BURROW-UPGRADED-RANGE 8.0)) ; physics: base Lurker spine reach
+
+;; A retreat can move the camera to the escorts while a newly burrowed
+;; Lurker is still covering them. Allow an immediate exit from danger.
+(define (lurker-covering-retreat? fp u x y reach effects)
+  (and (fl> (uh-hp-frac u) EMERGENCY-SAVE-EHP-FRAC)
+       (fp-grid-ormap-within
+        (frame-perception-enemy-ground-grid fp) x y reach
+        (lambda (e _d2)
+          (define target (fp-entry-unit e))
+          (and (real-enemy-combat-fp-entry? e)
+               (enemy-hash-live-visible? target)
+               (not (eqv? (hash-ref target 'cloak #f) 1)) ; sc2-constant: undetected
+               (not (hash-ref target 'is-shimmer? #f)))))
+       (not (for/or ([eff (in-list effects)] #:when (hash? eff))
+              (define kind (live-hazard-type eff))
+              (and kind (not (hash-ref AIR-ONLY-HAZARD-SYMS kind #f))
+                   (fl<= (dist2d x y (to-fl (hash-ref eff 'x #f) x) (to-fl (hash-ref eff 'y #f) y))
+                         (fl+ (unit-collision-radius 'lurker) (live-hazard-radius eff kind))))))
+       ;; Purification Nova travels as a unit and can hit either player.
+       (not (for/or ([grid (in-list (list (frame-perception-enemy-all-grid fp)
+                                          (frame-perception-ally-all-grid fp)))])
+              (fp-grid-ormap-within grid x y 2.2 ; physics: Nova blast and dodge margin
+                                    (lambda (e _) (disruptor-phased-fp-entry? e)))))))
+
 (define (pass-0d-offscreen-unroot-main!
          fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
          push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn
-         [owm-stale-sec -1.0] [m-trk0d #f])
+         lurker-reach effects [owm-stale-sec -1.0] [m-trk0d #f])
   (define sid (squad-view-id squad-view))
   (define sstate (squad-view-state squad-view))
   (define scx (squad-view-centroid-x squad-view))
@@ -2236,6 +2263,10 @@
                    (not (hash-has-key? acted-tags uid))
                    (not hold-tank-sieged?)
                    (not hold-wm-burrowed?)
+                   (not (and retreating-main? (eq? unroot-ab 'lurker-unburrow)
+                             (<= 0 pf frame)
+                             (< (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES)
+                             (lurker-covering-retreat? fp u ux uy lurker-reach effects)))
                    (or melee-overrun?
                        wm-emergency-escape?
                        (and wm-dwell-358-ok? wm-reload-safe?)
@@ -3939,6 +3970,7 @@
        fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
        push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
        (lambda () rem-off-batches)
+       (lurker-weapon-range lurker-seismic0d?) effects
        owm-enemy-staleness-sec
        (squad-ability-state-mode-tracker st)))
     (when (> rem-off-batches 0)
@@ -5268,8 +5300,7 @@
          (cond [lurker-seismic? LURKER-BURROW-UPGRADED-RANGE]
                [lurker-talons? LURKER-BURROW-TALONS-RANGE]
                [else LURKER-BURROW-BASE-RANGE]))
-       (define lurker-weapon-r
-         (if lurker-seismic? 10.0 8.0)) ; physics: 8.0t base vs 10.0t Seismic Spines Lurker weapon range
+       (define lurker-weapon-r (lurker-weapon-range lurker-seismic?))
        (define (lurker-unit? u)
          (not (not (memq (uh-sym u) '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))))
        (define (lurker-burrowed-pred? u)

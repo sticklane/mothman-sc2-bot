@@ -517,10 +517,10 @@
   (define h (u-raw-hash u))
   (and (hash? h) (eq? (hash-ref h 'hallucination? (hash-ref h 'is-hallucination #f)) #t)))
 
-(define (u-undetected-stealth? u prof opp-has-detection?)
+(define (u-undetected-stealth? u prof opp-has-detection? revealed-tags)
   (define h (u-raw-hash u))
   (define cloak-val (and (hash? h) (hash-ref h 'cloak (hash-ref h 'cloak-state #f))))
-  (define explicit-detected? (and (hash? h) (eq? (hash-ref h 'detected? #f) #t)))
+  (define explicit-detected? (and (hash? h) (fp-explicitly-detected? h)))
   (define explicitly-undetected?
     (or (eqv? cloak-val 1) ; sc2-constant: CloakState Cloaked (undetected = 1, CloakedDetected = 2)
         (eq? cloak-val 'cloaked-undetected)
@@ -537,7 +537,8 @@
         (and (sim-unit-profile-innate-cloak? prof) (u-burrowed? u))))
   (cond
     [explicit-detected? #f]
-    [(or explicitly-undetected? innate-or-burrowed-stealth?) (not (force opp-has-detection?))]
+    [(or explicitly-undetected? innate-or-burrowed-stealth?)
+     (not (or (hash-ref revealed-tags (u-tag u) #f) (force opp-has-detection?)))]
     [else #f]))
 
 (define (has-upgrade-sym? upgs sym)
@@ -667,7 +668,7 @@
     [(hash-has-key? h 'cargo-space-taken) #f]
     [else #t]))
 
-(define (build-side-buckets units bldgs locus-x locus-y opp-has-det? include-workers?
+(define (build-side-buckets units bldgs locus-x locus-y opp-has-det? revealed-tags include-workers?
                             [horizon-tiles SIM-ENGAGE-HORIZON-TILES]
                             #:enemy-side? [enemy-side? #f]
                             #:ref-enemy-xy [ref-enemy-xy #f]
@@ -776,7 +777,7 @@
                  (let ([spd (effective-bucket-speed prof side-upgs #f)])
                    (or (fl<= spd 0.1)
                        (fl>= (fl/ trail-dist spd) 4.5))))) ; physics: >= 4.5s walk-in delay misses frontline vanguard clash
-          (define undet? (u-undetected-stealth? rec prof opp-has-det?))
+          (define undet? (u-undetected-stealth? rec prof opp-has-det? revealed-tags))
           ;; Skip non-weapon, non-caster, non-sustain support hulls (and unloaded enemy Medivacs with 0 bio) from bucket dilution
           (when (and (not trail-too-late?)
                      (or (not is-tumor?) (not undet?))
@@ -2136,6 +2137,7 @@
        (fl< lp 0.80))) ; pro-data: < 0.80 local parity breakoff threshold
 
 (define (simulate-squad-engagement ally-units enemy-units
+                                   #:revealed-tags [revealed-tags #hasheqv()]
                                    #:ally-buildings [ally-buildings '()]
                                    #:enemy-buildings [enemy-buildings '()]
                                    #:ally-upgrades [ally-upgrades '()]
@@ -2218,12 +2220,12 @@
                          (fl* 20.0 20.0)))) ; physics: 20.0t static defense participation radius
                ally-buildings))
      (define a-buckets
-       (build-side-buckets ally-units local-ally-bldgs amx amy enemy-has-det? include-ally-workers?
+       (build-side-buckets ally-units local-ally-bldgs amx amy enemy-has-det? revealed-tags include-ally-workers?
                            SIM-ENGAGE-HORIZON-TILES
                            #:ref-enemy-xy (cons emx emy)
                            #:side-upgrades ally-upgrades))
      (define real-e-buckets
-       (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? #f
+       (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? revealed-tags #f
                            SIM-ATTACK-RAY-HORIZON-TILES
                            #:enemy-side? #t
                            #:side-upgrades enemy-upgrades))
@@ -3018,6 +3020,7 @@
      (define fp-sup-used (exact-round (to-fl (frame-perception-supply-used fp) 0.0)))
      (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
                                 enemy-units
+                                #:revealed-tags (frame-perception-revealed-tags fp)
                                 #:ally-buildings ally-sdef
                                 #:enemy-buildings enemy-bldgs
                                 #:ally-upgrades ally-upgrades

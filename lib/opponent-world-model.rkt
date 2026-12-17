@@ -30,7 +30,7 @@
          racket/string
          "sc2-game-constants.rkt"
          (only-in "perception/frame-perception.rkt"
-                  frame-perception?
+                  frame-perception? fp-scan-side fp-scan-radius
                   frame-perception-enemy-near-th-38?
                   fp-ally-army-supply
                   fp-ally-combat-centroid
@@ -2251,6 +2251,11 @@
                  (and (hash-has-key? au 'max-hp)
                       (< cur-hp (- (exact->inexact (hash-ref au 'max-hp cur-hp)) 0.5))))))
       (or hit? grav? took-air-dmg?)))
+  (define friendly-scans
+    (let ([effects (hash-ref obs 'effects '())])
+      (if (pair? effects)
+          (filter (lambda (e) (eq? (fp-scan-side e) 'ally)) effects)
+          '())))
   (define phoenix-inside-det-85?
     (and (pair? vis-phoenix-pts)
          (or (for/or ([au (in-list ally-units)] #:when (hash? au))
@@ -2266,18 +2271,10 @@
                           [ay (exact->inexact (hash-ref ab 'y base-y))])
                       (for/or ([pt (in-list vis-phoenix-pts)])
                         (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: strictly <= 8.5t^2 inside static detector range
-             (let ([effs (hash-ref obs 'effects '())])
-               (and (list? effs)
-                    (for/or ([ef (in-list effs)] #:when (hash? ef))
-                      (and (or (eq? (hash-ref ef 'type #f) 'scanner-sweep)
-                               (equal? (hash-ref ef 'effect-id #f) 6)
-                               (equal? (hash-ref ef 'id #f) 6))
-                           (real? (hash-ref ef 'x #f))
-                           (real? (hash-ref ef 'y #f))
-                           (let ([sx (exact->inexact (hash-ref ef 'x))]
-                                 [sy (exact->inexact (hash-ref ef 'y))])
-                             (for/or ([pt (in-list vis-phoenix-pts)])
-                               (<= (dist2 sx sy (car pt) (cdr pt)) 72.25)))))))))) ; physics: strictly <= 8.5t^2 inside Scanner Sweep range
+             (for/or ([ef (in-list friendly-scans)])
+               (define r (min 8.5 (fp-scan-radius ef))) ; physics: same inner confirmation radius as detectors
+               (for/or ([pt (in-list vis-phoenix-pts)])
+                 (<= (dist2 (hash-ref ef 'x) (hash-ref ef 'y) (car pt) (cdr pt)) (* r r)))))))
   (define prev-phx-det-f (hash-ref ring-st 'non-halluc-phoenix-det-last-frame -9999)) ; physics: uninitialized frame sentinel
   (define prev-phx-det-streak (hash-ref ring-st 'non-halluc-phoenix-det-streak 0))
   (define phx-det-streak-now
@@ -3157,22 +3154,11 @@
                            (real? (hash-ref b 'x #f))
                            (real? (hash-ref b 'y #f))))
       (cons (exact->inexact (hash-ref b 'x)) (exact->inexact (hash-ref b 'y)))))
-  (define scanner-sweep-pts
-    (let ([effs (hash-ref obs 'effects '())])
-      (if (list? effs)
-          (for/list ([ef (in-list effs)]
-                     #:when (and (hash? ef)
-                                 (or (eq? (hash-ref ef 'type #f) 'scanner-sweep)
-                                     (equal? (hash-ref ef 'effect-id #f) 6)
-                                     (equal? (hash-ref ef 'id #f) 6))
-                                 (real? (hash-ref ef 'x #f))
-                                 (real? (hash-ref ef 'y #f))))
-            (cons (exact->inexact (hash-ref ef 'x)) (exact->inexact (hash-ref ef 'y))))
-          '())))
   (define (ally-or-scan-sees-point? px py r2 [pz #f])
     (or (fast-ally-sees? px py r2 (or pz (resolve-pad-z px py #f)))
-        (for/or ([sp (in-list scanner-sweep-pts)])
-          (<= (dist2 (car sp) (cdr sp) px py) 169.0))))
+        (for/or ([ef (in-list friendly-scans)])
+          (define r (fp-scan-radius ef))
+          (<= (dist2 (hash-ref ef 'x) (hash-ref ef 'y) px py) (* r r)))))
   (define (visible-enemy-th-near? px py r2)
     (for/or ([pt (in-list visible-enemy-th-pts)])
       (<= (dist2 (car pt) (cdr pt) px py) r2)))

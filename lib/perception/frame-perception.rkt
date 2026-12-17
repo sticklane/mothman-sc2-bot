@@ -43,6 +43,7 @@
  fp-unit-total-hp
  fp-unit-max-total-hp
  fp-prismatic-aligned?
+ fp-scan-side fp-scan-radius fp-explicitly-detected?
 
  ;; Shared Spatial Grid Queries
  fp-grid-count
@@ -590,6 +591,7 @@
    ally-by-tag
    enemy-by-tag
    prismatic-alignment-tags
+   revealed-tags
    ;; Aggregate army & macro signals
    ally-army-supply
    ally-army-val
@@ -1211,7 +1213,31 @@
        (or (active? (hash-ref u 'buffs #f))
            (active? (hash-ref u 'buff-ids #f)))))
 
+;; A reveal belongs to the player who can see the target. An effect with
+;; no ownership evidence must not give either player free detection.
+(define (fp-scan-side e)
+  (and (hash? e)
+       (or (eqv? (hash-ref e 'effect-id (hash-ref e 'id #f)) 6) ; sc2-constant: Scanner Sweep
+           (eq? (hash-ref e 'type #f) 'scanner-sweep))
+       (rational? (hash-ref e 'x #f)) (rational? (hash-ref e 'y #f))
+       (case (hash-ref e 'alliance #f)
+         [(1 2 self ally) 'ally] ; sc2-constant: Self and Ally
+         [(4 enemy) 'enemy] ; sc2-constant: Enemy
+         [else (and (eq? (hash-ref e 'friendly? #f) #t) 'ally)])))
+
+(define (fp-scan-radius e)
+  (define r (hash-ref e 'radius #f))
+  (if (and (rational? r) (positive? r)) (exact->inexact r)
+      13.0)) ; physics: Scanner Sweep radius when replay data omits the field
+
+(define (fp-explicitly-detected? u)
+  (or (eq? (hash-ref u 'detected? #f) #t)
+      (case (or (hash-ref u 'cloak #f) (hash-ref u 'cloak-state #f))
+        [(2 cloaked-detected) #t] ; sc2-constant: CloakedDetected
+        [else #f])))
+
 (define (build-frame-perception frame ally-units ally-bldgs enemy-units enemy-bldgs
+                                #:effects [effects '()]
                                 #:map-grids [map-grids #f]
                                 #:minerals [minerals 0]
                                 #:vespene [vespene 0]
@@ -1234,6 +1260,9 @@
   (define enemy-by-tag (make-hasheqv))
   ;; Tags distinguish changes to individual squads even if the total is unchanged.
   (define prismatic-alignment-tags '())
+  (define revealed-tags #hasheqv())
+  (define (record-reveal! tag)
+    (when (> tag 0) (set! revealed-tags (hash-set revealed-tags tag #t))))
 
   ;; Pre-indexed 4.0t spatial grid builders
   (define ally-ground-cells (make-hasheqv))
@@ -1324,6 +1353,7 @@
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
             (hash-set! ally-by-tag tag u))
+          (when (fp-explicitly-detected? u) (record-reveal! tag))
           (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
             (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (unless hall?
@@ -1506,6 +1536,7 @@
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
             (hash-set! enemy-by-tag tag u))
+          (when (fp-explicitly-detected? u) (record-reveal! tag))
           (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
             (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (hash-inc! enemy-counts sym)
@@ -1710,6 +1741,19 @@
   (define ally-all-grid (finalize-grid ally-all-cells ally-all-rev))
   (define enemy-ground-grid (finalize-grid enemy-ground-cells enemy-ground-rev))
   (define enemy-all-grid (finalize-grid enemy-all-cells enemy-all-rev))
+  ;; Query only the opposing grid. The tag set also changes when a unit
+  ;; moves across a scan boundary while the effect itself stays still.
+  (when (pair? effects)
+    (for ([e (in-list effects)])
+      (define side (fp-scan-side e))
+      (when side
+        (fp-grid-for-each-within
+         (if (eq? side 'ally) enemy-all-grid ally-all-grid)
+         (hash-ref e 'x) (hash-ref e 'y) (fp-scan-radius e)
+         (lambda (a _)
+           (when (or (fx> (fxand (fp-entry-flags a) FLAG-CLOAKED) 0)
+                     (fx> (unit-cloaked-level (fp-entry-unit a)) 0))
+             (record-reveal! (fp-entry-tag a))))))))
 
   (define ally-workers (reverse ally-workers-rev))
   (define ally-combat-units (reverse ally-combat-rev))
@@ -1857,6 +1901,7 @@
    ally-by-tag
    enemy-by-tag
    prismatic-alignment-tags
+   revealed-tags
    ally-army-supply
    ally-army-val
    enemy-visible-army-val
