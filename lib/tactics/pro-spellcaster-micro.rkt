@@ -4963,13 +4963,17 @@
           (or (eq? (safe-sym up 'unknown) 'weapon-refit)
               (and (exact-integer? up) (= up 76))))))
   (define ghost-cloak-ok? (terran-upgrade-ready? researched-upgrades 'personal-cloaking ghost-cloak-researched?))
-  ;; LotV 5.0.11+ / 5.0.14 baseline: Raven Interference Matrix (3747, 75e) is baseline without
-  ;; removed upgrade 807 (interference-matrix-researched? defaults to #t).
+  ;; A match can grant Matrix at spawn or require Starport Tech Lab research.
+  ;; The upgrade ID shifts between rulesets. Ability 807 only starts research.
+  (define matrix-id
+    (and (unbox SC2-LIVE-DATA-LOADED?)
+         (hash-ref SC2-LIVE-DEFINED-UPGRADES 'interference-matrix (lambda () #f))))
   (define interference-matrix-ok?
-    (or interference-matrix-researched?
-        (for/or : Boolean ([up (in-list researched-upgrades)])
-          (or (eq? (safe-sym up 'unknown) 'interference-matrix)
-              (and (exact-integer? up) (or (= up 299) (= up 300) (= up 807)))))))
+    (and (live-ability-explicitly-present? (sc2-spell-ability-id 'interference-matrix 3747))
+         (or (and (not matrix-id) interference-matrix-researched?)
+             (for/or : Boolean ([up (in-list researched-upgrades)])
+               (or (eq? (safe-sym up 'unknown) 'interference-matrix)
+                   (and matrix-id (exact-integer? up) (= up matrix-id)))))))
 
   (define-values (dirs-rev _)
     (for/fold ([acc : (Listof spell-directive) '()]

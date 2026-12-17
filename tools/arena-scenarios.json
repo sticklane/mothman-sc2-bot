@@ -1954,6 +1954,7 @@
     },
     {
       "id": "sc2-real-t14-raven-imatrix-aam-bio-vs-colossus",
+      "map": "PersephoneAIE_v4.SC2Map",
       "our_race": "Terran",
       "enemy_race": "Protoss",
       "tier": "canonical",
@@ -10648,6 +10649,7 @@
     },
     {
       "id": "sc2-spl-sp06-tvt-raven-imatrix-vs-sieged-tanks",
+      "map": "PersephoneAIE_v4.SC2Map",
       "our_race": "Terran",
       "enemy_race": "Terran",
       "tier": "canonical",

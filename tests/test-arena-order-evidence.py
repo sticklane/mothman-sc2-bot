@@ -40,6 +40,29 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verify([3747], 1, {"3747": 1}, unconfirmed=self.ev.unconfirmed), (True, False))
         self.assertFalse(arena.OrderEvidence().unconfirmed)
 
+    def test_matrix_setup_uses_live_upgrade_identity(self):
+        expected = [3747, 3753, 1764]
+        request = ["Stim", "InterferenceMatrix"]
+        verify = arena.evaluate_spell_verification
+        for uid, other in ((299, 300), (300, 299)):
+            data = NS(upgrades=[NS(name="InterferenceMatrix", upgrade_id=uid, ability_id=807)])
+            catalog = arena.research_catalog(data)
+            missing = arena.matrix_setup(request, expected, catalog, [15, 16, 17, other, 807])
+            self.assertEqual(missing, dict(upgrade_id=uid, research_ability=807, status="missing"))
+            self.assertEqual(verify(expected, 1, {"3753": 2, "1764": 1}, matrix=missing), (None, False))
+            stream = arena.format_stream_jsonl_record(dict(id="test", matrix_setup=missing,
+                                                          spell_verified=None, spell_unconfirmed=True))
+            self.assertEqual(stream["matrix_setup"], missing)
+            self.assertTrue(stream["spell_unconfirmed"])
+            ready = arena.matrix_setup(request, expected, catalog, [uid])
+            self.assertEqual(verify(expected, 1, {"3753": 2}, matrix=ready), (False, False))
+            self.assertEqual(verify(expected, 1, {"3747": 1}, matrix=ready), (True, False))
+            self.assertEqual(verify(expected, 1, {}, matrix=ready, unconfirmed={"3747": 1}), (None, False))
+        unknown = arena.matrix_setup(request, expected, {}, [299])
+        self.assertEqual(unknown["status"], "unknown")
+        self.assertEqual(verify(expected, 1, {}, matrix=unknown), (None, False))
+        self.assertIsNone(arena.matrix_setup([], [3753], {}, []))
+
     def test_unknown_does_not_change_pass_rate(self):
         rows = [dict(id=name, winner="Mothman", category="ability-mastery",
                      expected_abilities=[3747], spell_verified=value, spell_unconfirmed=value is None)

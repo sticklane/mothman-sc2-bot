@@ -6166,7 +6166,6 @@
          (define psi-ok? (has-upg-any? '(psi-storm psistorm psi-storm-tech psistorm-tech 1126 52)))
          (define ghost-clk-ok? (has-upg-any? '(personal-cloaking ghost-cloak 820 25)))
          (define neural-ok? (has-upg-any? '(neural-parasite research-neural-parasite neural 1455 101)))
-         (define raven-matrix-ok? #t) ; physics: LotV 5.0.11+/5.0.14 baseline Raven Interference Matrix (3747)
          (define yamato-ok?
            (or (has-upg-any? '(weapon-refit yamato-cannon 1532 76))
                (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
@@ -6217,7 +6216,6 @@
             #:researched-upgrades eff-upgs
             #:psi-storm-researched? psi-ok?
             #:ghost-cloak-researched? ghost-clk-ok?
-            #:interference-matrix-researched? raven-matrix-ok?
             #:neural-parasite-researched? neural-ok?
             #:microbial-shroud-ok? shroud-ok?
             #:yamato-researched? yamato-ok?

@@ -494,6 +494,20 @@ class OrderEvidence:
                 "p1_ability_unconfirmed": dict(self.unconfirmed)}
 
 
+def research_catalog(data: Any) -> dict[str, tuple[int, int]]:
+    """Index live upgrades by name. An ability starts research, an upgrade confirms completion."""
+    return {u.name: (u.upgrade_id, u.ability_id) for u in data.upgrades if u.name and u.upgrade_id}
+
+
+def matrix_setup(requested, expected, catalog, applied):
+    """Check the observed prerequisites of drills that explicitly request Matrix research."""
+    if "InterferenceMatrix" not in requested or 3747 not in expected:
+        return None
+    uid, command = catalog.get("InterferenceMatrix", (None, None))
+    return {"upgrade_id": uid, "research_ability": command,
+            "status": "unknown" if uid is None else "complete" if uid in applied else "missing"}
+
+
 def evaluate_spell_verification(
     exp_ab_ids: list[int],
     min_expected_casts: int,
@@ -501,10 +515,16 @@ def evaluate_spell_verification(
     requires_5014: bool = False,
     engine_is_5014: bool = False,
     unconfirmed: dict[str, int] | None = None,
+    matrix: dict[str, Any] | None = None,
 ) -> tuple[bool | None, bool]:
     """Return `(spell_verified, spell_patch_gated)` cleanly handling 5.0.14-only spells on Base75689."""
     if not exp_ab_ids:
         return None, False
+    if matrix is not None:
+        if matrix["status"] != "complete":
+            return None, False
+        # A missile or turret cannot verify a disable on a mechanical target.
+        exp_ab_ids = [3747]
     acc_total = sum(int((ability_accepted or {}).get(str(int(ab)), 0)) for ab in exp_ab_ids)
     passed = acc_total >= max(1, int(min_expected_casts or 1))
     if passed:
@@ -2418,6 +2438,8 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "spell_verified" in rec:
         payload["spell_verified"] = rec["spell_verified"]
+    if rec.get("matrix_setup"):
+        payload["matrix_setup"] = rec["matrix_setup"]
     if rec.get("spell_unconfirmed"):
         payload["spell_unconfirmed"] = True
     if rec.get("spell_patch_gated"):
@@ -4822,6 +4844,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "p2_upg_issued": False,
                         "p1_upg_busy": False,
                         "p2_upg_busy": False,
+                        "research_catalog": {},
                         "p1_upgrade_ids_obs": [],
                         "p2_upgrade_ids_obs": [],
                         "p2_pre_cloak_pending": False,
@@ -5967,6 +5990,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         exp_acc_map = {str(ab): int(dstate["ability_accepted"].get(str(ab), 0)) for ab in exp_ab_ids}
                         exp_att_map = {str(ab): int(dstate["ability_counts"].get(str(ab), 0)) for ab in exp_ab_ids}
                         engine_is_5014 = ("5014" in str(SC2_BIN) or "Base9" in str(SC2_BIN))
+                        matrix = matrix_setup(scen.p1_upgrades, exp_ab_ids, dstate["research_catalog"],
+                                              dstate["p1_upgrade_ids_obs"])
                         spell_ver, spell_patch_gated = evaluate_spell_verification(
                             exp_ab_ids,
                             int(scen.min_expected_casts),
@@ -5974,9 +5999,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             requires_5014=bool(scen.requires_5014),
                             engine_is_5014=engine_is_5014,
                             unconfirmed=dstate["order_evidence"].unconfirmed,
+                            matrix=matrix,
                         )
                         if not exp_ab_ids:
                             spell_ctx = ""
+                        elif matrix and matrix["status"] != "complete":
+                            spell_ctx = f" | Matrix research {matrix['status']}"
                         elif spell_ver is None and not spell_patch_gated:
                             spell_ctx = " | Spell=UNCONFIRMED"
                         elif spell_patch_gated:
@@ -6089,6 +6117,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["expected_ability_accepted"] = exp_acc_map
                             rec["expected_ability_attempted"] = exp_att_map
                             rec["spell_verified"] = spell_ver
+                            if matrix:
+                                rec["matrix_setup"] = matrix
                             if spell_patch_gated:
                                 rec["spell_patch_gated"] = True
                             elif spell_ver is None:
@@ -6190,6 +6220,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     continue
 
                                 resp = await rpc(sc2_ws, req)
+                                if req.HasField("data") and resp.HasField("data") and req.data.upgrade_id:
+                                    dstate["research_catalog"] = research_catalog(resp.data)
                                 if req.HasField("action"):
                                     await dstate["order_evidence"].observe_results(
                                         dstate, req.action.actions, resp.action.result, rpc, sc2_ws, sc2api_pb2
@@ -6459,7 +6491,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             def _upg_spec_for_map(unm_k: str) -> tuple[str, int, int, bool, tuple[int, int] | None, int | None]:
                                                 if unm_k == "AdvancedBallistics" and "acropolis" in str(args.map).lower():
                                                     return ("Terran", 41, 805, False, (28, 487), 30)
-                                                return UPGRADE_SPECS[unm_k]
+                                                spec = UPGRADE_SPECS[unm_k]
+                                                if unm_k == "InterferenceMatrix":
+                                                    _, command = dstate["research_catalog"].get(unm_k, (0, 0))
+                                                    if command:
+                                                        return (*spec[:2], command, *spec[3:])
+                                                return spec
 
                                             # Determine unique prereqs needed for this owner
                                             prereqs: list[int] = []
