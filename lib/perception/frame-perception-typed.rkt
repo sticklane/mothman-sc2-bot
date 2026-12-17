@@ -48,6 +48,7 @@
   [fp-entry-val (-> FpEntry Float)]
   [fp-entry-sup (-> FpEntry Float)]
   [fp-entry-air? (-> FpEntry Boolean)]
+  [fp-unit-ground-z (-> Any (U False Float))]
   [fp-entry-bldg? (-> FpEntry Boolean)]
   [fp-entry-sym (-> FpEntry Symbol)]
   [fp-entry-unit (-> FpEntry Any)]
@@ -214,6 +215,7 @@
          fp-entry-val
          fp-entry-sup
          fp-entry-air?
+         fp-unit-ground-z
          fp-entry-bldg?
          fp-entry-sym
          fp-entry-unit

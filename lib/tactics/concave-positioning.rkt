@@ -16,7 +16,8 @@
          racket/set
          (only-in "../perception/frame-perception.rkt"
                   fp-entry?
-                  fp-entry-unit)
+                  fp-entry-unit
+                  fp-unit-ground-z)
          (only-in "../sc2-game-constants.rkt"
                   SC2-SECONDS->FRAMES
                   sc2-canonical-unit-sym
@@ -205,14 +206,6 @@
 
 (define (rec-y u fallback)
   (if (hash? u) (fl->safe (hash-ref u 'y fallback) fallback) (exact->inexact fallback)))
-
-(define (rec-z u)
-  (if (hash? u)
-      (let ([z (hash-ref u 'z (hash-ref u 'pos-z #f))])
-        (if (and (real? z) (not (nan? z)) (not (infinite? z)))
-            (exact->inexact z)
-            #f))
-      #f))
 
 (define (rec-supply-weight u)
   (define sym (rec-canon-sym u))
@@ -472,7 +465,7 @@
         [else
          (define ex (rec-x e efx))
          (define ey (rec-y e efy))
-         (define ez (rec-z e))
+         (define ez (fp-unit-ground-z e))
          (define w (rec-supply-weight e))
          (define d-rough (dist2d-fl ex ey rough-ax rough-ay))
          (define closer? (or (not nex) (fl< d-rough ned)))
@@ -1275,7 +1268,7 @@
      (values #f #f)]
     [else
      (define sym (rec-canon-sym u))
-     (define uz (rec-z u))
+     (define uz (fp-unit-ground-z u))
      (cond
        [(or (not uz) (not (memq sym ZERG-GROUND-HOLD-SYMS)))
         (values #f #f)]
@@ -1325,7 +1318,7 @@
      (values #f #f)]
     [else
      (define sym (rec-canon-sym u))
-     (define uz (rec-z u))
+     (define uz (fp-unit-ground-z u))
      (define eff-str
        (if (real? str-ratio-arg)
            (fl->safe str-ratio-arg 1.0)
@@ -1421,7 +1414,7 @@
          (not (memq (rec-canon-sym u) HIGHGROUND-TANK-SCREEN-SYMS)))
      (values #f #f)]
     [else
-     (define uz (rec-z u))
+     (define uz (fp-unit-ground-z u))
      (cond
        [(not uz) (values #f #f)]
        [else
@@ -1433,7 +1426,7 @@
                     ([a (in-list (or ally-units '()))]
                      #:when (and (hash? a) (rec-xy? a)))
             (define raw-a (rec-raw-sym a))
-            (define az (rec-z a))
+            (define az (fp-unit-ground-z a))
             (if (and (or (eq? raw-a 'siege-tank-sieged)
                          (and (eq? (sc2-canonical-unit-sym raw-a) 'siege-tank)
                               (eq? (hash-ref a 'sieged #f) #t)))
@@ -1456,7 +1449,7 @@
                                     (not (memq (rec-canon-sym e) NON-COMBAT-IGNORE-SYMS))))
                (define ex0 (rec-x e 0.0))
                (define ey0 (rec-y e 0.0))
-               (define ez (rec-z e))
+               (define ez (fp-unit-ground-z e))
                (define du (dist2d-fl ux uy ex0 ey0))
                (define dt (dist2d-fl tcx tcy ex0 ey0))
                (define e-fly? (rec-flying? e))
@@ -1936,7 +1929,7 @@
      (define took-damage?
        (or (and under-fire? #t)
            (and (real? prev-hp) (fl< cur-ehp (fl- (fl->safe prev-hp cur-ehp) 0.5)))))
-     (define uz (rec-z u))
+     (define uz (fp-unit-ground-z u))
      (define uphill-gap?
        (and uz (real? uphill-z) (fl>= (fl- (fl->safe uphill-z uz) uz) 1.5)))
      (cond

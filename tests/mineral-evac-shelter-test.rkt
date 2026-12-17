@@ -146,6 +146,24 @@
     (check-true (shelf? (floor (car move)) (floor (cadr move))) (format "~a" move))
     (check-equal? (caddr move) 16)))
 
+(test-case "Prefer a reachable nearby shelf over a longer detour under fire"
+  ;; A wall separates workers from the first fallback point. The unguarded
+  ;; point below the line is still within the wider raid perimeter.
+  (define cells (make-bytes (* 160 176) 1))
+  (for ([y (in-range 65)])
+    (bytes-set! cells (+ 119 (* y 160)) 0))
+  (define terrain (compute-ground-bfs-distances (sc2-image-grid 8 160 176 cells #f #f) 115.5 45.5))
+  (define (candidates x y)
+    (or (and (= x 122) (= y 45))
+        (and (<= 114 x 115) (<= 36 y 37))))
+  (define attackers (cons (unit 399 'marauder 119.0 65.0 125) (pack 107.7 45.7)))
+  (define orders (car (escape 115.7 45.7 attackers #f candidates #:offset -2.5
+                              #:terrain terrain #:targets '((145.5 . 40.5)))))
+  (check-true (pair? orders))
+  (for ([move orders])
+    (check-true (< (car move) 119.0) (format "~a" move))
+    (check-true (< (cadr move) 40.0))))
+
 (test-case "An isolated pursuer keeps stopped evacuees moving beyond the source line"
   ;; 5211054-1. The bulk of the raid stayed at the Nexus. A few Marines
   ;; followed workers past the point where the line and raid center were far away.

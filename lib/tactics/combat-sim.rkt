@@ -49,6 +49,8 @@
  SIM-STANDOFF-BUFFER-TILES
  (struct-out sim-unit-profile)
  lookup-sim-unit-profile
+ effective-weapon-range
+ SIM-LONG-RANGE-STANDOFF-TILES
  bunker-manned?
  upgrade-levels-for-unit
  compute-side-sustain-and-spells
@@ -75,6 +77,7 @@
 (define SIM-ATTACK-RAY-HORIZON-TILES 34.0) ; physics: 34.0t attack-ray enemy cluster horizon behind outer structures
 (define SIM-VANGUARD-TRAIL-CUTOFF-TILES 12.0) ; physics: 12.0t tight vanguard cohesion radius before trailing walk-in delay filter
 (define SIM-STANDOFF-BUFFER-TILES 3.0)  ; physics: 3.0t safety margin outside max enemy weapon range (>15.5t vs Tank)
+(define SIM-LONG-RANGE-STANDOFF-TILES 16.5) ; physics: long weapon reach plus muster clearance
 (define SIM-DEFAULT-STANDOFF-TILES 9.5) ; physics: default staging standoff radius vs short-range army
 (define SIM-OPEN-CHOKE-WIDTH 24.0)      ; physics: unobstructed open-field aperture width in tiles
 (define SIM-NARROW-CHOKE-MAX 9.0)       ; physics: choke width below which short-range ground units funnel
@@ -913,8 +916,10 @@
         (sim-unit-profile-gnd-range prof)))
   (cond
     [(fl<= base-r 0.0) 0.0]
-    [(and (not vs-air?) (eq? sym 'hydralisk) (has-upgrade-sym? upgs 'grooved-spines))
-     (fl+ base-r 1.0)] ; physics: Grooved Spines/Ancillary range
+    ;; The profile already includes Grooved Spines. Needles use the
+    ;; same weapon on both planes, with five tiles of reach before research.
+    [(eq? sym 'hydralisk)
+     (if (has-upgrade-sym? upgs 'grooved-spines) base-r (fl- base-r 1.0))]
     [(and vs-air? (eq? sym 'phoenix) (has-upgrade-sym? upgs 'anion-pulse-crystals))
      (fl+ base-r 2.0)] ; physics: Anion Pulse-Crystals +2 air range
     [(and (memq sym '(planetary-fortress missile-turret auto-turret))
@@ -2398,9 +2403,9 @@
             [mass-cap-or-siege?
              (flmax 18.0 (fl+ max-standoff-threat-rng 5.0))] ; physics: >= max_rng + 5.0t (>=19.0t vs Tempest, >=18.0t vs Tank)
             [has-enemy-tempest?
-             (flmax 16.5 (fl+ max-standoff-threat-rng 2.5))] ; physics: >=16.5t safe muster clearance outside 14.0t Tempest Kinetic Overload
+             (flmax SIM-LONG-RANGE-STANDOFF-TILES (fl+ max-standoff-threat-rng 2.5))] ; physics: >=16.5t safe muster clearance outside 14.0t Tempest Kinetic Overload
             [(fl>= max-enemy-rng 9.0) ; physics: >= 9.0t long-range siege/capital artillery envelope
-             (flmax 16.5 (fl+ max-enemy-rng 4.5))] ; physics: >= max_rng + 4.5t outside 10-14t Tempest/Tank range + spread
+             (flmax SIM-LONG-RANGE-STANDOFF-TILES (fl+ max-enemy-rng 4.5))] ; physics: >= max_rng + 4.5t outside 10-14t Tempest/Tank range + spread
             [else
              (flmax SIM-DEFAULT-STANDOFF-TILES (fl+ max-enemy-rng SIM-STANDOFF-BUFFER-TILES))]))
 

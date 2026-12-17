@@ -248,6 +248,20 @@
           'placement-ref (lambda (_x _y) 1)
           'pathing-ref (lambda (_x _y) 1)))
 
+  ;; A rooted town hall can block its center and the two inner rings.
+  (define (try-pad approach)
+    (define distances (make-vector (* 100 100) #f))
+    (when approach (vector-set! distances (+ approach (* 68 100)) 550))
+    (evaluate-zerg-crawler-reposition
+     #:loop 6000 #:base-x 40.0 #:base-y 40.0 #:nat-x 60.0 #:nat-y 45.0
+     #:enemy-x 160.0 #:enemy-y 160.0 #:spm 24.0
+     #:ally-bldgs (cons main-spine zerg-ths)
+     #:map-grids (hash-set creep-grids 'our-ground-bfs
+                           (hash 'width 100 'height 100 'dists distances))))
+  (check-false (try-pad #f))
+  (check-false (try-pad 92))
+  (check-equal? (zerg-crawler-reposition-decision-stage (try-pad 91)) 'uproot)
+
   ;; Stage 1: Surplus Main Spine -> Uproot 1725 (P3, salience 0.40)
   (define s1
     (evaluate-zerg-crawler-reposition

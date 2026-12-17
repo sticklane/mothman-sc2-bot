@@ -89,10 +89,15 @@
 (define stalker (hash 'id 600 'type 'stalker 'x 62.0 'y 40.0 'hp 80))
 
 ;; A cliff separates the two bases. Its only crossing is north of the direct line.
-(define (terrain gap-y [origin-x 40.0] [origin-y 40.0] #:pocket? [pocket? #f])
+(define (terrain gap-y [origin-x 40.0] [origin-y 40.0] #:pocket? [pocket? #f] #:pad? [pad? #f])
   (define cells (make-bytes (* 128 128) 1))
   (for ([y (in-range 128)] #:unless (<= (abs (- gap-y y)) 1))
     (bytes-set! cells (+ 62 (* y 128)) 0))
+  (when pad?
+    ;; The initial grid can include the starting hall even after a
+    ;; different hall becomes the origin for ground distances.
+    (for* ([x (in-range 88 93)] [y (in-range 38 43)])
+      (bytes-set! cells (+ x (* y 128)) 0)))
   ;; A resource sits between workers. Only the group average is blocked.
   (when pocket? (bytes-set! cells (+ 35 (* 40 128)) 0))
   ;; The destination mineral occupies two cells excluded by the wire grid.
@@ -191,6 +196,33 @@
        (define exposed? (make-worker-route-check fp home))
        (check-equal? (exposed? 35.0 40.0 90.0 40.0) unsafe?)
        (check-equal? (exposed? 90.0 40.0 35.0 40.0) unsafe?)))
+   (test-case "A blocked spawn pad still routes through the ramp after the other hall falls"
+     (define attack
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 300 i) 'type 'stalker 'x 30.0 'y (+ 34.0 i)
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (define pad (terrain 65 #:pad? #t))
+     (define hatch (hash 'id 201 'type 'hatchery 'x 90.0 'y 40.0 'hp 1500 'build-progress 1.0))
+     (define main (sat-base-info 201 'hatchery 90.0 40.0 #t #f 12 16 #f '(802)))
+     (define miner (sat-worker-info 11 'drone 35.0 40.0 0 0 #f #f #t #t))
+     (define (scene halls pack)
+       (build-frame-perception 11000 '() halls pack '() #:race 'Zerg))
+     (check-false (rational? (pad 90 40)))
+     (for ([guard (list crossing #f crossing)])
+       (define fp (scene (list hatch) (if guard (list guard) '())))
+       (define hazard? (make-worker-route-check fp pad))
+       (check-equal? (hazard? 35.0 40.0 90.0 40.0) (and guard #t))
+       (check-equal? (hazard? 90.0 40.0 35.0 40.0) (and guard #t))
+       (check-equal? (worker-return-batches (list miner) (list main) (hasheqv 11 11000) 11112 fp pad)
+                     (if guard '() (list (list main 11))))
+       (for ([pt (in-list (escape-orders #f #:home pad #:pack attack #:third? #t
+                                         #:building (and guard (hash-set guard 'type 'photon-cannon))))])
+         (check-true (if guard (near? pt 35.0 104.0) (near? pt 90.0 40.0)))))
+     ;; Cached terrain cannot make a vanished hall or an isolated
+     ;; destination accessible just because the straight line looks clear.
+     (check-true ((make-worker-route-check (scene '() '()) pad) 35.0 40.0 90.0 40.0))
+     (define island (terrain 180 #:pad? #t))
+     (check-true ((make-worker-route-check (scene (list hatch) '()) island) 35.0 40.0 90.0 40.0)))
    (test-case "A guarded ramp matters even when both expansions are far from home"
      ;; The original spawn is north of both bases. Distances from it are
      ;; nearly equal although the only crossing is far from the straight line.

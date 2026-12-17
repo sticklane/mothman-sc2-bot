@@ -2496,14 +2496,22 @@
                  (and pursuit? (find-exit clear?))
                  ;; A second choice must improve on the original escape.
                  avoid
-                 (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))]
-                           [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
+                 ;; Relax the shelter clearance before relaxing the
+                 ;; route. A nearby tile across a cliff can send the
+                 ;; entire line back through the attacking army.
+                 (for*/fold ([first #f] [clear-exit #f] #:result (or clear-exit first))
+                            ([r (in-list '(14.5 13.0 16.0 11.5))]
+                             [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))]
+                             #:break clear-exit)
                    (define px (+ rcx (* r (cos (+ base-ang da)))))
                    (define py (+ rcy (* r (sin (+ base-ang da)))))
-                   (and (placement:placement-in-playable-bounds? px py)
-                        (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                        (not (worker-pursuit? px py))
-                        (cons px py)))
+                   (define pt
+                     (and (placement:placement-in-playable-bounds? px py)
+                          (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                          (not (worker-pursuit? px py))
+                          (cons px py)))
+                   (values (or first pt)
+                           (and pt (not (route-exposed? sx sy px py #:escaping? #t)) pt)))
                  (cons (+ rcx (* 14.5 (cos base-ang))) (+ rcy (* 14.5 (sin base-ang)))))])]))
 
      ;; Dispatch batched box-select MOVE (16) for each actively evacuated multi-base mineral line

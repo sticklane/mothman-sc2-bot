@@ -59,11 +59,18 @@
 ;; Re-evaluate live threats on every segment, even when both endpoints
 ;; are away from the starting base. Carry deployment time across turns.
 (define (make-worker-route-check fp home)
-  (define corners (and fp (make-ground-detour home)))
+  (define (hall? x y)
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) (+ x 0.5) (+ y 0.5) 0.75 ; physics: center of tile
+     (lambda (e _)
+       (and (fp-entry-bldg? e) (not (fp-entry-air? e))
+            (memq (fp-entry-sym e) SC2-TOWNHALL-STRUCTURE-SYMS)))))
+  (define corners (and fp (make-ground-detour home hall?)))
   (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f])
     (let loop ([x sx] [y sy] [pts (and corners (corners sx sy tx ty))]
                [remaining mine-deploy-distance])
       (cond
+        [(eq? pts 'unreachable) #t]
         [(pair? pts)
          (define p (car pts))
          (define dx (- (car p) x))

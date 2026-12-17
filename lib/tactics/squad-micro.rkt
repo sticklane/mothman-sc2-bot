@@ -6079,6 +6079,36 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
+(define (standoff-shot? fp u contacts ally-upgrades)
+  (and (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+       (let-values ([(x y) (uh-xy u -999.0 -999.0)])
+         (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+         (define reach-g (effective-weapon-range p #f ally-upgrades))
+         (define reach-a (effective-weapon-range p #t ally-upgrades))
+         (define r (sim-unit-profile-radius p))
+         (fp-grid-ormap-within
+          (frame-perception-enemy-all-grid fp) x y
+          (fl+ (fl+ r (flmax reach-g reach-a)) 3.0) ; physics: include large target radii
+          (lambda (ee d2)
+            (and (set-member? contacts ee)
+                 (not (fp-entry-hallucination? ee))
+                 (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+                 (can-unit-attack-entry? u ee x y)
+                 (let* ([weapon (cond [(fp-entry-air? ee) reach-a]
+                                      [(eq? (fp-entry-sym ee) 'colossus) (flmax reach-g reach-a)]
+                                      [else reach-g])]
+                        [reach (fl+ weapon (fl+ r (unit-collision-radius (fp-entry-sym ee))))])
+                   (fl<= d2 (fl* reach reach)))))))))
+
+(define (ground-spotted? ally-grid enemies)
+  (for/or ([ee (in-list enemies)])
+    (define ez (fp-unit-ground-z (fp-entry-unit ee)))
+    (and ez
+         (for/or ([ae (in-list (fp-grid-query-radius ally-grid (fp-entry-x ee) (fp-entry-y ee) 11.0))])
+           (or (fp-entry-air? ae)
+               (let ([az (fp-unit-ground-z (fp-entry-unit ae))])
+                 (and az (fl>= az (fl- ez 1.0)))))))))
+
 (define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen [total-combat-cnt 0]
                               #:choke-door-tag [choke-door-tag #f]
                               #:choke-door-xy [choke-door-xy #f]
@@ -8752,11 +8782,8 @@
                   [under-fire? (fl< cur-ehp (fl- prev-ehp 0.5))]
                   [uz-cand
                    (or (for/fold ([mz #f]) ([ee (in-list enemy-entries)])
-                         (define zv (hash-ref (fp-entry-unit ee) 'z #f))
-                         (if (real? zv)
-                             (let ([zf (to-fl zv 8.0)])
-                               (if (or (not mz) (fl> zf mz)) zf mz))
-                             mz))
+                         (define z (fp-unit-ground-z (fp-entry-unit ee)))
+                         (if (and z (or (not mz) (fl> z mz))) z mz))
                        (let ([nvz (and (hash? nav-meta) (hash-ref nav-meta 'uphill-z #f))])
                          (and (real? nvz) (to-fl nvz 12.0))))])
              (compute-blind-uphill-retreat-pt
@@ -9711,14 +9738,7 @@
                         [ally-siege-tanks
                          (filter (lambda (au) (memq (uh-sym au) '(siege-tank-sieged siege-tank)))
                                  (frame-perception-ally-combat-units fp))]
-                        [hg-vis?
-                         (for/or ([ee (in-list enemy-entries)])
-                           (define ez0 (let ([zv (hash-ref (fp-entry-unit ee) 'z #f)]) (and (real? zv) (to-fl zv 8.0))))
-                           (and ez0
-                                (for/or ([ae (in-list (fp-grid-query-radius ag (fp-entry-x ee) (fp-entry-y ee) 11.0))])
-                                  (or (fp-entry-air? ae)
-                                      (let ([az0 (let ([zv (hash-ref (fp-entry-unit ae) 'z #f)]) (and (real? zv) (to-fl zv 8.0)))])
-                                        (and az0 (fl>= az0 (fl- ez0 1.0))))))))]
+                        [hg-vis? (ground-spotted? ag enemy-entries)]
                         [tr-arg (and v-c (sim-verdict-trade-ratio v-c))])
                    (define-values (hsx hsy hcnt)
                      (for/fold ([sx 0.0] [sy 0.0] [cnt 0]) ([u (in-list rem-units)])
@@ -10001,14 +10021,7 @@
                         [ally-siege-tanks
                          (filter (lambda (au) (memq (uh-sym au) '(siege-tank-sieged siege-tank)))
                                  (frame-perception-ally-combat-units fp))]
-                        [hg-vis?
-                         (for/or ([ee (in-list enemy-entries)])
-                           (define ez0 (let ([zv (hash-ref (fp-entry-unit ee) 'z #f)]) (and (real? zv) (to-fl zv 8.0))))
-                           (and ez0
-                                (for/or ([ae (in-list (fp-grid-query-radius ag (fp-entry-x ee) (fp-entry-y ee) 11.0))])
-                                  (or (fp-entry-air? ae)
-                                      (let ([az0 (let ([zv (hash-ref (fp-entry-unit ae) 'z #f)]) (and (real? zv) (to-fl zv 8.0)))])
-                                        (and az0 (fl>= az0 (fl- ez0 1.0))))))))]
+                        [hg-vis? (ground-spotted? ag enemy-entries)]
                         [tr-arg (and v (sim-verdict-trade-ratio v))])
                    (define-values (hsx hsy hcnt)
                      (for/fold ([sx 0.0] [sy 0.0] [cnt 0]) ([u (in-list rem-units)])
@@ -10079,7 +10092,7 @@
           (define holding-outranged-standoff?
             (and v
                  (not (eq? (sim-verdict-recommended-action v) 'commit))
-                 (fl>= (sim-verdict-standoff-radius v) 17.0) ; physics: >=17.0t long-range capital-air / multi-siege standoff
+                 (fl>= (sim-verdict-standoff-radius v) SIM-LONG-RANGE-STANDOFF-TILES)
                  (fl< (sim-verdict-trade-ratio v) 1.08))) ; governor-param: <1.08x outgunned standoff holds outside poke range
           (define max-ally-rng-s
             (for/fold ([mr 0.0]) ([u (in-list rem-units)])
@@ -10196,36 +10209,30 @@
              (when (and (> rem 0) (pair? ts-other-s)
                         (or (< total-combat-cnt 4) (>= (length ts-other-s) 2))) ; pro-data: FP-8 avoid 1u remainder
                (emit-stutter-engage! ts-other-s pos-ctx))]
-            ;; Evaluate close weapon contact BEFORE holding-outranged-standoff? so engaged units NEVER turn weapons off!
-            [close-weapon-contact-s?
-             (define-values (cw-escort-ps cw-pool pcx-cw pcy-cw)
-               (partition-onscreen-escort-prisms rem-units))
-             (define-values (front-s rear-s)
-               (if (not holding-outranged-standoff?)
-                   (values cw-pool '())
-                   (let-values ([(fr rr)
-                                 (partition (lambda (u)
-                                              (define-values (ux uy) (uh-xy u scx scy))
-                                              (define rng (unit-max-range u))
-                                              (for/or ([ee (in-list enemy-entries)])
-                                                (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
-                                                      (flmax 14.0 (fl+ rng 2.0))))) ; physics: <=14.0t engaged front fights
-                                            cw-pool)])
-                     (if (and (>= (length fr) 4) (>= (length rr) 4)) ; pro-data: >=4 front & >=4 rear required for split
-                         (values fr rr)
-                         (values cw-pool '())))))
-             (when (pair? front-s)
-               (unless (try-emit-pro-presplit-or-surround! front-s pos-ctx enemy-hashes vanguard-ed)
-                 (emit-stutter-engage! front-s pos-ctx)))
-             (when (and (> rem 0) (pair? rear-s))
-               (try-emit-point! 'batch-move 'move (map uh-tag rear-s) pad-ax pad-ay))
-             (emit-escort-prisms-rear-pocket! cw-escort-ps pcx-cw pcy-cw)]
             [holding-outranged-standoff?
-             (define-values (ho-escort-prisms ho-move-units pcx-ho pcy-ho)
+             ;; A forward scout or a single long weapon cannot commit the
+             ;; rest of a staging squad. Hold lets each ready unit shoot
+             ;; without chasing when a target moves out of reach.
+             (define-values (escorts pool px py)
                (partition-onscreen-escort-prisms rem-units))
-             (when (pair? ho-move-units)
-               (try-emit-point! 'batch-move 'move (map uh-tag ho-move-units) pad-ax pad-ay))
-             (emit-escort-prisms-rear-pocket! ho-escort-prisms pcx-ho pcy-ho)]
+             (define contacts (list->seteq enemy-entries))
+             (define (has-shot? u) (standoff-shot? fp u contacts ally-upgrades))
+             (define-values (ready moving) (partition has-shot? pool))
+             (define split? (or (null? moving) (> rem 1)))
+             (define pullback (if split? moving pool))
+             (when (pair? pullback)
+               (try-emit-point! 'batch-move 'move (map uh-tag pullback) pad-ax pad-ay))
+             (when (and split? (pair? ready) (> rem 0))
+               (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-hold
+                                                  'hold-position (map uh-tag ready) 0 #f #f #f)))
+             (emit-escort-prisms-rear-pocket! escorts px py)]
+            [close-weapon-contact-s?
+             (define-values (escorts pool px py)
+               (partition-onscreen-escort-prisms rem-units))
+             (when (pair? pool)
+               (unless (try-emit-pro-presplit-or-surround! pool pos-ctx enemy-hashes vanguard-ed)
+                 (emit-stutter-engage! pool pos-ctx)))
+             (emit-escort-prisms-rear-pocket! escorts px py)]
             [else
              ;; Any unit already within weapon range + 2.0t fights via two-cohort stutter-step (never walks with weapons off)
              (define raw-engaged-in-stage '())

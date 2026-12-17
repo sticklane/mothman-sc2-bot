@@ -5082,7 +5082,7 @@
                        (define ty (exact->inexact (hash-ref th 'y base-y)))
                        (and (> (fast-dist2d tx ty base-x base-y) 14.0) ; physics: outside Main
                             (> (fast-dist2d tx ty nat-x nat-y) 14.0) ; physics: outside Natural
-                            (or (not gbfs) (< (placement:sc2-ground-bfs-dist-at gbfs tx ty) 9999.0)))) ; physics: ground-reachable
+                            (or (not gbfs) (placement:sc2-ground-bfs-dist-at gbfs tx ty 3)))) ; physics: first walkable ring around a 5x5 hall
                      ready-ths)
              < #:key (lambda (th) (fast-dist2d eff-ex eff-ey (exact->inexact (hash-ref th 'x base-x)) (exact->inexact (hash-ref th 'y base-y))))))
      (if (pair? uprooted)

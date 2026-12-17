@@ -41,6 +41,7 @@
  ;; Single-Pass Snapshot Builder
  build-frame-perception
  fp-unit-total-hp
+ fp-unit-ground-z
  fp-unit-max-total-hp
  fp-prismatic-aligned? fp-graviton-beam? fp-psi-storm?
  fp-cyclone-lock-active? fp-medivac-boosted?
@@ -663,6 +664,20 @@
         (define sym (hash-ref FP-ID->SYM raw2 'unknown))
         (or (hash-ref FP-SYM-META sym #f) (fp-sym-meta sym 0 #f #f))]
        [else DEFAULT-UNIT-META])]))
+
+(define (airborne? u flags)
+  (or (fx> (fxand flags FLAG-AIR) 0)
+      (eq? (hash-ref u 'flying? #f) #t)
+      (eq? (hash-ref u 'is-flying #f) #t)
+      (eq? (hash-ref u 'flying #f) #t)))
+
+;; An aircraft's altitude cannot establish the height of the surface below it.
+(define (fp-unit-ground-z u)
+  (and (hash? u)
+       (let ([z (hash-ref u 'z (hash-ref u 'pos-z #f))])
+         (and (real? z)
+              (not (airborne? u (fp-sym-meta-flags (extract-meta u))))
+              (fast-fl z #f)))))
 
 ;; Returns hp flonum (`-1.0` if absent -> synthetic hash treated alive).
 (define (extract-hp-raw u)
@@ -1387,9 +1402,7 @@
           (define has-xy? (and (real? rx) (real? ry)))
           (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
           (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
-          (define air? (or (fx> (fxand fl FLAG-AIR) 0)
-                           (eq? (hash-ref u 'flying? #f) #t)
-                           (eq? (hash-ref u 'is-flying #f) #t)))
+          (define air? (airborne? u fl))
           (define sup (or (fp-sym-meta-sup meta) (fast-fl (hash-ref u 'supply 1.0) 1.0)))
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
@@ -1458,9 +1471,7 @@
           (define has-xy? (and (real? rx) (real? ry)))
           (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
           (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
-          (define air? (or (fx> (fxand fl FLAG-AIR) 0)
-                           (eq? (hash-ref b 'flying? #f) #t)
-                           (eq? (hash-ref b 'is-flying #f) #t)))
+          (define air? (airborne? b fl))
           (define val (or (fp-sym-meta-val meta) 0.0))
           (set! ally-bldg-alive-cnt (fx+ ally-bldg-alive-cnt 1))
           (when (and (not ally-bldg-under-attack?) (eq? (hash-ref b 'under-attack #f) #t))
@@ -1570,9 +1581,7 @@
           (define has-xy? (and (real? rx) (real? ry)))
           (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
           (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
-          (define air? (or (fx> (fxand fl FLAG-AIR) 0)
-                           (eq? (hash-ref u 'flying? #f) #t)
-                           (eq? (hash-ref u 'is-flying #f) #t)))
+          (define air? (airborne? u fl))
           (define sup (or (fp-sym-meta-sup meta) (fast-fl (hash-ref u 'supply 1.0) 1.0)))
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
@@ -1685,9 +1694,7 @@
           (define has-xy? (and (real? rx) (real? ry)))
           (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
           (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
-          (define air? (or (fx> (fxand fl FLAG-AIR) 0)
-                           (eq? (hash-ref b 'flying? #f) #t)
-                           (eq? (hash-ref b 'is-flying #f) #t)))
+          (define air? (airborne? b fl))
           (define val (or (fp-sym-meta-val meta) 0.0))
           (set! enemy-bldg-alive-cnt (fx+ enemy-bldg-alive-cnt 1))
           (when (> tag 0)

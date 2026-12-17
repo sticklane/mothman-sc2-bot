@@ -232,7 +232,7 @@
 (define CASTER-EXCURSION-PEEL-CD-FRAMES 45)    ; pro-data: 2.0s (45f) post-excursion peel breather behind frontline
 (define COHORT-RETREAT-TANK-CLEAR-DIST 15.5)   ; physics: >=15.5t safe clearance outside 13.0t Siege Tank fire ring
 (define COHORT-RETREAT-LURKER-CLEAR-DIST 12.5) ; physics: >=12.5t safe clearance outside 10.0t Lurker/Liberator fire ring
-(define COHORT-RETREAT-TEMPEST-CLEAR-DIST 16.5) ; physics: >=16.5t safe muster clearance outside 14.0t Tempest Kinetic Overload range
+(define COHORT-RETREAT-TEMPEST-CLEAR-DIST SIM-LONG-RANGE-STANDOFF-TILES) ; physics: >=16.5t safe muster clearance outside 14.0t Tempest Kinetic Overload range
 (define TEMPEST-MUSTER-MIN-COHESION-FRAC 0.80) ; pro-data: >=80% cohort cohesion required before diving 14.0t Tempest formations
 (define ONBASE-TANK-SYNC-MIN-TANKS 4)          ; pro-data: >=4..5 sieged enemy Tanks entrenched on-base trigger synchronized break
 (define ONBASE-TANK-SYNC-TH-SAVE-FRAC 0.45)    ; physics: <45% TownHall HP+shield triggers immediate emergency save bypass

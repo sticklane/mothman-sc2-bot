@@ -39,20 +39,22 @@
     (bytes-set! walk (index i j) 1))
   (define (free? i j)
     (and (<= 0 i) (< i w) (<= 0 j) (< j h) (= 1 (bytes-ref walk (index i j)))))
-  (define (approach i j)
+  ;; A mineral has a one-tile approach. The spawn pad under a town
+  ;; hall can block its entire 5x5 footprint in the initial pathing grid.
+  ;; Only a live hall justifies the larger contact ring.
+  (define (approach i j radius)
     (if (free? i j)
         (list (index i j))
-        ;; A mineral occupies two tiles. A gather can end on either side.
-        (for*/list ([x (in-range (sub1 i) (+ i 2))]
-                    [y (in-range (sub1 j) (+ j 2))]
-                    #:when (free? x y))
+        (for*/list ([x (in-range (- i radius) (+ i radius 1))]
+                    [y (in-range (- j radius) (+ j radius 1))]
+                    #:when (and (= radius (max (abs (- x i)) (abs (- y j)))) (free? x y)))
           (index x y))))
   (define fields (make-hasheqv))
-  (define (field tx ty)
-    (define k (index tx ty))
+  (define (field tx ty radius)
+    (define k (+ (index tx ty) (* w h radius)))
     (hash-ref! fields k
       (lambda ()
-        (define seeds (approach tx ty))
+        (define seeds (approach tx ty radius))
         (and (pair? seeds)
              (let-values ([(dist fill!) (make-distance-sweep w h walk seeds)])
                ;; Bound the number of destination fields per map.
@@ -71,27 +73,55 @@
            (< (dist nx ny) d)
            (= (round (* 10 (- d (dist nx ny)))) (if diag? 14 10)) ; physics: distance in tenths
            delta)))
-  (lambda (sx sy dx dy)
+  (define (in-bounds? x y) (and (<= 0 x) (< x w) (<= 0 y) (< y h)))
+  (define (center i j) (cons (+ i 0.5) (+ j 0.5)))
+  (lambda (sx sy dx dy hall?)
     (define x (tile sx))
     (define y (tile sy))
     (define tx (tile dx))
     (define ty (tile dy))
+    ;; A direct gather can end on a mineral cell. It still has to
+    ;; cross every intervening tile, including the edge of any pad.
     (define (open? i j) (or (and (= i tx) (= j ty)) (free? i j)))
-    (and (free? x y) (<= 0 tx) (< tx w) (<= 0 ty) (< ty h)
-         (not (clear-ray? open? x y tx ty))
-         (let* ([query (field tx ty)] [dist (and query (query x y))])
-           (and dist (rational? (dist x y))
-                (let loop ([i x] [j y] [last #f] [turns '()])
-                  (define dir (next dist i j))
-                  (cond
-                    [(not dir) (reverse turns)]
-                    [else
-                     (loop (+ i (car dir)) (+ j (cdr dir)) dir
-                           (if (and last (not (equal? dir last)))
-                               (cons (cons (+ i 0.5) (+ j 0.5)) turns)
-                               turns))])))))))
+    (define (radius i j)
+      (if (and (not (free? i j)) (hall? i j)) 3 1)) ; physics: 5x5 pad or mineral
+    (cond
+      [(not (and (in-bounds? x y) (in-bounds? tx ty))) 'unreachable]
+      [(and (free? x y) (clear-ray? open? x y tx ty)) #f]
+      [else
+       (define query (field tx ty (radius tx ty)))
+       ;; A mining worker can overlap a blocked resource cell. Trace
+       ;; from the closest connected approach, including for return trips.
+       (define start
+         (and query
+              (or (and (free? x y) (cons x y))
+                  (for/fold ([best #f] [cost +inf.0] #:result best)
+                            ([k (in-list (approach x y (radius x y)))])
+                    (define i (remainder k w))
+                    (define j (quotient k w))
+                    (define d ((query i j) i j))
+                    (if (< d cost) (values (cons i j) d) (values best cost))))))
+       (cond
+         [(not start) 'unreachable]
+         [else
+          (define dist (query (car start) (cdr start)))
+          (let loop ([i (car start)] [j (cdr start)] [last #f]
+                     [turns (if (free? x y) '() (list (center (car start) (cdr start))))])
+            (define dir (next dist i j))
+            (cond
+              [(not dir)
+               (if (zero? (dist i j))
+                   (reverse (if (free? tx ty) turns (cons (center i j) turns)))
+                   'unreachable)]
+              [else
+               (loop (+ i (car dir)) (+ j (cdr dir)) dir
+                     (if (and last (not (equal? dir last)))
+                         (cons (center i j) turns)
+                         turns))]))])])))
 
-(define (make-ground-detour home)
+;; No grid or a clear ray needs only a direct segment. A known grid
+;; without a connected approach cannot certify that segment.
+(define (make-ground-detour home [hall? (lambda (i j) #f)])
   (and (sc2-ground-bfs? home)
        (lambda (sx sy tx ty)
-         ((hash-ref! terrain-cache home (lambda () (make-terrain home))) sx sy tx ty))))
+         ((hash-ref! terrain-cache home (lambda () (make-terrain home))) sx sy tx ty hall?))))
