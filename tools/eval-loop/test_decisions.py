@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,7 +75,7 @@ class CompletedReviews(unittest.TestCase):
 
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.out = Path(temp.name) / "runtime/play"
+        self.out = Path(temp.name) / "eval-loop/runtime/play"
         self.runs = self.out.parent / "runs"
         self.out.mkdir(parents=True)
         (self.out / "decisions").mkdir()
@@ -110,6 +111,33 @@ class CompletedReviews(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.scan.call_count, 2)
         self.assertEqual(self.refresh_locked.call_count, 2)
+
+    def test_arena_replays_trigger_review_without_a_local_batch(self):
+        root = self.out.parents[2]
+        arena = root / "replay-review-sample"
+        earlier = root / "replay-review-sample-second"
+        for folder in (arena, earlier):
+            folder.mkdir()
+        (arena / "coverage.json").write_text("{}")
+        self.refresh()
+        self.scan.assert_not_called()
+        game = earlier / "12.SC2Replay"
+        game.write_bytes(b"first")
+        self.refresh()
+        self.scan.assert_called_once()
+        self.assertIn(earlier, self.scan.call_args.kwargs["roots"])
+        (arena / "coverage.json").write_text('{"active":12}')
+        self.refresh()
+        self.assertEqual(self.scan.call_count, 1)
+        (arena / "13.SC2Replay").write_bytes(b"new")
+        self.refresh()
+        self.assertIn(arena, self.scan.call_args.kwargs["roots"])
+        stamp = game.stat().st_mtime_ns
+        game.write_bytes(b"replaced")
+        os.utime(game, ns=(stamp, stamp + 1_000_000_000))
+        self.refresh()
+        self.assertEqual(self.scan.call_count, 3)
+        self.assertEqual(self.refresh_locked.call_count, 3)
 
     def test_busy_watcher_and_interrupted_refresh_do_not_advance_checkpoint(self):
         import fcntl

@@ -14,11 +14,14 @@
    [@forge photon-cannon #:placement proxy]
    [17  pylon            #:placement proxy]
    [17  photon-cannon +2 #:placement proxy]
-   [18  expand]
-   [19  gateway]
-   [19  photon-cannon +2 #:placement proxy]
-   [20  assimilator]
-   [21  cybernetics-core])
+   ;; Three forward Cannons use the opening budget. At the Probe cap,
+   ;; only a Gateway can unlock more supply use. Start the transition
+   ;; before spending on another pair of Cannons.
+   [@started:photon-cannon expand]
+   [@started:photon-cannon gateway]
+   [@started:gateway assimilator]
+   [@gateway cybernetics-core]
+   [@started:cybernetics-core photon-cannon +2 #:placement proxy])
 
   #:energy
   (#:chrono-targets (probe stalker warp-gate-research)

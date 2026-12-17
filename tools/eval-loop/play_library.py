@@ -347,6 +347,14 @@ def review_completed(out=OUTPUT):
         )
         inbox = out.parent.parent / "inputs" / "pro-packs"
         sources = completed + sorted(inbox.glob("*.zip")) + sorted(inbox.glob("*/*.SC2Replay"))
+        # Arena writes finished replays atomically beside the evaluator.
+        # Include earlier download folders, but ignore polling receipts.
+        arena = []
+        for folder in sorted(out.parents[2].glob("replay-review-*")):
+            matches = sorted(folder.glob("[0-9]*.SC2Replay"))
+            if matches:
+                arena.append(folder)
+                sources.extend(matches)
         checkpoint = out / "completed-inputs.json"
         stamp = encode([TRACKER_VERSION, [[str(f), f.stat().st_mtime_ns] for f in sources]])
         if not sources or (
@@ -362,7 +370,7 @@ def review_completed(out=OUTPUT):
         except Exception:
             logging.getLogger(__name__).exception("Replay pack import failed")
         # Include older batches so an interrupted worker cannot leave a hole.
-        scan(out, roots=[inbox, *(p.parent for p in completed)], workers=2)
+        scan(out, roots=[inbox, *(p.parent for p in completed), *arena], workers=2)
         run(out, workers=2)
         refresh_locked(out, decisions)
         publish(out)

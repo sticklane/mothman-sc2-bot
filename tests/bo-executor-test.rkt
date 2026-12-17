@@ -2776,6 +2776,67 @@
     (check-true (expanding? (recover bank '(54.0 55.0))))
     (check-true (expanding? (recover bank '() #f)))))
 
+;; Arena 5210183 (PvP) and 5208630 (PvZ) reached three Cannons and
+;; 17 Probes. Supply could not advance until a combat producer started.
+(test-case "Cannon openings continue under the Probe cap"
+  (define (opening foe count)
+    (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t
+                                      #:cheese-profile (if (eq? foe 'Zerg) 'pvz-cannon-rush 'pvp-cannon-rush)))
+    (define grid (hash 'width 200 'height 200 'pathing-ref (lambda (x y) 1)
+                       'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125)))
+    (define base
+      (hash 'race 'Protoss 'enemy-race foe 'map-grids grid
+            'mineral-harvesters 15 'gas-harvesters 0 'minerals 550 'gas 0 'supply-used 17 'supply-cap 39
+            'base-x 37.5 'base-y 145.5 'natural-x 58.5 'natural-y 134.5 'enemy-x 37.5 'enemy-y 34.5
+            'enemy-exp-x 58.5 'enemy-exp-y 45.5
+            'ally-buildings
+            (append (list (mk-fp-unit 1 'nexus 37.5 145.5 #:hp 1000 #:max-hp 1000)
+                          (mk-fp-unit 2 'pylon 50.0 137.0 #:hp 200 #:max-hp 200)
+                          (mk-fp-unit 3 'forge 45.5 137.5 #:hp 400 #:max-hp 400)
+                          (mk-fp-unit 4 'pylon 61.0 39.0)
+                          (mk-fp-unit 5 'pylon 57.0 33.0))
+                    (for/list ([pt (in-list (take '((61.0 . 37.0) (64.0 . 35.0) (66.0 . 35.0)) count))]
+                               [i (in-naturals 6)])
+                      (mk-fp-unit i 'photon-cannon (car pt) (cdr pt))))
+            'ally-units (append (list (mk-fp-unit 10 'probe 60.0 34.0) (mk-fp-unit 11 'probe 65.0 38.0))
+                         (for/list ([i (in-range 15)]) (mk-fp-unit (+ 12 i) 'probe (+ 34.0 (* 0.45 i)) 148.5)))
+            'enemy-buildings '() 'enemy-units '()
+            'mineral-patches (for/list ([i (in-range 8)]) (hash 'id (+ 500 i) 'type 'mineral-field 'x (+ 34.0 i) 'y 152.0 'mineral-contents 1500))))
+    ;; Accept a move to the natural, then report that builder at the site.
+    (define arrived #f)
+    (define (tick frame)
+      (define units
+        (for/list ([u (in-list (hash-ref base 'ally-units))])
+          (if (equal? arrived (hash-ref u 'id))
+              (hash-set* u 'x 60.0 'y 135.0)
+              u)))
+      (define obs (hash-set* base 'frame frame 'ally-units units))
+      (define step (step-live-bot-runtime! rt obs))
+      (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result)))
+    (for*/list ([frame (in-range 3200 3320 4)]
+                [cmd (in-list (tick frame))])
+      (define ability (fairplay-unit-cmd-ability-id cmd))
+      (when (and (= ability 16) (<= 57 (fairplay-unit-cmd-target-x cmd) 62)
+                 (<= 132 (fairplay-unit-cmd-target-y cmd) 137))
+        (set! arrived (car (fairplay-unit-cmd-unit-tags cmd))))
+      ability))
+  (for ([foe '(Protoss Zerg)])
+    (check-not-false (memv 887 (opening foe 2))) ; third Cannon
+    (define orders (opening foe 3))
+    (check-not-false (memv 883 orders)) ; Gateway
+    (check-false (memv 887 orders))
+    (when (eq? foe 'Zerg) (check-not-false (memv 880 orders))))) ; Nexus
+
+(test-case "A capped Protoss opening can reach its first Gateway on Probes alone"
+  (for ([pb (in-list CHEESE-PLAYBOOKS)] #:when (eq? (bo-playbook-race pb) 'Protoss))
+    (define cap (bo-cheese-meta-worker-cap (bo-playbook-cheese-meta pb)))
+    (for ([s (in-list (bo-playbook-steps pb))]
+          #:final (eq? (bo-step-target-sym s) 'gateway))
+      (define t (bo-step-trigger s))
+      (when (eq? (bo-trigger-kind t) 'supply)
+        (check-true (<= (bo-trigger-threshold t) cap)
+                    (format "~a at ~a" (bo-playbook-id pb) (bo-step-target-sym s)))))))
+
 (test-case "After a Forge rush ends, use the scouted early Pool before the first Zerglings hatch"
   (define pb (lookup-playbook-by-id 'pvz-cannon-rush))
   (define (defend bank north? #:gas [gas 1] #:second? [second? #f]
