@@ -383,6 +383,9 @@
           (hash 'id 202 'type 'immortal 'x 121.0 'y 120.0 'hp 200.0 'shield 100.0 'build-progress 1.0)
           (hash 'id 203 'type 'immortal 'x 120.0 'y 121.0 'hp 200.0 'shield 100.0 'build-progress 1.0)
           (hash 'id 204 'type 'immortal 'x 119.0 'y 120.0 'hp 200.0 'shield 100.0 'build-progress 1.0)
+          ;; No unit center can cover all five. The edge unit still fits
+          ;; when the target moves into the gap between the two groups.
+          (hash 'id 205 'type 'immortal 'x 124.5 'y 120.0 'hp 200.0 'shield 100.0 'build-progress 1.0)
           (hash 'id 210 'type 'archon   'x 120.5 'y 120.5 'hp 10.0  'shield 350.0 'build-progress 1.0 'is-hallucination #t)
           (hash 'id 211 'type 'phoenix  'x 120.0 'y 120.0 'hp 120.0 'shield 60.0  'build-progress 1.0 'is-hallucination #t 'flying? #t)))
   (define enemies
@@ -419,7 +422,16 @@
   (define l2s (rt-l2-scratch rt))
   (check-true (> (hash-ref l2s 'v2-last-nexus-recall-loop -1) 0))
   (define stun-ht (hash-ref l2s 'v2-active-recall-stun-until-by-tag (hasheqv)))
-  (check-true (hash-has-key? stun-ht 201)))
+  (for ([id '(201 202 203 204 205)])
+    (check-true (hash-has-key? stun-ht id) (format "Recall missed ~a" id)))
+  (check-false (hash-has-key? stun-ht 210))
+  ;; A Nova near the shifted center leaves the original cast available.
+  (define nova (hash 'id 777 'type 'disruptor-phased 'type-id 733 'x 135.0 'y 120.0 'hp 1.0))
+  (define guarded
+    (evaluate-protoss-nexus-strategic-recall
+     #:loop 5000 #:base-x 40.0 #:base-y 40.0 #:ally-bldgs (list nx)
+     #:ally-units (cons nova allies) #:enemy-units enemies #:bound-cg4-tags '(100)))
+  (check-equal? (sort (nexus-recall-decision-captured-tags guarded) <) '(201 202 203 204)))
 
 (test-case "End-to-end step-live-bot-runtime! Zerg Spine uproot (1725) and XelNaga Watchtower scout hold"
   (define rt (make-live-bot-runtime #:race 'Zerg))

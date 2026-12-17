@@ -29,8 +29,8 @@
   (define chosen (select-squad-focus-enemy allies es 51.0 68.0))
   (and chosen (fp-entry-tag chosen)))
 
-(define (commands eng frame allies enemies)
-  (define fp (build-frame-perception frame allies halls enemies '() #:race 'Zerg))
+(define (commands eng frame allies enemies #:bases [bases halls] #:race [race 'Zerg])
+  (define fp (build-frame-perception frame allies bases enemies '() #:race race))
   (define budget (make-default-fairplay-tactical-budget
                   #:frame frame #:cam-x 52.0 #:cam-y 69.0 #:camera-fixated? #t
                   #:focused-squad-id 'home-defense #:max-onscreen-batches 1 #:max-offscreen-batches 1))
@@ -85,3 +85,41 @@
     (define wm (mine 'widow-mine-burrowed 60.0 68.0))
     (check-equal? (pick shooters (list wm (unit 100 'marine 55.0 68.0 45))) 100)
     (check-equal? (pick shooters (list wm (unit 100 'marine 66.0 68.0 45))) 150)))
+
+(define (ship kind x)
+  (hash-set (unit 103 kind x 69.0 150) 'flying? #t))
+
+(test-case "Stalkers fire on the Marine until they can hit the Medivac"
+  (define squad (for/list ([x '(51.5 52.0 52.5)] [i (in-naturals 1)]) (unit i 'stalker x 69.0 80)))
+  (define bases (list (unit 30 'nexus 50.0 68.5 1000) (unit 31 'nexus 28.0 44.5 1000)))
+  (define eng (make-tactics-engine-state))
+  (define (orders frame x)
+    (commands eng frame squad (list (ship 'medivac x) (unit 101 'marine 49.5 73.5 45))
+              #:bases bases #:race 'Protoss))
+  (check-equal? (orders 9030 62.0) '(101))
+  (check-equal? (orders 9070 58.0) '(103)))
+
+(test-case "Keep the ship when loaded, reachable or unscreened"
+  (define line (list (unit 1 'stalker 51.0 69.0 80)))
+  (define marine (unit 101 'marine 55.0 69.0 45))
+  ;; A transport Overlord has the existing passive unit penalty near Marines.
+  (define overlord (ship 'overlord-transport 61.0))
+  (check-equal? (pick line (list marine overlord)) 101)
+  (check-equal? (pick line (list overlord)) 103)
+  (for ([kind '(medivac warp-prism)])
+    (define far (ship kind 61.0))
+    (check-equal? (pick line (list marine far)) 101)
+    (check-equal? (pick line (list far marine)) 101)
+    (check-equal? (pick line (list far)) 103)
+    (check-equal? (pick line (list far (hash-set marine 'x 64.0))) 103)
+    (check-equal? (pick line (list marine (ship kind 56.0))) 103)
+    (define mixed (append line (list (unit 2 'stalker 51.0 68.0 80)
+                                     (unit 3 'stalker 56.0 69.0 80))))
+    (check-equal? (pick mixed (list marine far)) 103)
+    (for ([loaded (list (hash-set far 'cargo-space-taken 1)
+                        (hash-set far 'cargo_space_taken 1)
+                        (hash-set far 'passengers '(5)))])
+      (check-equal? (pick line (list marine loaded)) 103)))
+  ;; A Stalker reaches six tiles plus both collision radii.
+  (check-equal? (pick line (list marine (ship 'medivac 58.375))) 103)
+  (check-equal? (pick line (list marine (ship 'medivac 58.4))) 101))

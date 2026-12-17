@@ -2018,7 +2018,10 @@
             (> (votes ee) (votes best))))
      (define (mine? ee)
        (memq (fp-entry-sym ee) '(widow-mine widow-mine-burrowed)))
-     (define mines? (ormap mine? enemy-entries))
+     (define (transport? ee)
+       (hash-ref MICRO-WEAPONLESS-TRANSPORT-SYMS (fp-entry-sym ee) #f))
+     (define check-approach?
+       (for/or ([ee (in-list enemy-entries)]) (or (mine? ee) (transport? ee))))
      (define ready-vecs
        (for/list ([au (in-list ready-units)])
          (when (and (hash? au)
@@ -2034,7 +2037,7 @@
          (define mode (uh-mode-sym au))
          (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap)) ; physics: closing speed floor
                  mode (lookup-sim-unit-profile mode)
-                 (and mines? (unit-collision-radius mode)) (and mines? (uh-flying? au)))))
+                 (and check-approach? (unit-collision-radius mode)) (and check-approach? (uh-flying? au)))))
      ;; Each of the three target passes filters undetected enemies once.
      (define (focus-range rv ee ux uy)
        (attack-range-vs-visible (vector-ref rv 4) (vector-ref rv 5) ee ux uy))
@@ -2129,11 +2132,11 @@
                       (values #t (or w? (and parent-or-real? (fl<= (dist2d ux uy ex0 ey0) win-r))))))))
             (values (or any-rt? rt-here?) (or in-win? win-here?))])))
      ;; Save the best immediate volley during the normal closing-time pass.
-     ;; Prefer it only when focusing a mine would pull shooters through guards.
+     ;; A distant mine or transport can pull the firing line past its guards.
      (define guard #f)
      (define guard-shots 0)
      (define guard-score -1e9)
-     (define mine-shots #f)
+     (define approach-shots #f)
      (define chosen
      (for/fold ([best-entry #f] [best-score -1e9] #:result best-entry)
                ([ee (in-list enemy-entries)]
@@ -2159,14 +2162,15 @@
          [else
           (define ex (fp-entry-x ee))
           (define ey (fp-entry-y ee))
-          (define mine-target? (and mines? (mine? ee)))
+          (define mine-target? (and check-approach? (mine? ee)))
+          (define ship-target? (and check-approach? (transport? ee)))
           (define guard?
-            (and mines? (not mine-target?) (not (fp-entry-air? ee))
+            (and check-approach? (not mine-target?) (not (fp-entry-air? ee))
                  (not (fp-entry-true-worker? ee)) (not (fp-entry-hallucination? ee))
                  (eqv? 1 (hash-ref u-hash 'display-type 1))))
           (define threatens-air? (and guard? any-ally-air-target? (unit-can-hit-air? u-hash)))
           (define threatens-ground? (and guard? (unit-can-hit-ground? u-hash)))
-          (define radius (and mines? (unit-collision-radius (fp-entry-sym ee))))
+          (define radius (and check-approach? (unit-collision-radius (fp-entry-sym ee))))
           (define shots 0)
           (define-values (capable-cnt sum-close-sec)
             (for/fold ([cap 0] [csec 0.0]) ([rv (in-list ready-vecs)])
@@ -2178,8 +2182,9 @@
                   (let* ([spd (vector-ref rv 3)]
                          [gap (flmax 0.0 (fl- (dist2d ux uy ex ey) eff-rng))]
                          [dt-close (fl/ gap spd)])
-                    (when (and mines?
-                               (or mine-target? (if (vector-ref rv 7) threatens-air? threatens-ground?))
+                    (when (and check-approach?
+                               (or mine-target? ship-target?
+                                   (if (vector-ref rv 7) threatens-air? threatens-ground?))
                                (fl<= gap (fl+ radius (vector-ref rv 6))))
                       (set! shots (add1 shots)))
                     (values (+ cap 1) (fl+ csec dt-close))))))
@@ -2219,9 +2224,7 @@
                    g-dps
                    (flmax g-dps a-dps)))
              (define has-cargo?
-               (and (hash? u-hash)
-                    (or (> (to-fl (hash-ref u-hash 'cargo-space-taken 0) 0.0) 0.0)
-                        (pair? (hash-ref u-hash 'passengers '())))))
+               (and ship-target? (not (micro-entry-unloaded-transport-or-detector? ee))))
              (define bldg-done? (or (not (fp-entry-bldg? ee)) (fl>= (uh-progress u-hash) 0.999))) ; physics: >=99.9% completed structure
              (define raw-tac-val
                (cond
@@ -2325,11 +2328,14 @@
              (cond
                [(or (fl> sc best-score)
                     (and (fl= sc best-score) (prefer-active? ee best-entry)))
-                (set! mine-shots
-                      (and mine-target? (< shots (* FOCUS-FIRE-IN-RANGE-QUORUM capable-cnt)) shots))
+                ;; Keep transport focus when any shooter can fire or we see cargo.
+                (set! approach-shots
+                      (and (or (and mine-target? (< shots (* FOCUS-FIRE-IN-RANGE-QUORUM capable-cnt)))
+                               (and ship-target? (not has-cargo?) (zero? shots)))
+                           shots))
                 (values ee sc)]
                [else (values best-entry best-score)])])])))
-     (if (and mine-shots (> guard-shots mine-shots)) guard chosen)))]))
+     (if (and approach-shots (> guard-shots approach-shots)) guard chosen)))]))
 
 (define (ground-aa-covers-air-target? ally target)
   (define sym (fp-entry-sym ally))

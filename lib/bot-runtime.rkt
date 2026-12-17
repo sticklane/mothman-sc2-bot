@@ -90,6 +90,7 @@
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
+         (only-in "tactics/recall-geometry.rkt" make-recall-geometry)
          (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
          (only-in "tactics/worker-intercept.rkt" worker-defense-plan worker-rush-post guard-post-clear?
@@ -4219,29 +4220,8 @@
         [(marine marauder hydralisk roach baneling) 4.40] ; sc2-constant: Stim Bio / Hydra / Bane pursuit speed
         [else 3.50]))) ; physics: 3.50 fallback combat speed
 
-(define (v2-capture-recall-disc-at cx cy main-units disc-rad)
-  (for/fold ([ts '()] [ss 0.0] [vs 0.0] #:result (values (reverse ts) ss vs))
-            ([a (in-list main-units)])
-    (define ax (exact->inexact (hash-ref a 'x 0.0))) ; physics: 0.0 world origin fallback
-    (define ay (exact->inexact (hash-ref a 'y 0.0))) ; physics: 0.0 world origin fallback
-    (define arad (v2-unit-sc2-radius a))
-    (if (<= (fast-dist2d cx cy ax ay) (+ disc-rad arad))
-        (values (cons (hash-ref a 'id 0) ts) ; physics: 0 null tag fallback
-                (+ ss (v2-unit-combat-supply a))
-                (+ vs (v2-unit-combat-val a)))
-        (values ts ss vs))))
-
-(define (v2-select-recall-2p5-disc main-units nova-pts [disc-rad 2.5] [min-disc-sup 8.0]) ; sc2-constant: 2.5t Nexus Recall radius; pro-data: >=8.0 default disc floor
-  (for/fold ([best-tx #f] [best-ty #f] [best-tags '()] [best-sup 0.0] [best-val -1.0]) ; physics: -1.0 sentinel
-            ([u (in-list main-units)])
-    (define ux (exact->inexact (hash-ref u 'x 0.0))) ; physics: 0.0 world origin fallback
-    (define uy (exact->inexact (hash-ref u 'y 0.0))) ; physics: 0.0 world origin fallback
-    (if (ormap (lambda (np) (<= (fast-dist2d ux uy (car np) (cdr np)) 14.0)) nova-pts) ; physics: 14.0t active Nova guard
-        (values best-tx best-ty best-tags best-sup best-val)
-        (let-values ([(ctags csup cval) (v2-capture-recall-disc-at ux uy main-units disc-rad)])
-          (if (and (>= csup min-disc-sup) (> cval best-val))
-              (values ux uy ctags csup cval)
-              (values best-tx best-ty best-tags best-sup best-val))))))
+(define-values (v2-capture-recall-disc-at v2-select-recall-2p5-disc)
+  (make-recall-geometry v2-unit-sc2-radius v2-unit-combat-supply v2-unit-combat-val))
 
 (define (v2-undetected-dark-templar? u enemy-units enemy-bldgs)
   (and (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'dark-templar)
@@ -4588,11 +4568,9 @@
                                              (< (/ tot-exp-val (max 1.0 e-env)) 0.68)))))] ; pro-data: <0.68x exact lower-bound ratio pre-check
                             [mode-a-dec
                              (and mode-a-envelope-possible?
-                                  (let-values ([(atx aty atags asup aval)
-                                                (v2-select-recall-2p5-disc expedition-units nova-pts disc-rad exp-min-disc)])
-                                    (and atx aty
-                                         (not (ormap (lambda (np) (<= (fast-dist2d atx aty (car np) (cdr np)) 14.0)) nova-pts)) ; physics: 14.0t Nova guard
-                                         (let* ([min-nx-d (min-home-nx-dist-at atx aty)]
+                                  (let ()
+                                    (define (authorize atx aty atags asup aval)
+                                      (let* ([min-nx-d (min-home-nx-dist-at atx aty)]
                                                 [caster-d (fast-dist2d atx aty caster-x0 caster-y0)]
                                                 [e-val-22t (v2-enemy-combat-power-within atx aty enemy-units enemy-bldgs 22.0)] ; physics: 22.0t battle horizon
                                                 [our-val-22t
@@ -4633,7 +4611,10 @@
                                                     (hash-set! recall-latch-ht latch-key
                                                                (vector loop atx aty ctag0 chosen-ab-id 'wipe-save)))
                                                   (make-nexus-recall-decision
-                                                   ctag0 atx aty 'wipe-save atags asup aval chosen-ab-id)))))))])
+                                                   ctag0 atx aty 'wipe-save atags asup aval chosen-ab-id)))))
+                                   (v2-select-recall-2p5-disc
+                                    expedition-units nova-pts disc-rad exp-min-disc
+                                    #:nearby main-units #:resolve authorize)))])
                        (or mode-a-dec
                            (and (pair? ready-nxs)
                                 (v2-home-crisis-recall-due?

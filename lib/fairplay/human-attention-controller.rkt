@@ -1875,6 +1875,9 @@
 
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
+  ;; Reserve one route start per group this step. The command budget and
+  ;; deduplication can still drop it before it reaches the wire.
+  (define pending-minimap (make-hasheq))
   (define admitted-shift-queue-by-grp (make-hasheq))
   (define onscreen-sat-by-base (make-hasheq))
   (define onscreen-sat-base-order-rev '())
@@ -1944,22 +1947,21 @@
               (set! locality-admitted (cons it-mc locality-admitted))]
              ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click
              ;; (>= 45f routine, >= 16f urgent retreat on bound combat CGs, or shift-queued route follow-up)
-             [(selection-batcher-minimap-ready? sb mc-grp prof frame
-                                                #:urgent-retreat? is-urgent-retreat-it?
-                                                #:shift-queue-followup? is-shift-queue-route-it?)
+             [(if (hash-has-key? pending-minimap mc-grp)
+                  is-shift-queue-route-it?
+                  (selection-batcher-minimap-ready? sb mc-grp prof frame
+                                                    #:urgent-retreat? is-urgent-retreat-it?
+                                                    #:shift-queue-followup? is-shift-queue-route-it?))
               (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
               (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
+              (define click
+                (struct-copy intent-cmd it-mc [target-x qx] [target-y qy] [allow-2box-split? #f]))
               (if is-shift-queue-route-it?
                   (hash-update! admitted-shift-queue-by-grp mc-grp
                                 (lambda (prev) (cons (vector (intent-cmd-ability-id it-mc) qx qy mc-tags) prev))
                                 '())
-                  (selection-batcher-mark-minimap-used! sb mc-grp frame))
-              (set! locality-admitted
-                    (cons (struct-copy intent-cmd it-mc
-                                       [target-x qx]
-                                       [target-y qy]
-                                       [allow-2box-split? #f])
-                          locality-admitted))]
+                  (hash-set! pending-minimap mc-grp click))
+              (set! locality-admitted (cons click locality-admitted))]
              [else
               (void)]))]
 
@@ -2114,6 +2116,24 @@
                     [utag (in-list (intent-cmd-unit-tags sat-it))])
             (hash-ref emitted-sigs (cons utag ab-id) #f))
       (selection-batcher-mark-base-sat-used! sb grp frame)))
+
+  ;; Commit before counting queued waypoints. A partial selection counts,
+  ;; but a competing target or a queued order for the same tag does not.
+  (unless (hash-empty? pending-minimap)
+    (define clicks
+      (for*/hash ([cmd (in-list wire-cmds)]
+                  #:when (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+                  [tag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+        (values (list tag (fairplay-unit-cmd-ability-id cmd) (fairplay-unit-cmd-queue? cmd)
+                      (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))
+                #t)))
+    (for ([(grp it) (in-hash pending-minimap)])
+      (when (for/or ([tag (in-list (intent-cmd-unit-tags it))])
+              (hash-ref clicks
+                        (list tag (intent-cmd-ability-id it) (intent-cmd-queue? it)
+                              (intent-cmd-target-x it) (intent-cmd-target-y it))
+                        #f))
+        (selection-batcher-mark-minimap-used! sb grp frame))))
 
   ;; 6c. Increment shift-queue minimap burst counter ONLY for distinct queued waypoints
   ;;     that actually emitted a wire command (deduped <= 3.5t duplicates consume 0 slots!).

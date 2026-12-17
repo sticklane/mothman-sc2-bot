@@ -1955,6 +1955,28 @@
             (define local-aa-def-val-14t 0.0)
             (define local-gnd-def-val-14t 0.0)
             (define local-any-def-val-14t 0.0)
+            ;; Once a worker is within weapon range, a force sheltering on
+            ;; the far side of the base cannot cover the leading attackers.
+            (define contact?
+              (and (pair? univ-raiders-10)
+                   (ormap threat-in-reach local-ws)))
+            (define-values (front max-hull)
+              (for/fold ([tags (hasheqv)] [r 0.0])
+                        ([e (in-list univ-raiders-10)] #:when contact?)
+                (values (hash-set tags (hash-ref e 'id 0) #t)
+                        (max r (unit-collision-radius (canon-unit-sym e))))))
+            (define distant-ground-val 0.0)
+            (define (covers-front? sym x y)
+              (define stats (sc2-unit-combat-stats sym))
+              (define reach (+ (unit-collision-radius sym) (hash-ref stats 'ground-range)))
+              (and (positive? (hash-ref stats 'ground-dps))
+                   (fp-grid-ormap-within
+                    raid-enemy-grid x y (+ reach max-hull)
+                    (lambda (entry d2)
+                      (and (not (fp-entry-air? entry))
+                           (hash-ref front (fp-entry-tag entry) #f)
+                           (<= d2 (sqr (+ reach (unit-collision-radius (fp-entry-sym entry)))))))
+                    #:include-bldgs? #f)))
             (define local-mobile-aa-def-val-14t 0.0)
             (define local-mobile-gnd-def-val-14t 0.0)
             (define local-mobile-any-def-val-14t 0.0)
@@ -2012,6 +2034,8 @@
                 (unless (air-only-weapons? asym)
                   (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t aval))
                   (set! local-mobile-gnd-def-val-14t (+ local-mobile-gnd-def-val-14t aval))
+                  (when (and contact? (not (covers-front? asym ax ay)))
+                    (set! distant-ground-val (+ distant-ground-val aval)))
                   (when in-12t?
                     (set! local-gnd-def-val (+ local-gnd-def-val aval))))
                 (when in-12t?
@@ -2058,7 +2082,7 @@
                            (and adept-shade-window? (> shade-r-val 0.0) (< local-gnd-def-val (* 2.5 shade-r-val)))
                            (and adept-shade-window? (> adept-r-val 0.0) (< local-gnd-def-val (* 1.5 adept-r-val)))
                            (> gnd-r-val (* 0.85 eff-gnd-def-val))))))
-            (define (hostile-list-beats-14t-def? elist)
+            (define (hostile-list-beats-14t-def? elist [unavailable 0.0])
               (let-values ([(u-air-val u-gnd-val any-out-air? any-out-gnd?)
                             (for/fold ([av 0.0] [gv 0.0] [oa? #f] [og? #f]) ([e (in-list elist)])
                               (define es (canon-unit-sym e))
@@ -2072,7 +2096,9 @@
                                       (or og? (and (not efly?) out?))))])
                 (define u-tot-val (+ u-air-val u-gnd-val))
                 (define aa-def (if any-out-air? local-mobile-aa-def-val-14t local-aa-def-val-14t))
-                (define gnd-def (if any-out-gnd? local-mobile-gnd-def-val-14t local-gnd-def-val-14t))
+                (define gnd-def
+                  (- (if any-out-gnd? local-mobile-gnd-def-val-14t local-gnd-def-val-14t)
+                     unavailable))
                 (define any-def (if (or any-out-air? any-out-gnd?) local-mobile-any-def-val-14t local-any-def-val-14t))
                 (and (> u-tot-val 0.0)
                      (cond
@@ -2087,7 +2113,12 @@
                    (let ([u-sup (for/sum ([e (in-list univ-raiders-10)])
                                   (univ-raider-supply (canon-unit-sym e)))])
                      (and (>= u-sup 3.0)
-                          (hostile-list-beats-14t-def? univ-raiders-10)))))
+                          (or (hostile-list-beats-14t-def? univ-raiders-10)
+                              ;; The first attackers can reach the workers while
+                              ;; the rest of the wave is still crossing the perimeter.
+                              ;; Use the same support check as after a casualty.
+                              (and contact?
+                                   (hostile-list-beats-14t-def? hostile-raiders-16 distant-ground-val)))))))
             (define first-death-enter?
               (and local-worker-died-48f?
                    (pair? hostile-raiders-16)

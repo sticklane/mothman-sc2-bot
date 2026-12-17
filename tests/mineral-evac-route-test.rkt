@@ -11,6 +11,7 @@
 ;; Workers at the west edge of the main. The nearest spare Hatchery lies
 ;; east. Vary the side of the attack without changing either base.
 (define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f]
+                       #:defenders [defenders '()] #:expect-move? [expect-move? #t]
                        #:pack [pack #f] #:observe [observe #f] #:split? [split? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
@@ -36,7 +37,7 @@
           'natural-x 90.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
           'expansion-pads pads 'mineral-patches minerals 'ally-buildings bases
           'our-ground-bfs home 'map-grids (and home (hash 'our-ground-bfs home))
-          'ally-units workers 'enemy-units '()))
+          'ally-units (append workers defenders) 'enemy-units '()))
   (void (step-live-bot-runtime! rt obs))
   (define targets
     (for*/list ([f (in-range 11020 (if observe 11236 11140) 4)]
@@ -47,9 +48,11 @@
                        (hash-ref (step-live-bot-runtime! rt (if observe (observe rt f scene) scene))
                                  'fairplay-step-result)))]
                 #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
-                            (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))))
+                            (pair? (cdr (fairplay-unit-cmd-unit-tags cmd)))
+                            (ormap (lambda (tag) (<= 100 tag 111))
+                                   (fairplay-unit-cmd-unit-tags cmd))))
       (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
-  (check-not-equal? targets '() "A raid must still trigger a batched escape")
+  (when expect-move? (check-not-equal? targets '() "A raid must still trigger a batched escape"))
   targets)
 
 ;; The attention controller snaps MOVE targets to its command grid.
@@ -207,6 +210,23 @@
        (for ([pt (in-list (escape-orders #f #:home terrain #:third? #t #:pack attack
                                          #:building (hash-set crossing 'type 'photon-cannon)))])
          (check-true (if guarded? (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
+   (test-case "Once miners are in range count the approaching wave before the first death"
+     (define defenders
+       (for/list ([i (in-range 2)])
+         (hash 'id (+ 450 i) 'type 'roach 'x 32.0 'y (+ 39.0 i) 'hp 145 'max-hp 145)))
+     (define (wave front rear-count)
+       (for/list ([i (in-range (+ 3 rear-count))])
+         (hash 'id (+ 300 i) 'type 'marine 'x (if (< i 3) front 22.0)
+               'y (+ 37.0 (modulo i 7)) 'hp 45 'max-hp 45)))
+     (define (orders front rear-count [expect? #f])
+       (escape-orders #f #:defenders defenders #:pack (wave front rear-count)
+                      #:expect-move? expect?))
+     (check-equal? (orders 30.0 0) '() "local cover can hold the lead group")
+     (define distant (map (lambda (u) (hash-set u 'x 43.0)) defenders))
+     (escape-orders #f #:defenders distant #:pack (wave 30.0 0))
+     (check-equal? (orders 27.0 8) '() "no worker in range yet")
+     (for ([pt (in-list (orders 30.0 8 #t))])
+       (check-true (near? pt 90.0 40.0))))
    (test-case "Use a reachable group member even when a straggler shifts the center"
      (define pocket (terrain 65 #:pocket? #t))
      (define workers
