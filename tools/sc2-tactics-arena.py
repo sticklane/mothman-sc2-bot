@@ -416,6 +416,7 @@ class OrderEvidence:
     observation: Any = None
     samples: dict = field(default_factory=dict)
     unconfirmed: Counter = field(default_factory=Counter)
+    unit_targets: Counter = field(default_factory=Counter)
 
     def record(self, state, actions, results):
         # Results include camera and UI slots. Without a one-to-one mapping
@@ -439,14 +440,22 @@ class OrderEvidence:
                     state["ability_reject_codes"].setdefault(ability, code)
 
             key = (ability, code)
-            if key in self.samples:
+            kind = cmd.WhichOneof("target")
+            if key in self.samples and kind != "target_unit_tag":
                 continue
             obs = self.observation
             if units is None:
                 units = {u.tag: u for u in obs.raw_data.units} if obs is not None else {}
+            if kind == "target_unit_tag":
+                # Count every ordered unit, even after the first diagnostic sample.
+                # A missing target or partial response must stay unattributed.
+                target = units.get(cmd.target_unit_tag)
+                target_type = target.unit_type if target is not None else None
+                self.unit_targets[cmd.ability_id, target_type, code] += count
+                if key in self.samples:
+                    continue
             tag = cmd.unit_tags[0] if cmd.unit_tags else None
             caster = units.get(tag)
-            kind = cmd.WhichOneof("target")
             sample = {
                 "loop": obs.game_loop if obs is not None else None,
                 "ability": cmd.ability_id, "result": code,
@@ -463,7 +472,6 @@ class OrderEvidence:
                     probes.setdefault(tag, []).append(sample)
             if kind == "target_unit_tag":
                 sample["target_tag"] = cmd.target_unit_tag
-                target = units.get(cmd.target_unit_tag)
                 if target is not None:
                     sample.update(target_type=target.unit_type, display=target.display_type,
                                   alliance=target.alliance)
@@ -490,7 +498,12 @@ class OrderEvidence:
                 sample["available_after"] = sorted(a.ability_id for a in row.abilities)
 
     def report(self):
+        targets = [
+            {"ability": ability, "target_type": unit_type, "result": result, "count": n}
+            for (ability, unit_type, result), n in self.unit_targets.items()
+        ]
         return {"p1_order_samples": list(self.samples.values()),
+                "p1_unit_targets": targets,
                 "p1_ability_unconfirmed": dict(self.unconfirmed)}
 
 

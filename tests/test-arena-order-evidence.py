@@ -40,6 +40,25 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verify([3747], 1, {"3747": 1}, unconfirmed=self.ev.unconfirmed), (True, False))
         self.assertFalse(arena.OrderEvidence().unconfirmed)
 
+    def test_target_counts_include_repeats_and_distinguish_unobserved_units(self):
+        cmd = order(3753, 31)
+        self.ev.record(self.state, [cmd], [2])
+        self.ev.record(self.state, [cmd], [2])
+        target = self.ev.observation.raw_data.units[1]
+        target.unit_type = 85
+        self.ev.record(self.state, [cmd], [2])
+        self.ev.record(self.state, [cmd], [1])
+        self.ev.record(self.state, [cmd], [])
+        self.ev.observation.raw_data.units.pop()
+        self.ev.record(self.state, [order(23, 21, 22)], [1])
+        report = json.loads(json.dumps(self.ev.report()))
+        rows = report["p1_unit_targets"]
+        self.assertEqual([(r["ability"], r["target_type"], r["result"], r["count"]) for r in rows],
+                         [(3753, 79, 2, 2), (3753, 85, 2, 1), (3753, 85, 1, 1),
+                          (3753, 85, None, 1), (23, None, 1, 2)])
+        self.assertEqual(len(report["p1_order_samples"]), 4)
+        self.assertEqual(arena.OrderEvidence().report()["p1_unit_targets"], [])
+
     def test_matrix_setup_uses_live_upgrade_identity(self):
         expected = [3747, 3753, 1764]
         request = ["Stim", "InterferenceMatrix"]

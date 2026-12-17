@@ -4918,6 +4918,13 @@
              72.0
              0.0)])))
 
+;; Interceptor orders drew rejections even with enough Raven energy.
+;; Do not aim at one or count it toward a group worth spending energy on.
+(: raven-missile-target? (-> Any Boolean))
+(define (raven-missile-target? e)
+  (and (not (eq? (uh-type e) 'interceptor))
+       (sc2-enemy-unit-targetable? e)))
+
 (: raven-matrix-weight (-> Any Float))
 (define (raven-matrix-weight e)
   ;; Interference Matrix strictly requires 'mechanical or 'psionic and not 'frenzied (rejects Ultralisk/Roach/Lurker)
@@ -5366,6 +5373,7 @@
                                             (uh-x tgt) (uh-y tgt) 'raven-interference-matrix))))
                ;; 2. Anti-Armor Missile (`energy >= 75`, targets 'armored/'massive or >= 4 clumps w/ multi-hit attackers in range)
                (and (>= en 75.0)
+                    (live-ability-explicitly-present? (sc2-spell-ability-id 'anti-armor-missile 3753))
                     (let ([ally-idx (get-spell-xy-index ally-units)]
                           [enemy-idx (get-spell-xy-index enemy-units)]
                           [cached-aam-score : Float 0.0])
@@ -5405,7 +5413,7 @@
                                     (let ([dy (- cy (flvector-ref ys i))])
                                       (if (and (<= (flabs dy) rad) (<= (+ (* dx dx) (* dy dy)) r2))
                                           (let ([x (vector-ref us i)])
-                                            (if (sc2-enemy-unit-targetable? x)
+                                            (if (raven-missile-target? x)
                                                 (values (+ tc 1)
                                                         (+ hc (if (unit-attr-has-any?
                                                                    (uh-type x)
@@ -5414,11 +5422,11 @@
                                                 (values tc hc)))
                                           (values tc hc)))
                                     (values tc hc))))
-                            (values (count-units-within enemy-units cx cy rad sc2-enemy-unit-targetable?)
+                            (values (count-units-within enemy-units cx cy rad raven-missile-target?)
                                     (count-units-within
                                      enemy-units cx cy rad
                                      (lambda ([x : Any])
-                                       (and (sc2-enemy-unit-targetable? x)
+                                       (and (raven-missile-target? x)
                                             (unit-attr-has-any? (uh-type x)
                                                                 (fxior SC2-UNIT-ATTR-ARMORED SC2-UNIT-ATTR-MASSIVE))))))))
                       (define-values (near-mc near-cc) (count-ally-pair ux uy 24.0)) ; physics: 11.0t AAM approach + 14.0t ally skirmish geometry
@@ -5431,7 +5439,7 @@
                                             (define ey (uh-y e))
                                             (define esym (uh-type e))
                                             (cond
-                                              [(or (not (sc2-enemy-unit-targetable? e))
+                                              [(or (not (raven-missile-target? e))
                                                    (uh-has-buff? e 'anti-armor-missile)
                                                    (spell-point-claimed? claims 'anti-armor-missile ex ey ANTI-ARMOR-CLAIM-RADIUS current-frame))
                                                #f]
