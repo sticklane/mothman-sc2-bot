@@ -70,19 +70,48 @@ def compare_first_defenses(db, row):
         return None
     if any(a[k] != b[k] for k in ("matchup", "site", "threat")):
         return None
-    # Use the same severe worker loss threshold as the situation report.
-    if a["workers"] - b["workers"] < 5:
+    if a["workers"] <= b["workers"]:
         return None
     return {"run": row["run"], "fixture": fixture, "candidate": a, "baseline": b}
 
 
-def defense_drops(runtime):
+DEFENSE_FILES = (
+    "lib/perception/worker-route.rkt",
+    "lib/tactics/worker-intercept.rkt",
+    "lib/tactics/worker-retreat.rkt",
+    "lib/tactics/mineral-line-defense.rkt",
+    "lib/tactics/air-cover.rkt",
+)
+
+
+def defense_changed(prior, current):
+    return any(
+        k in prior and k in current and prior[k] != current[k] for k in DEFENSE_FILES
+    )
+
+
+def persistent_loss(original, repeat):
+    """Check the same opening contact twice before allowing one post-change test."""
+    if repeat["fixture"] != original["fixture"]:
+        return False
+    a, b = original["candidate"], repeat["candidate"]
+    hashes = {
+        d[arm]["sha"] for d in (original, repeat) for arm in ("baseline", "candidate")
+    }
+    return (
+        all(a[k] == b[k] for k in ("matchup", "site", "threat"))
+        and abs(a["tick"] - b["tick"]) <= WINDOW
+        and len(hashes) == 4
+    )
+
+
+def defense_drops(runtime, reviews=None):
     """Use training replays only. Missing or busy archives should never stop play."""
-    archive = runtime / "play/sources-review/decisions.sqlite"
+    archive = runtime / "play/decisions/decisions.sqlite"
     openings = runtime / "opening-pairs.json"
     if not archive.is_file() or not openings.is_file():
         return []
-    drops = []
+    drops, repeats, openings_by_sha = [], [], {}
     try:
         with closing(
             sqlite3.connect(
@@ -92,13 +121,24 @@ def defense_drops(runtime):
             for row in read(openings):
                 try:
                     drop = compare_first_defenses(db, row)
-                    if drop:
+                    if not drop:
+                        continue
+                    if drop["candidate"]["workers"] - drop["baseline"]["workers"] >= 5:
                         drops.append(drop)
+                    if reviews:
+                        candidate = row["candidate"]
+                        openings_by_sha[candidate["sha"]] = tuple(
+                            candidate.get(k)
+                            for k in ("opening", "production", "forward", "expanded")
+                        )
+                        source = reviews.get(row["run"])
+                        if source and persistent_loss(source, drop):
+                            repeats.append((source, drop))
                 except (KeyError, TypeError, ValueError, IndexError, AttributeError):
                     continue
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return []
-    return sorted(
+    ordered = sorted(
         drops,
         key=lambda d: (
             d["candidate"]["tick"],
@@ -106,3 +146,13 @@ def defense_drops(runtime):
             d["run"],
         ),
     )
+    # The original must still qualify against the current training split. Never
+    # use another follow-up as the source of a new test.
+    for source, repeat in repeats:
+        if source not in drops:
+            continue
+        old = openings_by_sha.get(source["candidate"]["sha"])
+        new = openings_by_sha.get(repeat["candidate"]["sha"])
+        if old == new and old and None not in old:
+            ordered.append(dict(repeat, original_run=source["run"]))
+    return ordered

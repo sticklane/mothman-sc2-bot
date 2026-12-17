@@ -219,7 +219,9 @@ def attack_rotation(rows, identity, runs, snapshots):
 
 
 def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=None):
-    """Keep four regular matches, with room for a drop and a shared loss."""
+    """Keep four regular matches, with up to two diagnostic rematches."""
+    from defense_retests import defense_changed, defense_drops
+
     screens = [
         p
         for p in sorted(runs.glob("*-screen"), reverse=True)
@@ -228,6 +230,7 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=No
     screen = screens[0] if screens else None
     shared_reviews = set()
     defense_reviews = set()
+    defenses = {}
     played = set()
     number = batch if batch is not None else 0
     history = []
@@ -247,6 +250,13 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=No
             played.update(digest(r) for r in manifest["matches"][4:])
             if (path / "comparison.json").is_file():
                 history.append(path)
+                evidence = manifest.get("defense_evidence")
+                if (
+                    isinstance(evidence, dict)
+                    and "original_run" not in evidence
+                    and evidence.get("run") == manifest.get("defense_recheck")
+                ):
+                    defenses[path.name] = evidence
 
     def matchup(row):
         return row["bot"], row["opponent"], row.get("cheese_profile", "")
@@ -261,14 +271,18 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=No
         if path is None or path.name in used:
             return None
         fixtures = read(path / "fixtures.json")["matches"]
-        if regular_only:
+        follow_up = defense and "original_run" in defense
+        if follow_up:
+            # Defense reviews are always the last bonus in ladder_manifest.
+            fixtures = fixtures[4:][-1:]
+        elif regular_only:
             # A failed bonus match must never queue itself again.
             fixtures = fixtures[:4]
         eligible = [
             r
             for r in fixtures
             if (not shared_only or (r.get("cohort") == "core" and digest(r) not in played))
-            and (not defense or digest(r) not in played)
+            and (not defense or follow_up or digest(r) not in played)
             and matchup(r) in pool
             and matchup(r) not in scheduled
             and r["map"] in maps
@@ -280,8 +294,11 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=No
             return None
         source = snapshots / read(path / "job.json")["candidate"] / "identity.json"
         if source.is_file():
+            prior = read(source)
+            if follow_up and not defense_changed(prior, identity):
+                return None
             return paired_recheck(
-                path, read(source), identity, eligible, len(fixtures),
+                path, prior, identity, eligible, len(fixtures),
                 shared_only=shared_only, defense=defense
             )
         return None
@@ -312,9 +329,7 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy, *, batch=No
     # Alternate the second diagnostic with the shared loss. Keep the
     # regular sweep and the first regression slot intact.
     if number % 2 == 0 or "shared_loss" not in rotation:
-        from defense_retests import defense_drops
-
-        for drop in defense_drops(runs.parent):
+        for drop in defense_drops(runs.parent, defenses):
             path = runs / drop["run"]
             if not all((path / (k + ".json")).is_file() for k in ("job", "fixtures", "comparison")):
                 continue

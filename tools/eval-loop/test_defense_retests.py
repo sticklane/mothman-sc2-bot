@@ -39,7 +39,7 @@ class DefenseRetests(unittest.TestCase):
             run / "comparison.json",
             {"pairs": [{"fixture": self.key, "delta": 0}], "missing_or_invalid": []},
         )
-        archive = root / "play/sources-review/decisions.sqlite"
+        archive = root / "play/decisions/decisions.sqlite"
         archive.parent.mkdir(parents=True)
         self.db = sqlite3.connect(archive, isolation_level=None)
         self.addCleanup(self.db.close)
@@ -82,10 +82,10 @@ class DefenseRetests(unittest.TestCase):
             save(folder / "summary.json", {"matches": [game]})
         save(root / "opening-pairs.json", [self.opening])
 
-    def plan(self, n=1):
+    def plan(self, n=1, **identity):
         return external_rotation(
             self.rows,
-            {"lib/x": "after"},
+            {"lib/x": "after", **identity},
             self.root / "runs",
             self.root,
             ["m"],
@@ -158,3 +158,100 @@ class DefenseRetests(unittest.TestCase):
             [dict(self.opening, differences=["production"])],
         )
         self.assertEqual(self.plan(), {})
+
+    def test_one_post_change_test_requires_two_independent_defense_drops(self):
+        from copy import deepcopy
+
+        path = "lib/tactics/worker-intercept.rkt"
+        save(self.root / "identity.json", {"lib/x": "before", path: "before"})
+        self.opening["candidate"].update(
+            opening="Pool", production={"Pool": 1}, forward={}, expanded=False
+        )
+        drop = self.plan()["defense_recheck"]["defense"]
+        run = self.root / "runs/11-external"
+        run.mkdir()
+        save(run / "job.json", {"number": 1, "candidate": "."})
+        save(
+            run / "fixtures.json",
+            {
+                "matches": self.rows[4:] + self.rows[:1],
+                "defense_recheck": self.run.name,
+                "defense_evidence": drop,
+            },
+        )
+        save(run / "comparison.json", read(self.run / "comparison.json"))
+        repeat = deepcopy(self.opening)
+        repeat["run"] = run.name
+        for arm in ("baseline", "candidate"):
+            folder = run / arm
+            folder.mkdir()
+            replay = folder / "replay"
+            replay.write_text("second " + arm)
+            doc = read(self.run / arm / "summary.json")
+            doc["matches"][0]["replay_path"] = str(replay)
+            save(folder / "summary.json", doc)
+            sha = replay_digest(replay)
+            repeat[arm]["sha"] = sha
+            self.db.execute("INSERT INTO games VALUES (?, 'loop','train','')", (sha,))
+            self.db.execute("INSERT INTO sides VALUES (?,1,'PvZ')", (sha,))
+            workers = 4 if arm == "candidate" else 0
+            self.db.execute(
+                "INSERT INTO cases VALUES (?,1,1,3000,'Zergling','defend',1,?,?)",
+                (
+                    sha,
+                    json.dumps({"site": "main"}),
+                    json.dumps({"worker": [workers, 0]}),
+                ),
+            )
+
+        def plan():
+            save(self.root / "opening-pairs.json", [repeat, self.opening])
+            return self.plan(3, **{path: "after"})
+
+        result = plan()["defense_recheck"]
+        self.assertEqual(result["run"], run.name)
+        self.assertEqual(result["defense"]["original_run"], self.run.name)
+        self.assertEqual(result["match"], self.rows[0])
+        self.assertEqual(self.plan(3, **{path: "before"}), {})
+        self.policy["confirmation_opponents"] = ["0"]
+        self.assertEqual(plan(), {})
+        self.policy["confirmation_opponents"] = []
+        self.db.execute(
+            "UPDATE cases SET outcome=? WHERE sha=?",
+            (json.dumps({"worker": [0, 0]}), repeat["candidate"]["sha"]),
+        )
+        self.assertEqual(plan(), {})
+        self.db.execute(
+            "UPDATE cases SET outcome=? WHERE sha=?",
+            (json.dumps({"worker": [4, 0]}), repeat["candidate"]["sha"]),
+        )
+        self.assertEqual(self.plan(2, **{path: "after"}), {})
+        repeat["candidate"]["opening"] = "Hatch first"
+        self.assertEqual(plan(), {})
+        repeat["candidate"]["opening"] = "Pool"
+        for game in (self.opening, repeat):
+            self.db.execute(
+                "UPDATE games SET split='validation' WHERE sha=?",
+                (game["baseline"]["sha"],),
+            )
+            self.assertEqual(plan(), {})
+            self.db.execute("UPDATE games SET split='train'")
+        self.db.execute(
+            "UPDATE cases SET threat='Marine' WHERE sha IN (?,?)",
+            (repeat["candidate"]["sha"], repeat["baseline"]["sha"]),
+        )
+        self.assertEqual(plan(), {})
+        self.db.execute("UPDATE cases SET threat='Zergling'")
+        self.assertIn("defense_recheck", plan())
+        later = self.root / "runs/12-external"
+        later.mkdir()
+        save(later / "job.json", {"number": 3})
+        save(
+            later / "fixtures.json",
+            {
+                "matches": self.rows[4:] + self.rows[:1],
+                "defense_recheck": run.name,
+                "defense_evidence": result["defense"],
+            },
+        )
+        self.assertEqual(plan(), {})
