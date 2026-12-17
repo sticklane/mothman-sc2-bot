@@ -174,8 +174,11 @@
         #:defend-bases-xy '((38.0 . 34.0) (66.0 . 30.0) (30.0 . 62.0) (92.0 . 28.0))))
      (define halls (list (mk-bldg 'hatchery 38 34) (mk-bldg 'hatchery 66 30)
                          (mk-bldg 'hatchery 30 62) (mk-bldg 'hatchery 92 28)))
-     (define workers (append (mk-many 'drone 18 66 27 4.0) (mk-many 'drone 20 27 62 4.0)
-                             (mk-many 'drone 17 38 31 3.0)))
+     (define crew (mk-many 'drone 20 27 62 4.0))
+     (define evacuated
+       (for/list ([w (in-list crew)])
+         (hash-set* w 'x 39.0 'y 32.0)))
+     (define workers (append (mk-many 'drone 18 66 27 4.0) (mk-many 'drone 17 38 31 3.0)))
      (define defenders (append (mk-many 'roach 6 60 50 2.0) (mk-many 'ravager 2 60 50 2.0)
                                (mk-many 'zergling 11 60 50 4.0) (mk-many 'baneling 8 60 50 2.0)))
      (define wave (mk-many 'roach 10 32 66 3.0))
@@ -183,10 +186,16 @@
      (for ([camera (in-list '((60.0 . 50.0) (38.0 . 34.0)))])
        (define state (make-tactics-engine-state))
        (define owm (make-opponent-world-model 'Zerg))
+       (define anti-air (mk-many 'hydralisk 6 60 50 2.0))
        (define (orders f foes)
+         (define left? (>= f 9968))
+         (define sites
+           (list-set halls 2 (hash-set (third halls) 'assigned-harvesters (if left? 0 20))))
+         (define allies (append (if left? evacuated crew) workers defenders
+                                (if (>= f 10256) anti-air '())))
          (define res
            (step-tactics-engine!
-            state (build-frame-perception f (append workers defenders) halls foes '() #:race 'Zerg
+            state (build-frame-perception f allies sites foes '() #:race 'Zerg
                                           #:supply-used 87 #:supply-cap 104)
             owm intent (make-default-fairplay-tactical-budget
                         #:frame f #:cam-x (car camera) #:cam-y (cdr camera)
@@ -201,17 +210,34 @@
            (check-true (< (d2 (tactical-command-batch-target-x b)
                                (tactical-command-batch-target-y b) x y) 6.0)
                        (format "camera ~a, frame ~a" camera f))))
+       (define (check-objective f foes x y)
+         (define batches (orders f foes))
+         (define registry (tactics-engine-state-registry state))
+         (define squad (hash-ref (squad-registry-squads registry) 'home-defense))
+         (check-true (pair? batches) (format "orders for camera ~a, frame ~a" camera f))
+         (check-true (< (d2 (squad-record-objective-x squad)
+                             (squad-record-objective-y squad) x y) 6.0)
+                     (format "objective for camera ~a, frame ~a" camera f)))
        (for ([f (in-range 9800 9900 8)]) (orders f '()))
        (check-front 9904 wave 32.0 66.0)
        (check-front 9936 (append poke wave) 32.0 66.0)
+       ;; Workers leave the third. Its attackers can still kill the Hatchery.
        (check-front 9968 (append wave poke) 32.0 66.0)
-       (check-front 10000 poke 69.0 36.0)
-       (check-front 10032 (append (mk-many 'mutalisk 14 30 62 2.0) poke) 69.0 36.0)
+       (check-front 10000 (append poke wave) 32.0 66.0)
+       (check-front 10032 poke 69.0 36.0)
+       (check-front 10064 (append wave poke) 32.0 66.0)
+       ;; A new splash threat can still wipe the crowded line.
+       ;; Micro can split here while the defense objective shifts.
+       (check-objective 10096 (append (mk-many 'baneling 4 69 36 1.0) wave) 69.0 36.0)
+       (check-front 10128 (append (mk-many 'mutalisk 14 30 62 2.0) poke) 69.0 36.0)
        (when (= (car camera) 60.0)
          (define close (mk-unit 'zergling 61 44))
          (check-true
-          (for/or ([b (in-list (orders 10064 (cons close wave)))])
-            (equal? (tactical-command-batch-target-tag b) (hash-ref close 'id)))))))
+          (for/or ([b (in-list (orders 10160 (cons close wave)))])
+            (equal? (tactical-command-batch-target-tag b) (hash-ref close 'id)))))
+       (define drop (hash-set (mk-unit 'medivac 68 35) 'cargo-space-taken 8))
+       (check-objective 10256 (append wave (cons (hash-set drop 'cargo-space-taken 0) poke)) 32.0 66.0)
+       (check-objective 10288 (append wave (cons drop poke)) 69.0 36.0)))
 
    (test-case "Stasis removes only unavailable fighters until they can act again"
      (define state (make-tactics-engine-state))

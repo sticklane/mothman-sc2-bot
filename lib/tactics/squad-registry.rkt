@@ -3478,6 +3478,14 @@
              [cargo-v (fl* 50.0 cargo-slots)]) ; physics: ~50 res/cargo slot loaded drop threat
         (fl+ base-v cargo-v))))
 
+;; An area spell can reach a whole line even if the caster's weapon
+;; only fires at one unit. Derive this set once from the spell catalog.
+(define area-damage-casters
+  (for/seteq ([spec (in-hash-values SC2-SPELL-SPEC-TABLE)]
+              #:when (and (positive? (sc2-spell-spec-effect-radius spec))
+                          (positive? (sc2-spell-spec-base-damage spec))))
+    (sc2-spell-spec-caster-sym spec)))
+
 (define (cluster-home-base-breaches enemies base-anchors ally-workers home-xy)
   (if (null? enemies)
       '()
@@ -3511,8 +3519,8 @@
                  (set! outer-buckets (cons (vector ex ey 1 (list he)) outer-buckets)))]))
         (define (build-cluster bxy es)
           (define n (exact->inexact (max 1 (length es))))
-          (define-values (sx sy tv av all-fly? min-db has-drop?)
-            (for/fold ([x0 0.0] [y0 0.0] [t0 0.0] [a0 0.0] [af? #t] [md 9999.0] [hd? #f])
+          (define-values (sx sy tv av all-fly? min-db has-drop? splash?)
+            (for/fold ([x0 0.0] [y0 0.0] [t0 0.0] [a0 0.0] [af? #t] [md 9999.0] [hd? #f] [aoe? #f])
                       ([he (in-list es)])
               (define ex (rec-x he (car home-xy)))
               (define ey (rec-y he (cdr home-xy)))
@@ -3533,7 +3541,9 @@
                       (if fly? (fl+ a0 ev) a0)
                       (and af? fly?)
                       (flmin md db)
-                      (or hd? ld?))))
+                      (or hd? ld?)
+                      (or aoe? (set-member? area-damage-casters esym)
+                          (positive? (sim-unit-profile-splash-radius (lookup-sim-unit-profile esym)))))))
           (define cx (fl/ sx n))
           (define cy (fl/ sy n))
           (define near-w
@@ -3546,9 +3556,13 @@
           (define in-ml?
             (or (and bxy (fl<= min-db 11.0)) ; physics: <=11.0t TownHall/mineral-line breach zone
                 (> near-w 0)))
+          ;; A single-target attacker exposes one miner at a time. An
+          ;; evacuated base still needs its intercept while the wave lasts.
+          (define exposed
+            (if (or has-drop? splash?) near-w (min near-w n)))
           (define prio
             (fl+ (if in-ml? 10000.0 (if bxy 5000.0 0.0)) ; governor-param: mineral-line raiders > breached base > perimeter
-                 (fl+ (fl* 100.0 (exact->inexact near-w)) ; governor-param: prioritize actively raided worker lines
+                 (fl+ (fl* 100.0 (exact->inexact exposed)) ; governor-param: prioritize actively raided worker lines
                       (fl+ (if has-drop? 500.0 0.0) ; governor-param: loaded drop transport intercept bonus
                            (fl- tv (fl* 10.0 min-db)))))) ; physics: higher threat & closer to base first
           (home-breach-cluster bxy cx cy es tv av all-fly? (and (fl> tv 0.0) (fl<= av 0.0)) in-ml? prio))
