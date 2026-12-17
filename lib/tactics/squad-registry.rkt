@@ -771,8 +771,9 @@
       spawning-pool hydralisk-den lurker-den infestation-pit spire barracks factory) 1.5] ; physics: 3x3 wall tech/prod half-width
     [else #f]))
 
-;; Use a planned door only after the actual wall occupies every required
-;; footprint. A placement refusal, breach or different layout invalidates it.
+;; Guard a solved wall as soon as every footprint has a live foundation.
+;; The first Zealot can arrive well before the Core is half warped in.
+;; A planned order alone, a cancellation or a misplaced building leaves it open.
 (define (confirmed-natural-door fp wall)
   (and wall (eq? (frame-perception-race fp) 'Protoss)
        (let ([ag (frame-perception-ally-all-grid fp)]
@@ -787,7 +788,7 @@
                       (lambda (e _d2)
                         (and (fp-entry-bldg? e)
                              (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
-                             (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 0.5)))))) ; physics: same solid footprint threshold as gap detection
+                             (positive? (hash-ref (fp-entry-unit e) 'build-progress 1.0)))))))
               (not (fp-grid-ormap-within
                     ag (car door) (cdr door) 4.0 ; physics: encloses a 5x5 structure's corners
                     (lambda (e _d2)

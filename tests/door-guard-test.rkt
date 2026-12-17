@@ -62,6 +62,42 @@
 (define buildings (list (car wall) (unit 33 'gateway 116.5 58.5)
                         (unit 34 'cybernetics-core 120.5 58.5)))
 
+;; In a one-base opening the first Zealot arrived 227 loops into the
+;; Core's 800-loop warp. The natural was over 30 tiles from the Nexus.
+(for ([focus? '(#t #f)])
+  (test-case (format "Cover the planned gap during warp-in, focused ~a" focus?)
+    (define eng (make-tactics-engine-state))
+    (define door '(117.5 . 57.5))
+    (define layout (hasheq 'slot-1 '(118.5 . 59.5) 'slot-2 '(115.5 . 55.5)
+                           'door door 'sealed? #t 'grid-solved? #t))
+    (define home (list (unit 30 'nexus 120.5 23.5) (unit 31 'pylon 121.0 58.0)
+                       (unit 33 'gateway 118.5 59.5)))
+    (define core (unit 34 'cybernetics-core 115.5 55.5))
+    (define (warping fraction)
+      (cons (hash-set core 'build-progress fraction) home))
+    (define (run f bs x enemies)
+      (define out (result eng f (list (unit 8 'zealot x 57.5)) bs enemies focus? layout))
+      (commands-for 8 (tactics-step-result-command-batches out)))
+    (define wave (pack 117.5 62.0))
+    (define approach (run 2288 (warping (/ 227.0 800.0)) 119.0 '()))
+    (check-equal? (guard eng) 8)
+    (check-equal? (map tactical-command-batch-kind approach) '(batch-move))
+    ;; A remote control group approaches via the integer minimap grid.
+    (check-equal? (cons (tactical-command-batch-target-x (car approach))
+                        (tactical-command-batch-target-y (car approach)))
+                  (if focus? door '(117.0 . 57.0)))
+    (define hold (run 2320 (warping 0.32) 117.5 wave))
+    (check-equal? (guard eng) 8)
+    (check-equal? (map tactical-command-batch-kind hold) (if focus? '(batch-hold) '()))
+    (for ([bs (list home (warping 0.0) (cons (hash-set core 'x 113.5) home))]
+          [f '(2324 2328 2332)])
+      (run f bs 117.5 wave)
+      (check-false (guard eng)))
+    (run 2336 (warping 0.01) 117.5 wave)
+    (check-equal? (guard eng) 8)
+    (run 2340 (warping 0.02) 117.5 (pack 117.5 49.0))
+    (check-false (guard eng))))
+
 (test-case "Hold an occupied wall against an approach, release on breach and restore after clearing"
   (define eng (make-tactics-engine-state))
   (define units (list (unit 1 'zealot 118.5 58.5)))
