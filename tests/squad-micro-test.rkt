@@ -72,6 +72,38 @@
 (define (d2 x1 y1 x2 y2)
   (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
 
+(define (march-orders #:type [type 'queen] #:sx [sx 43.0] #:sy [sy 35.0]
+                      #:goal [goal '(48.0 . 63.0)] #:prior [prior '(51.0 . 63.0)]
+                      #:age [age 12] #:orders [orders '(23 23)] #:foes [foes '()]
+                      #:cam [cam '(34.44 . 28.89)] #:state [state 'commit])
+  (define frame 6253)
+  (define army
+    (for/list ([ab orders] [i (in-naturals 1)])
+      (hash-set* (mk-unit i type (+ sx (* 0.4 (- i 1.5))) sy)
+                 'order-ability-id ab 'order-target-x (and (positive? ab) (car prior))
+                 'order-target-y (and (positive? ab) (cdr prior)))))
+  (define tags (map (lambda (u) (hash-ref u 'tag)) army))
+  (define reg (make-squad-registry))
+  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'home-defense))
+  (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+  (set-squad-record-state! sq state)
+  (set-squad-record-state-entered-frame! sq (- frame 40))
+  (set-squad-record-objective-x! sq (car goal))
+  (set-squad-record-objective-y! sq (cdr goal))
+  (set-squad-record-anchor-x! sq (car goal))
+  (set-squad-record-anchor-y! sq (cdr goal))
+  (set-squad-record-last-offscreen-frame! sq (- frame age))
+  (set-squad-record-last-offscreen-x! sq (car prior))
+  (set-squad-record-last-offscreen-y! sq (cdr prior))
+  (define fp (build-frame-perception frame army '() foes '() #:race 'Zerg))
+  (step-squad-micro!
+   reg (make-squad-ability-state) fp
+   (list (squad-view 'home-defense state tags #f sx sy 4.0 #f))
+   (make-default-fairplay-tactical-budget
+    #:frame frame #:cam-x (car cam) #:cam-y (cdr cam) #:camera-fixated? #t
+    #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+   (make-order-ledger)))
+
 (define (retreat-orders cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                         #:center [c '(76.0 . 88.0)] #:type [sym 'roach]
                         #:ready [ready 0] #:bases [bases '()] #:budget [budget 4])
@@ -168,6 +200,28 @@
      (define released (bio-orders army foes 0.0 #:race 'Zerg))
      (check-false (ormap hold? released))
      (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) released)))
+
+   (test-case "A moving raid does not replace a live intercept with a camera-edge attack"
+     (for ([type '(queen marine stalker)])
+       (check-equal? (march-orders #:type type) '())
+       (check-equal? (march-orders #:type type #:orders '(3674 23) #:prior '(51.0 . 66.0)) '())
+       (define mixed (march-orders #:type type #:orders '(23 0)))
+       (check-equal? (map tactical-command-batch-unit-tags mixed) '((2)))
+       (define refresh (march-orders #:type type #:age OFFSCREEN-SQUAD-CADENCE-FRAMES))
+       (check-equal? (map tactical-command-batch-target-y refresh) '(63.0))))
+   (test-case "A clipped attack must advance the unit and still allow urgent local responses"
+     (check-equal? (march-orders #:sx 44.6 #:sy 36.1 #:orders '(0 0)) '())
+     (for ([bs (list (march-orders #:orders '(0 0))
+                     (march-orders #:prior '(27.0 . 15.0)))])
+       (check-equal? (map tactical-command-batch-unit-tags bs) '((1 2)))
+       (check-true (> (tactical-command-batch-target-y (car bs)) 35.0)))
+     (check-equal? (map tactical-command-batch-target-y (march-orders #:goal '(43.0 . 31.0))) '(31.0))
+     (check-equal? (map tactical-command-batch-kind (march-orders #:state 'retreat #:goal '(47.0 . 8.0)))
+                   '(batch-move))
+     (check-equal? (map tactical-command-batch-target-tag
+                        (march-orders #:foes (list (mk-unit 505 'oracle 46.0 35.0))))
+                   '(505)))
+
 
    (test-case "Health totals handle live and split pools and preserve missing-field defaults"
      (for ([u (list (hash 'hp 1250 'hull-hp 1000 'shield 250 'max-hp 2000)

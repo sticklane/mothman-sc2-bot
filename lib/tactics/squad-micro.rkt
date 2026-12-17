@@ -3319,6 +3319,22 @@
                 (or (eq? (hash-ref u 'burrowed #f) #t)
                     (eq? (hash-ref u 'is-burrowed #f) #t))))))
 
+;; Between minimap clicks, a moving raider can cross a grid boundary.
+;; Keep an active attack on the adjacent cell if it ends closer to the
+;; new contact than the camera edge. Idle squad mates still need a step.
+(define (needs-attack-step? u wx wy tx ty qx qy)
+  (or (not (hash? u))
+      (let-values ([(ux uy) (uh-xy u wx wy)])
+        (define x (hash-ref u 'order-target-x #f))
+        (define y (hash-ref u 'order-target-y #f))
+        (define remaining (dist2d wx wy tx ty))
+        (and (fl< remaining (dist2d ux uy tx ty))
+             (not (and (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: point attack and generic attack
+                       (real? x) (real? y)
+                       (fl<= (flabs (fl- (to-fl x 0.0) qx)) OFFSCREEN-MINIMAP-GRID-TILES)
+                       (fl<= (flabs (fl- (to-fl y 0.0) qy)) OFFSCREEN-MINIMAP-GRID-TILES)
+                       (fl< (dist2d (to-fl x 0.0) (to-fl y 0.0) tx ty) remaining)))))))
+
 (define (unit-already-moving-within-3.5t? u qx qy)
   (and (hash? u)
        (let* ([ords (let ([v (hash-ref u 'orders '())]) (if (list? v) v '()))]
@@ -6041,11 +6057,18 @@
               (if (eq? kind 'batch-move)
                   (clamp-colossus-artillery-safe-move-xy fp tags wx wy scx scy)
                   (values wx wy)))
-            (when (or (not (eq? kind 'batch-move))
-                      (and (fl= cwx wx) (fl= cwy wy) ; physics: never emit viewport-clamped move that reverses a rear Colossus into artillery fire
-                           (fl> (fl+ (fl* (fl- wx tcx) dx) (fl* (fl- wy tcy) dy)) 0.0))) ; physics: never emit viewport-clamped move that reverses retreat direction
+            (define step-tags
+              (if (eq? kind 'batch-attack-pos)
+                  (filter (lambda (t)
+                            (needs-attack-step? (and fp (fp-ally-unit-by-tag fp t)) wx wy tx ty qx0 qy0))
+                          tags)
+                  tags))
+            (when (and (pair? step-tags)
+                       (or (not (eq? kind 'batch-move))
+                           (and (fl= cwx wx) (fl= cwy wy)
+                                (fl> (fl+ (fl* (fl- wx tcx) dx) (fl* (fl- wy tcy) dy)) 0.0)))) ; physics: preserve retreat direction
               (try-emit!
-               (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 wx wy #f))))]))
+               (tactical-command-batch sid 'viewport-box #t kind ab-sym step-tags 0 wx wy #f))))]))
 
      (define raw-enemy-entries
        (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 28.0)) ; physics: 28t local tactical scan covers back-row 13t Sieged Tanks + screeners
