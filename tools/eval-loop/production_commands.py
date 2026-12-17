@@ -1,7 +1,7 @@
 """Match recorded orders to unit histories and worker casualties in production replays.
 
 Selections establish neither successful execution nor what the bot saw.
-Only count full raw API selections recorded on the command's own game loop.
+Only count full replay selections recorded on the command's own game loop.
 """
 
 import math
@@ -90,6 +90,7 @@ class OrderEvidence(NamedTuple):
     trains: list
     reversals: list
     combat_morphs: list
+    larva_starts: list
 
 
 @dataclass
@@ -427,6 +428,20 @@ TRAIN_PRODUCERS = {159: "Barracks", 193: "Larva"}
 TRAIN_PRODUCTS = {(159, 0): "Marine", (193, 0): "Drone", (193, 9): "Roach"}
 
 
+def larva_starts(facts):
+    """Count observed Larva to Egg transitions independently of selection events."""
+    starts = defaultdict(set)
+    for tag, events in facts.history.items():
+        if tag in facts.illusions:
+            continue
+        was_larva = False
+        for tick, owner, unit in events:
+            if was_larva and owner == facts.side and unit == "Egg":
+                starts[tick].add(tag)
+            was_larva = owner == facts.side and unit == "Larva"
+    return [{"tick": tick, "tags": sorted(starts[tick])} for tick in sorted(starts)]
+
+
 def training_selection(facts, tick, selected, code):
     producer = TRAIN_PRODUCERS.get(code[0])
     if not producer or not selected or code[1] is None:
@@ -588,6 +603,7 @@ def collect(events, user, facts):
         trains,
         reversals.rows,
         combat_morphs(facts),
+        larva_starts(facts),
     )
 
 

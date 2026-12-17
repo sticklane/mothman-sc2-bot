@@ -189,7 +189,10 @@
        (<= 0 (vector-ref prior 1) frame)
        (eqv? (hash-ref w 'order-ability-id #f) 16)
        (real? x) (real? y)
-       (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5))) ; physics: minimap MOVE snapping
+       (evac-target? x y prior)))
+
+(define (evac-target? x y prior)
+  (<= (dist2d x y (vector-ref prior 2) (vector-ref prior 3)) 2.5)) ; physics: minimap MOVE snapping
 
 ;; Don't replace escaping miners with a fresh wave from another base.
 ;; Only a whole-line evacuation with a confirmed MOVE in progress closes
@@ -1230,6 +1233,34 @@
               (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0]
          [else (add1 (inexact->exact (floor (/ remaining (sc2-weapon-spec-period spec)))))]))
 
+     (define (volley-damage e sym w)
+       (compute-exact-hit-damage-vs-target
+        sym (canon-unit-sym w)
+        #:attacker-upgrades (hash-ref e 'attack-upgrade-level 0)
+        #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
+        #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
+        #:target-shields (hash-ref w 'shield 0)))
+
+     ;; A single shooter slower than a miner can be handled by the local
+     ;; rotation if it cannot kill a healthy worker over two retries.
+     ;; Assume its first shot is ready even when it just fired.
+     (define (can-rotate-past? e miners)
+       (define sym (canon-unit-sym e))
+       (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+       (define weapon (and stats (sc2-ground-weapon sym)))
+       (and (pair? miners) weapon
+            (positive? (sc2-weapon-spec-period weapon))
+            (not (sc2-unit-is-flying-sym? sym))
+            (not (long-range-raid-sym? sym))
+            (not (hash-ref stats 'can-cloak?))
+            (zero? (hash-ref stats 'splash-radius))
+            (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged fire
+            (let* ([w (car miners)]
+                   [speed (hash-ref (sc2-unit-combat-stats (canon-unit-sym w)) 'speed)]
+                   [shots (add1 (floor (/ group-retry-sec (sc2-weapon-spec-period weapon))))])
+              (and (< 0.0 (raider-speed e sym stats) speed)
+                   (< 0.0 (* shots (volley-damage e sym w)) (rec-max-hp-sh w))))))
+
      (define (damage-before-retry e sym stats w)
        (define shots (shots-before-retry e sym stats))
        (cond
@@ -1245,14 +1276,7 @@
                                           #:cover-worker w
                                           #:detected-at? point-covered-by-ally-detection?)))
           0.0]
-         [else
-          (* shots
-             (compute-exact-hit-damage-vs-target
-              sym (canon-unit-sym w)
-              #:attacker-upgrades (hash-ref e 'attack-upgrade-level 0)
-              #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
-              #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
-              #:target-shields (hash-ref w 'shield 0)))]))
+         [else (* shots (volley-damage e sym w))]))
 
      ;; In 53c79d54 the next Probe often died before a wounded worker
      ;; could leave. Require losses on separate observations in the same
@@ -1633,17 +1657,28 @@
          (define wy (hash-ref w 'y))
          (define (close? x y)
            (<= (dist2d wx wy x y) 4.0)) ; physics: evacuation arrival radius
+         (define (live-patch? mp)
+           (positive? (safe-int (or (hash-ref mp 'mineral-contents #f)
+                                    (hash-ref mp 'minerals 0)))))
          (define (beside-live-patch? mp)
-           (and (close? (hash-ref mp 'x) (hash-ref mp 'y))
-                (positive? (safe-int (or (hash-ref mp 'mineral-contents #f)
-                                         (hash-ref mp 'minerals 0))))))
+           (and (close? (hash-ref mp 'x) (hash-ref mp 'y)) (live-patch? mp)))
+         (define prior (hash-ref raid-evac-worker-ht (hash-ref w 'id) #f))
+         ;; A large formation can finish behind the hall, far from every
+         ;; patch. Widen the handoff only at the admitted MOVE destination.
+         (define (settled-at-destination?)
+           (and (not (= tid (vector-ref prior 0)))
+                (<= 0 (vector-ref prior 1) frame)
+                (evac-target? thx thy prior)
+                (negative? (+ (* (- wx thx) (- mcx thx)) (* (- wy thy) (- mcy thy))))
+                (<= (dist2d wx wy thx thy) SC2-BASE-RESOURCE-RADIUS)
+                (ormap live-patch? near-mps)))
          ;; A crowd can settle beside an outer patch without ever entering
          ;; the center of the line. Ignore depleted patches and active moves.
-         (and (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
+         (and prior
               (cond
                 [(zero? ability)
                  (or (close? thx thy) (close? mcx mcy)
-                     (ormap beside-live-patch? near-mps))]
+                     (ormap beside-live-patch? near-mps) (settled-at-destination?))]
                 [(memv ability '(166 295 298 1183 3666))
                  (for/or ([mp (in-list near-mps)])
                    (and (eqv? (hash-ref w 'order-target-id #f) (hash-ref mp 'id 0))
@@ -1780,8 +1815,8 @@
          (cond
            [nuke-near-th?
             (when prev-st (release-raid-base-workers! tid))]
-           ;; Once a defender covers an isolated, single-target attacker,
-           ;; rotate injured miners even if another base is available.
+           ;; Rotate against a lone shooter the workers can evade or a
+           ;; defender can cover. Escalate on reinforcement or a casualty.
            [(and (not single-line?)
                  (not local-worker-died-48f?)
                  (not base-mine-quarantined?)
@@ -1790,7 +1825,8 @@
                  (pair? hostile-raiders-16) (null? (cdr hostile-raiders-16))
                  (pair? raiders-13.0) (null? (cdr raiders-13.0))
                  (eq? (car hostile-raiders-16) (car raiders-13.0))
-                 (covered-skirmisher? step-fp (car hostile-raiders-16) prev-ret-set))
+                 (or (can-rotate-past? (car hostile-raiders-16) local-ws)
+                     (covered-skirmisher? step-fp (car hostile-raiders-16) prev-ret-set)))
             (when prev-st (release-raid-base-workers! tid))
             (set-add! rotate-only tid)]
            [prev-st

@@ -11,7 +11,7 @@
                 #:other-front? [other-front? #f] #:flank? [flank? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
-                #:target [target 0] #:cooldown [cd 0.0] #:energy [energy 50]
+                #:target [target 0] #:cooldown [cd 0.0] #:energy [energy 50] #:buffs [buffs '()]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
                 #:runtime? [runtime? #f] #:hit? [hit? #t] #:leased? [leased? #f] #:frame [now 2688])
@@ -40,7 +40,7 @@
             'x (+ 35.0 (if side? 0.0 distance))
             'y (if side? (- 40.0 distance) (+ 40.0 offset-y (* 0.75 i)))
             'shield enemy-shield 'max-shield enemy-shield
-            'engaged-target-tag target
+            'engaged-target-tag target 'buffs buffs
             'cloak cloak 'energy energy 'weapon-cooldown cd 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
   ;; Mirror the mineral line at the far base. Only the first base is on camera.
   (define (mirror u)
@@ -242,6 +242,29 @@
          (if (positive? distance)
              (check-true (negative? (+ (* dx distance) (* dy side 5.5))))
              (check-equal? (cons dx dy) (cons 33.0 (- 40.0 42.2)))))))
+   (test-case "A slow isolated shooter rotates the injured miner and leaves the line working"
+     ;; At 13:33, sixteen Drones left a staffed Hatchery and two followed.
+     ;; The next observation showed one Marine and no injured workers.
+     (define scratch (make-hasheq))
+     (define (orders f #:count [n 1] #:hit? [hit? #f] #:unit [unit 'marine]
+                     #:buffs [buffs '()] #:wire? [wire? #f])
+       (moved (breach #:worker 'drone #:frame f #:second? #t #:scratch scratch
+                      #:enemy unit #:count n #:distance 5.0 #:hit? hit?
+                      #:damage (if hit? 6 0) #:buffs buffs #:runtime? wire?)))
+     (check-equal? (orders 18204) '())
+     (check-equal? (orders 18208 #:hit? #t #:wire? #t) '(100))
+     (check-equal? (length (orders 18212 #:count 2)) 12)
+     (check-equal? (orders 18216) '())
+     (check-true (hash-empty? (hash-ref scratch 'v2-raid-evac-state-ht)))
+     (check-equal? (length (orders 18220 #:buffs '(stimpack))) 12)
+     (check-equal? (orders 18224) '())
+     (check-equal? (length (orders 18228 #:unit 'hellion)) 12)
+     (check-equal? (orders 18232) '())
+     ;; A slow Adept can still kill a Drone in two shots.
+     (check-equal? (length (orders 18236 #:unit 'adept)) 12)
+     (check-equal? (orders 18240) '())
+     (hash-set! scratch 'v2-recent-worker-death-sites (list (vector 35.0 40.0 18240)))
+     (check-equal? (length (orders 18244)) 12))
    (test-case "A defender in range keeps a lone raider from pulling healthy miners"
      (for* ([now '(3600 5280)] [worker '(drone scv probe)] [side '(1.0 -1.0)])
        (define defender

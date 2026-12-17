@@ -61,6 +61,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Share one relocation decision between depletion and evacuation. A structure can use its own landing reservation. Other claims still block it. Start the landing timeout on the first emitted order and recheck safety until touchdown.
   - Share mineral line vacancies across evacuation, idle recovery and routine transfers within each frame. Reserve space as batches are proposed and persist only confirmed orders. Keep a safe evacuation option when no jobs remain.
   - Rank mineral donors by spare capacity. Check routes per worker before filling the batch. Test both source orders, an unavailable first choice and delivery through camera fixation. Only admitted transfers can start a cooldown.
+  - Reserve mineral vacancies only for workers with a safe route. Test split groups under changing observation order and a blocked first choice with an open second line. Verify admission under competing camera bids.
   - Use the same weapon eligibility for mineral pressure, evacuation and safe destinations. Check both the inner mineral line and the outer siege perimeter. Test a harmless flyover, ground fire and a possible drop through issued worker orders.
   - When a confirmed crisis puts research in competition with a defender, check that the defender can actually be trained. Cover both research and its optional prerequisite buildings. Keep research available when the defender lacks a producer or the budget covers both.
   - Before promoting or reserving research for a planned composition, use the same production feasibility check at both entry points. Test a budget that funds the first beneficiary alone and one that funds both.
@@ -107,6 +108,8 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Recheck each worker's route before returning it to mining, including a short walk and the last remaining base. Test a covered patch, a safe alternative and resumption after threats clear in both tactical release and idle recovery.
 - Rank evacuation destinations from current hazards and each worker's confirmed active order. A partial selection must not erase other workers' progress. Test interruptions at both ends of the selection, a fully interrupted group and a new threat on the active route.
   - End evacuation per worker at the safe receiving line even while the origin is threatened. Test arrivals beside outer mineral patches, workers still moving and a second attack. Verify that saturation regains control through an emitted Gather order.
+  - Check whether a lone attacker can catch or kill a miner before calling for a full evacuation. Test injured workers, reinforcements, splash and a recent casualty.
+  - At an admitted evacuation destination, check idle workers behind the hall as well as those near live patches. Keep workers in transit under defense control. Test a withheld move and a different destination.
   - Always gate version-specific SC2 abilities (`4.10` vs. `5.0+`, e.g. Interference Matrix, Microbial Shroud) against live game data; never spam channeled/unload/toggle orders without channel-lock cooldowns.
 
 ### Thin Orchestration Shell (`lib/bot-runtime.rkt`)

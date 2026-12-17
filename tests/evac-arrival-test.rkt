@@ -29,7 +29,8 @@
         ;; Nexus and the centroid arrival circles. One Probe is still moving.
         (define edge? (and arrived? (<= i 5) (memq mode '(edge depleted-edge second-raid))))
         (hash 'id (+ 100 i) 'type 'probe 'hp 40 'max-hp 40 'shield 20
-              'x (cond [edge? (+ 74.0 (* 0.6 i))]
+              'x (cond [(and arrived? (<= i 5) (memq mode '(crowd crowd-danger other unconfirmed))) 64.0]
+                       [edge? (+ 74.0 (* 0.6 i))]
                        [(or (not arrived?) (> i 6)) 36.0] [(= i 6) 55.0] [(= i 4) 75.0] [else 68.0])
               'y (if edge? 35.0 (+ 37.25 (* 0.5 i)))
               'order-ability-id (cond [(not arrived?) 3666] [(= i 5) 16]
@@ -37,7 +38,7 @@
               'order-target-id (if (and edge? (= i 4)) 9000 0))))
     (define attackers
       (cond [(or (= frame 9000) (and (eq? mode 'resume) (>= frame 9200))) '()]
-            [(and arrived? (eq? mode 'second-raid)) (list (oracle 300 34.0) (oracle 301 75.0))]
+            [(and arrived? (memq mode '(second-raid crowd-danger))) (list (oracle 300 34.0) (oracle 301 75.0))]
             [(eq? mode 'flyover) aircraft]
             [else (cons (oracle 300 34.0) aircraft)]))
     (define obs
@@ -75,12 +76,20 @@
      (check-true (pylon-order? 9200 9600))
      (check-true (hash-empty? evac))]
     [else
+     ;; Simulate admission of a hall MOVE and two withheld or unrelated orders.
+     (when (memq mode '(crowd crowd-danger other unconfirmed))
+       (for ([wid (in-range 100 106)])
+         (hash-set! evac wid
+                    (case mode
+                      [(unconfirmed) (vector 200 -1000 #f #f)]
+                      [(other) (vector 200 9004 112.0 40.0)]
+                      [else (vector 200 9004 69.0 40.0)]))))
      (define orders (step 9200 #t))
      (check-true (hash-has-key? evac 105))
      (check-true (hash-has-key? evac 106))
      (check-true (hash-has-key? evac 109))
      (case mode
-       [(clear edge)
+       [(clear edge crowd)
         (for ([wid (in-range 100 105)]) (check-false (hash-has-key? evac wid)))
         (check-not-false
          (for*/or ([f (in-range 9200 9424 4)]
@@ -89,9 +98,9 @@
                 (>= (fairplay-unit-cmd-target-unit-tag cmd) 9000)
                 (for/or ([wid (in-list (fairplay-unit-cmd-unit-tags cmd))]) (<= 100 wid 104)))))]
        [else
-        (check-true (hash-has-key? evac 100))
+        (check-true (hash-has-key? evac 100) (symbol->string mode))
         (check-true (hash-has-key? evac 104))])]))
-(for-each exercise '(clear edge depleted-edge second-raid empty resume))
+(for-each exercise '(clear edge depleted-edge second-raid empty resume crowd crowd-danger other unconfirmed))
 
 (test-case "Air-only weapons neither displace miners nor close an escape destination"
   (for ([unit '(corruptor viking-fighter phoenix)])

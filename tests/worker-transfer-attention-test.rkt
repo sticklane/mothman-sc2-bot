@@ -136,3 +136,54 @@
   (commit-worker-saturation-directives! state (list (cons 41 3666)))
   (check-equal? (hash-ref (worker-sat-state-worker-patch-assignment state) 41) 101)
   (check-false (request (+ start 172) '(100))))
+
+(test-case "Forty idle arrivals keep their destinations through observation churn and combat bids"
+  (define halls '((1 175.5 76.5 12) (2 149.5 74.5 16) (3 154.0 104.0 16) (4 119.0 69.0 16)))
+  (define bases
+    (for/list ([h halls])
+      (sat-base-info (first h) 'orbital-command (second h) (third h) #t #f 0 (fourth h) #f
+                     (for/list ([i (in-range (quotient (fourth h) 2))]) (+ (* 100 (first h)) i)))))
+  (define patches
+    (for*/list ([b bases] [tag (sat-base-info-mineral-patch-tags b)])
+      (sat-mineral-info tag (+ (sat-base-info-x b) 5.0)
+                        (+ (sat-base-info-y b) (- (modulo tag 100) 3))
+                        900 (sat-base-info-tag b) #t)))
+  (define workers
+    (for/list ([tag (in-range 1001 1041)])
+      (sat-worker-info tag 'scv 170.0 76.0 0 0 #f #f #f #f)))
+  (define fp
+    (build-frame-perception
+     start
+     (for/list ([w workers])
+       (hasheq 'id (sat-worker-info-tag w) 'type 'scv 'x 170.0 'y 76.0 'order-ability-id 0))
+     (for/list ([h halls])
+       (hasheq 'id (first h) 'type 'orbital-command 'x (second h) 'y (third h) 'build-progress 1.0))
+     '() '() #:race 'Terran))
+  (define st (make-worker-sat-state))
+  (define ctrl (make-human-attention-controller #:initial-cam-x 140.0 #:initial-cam-y 87.0))
+  (define bids (list (camera-bid 'main-army 140.0 87.0 1.10 #t 12)
+                     (camera-bid 'home-defense 119.0 69.0 1.18 #t 12)))
+  (define (requests age)
+    (define n (modulo (quotient age 4) (length workers)))
+    (define ds
+      (evaluate-worker-saturation-policy!
+       st #:loop (+ start age) #:perception fp #:race 'Terran #:minerals 250 #:gas 150
+       #:workers (append (drop workers n) (take workers n)) #:bases bases #:gas-buildings '()
+       #:minerals-fields patches #:closed-loop? #t))
+    (for/list ([d ds] #:when (eq? (sat-directive-reason d) 'idle-worker-recovery))
+      (define patch (findf (lambda (m) (= (sat-mineral-info-tag m) (sat-directive-target-tag d))) patches))
+      (sat-cmd->intent-cmd d (sat-mineral-info-x patch) (sat-mineral-info-y patch)
+                           #:base-id (list-ref '(base-1 base-2 base-3 base-4) (sub1 (quotient (sat-directive-target-tag d) 100))))))
+  (define initial (requests 0))
+  (check-equal? (sort (append-map intent-cmd-unit-tags initial) <) (range 1001 1041))
+  (define sent
+    (for/or ([age (in-range -1344 540 4)])
+      (define pending (if (negative? age) '() (requests age)))
+      (when (>= age 0) (check-equal? pending initial))
+      (define r (step-human-attention-controller! ctrl fp (+ start age) pending bids))
+      (for/or ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (and (= (fairplay-unit-cmd-ability-id c) 3666) (fairplay-unit-cmd-unit-tags c)))))
+  (check-not-false sent)
+  (when sent
+    (commit-worker-saturation-directives! st (for/list ([tag sent]) (cons tag 3666)))
+    (check-equal? (sort (hash-keys (worker-sat-state-idle-last-loop st)) <) (sort sent <))))

@@ -117,6 +117,37 @@ class ProductionCommandTests(unittest.TestCase):
             [(t["tick"], t["product"], t["tags"]) for t in evidence.trains],
             [(10, "Drone", [1, 2]), (13, "Roach", [2]), (14, "Marine", [4])],
         )
+        self.assertEqual(evidence.larva_starts, [{"tick": 10, "tags": [1]}])
+
+    def test_larva_starts_follow_the_tracker_even_when_selections_repeat_or_are_missing(self):
+        facts = Tracker(2)
+        facts.history.update({
+            1: [(1, 2, "Larva"), (10, 2, "Egg"), (11, 2, "Egg"),
+                (20, 2, "Larva"), (30, 2, "Egg")],
+            2: [(1, 2, "Larva"), (10, 2, "Egg")],
+            3: [(1, 2, "Larva")],
+            4: [(1, 1, "Larva"), (10, 1, "Egg")],
+            5: [(1, 2, "Larva"), (10, 1, "Egg")],
+            6: [(1, 2, "Larva"), (10, None, None), (11, 2, "Egg")],
+            7: [(1, 2, "Egg")],
+            8: [(1, 2, "Larva"), (10, 2, "Egg")],
+            9: [(1, 2, "Larva"), (15, 2, "Egg")],
+        })
+        facts.illusions.add(8)
+        orders = [
+            event("SCmdEvent", 10, m_abil={"m_abilLink": 193, "m_abilCmdIndex": i},
+                  m_data={"None": None}) for i in (9, 3)
+        ]
+        # One replay command can accompany two eggs. A second command
+        # using the same selection must not count either egg twice.
+        for count in (1, 2):
+            evidence = collect([select(10, [3, 1, 2]), *orders[:count]], 1, facts)
+            self.assertEqual(len(evidence.trains), count)
+            self.assertEqual(evidence.larva_starts, [
+                {"tick": 10, "tags": [1, 2]},
+                {"tick": 15, "tags": [9]},
+                {"tick": 30, "tags": [1]},
+            ])
 
     def test_morph_deaths_require_enemy_credit_during_the_actual_morph(self):
         facts = Tracker(2)

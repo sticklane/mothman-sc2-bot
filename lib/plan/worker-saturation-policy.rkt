@@ -2043,77 +2043,70 @@
         (define idle-by-dst (make-hasheqv))
         (define proposals (make-hasheqv))
         (when closed-loop? (hash-set! idle-proposals st proposals))
-        (define dst-cand-mins-ht (make-hasheqv))
-        ;; After an evacuation a worker may be idle while still carrying
-        ;; cargo. A gather order resumes mining. Never interrupt a return
-        ;; already in progress (idle-workers contains only empty orders).
-        (for ([w (in-list idle-workers)]
+        ;; SC2 observation order changes between frames. Keep each worker's
+        ;; pending job stable while the camera is busy elsewhere.
+        (for ([w (in-list (sort idle-workers < #:key sat-worker-info-tag))]
               #:when (let ([wtag (sat-worker-info-tag w)])
                        (and (not (set-member? commanded-this-frame wtag))
-                            (>= (- cur-loop (hash-ref idle-last-ht wtag -1000)) idle-cd)))) ; governor-param: -1000 never-issued sentinel
-          ;; Fill the nearest safe line with space before crossing the map.
-          ;; Count this frame's assignments without committing withheld orders.
-          (define available (filter vacant? under-townhalls))
-          (define choices (if (pair? available) available safe-online-townhalls))
+                            (>= (- cur-loop (hash-ref idle-last-ht wtag -1000)) idle-cd)))) ; governor-param: never-issued sentinel
           (define wx (fl-num (sat-worker-info-x w)))
           (define wy (fl-num (sat-worker-info-y w)))
-          (define dst-th
-            (and (pair? choices)
-                 (argmin (lambda (th)
-                           (fl-dist wx wy (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))
-                         choices)))
-          (define dkey (if dst-th (sat-base-info-tag dst-th) 0)) ; physics: 0 fallback destination key
-          (when (pair? available) (hash-update! vacancies dkey sub1))
-          (unless (hash-has-key? dst-cand-mins-ht dkey)
-            (hash-set! dst-cand-mins-ht dkey
-                       (if (and dst-th (pair? (minerals-near-th dst-th)))
-                           (minerals-near-th dst-th)
-                           owned-base-minerals)))
-          (hash-update! idle-by-dst dkey (lambda (prev) (cons w prev)) '()))
+          (define (distance th)
+            (fl-dist wx wy (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))
+          ;; Claim a vacancy only after finding a route for this worker.
+          ;; Overflow can still mine at a reachable full base.
+          (define (assign! dkey patches)
+            (define clear (reachable-patches w patches))
+            (and (pair? clear)
+                 (begin
+                   (hash-update! idle-by-dst dkey (lambda (prev) (cons (cons w clear) prev)) '())
+                   #t)))
+          (cond
+            [(null? safe-online-townhalls) (assign! 0 owned-base-minerals)]
+            [else
+             (define ordered (sort safe-online-townhalls fl< #:key distance #:cache-keys? #t))
+             (for*/or ([open? '(#t #f)] [th (in-list ordered)] #:when (eq? open? (vacant? th)))
+               (define key (sat-base-info-tag th))
+               (and (assign! key (minerals-near-th th))
+                    (begin (when open? (hash-update! vacancies key sub1)) #t)))]))
         (for ([(dkey grp-rev) (in-hash idle-by-dst)])
-          (define grp (reverse grp-rev))
-          (define preferred (hash-ref dst-cand-mins-ht dkey owned-base-minerals))
-          (define clear (reachable-patches (first grp) preferred owned-base-minerals))
-          ;; A blocked lead worker must not strand other idle groups.
-          (define cmins (if (pair? clear) clear preferred))
-          (when (and (pair? grp) (pair? cmins))
-            (let slice-loop ([rem-ws grp])
-              (when (pair? rem-ws)
-                (define k (min 3 (length rem-ws))) ; pro-data: <=3 workers per mineral patch prevents clumping
-                (define chunk (take rem-ws k))
-                ;; Mining orders can alternate between patches more often
-                ;; than the camera can visit. Keep a pending choice within
-                ;; one miner of the best slot on this same safe line.
-                (define best (pick-best-slot-patch (first chunk) cmins))
-                (define old (hash-ref previous-idle (sat-worker-info-tag (first chunk)) #f))
-                (define best-min
-                  (or (and old (= (car old) dkey)
-                           (<= (hash-ref patch-worker-counts (cdr old) 0)
-                               (add1 (hash-ref patch-worker-counts (sat-mineral-info-tag best) 0)))
-                           (findf (lambda (m)
-                                    (and (= (sat-mineral-info-tag m) (cdr old))
-                                         (for/and ([w (in-list chunk)])
-                                           (can-reach-patch? w m))))
-                                  cmins))
-                      best))
-                (define bmtag (sat-mineral-info-tag best-min))
-                (define wtags
-                  (for/list ([w (in-list chunk)] #:when (can-reach-patch? w best-min))
-                    (define wtag (sat-worker-info-tag w))
-                    (when closed-loop? (hash-set! proposals wtag (cons dkey bmtag)))
-                    (set-add! commanded-this-frame wtag)
-                    (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-                    wtag))
-                (stage-commit!
-                 wtags
-                 3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-                 (lambda (admitted)
-                   (for ([wtag (in-list admitted)])
-                     (hash-remove! proposals wtag)
-                     (hash-set! idle-last-ht wtag cur-loop)
-                     (hash-set! patch-assign-ht wtag bmtag))))
-                (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery)
-                (slice-loop (drop rem-ws k))))))])]
+          (let slice-loop ([rem (reverse grp-rev)])
+            (when (pair? rem)
+              (define lead (caar rem))
+              (define clear (cdar rem))
+              (define best (pick-best-slot-patch lead clear))
+              (define old (hash-ref previous-idle (sat-worker-info-tag lead) #f))
+              (define best-min
+                (or (and old (= (car old) dkey)
+                         (<= (hash-ref patch-worker-counts (cdr old) 0)
+                             (add1 (hash-ref patch-worker-counts (sat-mineral-info-tag best) 0)))
+                         (findf (lambda (m) (= (sat-mineral-info-tag m) (cdr old))) clear))
+                    best))
+              (define bmtag (sat-mineral-info-tag best-min))
+              ;; End the batch at an incompatible route. The next worker
+              ;; leads its own batch instead of losing its turn.
+              (define k
+                (for/sum ([entry (in-list rem)] [i (in-range 3)] ; pro-data: up to three workers per patch
+                          #:break (not (memq best-min (cdr entry))))
+                  1))
+              (define-values (chunk rest) (split-at rem k))
+              (define wtags
+                (for/list ([entry (in-list chunk)])
+                  (define wtag (sat-worker-info-tag (car entry)))
+                  (when closed-loop? (hash-set! proposals wtag (cons dkey bmtag)))
+                  (set-add! commanded-this-frame wtag)
+                  wtag))
+              (hash-update! patch-worker-counts bmtag (lambda (n) (+ n k)) 0)
+              (stage-commit!
+               wtags
+               3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+               (lambda (admitted)
+                 (for ([wtag (in-list admitted)])
+                   (hash-remove! proposals wtag)
+                   (hash-set! idle-last-ht wtag cur-loop)
+                   (hash-set! patch-assign-ht wtag bmtag))))
+              (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery)
+              (slice-loop rest))))])]
     [(and (not heavy-rush?) (null? owned-base-minerals) (pair? safe-map-minerals))
      (define ldm-ws
        (filter (lambda (w)
@@ -2272,180 +2265,178 @@
   (when (and (not heavy-rush?)
              (pair? vacant-townhalls)
              (pair? owned-base-minerals))
-    (define dst-th
-      (argmin (lambda (th)
-                (fl+ (fl* 1000.0 (th-safety-score th))
-                     (exact->inexact (th-effective-assigned th))))
-              vacant-townhalls))
-    (define dx (fl-num (sat-base-info-x dst-th)))
-    (define dy (fl-num (sat-base-info-y dst-th)))
-    (define dst-tag (sat-base-info-tag dst-th))
-    (define dst-deficit (hash-ref vacancies dst-tag))
-    (define dst-mins (minerals-near-th dst-th))
-    (define dst-near-mins (hash-ref th-near-ht dst-tag '()))
-    (define dst-min-tags (for/seteqv ([m (in-list dst-mins)]) (sat-mineral-info-tag m)))
-    (define dst-near-slots-needed
-      (for/sum ([m (in-list dst-near-mins)])
-        (max 0 (- 2 (hash-ref patch-worker-counts (sat-mineral-info-tag m) 0)))))
-    (define early-natural-split?
-      (and (<= cur-loop 6048)
-           (>= (length dst-mins) 4)
-           (< (th-effective-assigned dst-th) 8)))
-    ;; Loop 72 A2: Post-4:30 (> 6048f) safe 3rd/4th-base kickstart (never drop any donor < 12!)
-    (define midgame-newbase-kickstart?
-      (and (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base kickstart window
-           (>= (if post-hold-3rd-sat-window?
-                   (length online-townhalls)
-                   (length online-ready-townhalls))
-               3)
-           (>= (length dst-mins) 6)
-           (< (th-effective-assigned dst-th) 6)))
-    (define midgame-donors
-      (if midgame-newbase-kickstart?
-          (filter (lambda (th)
-                    (and (not (= (sat-base-info-tag th) dst-tag))
-                         (>= (th-effective-assigned th) 15)))
-                  online-ready-townhalls)
-          '()))
-    (define donor-min-workers (if early-natural-split? 12 14))
-    (define donor-keep-workers (if early-natural-split? 10 13))
-    (define donor-candidates
-      (if (<= cur-loop 6048)
-          (filter (lambda (th)
-                    (and (not (= (sat-base-info-tag th) dst-tag))
-                         (>= (th-effective-assigned th) donor-min-workers)))
-                  online-ready-townhalls)
-          '()))
-    ;; An unavailable source must not block a safe transfer from another
-    ;; line. Prefer the largest surplus, retaining the existing donor floors
-    ;; when no line has surplus workers.
-    (define (surplus th) (- (th-effective-assigned th) (th-effective-ideal th)))
-    (define early-donor? (and (pair? donor-candidates) (> dst-near-slots-needed 0)))
-    (define sources
-      (cond
-        [(pair? over-townhalls) (sort over-townhalls > #:key surplus)]
-        [early-donor? (sort donor-candidates > #:key th-effective-assigned)]
-        [else (sort midgame-donors > #:key th-effective-assigned)]))
-    ;; Index current targets once. A worker already crossing to another
-    ;; line cannot also be drawn from the source's mineral patches.
     (define workers-by-patch (make-hasheqv))
-    (define in-flight-to-dst
-      (for/sum ([w (in-list workers)] #:break (null? sources))
-        (define target (worker-tgt w))
+    (for ([w (in-list workers)])
+      (define target (worker-tgt w))
+      (hash-set! workers-by-patch target (cons w (hash-ref workers-by-patch target '()))))
+    (define (destination-score th)
+      (fl+ (fl* 1000.0 (th-safety-score th))
+           (exact->inexact (th-effective-assigned th))))
+    (define (try-transfer! dst-th)
+      (define dx (fl-num (sat-base-info-x dst-th)))
+      (define dy (fl-num (sat-base-info-y dst-th)))
+      (define dst-tag (sat-base-info-tag dst-th))
+      (define dst-deficit (hash-ref vacancies dst-tag))
+      (define dst-mins (minerals-near-th dst-th))
+      (define dst-near-mins (hash-ref th-near-ht dst-tag '()))
+      (define dst-min-tags (for/seteqv ([m (in-list dst-mins)]) (sat-mineral-info-tag m)))
+      (define dst-near-slots-needed
+        (for/sum ([m (in-list dst-near-mins)])
+          (max 0 (- 2 (hash-ref patch-worker-counts (sat-mineral-info-tag m) 0)))))
+      (define early-natural-split?
+        (and (<= cur-loop 6048) ; pro-data: opening split through 4:30
+             (>= (length dst-mins) 4)
+             (< (th-effective-assigned dst-th) 8)))
+      ;; Loop 72 A2: Post-4:30 (> 6048f) safe 3rd/4th-base kickstart (never drop any donor < 12!)
+      (define midgame-newbase-kickstart?
+        (and (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base kickstart window
+             (>= (if post-hold-3rd-sat-window?
+                     (length online-townhalls)
+                     (length online-ready-townhalls))
+                 3)
+             (>= (length dst-mins) 6)
+             (< (th-effective-assigned dst-th) 6)))
+      (define midgame-donors
+        (if midgame-newbase-kickstart?
+            (filter (lambda (th)
+                      (and (not (= (sat-base-info-tag th) dst-tag))
+                           (>= (th-effective-assigned th) 15)))
+                    online-ready-townhalls)
+            '()))
+      (define donor-min-workers (if early-natural-split? 12 14))
+      (define donor-keep-workers (if early-natural-split? 10 13))
+      (define donor-candidates
+        (if (<= cur-loop 6048) ; pro-data: opening donor window through 4:30
+            (filter (lambda (th)
+                      (and (not (= (sat-base-info-tag th) dst-tag))
+                           (>= (th-effective-assigned th) donor-min-workers)))
+                    online-ready-townhalls)
+            '()))
+      ;; An unavailable source must not block a safe transfer from another
+      ;; line. Prefer the largest surplus, retaining the existing donor floors
+      ;; when no line has surplus workers.
+      (define (surplus th) (- (th-effective-assigned th) (th-effective-ideal th)))
+      (define early-donor? (and (pair? donor-candidates) (> dst-near-slots-needed 0)))
+      (define sources
         (cond
-          [(set-member? dst-min-tags target)
-           (if (fl> (fl-dist dx dy (fl-num (sat-worker-info-x w)) (fl-num (sat-worker-info-y w)))
-                    8.0) 1 0)] ; physics: outside the receiving mineral line
-          [else
-           (hash-set! workers-by-patch target (cons w (hash-ref workers-by-patch target '())))
-           0])))
-    (define (transfer-budget sth)
-      (define extra
-        (cond [(pair? over-townhalls) (surplus sth)]
-              [early-donor? (- (th-effective-assigned sth) donor-keep-workers)]
-              [else (- (th-effective-assigned sth) 12)])) ; pro-data: retain 12 workers per midgame donor
-      (define post-opening? (or (> cur-loop 6048) post-hold-3rd-sat-window?)) ; pro-data: 4:30 or post-hold third
-      (define rem-surp (max 0 (- extra in-flight-to-dst)))
-      (define rem-def (max 0 (- dst-deficit in-flight-to-dst)))
-      (define cap
-        (cond
-          [(pair? over-townhalls)
-           (cond
-             [(and post-opening? (< extra 2) (>= (th-effective-assigned dst-th) 8)) 0] ; pro-data: reserve small surplus
-             [(and post-opening? (>= rem-surp 4) (>= rem-def 4)) 4] ; pro-data: 4-worker transfer batch
-             [(or early-natural-split? (>= rem-surp 2)) 2]
-             [else 1])]
-          [early-donor?
-           (min (if (or early-natural-split? (>= rem-surp 2)) 2 1)
-                (- dst-near-slots-needed in-flight-to-dst))]
-          [else (min 4 (- 6 (th-effective-assigned dst-th) in-flight-to-dst))])) ; pro-data: seed up to 6 miners
-      (values extra (min cap rem-surp rem-def)))
-    (define xfer-base-cd (if apm-pressure-backoff? 96 48))
-    (for/or ([src-th (in-list sources)]
-             #:when (or (> cur-loop 336) ; physics: preserve first 15s opening patch lock
-                        (>= (length online-ready-townhalls) 2))
-             #:when (>= (- cur-loop (hash-ref xfer-base-cd-ht (sat-base-info-tag src-th) -1000))
-                        xfer-base-cd)
-             #:do [(define-values (src-surplus transfer-limit) (transfer-budget src-th))]
-             #:when (positive? transfer-limit))
-      (define sx (fl-num (sat-base-info-x src-th)))
-      (define sy (fl-num (sat-base-info-y src-th)))
-      (define transferable
-        (filter (lambda (w)
-                  (define wtag (sat-worker-info-tag w))
-                  (define wx (fl-num (sat-worker-info-x w)))
-                  (define wy (fl-num (sat-worker-info-y w)))
-                  (define tgt (worker-tgt w))
-                  (and (not (set-member? commanded-this-frame wtag))
-                       (>= cur-loop (hash-ref xfer-cd-ht wtag 0))
-                       (not (worker-carrying-cargo? w))
-                       (not (worker-returning-cargo? w))
-                       (not (set-member? all-gas-tags tgt))
-                       (not (set-member? dst-min-tags tgt))
-                       (fl<= (fl-dist sx sy wx wy) (fl-num SC2-BASE-RESOURCE-RADIUS))
-                       (for/and ([gb (in-list ready-gas-bldgs)])
-                         (fl> (fl-dist (fl-num (sat-gas-info-x gb))
-                                       (fl-num (sat-gas-info-y gb))
-                                       wx wy)
-                              (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS)))))
-                (append* (hash-ref workers-by-patch 0 '())
-                         (for/list ([m (in-list (minerals-near-th src-th))])
-                           (hash-ref workers-by-patch (sat-mineral-info-tag m) '())))))
-      (define (xfer-worker-score w)
-        (define wtag (sat-worker-info-tag w))
-        (define wx (fl-num (sat-worker-info-x w)))
-        (define wy (fl-num (sat-worker-info-y w)))
-        (define ord-tgt (and (gather-ability-id? (worker-ab w)) (worker-tgt w)))
-        (define eff-tgt (or ord-tgt (hash-ref patch-assign-ht wtag #f)))
-        (define patch-far?
-          (if (and eff-tgt (hash-has-key? min-is-far-ht eff-tgt))
-              (hash-ref min-is-far-ht eff-tgt #f)
-              (fl>= (fl-dist sx sy wx wy) 6.75)))
-        (fl+ (if patch-far? -25.0 25.0)
-             (fl+ (if (worker-idle? w) -5.0 0.0)
-                  (fl* 0.1 (fl-dist dx dy wx wy)))))
-      (define ranked-xfers (sort transferable fl< #:key xfer-worker-score))
-      ;; Check each worker before spending a place in the batch. The
-      ;; highest-ranked worker can be on the wrong side of a threat.
-      (define chosen-xfers
-        (for/fold ([chosen '()] #:result (reverse chosen))
-                  ([w (in-list ranked-xfers)]
-                   #:break (= (length chosen) transfer-limit)
-                   #:do [(define patches (reachable-patches w dst-mins))]
-                   #:when (pair? patches))
-          (cons (cons w patches) chosen)))
-      (define depleted-base-urgent-xfer?
-        (and (> cur-loop 6048) ; pro-data: post-opening depleted-base resaturation window
-             (>= src-surplus 6))) ; pro-data: 6 surplus workers warrant urgent resaturation
-      (let split-xfer ([rem chosen-xfers])
-        (when (pair? rem)
-          (define lead (car rem))
-          (define patch (pick-best-slot-patch (car lead) (cdr lead)))
-          (define batch-size
-            (cond [(null? (cdr dst-mins)) (length rem)]
-                  [(and (pair? (cdr rem)) (memq patch (cdr (cadr rem)))) 2] ; physics: pair miners on one patch
-                  [else 1]))
-          (define-values (batch rest) (split-at rem batch-size))
-          (define bmtag (sat-mineral-info-tag patch))
-          (define tags
-            (for/list ([entry (in-list batch)])
-              (define tag (sat-worker-info-tag (car entry)))
-              (set-add! commanded-this-frame tag)
-              tag))
-          (hash-update! patch-worker-counts bmtag (lambda (n) (+ n batch-size)) 0)
-          (stage-commit!
-           tags
-           3666 ; physics: AbilityId.HARVEST_GATHER
-           (lambda (admitted)
-             (hash-set! xfer-base-cd-ht (sat-base-info-tag src-th) cur-loop)
-             (for ([tag (in-list admitted)])
-               (hash-set! patch-assign-ht tag bmtag)
-               (hash-set! xfer-cd-ht tag (+ cur-loop 96))))) ; governor-param: per-worker transfer cooldown
-          (emit-dir! 'harvest-gather tags bmtag
-                     (or early-natural-split? depleted-base-urgent-xfer?)
-                     (if early-natural-split? 'early-natural-transfer 'inter-base-transfer))
-          (split-xfer rest)))
-      (pair? chosen-xfers)))
+          [(pair? over-townhalls) (sort over-townhalls > #:key surplus)]
+          [early-donor? (sort donor-candidates > #:key th-effective-assigned)]
+          [else (sort midgame-donors > #:key th-effective-assigned)]))
+      (define in-flight-to-dst
+        (for*/sum ([tag (in-set dst-min-tags)]
+                   [w (in-list (hash-ref workers-by-patch tag '()))])
+          (if (fl> (fl-dist dx dy (fl-num (sat-worker-info-x w)) (fl-num (sat-worker-info-y w)))
+                   8.0) 1 0))) ; physics: outside the receiving mineral line
+      (define (transfer-budget sth)
+        (define extra
+          (cond [(pair? over-townhalls) (surplus sth)]
+                [early-donor? (- (th-effective-assigned sth) donor-keep-workers)]
+                [else (- (th-effective-assigned sth) 12)])) ; pro-data: retain 12 workers per midgame donor
+        (define post-opening? (or (> cur-loop 6048) post-hold-3rd-sat-window?)) ; pro-data: 4:30 or post-hold third
+        (define rem-surp (max 0 (- extra in-flight-to-dst)))
+        (define rem-def (max 0 (- dst-deficit in-flight-to-dst)))
+        (define cap
+          (cond
+            [(pair? over-townhalls)
+             (cond
+               [(and post-opening? (< extra 2) (>= (th-effective-assigned dst-th) 8)) 0] ; pro-data: reserve small surplus
+               [(and post-opening? (>= rem-surp 4) (>= rem-def 4)) 4] ; pro-data: 4-worker transfer batch
+               [(or early-natural-split? (>= rem-surp 2)) 2]
+               [else 1])]
+            [early-donor?
+             (min (if (or early-natural-split? (>= rem-surp 2)) 2 1)
+                  (- dst-near-slots-needed in-flight-to-dst))]
+            [else (min 4 (- 6 (th-effective-assigned dst-th) in-flight-to-dst))])) ; pro-data: seed up to 6 miners
+        (values extra (min cap rem-surp rem-def)))
+      (define xfer-base-cd (if apm-pressure-backoff? 96 48))
+      (for/or ([src-th (in-list sources)]
+               #:when (or (> cur-loop 336) ; physics: preserve first 15s opening patch lock
+                          (>= (length online-ready-townhalls) 2))
+               #:when (>= (- cur-loop (hash-ref xfer-base-cd-ht (sat-base-info-tag src-th) -1000))
+                          xfer-base-cd)
+               #:do [(define-values (src-surplus transfer-limit) (transfer-budget src-th))]
+               #:when (positive? transfer-limit))
+        (define sx (fl-num (sat-base-info-x src-th)))
+        (define sy (fl-num (sat-base-info-y src-th)))
+        (define transferable
+          (filter (lambda (w)
+                    (define wtag (sat-worker-info-tag w))
+                    (define wx (fl-num (sat-worker-info-x w)))
+                    (define wy (fl-num (sat-worker-info-y w)))
+                    (define tgt (worker-tgt w))
+                    (and (not (set-member? commanded-this-frame wtag))
+                         (>= cur-loop (hash-ref xfer-cd-ht wtag 0))
+                         (not (worker-carrying-cargo? w))
+                         (not (worker-returning-cargo? w))
+                         (not (set-member? all-gas-tags tgt))
+                         (not (set-member? dst-min-tags tgt))
+                         (fl<= (fl-dist sx sy wx wy) (fl-num SC2-BASE-RESOURCE-RADIUS))
+                         (for/and ([gb (in-list ready-gas-bldgs)])
+                           (fl> (fl-dist (fl-num (sat-gas-info-x gb))
+                                         (fl-num (sat-gas-info-y gb))
+                                         wx wy)
+                                (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS)))))
+                  (append* (hash-ref workers-by-patch 0 '())
+                           (for/list ([m (in-list (minerals-near-th src-th))])
+                             (hash-ref workers-by-patch (sat-mineral-info-tag m) '())))))
+        (define (xfer-worker-score w)
+          (define wtag (sat-worker-info-tag w))
+          (define wx (fl-num (sat-worker-info-x w)))
+          (define wy (fl-num (sat-worker-info-y w)))
+          (define ord-tgt (and (gather-ability-id? (worker-ab w)) (worker-tgt w)))
+          (define eff-tgt (or ord-tgt (hash-ref patch-assign-ht wtag #f)))
+          (define patch-far?
+            (if (and eff-tgt (hash-has-key? min-is-far-ht eff-tgt))
+                (hash-ref min-is-far-ht eff-tgt #f)
+                (fl>= (fl-dist sx sy wx wy) 6.75)))
+          (fl+ (if patch-far? -25.0 25.0)
+               (fl+ (if (worker-idle? w) -5.0 0.0)
+                    (fl* 0.1 (fl-dist dx dy wx wy)))))
+        (define ranked-xfers (sort transferable fl< #:key xfer-worker-score))
+        ;; Check each worker before spending a place in the batch. The
+        ;; highest-ranked worker can be on the wrong side of a threat.
+        (define chosen-xfers
+          (for/fold ([chosen '()] #:result (reverse chosen))
+                    ([w (in-list ranked-xfers)]
+                     #:break (= (length chosen) transfer-limit)
+                     #:do [(define patches (reachable-patches w dst-mins))]
+                     #:when (pair? patches))
+            (cons (cons w patches) chosen)))
+        (define depleted-base-urgent-xfer?
+          (and (> cur-loop 6048) ; pro-data: post-opening depleted-base resaturation window
+               (>= src-surplus 6))) ; pro-data: 6 surplus workers warrant urgent resaturation
+        (let split-xfer ([rem chosen-xfers])
+          (when (pair? rem)
+            (define lead (car rem))
+            (define patch (pick-best-slot-patch (car lead) (cdr lead)))
+            (define batch-size
+              (cond [(null? (cdr dst-mins)) (length rem)]
+                    [(and (pair? (cdr rem)) (memq patch (cdr (cadr rem)))) 2] ; physics: pair miners on one patch
+                    [else 1]))
+            (define-values (batch rest) (split-at rem batch-size))
+            (define bmtag (sat-mineral-info-tag patch))
+            (define tags
+              (for/list ([entry (in-list batch)])
+                (define tag (sat-worker-info-tag (car entry)))
+                (set-add! commanded-this-frame tag)
+                tag))
+            (hash-update! patch-worker-counts bmtag (lambda (n) (+ n batch-size)) 0)
+            (stage-commit!
+             tags
+             3666 ; physics: AbilityId.HARVEST_GATHER
+             (lambda (admitted)
+               (hash-set! xfer-base-cd-ht (sat-base-info-tag src-th) cur-loop)
+               (for ([tag (in-list admitted)])
+                 (hash-set! patch-assign-ht tag bmtag)
+                 (hash-set! xfer-cd-ht tag (+ cur-loop 96))))) ; governor-param: per-worker transfer cooldown
+            (emit-dir! 'harvest-gather tags bmtag
+                       (or early-natural-split? depleted-base-urgent-xfer?)
+                       (if early-natural-split? 'early-natural-transfer 'inter-base-transfer))
+            (split-xfer rest)))
+        (pair? chosen-xfers)))
+    ;; Stop at the first feasible batch. A blocked or already supplied
+    ;; destination must not prevent work at another safe line.
+    (ormap try-transfer! (sort vacant-townhalls fl< #:key destination-score)))
 
   ;; ===========================================================================
   ;; Sec 4: Flow-Balanced Gas Pullback Back to Minerals (Loop 88A)

@@ -137,3 +137,9 @@
   (check-equal? (run (list natural filling)
                      #:workers (append (probes natural) (probes filling) en-route))
                 '()))
+
+(test-case "A blocked new base does not starve the other safe receiver"
+  (define blocker (hash 'id 810 'type 'stalker 'x 48.0 'y 48.5 'hp 80))
+  (define ds (run (list natural third new-base) #:enemy (list blocker)))
+  (check-equal? (length (tags ds)) 4)
+  (for ([d (in-list ds)]) (check-equal? (quotient (sat-directive-target-tag d) 100) 3)))

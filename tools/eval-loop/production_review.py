@@ -637,12 +637,14 @@ def review_match(job):
                     combat_morphs=evidence.combat_morphs,
                     worker_moves=evidence.worker_moves,
                     trains=evidence.trains,
+                    larva_starts=evidence.larva_starts,
                     reversals=evidence.reversals,
                 )
                 data["summary"].update(
                     reversals=len(evidence.reversals),
                     opposed=sum(r.get("sample", {}).get("opposed", False) for r in evidence.reversals),
                     train_commands=len(evidence.trains),
+                    larva_starts=sum(len(r["tags"]) for r in evidence.larva_starts),
                     grouped_trains=sum(len(t["tags"]) > 1 for t in evidence.trains),
                     shared_redirects=sum(
                         any(len(d["tags"]) >= 2 for d in burst["redirects"])

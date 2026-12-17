@@ -63,7 +63,7 @@
   (define fp (build-frame-perception frame '() '() (if blocker (list blocker) '()) '() #:race 'Zerg))
   (define ws
     (for/list ([i (in-range 16)])
-      (define x (if (and split? (even? i)) 91.0 35.0))
+      (define x (cond [(and split? (even? i)) 91.0] [(and split? third?) 53.0] [else 35.0]))
       (sat-worker-info (+ 100 i) 'drone x (+ 38.5 (* 0.2 i))
                        (if idle? 0 1183) (if idle? 0 501) #f #f #f #f)))
   (define bases
@@ -141,6 +141,9 @@
 (define suite
   (test-suite
    "Worker escape routes"
+   (test-case "Idle workers on opposite sides of a threat get separate safe destinations"
+     (check-equal? (sort (gather-targets stalker #:idle? #t #:split? #t #:third? #t) <)
+                   (append (make-list 8 502) (make-list 8 503))))
    (test-case "Return orders stay separate unless the workers share a destination"
      (check-returns #f 0 1)
      (check-returns stalker 1 1)
