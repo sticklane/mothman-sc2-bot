@@ -370,6 +370,31 @@
          (define focus (select-squad-focus-enemy shooters targets 50.0 50.0))
          (check-equal? (fp-entry-tag focus) 201 (format "~a using ~a" sym (object-name convert))))))
 
+   (test-case "Cooling defenders sidestep toward a charged battery and fire when ready"
+     (define defenders '((stalker 75.5 49.0) (stalker 76.5 49.0)))
+     (define pursuers
+       (for*/list ([x '(75.5 76.5 77.5)] [y '(43.0 44.0)]) (list 'reaper x y)))
+     (define bat (hash-set (mk-unit 900 'shield-battery 66.0 49.0 #:energy 100.0) 'powered? #t))
+     (define (orders b cd)
+       (bio-orders defenders pursuers cd #:sid 'home-defense #:race 'Protoss
+                   #:bases (if b (list b) null)))
+     (define bs (orders bat 11.0))
+     (check-equal? (length bs) 1)
+     (define move (car bs))
+     (check-equal? (tactical-command-batch-kind move) 'batch-move)
+     (define x (tactical-command-batch-target-x move))
+     (define y (tactical-command-batch-target-y move))
+     (check-true (< x 75.0))
+     (for ([foe (in-list pursuers)])
+       (check-true (<= (+ (* (- x 76.0) (- (cadr foe) 76.0))
+                          (* (- y 49.0) (- (caddr foe) 49.0))) 0.0)))
+     (check-equal? (tactical-command-batch-kind (car (orders bat 0.0))) 'batch-attack-unit)
+     (define plain (orders #f 11.0))
+     (for ([b (list (hash-set bat 'powered? #f) (hash-set bat 'energy 0)
+                    (hash-set bat 'build-progress 0.5)
+                    (hash-set* bat 'x 76.0 'y 39.0))]) ; opposite side of the attackers
+       (check-equal? (orders b 11.0) plain)))
+
    (test-case "A flanking Zergling must not turn cooling Marines back into a pack"
      (define marines
        (for*/list ([x '(-0.45 0.45)] [y '(-0.9 0.0 0.9)])

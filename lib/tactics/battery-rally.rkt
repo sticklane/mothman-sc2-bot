@@ -2,9 +2,10 @@
 
 (require racket/math
          "../perception/frame-perception.rkt"
-         "rally-point.rkt")
+         "rally-point.rkt"
+         (only-in "retreat-route.rkt" covered-kite-waypoint))
 
-(provide battery-rally battery-line-outnumbered? ready-battery?)
+(provide battery-kite-waypoint battery-rally battery-line-outnumbered? ready-battery?)
 
 (define (ready-battery? u)
   (and (hash-ref u 'powered? (hash-ref u 'is-powered #t))
@@ -45,3 +46,20 @@
   (define wave (fp-combat-supply-within fp nx ny 30.0 #t)) ; physics: wave approaching the natural
   (and (>= wave 6.0) ; governor-param: ignore scouts and light harassment
        (> wave (fp-combat-supply-within fp nx ny 14.0 #f)))) ; physics: defenders in immediate support
+
+;; A muster point needs clear ground. During contact only steer a
+;; cooldown step, keeping the squad free to fire on the next beat.
+(define (battery-kite-waypoint fp entries x y tx ty stride)
+  (and (pair? (frame-perception-ally-static-def fp))
+       (let ()
+         (define-values (battery dist)
+           (for/fold ([best #f] [dist +inf.0])
+                     ([b (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) x y 18.0))] ; physics: one base approach
+                      #:when (and (eq? (fp-entry-sym b) 'shield-battery)
+                                  (fp-entry-ready-ally? b)
+                                  (ready-battery? (fp-entry-unit b))))
+             (define d (+ (sqr (- x (fp-entry-x b))) (sqr (- y (fp-entry-y b)))))
+             (if (< d dist) (values b d) (values best dist))))
+         (and battery (> dist (sqr 5.0)) ; physics: leave room inside the six-tile recharge radius
+              (covered-kite-waypoint fp entries x y tx ty stride
+                                     (fp-entry-x battery) (fp-entry-y battery))))))

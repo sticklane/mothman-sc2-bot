@@ -95,3 +95,13 @@
   (define orders (step (make-tactics-engine-state)
                        (scene #:friends (cons ready (append (cdr core) escorts))) #t))
   (check-equal? (map car orders) '(batch-hold)))
+
+(test-case "A battery step respects blocked ground and flankers"
+  (define wave (marines 6 76.0 43.0))
+  (define (step fp)
+    (define enemies (fp-grid-query-radius (frame-perception-enemy-all-grid fp) 76.0 49.0 12.0))
+    (battery-kite-waypoint fp enemies 76.0 49.0 76.0 51.2 2.2))
+  (check-not-false (step (scene #:foes wave)))
+  (check-false (step (scene #:foes wave #:walk (lambda (_x _y) 0))))
+  (check-false (step (scene #:foes (cons (unit 555 'marine 72.0 49.0) wave))))
+  (check-false (step (scene #:foes (take wave 2)))))

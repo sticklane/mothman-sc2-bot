@@ -28,6 +28,7 @@
          "squad-abilities.rkt"
          "live-hazards.rkt"
          "observer-flight.rkt"
+         (only-in "battery-rally.rkt" battery-kite-waypoint)
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   MORPH-LIBERATOR-AG-ABILITY-ID
@@ -8643,8 +8644,14 @@
                                         mcx mcy kx ky SHARED-KITE-STEP-TILES
                                         (for/fold ([r 0.0]) ([u (in-list final-cooling-units)])
                                           (flmax r (unit-collision-radius (uh-sym u)))))))
+            (define step
+              (or gap
+                  (and (eq? sid 'home-defense)
+                       (for/and ([u (in-list final-cooling-units)])
+                         (memq (uh-sym u) '(stalker adept immortal)))
+                       (battery-kite-waypoint fp enemy-entries mcx mcy kx ky SHARED-KITE-STEP-TILES))))
             (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
-                             (if gap (car gap) kx) (if gap (cdr gap) ky))]))
+                             (if step (car step) kx) (if step (cdr step) ky))]))
 
        (when (and (> rem 0) (pair? unloaded-escort-prisms))
          (define non-prism-pool

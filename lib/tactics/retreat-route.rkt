@@ -6,7 +6,7 @@
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide withdrawal-step retreat-waypoint swarm-kite-waypoint
+(provide covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
          OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
 
 (define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
@@ -246,3 +246,38 @@
        (if (< risk (- cost 1e-9)) ; physics: break symmetric ties in turn order
            (values (cons (+ x vx) (+ y vy)) risk)
            (values best cost))))))
+
+;; While weapons cool, bend the ordinary step toward support only if
+;; the whole segment still opens distance from the nearby pursuers.
+(define kite-arcs (side-turns 4)) ; geometry: stay in the rear half-plane
+(define (covered-kite-waypoint fp entries x y tx ty stride bx by)
+  (define dx (- tx x))
+  (define dy (- ty y))
+  (define len (sqrt (+ (sqr dx) (sqr dy))))
+  (define foes
+    (for/list ([e (in-list entries)]
+               #:when (and (visible? e) (ground-threat? e)
+                           (<= (+ (sqr (- (fp-entry-x e) x)) (sqr (- (fp-entry-y e) y)))
+                               (sqr (+ lane-radius stride)))))
+      (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y))))
+  (define (dist2 px py) (+ (sqr (- px bx)) (sqr (- py by))))
+  (define walk (frame-perception-pathing-ref fp))
+  (and (>= (length foes) group-size) (positive? len)
+       (for/fold ([best #f] [score (min (dist2 x y) (dist2 tx ty))] #:result best)
+                 ([turn (in-list kite-arcs)])
+         (define vx (* (/ stride len) (- (* dx (car turn)) (* dy (cdr turn)))))
+         (define vy (* (/ stride len) (+ (* dx (cdr turn)) (* dy (car turn)))))
+         (define px (+ x vx))
+         (define py (+ y vy))
+         (define d (dist2 px py))
+         (if (and (< d score)
+                  (<= SC2-MAP-SAFE-MIN-COORD px SC2-MAP-SAFE-MAX-COORD)
+                  (<= SC2-MAP-SAFE-MIN-COORD py SC2-MAP-SAFE-MAX-COORD)
+                  (for/and ([p (in-list foes)]) (<= (ahead p vx vy) 0.0))
+                  (or (not walk) (walkable-segment? walk x y vx vy))
+                  (not (fp-grid-ormap-within (frame-perception-ally-all-grid fp) px py 3.5 ; physics: Nexus and defender
+                         (lambda (e d2)
+                           (and (fp-entry-bldg? e) (not (fp-entry-air? e))
+                                (< d2 (sqr (if (eq? (fp-entry-sym e) 'nexus) 3.5 2.0))))))))
+             (values (cons px py) d)
+             (values best score)))))
