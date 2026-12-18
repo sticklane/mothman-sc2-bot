@@ -60,15 +60,35 @@ class TwoBaseTest(unittest.TestCase):
 
     def test_evacuated_workers_stay_with_original_line(self):
         self.start()
-        self.drill.observe(self.workers)
+        self.drill.observe(self.workers, 0)
         self.workers[2].pos.x = 28
         self.workers[2].orders = []
-        self.drill.observe(self.workers[1:])
+        self.workers[3].orders = [NS(ability_id=23)]
+        self.drill.observe(self.workers[1:], 224)
         result = self.drill.report(set(range(1, 32)))
         self.assertTrue(result["two_base_valid"])
         main = result["two_base"]["main"]
         self.assertEqual(main["workers_lost"], 1)
-        self.assertEqual(main["mining_uptime_pct"], 93.8)
+        self.assertEqual(main["mining_uptime_pct"], 90.6)
+        self.assertEqual(
+            main["worker_samples"],
+            [
+                {
+                    "from_loop": 0,
+                    "mining": 16,
+                    "idle": 0,
+                    "other_order": 0,
+                    "absent": 0,
+                },
+                {
+                    "from_loop": 224,
+                    "mining": 13,
+                    "idle": 1,
+                    "other_order": 1,
+                    "absent": 1,
+                },
+            ],
+        )
         self.assertEqual(result["two_base"]["natural"]["mining_uptime_pct"], 100)
         self.drill.orders["natural"] = 0
         self.assertFalse(self.drill.report(set(range(1, 32)))["two_base_valid"])
@@ -77,10 +97,29 @@ class TwoBaseTest(unittest.TestCase):
         self.ours[-1].is_powered = False
         self.start()
         self.assertFalse(self.drill.valid)
+        self.assertIn("natural Battery unpowered", self.drill.errors)
         self.ours[-1].is_powered = True
         self.theirs[0].pos.x = 21
         self.start()
         self.assertFalse(self.drill.valid)
+
+    def test_each_failed_line_reports_its_evidence(self):
+        self.halls.pop()
+        for worker in self.workers[:16]:
+            worker.orders = []
+        self.start()
+        self.drill.observe(self.workers, 0)
+        self.drill.orders["natural"] = 0
+        report = self.drill.report(set(range(32)))
+        self.assertFalse(report["two_base_valid"])
+        self.assertCountEqual(
+            report["two_base_errors"],
+            [
+                "main no mining orders",
+                "natural town hall missing",
+                "natural no accepted attacks",
+            ],
+        )
 
     def test_natural_requires_real_separate_patches(self):
         site = arena.ArenaSite(terrain="natural-expand", cx=25, cy=0)

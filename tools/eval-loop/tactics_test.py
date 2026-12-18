@@ -84,6 +84,16 @@ class TacticsTests(unittest.TestCase):
         self.assertIsNone(pair["delta"])
         self.assertIn("two_base_setup differs", pair["comparison"])
 
+    def test_two_base_reports_the_reason_for_a_rejected_setup(self):
+        for valid in (False, True):
+            row = dual_defense()
+            row["two_base_valid"] = valid
+            row["two_base_errors"] = ["natural Battery unpowered"]
+            [pair] = self.pair(report(row), report(dual_defense()))
+            self.assertEqual(pair["result"], "excluded")
+            self.assertIn("natural Battery unpowered", pair["diagnostic"])
+            self.assertIsNone(pair["delta"])
+
     def test_two_base_failures_exclude_only_the_affected_scenario(self):
         for section, field, value in (
             ("two_base_setup", "workers", 0),

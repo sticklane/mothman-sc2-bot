@@ -153,6 +153,11 @@ def _read_report(path):
 def _two_base_problem(row):
     sites = ("main", "natural")
     setup, metrics = row.get("two_base_setup"), row.get("two_base")
+    errors = row.get("two_base_errors", [])
+    if not isinstance(errors, list) or not all(isinstance(e, str) and e for e in errors):
+        return "invalid two-base diagnostics"
+    if errors:
+        return ", ".join(errors)
     if row.get("two_base_valid") is not True or any(
         not isinstance(data, dict) or data.keys() != set(sites)
         for data in (setup, metrics)
@@ -223,7 +228,7 @@ def _verdict(report, row):
     ):
         return "fault", "contradictory arena verdict"
     dual = row["id"].startswith("sc2-def-dual-") or any(
-        key in row for key in ("two_base_setup", "two_base", "two_base_valid")
+        key in row for key in ("two_base_setup", "two_base", "two_base_valid", "two_base_errors")
     )
     if dual:
         problem = _two_base_problem(row)

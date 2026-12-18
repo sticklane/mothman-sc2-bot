@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import freeze
-from parallel_practice import snapshot
+from parallel_practice import check_start, plan, snapshot
 from situation_study import study
 
 
@@ -36,6 +36,46 @@ class StudyTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "sample changed"),
         ):
             study(self.root, 10)
+
+    def test_both_bots_use_pinned_harness_and_only_control_gets_requested_start(self):
+        for name in ("old", "new", "shared"):
+            path = self.root / "snapshots/eval-loop" / name
+            (path / "tools").mkdir(parents=True)
+            if name == "shared":
+                (path / "tools/parallel-defense.json").write_text(
+                    '{"scenarios":[{"id":"dual"}]}'
+                )
+            (path / ".snapshot_meta.json").write_text(json.dumps({"rev_id": name}))
+            (path / "identity.json").write_text(json.dumps(freeze.index(path)))
+        with (
+            patch.object(freeze, "BASE"),
+            patch.object(freeze, "ROOT"),
+            patch("parallel_practice.subprocess.run"),
+            patch("parallel_practice.subprocess.check_output", return_value="{}"),
+        ):
+            out, commands = plan(self.root, 2, "old", "new", "shared", [1, 2])
+        self.assertEqual(
+            json.loads((out / "starts.json").read_text()), {"dual": [1, 2]}
+        )
+        self.assertIn("--repeat-starts", commands["baseline"])
+        self.assertNotIn("--repeat-starts", commands["candidate"])
+        self.assertIn("--paired-reference", commands["candidate"])
+        for cmd in commands.values():
+            runner = cmd[cmd.index("--paired-runner") + 1]
+            self.assertEqual(Path(runner).parents[1].name, "shared")
+        with self.assertRaisesRegex(ValueError, "coordinates"):
+            plan(self.root, 2, "old", "new", "shared", [1, float("nan")])
+
+    def test_final_lobby_must_still_match_the_requested_side(self):
+        check_start(self.root)
+        (self.root / "baseline").mkdir()
+        (self.root / "starts.json").write_text('{"dual":[1,2]}')
+        report = self.root / "baseline/arena.json"
+        report.write_text('{"scenarios":[{"id":"dual","p1_start_xy":[2,1]}]}')
+        with self.assertRaisesRegex(RuntimeError, "missed requested spawn"):
+            check_start(self.root)
+        report.write_text('{"scenarios":[{"id":"dual","p1_start_xy":[1,2]}]}')
+        check_start(self.root)
 
     def test_snapshot_rejects_changes_and_paths(self):
         name = "candidate-test"

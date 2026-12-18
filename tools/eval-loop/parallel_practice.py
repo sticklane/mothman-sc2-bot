@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 import freeze
-from drill_worker import write_json
+from drill_worker import valid_start, write_json
 from loop import read
 from tactics import summarize
 
@@ -27,7 +27,9 @@ def snapshot(folder, name):
     return path
 
 
-def plan(arena, seed, baseline, candidate):
+def plan(arena, seed, baseline, candidate, harness=None, start=None):
+    if start is not None and not valid_start(start):
+        raise ValueError("expected two finite start coordinates")
     if not 0 < seed < 2**32:
         raise ValueError("seed must be a positive uint32")
     root = arena / "eval-loop/runtime"
@@ -43,7 +45,8 @@ def plan(arena, seed, baseline, candidate):
         k: snapshot(freeze.ROOT, name)
         for k, name in (("baseline", baseline), ("candidate", candidate))
     }
-    runner = arms["candidate"] / "tools/sc2-tactics-arena.py"
+    shared = snapshot(freeze.ROOT, harness) if harness else arms["candidate"]
+    runner = shared / "tools/sc2-tactics-arena.py"
     catalog = runner.with_name("parallel-defense.json")
     ids = [s["id"] for s in read(catalog)["scenarios"]]
     subprocess.run(
@@ -64,6 +67,8 @@ def plan(arena, seed, baseline, candidate):
     checks.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="two-bases-", dir=checks))
     write_json(out / "ids.json", {"scenario_ids": ids})
+    if start is not None:
+        write_json(out / "starts.json", {sid: start for sid in ids})
     commands = {}
     for arm, path in arms.items():
         cmd = [
@@ -87,11 +92,24 @@ def plan(arena, seed, baseline, candidate):
         ]
         if arm == "candidate":
             cmd.extend(["--paired-reference", str(out / "baseline/arena.json")])
+        elif start is not None:
+            cmd.extend(["--repeat-starts", str(out / "starts.json")])
         commands[arm] = cmd
         preview = subprocess.check_output([*cmd, "--plan-only"], text=True)
         write_json(out / f"{arm}-plan.json", json.loads(preview))
     write_json(out / "commands.json", commands)
     return out, commands
+
+
+def check_start(out):
+    # The arena plays its final lobby even if the requested side never appeared.
+    if (out / "starts.json").exists():
+        rows = read(out / "baseline/arena.json")["scenarios"]
+        actual = {row["id"]: row.get("p1_start_xy") for row in rows}
+        if actual != read(out / "starts.json"):
+            raise RuntimeError(
+                f"control missed requested spawn, inspect {out}/baseline"
+            )
 
 
 def run(out, commands):
@@ -108,6 +126,8 @@ def run(out, commands):
         if not native.precompile_snapshot_bytecode(path, jobs=2):
             raise RuntimeError(f"failed to compile {path}")
         subprocess.run(cmd, check=True)
+        if arm == "baseline":
+            check_start(out)
     rows = summarize(out / "candidate/arena.json", out / "baseline/arena.json")
     write_json(out / "comparison.json", rows)
     if {r["id"] for r in rows} != set(read(out / "ids.json")["scenario_ids"]) or any(
@@ -127,10 +147,27 @@ def main():
         "--candidate", help="snapshot name, defaults to freezing this source tree"
     )
     p.add_argument(
+        "--harness", help="shared runner and catalog snapshot, defaults to candidate"
+    )
+    p.add_argument(
+        "--start",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        help="require this map spawn for the baseline and match it in the candidate",
+    )
+    p.add_argument(
         "--run", action="store_true", help="execute both arms after planning"
     )
     args = p.parse_args()
-    out, commands = plan(args.arena.resolve(), args.seed, args.baseline, args.candidate)
+    out, commands = plan(
+        args.arena.resolve(),
+        args.seed,
+        args.baseline,
+        args.candidate,
+        args.harness,
+        args.start,
+    )
     print(out, flush=True)
     if args.run:
         run(out, commands)

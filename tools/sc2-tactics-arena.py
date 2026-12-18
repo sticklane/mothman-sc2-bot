@@ -1961,11 +1961,13 @@ class TwoBaseDefense:
         self.centers = {"main": main, "natural": natural}
         self.patches = patches
         self.valid = False
+        self.errors = []
         self.setup = {}
         self.cohorts = {}
         self.assignment = {}
         self.orders = Counter()
         self.active = Counter()
+        self.windows = {}
         self.samples = 0
 
     @classmethod
@@ -1994,7 +1996,7 @@ class TwoBaseDefense:
         return min(self.centers, key=lambda k: math.dist(self.centers[k], (unit.pos.x, unit.pos.y)))
 
     def start(self, scen, ours, theirs, raw, dummy):
-        self.valid = dummy
+        self.errors = [] if dummy else ["missing current attacker observation"]
         for key, own, enemy in (("main", scen.p1_units, scen.p2_units),
                                 ("natural", scen.p1_natural_units, scen.p2_natural_units)):
             center = self.centers[key]
@@ -2002,7 +2004,7 @@ class TwoBaseDefense:
             attackers = [u for u in theirs if self.nearest(u) == key]
             workers = [u for u in defenders if u.unit_type in WORKER_IDS]
             if any(u.unit_type == UNIT_IDS["shield-battery"] and not u.is_powered for u in defenders):
-                self.valid = False
+                self.errors.append(f"{key} Battery unpowered")
             self.cohorts[key] = {u.tag for u in workers}
             self.assignment.update((u.tag, key) for u in attackers)
             self.setup[key] = {
@@ -2013,13 +2015,14 @@ class TwoBaseDefense:
             }
             if not any(u.alliance == 1 and u.unit_type in TOWNHALL_IDS
                        and math.dist(center, (u.pos.x, u.pos.y)) < 1 for u in raw):
-                self.valid = False
-            for units, entries in ((defenders, own), (attackers, enemy)):
+                self.errors.append(f"{key} town hall missing")
+            for label, units, entries in (("allies", defenders, own), ("attackers", attackers, enemy)):
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in entries for _ in range(n))
                 if Counter(u.unit_type for u in units) != expected:
-                    self.valid = False
+                    self.errors.append(f"{key} {label} differ from plan")
             if not any(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
-                self.valid = False
+                self.errors.append(f"{key} no mining orders")
+        self.valid = not self.errors
 
     def attacks(self, army, visible):
         """Use the dummy's visible workers only. Advance to that line if unseen."""
@@ -2035,11 +2038,25 @@ class TwoBaseDefense:
             ), default=None)
             yield key, [u.tag for u in group], target.tag if target else None, self.patches[key][0]
 
-    def observe(self, workers):
+    def observe(self, workers, elapsed):
+        # Ten seconds at Faster speed. Keep raw counts, including partial windows.
+        start = elapsed // 224 * 224
         self.samples += 1
+        by_tag = {u.tag: u for u in workers}
         for key, cohort in self.cohorts.items():
-            self.active[key] += sum(1 for u in workers if u.tag in cohort and u.orders
-                                    and u.orders[0].ability_id in ACTIVE_MINING_ORDERS)
+            windows = self.windows.setdefault(key, {})
+            counts = windows.setdefault(start, Counter())
+            for tag in cohort:
+                worker = by_tag.get(tag)
+                if worker is None:
+                    counts["absent"] += 1
+                elif not worker.orders:
+                    counts["idle"] += 1
+                elif worker.orders[0].ability_id in ACTIVE_MINING_ORDERS:
+                    counts["mining"] += 1
+                    self.active[key] += 1
+                else:
+                    counts["other_order"] += 1
 
     def report(self, alive):
         stats = {}
@@ -2048,9 +2065,17 @@ class TwoBaseDefense:
                 "workers_lost": len(cohort - alive),
                 "mining_uptime_pct": round(100 * self.active[key] / max(1, len(cohort) * self.samples), 1),
                 "attack_orders": self.orders[key],
+                "worker_samples": [
+                    {"from_loop": start, **{k: counts[k] for k in ("mining", "idle", "other_order", "absent")}}
+                    for start, counts in self.windows.get(key, {}).items()
+                ],
             }
+        errors = list(self.errors)
+        if not self.samples:
+            errors.append("missing mining observations")
+        errors.extend(f"{key} no accepted attacks" for key in self.centers if not self.orders[key])
         return {"two_base_setup": self.setup, "two_base": stats,
-                "two_base_valid": self.valid and self.samples > 0 and all(self.orders[k] for k in self.centers)}
+                "two_base_errors": errors, "two_base_valid": self.valid and not errors}
 
 
 def sample_mining(state, workers, loop):
@@ -3054,7 +3079,7 @@ def format_stream_jsonl_record(
         for key in ("focus_check", "focus_setup", "focus_valid", "focus"):
             payload[key] = rec.get(key)
     if "two_base_valid" in rec:
-        for key in ("two_base_setup", "two_base_valid", "two_base"):
+        for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors"):
             payload[key] = rec.get(key)
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
@@ -6011,7 +6036,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if scen_p2.p1_natural_units:
                                     # Keep the groups independent even when only one line is visible.
                                     dual = dstate.get("dual")
-                                    if dual and dual.assignment:
+                                    # Both clients must finish the setup tick before attacking.
+                                    if dual and dual.assignment and obs.game_loop > dstate["fight_start_loop"]:
                                         targets = [u for u in obs.raw_data.units if u.display_type == 1 and u.alliance == 4]
                                         attacks = list(dual.attacks(my_u, targets))
                                         for key, group, tag, point in attacks:
@@ -6025,6 +6051,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for (key, *_), code in zip(attacks, response.action.result):
                                                 if code == 1:  # ActionResult.Success
                                                     dual.orders[key] += 1
+                                                    dual.setup[key].setdefault(
+                                                        "first_attack_loop", int(obs.game_loop) - dstate["fight_start_loop"]
+                                                    )
                                     await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
                                     continue
                                 if scen_p2.p2_feint_loops is not None:
@@ -6751,7 +6780,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
                             **(dstate["dual"].report(dstate["econ_cur_worker_tags"]) if dstate.get("dual")
-                               else {"two_base_valid": False} if scen.p1_natural_units else {}),
+                               else {"two_base_valid": False, "two_base_errors": ["missing second mineral line"]}
+                               if scen.p1_natural_units else {}),
                             **focus,
                             **({"p2_feint_loops": scen.p2_feint_loops, **dstate.get("feint_state", {})}
                                if scen.p2_feint_loops is not None else {}),
@@ -8206,13 +8236,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        if args.opening_trial:
-                                            deadline = time.monotonic() + 0.05
+                                        dual_start = bool(dstate.get("dual") and not dstate["p1_start_cnt"])
+                                        if args.opening_trial or dual_start:
+                                            deadline = time.monotonic() + (0.5 if dual_start else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
                                                 await asyncio.sleep(0.001)
                                         p2_obs_fresh = (
                                             dstate["p2_own_units"] is not None
                                             and dstate["p2_own_units_loop"] >= dstate["phase_start_loop"]
+                                            and (not dual_start or dstate["p2_own_units_loop"] == gl)
                                         )
                                         if p2_obs_fresh:
                                             p2u = list(dstate["p2_own_units"])
@@ -8518,7 +8550,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["econ_seen_worker_tags"].update(cur_wtags)
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
                                                 if dstate.get("dual"):
-                                                    dstate["dual"].observe(cur_ws)
+                                                    dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"])
                                                 sample_mining(dstate, cur_ws, gl)
                                             elif scen.scoring_mode == "non-combat" and isinstance(dstate.get("nc"), dict) and dstate["nc"]:
                                                 nc = dstate["nc"]
