@@ -7,6 +7,7 @@ from pathlib import Path
 
 END = 560
 STEP = 4
+TARGETS = ("target_natural", "target_main", "target_unknown")
 SCENARIOS = {
     f"sc2-def-dual-{race}vt-{mode}": [56, back]
     for race in "zpt"
@@ -48,7 +49,13 @@ def start_key(row):
     samples = drill["observations"]
     if [s["loop"] for s in samples] != list(range(0, END + 1, STEP)):
         raise ValueError("incomplete observations")
+    has_targets = any(k in obs for obs in samples for k in TARGETS)
     for obs in samples:
+        if has_targets and (
+            not all(type(obs.get(k)) is int and obs[k] >= 0 for k in TARGETS)
+            or sum(obs[k] for k in TARGETS) != obs["local_mining"]
+        ):
+            raise ValueError("inconsistent mining destinations")
         if not (
             0 <= obs["local_mining"] <= 12
             and 0 <= obs["visible"] <= 3
@@ -59,7 +66,9 @@ def start_key(row):
     for site in ("main", "natural"):
         if not 0 <= row["two_base"][site]["workers_lost"] <= 12:
             raise ValueError("invalid losses")
-    return json.dumps([sid, setup, schedule, drill["destination"]], sort_keys=True)
+    return json.dumps(
+        [sid, setup, schedule, drill["destination"], has_targets], sort_keys=True
+    )
 
 
 def measures(row):
@@ -84,12 +93,18 @@ def measures(row):
         "all_seen_outside": seen_outside,
         "seen_inside_after_return": seen_back if back < END else None,
         "first_half_mining_loop": first,
+        "first_half_targeting_natural_loop": next(
+            (s["loop"] for s in recovery if s.get("target_natural", 0) >= 6), None
+        ),
         "later_zero_local_mining": (
             any(s["loop"] > first and s["local_mining"] == 0 for s in recovery)
             if first is not None
             else None
         ),
         "local_mining_worker_loops": worker_loops("local_mining"),
+        "local_target_worker_loops": worker_loops("target_natural"),
+        "main_target_worker_loops": worker_loops("target_main"),
+        "unknown_target_worker_loops": worker_loops("target_unknown"),
         "cohort_mining_worker_loops": worker_loops("cohort_mining"),
         "at_main_worker_loops": worker_loops("at_main"),
         "mining_at_main_worker_loops": worker_loops("mining_at_main"),
@@ -196,12 +211,32 @@ def summarize(pairs):
                 "main_lost",
             )
         }
-    for name in ("minerals", "local_mining_worker_loops", "natural_lost", "main_lost"):
-        changes = [b[name] - a[name] for a, b in (p["scores"] for p in pairs)]
+        for key in (
+            "local_target_worker_loops",
+            "main_target_worker_loops",
+            "unknown_target_worker_loops",
+        ):
+            observed = [s[key] for s in scores if s[key] is not None]
+            totals[name][key] = sum(observed) if observed else None
+    for name in (
+        "minerals",
+        "local_mining_worker_loops",
+        "natural_lost",
+        "main_lost",
+        "local_target_worker_loops",
+        "main_target_worker_loops",
+        "unknown_target_worker_loops",
+    ):
+        changes = [
+            b[name] - a[name]
+            for a, b in (p["scores"] for p in pairs)
+            if a[name] is not None and b[name] is not None
+        ]
         totals.setdefault("differences", {})[name] = {
+            "observed_pairs": len(changes),
             "increase": sum(x > 0 for x in changes),
             "decrease": sum(x < 0 for x in changes),
-            "net": sum(changes),
+            "net": sum(changes) if changes else None,
             "mean_absolute": sum(map(abs, changes)) / len(changes) if changes else None,
         }
     return totals

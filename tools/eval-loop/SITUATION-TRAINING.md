@@ -239,6 +239,20 @@ An eight-game ZvT follow-up used the same seed and recorded worker movement betw
 
 Keep random practice as a control. Test predictions on fresh opponents and maps at equal practice budgets. Reserve validation for scoring. A drill can reveal an execution problem even when it adds no new validation matches. These results provide no reason to promote weights or infer a ladder gain.
 
+### Where did the Gather order point?
+
+A worker with an active Gather order near the natural can be walking to the main. In the ZvT example above, the replay shows all 12 natural Drones selected for Gather on main mineral patches. The orders do not identify the controller that requested them. Use `first_half_targeting_natural_loop` to see when at least six original workers were both nearby and targeting the natural. The target fields split the earlier local mining measure by destination. They include current mineral and return orders. Missing tags stay unknown. Older streams lack destination data and cannot pair with new captures. Neither measure proves delivery.
+
+In a separate policy test, the opening recovery shortcut sent idle workers from two available lines to a single patch. This was reproducible with either hall listed first. It applied in the first two minutes, including the artificial start of these drills. We tried routing idle workers individually once two halls were ready. A second version retained immediate retries and batched compatible workers at each destination. We rejected both.
+
+| Test on Acropolis | Matched pairs | Minerals before and after | Worker deaths before and after |
+| --- | ---: | ---: | ---: |
+| Individual routing | 8 | 690 to 465 | 12 to 10 |
+| Preserve opening batches | 6 | 505 to 415 | 12 to 14 |
+| Preserve batches on another seed | 3 | 160 to 95 | 3 to 7 |
+
+The first two comparisons reuse controls. Their matched subsets differ. Keep the totals separate. See `checks/return-1127/{games,batch,fresh}.json` for the comparisons and paths to the recorded starts and replays. In 320 ladder replays with recorded defense sites, 53 showed a second completed hall by two minutes. Only 13 contained a decoded mineral Gather with a known selection in that early two-hall window. Those selections contained one or two workers. A missing selection is inconclusive. Before changing the opening again, verify the issued order's source in real games and test the same two-base situation later in the game.
+
 ## Two bases under attack
 
 ### Why this is the next experiment

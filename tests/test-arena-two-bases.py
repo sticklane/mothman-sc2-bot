@@ -158,9 +158,28 @@ class TwoBaseTest(unittest.TestCase):
         self.drill.withdraw[1] = self.spec.max_loops
         self.assertEqual(self.drill.phase("natural", self.spec.max_loops), "withdraw")
 
+    def test_gather_target_can_be_at_the_other_line(self):
+        self.spec = replace(self.spec, p2_natural_withdraw=[56, 280])
+        for tag, x in ((60, -7), (61, 32), (62, 52)):
+            patch = unit(tag, "probe", x)
+            patch.unit_type = next(iter(arena.MINERAL_IDS))
+            patch.alliance = 3
+            self.halls.append(patch)
+        self.start()
+        for worker, target in zip(self.workers[16:], (60, 61, 62)):
+            worker.orders[0].target_unit_tag = target
+        self.drill.evidence([], self.workers, 200, 50)
+        sample = self.drill.intervals[0]
+        self.assertEqual(sample["local_mining"], 16)
+        self.assertEqual(sample["target_main"], 1)
+        self.assertEqual(sample["target_natural"], 1)
+        self.assertEqual(sample["target_unknown"], 14)
+
     def test_withdrawal_evidence_and_confirmation(self):
         self.spec = replace(self.spec, p2_natural_withdraw=[56, 280])
         self.start()
+        self.workers[16].orders[0].target_unit_tag = 50
+        self.workers[17].orders[0].target_unit_tag = 51
         self.workers[-1].orders.insert(0, NS(ability_id=16))
         self.workers[-2].pos.x = 0
         self.workers[0].pos.x = 25
@@ -173,6 +192,9 @@ class TwoBaseTest(unittest.TestCase):
         self.assertIsNone(sample["nearest"])
         self.assertEqual(sample["local_mining"], 14)
         self.assertEqual(sample["local_workers"], 15)
+        self.assertEqual(sample["target_main"], 1)
+        self.assertEqual(sample["target_natural"], 1)
+        self.assertEqual(sample["target_unknown"], 12)
         self.assertEqual(sample["cohort_mining"], 15)
         self.assertEqual(sample["mining_at_main"], 1)
         self.assertEqual(sample["incoming_mining"], 1)

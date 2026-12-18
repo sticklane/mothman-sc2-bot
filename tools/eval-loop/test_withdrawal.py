@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from withdrawal import analyze, compare, measures, start_key
+from withdrawal import analyze, compare, measures, start_key, summarize
 
 
 def game(revision="a", run=1):
@@ -50,6 +50,33 @@ def game(revision="a", run=1):
 
 
 class WithdrawalTest(unittest.TestCase):
+    def test_destination_vs_proximity(self):
+        row = game()
+        old = start_key(row)
+        samples = row["two_base"]["natural"]["withdrawal"]["observations"]
+        for sample in samples:
+            count = sample["local_mining"]
+            sample.update(
+                target_natural=count // 2,
+                target_main=count // 3,
+                target_unknown=count // 6,
+            )
+        self.assertNotEqual(old, start_key(row))
+        self.assertEqual(measures(row)["local_target_worker_loops"], 600)
+        self.assertEqual(measures(row)["main_target_worker_loops"], 400)
+        self.assertEqual(measures(row)["unknown_target_worker_loops"], 200)
+        self.assertIsNone(measures(row)["first_half_targeting_natural_loop"])
+        samples[75].update(target_natural=6, target_main=0, target_unknown=0)
+        self.assertEqual(measures(row)["first_half_targeting_natural_loop"], 300)
+        report = summarize([{"scores": [measures(row), measures(row)]}])
+        self.assertEqual(report["left"]["local_target_worker_loops"], 612)
+        samples[60]["target_main"] += 1
+        with self.assertRaisesRegex(ValueError, "destinations"):
+            start_key(row)
+        del samples[60]["target_main"]
+        with self.assertRaisesRegex(ValueError, "destinations"):
+            start_key(row)
+
     def test_no_inference_from_fog_or_orders(self):
         row = game()
         scores = measures(row)
@@ -57,6 +84,9 @@ class WithdrawalTest(unittest.TestCase):
         self.assertEqual(scores["first_half_mining_loop"], 200)
         self.assertTrue(scores["later_zero_local_mining"])
         self.assertIsNone(scores["cohort_mining_worker_loops"])
+        report = summarize([{"scores": [scores, scores]}])
+        self.assertIsNone(report["left"]["local_target_worker_loops"])
+        self.assertIsNone(report["differences"]["main_target_worker_loops"]["net"])
         self.assertFalse(scores["all_seen_outside"])
         self.assertFalse(scores["seen_inside_after_return"])
         samples = row["two_base"]["natural"]["withdrawal"]["observations"]

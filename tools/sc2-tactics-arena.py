@@ -2031,6 +2031,16 @@ class TwoBaseDefense:
         self.withdraw = scen.p2_natural_withdraw
         if self.withdraw:
             self.setup["natural"].update(start_loop=loop, seed=seed, map=map_name)
+            # A worker can already be walking to the other base while
+            # its active order says Gather beside this mineral line.
+            patches = {xy: key for key, points in self.patches.items() for xy in points}
+            self.mining_targets = {}
+            for u in raw:
+                xy = (u.pos.x, u.pos.y)
+                if u.unit_type in MINERAL_IDS and xy in patches:
+                    self.mining_targets[u.tag] = patches[xy]
+                elif u.unit_type in TOWNHALL_IDS and u.alliance == 1:
+                    self.mining_targets[u.tag] = self.nearest(u)
             site = build_site_from_mineral_positions(self.centers["natural"], self.patches["natural"])
             self.destination = (site.cx + 24 * site.ux, site.cy + 24 * site.uy)
             for key in self.centers:
@@ -2057,8 +2067,15 @@ class TwoBaseDefense:
         local = [w for w in cohort if near(w, "natural")]
         at_main = [w for w in cohort if near(w, "main")]
         mining = {w.tag for w in workers if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS}
+        destinations = Counter(
+            self.mining_targets.get(getattr(w.orders[0], "target_unit_tag", 0), "unknown")
+            for w in local if w.tag in mining
+        )
         self.intervals.append({
             "loop": elapsed, "visible": len(visible),
+            "target_natural": destinations["natural"],
+            "target_main": destinations["main"],
+            "target_unknown": destinations["unknown"],
             "workers": len(cohort), "local_workers": len(local),
             "at_main": len(at_main),
             "mining_at_main": sum(w.tag in mining for w in at_main),
