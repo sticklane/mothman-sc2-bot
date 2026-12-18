@@ -2,6 +2,8 @@
 
 The scheduler runs paired local matches, tactical drills, and headless simulations against a frozen control and candidate. Install it into the arena and run it there. The paths in the scheduler and user service assume the default arena layout.
 
+For replay selection, practice coverage and paired two-base drills, see [How to choose and test a situation](SITUATION-TRAINING.md). Run these tools from the checkout.
+
 ## Prerequisites
 
 - Linux with Python 3.10 or newer, Bash, Racket and `raco`, Git and `tar`. The host service also uses systemd user services and `flock`.

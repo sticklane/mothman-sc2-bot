@@ -1731,6 +1731,8 @@ class SkirmishSpec:
     allow_macro: bool = False            # True ONLY for explicit building/walling/lifecycle scenarios (omits --no-macro)
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
     focus_check: dict[str, Any] | None = None
+    p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
+    p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_feint_loops: int | None = None  # zero runs the direct attack control
 
 
@@ -1952,6 +1954,105 @@ def sample_feint_defenders(state, ours):
                 stats["zealot_peak"] = max(stats["zealot_peak"] or 0, distance)
 
 
+class TwoBaseDefense:
+    """Keep worker cohorts and attacker assignments fixed through evacuations."""
+
+    def __init__(self, main, natural, patches):
+        self.centers = {"main": main, "natural": natural}
+        self.patches = patches
+        self.valid = False
+        self.setup = {}
+        self.cohorts = {}
+        self.assignment = {}
+        self.orders = Counter()
+        self.active = Counter()
+        self.samples = 0
+
+    @classmethod
+    def locate(cls, terrain, obs, home, main_patches):
+        if not terrain or not home or not main_patches:
+            return None
+        site = terrain.sites.get("natural-expand")
+        if not site or site.terrain != "natural-expand":
+            return None
+        _, patches = extract_main_mineral_info(obs.raw_data.units, (site.cx, site.cy))
+        if len(patches) < 6 or set(patches) & set(main_patches):
+            return None
+
+        def near_line(x, y):
+            # Leave room for the 5x5 hall and the mining lane.
+            return all(math.dist((x, y), p) >= 6 for p in patches)
+
+        xy = terrain.snap_buildable_footprint(site.cx, site.cy, 5, accepts=near_line)
+        if not near_line(*xy) or any(math.dist(xy, p) >= math.dist(home, p) for p in patches):
+            return None
+        if any(math.dist(home, p) >= math.dist(xy, p) for p in main_patches):
+            return None
+        return cls(home, xy, {"main": main_patches, "natural": patches})
+
+    def nearest(self, unit):
+        return min(self.centers, key=lambda k: math.dist(self.centers[k], (unit.pos.x, unit.pos.y)))
+
+    def start(self, scen, ours, theirs, raw, dummy):
+        self.valid = dummy
+        for key, own, enemy in (("main", scen.p1_units, scen.p2_units),
+                                ("natural", scen.p1_natural_units, scen.p2_natural_units)):
+            center = self.centers[key]
+            defenders = [u for u in ours if self.nearest(u) == key]
+            attackers = [u for u in theirs if self.nearest(u) == key]
+            workers = [u for u in defenders if u.unit_type in WORKER_IDS]
+            if any(u.unit_type == UNIT_IDS["shield-battery"] and not u.is_powered for u in defenders):
+                self.valid = False
+            self.cohorts[key] = {u.tag for u in workers}
+            self.assignment.update((u.tag, key) for u in attackers)
+            self.setup[key] = {
+                "xy": center, "workers": len(workers), "attackers": len(attackers),
+                "defenders": sum(u.unit_type not in WORKER_IDS | STRUCTURE_IDS for u in defenders),
+                "positions": sorted((u.unit_type, u.pos.x, u.pos.y)
+                                    for u in defenders + attackers if u.unit_type not in WORKER_IDS),
+            }
+            if not any(u.alliance == 1 and u.unit_type in TOWNHALL_IDS
+                       and math.dist(center, (u.pos.x, u.pos.y)) < 1 for u in raw):
+                self.valid = False
+            for units, entries in ((defenders, own), (attackers, enemy)):
+                expected = Counter(UNIT_IDS[name] for name, n, *_ in entries for _ in range(n))
+                if Counter(u.unit_type for u in units) != expected:
+                    self.valid = False
+            if not any(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
+                self.valid = False
+
+    def attacks(self, army, visible):
+        """Use the dummy's visible workers only. Advance to that line if unseen."""
+        for key, center in self.centers.items():
+            group = [u for u in army if self.assignment.get(u.tag) == key]
+            if not group:
+                continue
+            workers = [u for u in visible if u.unit_type in WORKER_IDS
+                       and self.nearest(u) == key
+                       and math.dist(center, (u.pos.x, u.pos.y)) <= 12]
+            target = min(workers, key=lambda w: min(
+                math.hypot(w.pos.x - u.pos.x, w.pos.y - u.pos.y) for u in group
+            ), default=None)
+            yield key, [u.tag for u in group], target.tag if target else None, self.patches[key][0]
+
+    def observe(self, workers):
+        self.samples += 1
+        for key, cohort in self.cohorts.items():
+            self.active[key] += sum(1 for u in workers if u.tag in cohort and u.orders
+                                    and u.orders[0].ability_id in ACTIVE_MINING_ORDERS)
+
+    def report(self, alive):
+        stats = {}
+        for key, cohort in self.cohorts.items():
+            stats[key] = {
+                "workers_lost": len(cohort - alive),
+                "mining_uptime_pct": round(100 * self.active[key] / max(1, len(cohort) * self.samples), 1),
+                "attack_orders": self.orders[key],
+            }
+        return {"two_base_setup": self.setup, "two_base": stats,
+                "two_base_valid": self.valid and self.samples > 0 and all(self.orders[k] for k in self.centers)}
+
+
 def sample_mining(state, workers, loop):
     """Measure active orders and consecutive observations of idle mineral carriers."""
     previous = state["econ_idle_since"]
@@ -1980,10 +2081,11 @@ def defending_units(units, state, want_workers, mineral_defense):
         u for u in units
         if u.display_type == 1 and u.alliance == 1
         and u.tag not in state["orig_th_tags"]
+        and not (state.get("dual") and u.unit_type in TOWNHALL_IDS)
         and u.tag not in state["p1_starter_bldg_tags"]
         and (u.unit_type in COMBAT_IDS or (
             want_workers and u.unit_type in WORKER_IDS
-            and (u.tag in tracked or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
+            and (state.get("dual") or u.tag in tracked or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
         ))
     ]
 
@@ -2457,6 +2559,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_pre_burrowed=p2_pre_b,
             turret_cover=str(sc.get("turret_cover", "")),
             focus_check=sc.get("focus_check"),
+            p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
+            p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
@@ -2523,6 +2627,17 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
         if s.focus_check is not None and not valid_focus_check(s):
             errs.append(f"{s.id}: focus_check needs a ranged shooter, guards, one target and valid reach counts")
+        if s.p1_natural_units or s.p2_natural_units or s.id.startswith("sc2-def-dual-"):
+            if (not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
+                    or s.allow_macro or s.p2_feint_loops is not None or s.focus_check
+                    or s.p1_loaded_transports or s.p2_loaded_transports or s.p1_starter_buildings):
+                errs.append(f"{s.id}: two-base drills require isolated mineral defense")
+            for defenders, attackers in ((s.p1_units, s.p2_units), (s.p1_natural_units, s.p2_natural_units)):
+                if (not attackers or not any(UNIT_IDS[u] in WORKER_IDS for u, *_ in defenders)
+                        or any(UNIT_IDS[u] in TOWNHALL_IDS for u, *_ in defenders)
+                        or any(UNIT_IDS[u] in WORKER_IDS | STRUCTURE_IDS | PURE_UNARMED_IDS for u, *_ in attackers)
+                        or any(n < 1 or not math.hypot(x, y) <= 12 for _, n, x, y in defenders + attackers)):
+                    errs.append(f"{s.id}: both bases require workers and mobile attackers within 12 tiles")
         if s.p2_feint_loops is not None and (
             not 0 <= s.p2_feint_loops < s.max_loops
             or not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
@@ -2938,6 +3053,9 @@ def format_stream_jsonl_record(
     if "focus_check" in rec:
         for key in ("focus_check", "focus_setup", "focus_valid", "focus"):
             payload[key] = rec.get(key)
+    if "two_base_valid" in rec:
+        for key in ("two_base_setup", "two_base_valid", "two_base"):
+            payload[key] = rec.get(key)
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
             payload[key] = rec.get(key)
@@ -3004,6 +3122,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_starter_buildings
         or s.p2_worker_micro != "brawl"
         or s.focus_check is not None
+        or s.p1_natural_units
         or s.p2_feint_loops is not None
     )
 
@@ -5889,6 +6008,25 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         en_targets = en_workers
                                 acts_p2: list[Any] = []
                                 scripted_move = False
+                                if scen_p2.p1_natural_units:
+                                    # Keep the groups independent even when only one line is visible.
+                                    dual = dstate.get("dual")
+                                    if dual and dual.assignment:
+                                        targets = [u for u in obs.raw_data.units if u.display_type == 1 and u.alliance == 4]
+                                        attacks = list(dual.attacks(my_u, targets))
+                                        for key, group, tag, point in attacks:
+                                            target = ({"target_unit_tag": tag} if tag else
+                                                      {"target_world_space_pos": common_pb2.Point2D(x=point[0], y=point[1])})
+                                            acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                                unit_command=raw_pb2.ActionRawUnitCommand(ability_id=23, unit_tags=group, **target)
+                                            )))
+                                        if acts_p2:
+                                            response = await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
+                                            for (key, *_), code in zip(attacks, response.action.result):
+                                                if code == 1:  # ActionResult.Success
+                                                    dual.orders[key] += 1
+                                    await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                                    continue
                                 if scen_p2.p2_feint_loops is not None:
                                     if not dstate["p1_start_cnt"]:
                                         await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
@@ -6504,10 +6642,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 p1_jump_cmds=int(dstate["ability_counts"].get("2358", 0)),
                             )
                         p1_lbl_parts = [f"{c} {u}" for u, c, _, _ in scen.p1_units]
+                        p1_lbl_parts.extend(f"{c} {u} at natural" for u, c, _, _ in scen.p1_natural_units)
                         for lt in scen.p1_loaded_transports:
                             c_str = "+".join(f"{cc} {cu}" for cu, cc in lt["cargo"])
                             p1_lbl_parts.append(f"1 {lt['transport']}({c_str})")
                         p2_lbl_parts = [f"{c} {u}" for u, c, _, _ in scen.p2_units]
+                        p2_lbl_parts.extend(f"{c} {u} at natural" for u, c, _, _ in scen.p2_natural_units)
                         for lt in scen.p2_loaded_transports:
                             c_str = "+".join(f"{cc} {cu}" for cu, cc in lt["cargo"])
                             p2_lbl_parts.append(f"1 {lt['transport']}({c_str})")
@@ -6610,6 +6750,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_start_types": dstate["p1_start_types"],
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
+                            **(dstate["dual"].report(dstate["econ_cur_worker_tags"]) if dstate.get("dual")
+                               else {"two_base_valid": False} if scen.p1_natural_units else {}),
                             **focus,
                             **({"p2_feint_loops": scen.p2_feint_loops, **dstate.get("feint_state", {})}
                                if scen.p2_feint_loops is not None else {}),
@@ -7699,6 +7841,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         site = _site_for_scen(scen)
                                         dstate["arena_cx"], dstate["arena_cy"] = site.cx, site.cy
                                         site_ov = site if (scen.use_main_base or scen.use_p2_main_base) else None
+                                        dstate["dual"] = (TwoBaseDefense.locate(
+                                            an, obs, dstate["p1_orig_th_pos"], dstate["p1_main_mineral_positions"]
+                                        ) if scen.p1_natural_units else None)
                                         dbg_wu: list[Any] = []
                                         if scen.use_main_base and dstate["p1_orig_th_pos"] is not None:
                                             for uname, cnt, _dx, _dy in scen.p1_units:
@@ -7736,6 +7881,19 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                             )
                                                         ))
                                                     dstate["warmup_spawned_p2_workers"] = True
+                                        dual = dstate["dual"]
+                                        if dual:
+                                            nx, ny = dual.centers["natural"]
+                                            hall = {"Protoss": "nexus", "Terran": "command-center", "Zerg": "hatchery"}[scen.our_race]
+                                            dbg_wu.append(debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                unit_type=UNIT_IDS[hall], owner=1, pos=common_pb2.Point2D(x=nx, y=ny), quantity=1,
+                                            )))
+                                            for name, count, *_ in scen.p1_natural_units:
+                                                if UNIT_IDS[name] in WORKER_IDS:
+                                                    for wx, wy in compute_per_patch_worker_positions(dual.patches["natural"], (nx, ny), count):
+                                                        dbg_wu.append(debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                            unit_type=UNIT_IDS[name], owner=1, pos=common_pb2.Point2D(x=wx, y=wy), quantity=1,
+                                                        )))
                                         for owner_ct, entries_ct in ((1, scen.p1_units), (2, scen.p2_units)):
                                             for uname, cnt, dx, dy in entries_ct:
                                                 if uname == "creep-tumor-burrowed":
@@ -7770,6 +7928,20 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 and u.tag not in dstate["orig_th_tags"]
                                                 and u.unit_type in WORKER_IDS
                                             ]
+                                            dual = dstate.get("dual")
+                                            if dual:
+                                                ntags, _ = extract_main_mineral_info(obs.raw_data.units, dual.centers["natural"])
+                                                natural_workers = [u for u in p1_ws_wu if dual.nearest(u) == "natural"]
+                                                p1_ws_wu = [u for u in p1_ws_wu if dual.nearest(u) == "main"]
+                                                if ntags and natural_workers:
+                                                    nx, ny = dual.centers["natural"]
+                                                    natural_workers.sort(key=lambda u: math.atan2(u.pos.y - ny, u.pos.x - nx))
+                                                    gather = [sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                                        unit_command=raw_pb2.ActionRawUnitCommand(
+                                                            ability_id=3666, target_unit_tag=ntags[(i // 2) % len(ntags)], unit_tags=[u.tag],
+                                                        )
+                                                    )) for i, u in enumerate(natural_workers)]
+                                                    await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=gather)))
                                             if p1_ws_wu and mtags1:
                                                 th1_x, th1_y = dstate["p1_orig_th_pos"] or (dstate["arena_cx"], dstate["arena_cy"])
                                                 p1_ws_wu.sort(key=lambda wu: math.atan2(float(wu.pos.y) - th1_y, float(wu.pos.x) - th1_x))
@@ -7815,7 +7987,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             else []
                                         )
 
-                                        def _spawn_side_entries(entries: list[tuple[str, int, float, float]], owner: int) -> None:
+                                        def _spawn_side_entries(entries: list[tuple[str, int, float, float]], owner: int, site_ov: ArenaSite | None) -> None:
                                             # Ensure any Photon Cannon (`66`) has a powering Pylon (`60`) on that side!
                                             eff_entries = []
                                             for item in entries:
@@ -7892,8 +8064,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     )
                                                 ))
 
-                                        _spawn_side_entries(scen.p1_units, 1)
-                                        _spawn_side_entries(scen.p2_units, 2)
+                                        dual = dstate.get("dual")
+                                        if dual:
+                                            natural = build_site_from_mineral_positions(dual.centers["natural"], dual.patches["natural"])
+                                            placed_structs.append((natural.cx, natural.cy, 3.2))
+                                            _spawn_side_entries(scen.p1_natural_units, 1, natural)
+                                            _spawn_side_entries(scen.p2_natural_units, 2, natural)
+                                        _spawn_side_entries(scen.p1_units, 1, site_ov)
+                                        _spawn_side_entries(scen.p2_units, 2, site_ov)
                                         if scen.p1_vespene > 0 and int(getattr(obs.player_common, "vespene", 0)) < int(scen.p1_vespene):
                                             if scen.p1_minerals > 0 and not scen.use_main_base:
                                                 dbg.append(debug_pb2.DebugCommand(game_state=debug_pb2.all_resources))
@@ -8053,10 +8231,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 )
                                             ]
                                         p2_sample_loop = int(dstate["p2_own_units_loop"]) if p2_obs_fresh else None
-                                        exp_p1 = sum(cnt for _, cnt, _, _ in scen.p1_units) + sum(
+                                        exp_p1 = sum(cnt for _, cnt, _, _ in scen.p1_units + scen.p1_natural_units) + sum(
                                             1 + sum(cc for _, cc in lt["cargo"]) for lt in scen.p1_loaded_transports
                                         )
-                                        exp_p2 = sum(cnt for _, cnt, _, _ in scen.p2_units) + sum(
+                                        exp_p2 = sum(cnt for _, cnt, _, _ in scen.p2_units + scen.p2_natural_units) + sum(
                                             1 + sum(cc for _, cc in lt["cargo"]) for lt in scen.p2_loaded_transports
                                         )
                                         p1_tot_c = units_total_count(p1u)
@@ -8087,6 +8265,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 if scen.use_main_base and dstate["p1_main_mineral_site"] is None:
                                                     focus.valid = False
                                                 dstate["focus"] = focus
+                                            if dstate.get("dual"):
+                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, opp_mode == "dummy" and p2_obs_fresh)
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
@@ -8289,7 +8469,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     and not any(o.ability_id in MINING_ORDER_ABILITY_IDS for o in u.orders)
                                                 ]
                                                 mtags = list(dstate["p1_main_mineral_tags"])
-                                                if w_units_mb and mtags:
+                                                if w_units_mb and mtags and not dstate.get("dual"):
                                                     g_acts = [
                                                         sc2api_pb2.Action(
                                                             action_raw=raw_pb2.ActionRaw(
@@ -8337,6 +8517,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 cur_wtags = {u.tag for u in cur_ws}
                                                 dstate["econ_seen_worker_tags"].update(cur_wtags)
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
+                                                if dstate.get("dual"):
+                                                    dstate["dual"].observe(cur_ws)
                                                 sample_mining(dstate, cur_ws, gl)
                                             elif scen.scoring_mode == "non-combat" and isinstance(dstate.get("nc"), dict) and dstate["nc"]:
                                                 nc = dstate["nc"]

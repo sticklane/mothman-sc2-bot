@@ -1,0 +1,140 @@
+"""Plan or run a paired two-base experiment outside the release queue."""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import freeze
+from drill_worker import write_json
+from loop import read
+from tactics import summarize
+
+HERE = Path(__file__).resolve().parent
+
+
+def snapshot(folder, name):
+    """Accept only attributable, unmodified arena snapshots."""
+    if not name or Path(name).name != name:
+        raise ValueError("expected a snapshot name")
+    path = (folder / name).resolve()
+    if path.parent != folder or read(path / ".snapshot_meta.json")["rev_id"] != name:
+        raise ValueError("unexpected snapshot location or revision")
+    if freeze.index(path, name.startswith("ec090125-")) != read(path / "identity.json"):
+        raise ValueError(f"snapshot changed: {path}")
+    return path
+
+
+def plan(arena, seed, baseline, candidate):
+    if not 0 < seed < 2**32:
+        raise ValueError("seed must be a positive uint32")
+    root = arena / "eval-loop/runtime"
+    freeze.BASE = root / "base-ec090125"
+    freeze.ROOT = arena / "snapshots/eval-loop"
+    if not baseline:
+        baseline = read(root / "status.json")["baseline"]
+    if not candidate:
+        candidate = freeze.freeze(HERE.parents[1]).name
+    if candidate == baseline:
+        raise ValueError("choose distinct snapshots")
+    arms = {
+        k: snapshot(freeze.ROOT, name)
+        for k, name in (("baseline", baseline), ("candidate", candidate))
+    }
+    runner = arms["candidate"] / "tools/sc2-tactics-arena.py"
+    catalog = runner.with_name("parallel-defense.json")
+    ids = [s["id"] for s in read(catalog)["scenarios"]]
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(runner),
+            "--scenarios",
+            str(catalog),
+            "--validate",
+            "--suite",
+            "all",
+        ],
+        check=True,
+        stdout=sys.stderr,
+    )
+    checks = root / "checks"
+    checks.mkdir(exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="two-bases-", dir=checks))
+    write_json(out / "ids.json", {"scenario_ids": ids})
+    commands = {}
+    for arm, path in arms.items():
+        cmd = [
+            sys.executable,
+            "-B",
+            str(HERE / "drill_worker.py"),
+            str(path),
+            str(out / arm),
+            "--ids",
+            str(out / "ids.json"),
+            "--arena-dir",
+            str(arena),
+            "--catalog",
+            str(catalog),
+            "--paired-runner",
+            str(runner),
+            "--duel-seed",
+            str(seed),
+            "--workers",
+            "1",
+        ]
+        if arm == "candidate":
+            cmd.extend(["--paired-reference", str(out / "baseline/arena.json")])
+        commands[arm] = cmd
+        preview = subprocess.check_output([*cmd, "--plan-only"], text=True)
+        write_json(out / f"{arm}-plan.json", json.loads(preview))
+    write_json(out / "commands.json", commands)
+    return out, commands
+
+
+def run(out, commands):
+    native = freeze.daemon(freeze.BASE)
+    for arm in ("baseline", "candidate"):
+        cmd = commands[arm]
+        expected = read(out / f"{arm}-plan.json")
+        path = snapshot(freeze.ROOT, Path(expected["snapshot"]).name)
+        if (
+            json.loads(subprocess.check_output([*cmd, "--plan-only"], text=True))
+            != expected
+        ):
+            raise RuntimeError(f"inputs changed since planning {arm}")
+        if not native.precompile_snapshot_bytecode(path, jobs=2):
+            raise RuntimeError(f"failed to compile {path}")
+        subprocess.run(cmd, check=True)
+    rows = summarize(out / "candidate/arena.json", out / "baseline/arena.json")
+    write_json(out / "comparison.json", rows)
+    if {r["id"] for r in rows} != set(read(out / "ids.json")["scenario_ids"]) or any(
+        r["delta"] is None for r in rows
+    ):
+        raise RuntimeError(
+            f"incomplete or excluded pair, inspect {out}/comparison.json"
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("arena", type=Path, help="local arena directory")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--baseline", help="snapshot name, defaults to evaluator baseline")
+    p.add_argument(
+        "--candidate", help="snapshot name, defaults to freezing this source tree"
+    )
+    p.add_argument(
+        "--run", action="store_true", help="execute both arms after planning"
+    )
+    args = p.parse_args()
+    out, commands = plan(args.arena.resolve(), args.seed, args.baseline, args.candidate)
+    print(out, flush=True)
+    if args.run:
+        run(out, commands)
+
+
+if __name__ == "__main__":
+    main()

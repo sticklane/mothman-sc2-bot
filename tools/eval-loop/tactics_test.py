@@ -41,6 +41,21 @@ def scenario(sid="runby", **overrides):
     }
 
 
+def dual_defense():
+    return scenario(
+        "sc2-def-dual-workers",
+        two_base_valid=True,
+        two_base_setup={
+            "main": {"xy": [33.5, 138.5], "workers": 8, "attackers": 4, "defenders": 1},
+            "natural": {"xy": [51.5, 125.5], "workers": 4, "attackers": 2, "defenders": 0},
+        },
+        two_base={
+            "main": {"workers_lost": 2, "mining_uptime_pct": 69.3, "attack_orders": 10},
+            "natural": {"workers_lost": 1, "mining_uptime_pct": 45, "attack_orders": 2},
+        },
+    )
+
+
 class TacticsTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -54,6 +69,61 @@ class TacticsTests(unittest.TestCase):
 
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
+
+    def test_two_base_start_must_match_but_losses_can_move_between_sites(self):
+        base, new = dual_defense(), dual_defense()
+        new["two_base"]["main"].update(workers_lost=0, mining_uptime_pct=100)
+        new["two_base"]["natural"].update(workers_lost=3, attack_orders=7)
+        [pair] = self.pair(report(new), report(base))
+        self.assertEqual(pair["delta"], 0)
+        self.assertEqual(pair["metrics"]["two_base"], new["two_base"])
+        self.assertEqual(pair["baseline_metrics"]["two_base"], base["two_base"])
+        self.assertIn("natural lost 3/4 workers", pair["diagnostic"])
+        new["two_base_setup"]["main"]["xy"][0] += 1
+        [pair] = self.pair(report(new), report(base))
+        self.assertIsNone(pair["delta"])
+        self.assertIn("two_base_setup differs", pair["comparison"])
+
+    def test_two_base_failures_exclude_only_the_affected_scenario(self):
+        for section, field, value in (
+            ("two_base_setup", "workers", 0),
+            ("two_base_setup", "attackers", True),
+            ("two_base_setup", "defenders", -1),
+            ("two_base_setup", "xy", [33.5, 138.5]),
+            ("two_base_setup", "xy", [None, 1]),
+            ("two_base_setup", "xy", [1, float("inf")]),
+            ("two_base", "attack_orders", 0),
+            ("two_base", "attack_orders", 2.5),
+            ("two_base", "mining_uptime_pct", float("nan")),
+            ("two_base", "mining_uptime_pct", -0.1),
+            ("two_base", "mining_uptime_pct", 101),
+            ("two_base", "workers_lost", True),
+            ("two_base", "workers_lost", 5),
+        ):
+            with self.subTest(section=section, field=field, value=value):
+                bad = dual_defense()
+                bad[section]["natural"][field] = value
+                if field == "workers_lost":
+                    bad["workers_lost"] = 2 + value
+                good = report(scenario(), dual_defense())
+                rows = self.pair(good, report(scenario(), bad))
+                self.assertEqual(rows[0]["delta"], 0)
+                self.assertEqual(rows[1]["baseline_result"], "excluded")
+                self.assertIsNone(rows[1]["delta"])
+
+    def test_two_base_evidence_required_even_when_both_arms_lack_it(self):
+        row = dual_defense()
+        for bad in (
+            scenario(row["id"]),
+            dict(row, id="alternative", two_base_valid=False),
+            dict(row, two_base_setup=None),
+            dict(row, two_base={"main": row["two_base"]["main"]}),
+            dict(row, two_base=dict(row["two_base"], natural=[])),
+            dict(row, workers_lost=4),
+        ):
+            [pair] = self.pair(report(bad), report(bad))
+            self.assertEqual(pair["result"], "excluded")
+            self.assertIsNone(pair["delta"])
 
     def test_compare_only_verified_cloaked_starts(self):
         setup = dict(expected=4, roster_ok=True, observed=4)

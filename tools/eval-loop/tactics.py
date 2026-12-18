@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 WINNERS = {
@@ -44,6 +45,7 @@ OPTIONAL_FIXTURE = (
     "empty_opposition",
     "duel_seed",
     "p1_start_xy",
+    "two_base_setup",
     "turret_cover",
     "turret_xy",
     "p2_feint_loops",
@@ -80,6 +82,7 @@ METRICS = (
     "net_econ_score",
     "pass_net_econ_min",
     "workers_lost",
+    "two_base",
     "feint",
     "focus",
     "focus_check",
@@ -147,6 +150,45 @@ def _read_report(path):
     return report, index, provenance
 
 
+def _two_base_problem(row):
+    sites = ("main", "natural")
+    setup, metrics = row.get("two_base_setup"), row.get("two_base")
+    if row.get("two_base_valid") is not True or any(
+        not isinstance(data, dict) or data.keys() != set(sites)
+        for data in (setup, metrics)
+    ):
+        return "missing or unverified two-base defense"
+    total = 0
+    for site in sites:
+        start, end = setup[site], metrics[site]
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            return f"missing {site} defense data"
+        xy = start.get("xy")
+        if not (
+            isinstance(xy, list)
+            and len(xy) == 2
+            and all(type(v) is int or (type(v) is float and math.isfinite(v)) for v in xy)
+        ):
+            return f"invalid {site} coordinates"
+        for key, minimum in (("workers", 1), ("attackers", 1), ("defenders", 0)):
+            if type(start.get(key)) is not int or start[key] < minimum:
+                return f"invalid starting {site} {key}"
+        if type(end.get("attack_orders")) is not int or end["attack_orders"] < 1:
+            return f"missing {site} attack orders"
+        uptime = end.get("mining_uptime_pct")
+        if type(uptime) not in (int, float) or not 0 <= uptime <= 100:
+            return f"invalid {site} mining uptime"
+        lost = end.get("workers_lost")
+        if type(lost) is not int or not 0 <= lost <= start["workers"]:
+            return f"invalid {site} worker losses"
+        total += lost
+    if setup["main"]["xy"] == setup["natural"]["xy"]:
+        return "both defenses occupied the same site"
+    if type(row.get("workers_lost")) is not int or row["workers_lost"] != total:
+        return "worker losses disagree with the two bases"
+    return None
+
+
 def _verdict(report, row):
     if row is None:
         return "missing", "scenario absent"
@@ -180,6 +222,13 @@ def _verdict(report, row):
         or (win_type.endswith("_fail") and result != "loss")
     ):
         return "fault", "contradictory arena verdict"
+    dual = row["id"].startswith("sc2-def-dual-") or any(
+        key in row for key in ("two_base_setup", "two_base", "two_base_valid")
+    )
+    if dual:
+        problem = _two_base_problem(row)
+        if problem:
+            return "excluded", problem
     if "cloak_setup" in row:
         setup = row["cloak_setup"] or {}
         if (setup.get("roster_ok") is not True or not setup.get("expected")
@@ -209,6 +258,13 @@ def _verdict(report, row):
             details += f", workers lost {row['workers_lost']}"
     elif isinstance(row.get("trade_ratio"), (int, float)):
         details += f", trade {row['trade_ratio']:g}x"
+    if dual:
+        for site in ("main", "natural"):
+            stats = row["two_base"][site]
+            details += (
+                f", {site} lost {stats['workers_lost']}/{row['two_base_setup'][site]['workers']} workers"
+                f" with {stats['mining_uptime_pct']:g}% mining uptime"
+            )
     if "cloak_setup" in row:
         details += f", {row['cloak_setup']['observed']} started cloaked"
         if "detector_attack_orders" in row:

@@ -1,0 +1,114 @@
+"""Verify the optional isolated two-base drill without launching SC2."""
+
+import importlib.util
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+spec = importlib.util.spec_from_file_location(
+    "two_lines", TOOLS / "sc2-tactics-arena.py"
+)
+arena = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = arena
+spec.loader.exec_module(arena)
+
+
+def unit(tag, kind, x, y=0):
+    return NS(
+        tag=tag,
+        unit_type=arena.UNIT_IDS[kind],
+        pos=NS(x=x, y=y),
+        alliance=1,
+        is_powered=True,
+        display_type=1,
+        orders=[NS(ability_id=3666)],
+    )
+
+
+class TwoBaseTest(unittest.TestCase):
+    def setUp(self):
+        (self.spec,) = arena.load_scenarios(str(TOOLS / "parallel-defense.json"))
+        self.drill = arena.TwoBaseDefense(
+            (0, 0), (25, 0), {"main": [(-7, 0)], "natural": [(32, 0)]}
+        )
+        self.workers = [unit(i, "probe", -4 if i < 16 else 29) for i in range(32)]
+        self.ours = self.workers + [
+            unit(32, "stalker", 27),
+            unit(33, "pylon", 28),
+            unit(34, "shield-battery", 30),
+        ]
+        self.theirs = [unit(40, "reaper", 5), unit(41, "cyclone", 16)] + [
+            unit(t, "marine", 17) for t in range(42, 48)
+        ]
+        self.halls = [unit(50, "nexus", 0), unit(51, "nexus", 25)]
+
+    def start(self):
+        self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
+        self.drill.orders.update(["main", "natural"])
+
+    def test_independent_attackers_when_only_one_line_is_visible(self):
+        self.start()
+        self.assertTrue(self.drill.valid)
+        main, natural = self.drill.attacks(self.theirs, [self.workers[23]])
+        self.assertEqual(main, ("main", [40], None, (-7, 0)))
+        self.assertEqual(natural[:3], ("natural", list(range(41, 48)), 23))
+        self.theirs[0].pos.x = 20
+        self.assertEqual(next(self.drill.attacks(self.theirs, self.workers))[1], [40])
+
+    def test_evacuated_workers_stay_with_original_line(self):
+        self.start()
+        self.drill.observe(self.workers)
+        self.workers[2].pos.x = 28
+        self.workers[2].orders = []
+        self.drill.observe(self.workers[1:])
+        result = self.drill.report(set(range(1, 32)))
+        self.assertTrue(result["two_base_valid"])
+        main = result["two_base"]["main"]
+        self.assertEqual(main["workers_lost"], 1)
+        self.assertEqual(main["mining_uptime_pct"], 93.8)
+        self.assertEqual(result["two_base"]["natural"]["mining_uptime_pct"], 100)
+        self.drill.orders["natural"] = 0
+        self.assertFalse(self.drill.report(set(range(1, 32)))["two_base_valid"])
+
+    def test_wrong_line_and_unpowered_battery(self):
+        self.ours[-1].is_powered = False
+        self.start()
+        self.assertFalse(self.drill.valid)
+        self.ours[-1].is_powered = True
+        self.theirs[0].pos.x = 21
+        self.start()
+        self.assertFalse(self.drill.valid)
+
+    def test_natural_requires_real_separate_patches(self):
+        site = arena.ArenaSite(terrain="natural-expand", cx=25, cy=0)
+        terrain = NS(
+            sites={"natural-expand": site},
+            snap_buildable_footprint=lambda *a, **kw: (25, 0),
+        )
+        obs = NS(
+            raw_data=NS(
+                units=[NS(pos=NS(x=32, y=i), tag=i, unit_type=341) for i in range(8)]
+            )
+        )
+        self.assertIsNotNone(
+            arena.TwoBaseDefense.locate(terrain, obs, (0, 0), [(-7, 0)])
+        )
+        site.terrain = "mineral-line-harass"
+        self.assertIsNone(arena.TwoBaseDefense.locate(terrain, obs, (0, 0), [(-7, 0)]))
+
+    def test_isolation_and_missing_arm(self):
+        self.assertFalse(arena.validate_scenarios([self.spec]))
+        self.assertTrue(arena._needs_isolated_batch(self.spec))
+        self.assertTrue(
+            arena.validate_scenarios([replace(self.spec, p2_natural_units=[])])
+        )
+        self.assertTrue(
+            arena.validate_scenarios([replace(self.spec, allow_macro=True)])
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
