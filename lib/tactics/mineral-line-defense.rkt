@@ -179,6 +179,22 @@
   (define tot (+ mhp msh))
   (if (> tot 0.0) tot default-max))
 
+;; All surviving attackers must still be visible. Require motion away
+;; from both the hall and the mining line on two clear observations.
+(define (raid-withdrawing? fp pending clear-age thx thy mcx mcy)
+  (and (positive? clear-age)
+       (for/and ([tag (in-set pending)])
+         (define motion (hash-ref (frame-perception-enemy-motion fp) tag #f))
+         (define enemy (hash-ref (frame-perception-enemy-by-tag fp) tag #f))
+         (and motion enemy (<= (fp-motion-loops motion) clear-age)
+              (let ([x (hash-ref enemy 'x)] [y (hash-ref enemy 'y)])
+                (define (leaving? ax ay)
+                  (define previous
+                    (dist2d (- x (fp-motion-dx motion)) (- y (fp-motion-dy motion)) ax ay))
+                  (and (> previous 16.0) ; physics: beyond the outer raid perimeter
+                       (> (dist2d x y ax ay) previous)))
+                (and (leaving? thx thy) (leaving? mcx mcy)))))))
+
 (define (melee-raider? sym) (memq sym '(zergling zealot)))
 (define melee-contact-radius 1.5) ; physics: touching radii plus melee reach and movement between observations
 
@@ -2031,7 +2047,11 @@
               (and (not base-mine-quarantined?) (null? raiders-13.0)
                    (if (and (integer? prev-clr) (<= prev-clr frame)) prev-clr frame)))
             (if (and clr-since
-                     (or (and pending (set-empty? pending))
+                     (or (and pending
+                              (or (set-empty? pending)
+                                  (and (null? hostile-raiders-16)
+                                       (raid-withdrawing? step-fp pending (- frame clr-since)
+                                                         thx thy mcx mcy))))
                          (>= (- frame clr-since) (SC2-SECONDS->FRAMES 2.14)))) ; governor-param: wait after losing vision
                 (begin
                   (set! cleared-raid-halls (set-add cleared-raid-halls tid))

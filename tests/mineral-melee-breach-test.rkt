@@ -207,9 +207,60 @@
           #:enemy 'reaper #:count n #:distance 5.0 #:damage (if hit? 8 0)
           #:hit? hit? #:visible? visible? #:army (if unit (list unit) '())))
 
+(define (check-withdrawal mode)
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define (unit id type x y)
+    (hash 'id id 'type type 'x x 'y y 'hp 40 'max-hp 40 'build-progress 1.0))
+  (define (line id x)
+    (for/list ([i (in-range 8)])
+      (hash-set (unit (+ id i) 'mineral-field x (+ 36.5 i)) 'mineral-contents 1500)))
+  (define (miners id x)
+    (for/list ([i (in-range 10)])
+      (unit (+ id i) 'drone x (+ 38.0 (* i 0.4)))))
+  (define obs
+    (hash 'race 'Zerg 'enemy-race 'Terran 'base-x 40.0 'base-y 40.0
+          'natural-x 70.0 'natural-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+          'minerals 0 'gas 0 'supply-used 20 'supply-cap 28
+          'ally-buildings (list (unit 1 'hatchery 40.0 40.0) (unit 2 'hatchery 70.0 40.0))
+          'mineral-patches (append (line 8000 34.0) (line 9000 76.0))
+          'ally-units (append (miners 100 35.0) (miners 200 75.0))))
+  (define gathered (mutable-seteqv))
+  (define (position f) (+ 44.0 (* (- f 4400) 0.18)))
+  (for ([f (in-range 4400 4488 4)])
+    (define y (position f))
+    (define attackers
+      (append (for/list ([i (in-range 4)]
+                         #:unless (and (eq? mode 'lost) (= i 0) (>= y 55.0)))
+                (unit (+ i 300) 'marine (+ 36.0 i)
+                      (if (and (zero? i) (>= f 4472))
+                          (case mode
+                            [(turned) (position (- 4468 (- f 4468)))]
+                            [(still) (position 4468)]
+                            [else y])
+                          y)))
+              (if (and (eq? mode 'new) (> y 56.0))
+                  (for/list ([i (in-range 3)])
+                    (unit (+ 306 i) 'marine (+ 36.0 i) 45.0))
+                  '())))
+    (define step (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units attackers)))
+    (define table (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-state-ht))
+    (when (= f 4468) (check-true (hash-has-key? table 1)))
+    (when (>= f 4472)
+      (check-equal? (hash-has-key? table 1) (not (eq? mode 'clear)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands
+                           (hash-ref step 'fairplay-step-result)))]
+            #:when (and (= 3666 (fairplay-unit-cmd-ability-id cmd))
+                        (<= 8000 (fairplay-unit-cmd-target-unit-tag cmd) 8007)))
+        (for ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 100 tag 109))
+          (set-add! gathered tag)))))
+  (check-equal? (set-count gathered) (if (eq? mode 'clear) 10 0)))
+
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "A visible withdrawal releases the mineral line before the fog timeout"
+     (for ([mode '(clear turned still lost new)])
+       (with-check-info (['motion mode]) (check-withdrawal mode))))
    (test-case "A second base does not make a fast ranged pack catchable"
      (for ([side '(1 -1)])
        (check-false (first-defense-order side 'reaper 3 #:expanded? #t))
