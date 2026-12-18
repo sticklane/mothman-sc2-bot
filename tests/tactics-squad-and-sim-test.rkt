@@ -120,6 +120,47 @@
   (check-true (< mean-ms max-rollout-ms)
               (format "expected < ~a ms per rollout, got ~a ms" max-rollout-ms mean-ms)))
 
+(test-case "Either weapon can hit a Colossus without changing other ground targets"
+  (define (army id type x) (list (mk-unit id type x 50.0)))
+  (define tall (army 1 'colossus 50.0))
+  (define ground (army 1 'immortal 50.0))
+  (for ([type '(viking-fighter corruptor phoenix)])
+    (define fighters (army 2 type 55.0))
+    (check-pred positive? (sim-verdict-commit-net-delta (simulate-squad-engagement fighters tall)))
+    (check-equal? (sim-verdict-commit-net-delta (simulate-squad-engagement fighters ground)) 0.0)
+    (check-pred negative? (sim-verdict-retreat-net-delta (simulate-squad-engagement tall fighters))))
+  ;; The Queen can open immediately against the tall target at eight
+  ;; tiles. A Roach still has to close, and the Queen's claws cannot
+  ;; reach an ordinary ground target at that distance.
+  (define (opening-loss type target)
+    (sim-verdict-first-contact-loss-frac
+     (simulate-squad-engagement (army 2 type 58.0) target)))
+  (check-equal? (opening-loss 'queen tall) 0.0)
+  (check-pred positive? (opening-loss 'queen ground))
+  (check-pred positive? (opening-loss 'roach tall))
+  (check-pred negative? (sim-verdict-retreat-net-delta
+                   (simulate-squad-engagement tall (army 2 'roach 53.0)))))
+
+(test-case "Colossus withdrawal accounts for static fire, upgrades and weapon changes"
+  (define tall (list (mk-unit 1 'colossus 50.0 50.0)))
+  (define (under-spore distance type)
+    (simulate-squad-engagement
+     (list (mk-unit 1 type 50.0 50.0)) '()
+     #:enemy-buildings (list (mk-unit 2 'spore-crawler (+ 50.0 distance) 50.0))))
+  (check-equal? (sim-verdict-recommended-action (under-spore 6 'colossus)) 'retreat)
+  (check-equal? (sim-verdict-surviving-value-frac (under-spore 8 'colossus)) 1.0)
+  (check-equal? (sim-verdict-surviving-value-frac (under-spore 6 'immortal)) 1.0)
+  (define (withdrawal type distance [upgrades '()])
+    (sim-verdict-retreat-net-delta
+     (simulate-squad-engagement tall (list (mk-unit 2 type (+ 50.0 distance) 50.0))
+                                #:enemy-upgrades upgrades)))
+  (check-equal? (withdrawal 'phoenix 6) 0.0)
+  (check-pred negative? (withdrawal 'phoenix 6 '(anion-pulse-crystals)))
+  ;; The Thor can still shoot from ten tiles, but cannot apply its
+  ;; heavy ground volley until the Colossus enters ground range.
+  (check-true (< (withdrawal 'thor 6) (withdrawal 'thor 10) 0.0))
+  (check-equal? (withdrawal 'thor 12) 0.0))
+
 ;; A large unseen army can veto a push without a visible enemy screen.
 (test-case "An unseen army vetoes a push without granting screen parity"
   (define scouts (list (mk-unit 701 'stalker 46.0 48.0)))
@@ -4086,6 +4127,49 @@
   (check-true (pair? (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move))
                              (tactics-step-result-command-batches res-st2)))
               "New overlapping PsiStorm center at T+7f (>=6f, <18f) must immediately re-split"))
+
+(test-case "Fighters can intercept Colossi while ground defenders cover the escorts"
+  (define (exercise type race grounded ground-count plane-count)
+    (define eng (make-tactics-engine-state))
+    (define reg (tactics-engine-state-registry eng))
+    (define hall (case race [(Protoss) 'nexus] [(Terran) 'command-center] [else 'hatchery]))
+    (define bases (list (mk-bldg 700 hall 32.5 32.5) (mk-bldg 701 hall 48 34)))
+    (define fighters
+      (for/list ([i (in-range plane-count)])
+        (hash-set (mk-unit (+ 100 i) type 102 (+ 34 (* 0.4 i)) #:z 10) 'flying? #t)))
+    (define army
+      (append fighters (for/list ([i (in-range ground-count)])
+                         (mk-unit (+ 200 i) grounded (+ 110 (* 0.4 i)) 106))))
+    (for ([u (in-list army)])
+      (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army)
+      (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 0))
+    (define intent
+      (make-default-macro-tactical-intent #:defend-bases-xy '((32.5 . 32.5) (48.0 . 34.0))
+                                         #:harass-enabled? #f))
+    (define ledger (make-order-ledger))
+    (define (step frame enemies)
+      (define fp (build-frame-perception frame army bases enemies '()
+                                         #:supply-used 100.0 #:supply-cap 140.0 #:race race))
+      (step-tactics-engine! eng fp #f intent
+                            (make-default-fairplay-tactical-budget
+                             #:frame frame #:cam-x 38.0 #:cam-y 34.0 #:focused-squad-id 'home-defense)
+                            ledger)
+      (squad-registry-tags-for reg 'home-defense))
+    (define escorts (list (mk-unit 601 'stalker 38 35) (mk-unit 602 'stalker 38 36)))
+    (define push (cons (mk-unit 600 'colossus 38 34) escorts))
+    (define (air-count tags) (count (lambda (tag) (< tag 200)) tags))
+    (check-equal? (air-count (step 5000 escorts)) 0)
+    (define selected (step 5008 push))
+    (check-pred positive? (air-count selected))
+    (when (positive? ground-count)
+      (check-true (< (air-count selected) plane-count))
+      (check-true (> (length selected) (air-count selected))))
+    (check-equal? (sort (step 5016 push) <) (sort selected <))
+    (check-equal? (air-count (step 5024 escorts)) 0)
+    (check-equal? (air-count (step 5400 '())) 0))
+  (exercise 'corruptor 'Zerg 'roach 40 8)
+  (exercise 'phoenix 'Protoss 'zealot 0 2)
+  (exercise 'viking-fighter 'Terran 'marauder 0 2))
 
 (test-case "Wave 39 (1): Proportional <=35% home-defense peel keeps >=65% main-army forward & includes AA vs flying drop"
   (define reg-p1 (make-squad-registry))

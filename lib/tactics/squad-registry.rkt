@@ -3532,7 +3532,7 @@
    threat-val
    air-threat-val
    flying-only?
-   ground-only?
+   dual-target-val
    in-mineral-line?
    exposed-workers
    worker-prio)
@@ -3615,8 +3615,8 @@
                  (set! outer-buckets (cons (vector ex ey 1 (list he)) outer-buckets)))]))
         (define (build-cluster bxy es)
           (define n (exact->inexact (max 1 (length es))))
-          (define-values (sx sy tv av all-fly? min-db has-drop? splash?)
-            (for/fold ([x0 0.0] [y0 0.0] [t0 0.0] [a0 0.0] [af? #t] [md 9999.0] [hd? #f] [aoe? #f])
+          (define-values (sx sy tv av dual-val all-fly? min-db has-drop? splash?)
+            (for/fold ([x0 0.0] [y0 0.0] [t0 0.0] [a0 0.0] [dual 0.0] [af? #t] [md 9999.0] [hd? #f] [aoe? #f])
                       ([he (in-list es)])
               (define ex (rec-x he (car home-xy)))
               (define ey (rec-y he (cdr home-xy)))
@@ -3635,6 +3635,7 @@
                      (fl> (to-fl (hash-ref uh 'cargo-space-taken 0) 0.0) 0.0)))
               (values (fl+ x0 ex) (fl+ y0 ey) (fl+ t0 ev)
                       (if fly? (fl+ a0 ev) a0)
+                      (if (eq? esym 'colossus) (fl+ dual ev) dual)
                       (and af? fly?)
                       (flmin md db)
                       (or hd? ld?)
@@ -3661,7 +3662,7 @@
                  (fl+ (fl* 100.0 (exact->inexact exposed)) ; governor-param: prioritize actively raided worker lines
                       (fl+ (if has-drop? 500.0 0.0) ; governor-param: loaded drop transport intercept bonus
                            (fl- tv (fl* 10.0 min-db)))))) ; physics: higher threat & closer to base first
-          (home-breach-cluster bxy cx cy es tv av all-fly? (and (fl> tv 0.0) (fl<= av 0.0)) in-ml? exposed prio))
+          (home-breach-cluster bxy cx cy es tv av all-fly? dual-val in-ml? exposed prio))
         (define clusters
           (append
            (for/list ([(bidx es) (in-hash base-buckets)])
@@ -3678,18 +3679,16 @@
 
 (define (peel-proportional-home-defenders!
          reg frame hx hy invading-val invading-fly-val
-         flying-only? hd-now reinf-now main-now
+         hd-now reinf-now main-now
+         #:eligible? domain-ok? #:credit! credit!
+         #:defense-value cur-hd-val #:anti-air-value cur-aa-val
          #:peeled-main-ht [peeled-main-ht #f]
          #:max-total-def-sup [max-total-def-sup +inf.0])
   (define (uval ee)
     (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))) ; physics: 25.0 min combat unit value
   (define (usup ee)
     (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum unit supply quantum
-  (define cur-hd-val (for/fold ([s 0.0]) ([ee (in-list hd-now)]) (fl+ s (uval ee))))
   (define cur-hd-sup (for/fold ([s 0.0]) ([ee (in-list hd-now)]) (fl+ s (usup ee))))
-  (define cur-aa-val
-    (for/fold ([s 0.0]) ([ee (in-list hd-now)])
-      (if (ally-entry-has-aa-dps? ee) (fl+ s (uval ee)) s)))
   (define already-peeled-mval
     (if (hash? peeled-main-ht)
         (for/fold ([s 0.0]) ([ee (in-list hd-now)])
@@ -3714,11 +3713,6 @@
     (if (fl> invading-fly-val 0.0) (fl* COUNTER-DROP-DEFENSE-POWER-MULT invading-fly-val) 0.0))
   (define min-fp8-cnt (if (>= tot-cnt 8) 4 1)) ; pro-data: >=4 FP8 defender cohort when live-combat>=8
   (define min-main-keep (if (>= (length main-now) 8) 4 1)) ; pro-data: keep >=4 forward cohort in main-army
-  (define ground-only-breach?
-    (and (fl> invading-val 0.0) (fl<= invading-fly-val 0.0)))
-  (define (domain-ok? ee)
-    (and (or (not flying-only?) (ally-entry-has-aa-dps? ee))
-         (or (not ground-only-breach?) (ally-entry-has-gnd-dps? ee))))
   ;; Priority (b): nearest 'reinforce-staging / fresh warp-in / rally units (prefer mobile over slow siege)
   (define reinf-sorted
     (sort (filter domain-ok? reinf-now)
@@ -3749,7 +3743,7 @@
       (if (and (fl< aav req-aa-val) (fl<= (fl+ hsup sp) max-total-def-sup))
           (begin (hash-set! picked t #t)
                  (assign-tag! reg t 'home-defense frame)
-                 (values (fl+ av v) (fl+ aav v) (fl+ hsup sp) (+ cnt 1) pmv pms mrem))
+                 (values (fl+ av (credit! ee v)) (fl+ aav v) (fl+ hsup sp) (+ cnt 1) pmv pms mrem))
           (values av aav hsup cnt pmv pms mrem))))
   (define-values (av2 _aav2 hsup2 cnt2 pmv2 pms2 mrem2)
     (for/fold ([av av1] [aav aav1] [hsup hsup1] [cnt cnt1] [pmv pmv1] [pms pms1] [mrem mrem1])
@@ -3763,7 +3757,7 @@
           (begin (hash-set! picked t #t)
                  (assign-tag! reg t 'home-defense frame)
                  (when (hash? peeled-main-ht) (hash-set! peeled-main-ht t #t))
-                 (values (fl+ av v) (fl+ aav v) (fl+ hsup sp) (+ cnt 1) (fl+ pmv v) (fl+ pms sp) (- mrem 1)))
+                 (values (fl+ av (credit! ee v)) (fl+ aav v) (fl+ hsup sp) (+ cnt 1) (fl+ pmv v) (fl+ pms sp) (- mrem 1)))
           (values av aav hsup cnt pmv pms mrem))))
   ;; Pass 2: Total 1.30x threat budget & >=4 FP8 batch floor (staging first, then fast mobile main-army edge)
   (define-values (av3 hsup3 cnt3 pmv3 pms3 mrem3)
@@ -3773,10 +3767,11 @@
       (define sp (usup ee))
       (define t (fp-entry-tag ee))
       (if (and (or (fl< av req-hd-val) (< cnt min-fp8-cnt))
+               (domain-ok? ee)
                (or (< cnt min-fp8-cnt) (fl<= (fl+ hsup sp) max-total-def-sup)))
           (begin (hash-set! picked t #t)
                  (assign-tag! reg t 'home-defense frame)
-                 (values (fl+ av v) (fl+ hsup sp) (+ cnt 1) pmv pms mrem))
+                 (values (fl+ av (credit! ee v)) (fl+ hsup sp) (+ cnt 1) pmv pms mrem))
           (values av hsup cnt pmv pms mrem))))
   (define-values (av4 _hsup4 cnt4 _pmv4 _pms4 _mrem4)
     (for/fold ([av av3] [hsup hsup3] [cnt cnt3] [pmv pmv3] [pms pms3] [mrem mrem3])
@@ -3785,12 +3780,13 @@
       (define sp (usup ee))
       (define t (fp-entry-tag ee))
       (if (and (or (fl< av req-hd-val) (< cnt min-fp8-cnt))
+               (domain-ok? ee)
                (or (< cnt min-fp8-cnt) (fl<= (fl+ hsup sp) max-total-def-sup))
                (can-peel-main? v sp pmv pms mrem))
           (begin (hash-set! picked t #t)
                  (assign-tag! reg t 'home-defense frame)
                  (when (hash? peeled-main-ht) (hash-set! peeled-main-ht t #t))
-                 (values (fl+ av v) (fl+ hsup sp) (+ cnt 1) (fl+ pmv v) (fl+ pms sp) (- mrem 1)))
+                 (values (fl+ av (credit! ee v)) (fl+ hsup sp) (+ cnt 1) (fl+ pmv v) (fl+ pms sp) (- mrem 1)))
           (values av hsup cnt pmv pms mrem))))
   (void tot-val av4 cnt4))
 
@@ -6091,18 +6087,55 @@
       (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
     (define (entry-def-val ee)
       (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))) ; physics: 25.0 min combat unit value
-    (define hd-pre0 (filter non-worker-def-entry? (entries-for 'home-defense)))
+    ;; Ground and air weapons can both defend against a Colossus.
+    ;; Only actual flyers require AA. Limit the credit for air-only
+    ;; defenders so they cannot cover the Colossus's ground escorts.
+    (define dual-val
+      (if primary-breach-cluster
+          (home-breach-cluster-dual-target-val primary-breach-cluster)
+          0.0))
+    (define air-only-room
+      (fl* COUNTER-DROP-DEFENSE-POWER-MULT (fl+ dual-val combined-breach-fly-val)))
+    (define (defense-credit! ee value)
+      (cond
+        [(or (fl<= dual-val 0.0) (ally-entry-has-gnd-dps? ee)) value]
+        [(ally-entry-has-aa-dps? ee)
+         (define used (flmin air-only-room value))
+         (set! air-only-room (fl- air-only-room used))
+         used]
+        [else 0.0]))
+    (define (can-defend? ee)
+      (cond
+        [home-breach-flying-only? (ally-entry-has-aa-dps? ee)]
+        [(fl> dual-val 0.0)
+         (or (ally-entry-has-gnd-dps? ee)
+             (and (fl> air-only-room 0.0) (ally-entry-has-aa-dps? ee)))]
+        [else (or (fl<= combined-breach-val 0.0)
+                  (fl> combined-breach-fly-val 0.0)
+                  (ally-entry-has-gnd-dps? ee))]))
+    ;; Return fighters whose last legal target left the breach before
+    ;; measuring the defenders already present. Keep support assignments.
+    (define-values (released hd-pre0)
+      (partition (lambda (ee)
+                   (and (not (can-defend? ee))
+                        (ally-entry-has-aa-dps? ee)
+                        (not (ally-entry-has-gnd-dps? ee))))
+                 (filter non-worker-def-entry? (entries-for 'home-defense))))
+    (for ([ee (in-list released)])
+      (define tag (fp-entry-tag ee))
+      (hash-remove! peeled-main-ht tag)
+      (assign-tag! reg tag (if (unit-staging-hold? ee) 'reinforce-staging 'main-army) frame))
     (define reinf-pre0
       (filter (lambda (ee) (and (non-worker-def-entry? ee) (not (unit-staging-hold? ee))))
               (entries-for 'reinforce-staging)))
     (define main-pre0 (filter non-worker-def-entry? (entries-for 'main-army)))
     (define-values (mcx-pre0 mcy-pre0 _msup-pre0 _msp-pre0)
       (entries-centroid-and-supply main-pre0 (car home-xy) (cdr home-xy)))
-    (define cur-hd-val-pre0
-      (for/fold ([hv 0.0]) ([ee (in-list hd-pre0)]) (fl+ hv (entry-def-val ee))))
-    (define cur-hd-aa-val-pre0
-      (for/fold ([av 0.0]) ([ee (in-list hd-pre0)])
-        (if (ally-entry-has-aa-dps? ee) (fl+ av (entry-def-val ee)) av)))
+    (define-values (cur-hd-val-pre0 cur-hd-aa-val-pre0)
+      (for/fold ([hv 0.0] [av 0.0]) ([ee (in-list hd-pre0)])
+        (define v (entry-def-val ee))
+        (values (fl+ hv (defense-credit! ee v))
+                (if (ally-entry-has-aa-dps? ee) (fl+ av v) av))))
     (define already-peeled-mval-pre0
       (for/fold ([pmv 0.0]) ([ee (in-list hd-pre0)])
         (if (hash-has-key? peeled-main-ht (fp-entry-tag ee)) (fl+ pmv (entry-def-val ee)) pmv)))
@@ -6144,8 +6177,6 @@
                (fl> main-dist-to-breach 22.0) ; physics: >22.0t main-army distance from breached base
                (fl> (min-dist-to-own-bases mcx-pre0 mcy-pre0) 22.0)))) ; physics: >22.0t forward outside all owned bases (never idle at Natural)
     (set! proportional-home-peel-active? proportional-home-peel?)
-    (define home-breach-ground-only?
-      (and (fl> combined-breach-val 0.0) (fl<= combined-breach-fly-val 0.0)))
     (define hd-early-wipe-latched-pre?
       (and (not core-breach-blocks-retreat-latch?)
            (<= frame (hash-ref v-sweep-ht '(early-wipe-disengage-until . home-defense) -9999))))
@@ -6164,8 +6195,7 @@
                    hd-early-wipe-latched-pre? hd-def-outnumbered-latched-pre?
                    hd-cohort-retreat-latched-pre?)
          (for ([ee (in-list reinf-pre0)]
-               #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
-                           (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))
+               #:when (and (can-defend? ee)
                            (or (fl<= (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) OWN-TERRITORY-RADIUS-TILES)
                                (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx-pre0 mcy-pre0) 22.0)))) ; physics: 22.0t forward link radius
            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]
@@ -6202,7 +6232,9 @@
                +inf.0))
          (peel-proportional-home-defenders!
           reg frame hd-enemy-x hd-enemy-y combined-breach-val combined-breach-fly-val
-          home-breach-flying-only? hd-pre0 reinf-pre0 main-pre0
+          hd-pre0 reinf-pre0 main-pre0
+          #:eligible? can-defend? #:credit! defense-credit!
+          #:defense-value cur-hd-val-pre0 #:anti-air-value cur-hd-aa-val-pre0
           #:peeled-main-ht peeled-main-ht
           #:max-total-def-sup max-poke-def-sup)
          (when (pair? (filter non-worker-def-entry? (entries-for 'home-defense)))
@@ -6215,8 +6247,7 @@
                    hd-early-wipe-latched-pre? hd-def-outnumbered-latched-pre?
                    hd-cohort-retreat-latched-pre?)
          (for ([ee (in-list reinf-pre0)]
-               #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
-                           (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))))
+               #:when (can-defend? ee))
            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
        ;; A lone guard can survive an air raid without stopping the
        ;; attacker from killing workers. Pair it with the fastest mobile
@@ -6255,8 +6286,7 @@
                       (fl< (sim-verdict-trade-ratio hd-verdict) 1.0) ; governor-param: 1.0x parity floor
                       (fl< (sim-verdict-surviving-value-frac hd-verdict) 0.35))) ; governor-param: home defense emergency threshold
          (for ([ee (in-list (entries-for 'main-army))]
-               #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
-                           (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))))
+               #:when (can-defend? ee))
            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]))
 
   (define prev-door-tag (hash-ref v-sweep-ht 'choke-door-tag #f))

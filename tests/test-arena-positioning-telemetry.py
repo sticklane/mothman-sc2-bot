@@ -88,6 +88,27 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(a.combat_stop([], [], True, 280), ("mutual_eliminated", 0))
         self.assertEqual(a.combat_stop([marine], [observer], True, 100, True), (None, 0))
 
+    def test_colossus_is_ground_and_accepts_air_weapons(self):
+        a = self.arena
+        tall = _mk_proto_unit(4, 0, 0)
+        stalker = _mk_proto_unit(74, 0, 0)
+        roach = _mk_proto_unit(110, 4, 0)
+        corruptor = _mk_proto_unit(112, 4, 0)
+        self.assertNotIn(tall.unit_type, a.AIR_UNIT_IDS)
+        for attacker in (roach, corruptor, _mk_proto_unit(35, 4, 0), _mk_proto_unit(78, 4, 0)):
+            with self.subTest(shooter=attacker.unit_type):
+                self.assertTrue(a.side_can_damage_other([attacker], [tall], is_dummy=True))
+                self.assertTrue(a.can_finish_survivors([attacker], [tall]))
+        viper = _mk_proto_unit(499, 4, 0)
+        viper.energy = 150
+        self.assertFalse(a.side_can_damage_other([viper], [tall]))
+        self.assertFalse(a.side_can_damage_other([corruptor], [stalker]))
+        self.assertFalse(a.can_finish_survivors([corruptor], [tall, stalker]))
+        self.assertEqual(a.combat_stop([corruptor], [tall, stalker], True, 48), (None, 0))
+        self.assertEqual(a.combat_stop([corruptor], [tall], True, 48), ("ko_incapable_survivors", 1))
+        self.assertEqual(a.combat_stop([tall], [corruptor], True, 48), ("ko_incapable_survivors", 2))
+        self.assertEqual(a.combat_stop([roach], [tall], True, 48), (None, 0))
+
     def test_ground_attack_must_be_observed_before_crediting_a_transformation_or_spray(self):
         a = self.arena
         cor = _mk_proto_unit(112, 2, 0)
@@ -378,35 +399,64 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertFalse(accepts(*analyzer.snap_buildable_footprint(145, 34, accepts=accepts, max_rad=1)))
         self.assertEqual(arena.observed_turret_cover(specs[0], [], [], []), {})
 
+    def _focus_spawn(self, entries, offset):
+        units = []
+        for name, count, x, y in entries:
+            for _ in range(count):
+                u = _mk_proto_unit(self.arena.UNIT_IDS[name], x, y)
+                u.tag = offset + len(units)
+                u.radius = 0.5
+                u.health = 100
+                u.shield = 0
+                units.append(u)
+        return units
+
+    def test_queen_focus_counts_stalkers_and_colossus_at_different_ranges(self):
+        a = self.arena
+        specs = {s.id: s for s in a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)}
+        far = specs["sc2-focus-zvp-colossus-distant"]
+        close = specs["sc2-focus-zvp-colossus-close"]
+        self.assertEqual(a.validate_scenarios([far, close]), [])
+        self.assertEqual(far.p1_units, close.p1_units)
+        self.assertEqual(far.p2_units[:-1], close.p2_units[:-1])
+        ours = self._focus_spawn(far.p1_units, 10)
+        for spec, count in ((far, 0), (close, 2)):
+            enemies = self._focus_spawn(spec.p2_units, 20)
+            visible = {u.tag for u in enemies}
+            evidence = a.FocusEvidence(spec, ours, enemies, visible)
+            self.assertTrue(evidence.valid)
+            self.assertEqual(evidence.setup["guard_reach"], 2)
+            self.assertEqual(evidence.setup["target_reach"], count)
+            self.assertFalse(a.FocusEvidence(spec, ours, enemies, visible - {enemies[-1].tag}).valid)
+            for guard in enemies[:-1]:
+                guard.pos.x = enemies[-1].pos.x
+            self.assertFalse(a.FocusEvidence(spec, ours, enemies, visible).valid)
+
+    def test_queen_positioning_uses_arena_patch_air_range(self):
+        a = self.arena
+        queen = _mk_proto_unit(126, 0, 0)
+        for uid, expected in ((74, 0), (4, 1), (112, 1)):
+            enemy = _mk_proto_unit(uid, 9.5, 0)
+            metrics = a.compute_positioning_frame_metrics([queen], [enemy])
+            self.assertEqual(metrics["dps_eligible"], expected)
+
     def test_focus_uses_observed_geometry_and_tracks_tags_across_burrow(self):
         a = self.arena
         specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
-        far, close = [s for s in specs if s.focus_check]
+        far, close = [s for s in specs if s.focus_check and s.focus_check["target"] == "widow-mine"]
         self.assertTrue(far.use_main_base and close.use_main_base)
         self.assertEqual(far.p1_units, close.p1_units)
         self.assertEqual(far.p2_units[:-1], close.p2_units[:-1])
         self.assertEqual(a.validate_scenarios([far, close]), [])
         self.assertTrue(all(a._needs_isolated_batch(s) for s in (far, close)))
 
-        def spawn(entries, offset):
-            units = []
-            for name, count, x, y in entries:
-                for _ in range(count):
-                    u = _mk_proto_unit(a.UNIT_IDS[name], x, y)
-                    u.tag = offset + len(units)
-                    u.radius = 0.5
-                    u.health = 100
-                    u.shield = 0
-                    units.append(u)
-            return units
-
-        ours = spawn(far.p1_units, 10)
-        theirs = spawn(far.p2_units, 20)
+        ours = self._focus_spawn(far.p1_units, 10)
+        theirs = self._focus_spawn(far.p2_units, 20)
         visible = {u.tag for u in theirs}
         def start(spec, enemies=theirs, tags=visible):
             return a.FocusEvidence(spec, ours, enemies, tags)
 
-        self.assertTrue(start(close, spawn(close.p2_units, 20)).valid)
+        self.assertTrue(start(close, self._focus_spawn(close.p2_units, 20)).valid)
         self.assertFalse(start(close).valid)
         self.assertFalse(start(far, theirs[:-1]).valid)
         self.assertFalse(start(far, tags=visible - {theirs[-1].tag}).valid)
@@ -507,7 +557,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 313)
+        self.assertEqual(len(specs), 315)
         near = next(s for s in specs if s.id == "sc2-def-rd32-tvt-banshee-mineral-cover")
         far = next(s for s in specs if s.id == "sc2-def-rd33-tvt-banshee-distant-cover")
         self.assertEqual(near.p2_units, far.p2_units)

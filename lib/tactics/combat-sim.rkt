@@ -944,27 +944,25 @@
                                   (unit-collision-radius target-sym))))
   (and (fl> weapon 0.0) (fl<= d2 (fl* reach reach))))
 
-(define (bucket-single-unit-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
+(define (forecast-weapon-range attacker target upgs)
+  ;; A Colossus walks on the ground but either weapon can reach it.
+  (cond
+    [(sim-unit-profile-flying? target) (effective-weapon-range attacker #t upgs)]
+    [(eq? (sim-unit-profile-sym attacker) 'disruptor) 11.0] ; physics: Purification Nova travel
+    [(eq? (sim-unit-profile-sym target) 'colossus)
+     (flmax (effective-weapon-range attacker #f upgs)
+            (effective-weapon-range attacker #t upgs))]
+    [else (effective-weapon-range attacker #f upgs)]))
+
+(define (weapon-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs use-air-wpn?)
   (define atk-sym (sim-unit-profile-sym atk-prof))
-  (define tgt-sym (sim-unit-profile-sym tgt-prof))
-  (define tgt-air? (sim-unit-profile-flying? tgt-prof))
   (cond
     [(eq? atk-sym 'disruptor)
-     (if tgt-air?
+     (if use-air-wpn?
          (values 0.0 0.0 21.4) ; physics: Purification Nova hits ground targets only (21.4s cd)
          (let ([nova-dmg (if (fl> (sim-unit-profile-max-shield tgt-prof) 0.0) 200.0 145.0)]) ; physics: 145 + 55 vs shields
-           (values (fl/ nova-dmg 21.4) 11.0 21.4)))] ; physics: 11.0t Nova reach, 21.4s cooldown
+           (values (fl/ nova-dmg 21.4) (forecast-weapon-range atk-prof tgt-prof atk-upgs) 21.4)))]
     [else
-     (define colossus? (eq? tgt-sym 'colossus))
-     (define use-air-wpn?
-       (or tgt-air?
-           (and colossus?
-                (fx> (sim-unit-profile-air-hits atk-prof) 0)
-                (or (fx= (sim-unit-profile-gnd-hits atk-prof) 0)
-                    (fl> (fl* (exact->inexact (sim-unit-profile-air-hits atk-prof))
-                              (fl+ (sim-unit-profile-air-base atk-prof) (sim-unit-profile-air-bonus atk-prof)))
-                         (fl* (exact->inexact (sim-unit-profile-gnd-hits atk-prof))
-                              (fl+ (sim-unit-profile-gnd-base atk-prof) (sim-unit-profile-gnd-bonus atk-prof))))))))
      (define hits (if use-air-wpn? (sim-unit-profile-air-hits atk-prof) (sim-unit-profile-gnd-hits atk-prof)))
      (cond
        [(fx<= hits 0) (values 0.0 0.0 1.0)]
@@ -994,13 +992,29 @@
         (define per-hit (flmax SIM-MIN-HIT-DAMAGE (fl- raw-shot eff-armor)))
         (define eff-prd (flmax 0.10 period))
         (define dps (fl/ (fl* (exact->inexact hits) per-hit) eff-prd))
-        (define rng (effective-weapon-range atk-prof (and use-air-wpn? (not colossus?)) atk-upgs))
+        (define rng (effective-weapon-range atk-prof use-air-wpn? atk-upgs))
         (values dps rng eff-prd)])]))
 
-(define (bucket-single-unit-dps atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
-  (define-values (dps rng _prd)
-    (bucket-single-unit-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs))
-  (values dps rng))
+(define (pair-weapons atk tgt weapons armor shield? upgs)
+  ;; Use the longest legal shot for approach. When both weapons can
+  ;; fire, count one attack, keeping its own damage and period together.
+  (define air? (sim-unit-profile-flying? tgt))
+  (cond
+    [(and (eq? (sim-unit-profile-sym tgt) 'colossus)
+          (fx> (sim-unit-profile-air-hits atk) 0))
+     (define-values (ad ar ap) (weapon-dps-and-period atk tgt weapons armor shield? upgs #t))
+     (define-values (gd gr gp) (weapon-dps-and-period atk tgt weapons armor shield? upgs #f))
+     (if (or (fl> ar gr) (and (fl= ar gr) (fl>= ad gd)))
+         (values ad ar ap (and (fl> gd ad) (flvector gd gr gp)))
+         (values gd gr gp (and (fl> ad gd) (flvector ad ar ap))))]
+    [else
+     (define-values (d r p) (weapon-dps-and-period atk tgt weapons armor shield? upgs air?))
+     (values d r p #f)]))
+
+(define (closer-weapon choices idx distance)
+  (and choices
+       (let ([shot (vector-ref choices idx)])
+         (and shot (fl<= distance (flvector-ref shot 1)) shot))))
 
 (define (splash-multiplier atk-prof tgt-density)
   (define asym (sim-unit-profile-sym atk-prof))
@@ -1231,6 +1245,8 @@
     (unless (sim-bucket-flying? b)
       (set! a-gnd-cnt0 (fl+ a-gnd-cnt0 fcnt))))
 
+  ;; Target priority stays fixed across both rollouts and all attackers.
+  (define e-armed (make-flvector ne 0.0))
   (define n-e-queens 0)
   (for ([j (in-range ne)])
     (define b (vector-ref e-vec j))
@@ -1244,6 +1260,10 @@
     (define rec-pair (and e-rec-upgs (hash-ref e-rec-upgs psym #f)))
     (define uw (if rec-pair (flmax uw0 (car rec-pair)) uw0))
     (define ua (if rec-pair (flmax ua0 (cdr rec-pair)) ua0))
+    (when (or (fx> (sim-unit-profile-gnd-hits p) 0)
+              (fx> (sim-unit-profile-air-hits p) 0)
+              (eq? psym 'disruptor))
+      (flvector-set! e-armed j 2000.0)) ; physics: A-move prioritizes armed targets
     (flvector-set! e-ehp0 j (flmax 1.0 ehp))
     (flvector-set! e-val  j v)
     (flvector-set! e-spd  j (effective-bucket-speed p e-upgs #f))
@@ -1309,6 +1329,9 @@
   (define ea-dps (make-flvector n-pairs 0.0))
   (define ea-rng (make-flvector n-pairs 0.0))
   (define ea-prd (make-flvector n-pairs 1.0))
+  ;; Only allocate alternate shots for a stronger short-range weapon.
+  (define ae-close #f)
+  (define ea-close #f)
 
   (for ([i (in-range na)])
     (define bi (vector-ref a-vec i))
@@ -1337,19 +1360,25 @@
              (eq? (sim-unit-profile-sym pj) 'reaper)
              (fl>= (flabs (fl- (sim-bucket-cz bj) (sim-bucket-cz bi))) 1.4))) ; physics: >= 1.4z SC2 cliff step
       (unless (or uphill-blocked? (sim-bucket-undetected? bj))
-        (define-values (ud urng uprd)
-          (bucket-single-unit-dps-and-period pi pj (flvector-ref a-wvec i) (flvector-ref e-avec j) e-gs? a-upgs))
+        (define-values (ud urng uprd close)
+          (pair-weapons pi pj (flvector-ref a-wvec i) (flvector-ref e-avec j) e-gs? a-upgs))
         (define eff-ud
           (if cliff-reaper-deny-melee?
               (fl* 0.08 ud) ; physics: cliff-jumping Reaper denies melee contact across >= 1.4z cliff
               ud))
+        (when close
+          (unless ae-close (set! ae-close (make-vector n-pairs #f)))
+          (vector-set! ae-close idx close))
         (flvector-set! ae-dps idx eff-ud)
         (flvector-set! ae-rng idx urng)
         (flvector-set! ae-prd idx uprd))
 
       (unless bi-undet?
-        (define-values (ed erng eprd)
-          (bucket-single-unit-dps-and-period pj pi (flvector-ref e-wvec j) (flvector-ref a-avec i) a-gs? e-upgs))
+        (define-values (ed erng eprd close)
+          (pair-weapons pj pi (flvector-ref e-wvec j) (flvector-ref a-avec i) a-gs? e-upgs))
+        (when close
+          (unless ea-close (set! ea-close (make-vector n-pairs #f)))
+          (vector-set! ea-close idx close))
         (flvector-set! ea-dps idx ed)
         (flvector-set! ea-rng idx erng)
         (flvector-set! ea-prd idx eprd))))
@@ -1565,7 +1594,7 @@
           e-heal-hps e-aoe-imp ally-escape-speed
           pair-dist-commit ae-prd ea-prd
           frontal-siege-charge? max-ent-rng tempest-poke-bleed?
-          a-bomb-hits e-bomb-hits))
+          a-bomb-hits e-bomb-hits ae-close ea-close e-armed))
 
 (define (ground-melee-bucket? b)
   (define p (sim-bucket-prof b))
@@ -1634,6 +1663,9 @@
   (define tempest-poke-bleed? (vector-ref pre 31))
   (define a-bomb-hits (vector-ref pre 32))
   (define e-bomb-hits (vector-ref pre 33))
+  (define ae-close (vector-ref pre 34))
+  (define ea-close (vector-ref pre 35))
+  (define e-armed (vector-ref pre 36))
 
   (define a-ehp (flvector-copy a-ehp0))
   (define e-ehp (flvector-copy e-ehp0))
@@ -1707,25 +1739,20 @@
           (for ([j (in-range ne)])
             (when (fl> (flvector-ref e-ehp j) 0.0)
               (define idx (+ row j))
-              (define u-dps (flvector-ref ae-dps idx))
-              (when (fl> u-dps 0.0)
-                (define u-rng (flvector-ref ae-rng idx))
+              (define base-dps (flvector-ref ae-dps idx))
+              (when (fl> base-dps 0.0)
                 (define d (flvector-ref pair-dist idx))
-                (define pj (sim-bucket-prof (vector-ref e-vec j)))
-                (define armed-bonus
-                  (if (or (fx> (sim-unit-profile-gnd-hits pj) 0)
-                          (fx> (sim-unit-profile-air-hits pj) 0)
-                          (eq? (sim-unit-profile-sym pj) 'disruptor))
-                      2000.0 ; physics: SC2 A-move strictly targets armed units/static-def before 0-DPS buildings
-                      0.0))
-                (define sc (fl+ armed-bonus
+                (define close (closer-weapon ae-close idx d))
+                (define u-dps (if close (flvector-ref close 0) base-dps))
+                (define u-rng (if close (flvector-ref close 1) (flvector-ref ae-rng idx)))
+                (define sc (fl+ (flvector-ref e-armed j)
                                 (fl+ (if (fl<= d u-rng) 1000.0 (fl* -20.0 (fl- d u-rng))) u-dps)))
                 (when (fl> sc best-score)
                   (set! best-j j)
                   (set! best-score sc)
                   (set! best-dps u-dps)
                   (set! best-rng u-rng)
-                  (set! best-prd (flvector-ref ae-prd idx))))))
+                  (set! best-prd (if close (flvector-ref close 2) (flvector-ref ae-prd idx)))))))
           (when (>= best-j 0)
             (define d (flvector-ref pair-dist (+ row best-j)))
             (cond
@@ -1821,17 +1848,19 @@
           (for ([i (in-range na)])
             (when (fl> (flvector-ref a-ehp i) 0.0)
               (define idx (+ (* i ne) j))
-              (define u-dps (flvector-ref ea-dps idx))
-              (when (fl> u-dps 0.0)
-                (define u-rng (flvector-ref ea-rng idx))
+              (define base-dps (flvector-ref ea-dps idx))
+              (when (fl> base-dps 0.0)
                 (define d (flvector-ref pair-dist idx))
+                (define close (closer-weapon ea-close idx d))
+                (define u-dps (if close (flvector-ref close 0) base-dps))
+                (define u-rng (if close (flvector-ref close 1) (flvector-ref ea-rng idx)))
                 (define sc (fl+ (if (fl<= d u-rng) 1000.0 (fl* -20.0 (fl- d u-rng))) u-dps))
                 (when (fl> sc best-score)
                   (set! best-i i)
                   (set! best-score sc)
                   (set! best-dps u-dps)
                   (set! best-rng u-rng)
-                  (set! best-prd (flvector-ref ea-prd idx))))))
+                  (set! best-prd (if close (flvector-ref close 2) (flvector-ref ea-prd idx)))))))
           (when (>= best-i 0)
             (define idx (+ (* best-i ne) j))
             (define d (flvector-ref pair-dist idx))
@@ -2584,25 +2613,24 @@
                           (eq? (sim-unit-profile-sym ep) 'widow-mine-burrowed))))
                (not (force ally-has-det?))))
 
-        ;; Danger-ring check on live visible enemies (<= erng + 2.0t vs >=9.0t artillery, <= erng + 0.5t otherwise)
-        (define in-danger-ring?
-          (for/or ([eb (in-list real-e-buckets)])
+        ;; Compute both clearance tests in one pass over visible pairs.
+        (define-values (in-danger-ring? min-enemy-weapon-margin)
+          (for*/fold ([danger? #f] [margin 999.0])
+                     ([eb (in-list real-e-buckets)] [ab (in-list a-buckets)])
             (define ep (sim-bucket-prof eb))
-            (define esym (sim-unit-profile-sym ep))
-            (for/or ([ab (in-list a-buckets)])
-              (define erng
-                (if (and (eq? esym 'disruptor) (not (sim-bucket-flying? ab)))
-                    11.0 ; physics: 11.0t Purification Nova ground range
-                    (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades)))
-              (and (fl> erng 0.0)
-                   (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
-                          [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))]
-                          [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
-                          [ring (cond
-                                  [(eq? esym 'tempest) 16.5] ; physics: 16.5t Tempest 14.0t Kinetic Overload + step-poke danger envelope
-                                  [(fl>= erng 9.0) (fl+ erng 2.0)] ; physics: >= 9.0t artillery danger ring = max_enemy_rng + 2.0t
-                                  [else (fl+ erng 0.5)])])
-                     (fl<= d ring))))))
+            (define erng (forecast-weapon-range ep (sim-bucket-prof ab) enemy-upgrades))
+            (cond
+              [(fl<= erng 0.0) (values danger? margin)]
+              [else
+               (define dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb)))
+               (define dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb)))
+               (define d (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+               (define ring
+                 (cond
+                   [(eq? (sim-unit-profile-sym ep) 'tempest) 16.5] ; physics: Kinetic Overload plus approach
+                   [(fl>= erng 9.0) (fl+ erng 2.0)] ; physics: artillery fire plus two tiles
+                   [else (fl+ erng 0.5)])) ; physics: close weapon buffer
+               (values (or danger? (fl<= d ring)) (flmin margin (fl- d erng)))])))
 
         ;; Mobile pursuit check: whether a predominantly mobile enemy force can close onto us within 18.0t
         (define ally-esc-spd0 (vector-ref pre 25))
@@ -2875,20 +2903,6 @@
                 [(lurker-burrowed lurker-mp-burrowed) (if (has-upgrade-sym? ally-upgrades 'seismic-spines) 10.0 8.0)] ; physics: Lurker spine reach
                 [else 0.0]))
             (flmax mr pr)))
-        (define min-enemy-weapon-margin
-          (for/fold ([mm 999.0]) ([eb (in-list real-e-buckets)])
-            (define ep (sim-bucket-prof eb))
-            (define esym (sim-unit-profile-sym ep))
-            (for/fold ([mm2 mm]) ([ab (in-list a-buckets)])
-              (define erng
-                (if (and (eq? esym 'disruptor) (not (sim-bucket-flying? ab)))
-                    11.0 ; physics: 11.0t Purification Nova ground range
-                    (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades)))
-              (if (fl> erng 0.0)
-                  (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
-                         [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))])
-                    (flmin mm2 (fl- (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) erng)))
-                  mm2))))
         (define siege-breaker-perimeter-poke?
           (and has-fortification-or-siege?
                (fl>= max-ally-poke-rng 8.0) ; physics: >= 8.0t long-range siege-breaker present

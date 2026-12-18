@@ -1133,6 +1133,13 @@ def count_combat_capable(units: list[Any], is_dummy: bool = False) -> int:
     return cnt
 
 
+def weapon_can_hit(ground: bool, air: bool, target: int, flying: bool = False) -> bool:
+    # The Colossus walks on the ground but both weapon types can hit it.
+    if target == UNIT_IDS["colossus"]:
+        return ground or air
+    return air if flying or target in AIR_UNIT_IDS else ground
+
+
 def side_can_damage_other(atk_units: list[Any], def_units: list[Any], is_dummy: bool = False) -> bool:
     """Return True iff at least one unit in `atk_units` can damage at least one unit in `def_units`."""
     if not atk_units or not def_units:
@@ -1144,15 +1151,15 @@ def side_can_damage_other(atk_units: list[Any], def_units: list[Any], is_dummy: 
         auid = int(a.unit_type)
         for d in def_units:
             duid = int(d.unit_type)
-            is_air = bool(getattr(d, "is_flying", False)) or (duid in AIR_UNIT_IDS)
-            if is_air:
-                if ca:
-                    return True
-            else:
-                if (cg and not (auid == 78 and duid in MASSIVE_GROUND_IDS)) or (
-                    auid == 112 and not is_dummy and (duid in STRUCTURE_IDS or duid in TOWNHALL_IDS)
-                ):
-                    return True
+            flying = getattr(d, "is_flying", False)
+            can_lift_or_shoot = cg and not (auid == 78 and duid in MASSIVE_GROUND_IDS)
+            # Parasitic Bomb needs a flying target even when AA weapons can hit it.
+            if auid == 499 and duid == UNIT_IDS["colossus"]:
+                continue
+            if weapon_can_hit(can_lift_or_shoot, ca, duid, flying):
+                return True
+            if auid == 112 and not is_dummy and not flying and (duid in STRUCTURE_IDS or duid in TOWNHALL_IDS):
+                return True
     return False
 
 
@@ -1179,7 +1186,7 @@ def can_finish_survivors(attackers: list[Any], defenders: list[Any]) -> bool:
         if ground and air:
             return True
     return all(
-        air if getattr(d, "is_flying", False) or int(d.unit_type) in AIR_UNIT_IDS else ground
+        weapon_can_hit(ground, air, int(d.unit_type), getattr(d, "is_flying", False))
         for d in defenders
     )
 
@@ -1269,6 +1276,13 @@ POS_WEAPON_RANGES: dict[int, float] = {
     691: 10.0, 496: 10.0,
     32: 13.0,
 }
+
+
+def positioning_weapon_range(shooter: int, target: int, flying: bool = False) -> float:
+    # The arena runs SC2 4.10. Queen AA range dropped from 8 to 7 in 4.12.
+    if shooter == UNIT_IDS["queen"] and weapon_can_hit(False, True, target, flying):
+        return 8.0
+    return POS_WEAPON_RANGES.get(shooter, 5.0)
 
 
 def _extract_pos_unit_tuple(u: Any) -> tuple[int, float, float, float, bool] | None:
@@ -1393,9 +1407,10 @@ def compute_positioning_frame_metrics(p1_units: list[Any], p2_units: list[Any]) 
     for uid, ux, uy, wcd, atk_ord in p1_c:
         if uid in POS_PURE_CASTER_NO_AUTO_IDS:
             continue
-        wr_lim = POS_WEAPON_RANGES.get(uid, 5.0) + 2.0
-        wr_lim2 = wr_lim * wr_lim
-        in_rng = any(((ux - ex) * (ux - ex) + (uy - ey) * (uy - ey)) <= wr_lim2 for _, ex, ey, _, _ in p2_c)
+        in_rng = any(
+            (ux - ex) ** 2 + (uy - ey) ** 2 <= (positioning_weapon_range(uid, target) + 2.0) ** 2
+            for target, ex, ey, _, _ in p2_c
+        )
         if in_rng:
             dps_eligible += 1
             if wcd > 0.0 or atk_ord:
@@ -1818,7 +1833,8 @@ class FocusEvidence:
         def reach(tags):
             return sum(any(
                 e.tag in tags and math.hypot(u.pos.x - e.pos.x, u.pos.y - e.pos.y)
-                <= POS_WEAPON_RANGES[u.unit_type] + u.radius + e.radius
+                <= positioning_weapon_range(u.unit_type, e.unit_type, getattr(e, "is_flying", False))
+                + u.radius + e.radius
                 for e in theirs
             ) for u in shooters)
 
@@ -6207,7 +6223,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     acts_p2.extend(_encode_worker_rush_actions(mobile_my_u, en_gnd_wr, scen_p2))
                                 elif en_targets:
                                     en_gnd = [e for e in en_targets if not (bool(getattr(e, "is_flying", False)) or e.unit_type in AIR_UNIT_IDS)]
-                                    en_air = [e for e in en_targets if bool(getattr(e, "is_flying", False)) or e.unit_type in AIR_UNIT_IDS]
+                                    en_air = [e for e in en_targets if weapon_can_hit(
+                                        False, True, e.unit_type, getattr(e, "is_flying", False)
+                                    )]
                                     if mobile_my_u:
                                         cx_my = sum(u.pos.x for u in mobile_my_u) / len(mobile_my_u)
                                         cy_my = sum(u.pos.y for u in mobile_my_u) / len(mobile_my_u)
