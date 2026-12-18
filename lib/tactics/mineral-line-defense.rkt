@@ -265,6 +265,7 @@
   (define orders (hash-ref scratch 'v2-raid-evac-worker-ht #hasheqv()))
   (define prior (hash-ref orders (hash-ref w 'id) #f))
   (or (following-evacuation? w frame prior)
+      (and (worker-nova-threat fp w) #t)
       (and (recent-damage? w frame hits)
            (wounded? w)
            (or (and prior #t)

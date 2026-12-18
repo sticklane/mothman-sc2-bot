@@ -3,8 +3,9 @@
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt"
          "../sc2-game-constants.rkt"
+         (only-in "disruptor-micro.rkt" DISRUPTOR-NOVA-SPEED-PER-FRAME DISRUPTOR-NOVA-LIFETIME-FRAMES)
          (only-in "../sc2-placement.rkt" sc2-grid-pathable?))
-(provide worker-escapes)
+(provide worker-escapes worker-nova-threat)
 
 ;; A stopped group can outlive its base. Judge current orders from the
 ;; workers' positions, even if the next mining route is still blocked.
@@ -12,6 +13,39 @@
 (define (visible? e)
   (and (not (fp-entry-hallucination? e))
        (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+
+(define nova-blast (sc2-spell-effect-radius 'purification-nova))
+(define nova-reach
+  (+ nova-blast (unit-collision-radius 'drone)
+     (* DISRUPTOR-NOVA-SPEED-PER-FRAME DISRUPTOR-NOVA-LIFETIME-FRAMES)))
+
+;; Waiting for the ball to arrive can leave a packed group less than a
+;; camera visit to get clear. A normal pair mining a patch can stay put.
+;; A mineral walk counts only workers on the same resource in one blast.
+(define (worker-nova-threat fp w)
+  (and (positive? (fp-enemy-count fp 'disruptor))
+       (let* ([ab (hash-ref w 'order-ability-id 0)]
+              [order (sc2-canonical-order-ability ab)]
+              [patch (and (eq? order 'harvest-gather) (hash-ref w 'order-target-id #f))]
+              [x (hash-ref w 'x)] [y (hash-ref w 'y)]
+              [caster
+               (and (or (eqv? ab 0) (memq order '(move attack)) (exact-positive-integer? patch))
+                    (fp-grid-nearest (frame-perception-enemy-ground-grid fp) x y nova-reach
+                                     #:include-bldgs? #f
+                                     #:pred (lambda (e)
+                                              (and (eq? (fp-entry-sym e) 'disruptor)
+                                                   (visible? e)
+                                                   (not (hash-ref (fp-entry-unit e) 'snapshot? #f))))))])
+         (and caster
+              (> (fp-grid-count-within
+                  (frame-perception-ally-ground-grid fp) x y nova-blast
+                  #:include-bldgs? #f
+                  #:pred (lambda (e)
+                           (and (fp-entry-true-worker? e)
+                                (or (not patch)
+                                    (eqv? (hash-ref (fp-entry-unit e) 'order-target-id #f) patch)))))
+                 SC2-WORKERS-PER-MINERAL-PATCH)
+              caster))))
 
 (define (worker-escapes fp grids workers effects returning available? proposed
                         #:coordinate [coordinate round]
@@ -134,8 +168,11 @@
            (> (fp-grid-count-within (frame-perception-ally-ground-grid fp)
                                     x y (* 2.0 blast) #:pred fp-entry-true-worker?) 1)
            nearby))
+    ;; Keep a coordinated evacuation together until a live hazard
+    ;; crosses its route. A launcher alone only warns stragglers.
     (define threat
-      (or caster (and (not hit) (not next) (transfer-threat w ab x y tx ty))
+      (or caster (and (not hit) (not next) (worker-nova-threat fp w))
+          (and (not hit) (not next) (transfer-threat w ab x y tx ty))
           (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
                (fp-grid-nearest grid x y breach-radius #:pred armed?)))) ; physics: mineral defense breach perimeter
     (when (or threat hit)

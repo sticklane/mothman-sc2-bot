@@ -86,6 +86,41 @@
   (check-true (positive? (hash-count blocked)))
   (for ([pt (in-hash-values blocked)]) (check-true (< (cdr pt) 39.0))))
 
+(test-case "A visible Disruptor can reach a packed line before the next camera visit"
+  (define launcher (unit 202 'disruptor 92.0 40.0))
+  (define foes (list launcher))
+  (define (gather w tag) (hash-set* w 'order-ability-id 1183 'order-target-id tag))
+  (define stacked (for/list ([w workers]) (gather w 802)))
+  (define paired
+    (for/list ([w workers] [i (in-naturals)]) (gather w (+ 800 (quotient i 2)))))
+  (for ([ws (list workers stacked)])
+    (define split (plan ws foes null))
+    (check-equal? (hash-count split) (length workers))
+    (check-true (> (length (remove-duplicates (hash-values split))) 1))
+    (for ([pt (in-hash-values split)]) (check-true (< (car pt) 80.0))))
+  (check-true (hash-empty? (plan paired foes null)))
+  (check-true (hash-empty? (plan (take workers 2) foes null)))
+  (for ([e (list (hash-set launcher 'display-type 2) (hash-set launcher 'snapshot? #t)
+                 (hash-set launcher 'is-hallucination #t) (hash-set launcher 'x 115.0))])
+    (check-true (hash-empty? (plan stacked (list e) null))))
+  (define going (cons (move (car workers) 72.0 40.0) (cdr workers)))
+  (check-false (hash-ref (plan going foes null) 100))
+  (define route (hasheqv 100 (cons 80.0 49.0)))
+  (check-false (hash-has-key? (plan workers foes null #:proposed route) 100))
+  (check-true (hash-has-key? (plan workers foes (list (vector 80.0 40.0 1.5 2.35 2.85))
+                                   #:proposed route) 100)))
+
+(test-case "A packed melee defense releases its workers while a launcher is in reach"
+  (define fighters (for/list ([w workers]) (hash-set* w 'order-ability-id 23 'order-target-id 201)))
+  (define melee (unit 201 'zealot 81.0 40.0))
+  (define foes (list melee (unit 202 'disruptor 92.0 40.0)))
+  (define (release? enemies)
+    (define fp (build-frame-perception 11000 fighters null enemies null #:race 'Zerg))
+    (rotating-defender? fp (car fighters) 11000 #hasheqv() #hasheq()))
+  (check-true (release? foes))
+  (check-false (release? (list melee)))
+  (check-equal? (hash-count (plan fighters foes null)) (length fighters)))
+
 (test-case "Far from the remaining base, dodge an incoming cast through the live action budget"
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define obs
