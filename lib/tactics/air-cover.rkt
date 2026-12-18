@@ -4,7 +4,8 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt")
 
-(provide unanswered-aircraft? air-raid-shelter tower-protects-workers?)
+(provide unanswered-aircraft? air-raid-shelter tower-protects-workers?
+         (rename-out [unrevealed? aircraft-unrevealed?]))
 
 (define (active-air-tower? e)
   (define s (fp-entry-sym e))

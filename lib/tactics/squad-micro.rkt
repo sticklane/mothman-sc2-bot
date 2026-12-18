@@ -24,6 +24,7 @@
          "reaper-height.rkt"
          "combat-sim.rkt"
          "detector-cover.rkt"
+         (only-in "air-cover.rkt" aircraft-unrevealed?)
          "obstacle-clearing.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
@@ -2532,6 +2533,45 @@
                                     (loop 9.0)] ; physics: test 9.0t max Viking AA edge before jumping outside Tempest range
                                    [else
                                     (capital-air-retreat tx0 ty0 ux0 uy0 tempests near-cannons)]))))))))))))
+
+;; A ground withdrawal can include aircraft the entire raid cannot hurt.
+;; Keep the intercept local, even when the ground force is badly outnumbered.
+(define (unopposed-intercept fp units contacts cx cy)
+  (define (fighter? u) (and (uh-flying? u) (unit-air-only? u)))
+  (and (ormap fighter? units)
+       (not (for/or ([e (in-list contacts)])
+              (or (fp-entry-anti-air? e)
+                  (and (fp-entry-combat? e) (not (fp-entry-air? e))))))
+       (let ([target
+              (for/fold ([best #f] [gap +inf.0] #:result best)
+                        ([e (in-list contacts)]
+                         #:when (and (fp-entry-air? e) (live-weapon-contact? e)
+                                     (positive? (fp-entry-tag e))
+                                     (not (aircraft-unrevealed? (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e)
+                                                                (lambda (_x _y) #f)))
+                                     (unit-can-hit-ground? (fp-entry-unit e))
+                                     (not (unit-can-hit-air? (fp-entry-unit e)))))
+                (define d (dist2d cx cy (fp-entry-x e) (fp-entry-y e)))
+                (if (< d gap) (values e d) (values best gap)))])
+         (and target
+              (let ([x (fp-entry-x target)] [y (fp-entry-y target)])
+                ;; Cover both ends of the approach, including static support.
+                (and (not (fp-enemy-aa-within? fp x y 16.0)) ; physics: Tempest reach plus hulls
+                     (let ([wing
+                            (for/list ([u (in-list units)] #:when (fighter? u)
+                                       #:do [(define-values (ux uy) (uh-xy u cx cy))]
+                                       #:when (and (fl<= (dist2d ux uy x y) 18.0) ; physics: home-defense engagement perimeter
+                                                   (not (fp-enemy-aa-within? fp ux uy 16.0)))) ; physics: Tempest reach plus hulls
+                              (uh-tag u))])
+                       (and (pair? wing) (cons target wing)))))))))
+
+;; Keep an active reveal beside the wing. Dedicated patrols have already
+;; been separated from these defenders by the squad controller.
+(define (covering-intercept? u target)
+  (and (memq (uh-sym u) MOBILE-DETECTOR-COVER-SYMS)
+       (memq (hash-ref (fp-entry-unit target) 'cloak 0) '(2 cloaked-detected))
+       (let-values ([(x y) (uh-xy u -999.0 -999.0)])
+         (fl<= (dist2d x y (fp-entry-x target) (fp-entry-y target)) SIM-DETECTOR-RADIUS))))
 
 ;; Use spare air-only weapons. Keep the ordinary combat plan when other
 ;; air targets or anti-air fire compete for the wing.
@@ -5045,12 +5085,23 @@
               (if (and (eq? raw-kind 'batch-attack-pos) (null? atk-off-tags) (pair? caster-off-tags))
                   caster-off-tags
                   tags)))
+        (define intercept
+          (and urgent-retreat-off? (eq? sid 'home-defense)
+               (let ([x (squad-view-centroid-x sv)] [y (squad-view-centroid-y sv)])
+                 (unopposed-intercept
+                  fp (filter-map (lambda (t) (fp-ally-unit-by-tag fp t)) eff-tags0)
+                  (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 28.0) ; physics: same contact radius as the local squad
+                  x y))))
+        (define intercept-tags (and intercept (list->seteqv (cdr intercept))))
         (define eff-tags
           (cond
             [(eq? kind 'batch-move)
              (define movers (mobile-point-tags fp eff-tags0))
              (filter (lambda (t)
-                       (and (or cohort-retreat-off? (not (offscreen-viper-125e-cast-hold? t)))
+                       (and (not (and intercept-tags
+                                      (or (set-member? intercept-tags t)
+                                          (covering-intercept? (fp-ally-unit-by-tag fp t) (car intercept)))))
+                            (or cohort-retreat-off? (not (offscreen-viper-125e-cast-hold? t)))
                             (or (not urgent-retreat-off?)
                                 (compatible-retreat? ability-st fp t frame qx qy))))
                      movers)]
@@ -5067,20 +5118,30 @@
                    (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
               (escort qx qy)
               (cons qx qy)))
+        ;; Spend the sole minimap click on endangered units first.
         (define batch
-          (and click (pair? eff-tags)
-               (tactical-command-batch sid 'control-group #f kind ab-sym eff-tags 0 (car click) (cdr click) #f)))
+          (cond
+            [(and intercept (for/and ([t (in-list eff-tags)])
+                              (uh-flying? (fp-ally-unit-by-tag fp t))))
+             (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
+                                     (cdr intercept) 0
+                                     (quantize-minimap (fp-entry-x (car intercept)))
+                                     (quantize-minimap (fp-entry-y (car intercept))) #f)]
+            [else
+             (and click (pair? eff-tags)
+                  (tactical-command-batch sid 'control-group #f kind ab-sym eff-tags 0 (car click) (cdr click) #f))]))
         (cond
           [(or (not batch)
-               (straggler-batch-suppressed? fp sid kind eff-tags total-combat-cnt
+               (straggler-batch-suppressed? fp sid (tactical-command-batch-kind batch)
+                                            (tactical-command-batch-unit-tags batch) total-combat-cnt
                                             #:dist-to-main dist-to-main
                                             #:retreat? urgent-retreat-off?)
                (batch-redundant-in-ledger? oledger fp batch frame))
            '()]
           [else
            (set-squad-record-last-offscreen-frame! sq frame)
-           (set-squad-record-last-offscreen-x! sq qx)
-           (set-squad-record-last-offscreen-y! sq qy)
+           (set-squad-record-last-offscreen-x! sq (tactical-command-batch-target-x batch))
+           (set-squad-record-last-offscreen-y! sq (tactical-command-batch-target-y batch))
            ;; Queue 1..2 distinct shift-queued follow-up waypoints (queue? = #t on T+4f, T+8f) for recon-scout / harass-prong-a!
            (when (and (memq sid '(recon-scout harass-prong-a))
                       (eq? kind 'batch-move)
@@ -9380,6 +9441,21 @@
                  #:nat-x nat-x #:nat-y nat-y #:known-enemy-pts known-enemy-pts))
           (when (and (memq st '(commit stage)) (not early-wipe-disengage-arg?))
             (fire-on-detector!))
+          (when (and (eq? sid 'home-defense) (eq? st 'retreat)
+                     (null? hazards) (> rem 0))
+            (define intercept (unopposed-intercept fp rem-units enemy-entries scx scy))
+            (when intercept
+              (define foe (car intercept))
+              (define wing (list->seteqv (cdr intercept)))
+              ;; A duplicate attack still belongs to the wing. Do not replace
+              ;; it with the ground retreat on the next observation.
+              (set! rem-units
+                    (filter (lambda (u) (not (or (set-member? wing (uh-tag u))
+                                                (covering-intercept? u foe)))) rem-units))
+              (when (and (or (> rem 1) (andmap uh-flying? rem-units))
+                         (point-in-budget-viewport? budget (fp-entry-x foe) (fp-entry-y foe)))
+                (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                                   (cdr intercept) (fp-entry-tag foe) #f #f #f)))))
           (when (and (> rem 0) (pair? rem-units))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
