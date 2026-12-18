@@ -1,14 +1,96 @@
 #lang racket/base
 
-(require racket/math
+(require racket/math racket/set
          "../perception/frame-perception.rkt"
+         (only-in "../perception/worker-route.rkt" make-worker-route-check)
          (only-in "../sc2-tech-graph.rkt" lookup-sc2-tech-node sc2-tech-node-build-frames)
          "../sc2-game-constants.rkt")
 
 (provide worker-rush-clear? worker-rush-post in-mining-pocket? worker-rush-targets
          worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact
          worker-group-contact local-worker-contact
-         worker-defense-plan (struct-out crossing))
+         worker-defense-plan (struct-out crossing)
+         natural-builder-plan builder-charge-check continue-builder-approach!)
+
+;; Terran construction exposes the SCV inside the footprint. A passing
+;; scout beside an unfinished building is insufficient evidence.
+(define (natural-builder-plan fp nx ny)
+  (define (live? entry)
+    (and (positive? (fp-entry-tag entry))
+         (not (fp-entry-hallucination? entry))
+         (eqv? (hash-ref (fp-entry-unit entry) 'display-type 1) 1))) ; physics: visible
+  (define (inside? scv b half)
+    (and (<= (abs (- (fp-entry-x scv) (fp-entry-x b))) half)
+         (<= (abs (- (fp-entry-y scv) (fp-entry-y b))) half)))
+  (define (builder b half)
+    (for/first ([u (in-list (fp-grid-query-radius (frame-perception-enemy-ground-grid fp)
+                                                  (fp-entry-x b) (fp-entry-y b)
+                                                  SC2-TERRAN-BUILDER-RADIUS))]
+                #:when (and (eq? (fp-entry-sym u) 'scv) (live? u)
+                            (inside? u b half) (sc2-enemy-unit-targetable? (fp-entry-unit u))))
+      (fp-entry-unit u)))
+  (define target
+    (and (positive? (fp-enemy-count fp 'scv))
+         (= (length (frame-perception-ally-ths fp)) 1) ; physics: natural still unowned
+         (for/or ([b (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                    nx ny SC2-NATURAL-BLOCK-RADIUS))])
+           (define half
+             (case (fp-entry-sym b)
+               [(command-center) 2.5] ; physics: 5x5 foundation
+               [(bunker barracks factory starport) 1.5] ; physics: 3x3 foundation
+               [else #f]))
+           (and half (fp-entry-bldg? b) (not (fp-entry-air? b)) (live? b)
+                (< (hash-ref (fp-entry-unit b) 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                (builder b half)))))
+  ;; Only a currently visible builder can trigger a new pull.
+  (if target (list (cons target 2)) '())) ; governor-param: pair against one builder
+
+(define (builder-charge-check fp home zones target evacuating)
+  (define risk? (make-worker-route-check fp home #:siege-zones zones))
+  (lambda (w)
+    (or (hash-has-key? evacuating (hash-ref w 'id))
+        (risk? (hash-ref w 'x) (hash-ref w 'y) (hash-ref target 'x) (hash-ref target 'y)))))
+
+(struct approach (target frame))
+
+;; A passing scout can reveal construction for just a few frames. Keep
+;; the workers already moving there until they can see it for themselves.
+;; Never issue a new order, or lease a replacement, from this memory.
+(define (continue-builder-approach! state fp frame target previous enabled? eligible? dead
+                                    home zones evacuating)
+  (define prior (hash-ref state 'builder-approach #f))
+  (define (stop!)
+    (hash-remove! state 'builder-approach)
+    '())
+  (cond
+    [target (hash-set! state 'builder-approach (approach target frame)) '()]
+    [(not prior) '()]
+    [(or (not enabled?) (null? previous)
+         (not (<= 0 (- frame (approach-frame prior)) (SC2-SECONDS->FRAMES 16)))) ; governor-param: bound a stalled natural crossing
+     (stop!)]
+    [else
+     (define old (approach-target prior))
+     (define tag (hash-ref old 'id))
+     (define x (hash-ref old 'x))
+     (define y (hash-ref old 'y))
+     (define unsafe? (builder-charge-check fp home zones old evacuating))
+     (define (walking? w)
+       (define tx (hash-ref w 'order-target-x #f))
+       (define ty (hash-ref w 'order-target-y #f))
+       (and (memv (hash-ref w 'order-ability-id 0) '(16 3794)) ; physics: MOVE
+            (real? tx) (real? ty)
+            (<= (+ (sqr (- tx x)) (sqr (- ty y))) (sqr SC2-TERRAN-BUILDER-RADIUS))
+            (> (+ (sqr (- (hash-ref w 'x) x)) (sqr (- (hash-ref w 'y) y)))
+               (sqr SC2-TERRAN-BUILDER-RADIUS))
+            (eligible? w) (not (unsafe? w))))
+     (define retained
+       (if (or (set-member? dead tag) (fp-enemy-unit-by-tag fp tag))
+           '()
+           (for/list ([id (in-list previous)]
+                      #:do [(define w (fp-ally-unit-by-tag fp id))]
+                      #:when (and w (walking? w)))
+             id)))
+     (if (pair? retained) retained (stop!))]))
 
 (define (grounded? hall)
   (and (real? (hash-ref hall 'x #f)) (real? (hash-ref hall 'y #f))

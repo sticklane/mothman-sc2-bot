@@ -6,12 +6,12 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 Start with [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
-Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
+Run from the repository root on the arena host. These commands use the existing review data. The learning check requires PyTorch. It saves offline checkpoints and leaves the scheduler, release queue and deployed weights alone.
 
 ```bash
 arena="$HOME/sc2-local-arena"
 export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
-python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --matchups --redirects
+python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --matchups --redirects --learning
 google-chrome "file://$arena/eval-loop/runtime/play/decisions/index.html#ladder-practice"
 ```
 
@@ -19,6 +19,7 @@ The first line of output is a new directory under `eval-loop/runtime/checks/situ
 
 | File | What to inspect |
 | --- | --- |
+| `learning.json` | Held-out predictions, scores by entry and matchup, input digest, replay manifest and three offline checkpoints per seed |
 | `curriculum.json` | Coverage gained, rematches, offline prediction error and replay links for underpracticed defenses |
 | `contacts.json` | Pairs of distinct bases, sampled unit indices and positions, time of each observation, losses and kill credit |
 | `redirects.json` | With `--redirects`, worker tags, old and new destinations, later deaths anywhere on the map, incomplete windows and excluded games |
@@ -43,6 +44,18 @@ The curriculum reader can also use the saved study directory. Its links then poi
 The local and ladder denominators differ. For example, a Dec 17 study found 1,485 locally novel visits in 1,982 visits over 45 games. The same ten batches added detailed matches for 72 of 14,875 ladder visits. Only two additions were among the 2,020 defenses with other activity. Optimizing raw novelty would reward many variations that do little for common ladder problems.
 
 ## How to tell whether practice is helping
+
+Use `--learning` to ask whether recent practice helps predict another worker loss in the next 30 seconds. Compare three fits of the same small defense network.
+
+1. Train on earlier local games.
+2. Add a random sample of earlier windows with replacement.
+3. Replace those extra windows with the latest training batches. Steps two and three use the same number of updates and the same initialization and shuffle for each seed.
+
+The experiment uses the candidate in each reviewed pair. It keeps the validation split and removes any training repeat of a validation fixture, including its bot, opponent, map and seed. It excludes confirmation games and release trials. Only eligible defense windows on the arena build contribute. The training cutoff counts batches after those exclusions, so this sample can differ from the coverage report. The database is read in a separate transaction. Compare manifest and input hashes before treating two runs as identical.
+
+Read `scores.all`, `scores.parallel`, then the entry and matchup, for example `scores["Mothman-X2/ZvT"]`. Lower Brier scores mean less probability error per window. Positive `game_mean_gain` means recent examples beat repeats when each game gets equal weight. Five seeds check sensitivity to initialization, shuffle and resampling. They share the same games. The exposure groups use the predictor's input signature, which differs from the detailed ladder match.
+
+In `checks/situation-study-no33ck9e`, 375 recent windows from 35 games were added to 5,135 earlier windows. On 2,522 validation windows from 210 games, average Brier scores were 0.21053 earlier, 0.20626 with repeats and 0.20603 with recent examples. On parallel defenses, the game-weighted gain was negative in three of five runs. Only three validation windows had a signature first seen in the recent batches. Target missing defenses before scaling up training. The model reads tracker data and cannot directly control the live bot. Test a proposed action under player vision and verify issued orders and local outcomes before promotion.
 
 In the Dec 18 study saved under `checks/situation-study-7lts3k18`, 43 local games over ten batches produced 1,791 situation visits. Of those, 1,303 had a new type or detail. The same batches added detailed coverage for 82 of 14,875 ladder visits. Five additions involved defense with other activity. Across the whole local history, just 44 of 2,020 such ladder visits had detailed matches, and nine had matches in two distinct batches. The contact search found 19 candidate pairs in 14 games, including 12 pairs with no worker loss. Keep those controls when collecting more examples.
 
@@ -105,6 +118,20 @@ python3 -B tools/eval-loop/trial_openings.py "$arena" --jobs 6 --out "$work/pair
 To reproduce the first 42 pairs on Dec 18, append `--first 42 --baseline candidate-ce6f5fc7cc586d1bff84 --candidate candidate-8073f0381107b9521923`. Both score changes involved different openings. Against Chance, only the challenger faced a Command Center started on its natural at loop 890. Against Mulebot, only the baseline faced forward Barracks. Inspect both games before crediting a fix or diagnosing a regression.
 
 The comparison uses the promotion sample unchanged. It checks production, early defenses and town hall starts in the first two minutes. A forward structure lies at least one third of the way toward our start along the line between spawns. Similar openings can still differ in timing, scouting, army orders and local threats. Missing evidence stays unknown. Our extra town hall starts use the shorter game’s end in each pair. A start can be canceled, built at home or never mine. Tracker coordinates include information the bot might not have seen. Check player vision before changing a policy.
+
+### Test a blocked natural
+
+The early proxy defense is a worker tactic. It needs current vision of an SCV inside a qualifying unfinished foundation. Once a scout leaves, the existing workers may continue a confirmed Move on a safe route. They must see the builder again before focus fire. Keep this separate from the learned loss forecast and from expansion spending.
+
+The Dec 18 drill is in `checks/proxy-0940`. Frozen control `candidate-95deb64b56ad7839930d` and challenger `candidate-6af7a4d09b92c22d3ea3` used the same scripted opponent on AcropolisAIE. It sends one SCV, starts a Command Center on our natural at loop 885 and never replaces a dead builder. Both starts were checked for P2, T2 and Z2. Each game ended at the planned loop 3320. See `outcomes.json` and the saved replays under `drills`.
+
+| Entry | SCV killed from southeast | SCV killed from northwest | Control completion |
+| --- | ---: | ---: | ---: |
+| P2 | 1205 | 1200 | 2485 |
+| T2 | 1219 | 1173 | 2485 |
+| Z2 | 1355 | 1754 | 2485 |
+
+All times are game loops. In four of six pairs the challenger had a lower mineral collection rate at loop 1120. The other two tied. No challenger lost a worker to the opponent. None started another town hall by the cutoff. Test recovery next, including a replacement builder, a canceled foundation, supporting fire and a safe alternate expansion. This drill cannot establish an Elo change.
 
 ### Check a worker route under player vision
 

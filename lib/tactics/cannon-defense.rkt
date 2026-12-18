@@ -1,10 +1,11 @@
 #lang racket/base
 
 (require racket/list racket/math
-         (only-in "../sc2-game-constants.rkt" SC2-BUILD-COMPLETE-PROGRESS)
+         (only-in "mineral-line-defense.rkt" mld-camera-spec mld-intent-spec)
+         (only-in "../sc2-game-constants.rkt" SC2-BUILD-COMPLETE-PROGRESS SC2-TERRAN-BUILDER-RADIUS)
          "../perception/frame-perception.rkt")
 
-(provide cannon-pull-plan cannon-pull-groups attacking-target?)
+(provide cannon-pull-plan cannon-pull-groups attacking-target? proxy-defense-orders)
 
 (define (attack-target w)
   (and (or (eq? (hash-ref w 'order-ability-sym #f) 'attack)
@@ -88,3 +89,48 @@
                    (if (= ra rb) (< (distance a) (distance b)) (< ra rb)))))
     (define-values (group rest) (split-at ordered (min (cdr slot) (length left))))
     (values rest (cons (cons target group) groups))))
+
+;; Focus fire requires both ends of a unit click on screen. When the
+;; builder is a camera length away, walk first and follow the defenders.
+(define (proxy-defense-orders groups builder? base-x base-y cx cy fixed? moving? in-view?)
+  (define (x u) (hash-ref u 'x))
+  (define (y u) (hash-ref u 'y))
+  (define (visible? u)
+    (and fixed? (in-view? cx cy (x u) (y u) 22.5 15.0))) ; physics: inner viewport
+  (define (pending group)
+    (define tag (hash-ref (car group) 'id))
+    (filter (lambda (w) (not (attacking-target? w tag))) (cdr group)))
+  (define (approaching? w target)
+    (moving? w (x target) (y target) SC2-TERRAN-BUILDER-RADIUS))
+  (define (click workers target focus?)
+    (mld-intent-spec (if focus? 'tactical-viewport 'macro-scout)
+                     1 'home-defense ; governor-param: proxy defense
+                     (map (lambda (w) (hash-ref w 'id)) workers)
+                     (if focus? 23 16) ; physics: ATTACK or MOVE
+                     (if focus? 'unit 'point) (x target) (y target)
+                     (if focus? (hash-ref target 'id) 0))) ; physics: no target tag for MOVE
+  (define orders
+    (for/fold ([acc '()]) ([group (in-list groups)])
+      (define target (car group))
+      (define focus? (visible? target))
+      (define available
+        (filter (lambda (w)
+                  (and (visible? w)
+                       (or focus? (and builder? (not (approaching? w target))))))
+                (if builder? (pending group) (cdr group))))
+      ;; Reinforce a Cannon or Pylon as a full group when more workers join.
+      (if (for/or ([w (in-list available)]) (not (attacking-target? w (hash-ref target 'id))))
+          (cons (click available target focus?) acc)
+          acc)))
+  (define camera
+    (and (pair? groups)
+         (let* ([first (car groups)] [target (car first)]
+                [waiting (and builder? (pending first))]
+                [lead (and (pair? waiting) (car waiting))]
+                [wx (if lead (x lead) base-x)] [wy (if lead (y lead) base-y)]
+                [mx (* 0.5 (+ wx (x target)))] [my (* 0.5 (+ wy (y target)))]
+                [walk? (and lead (not (in-view? mx my wx wy 22.5 15.0)))]) ; physics: inner viewport
+           (and (or (not builder?) lead)
+                (mld-camera-spec 'home-defense (if walk? wx mx) (if walk? wy my)
+                               1.18 #t 12))))) ; governor-param: hold the existing proxy defense glance
+  (values camera orders))

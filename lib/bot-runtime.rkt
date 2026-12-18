@@ -105,7 +105,8 @@
          (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
          (only-in "tactics/worker-intercept.rkt" worker-defense-plan worker-rush-post guard-post-clear?
-                  in-mining-pocket? worker-rush-targets)
+                  in-mining-pocket? worker-rush-targets natural-builder-plan builder-charge-check
+                  continue-builder-approach!)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -13007,15 +13008,21 @@
     (if active-worker-rush-hold?
         (max 8.0 (* 1.25 (exact->inexact (max 3 enemy-w-cnt-15t)))) ; pro-data: hold worker defenders until combat supply covers worker rush
         4.0)) ; physics: <4.0 supply standard early defense gap
-  (define cannon-plan
-    (if (and (< frame 5376) ; pro-data: <4:00 (5376f) early Cannon/Pylon rush worker-pull defense
-             (not active-worker-rush-hold?)
-             (< eff-home-def-sup worker-def-sup-cap)
-             (or (pair? in-base-warping-cannons) (pair? in-base-proxy-pylons)))
+  (define early-proxy-defense?
+    (and (< frame 5376) ; pro-data: <4:00 early proxy defense
+         (not active-worker-rush-hold?)
+         (< eff-home-def-sup worker-def-sup-cap)))
+  (define builder-plan
+    (if (and early-proxy-defense? (null? in-base-enemies))
+        (natural-builder-plan step-fp nat-x nat-y)
+        '()))
+  (define builder-target (and (pair? builder-plan) (caar builder-plan)))
+  (define proxy-plan
+    (if (and early-proxy-defense? (or (pair? in-base-warping-cannons) (pair? in-base-proxy-pylons)))
         (cannon:cannon-pull-plan step-fp in-base-warping-cannons in-base-proxy-pylons
                                  in-base-cannon-probes prev-sticky-def-tags)
-        '()))
-  (define early-proxy-cannon-pull? (pair? cannon-plan))
+        builder-plan))
+  (define early-proxy-cannon-pull? (pair? proxy-plan))
   (define zerg-live-or-morphing-lings
     (+ (for/sum ([u (in-list ally-units)] #:when (hash? u))
          (define us (fast-canonical-unit-sym (unit-type-sym u)))
@@ -13341,6 +13348,7 @@
        (worker-within-zerg-core-leash? rec eff-pre-combat-wr-leash-r)] ; physics: <=10.0t Hatchery/SpawningPool surround leash
       [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
        (worker-within-th-plateau-leash? rec eff-pre-combat-wr-leash-r)] ; physics: same-plateau worker-rush leash inside viewport
+      [builder-target #t]
       [fresh? #t] ; Fresh workers have a separate engage radius.
       [else
        (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
@@ -13367,18 +13375,20 @@
          (not early-proxy-cannon-pull?)
          (not lone-worker-harass-only?)
          (>= (length plateau-th-recs) 2))) ; physics: >=2 ready grounded bases evacuate workers via raid-evac instead of suicide A-moving into armies
-  (define leased-def-worker-tags
+  (define requested-def-worker-tags
     (cond
       [(and (not rush-cleared?) (not midgame-multi-base-evac-preferred?)
             (not zerg-prepool-staging-pocket-hold?)
             (< eff-home-def-sup worker-def-sup-cap)
-            (or (pair? eff-in-base-enemies)
+            (or builder-target (pair? eff-in-base-enemies)
                 zerg-prepool-all-evac?
                 (and active-worker-rush-hold? (not pre-combat-worker-rush?) (pair? prev-sticky-def-tags)))
             (pair? workers))
        (define unsafe-charge?
-         (mld:make-worker-charge-check step-fp eff-in-base-enemies plateau-th-recs
-                                       (or active-worker-rush-hold? zerg-prepool-all-evac?)))
+         (if builder-target
+             (builder-charge-check step-fp our-ground-bfs siege-zones builder-target raid-evac-worker-ht)
+             (mld:make-worker-charge-check step-fp eff-in-base-enemies plateau-th-recs
+                                           (or active-worker-rush-hold? zerg-prepool-all-evac?))))
        (define (available-defender? w allow-low-hp?)
          (and (def-worker-base-eligible? w #:allow-low-hp? allow-low-hp? #:min-hp def-worker-min-hp-now)
               (not (in-completed-cannon-zone? (hash-ref w 'x base-x) (hash-ref w 'y base-y)))
@@ -13415,12 +13425,13 @@
           #:evacuating? zerg-prepool-all-evac?
           #:worker-melee? worker-melee?))
        (define max-pull-avail (- n-avail keep-miners))
+       (define pull-targets (if builder-target (list builder-target) eff-in-base-enemies))
        (define (min-rusher-dist-worker w)
          (define wx0 (exact->inexact (hash-ref w 'x base-x)))
          (define wy0 (exact->inexact (hash-ref w 'y base-y)))
-         (if (null? eff-in-base-enemies)
+         (if (null? pull-targets)
              (fast-dist2d base-x base-y wx0 wy0)
-             (for/fold ([best 9999.0]) ([er (in-list eff-in-base-enemies)]) ; physics: 9999 sentinel
+             (for/fold ([best 9999.0]) ([er (in-list pull-targets)]) ; physics: 9999 sentinel
                (flmin best
                       (fast-dist2d wx0 wy0
                                    (exact->inexact (hash-ref er 'x base-x))
@@ -13428,7 +13439,7 @@
        (define raw-pull-n
          (cond
            [early-proxy-cannon-pull?
-            (min max-pull-avail (for/sum ([slot (in-list cannon-plan)]) (cdr slot)))]
+            (min max-pull-avail (for/sum ([slot (in-list proxy-plan)]) (cdr slot)))]
            [lone-worker-harass-only?
             (mld:harass-defender-count step-fp eff-in-base-enemies n-avail max-pull-avail
                                        #:builder-contact? builder-contact?)]
@@ -13498,6 +13509,13 @@
                     (take sorted-fresh (min need-more (length sorted-fresh)))))))
        (append sticky-kept fresh-wids)]
       [else '()]))
+  (define walking-defenders
+    (continue-builder-approach!
+     prepool-l2s step-fp frame builder-target prev-sticky-def-tags
+     (and early-proxy-defense? (null? in-base-enemies) (null? requested-def-worker-tags))
+     def-worker-base-eligible? dead-tags-top our-ground-bfs siege-zones raid-evac-worker-ht))
+  (define leased-def-worker-tags
+    (if (pair? walking-defenders) walking-defenders requested-def-worker-tags))
   (hash-set! (rt-l2-scratch rt) 'v2-sticky-def-worker-tags leased-def-worker-tags)
   (define leased-def-set (list->seteqv leased-def-worker-tags))
   (when (and zerg-prepool-kite-preserve? (pair? leased-def-worker-tags) (>= (length prepool-valid-ring-wps) 4))
@@ -13659,41 +13677,17 @@
   (define wr-surround-handled? (mld:worker-rush-surround-result-handled-surround? wr-surround-res))
   (set! macro-cam-bids (append (mld-cams->fp2 (mld:worker-rush-surround-result-cam-bids wr-surround-res)) macro-cam-bids))
   ;; Use the same target allocation for leasing and issuing attacks.
-  (define proxy-cannon-claimed-wset (mutable-seteqv))
-  (when (and (pair? cannon-plan) (pair? leased-def-worker-tags))
+  (define proxy-cannon-claimed-wset (list->mutable-seteqv walking-defenders))
+  (when (and (pair? proxy-plan) (pair? leased-def-worker-tags))
     (define avail-wrecs (filter-map (lambda (wid) (hash-ref workers-by-id wid #f)) leased-def-worker-tags))
-    (define first-tgt (caar cannon-plan))
-    (when (hash? first-tgt)
-      (define ftx (exact->inexact (hash-ref first-tgt 'x base-x)))
-      (define fty (exact->inexact (hash-ref first-tgt 'y base-y)))
-      (set! macro-cam-bids
-            (cons (fp2:camera-bid 'home-defense (* 0.5 (+ base-x ftx)) (* 0.5 (+ base-y fty)) 1.18 #t 12) ; governor-param: 1.18 co-screen Cannon-pull hold
-                  macro-cam-bids)))
-    (for ([assignment (in-list (cannon:cannon-pull-groups cannon-plan avail-wrecs))])
-      (define tgt (car assignment))
-      (define grp (cdr assignment))
-      (define tid (hash-ref tgt 'id))
-      (define tx (exact->inexact (hash-ref tgt 'x)))
-      (define ty (exact->inexact (hash-ref tgt 'y)))
-      (for ([w (in-list grp)]) (set-add! proxy-cannon-claimed-wset (hash-ref w 'id 0)))
-      (define on-vp-grp
-        (if (and (> tid 0)
-                 (fp2:attention-feedback-fixation-ready? fb-pre)
-                 (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y tx ty 22.5 15.0)) ; physics: 22.5x15.0 target on-screen
-            (filter (lambda (w)
-                      (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
-                                                 (exact->inexact (hash-ref w 'x base-x))
-                                                 (exact->inexact (hash-ref w 'y base-y))
-                                                 22.5 15.0))
-                    grp)
-            '()))
-      (when (for/or ([w (in-list on-vp-grp)]) (not (cannon:attacking-target? w tid)))
-        (set! macro-intents
-              (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                         #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-grp)
-                                         #:ability-id 23 #:target-kind 'unit ; physics: AbilityId.ATTACK = 23
-                                         #:target-x tx #:target-y ty #:target-unit-tag tid)
-                    macro-intents)))))
+    (define groups (cannon:cannon-pull-groups proxy-plan avail-wrecs))
+    (define-values (camera orders)
+      (cannon:proxy-defense-orders groups builder-target base-x base-y eff-cam-x eff-cam-y
+                                   (fp2:attention-feedback-fixation-ready? fb-pre)
+                                   v2-unit-has-move-order-near? fp2:in-fairplay-viewport?))
+    (for-each (lambda (wid) (set-add! proxy-cannon-claimed-wset wid)) leased-def-worker-tags)
+    (when camera (set! macro-cam-bids (append (mld-cams->fp2 (list camera)) macro-cam-bids)))
+    (set! macro-intents (append (mld-intents->fp2 orders) macro-intents)))
 
   ;; Keep healthy defenders on an active breach. Once the workers leave,
   ;; cancel outstanding attack orders through the normal mineral recall.
