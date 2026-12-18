@@ -48,6 +48,64 @@ def example(batch, replay, losses=0, **changes):
 
 
 class ExposureTests(unittest.TestCase):
+    def test_ungraded_practice_requires_real_damage_recurrence_and_matching_forces(
+        self,
+    ):
+        spec = {
+            "our_race": "Protoss",
+            "enemy_race": "Zerg",
+            "patterns": ["ladder-defense"],
+            "scoring_mode": "mineral-defense",
+            "p1_units": [["probe", 16, 0, 0], ["zealot", 1, 2, 0]],
+            "p2_units": [["zergling", 4, 10, 0]],
+        }
+        templates = {"guard": spec}
+
+        def game(n, **changes):
+            return example(
+                1,
+                str(n),
+                mid=n,
+                result=1,
+                baseBuild=75689,
+                outcome={
+                    "worker": [2, 0],
+                    "workerHits": [[[10, "Zergling"], [20, "Roach"]], []],
+                },
+                **changes,
+            )
+
+        a, b, c = game(1), game(2), game(3)
+        b["context"]["sample"][0].clear()
+        c["context"]["static"] = ["PhotonCannon"]
+
+        def picks(rows, local=()):
+            return summarize(local, iter(rows), templates=templates)["diagnostics"]
+
+        self.assertFalse(
+            picks(
+                [
+                    a,
+                    a,
+                    b,
+                    game(4, split="validation"),
+                    game(5, split="trial"),
+                    game(6, gap=0),
+                ]
+            )
+        )
+        data = picks([a, a, b, c])["guard"]
+        self.assertEqual(
+            (data["games"], data["matching_games"], data["credited"]), (3, 1, 1)
+        )
+        self.assertEqual(data["example"], ["1", 1, 0])
+        # A different bot's experience cannot fill this bot's gap.
+        self.assertFalse(picks([a, b, c], [game(7)]))
+        self.assertTrue(picks([a, b, c], [game(7, entry="Other")]))
+        a["outcome"]["workerHits"][0].pop(0)
+        self.assertFalse(picks([a, b, c]))
+        self.assertFalse(picks([b, c, dict(b, mid=8, replay="8")]))
+
     def test_trial_games_never_train_and_practice_stops_at_first_trial_start(self):
         earlier = example("early", "a")
         other = example("early", "b", enemy="C")

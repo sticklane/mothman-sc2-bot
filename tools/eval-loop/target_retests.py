@@ -42,7 +42,7 @@ def verified_reports(run, meta):
     return paths
 
 
-def plan_retest(prior, number, base, candidate, arena, plan):
+def plan_retest(prior, number, base, candidate, arena, plan, *, ids=None):
     meta = read(prior / "job.json")
     require(meta["baseline"] == base.name, "control changed")
     require(meta["candidate"] != candidate.name, "same candidate")
@@ -56,7 +56,7 @@ def plan_retest(prior, number, base, candidate, arena, plan):
         catalog,
         0,
         DEFAULT_IMAGE,
-        plan / "drills.json",
+        ids or plan / "drills.json",
     )
     for key in ("runner_sha256", "catalog_sha256", "opponent_mode"):
         require(previous[key] == manifest[key], "changed " + key)

@@ -11,6 +11,7 @@ import promotion
 from freeze import ROOT, freeze, index
 from loop import read, require
 from scorecard import utc_time
+from trial_games import COVERAGE
 
 # Decide once at a fixed sample size. Dashboard refreshes do not add more looks.
 SAMPLE = 48
@@ -101,6 +102,7 @@ def advance(state, source, head):
         )
         trial = {
             "active": True,
+            "sampling": COVERAGE,
             "candidate": snap.name,
             "baseline": reference["snapshot"],
             "source": fingerprint,

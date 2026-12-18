@@ -33,6 +33,14 @@ def contact_type(name):
     return unit(name).removesuffix("SiegeMode")
 
 
+def credited_losses(outcome, threat):
+    """Count confirmed worker kills by the initial threat, across unit modes."""
+    return sum(
+        contact_type(killer) == threat and killer != "Unknown"
+        for _, killer in outcome.get("workerHits", [[], []])[0]
+    )
+
+
 def local_sample(positions, t, x, y):
     """Last reported position per index in the preceding tracker interval."""
     first = bisect_right(positions, t - POSITION_INTERVAL, key=lambda p: p[0])

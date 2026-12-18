@@ -9,6 +9,9 @@ from pathlib import Path
 
 from loop import digest, read, require
 
+COVERAGE = "coverage-v1"
+TARGET_ELO = 1700
+
 
 def frozen(root, name):
     require(
@@ -126,6 +129,74 @@ def trial_batch(fixtures, completed, reserve, sample):
     return dict(scheduled, matches=matches)
 
 
+def coverage_batch(runtime, original, trial, completed, sample):
+    """Sample only the plan's standard v2 pool, never result-selected rematches."""
+    reserve = reserve_fixtures(runtime, original)
+    require(reserve, "trial needs a matching external plan and policy")
+    details = read(Path(original["plan"]) / "details.json")
+    roster = {r["name"]: r for r in read(runtime.parents[1] / "bots/roster.json")}
+    require(digest(roster) == details["roster"], "trial roster changed since planning")
+
+    def key(row):
+        return tuple(row[k] for k in ("bot", "opponent", "map", "random_seed"))
+
+    # Prefer untried starts to repeatedly scheduling a censored game. Never
+    # inspect scores, winning arms or the parent rotation's recheck choices.
+    attempts = Counter()
+    for path in (runtime / "release/trials/runs").glob("*/job.json"):
+        manifest = path.with_name("fixtures.json")
+        if manifest.is_file():
+            job = read(path)
+            if all(job[arm] == trial[arm] for arm in ("baseline", "candidate")):
+                attempts.update(key(row) for row in read(manifest)["matches"])
+
+    accepted = {tuple(k) for k in completed}
+    pool = challenger_fixtures(
+        {
+            "game_minutes": 45,
+            "matches": [r for r in reserve if not r.get("cheese_profile")],
+        },
+        accepted,
+    )["matches"]
+    entries, opponents, matchups, strengths, maps = (Counter() for _ in range(5))
+    batch = Counter()
+
+    def count(bot, opponent, arena, _seed):
+        foe = roster[opponent]
+        entries[bot] += 1
+        opponents[opponent] += 1
+        matchups[bot, foe["race"]] += 1
+        strengths[bot, foe["elo"] >= TARGET_ELO] += 1
+        maps[bot, arena] += 1
+
+    def rank(row):
+        # Count declared Random separately. A roll is unknown before launch.
+        # Equal ranks keep the original order in the external plan.
+        bot, opponent, arena, _ = key(row)
+        foe = roster[opponent]
+        return (
+            attempts[key(row)],
+            entries[bot],
+            batch[opponent],
+            opponents[opponent],
+            matchups[bot, foe["race"]],
+            strengths[bot, foe["elo"] >= TARGET_ELO],
+            maps[bot, arena],
+            abs(foe["elo"] - TARGET_ELO),
+        )
+
+    for fixture in accepted:
+        count(*fixture)
+    matches = []
+    while pool and len(matches) < min(12, sample - len(accepted)):
+        row = min(pool, key=rank)
+        pool.remove(row)
+        matches.append(row)
+        count(*key(row))
+        batch[row["opponent"]] += 1
+    return {"matches": matches, "sampling": COVERAGE, "roster": details["roster"]}
+
+
 def after_external(source, snapshots, run_pair):
     release = source.parent.parent / "release"
     config = release / "trial.json"
@@ -170,12 +241,19 @@ def after_external(source, snapshots, run_pair):
     previous = evaluate(
         trials, trial["candidate"], trial["baseline"], include_fixtures=True
     )
-    fixtures = trial_batch(
-        fixtures,
-        previous["fixtures"],
-        reserve_fixtures(source.parent.parent, original),
-        SAMPLE,
-    )
+    if "sampling" in trial:
+        require(trial["sampling"] == COVERAGE, "unknown trial sampling policy")
+        fixtures = coverage_batch(
+            source.parent.parent, original, trial, previous["fixtures"], SAMPLE
+        )
+    else:
+        # Keep the sampling rule fixed for trials already in flight.
+        fixtures = trial_batch(
+            fixtures,
+            previous["fixtures"],
+            reserve_fixtures(source.parent.parent, original),
+            SAMPLE,
+        )
     if not fixtures["matches"]:
         return
     # Give both frozen builds the confirmation window. Leave the source

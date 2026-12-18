@@ -8,6 +8,42 @@ from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
 class LoopTests(unittest.TestCase):
+    def test_target_supplement_is_frozen_bounded_and_rotates_past_passing_cases(self):
+        from unittest.mock import patch
+
+        import pair
+        from loop import digest
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            leads = root / "runtime/play/decisions/ladder-drills.json"
+            for p in (leads.parent, root / "tools", root / "job", root / "next", root / "last"):
+                p.mkdir(parents=True)
+            rows = [{"id": k, "patterns": ["ladder-defense"]} for k in "abcde"]
+            pair.save(root / "tools/arena-scenarios.json", {"scenarios": rows})
+            pair.save(root / "details.json", {"catalog": digest(rows), "practice_rotation": True})
+            pair.save(root / "drills.json", {"scenario_ids": ["a"]})
+            (root / "ready").touch()
+            items = {
+                s["id"]: {"games": 5, "matching_games": 1, "credited": 1, "scenario": digest(s)}
+                for s in rows
+            }
+            items["b"]["scenario"] = "stale"
+            items["e"]["games"] = 2
+            pair.save(leads, items)
+            done = {"starts": 3, "last": "01", "retest": False}
+            with patch.object(pair,"HOME",root), patch("situation_exposure.drill_progress") as history:
+                history.return_value = {"c": done}
+                ids = pair.target_ids(root,root,root / "job")
+                self.assertEqual(read(ids)["scenario_ids"], ["a","d"])
+                self.assertEqual(set(history.call_args.args[2]), {"c","d"})
+                history.return_value = {"d": done}
+                self.assertEqual(pair.target_ids(root,root,root / "job"), ids)
+                self.assertEqual(read(ids)["scenario_ids"], ["a","d"])
+                self.assertEqual(read(pair.target_ids(root,root,root / "next"))["scenario_ids"], ["a","c"])
+                history.return_value = {"d": done, "c": done}
+                self.assertEqual(pair.target_ids(root,root,root / "last"), root / "drills.json")
+
     def test_old_target_gets_one_recheck_frozen_for_both_arms(self):
         from unittest.mock import patch
 

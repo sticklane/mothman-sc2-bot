@@ -15,7 +15,7 @@ class TrialGames(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        home = Path(tmp.name)
+        home = Path(tmp.name) / "eval-loop"
         self.root = home / "snapshots"
         self.runtime = home / "runtime"
         self.config = self.runtime / "release/trial.json"
@@ -319,3 +319,77 @@ class TrialGames(unittest.TestCase):
         self.assertEqual(reserve_fixtures(self.runtime, job), [dict(row, map="B")])
         pair.save(self.runtime.parent / "policy.json", dict(policy, epoch="different"))
         self.assertEqual(reserve_fixtures(self.runtime, job), [])
+
+    def test_new_trial_uses_plan_not_result_selected_parent_matches(self):
+        from collections import Counter
+
+        from trial_games import COVERAGE, after_external, coverage_batch
+
+        trial = dict(self.trial, sampling=COVERAGE)
+        policy = {"confirmation_opponents": ["reserved"], "confirmation_maps": []}
+        roster = {
+            str(i): {"name": str(i), "race": race, "elo": elo}
+            for i, (race, elo) in enumerate(
+                (race, elo) for elo in (1100, 1400, 1570, 1710) for race in "PTZ"
+            )
+        }
+        home = self.runtime.parent
+        (home.parent / "bots").mkdir(exist_ok=True)
+        pair.save(home.parent / "bots/roster.json", list(roster.values()))
+        pair.save(home / "policy.json", policy)
+        plan = self.runtime / "plans/block"
+        plan.mkdir(parents=True)
+        pair.save(
+            plan / "details.json",
+            {"policy": digest(policy), "maps": {"A": 1}, "roster": digest(roster)},
+        )
+        rows = [
+            {
+                "bot": "Mothman-" + slot + "2",
+                "map": "A",
+                "random_seed": 1 + int(foe),
+                "p1_mode": "source",
+                "opponent": foe,
+            }
+            for foe in roster
+            for slot in "PTZX"
+        ]
+        pair.save(plan / "external.json", {"matches": rows})
+        # The parent includes a recheck opponent outside the unadapted plan.
+        self.config.unlink()
+        source = self.batch()
+        job = dict(read(source / "job.json"), plan=str(plan))
+        pair.save(source / "job.json", job)
+        pair.save(self.config, trial)
+        with patch("rollout.after_batch"):
+            after_external(source, self.root, pair.arena_pair)
+        manifest = self.calls[-1][3]
+        chosen = manifest["matches"]
+        self.assertEqual(manifest["sampling"], COVERAGE)
+        self.assertEqual(manifest["game_minutes"], 45)
+        self.assertEqual(Counter(r["opponent"] for r in chosen), Counter(roster.keys()))
+        self.assertEqual(
+            Counter(r["bot"] for r in chosen), {"Mothman-" + s + "2": 3 for s in "PTZX"}
+        )
+        self.assertEqual(
+            {(r["bot"][-2], roster[r["opponent"]]["race"]) for r in chosen},
+            {(entry, race) for entry in "PTZX" for race in "PTZ"},
+        )
+        self.assertEqual(roster[chosen[0]["opponent"]]["elo"], 1710)
+        accepted = [
+            [r[k] for k in ("bot", "opponent", "map", "random_seed")] for r in chosen
+        ]
+        # Censored starts stay behind still-untried alternatives.
+        remaining = coverage_batch(self.runtime, job, trial, accepted[1:], 12)
+        self.assertEqual(
+            remaining, coverage_batch(self.runtime, job, trial, accepted[1:][::-1], 12)
+        )
+        self.assertEqual(len(remaining["matches"]), 1)
+        self.assertNotIn(remaining["matches"][0], chosen)
+        self.assertEqual(remaining["matches"][0]["bot"], chosen[0]["bot"])
+        self.assertEqual(
+            coverage_batch(self.runtime, job, trial, accepted, 12)["matches"], []
+        )
+        pair.save(home.parent / "bots/roster.json", [])
+        with self.assertRaisesRegex(ValueError, "roster changed"):
+            coverage_batch(self.runtime, job, trial, [], 12)

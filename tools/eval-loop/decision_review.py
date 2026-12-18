@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from statistics import median
 
-from decision_mining import connect, contact_type, ingest
+from decision_mining import connect, contact_type, credited_losses, ingest
 from decision_pairs import attackers, compare, grade
 from decision_recovery import publish as publish_recovery
 from decision_recovery import training_cases
@@ -134,14 +134,6 @@ def drill_ids(templates, match, role, threat, phase):
         ):
             continue
         yield name
-
-
-def credited_losses(outcome, threat):
-    """Count confirmed worker kills by the initial threat, across unit modes."""
-    return sum(
-        contact_type(killer) == threat and killer != "Unknown"
-        for _, killer in outcome.get("workerHits", [[], []])[0]
-    )
 
 
 def supports_defense(outcome, threat, typical):
@@ -751,9 +743,13 @@ def refresh_locked(out, folder, force=False):
                     }
                 ),
             )
+            templates = {s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]}
             exposure = summarize(
-                encounters(db, out.parent), ladder_games(db, out), latest_trial(db, out.parent)
+                encounters(db, out.parent), ladder_games(db, out),
+                latest_trial(db, out.parent), templates=templates,
             )
+            leads = exposure["diagnostics"]
+            save(folder / "ladder-drills.json", encode(leads))
             exposure["drills"] = {
                 name: pick["practice_history"]
                 for name, pick in json.loads(
@@ -761,6 +757,8 @@ def refresh_locked(out, folder, force=False):
                 ).items()
                 if "practice_history" in pick
             }
+            if leads:
+                exposure["drills"].update(drill_progress(out.parent, templates, leads))
             save(
                 folder / "exposure.js",
                 "const EXPOSURE=" + encode(exposure),

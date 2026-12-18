@@ -6,9 +6,11 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
+from decision_mining import credited_losses
 from decision_pairs import contact_history, signature
+from decision_risk import ARENA_BUILD
 from ladder_worker import reviewed_pairs
-from loop import read, sha
+from loop import digest, read, sha
 from play_review import FPS
 
 
@@ -379,7 +381,84 @@ def coverage(ladder, families, contexts, training):
     ]
 
 
-def summarize(records, ladder=(), trial=None):
+def ladder_drills(ladder, training, templates):
+    """Isolate ungraded ladder losses. These are practice leads, never pro grades."""
+    scenarios = defaultdict(list)
+    for name, spec in templates.items():
+        if (
+            "ladder-defense" not in spec.get("patterns", ())
+            or spec["scoring_mode"] != "mineral-defense"
+        ):
+            continue
+        match = spec["our_race"][0] + "v" + spec["enemy_race"][0]
+        forces = []
+        for side in ("p1_units", "p2_units"):
+            units = Counter()
+            for unit, n, *_ in spec[side]:
+                if unit not in ("scv", "probe", "drone"):
+                    units[unit.replace("-", "").lower()] += n
+            forces.append(units)
+        scenarios[match].append((name, forces))
+    games = defaultdict(set)
+    matches = defaultdict(dict)
+    for r in ladder:
+        ctx = r["context"]
+        if (
+            r["matchup"] not in scenarios
+            or r["split"] != "train"
+            or r["baseBuild"] != ARENA_BUILD
+            or r["gap"] is not None
+            or ctx["role"] != "defend"
+            or ctx["site"] == "fallen base"
+            or ctx.get("scout")
+        ):
+            continue
+        kills = credited_losses(r["outcome"], ctx["threat"])
+        if not kills:
+            continue
+        family, (label, build, detail) = identity(r)
+        if training.get((label[1:], build, detail)):
+            continue
+        # Recurrence is per matchup, phase and threat. A scenario must also
+        # match both sampled armies and completed static defenses in one visit.
+        group = (r["matchup"], family[5], ctx["threat"])
+        games[group].add(r["replay"])
+        sample = [
+            Counter({k.lower(): v for k, v in side.items()}) for side in ctx["sample"]
+        ]
+        sample[0].update(k.lower() for k in ctx["static"])
+        for name, forces in scenarios[r["matchup"]]:
+            if forces == sample:
+                matches[name, group].setdefault(r["replay"], (r, kills))
+    picks = {}
+    for (name, group), examples in matches.items():
+        if len(games[group]) < 3:
+            continue
+        r, kills = next(iter(examples.values()))
+        match, phase, threat = group
+        item = {
+            "match": match,
+            "phase": phase,
+            "threat": threat,
+            "games": len(games[group]),
+            "matching_games": len(examples),
+            "entry": r["entry"],
+            "mid": r["mid"],
+            "example": [r["replay"], r["side"], r["seq"]],
+            "tick": r["tick"],
+            "site": r["context"]["site"],
+            "parallel": r["context"]["parallel"],
+            "opening": r["opening"],
+            "credited": kills,
+            "sample": r["context"]["sample"],
+            "scenario": digest(templates[name]),
+        }
+        if name not in picks or len(examples) > picks[name]["matching_games"]:
+            picks[name] = item
+    return picks
+
+
+def summarize(records, ladder=(), trial=None, *, templates=None):
     pretrial = defaultdict(dict)
     groups = {}
     visited = set()
@@ -527,8 +606,11 @@ def summarize(records, ladder=(), trial=None):
         ]
         row.update({k: len(v) if isinstance(v, set) else v for k, v in values.items()})
         rows.append(row)
+    if templates:
+        ladder = list(ladder)
     return {
         "rows": rows,
+        "diagnostics": ladder_drills(ladder, training, templates) if templates else {},
         "ladder": coverage(ladder, families, contexts, training),
         "trial": trial
         and {

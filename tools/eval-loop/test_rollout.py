@@ -56,6 +56,17 @@ class RolloutTests(unittest.TestCase):
         self.live.update(eligible=True, reasons=[])
         self.assertEqual(self.advance(), "a" * 40)
 
+    def test_new_trial_opts_into_coverage_before_collecting_games(self):
+        (self.state / "trial.json").unlink()
+        self.paired.update(pairs=0, eligible=False, reasons=["need games"])
+        with patch("rollout.freeze", return_value=Path("next")):
+            self.assertEqual(self.advance(), "hold")
+        trial = read(self.state / "trial.json")
+        self.assertEqual(trial["sampling"], "coverage-v1")
+        self.assertEqual(trial["candidate"], "next")
+        self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json"), trial)
+
     def test_no_retry_of_failed_candidate(self):
         self.paired.update(eligible=False, reasons=["no gain"])
         self.assertEqual(self.advance(), "hold")

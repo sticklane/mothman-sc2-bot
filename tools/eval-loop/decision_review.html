@@ -111,6 +111,12 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p><small>Fixtures count different opponent, map and seed combinations. Pro games count distinct references across each row. Only some visits can be scored against them. Follow a link to see a recent example.</small></p>
 <small>For repeated raids and defenses against the same opponent in the same detailed situation, compare the first and latest batches in this split. Use the first visit in each batch and count workers killed or saved over the next 30 seconds. Different seeds and bot versions can affect results.</small>
 </details>
+<details id="ladder-drills" hidden>
+<summary id="ld-title">Which ladder losses need a drill?</summary>
+<p>These worker losses have no pro score or detailed local match. At least three training games had a worker killed by this threat in the same matchup and phase. The second count shows how often the sampled armies and static defenses also fit the drill.</p>
+<p>Each target batch can add one drill, starting with untested situations. The drill recreates the local unit groups at a standard mineral line. Open the replay to check positioning, simultaneous attacks and whether the loss was avoidable.</p>
+<div class="scroll"><table><thead><tr><th>Replay moment</th><th>Defense</th><th>Games with losses</th><th>Matching groups</th><th>Workers killed by threat in this example</th><th>Other contacts</th><th>Drill starts</th><th>Recent worker losses</th></tr></thead><tbody id="ld-rows"></tbody></table></div>
+</details>
 <details id="practice" hidden>
 <summary id="practice-title">How are repeated drills changing?</summary>
 <p id="practice-trend"></p>
@@ -254,6 +260,20 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.trial?.candidate?.length){
  el('more').onclick=()=>{limit+=30;renderTrial()}
  el('rows').onclick=focusReplay
  renderTrial()
+}
+if(typeof EXPOSURE!=='undefined' && Object.keys(EXPOSURE.diagnostics||{}).length){
+ const items=Object.entries(EXPOSURE.diagnostics)
+ $('ladder-drills').hidden=false
+ $('ld-title').textContent=items.length+' drills for worker losses without close comparisons'
+ const units=side=>Object.entries(side).map(([k,n])=>n+' × '+k).join(', ')
+ $('ld-rows').innerHTML=items.map(([id,row])=>{
+  const h=EXPOSURE.drills?.[id]
+  const title=[row.mid,row.entry,row.match,tm(row.tick)].join(' · ')
+  const contact=['defense','raid','field'].filter((_,i)=>row.parallel[i]).join(', ')||'None'
+  const cells=[row.games,row.matching_games,row.credited+' by '+row.threat,contact,h?.starts||0,h?.latest?.slice().reverse().join(' → ')||'Pending']
+  return '<tr><td>'+link(...row.example,title)+'<small>'+esc([row.site,row.phase,row.opening].join(' · '))+'</small></td><td>'+esc(row.sample.map(units).join(' vs '))+'<small>'+esc(id)+'</small></td>'+cells.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>'
+ }).join('')
+ $('ld-rows').onclick=focusReplay
 }
 if(typeof EXPOSURE!=='undefined' && Object.keys(EXPOSURE.drills||{}).length){
  const drills=Object.entries(EXPOSURE.drills)
@@ -507,6 +527,7 @@ $('game').onchange=()=>location.hash=$('game').value
 $('filter').onchange=draw
 function route(){
  if(location.hash==="#practice") $("practice").open=true
+ if(location.hash==="#ladder-drills") $("ladder-drills").open=true
  if(location.hash==="#ladder-practice") $("ladder-practice").open=true
  if(location.hash==="#trial-practice") $("trial-practice").open=true
  if(["#exposure","#risk-progress"].includes(location.hash)) $("exposure").open=true

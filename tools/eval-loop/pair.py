@@ -563,7 +563,7 @@ def review_legacy_plan(lane, base, candidate, plan, out, *, batch=None):
 
 
 def target_ids(plan, candidate, out):
-    """Supplement pre-rotation plans once per job, before either arm launches."""
+    """Freeze both arms' drill list, including at most one ladder diagnostic."""
     original = plan / "drills.json"
     frozen = out / "practice-ids.json"
     if frozen.exists():
@@ -571,32 +571,53 @@ def target_ids(plan, candidate, out):
     if not (plan / "ready").is_file():
         return original
     details = read(plan / "details.json")
-    if details.get("practice_rotation") or not details.get("replay_evidence"):
-        return original
     runtime = HOME / "runtime"
     path = runtime / "play/decisions/practice.json"
-    if not path.is_file():
+    extra = path.with_name("ladder-drills.json")
+    legacy = not details.get("practice_rotation") and details.get("replay_evidence")
+    if not (legacy and path.is_file() or extra.is_file()):
         return original
     from situation_exposure import drill_progress
 
     rows = read(candidate / "tools/arena-scenarios.json")["scenarios"]
     require(digest(rows) == details["catalog"], "target catalog changed")
     ids = read(original)["scenario_ids"]
+    templates = {r["id"]: r for r in rows}
+    regular = read(path) if legacy and path.is_file() else {}
     eligible = {
-        k: v for k, v in read(path).items() if k not in ids and v.get("games", 0) >= 3
+        k: v for k, v in regular.items()
+        if k in templates and k not in ids and v.get("games", 0) >= 3
     }
-    progress = drill_progress(runtime, {r["id"]: r for r in rows}, eligible)
-    overdue = sorted((r["last"], k) for k, r in progress.items() if r["retest"])
-    if not overdue:
+    leads = read(extra) if extra.is_file() else {}
+    fresh = {
+        k: v for k, v in leads.items()
+        if k in templates and k not in ids and v["games"] >= 3
+        and v["matching_games"] and v["scenario"] == digest(templates[k])
+        and "ladder-defense" in templates[k].get("patterns", ())
+    }
+    progress = drill_progress(runtime, templates, eligible | fresh)
+    evidence = {}
+    overdue = sorted((r["last"], k) for k, r in progress.items() if k in eligible and r["retest"])
+    if overdue:
+        _, key = overdue[0]
+        evidence[key] = dict(eligible[key], practice_history=progress[key])
+    # First cover unseen configurations. Then cycle among sparse or failing
+    # starts. Passing cases remain in the ordinary full-catalog rotation.
+    due = []
+    for key, item in fresh.items():
+        history = progress.get(key, {})
+        if history.get("starts", 0) < 3 or history.get("retest"):
+            due.append((history.get("last", ""), -item["matching_games"], -item["games"], -item["credited"], key))
+    if due:
+        key = min(due)[-1]
+        evidence[key] = dict(fresh[key], practice_history=progress.get(key))
+    if not evidence:
         return original
-    _, key = overdue[0]
     save(
         frozen,
         {
-            "scenario_ids": [*ids, key],
-            "replay_evidence": {
-                key: dict(eligible[key], practice_history=progress[key])
-            },
+            "scenario_ids": [*ids, *evidence],
+            "replay_evidence": evidence,
         },
     )
     return frozen
@@ -621,7 +642,8 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     paired = False
     retest = None
     if drill:
-        args = ["--ids", target_ids(plan, cand, out)] if lane == "target" else ["--shard", n]
+        selected = target_ids(plan, cand, out) if lane == "target" else None
+        args = ["--ids", selected] if selected else ["--shard", n]
         args += [
             "--plan",
             plan / "shards.json",
@@ -638,7 +660,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
             if lane == "target" and n > 0 and n % 2 == 0:
                 try:
                     prior = previous_target(out.parent.parent, n)
-                    retest = plan_retest(prior, n, base, cand, ARENA, plan)
+                    retest = plan_retest(prior, n, base, cand, ARENA, plan, ids=selected)
                 except (KeyError, OSError, TypeError, ValueError) as error:
                     save(out / "retest-skipped.json", {"reason": str(error)})
                 else:

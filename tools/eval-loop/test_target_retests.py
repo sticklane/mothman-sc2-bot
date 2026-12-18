@@ -117,6 +117,12 @@ class RetestTests(unittest.TestCase):
             )
             return [call.args for call in invoke.call_args_list]
 
+    def test_retest_uses_frozen_job_supplements(self):
+        save(self.out / "practice-ids.json", {"scenario_ids": ["a", "b", "new", "retired"]})
+        self.run_pair()
+        starts = read(self.out / "repeat-starts.json")
+        self.assertEqual(set(starts), {"a", "b", "retired"})
+
     def test_retest_passes_only_coordinates_and_keeps_the_live_reference(self):
         self.write_run(self.out, [self.a, self.b], [self.a, self.b])
         first, second = self.run_pair(dry=False)
