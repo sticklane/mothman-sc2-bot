@@ -31,7 +31,7 @@ def other_sites(units, center):
         for _, enemy, name, x, y, _, air, ready, *_ in units
         if not enemy and ready and not air and name in HALLS - FLYING_HALLS
     }
-    here = tuple(center)
+    here = tuple(map(int, center))
     if here not in halls or len(halls) < 2:
         return []
     forces = defaultdict(Counter)
@@ -63,7 +63,7 @@ def local(units, center):
             not enemy
             and name in HALLS - FLYING_HALLS
             and not u[6]
-            and (int(x), int(y)) == tuple(center)
+            and (int(x), int(y)) == tuple(map(int, center))
         ):
             hall = True
         if not enemy and name in WORKERS:

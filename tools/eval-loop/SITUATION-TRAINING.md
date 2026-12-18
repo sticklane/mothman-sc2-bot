@@ -106,7 +106,7 @@ The Dec 18 run in `checks/transfer-1022/report` covers 348 games. Its 279 traini
 | Worker loss with two visible fronts | 32 | 118 | 0.20648 | 0.19786 | 0.17141 |
 | Town hall loss with two visible fronts | 32 | 118 | 0.15104 | 0.14964 | 0.10789 |
 
-The two-base slice requires distinct visible forces and includes support units. It can overlap both the busy and other slices. The full model also had lower error on two separately indexed games in `checks/transfer-1022/check/unseen.json`. That small check verifies the frozen evaluation path. It cannot establish a change in playing strength. The next test should use the visible forces to choose matched training cases, checking the actions taken and the outcomes at both sites.
+The two-base slice requires distinct visible forces and includes support units. It can overlap both the busy and other slices. The full model also had lower error on two separately indexed games in `checks/transfer-1022/check/unseen.json`. That small check verifies the frozen evaluation path. It cannot establish a change in playing strength. [The paired practice test](#compare-orders-at-simultaneous-threats) checks the actions taken and the outcomes at both sites.
 
 ### Refresh the sample
 
@@ -142,6 +142,67 @@ python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report"
 - Match 5213716 illustrates why to separate outcomes. At loop 9827, Z2 had 30 Drones near its main. Marines destroyed the Lair at loop 10414. The tracker recorded no local worker deaths at contact or in the following window. Check the building and army losses before crediting a clean defense.
 - Each forecast compares three fits with the same examples, initial weights and training budget. The tracker control masks the extra channels. The next arm adds visible worker counts and injuries. The full arm adds nearby forces, health, support, distance to workers and other occupied sites. The inputs still include tracker evidence, so these are offline diagnostics. Neither network controls play.
 - The two targets are an additional worker death and an enemy-credited grounded town hall kill at the site within 30 seconds. The second fit requires a completed hall at contact. Lower Brier error is better. Compare `game_brier` first and check `window_brier` for sensitivity to long games. Five seeds check training variability on the same replays. Keep `windows.json` and `forecast.json` together for reproduction.
+
+## Compare orders at simultaneous threats
+
+Start with the saved Dec 18 run in `checks/fronts-1049`. Use **Compare orders** in the defense dashboard. **Hall fell, orders elsewhere** shows a specific failure to review. A site lost its town hall, at least one defender's first traceable order went to another threatened site and none went here. This happened in 10 of 75 held-out windows. Four of those sites subsequently received an order in the first five seconds. The bot may have been fighting already or unable to reach the site.
+
+For a fresh study use the arena, capture and report from [the player vision pass](#refresh-the-sample). Keep the unchanged captures from that pass. The worker pass separately samples the same workers through each threat.
+
+```bash
+practice=$(mktemp -d "$arena/eval-loop/runtime/checks/fronts.XXXXXX")
+python3 -B tools/eval-loop/front_orders.py "$arena" "$capture" "$practice/sites.json"
+python3 -B tools/eval-loop/front_practice.py "$practice/sites.json" "$practice/study.json"
+python3 -B tools/eval-loop/front_mining.py "$arena" "$practice" --stage
+mine="$practice/mining"
+python3 -c 'import json,sys
+for game in json.load(open(sys.argv[1]))["games"]:
+    print(game["mid"])' "$mine/in/contacts.json" |
+  xargs -r -n 4 -P 4 podman run --rm --network none \
+    -v "$mine/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$mine/out:/out:rw" \
+    --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+    -B /input/observe_workers.py /input /maps /out
+python3 -B tools/eval-loop/front_mining.py "$arena" "$practice"
+python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report" --practice "$practice"
+```
+
+### What the comparison measures
+
+Take one contact per 30 seconds per game separately for single and simultaneous threats. A simultaneous threat needs a distinct visible enemy unit at each hall, including support units. It can be one army moving between bases. Attach nearby units and future worker deaths to the closest completed grounded hall within 18 tiles at contact. Score every threatened hall once per window. Track move, attack and smart commands with known selections for five seconds. Use the initial positions of mobile targets. An order can be superseded or fail.
+
+Each seed divides training replays in half. Start with the first half and add 64 examples from the other half. Compare random sites, random two-site contacts, and similar two-site contacts. Draw anchors from the first half only. Both paired arms use the same race matchups. Compare both possible site assignments using worker exposure, health, army composition, proximity, air units, static defense and recent changes. Ignore outcomes and orders when matching. Sample without replacement within each arm. Single and parallel checks can overlap in time. They never cross the training and evaluation split.
+
+Keep random practice. Across five seeds, matches were closer by our distance measure but failed to improve either prediction. Lower Brier scores are better. Scores give games equal weight. The 32 held-out games contained 158 threatened sites. The ranking check includes only frames with different outcomes at different sites.
+
+| Held-out outcome | Random sites | Random pairs | Matched pairs |
+| --- | ---: | ---: | ---: |
+| Worker loss | 0.18603 | 0.18623 | 0.18670 |
+| Town hall loss | 0.11863 | 0.11929 | 0.11937 |
+
+### Check when mining can resume
+
+Follow the same workers at contact and at five-second intervals through 25 seconds. Missing tags cannot count as idle. Gather and return include gas. Workers can instead be building, fighting or fleeing. **Idle near minerals** requires the same idle worker within 11 tiles at both final samples, space below ideal mineral saturation and no visible enemy within 18 tiles both times. Check vision, routes, moving threats and actual commands before changing play.
+
+The Dec 18 pass followed 779 sites in 138 games. Of 68 held-out sites with five or more workers at contact and no local worker deaths afterward, 26 had five or more workers with no observed harvest command at any check. Thirteen were in wins. Only four of all 158 held-out sites met the stricter idle and spare capacity check. These are review counts, not estimates of lost minerals.
+
+In 5213716, 30 Drones near the Lair had no gather or return orders at all six samples. The other base still had miners. In the dense capture, none of 93 apparent openings maintained a clear shuttle to the same patch for five seconds. A single clear frame would be weak evidence for sending them back.
+
+In 5212281 the entire tracked group of 14 attackers visibly withdrew. The earlier policy waited for the same timeout used when vision was lost. The new rule requires every unresolved attacker to be visible and moving farther from both the hall and mineral line beyond the raid perimeter. Missing or stationary units keep the ordinary interval. Saturation still checks damage, siege, mines and routes. This is a tactical release condition. The forecast has no authority over live orders.
+
+To compare the saved observations, run this from each checkout with a separate process and temporary compile root. Use the same probe and job in both. For a different case, supply an opening observation, game info and contiguous observations every four loops from start through end using `observe_workers.py --wire`. Set the folder, player side, race, starting hall tag, start and end in the job.
+
+```bash
+probe="$PWD/tools/eval-loop/front-recovery.rktl"
+job="$arena/eval-loop/runtime/checks/fronts-1049/recover.json"
+(
+  cache=$(mktemp -d /tmp/lane_recovery_XXXXXX)
+  trap 'rm -rf "$cache"' EXIT
+  export PLTCOMPILEDROOTS="$cache:"
+  racket -f "$probe" < "$job"
+)
+```
+
+The output shows the local workers, evacuation state, saturation hold and commands. In this test the first Gather for all 11 Drones moved from loop 15560 to 15516. This diagnostic starts with a fresh standard runtime and skips from the opening to loop 15000. Commands do not affect later observations. Validate worker survival, harvest recovery and match results in real games before promotion.
 
 ## Two bases under attack
 

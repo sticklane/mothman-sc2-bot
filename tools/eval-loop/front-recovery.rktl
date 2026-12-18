@@ -1,0 +1,55 @@
+;; Compare commands on the same observations in separate checkouts. The
+;; bot starts at the opening and skips to the start of the recorded window.
+;; Its commands have no effect on subsequent observations.
+(require json)
+(for ([path '("lib/sc2-protobuf-ws.rkt" "lib/bot-runtime.rkt"
+              "lib/fairplay/fairplay-types.rkt")])
+  (namespace-require (path->complete-path path)))
+
+(define job (read-json))
+(define folder (hash-ref job 'folder))
+(define side (hash-ref job 'side))
+(define race (string->symbol (hash-ref job 'race)))
+(define tag (hash-ref job 'hall))
+(define start (hash-ref job 'start))
+(define end (hash-ref job 'end))
+(define (response name)
+  (decode-sc2-response (file->bytes (build-path folder name))))
+(define info (sc2-response-game-info (response "info.pb")))
+(define rt (make-live-bot-runtime #:race race))
+(define roster #f)
+(define last-phase #f)
+(for ([t (in-list (cons 0 (range start (add1 end) 4)))])
+  (define obs (sc2-response-observation (response (format "~a.pb" t))))
+  (unless (and (= t (sc2-observation-game-loop obs))
+               (= side (sc2-player-common-player-id (sc2-observation-player-common obs))))
+    (error 'window "unexpected tick or side at ~a" t))
+  (define h (sc2-observation->runtime-obs-hash
+             obs #:game-info info #:our-player-id side #:configured-race race))
+  (define step (step-live-bot-runtime! rt h))
+  (when (= t start)
+    (define hall (for/first ([u (hash-ref h 'ally-buildings)] #:when (= (hash-ref u 'id) tag)) u))
+    (unless hall (error 'window "missing starting hall"))
+    (set! roster
+          (for/seteqv ([u (hash-ref h 'ally-units)]
+                       #:when (and (memq (hash-ref u 'type) '(drone scv probe))
+                                   (<= (+ (sqr (- (hash-ref u 'x) (hash-ref hall 'x)))
+                                          (sqr (- (hash-ref u 'y) (hash-ref hall 'y))))
+                                       (sqr 18))))
+            (hash-ref u 'id)))
+    (when (set-empty? roster) (error 'window "no local workers"))
+    (displayln (list 'workers (set-count roster))))
+  (when roster
+    (define scratch (rt-l2-scratch rt))
+    (define raid (hash-ref (hash-ref scratch 'v2-raid-evac-state-ht #hash()) tag #f))
+    (define phase
+      (list (cond [(not raid) 'released] [(vector-ref raid 1) 'clearing] [else 'evacuating])
+            (hash-has-key? (hash-ref scratch 'v2-th-threat-schmitt-ht #hash()) tag)))
+    (unless (equal? last-phase phase)
+      (displayln (cons t phase))
+      (set! last-phase phase))
+    (for ([c (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result))])
+      (define tags (filter (lambda (id) (set-member? roster id)) (fairplay-unit-cmd-unit-tags c)))
+      (when (pair? tags)
+        (displayln (list t 'wire (fairplay-unit-cmd-ability-id c)
+                         (fairplay-unit-cmd-target-unit-tag c) tags))))))

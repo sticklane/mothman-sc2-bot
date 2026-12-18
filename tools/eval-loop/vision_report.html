@@ -40,6 +40,14 @@ th,td{padding:9px;text-align:right;border-bottom:1px solid #334958}th:first-chil
 <div class="scroll"><table><thead><tr><th>Outcome</th><th>Games</th><th>Tracker</th><th>+ Workers</th><th>+ Forces</th></tr></thead><tbody id="scores"></tbody></table></div>
 <p>Busy means another tracker contact within the past 30 seconds or at this instant, excluding scout defenses. A town hall must be standing at contact to enter the town hall forecast.</p>
 </details>
+<details id="practice" hidden>
+<summary>Where did defenders go when two bases were threatened?</summary>
+<p id="response"></p>
+<p id="workforce" hidden></p>
+<p>Each row below compares 30-second forecasts on the same held-out games. Lower scores are better. The paired groups use the same race matchups. Matching also looks for similar forces and exposed workers at both sites.</p>
+<div class="scroll"><table><thead><tr><th>Outcome</th><th>Random sites</th><th>Random pairs</th><th>Matched pairs</th></tr></thead><tbody id="trials"></tbody></table></div>
+<p>Choose “Compare orders” to see both bases. We sample once per 30 seconds per replay. Each unit and worker loss goes to the closest standing base at contact within 18 tiles. The regular cards use overlapping circles, so their counts can differ.</p>
+</details>
 <section>
 <h2>Review the decisions</h2>
 <div class="filters">
@@ -69,6 +77,28 @@ const total=rows=>new Set(rows.flatMap(r=>r.hall_deaths.map(t=>[r.mid,t,...r.xy]
 const all=data.rows.sort((a,b)=>b.mid-a.mid||a.tick-b.tick);
 el("scope").textContent=games(all)+" ladder replays · SC2 build "+data.build+" · Snapshot "+data.date;
 el("lead").textContent=total(all.filter(quiet))+" of "+total(all)+" recorded town hall losses had no local worker deaths. "+total(all.filter(r=>quiet(r)&&r.result===1))+" of those happened in wins.";
+const elsewhere=r=>r.fronts?.some(f=>f.hall.length&&!f.first)&&r.fronts.some(f=>f.first);
+const waiting=f=>f.track?.waiting>0;
+const downtime=f=>!f.lost&&f.track?.no_harvest>=5;
+if(data.practice){
+ el("practice").hidden=false;
+ el("scenario").add(new Option("Compare orders","orders"));
+ el("scenario").add(new Option("Hall fell, orders elsewhere","elsewhere"));
+ const held=all.filter(r=>r.fronts&&r.split==="validation");
+ const sites=held.flatMap(r=>r.fronts);
+ if(data.mining){
+  el("scenario").add(new Option("5+ off mining, no later worker deaths","downtime"));
+  el("scenario").add(new Option("Idle near minerals","waiting"));
+  el("workforce").hidden=false;
+  el("workforce").textContent=sites.filter(downtime).length+" held-out sites lost no local workers after contact but had at least five workers with no harvest order in all six samples. Evacuation, repairs and construction can explain time away. Missing workers are excluded from this count. At "+sites.filter(waiting).length+" held-out sites, at least one worker was idle within 11 tiles at both 20 and 25 seconds while the hall had spare capacity and no visible enemy within 18 tiles. Check the route and recent threats before calling this a missed opportunity.";
+ }
+ el("response").textContent=held.length+" simultaneous threats in "+games(held)+" held-out games. In "+held.filter(elsewhere).length+" windows a town hall fell with first orders aimed elsewhere. Across all "+sites.length+" threatened bases, "+sites.filter(s=>s.hall.length).length+" halls fell. Each training run added "+data.budget+" examples.";
+ for(const [k,label] of [["lost","Worker loss"],["hall_deaths","Town hall loss"]]){
+  const tr=add(el("trials"),"tr","");
+  add(tr,"td",label);
+  for(const arm of ["uniform","paired","matched"])add(tr,"td",data.practice[k].parallel.brier.mean[arm].toFixed(5));
+ }
+}
 const samples=Object.values(data.coverage);
 const sum=k=>samples.reduce((n,v)=>n+v[k],0);
 el("visibility").textContent="Among "+sum("windows")+" busy defenses, "+sum("tracker_empty")+" had no local enemy force in tracker samples. Player vision showed units in "+sum("visible_despite_empty")+" of those cases.";
@@ -95,12 +125,37 @@ function card(r){
  detail(c,"Enemy about 2 seconds earlier",troops(r.prior));
  detail(c,"Enemy at contact",troops(r.attackers));
  detail(c,r.workers+" workers nearby · Our forces",troops(r.defenders));
- if(r.other.length)detail(c,"Also visible at other bases",r.other.map(s=>troops(s.types)).join(" / "));
+ if(r.fronts){
+  add(a,"h3","First five seconds of orders");
+  for(const f of r.fronts){
+   const box=add(a,"div","","cols");
+   detail(box,"Base "+f.xy.join(", ")+" · "+f.workers+" workers",troops(f.ours)+" vs "+troops(f.enemy));
+   detail(box,"Defenders ordered here",f.delay===null?"No traceable order":f.first+" on first order · "+f.units+" in total · earliest at "+(f.delay/22.4).toFixed(1)+"s");
+   detail(box,"Next 30 seconds", (f.hall.length?"Hall fell at "+time(f.hall[0]):"No hall kill recorded")+" · "+f.lost+" workers lost");
+  }
+  if(r.fronts[0].track){
+   for(const f of r.fronts.filter(waiting)){
+    add(a,"p","At "+f.xy.join(", ")+", "+f.track.waiting+" nearby workers had no orders at 20 and 25 seconds. The base was short "+f.track.spare.join(" and ")+" miners at those checks. No enemy was visible within 18 tiles of the base at either check.","warn");
+   }
+   const summary=add(a,"details","");
+   add(summary,"summary","Worker orders over time");
+   add(summary,"p","Each cell shows workers gathering or returning resources, followed by workers still observed from that base. We follow the same workers even after they move. The six snapshots cannot measure resources lost or uninterrupted idleness.");
+   const table=add(add(summary,"div","","scroll"),"table","");
+   const tr=add(table,"tr","");
+   for(const label of ["Base","0s","5s","10s","15s","20s","25s","No harvest seen","No orders seen"])add(tr,"th",label);
+   for(const f of r.fronts){
+    const t=f.track;
+    const line=add(table,"tr","");
+    for(const field of [f.xy.join(", "),...t.samples.map(([seen,work])=>work+"/"+seen),t.no_harvest,t.idle])add(line,"td",field);
+   }
+  }
+  add(a,"small","Counts include move, attack and smart orders by units visible at contact. We use targets’ contact positions. Orders can change and do not prove arrival. Existing orders and automatic fire may leave no new command.");
+ }else if(r.other.length)detail(c,"Also visible at other bases",r.other.map(s=>troops(s.types)).join(" / "));
 }
 let page=0;
 const size=8;
 function render(){
- const filter={quiet,hall:r=>r.hall_deaths.length,both:r=>r.other.length,missed:r=>r.empty&&Object.keys(r.attackers).length,all:()=>true}[el("scenario").value];
+ const filter={quiet,waiting:r=>r.fronts?.some(waiting),downtime:r=>r.fronts?.some(downtime),orders:r=>r.fronts,elsewhere,hall:r=>r.hall_deaths.length,both:r=>r.other.length,missed:r=>r.empty&&Object.keys(r.attackers).length,all:()=>true}[el("scenario").value];
  const rows=all.filter(r=>filter(r)&&[["bot","entry"],["match","match"],["result","result"],["split","split"]].every(([id,k])=>!el(id).value||el(id).value===String(r[k])));
  el("counts").textContent=rows.length+" situations in "+games(rows)+" games";
  el("cards").replaceChildren();
