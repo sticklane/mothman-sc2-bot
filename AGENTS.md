@@ -1,5 +1,13 @@
 # Mothman SC2 Bot Workspace Agent Rules
 
+## Keep long training runs efficient
+
+- Start with the current entry in `~/sc2-local-arena/AGENT-HANDOFF.md`. Stop at the next heading. Verify the live job, current revision and relevant results. Read older entries only to answer a specific question. Keep the latest entry short with the revision, evidence path, open process handles and next decision.
+- Pick one question that can change a release or training decision. Reuse existing replay captures, cached builds and benchmark results when their input hashes still match. Record what changed. Avoid repeating a study just because a turn ended.
+- Use counts and file names first. Narrow searches by path and symbol. Start with about 20 matching lines and 160 characters per line. Parse large JSON and logs locally. Save full output under the arena checks directory and return the result, failing case and path. Expand when diagnosis requires it. Read the required architecture rules once per context and revisit the relevant section when needed.
+- When parallel work is authorized, use a low-cost model such as `gpt-6-luna` for independent lookups, counting and focused test runs. Give each agent a small brief and distinct files, without copying the long session. Ask for evidence and a short conclusion. One agent integrates and runs the shared gates.
+- For long jobs, save the handle, wait on it and inspect the exit result. Avoid frequent status polls. If only a scheduled job remains, use its next event to time the check. Keep required tests, release evidence and failure reporting intact.
+
 ## 1. Bot Architecture & Code Layering (Authoritative in `lib/AGENTS.md`)
 All production bot code under `lib/`, `bots/`, and `sim/` follows a strict 5-layer downward DAG (`Layer 0 Wire/Governor` <- `Layer 1 Unified Frame Perception` <- `Layer 1.5 7-Dim OWM Belief` <- `Layer 2 Declarative Macro Plan & Single-Authority Escrow` <- `Layer 3 Unified Operation Controller` <- `Layer 4 Tactical Micro/Spellcasters/Transports`), orchestrated by a thin shell in `lib/bot-runtime.rkt`.
 
