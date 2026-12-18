@@ -2081,10 +2081,17 @@
   ;; ===========================================================================
   ;; Sec 1: Idle Worker Recovery (NEVER throttled by APM backoff!)
   ;; ===========================================================================
+  ;; A large defense pull at one line does not own idle workers at
+  ;; another. Keep the single-base rush hold. During a multi-base pull
+  ;; allow only local jobs at completed, unthreatened lines with a
+  ;; per-worker route check. The roster already excludes tactical leases.
+  (define local-recovery?
+    (and heavy-rush? fp (pair? ready-townhalls) (pair? (cdr ready-townhalls))
+         (pair? online-ready-townhalls)))
   (cond
-    [(and (not heavy-rush?) (pair? idle-workers) (pair? owned-base-minerals))
+    [(and (or (not heavy-rush?) local-recovery?) (pair? idle-workers) (pair? owned-base-minerals))
      (cond
-       [(<= cur-loop 2688) ; pro-data: <=2:00 early-game immediate idle worker recovery
+       [(and (not local-recovery?) (<= cur-loop 2688)) ; pro-data: <=2:00 early-game immediate idle worker recovery
         (define candidate-mins
           (if (pair? under-townhalls)
               (minerals-near-th (first under-townhalls))
@@ -2161,7 +2168,12 @@
           (cond
             [(null? safe-online-townhalls) (assign! 0 owned-base-minerals)]
             [else
-             (define ordered (sort safe-online-townhalls fl< #:key distance #:cache-keys? #t))
+             (define destinations
+               (if local-recovery?
+                   (filter (lambda (th) (fl<= (distance th) SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST))
+                           online-ready-townhalls)
+                   safe-online-townhalls))
+             (define ordered (sort destinations fl< #:key distance #:cache-keys? #t))
              (for*/or ([open? '(#t #f)] [th (in-list ordered)] #:when (eq? open? (vacant? th)))
                (define key (sat-base-info-tag th))
                (and (assign! key (minerals-near-th th))

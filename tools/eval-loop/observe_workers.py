@@ -1,0 +1,252 @@
+"""Replay archived parallel defenses through the local SC2 engine under player vision."""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+BUILD = 75689
+STEP = 11
+PRE = 224
+POST = 1344
+WORKERS = {45, 84, 104}
+HALLS = {18, 59, 86, 100, 101, 130, 132}
+
+
+@contextmanager
+def client(home, tmp):
+    from s2clientprotocol import sc2api_pb2 as sc
+    from websockets.sync.client import connect
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    exe = home / f"Versions/Base{BUILD}/SC2_x64"
+    proc = subprocess.Popen(
+        [
+            str(exe),
+            "-listen",
+            "127.0.0.1",
+            "-port",
+            str(port),
+            "-dataDir",
+            str(home),
+            "-tempDir",
+            tmp,
+        ],
+        cwd=home,
+        stdout=subprocess.DEVNULL,
+        env=dict(os.environ, HOME=tmp),
+    )
+    try:
+        for _ in range(150):
+            if proc.poll() is not None:
+                raise RuntimeError(f"SC2 exited with {proc.returncode}")
+            try:
+                ws = connect(
+                    f"ws://127.0.0.1:{port}/sc2api", max_size=None, ping_interval=None
+                )
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise TimeoutError("SC2 startup")
+        with ws:
+
+            def rpc(**request):
+                ws.send(sc.Request(**request).SerializeToString())
+                result = sc.Response.FromString(ws.recv(timeout=210))
+                if result.error:
+                    raise RuntimeError(list(result.error))
+                return result
+
+            if rpc(ping=sc.RequestPing()).ping.base_build != BUILD:
+                raise ValueError("unexpected SC2 build")
+            yield rpc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def ticks(contacts):
+    return sorted(
+        {
+            c["tick"] + dt
+            for c in contacts
+            for dt in range(-PRE, POST + 1, STEP)
+            if c["tick"] + dt >= 0
+        }
+        | {c["tick"] for c in contacts}
+    )
+
+
+def frame(obs, side):
+    if obs.player_common.player_id != side:
+        raise ValueError("unexpected observer")
+    workers, halls, enemies, minerals = [], [], [], []
+    for u in obs.raw_data.units:
+        if u.display_type != 1:
+            continue
+        pos = [round(u.pos.x, 2), round(u.pos.y, 2)]
+        if u.alliance == 4:
+            enemies.append([u.unit_type, *pos, u.tag])
+        elif u.alliance == 3 and u.mineral_contents:
+            minerals.append([u.tag, *pos])
+        elif (
+            u.owner == side
+            and u.unit_type in HALLS
+            and u.build_progress == 1
+            and not u.is_flying
+        ):
+            halls.append([u.tag, *pos, u.assigned_harvesters, u.ideal_harvesters])
+        elif u.owner == side and u.unit_type in WORKERS:
+            order = u.orders[0] if u.orders else None
+            workers.append(
+                [
+                    u.tag,
+                    *pos,
+                    order.ability_id if order else 0,
+                    order.target_unit_tag if order else 0,
+                    list(u.buff_ids),
+                ]
+            )
+    return {
+        "tick": obs.game_loop,
+        "workers": workers,
+        "halls": halls,
+        "enemies": enemies,
+        "minerals": minerals,
+    }
+
+
+def observe(rpc, path, level, game):
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    side = game["side"]
+    started = rpc(
+        start_replay=sc.RequestStartReplay(
+            replay_path=str(path.resolve()),
+            map_data=level,
+            observed_player_id=side,
+            disable_fog=False,
+            options=sc.InterfaceOptions(raw=True),
+        )
+    ).start_replay
+    if started.HasField("error"):
+        raise ValueError(str(started))
+    cur = 0
+    for tick in ticks(game["contacts"]):
+        while cur < tick:
+            step = min(1000, tick - cur)
+            rpc(step=sc.RequestStep(count=step))
+            cur += step
+            # SC2 can defer simulation until the first observation.
+            # Bound work per response when seeking into a long game.
+            if cur < tick:
+                observed = rpc(observation=sc.RequestObservation()).observation
+                if observed.player_result:
+                    return
+                if observed.observation.game_loop != cur:
+                    raise ValueError("replay clock mismatch while seeking")
+        data = rpc(observation=sc.RequestObservation()).observation
+        if data.player_result:
+            return
+        if data.observation.game_loop != tick:
+            raise ValueError("replay clock mismatch")
+        yield frame(data.observation, side)
+
+
+def capture(args, game):
+    import mpyq
+
+    mid = game["mid"]
+    path = args.input / f"{mid}.SC2Replay"
+    replay = path.read_bytes()
+    if hashlib.sha256(replay).hexdigest() != game["sha"] or game["side"] not in (1, 2):
+        raise ValueError("invalid replay or side")
+    meta = json.loads(mpyq.MPQArchive(str(path)).read_file("replay.gamemetadata.json"))
+    if meta["BaseBuild"] != f"Base{BUILD}":
+        raise ValueError("unsupported replay build")
+    level = (args.maps / Path(meta["MapName"]).name).read_bytes()
+    with tempfile.TemporaryDirectory() as tmp, client(args.home, tmp) as rpc:
+        frames = list(observe(rpc, path, level, game))
+    if not frames:
+        raise ValueError("no observations")
+    dest = args.out / f"{mid}.json.gz"
+    with gzip.open(dest, "xt") as stream:
+        json.dump(
+            {
+                "game": game,
+                "frames": frames,
+                "build": BUILD,
+                "map_sha256": hashlib.sha256(level).hexdigest(),
+            },
+            stream,
+        )
+    print(mid, len(frames), frames[0]["tick"], frames[-1]["tick"], flush=True)
+
+
+def stage(study, arena, dest):
+    """Copy only the replays selected for training and verify each digest."""
+    games = json.loads((study / "contacts.json").read_text())["games"]
+    files = []
+    for game in games:
+        mid = game["mid"]
+        if type(mid) is not int:
+            raise ValueError("expected numeric ladder id")
+        source = next(
+            (
+                path
+                for path in arena.glob(f"replay-review-*/{mid}.SC2Replay")
+                if hashlib.sha256(path.read_bytes()).hexdigest() == game["sha"]
+            ),
+            None,
+        )
+        if source is None:
+            raise ValueError(f"no matching replay for {mid}")
+        files.append(source)
+    dest.mkdir()
+    for path in files:
+        shutil.copyfile(path, dest / path.name)
+    shutil.copyfile(__file__, dest / "observe_workers.py")
+    (dest / "contacts.json").write_text(json.dumps({"games": games}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("maps", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("matches", type=int, nargs="*")
+    parser.add_argument("--home", type=Path, default=Path("/root/StarCraftII"))
+    parser.add_argument(
+        "--stage", action="store_true", help="prepare STUDY ARENA NEW_DIRECTORY"
+    )
+    args = parser.parse_args()
+    if args.stage:
+        if args.matches:
+            parser.error("use --stage with STUDY ARENA NEW_DIRECTORY only")
+        stage(args.input, args.maps, args.out)
+        return
+    games = json.loads((args.input / "contacts.json").read_text())["games"]
+    if set(args.matches) - {g["mid"] for g in games}:
+        parser.error("requested match outside study")
+    for game in games:
+        if not args.matches or game["mid"] in args.matches:
+            capture(args, game)
+
+
+if __name__ == "__main__":
+    main()

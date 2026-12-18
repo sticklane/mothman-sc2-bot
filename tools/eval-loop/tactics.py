@@ -158,6 +158,8 @@ def _two_base_problem(row):
         return "invalid two-base diagnostics"
     if errors:
         return ", ".join(errors)
+    if type(row.get("start_loop")) is not int or row["start_loop"] < 0:
+        return "invalid two-base start loop"
     if row.get("two_base_valid") is not True or any(
         not isinstance(data, dict) or data.keys() != set(sites)
         for data in (setup, metrics)
@@ -339,6 +341,10 @@ def _difference(report, row, base_report, base_row):
             continue
         if not row.get(key) or not base_row.get(key):
             return f"scenario {key} missing"
+    # These drills run in isolated lobbies. A different setup tick can
+    # change the opening worker orders even with the same attack offset.
+    if "two_base_setup" in row and row.get("start_loop") != base_row.get("start_loop"):
+        return "scenario start_loop differs"
     for key in REQUIRED_FIXTURE + OPTIONAL_FIXTURE:
         if row.get(key) != base_row.get(key):
             return f"scenario {key} differs"

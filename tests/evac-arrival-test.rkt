@@ -211,3 +211,51 @@
   (check-equal? (picks #f) '(1))
   (hash-remove! evacuating 2)
   (check-equal? (picks #t) '(2)))
+
+;; Hold a second line under fire after the main clears. Inject arrivals
+;; and feed each emitted Gather back into the next observation. This
+;; exercises the real defense roster, camera and command budget.
+(test-case "A large defense pull leaves local mining open for free arrivals"
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define (unit tag type x y hp)
+    (hash 'id tag 'type type 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
+  (define patches
+    (for*/list ([x '(34.0 72.0)] [i (in-range 8)])
+      (hash-set* (unit (+ (if (< x 40) 8000 9000) i) 'mineral-field x (+ 36.5 i) 1500)
+                 'minerals 1500 'mineral-contents 1500)))
+  (define gathers (make-hasheqv))
+  (define scratch (rt-l2-scratch rt))
+  (for ([dt (in-range 0 636 4)])
+    (define arrived? (>= dt 244))
+    (define workers
+      (for/list ([i (in-range 32)])
+        (define tag (+ 100 i))
+        (define home? (< i 16))
+        (define mining? (or home? (zero? dt) (hash-has-key? gathers tag)))
+        (hash-set* (unit tag 'probe (cond [home? 36.0] [arrived? 42.5] [else 69.0])
+                         (+ 36.5 (* 0.45 (modulo i 16))) 40)
+                   'shield 20 'order-ability-id (cond [mining? 3666] [arrived? 0] [else 16])
+                   'order-target-id (if mining?
+                                        (hash-ref gathers tag (+ (if home? 8000 9000) (modulo i 8)))
+                                        0))))
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Terran 'frame (+ 3332 dt)
+            'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0 'natural-x 66.0 'natural-y 40.0
+            'minerals 0 'gas 0 'supply-used 32 'supply-cap 40 'worker-supply 32
+            'expansion-pads '((40.0 . 40.0) (66.0 . 40.0))
+            'ally-buildings (list (unit 200 'nexus 40.0 40.0 1000) (unit 201 'nexus 66.0 40.0 1000))
+            'mineral-patches patches 'ally-units workers 'enemy-units
+            (append (if (< dt 172) (list (unit 400 'reaper 38.0 40.0 60)) '())
+                    (for/list ([i (in-range 6)]) (unit (+ 300 i) 'marine 72.0 (+ 37.0 i) 45))
+                    (list (unit 500 'cyclone 72.0 40.0 120)))))
+    (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+    (define commands (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+    (define leases (hash-ref scratch 'v2-sticky-def-worker-tags '()))
+    (for* ([cmd (in-list commands)]
+           #:when (and arrived? (= (fairplay-unit-cmd-ability-id cmd) 3666))
+           [tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 116 tag 131))
+      (check-false (memv tag leases))
+      (define target (fairplay-unit-cmd-target-unit-tag cmd))
+      (check-true (<= 8000 target 8007))
+      (when (>= (length leases) 6) (hash-set! gathers tag target))))
+  (check-true (positive? (hash-count gathers))))

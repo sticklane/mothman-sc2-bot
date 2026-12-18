@@ -45,6 +45,7 @@ def dual_defense():
     return scenario(
         "sc2-def-dual-workers",
         two_base_valid=True,
+        start_loop=72,
         two_base_setup={
             "main": {"xy": [33.5, 138.5], "workers": 8, "attackers": 4, "defenders": 1},
             "natural": {"xy": [51.5, 125.5], "workers": 4, "attackers": 2, "defenders": 0},
@@ -83,6 +84,17 @@ class TacticsTests(unittest.TestCase):
         [pair] = self.pair(report(new), report(base))
         self.assertIsNone(pair["delta"])
         self.assertIn("two_base_setup differs", pair["comparison"])
+
+    def test_two_base_start_clock_is_part_of_the_fixture(self):
+        row = dual_defense()
+        row["start_loop"] = 68
+        [pair] = self.pair(report(row), report(dual_defense()))
+        self.assertIn("start_loop differs", pair["comparison"])
+        self.assertIsNone(pair["delta"])
+        del row["start_loop"]
+        [pair] = self.pair(report(row), report(dual_defense()))
+        self.assertIn("invalid two-base start loop", pair["diagnostic"])
+        self.assertIsNone(pair["delta"])
 
     def test_two_base_reports_the_reason_for_a_rejected_setup(self):
         for valid in (False, True):

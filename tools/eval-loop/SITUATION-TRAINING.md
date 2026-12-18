@@ -93,7 +93,47 @@ Dec 17 pilot on Acropolis, one pair per spawn. Both sides first issued accepted 
 
 All four missed the provisional economy target. The candidate gathered more minerals in both pairs but lost three more workers in the second. Neither version recorded a mining order for any original natural worker after the first window. In the first candidate game all 16 survived and were idle in every observation from loop offset 448 onward.
 
-**Next test.** The drill disables macro. Check full games for the same failure with macro enabled. Track the original workers after the threat leaves, whether a safe mineral patch is available, which controller owns each worker, and the first accepted gather order and deposit. Check both successful defenses and losses. If workers remain assigned to a finished defense, test releasing them in the operations controller. If they are free but receive no gather order, inspect economic reassignment. If only the isolated drill stalls, repair the drill before scoring recovery. Hold back fresh games for validation.
+## Verify mining in full games
+
+The build-order engine is off in isolated drills. Worker saturation still runs. The drill also uses the opening game clock. Neither its tactical leases nor its economy necessarily match a later ladder game.
+
+To inspect a saved study, set `study` to the directory printed by `situation_study.py`. These commands stage only training games with matching hashes. They run on the arena host with the existing SC2 image, player vision and no external network. Use a fresh output directory. To retry an incomplete capture, append only the missing match IDs to the Podman command.
+
+```bash
+audit=$(mktemp -d "$arena/eval-loop/runtime/checks/worker-return-XXXXXXXX")
+python3 -B tools/eval-loop/observe_workers.py --stage "$study" "$arena" "$audit/input"
+mkdir "$audit/results"
+podman run --rm --network none -v "$audit/input:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$audit/results:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out
+python3 -B tools/eval-loop/mining_return.py "$audit/results" "$audit/input" > "$audit/return.json"
+```
+
+The reader expects SC2 build 75689. It checks the observed player and clock. It samples about twice a second from ten seconds before contact through the following minute or replay end. Keep the compressed observations so another agent can check the classification without running SC2 again.
+
+1. Start with a gather order targeting minerals or a return order carrying minerals within 11 tiles of the contact hall, ten to five seconds before contact. Look for a Move there between five seconds before contact and ten seconds after it. These are possible evacuations. Other jobs can also cause a Move.
+2. Follow each full worker tag until missing. Record arrival within 11 tiles of a different completed grounded hall after leaving the original radius. A missing worker can be inside a refinery, building or dead. Report missing follow-up separately.
+3. Check the first observed mineral order after arrival. Also look for an empty worker picking up new mineral cargo and later losing that cargo near a hall. That transition is evidence for a trip. It cannot measure the exact deposit. Separately flag ten seconds of consecutive idle observations near a hall without a visible enemy within 15 tiles. This distance is a review filter. It cannot establish route safety.
+4. Count observations by worker and contact. Games can contain several contacts, and a worker may recur. Keep match IDs, sites and wins. Check replays before attributing a delay to controller ownership, a blocked path, the camera budget or unavailable jobs.
+
+The Dec 18 audit covered 38 contacts in 14 ladder games. We saw 75 prior miners move and 34 reach another hall across four games. Six had a mineral order within ten seconds of arrival. All 28 others had the full ten seconds of follow-up. Twelve showed new cargo clearing near a hall during the observation window. Twenty-five had a sustained idle interval without a nearby visible enemy, including eight workers in a win. The table counts distinct tags within each listed contact.
+
+| Match | Bot | Contact | Arrived | Mineral order by 10 s | Idle for 10 s |
+| --- | --- | --- | --- | --- | --- |
+| 5207786 | P2 | 25 | 18 | 6 | 12 |
+| 5207862 | Z2 | 65 | 5 | 0 | 5 |
+| 5210355 | PC | 229 | 8 | 0 | 8 |
+| 5211630 | XC | 23 | 3 | 0 | 0 |
+
+## Test the defense pull separately
+
+A controlled test showed that a large worker defense could suppress mining for unrelated idle workers. Saturation already excludes tactical leases. During a large pull with two or more completed bases, let free idle workers take a local job only at a completed, unthreatened line after checking their route. Keep the single-base hold. The full games above establish the symptom. Their replays cannot identify internal leases. Investigate later-game recovery separately, including the cost of transferring to a distant vacancy when the nearby line is full.
+
+Run `tests/worker-saturation-policy-test.rkt` for the opening and later clock controls. Repeat the two spawn commands above with baseline `candidate-b890393254899d74f6c8`, candidate `candidate-6cfe017ca6d5f58dc3df` and the same shared harness. Keep retries and record the absolute setup loop as well as both attack offsets. We discovered that an earlier setup tick could change opening orders. The scorer now excludes mismatched start loops. This also disqualifies the second pair in the original pilot, which started at 72 and 76.
+
+On Dec 18 we played three pairs per spawn. Across all six pairs, minerals gathered rose from 1,230 to 2,200 and Probe deaths rose from 7 to 17. One pair started at 72 and 68 and is excluded under the new rule. In the remaining five, minerals rose from 1,035 to 2,020 and deaths from 7 to 13. Mean mining order share among the original natural workers rose from 1.3% to 39.8%. The candidate gathered more minerals in all five, but every game missed the provisional economy target. The exclusion rule was added after inspecting results. Repeat on new starts before making a release decision.
+
+**Next experiment.** Inspect escape moves before arrival. The dead Probes in the candidate drills had no recorded new gather command after the attack began. Check whether camera time for recovering workers delayed escape clicks for other workers. Compare command timing, path exposure and arrivals with the same controller and a full game clock. Keep release evidence separate.
 
 ## Decide what changes next
 
@@ -108,4 +148,4 @@ All four missed the provisional economy target. The candidate gathered more mine
 
 For every experiment record the bot, matchup, build, source game and sequence IDs, intended decision, chosen layer, snapshot pair, seeds, game count, observed commands, worker losses, mining uptime and trade. Compare versions on several starts and separate control drift. Multiple encounters from one replay share a game outcome. Report distinct games and opponents. Never count clips as independent ladder wins.
 
-The next agent should first inspect the most frequent uncovered cases, run the two-base pilot, check the two cohorts and orders in both replays, then test a single behavioral change against a frozen control. Keep diagnostic cases outside promotion evidence. Continue the normal release gates in [ROLLOUT.md](ROLLOUT.md). A positive result on one seed cannot authorize a weight change or ladder release.
+Use the next uncovered situation to test a single behavioral change against a frozen control. Keep diagnostic cases outside promotion evidence. Continue the normal release gates in [ROLLOUT.md](ROLLOUT.md). A positive result on one seed cannot authorize a weight change or ladder release.

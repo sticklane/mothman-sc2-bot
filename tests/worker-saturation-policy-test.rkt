@@ -215,6 +215,34 @@
                (not (memv 312 all-cmd-tags)))
           (format "L66-WS(4): Sec 0b urgent coalesced evac + Sec 1 idle rescue skips excluded/leased (gds=~a)" gds)))
 
+;; A defense pull on one line should leave free workers at the other
+;; line able to mine. A vacant distant line must not lure them away.
+(for ([frame '(1500 3400)])
+  (define (recover #:near-threat [near-threat #f] #:fire? [fire? #f] #:single? [single? #f])
+    (define near (mk-b 1 40.0 40.0 #:patches '(501) #:asgn 16 #:threat near-threat))
+    (define far (mk-b 2 70.0 40.0 #:patches '(502) #:asgn 0))
+    (define fp
+      (build-frame-perception
+       frame '() '()
+       (if fire? (list (hash 'id 888 'type 'marine 'x 34.0 'y 40.0 'hp 45)) '())
+       '() #:race 'Protoss))
+    (define ds
+      (evaluate-worker-saturation-policy!
+       (make-worker-sat-state) #:loop frame #:race 'Protoss #:minerals 50 #:gas 0
+       #:perception fp #:closed-loop? #t #:heavy-worker-rush-active? #t
+       #:workers (list (mk-w 301 39.0 40.0) (mk-w 302 40.0 40.0 #:lease? #t)
+                       (mk-w 303 41.0 40.0 #:excl? #t) (mk-w 304 55.0 40.0)
+                       (mk-w 305 41.0 40.0 #:ab 16))
+       #:bases (if single? (list near) (list near far)) #:gas-buildings '()
+       #:minerals-fields (list (mk-m 501 34.0 40.0 #:owner 1)
+                               (mk-m 502 76.0 40.0 #:owner 2))))
+    (for/list ([d (in-list (gather-dirs ds))])
+      (cons (sat-directive-target-tag d) (sat-directive-unit-tags d))))
+  (check! (equal? (recover) '((501 301))) "Local mining during a parallel defense")
+  (check! (null? (recover #:fire? #t)) "Do not send a worker onto a covered patch")
+  (check! (null? (recover #:near-threat 'lethal)) "Do not move to the other front")
+  (check! (null? (recover #:single? #t)) "Keep the single-base rush hold"))
+
 ;; 5208351 left 31 idle SCVs at an exhausted main. The two safe lines
 ;; together have space, even when the first batch would cross a boundary.
 (let ()
