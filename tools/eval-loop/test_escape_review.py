@@ -127,6 +127,19 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual(late["natural_moves"]["no_main_move"]["lost"], 1)
         self.assertEqual(late["redirects"], [])
 
+    def test_first_redirect_group_preserves_selection_and_target(self):
+        start = [(75, {2, 12, 22, 32}, 10)]
+        separate = [(86, {22}, 41), (86, {32}, 42)]
+        self.assertIsNone(self.trace(start + separate)["first_group_redirect"])
+        result = self.trace(
+            start + separate + [(87, {2, 12, 22}, 43), (88, {2, 12}, 44)]
+        )
+        self.assertEqual(
+            result["first_group_redirect"],
+            {"loop": 87, "point": [43, 10], "tags": [2, 12], "lost": 1},
+        )
+        self.assertEqual([r["point"][0] for r in result["redirects"]], [43, 43, 41, 42])
+
     def test_scoring_and_timing_use_different_denominators(self):
         def pair(n, matched, delay):
             return dict(
@@ -139,6 +152,7 @@ class EscapeTests(unittest.TestCase):
                         "seed": n,
                         "spawn": [1, 2],
                         "main_workers_ordered_to_attack": 3,
+                        "first_group_redirect": None,
                         "snapshot": arm,
                         "sha256": f"{arm}{n}",
                         "natural_moves": self.trace([])["natural_moves"],
@@ -163,6 +177,13 @@ class EscapeTests(unittest.TestCase):
         lines = list(summary(report))
         self.assertIn("2/3 matched pairs", lines[0])
         self.assertIn("excluded, start differs", lines[6])
+        pairs[0]["candidate"]["first_group_redirect"] = self.trace(
+            [(80, {2, 12}, 10), (90, {2, 12}, 40)]
+        )["first_group_redirect"]
+        self.assertIn(
+            "baseline none    candidate loop 90 to (40.0, 10.0), 1 of 2 lost",
+            list(summary(report))[5],
+        )
         self.assertEqual(
             report["totals"]["baseline"]["main_workers_ordered_to_attack"], 6
         )

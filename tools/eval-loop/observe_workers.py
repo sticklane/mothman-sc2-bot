@@ -92,14 +92,14 @@ def ticks(contacts):
     )
 
 
-def frame(obs, side):
+def frame(obs, side, *, exact=False):
     if obs.player_common.player_id != side:
         raise ValueError("unexpected observer")
     workers, halls, enemies, minerals = [], [], [], []
     for u in obs.raw_data.units:
         if u.display_type != 1:
             continue
-        pos = [round(u.pos.x, 2), round(u.pos.y, 2)]
+        pos = [u.pos.x, u.pos.y] if exact else [round(u.pos.x, 2), round(u.pos.y, 2)]
         if u.alliance == 4:
             enemies.append([u.unit_type, *pos, u.tag])
         elif u.alliance == 3 and u.mineral_contents:
@@ -131,7 +131,7 @@ def frame(obs, side):
     }
 
 
-def observe(rpc, path, level, game):
+def observe(rpc, path, level, game, *, sample_ticks=None, exact=False):
     from s2clientprotocol import sc2api_pb2 as sc
 
     side = game["side"]
@@ -147,7 +147,7 @@ def observe(rpc, path, level, game):
     if started.HasField("error"):
         raise ValueError(str(started))
     cur = 0
-    for tick in ticks(game["contacts"]):
+    for tick in ticks(game["contacts"]) if sample_ticks is None else sample_ticks:
         while cur < tick:
             step = min(1000, tick - cur)
             rpc(step=sc.RequestStep(count=step))
@@ -165,7 +165,7 @@ def observe(rpc, path, level, game):
             return
         if data.observation.game_loop != tick:
             raise ValueError("replay clock mismatch")
-        yield frame(data.observation, side)
+        yield frame(data.observation, side, exact=exact)
 
 
 def capture(args, game):

@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-For the latest paired results and the next experiment, go to [Check transfer across races](#check-transfer-across-races). To choose another problem, start with the coverage study below.
+For the latest paired results and the next experiment, go to [Why we rejected the longer escape](#why-we-rejected-the-longer-escape). To choose another problem, start with the coverage study below.
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
@@ -281,11 +281,53 @@ On Dec 18 the frozen runner played both arms in isolated containers. Nine of 16 
 | TvT | 16 / 16 | 41 / 53 | 0 / 11 |
 | ZvT | 12 / 16 | 4 / 12 | 0 / 4 |
 
-**Next experiment.** In TvT seed 5207801 east, all 16 SCVs got the main order at loop 193. Eleven got a redirect at 237 and another two by 257. Twelve died. Check `pair2E` against its one-death control. In `pair4W` all 16 died without a recorded main move. Investigate the two failures separately.
+**Cases to inspect.** In TvT seed 5207801 east, all 16 SCVs got the main order at loop 193. Eleven got a redirect at 237 and another two by 257. Twelve died. Check `pair2E` against its one-death control. In `pair4W` all 16 died without a recorded main move. Investigate the two failures separately.
 
 1. Replay both arms. At each order change log the local visible attackers, safe path, squad ownership and accepted order. Check whether a threatened worker actually had a viable route. Compare workers that survived the same contact.
 2. Test one tactical change at a time. Start with maintaining an escape destination while the path stays safe. Preserve immediate responses to new hazards. Separately test whether distant attackers inflate recruitment at the main. The candidate ordered 51 main SCVs to attack across five games, the control 50, through the Reaper kill or the end of the exercise. The counts alone cannot tell us how many were needed.
 3. Keep seeds used for diagnosis out of the next holdout. Include a quiet main, a threatened route and mixed melee and ranged pressure. Inspect both mineral lines, losses, income and the final trade. Check fresh full games in each matchup before relying on a local gain. Keep any learned risk estimate in shadow evaluation until the relevant inputs and executed alternatives are captured.
+
+## Why we rejected the longer escape
+
+**Decision on Dec 18.** Keep the existing bot. A trial that favored more distant stops lost 90 workers against 67 for the control on ten matched fresh starts. It also failed to send more groups beyond the estimated reach of the pursuing Cyclone. The next question is whether the workers can continue past the stop. A safe route into a pocket may still leave the group surrounded.
+
+In TvT seed 5207801 east the original 16 SCVs received a Move toward the main at loop 193. At loop 237, eleven got the same Move back toward the natural. All eleven died. Feeding the observed positions and motion into the terrain route check reproduced the same eleven warnings. Using the same positions without motion produced zero. The control in the earlier trial also turned workers around and lost only one. This is why the experiment retained warnings about moving enemies.
+
+The trial changed only the tactical choice of a temporary stop. It checked whether a fast ground pursuer could reach firing distance by the next group retry, including the rounded minimap click. It kept shorter options when terrain left no alternative. The first version used the enemies that triggered evacuation. A separate test showed early Marines could trigger the retreat while their Cyclone escort was missing from that list. The revised version included nearby escorts when testing the stop. Both versions stayed in frozen experiments. The table covers the revised version.
+
+| Sample | Matched pairs | Worker losses, control to trial | Minerals gathered, control to trial | Change in net economy |
+| --- | --- | --- | --- | --- |
+| TvT, previously used seeds | 8 of 16 | 88 to 59 | 3,515 to 3,300 | +1,235 |
+| ZvT, previously used seeds | 8 of 16 | 70 to 68 | 3,410 to 3,265 | -45 |
+| PvT, previously used seeds | 9 of 16 | 10 to 19 | 4,590 to 4,520 | -520 |
+| TvT, fresh seeds | 5 of 8 | 26 to 47 | 2,130 to 2,055 | -1,125 |
+| ZvT, fresh seeds | 5 of 8 | 41 to 43 | 2,035 to 2,080 | -55 |
+
+All 128 replays had distinct hashes. The scorer excluded 29 of 64 pairs for different setup loops. Seed 5207809 alone accounts for 22 of the 23 extra deaths on fresh starts. East, the control lost none of the nine workers it redirected together. The trial lost ten of eleven. West, those groups lost two of sixteen and fourteen of sixteen. Matched starts can still diverge before an order. Repeating these games with an unchanged bot on both sides would help quantify that variation.
+
+**Repeat the check.** The control is `candidate-f00447ad0ac29c1334a3`, the revised trial is `candidate-a439363137c9231c5a0f` and the harness is `candidate-5e8ae0e799bce973a00c`. The previous transfer commands work with these names. Use seeds 5207800 through 5207807 for diagnosis and 5207808 through 5207811 to reproduce the fresh games. For Protoss omit the transfer flag and use 5207791 through 5207798. All these seeds are now used.
+
+The first command below reviews the fresh Terran games. The remaining commands replay the first group redirect for each qualifying game across all four saved series. Run in Bash from the checkout on the arena host.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks"
+python3 -B tools/eval-loop/escape_review.py --summary "$checks/perimeter-new-0123"/pair[1-4][EW]
+audit=$(mktemp -d "$checks/redirects-XXXXXX")
+mkdir "$audit/out"
+python3 -B tools/eval-loop/redirect_study.py stage "$audit/in" \
+  "$checks"/{perimeter-0123,perimeter-test-0123,perimeter-new-0123,perimeter-pt-0123}/pair[1-8][EW]
+podman run --rm --network none -v "$audit/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$audit/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/redirect_study.py capture /input /out /maps
+python3 -B tools/eval-loop/redirect_study.py report "$audit/in" "$audit/out"
+```
+
+The first group redirect is one selection containing at least two original natural workers getting their first early redirect. Orders on the same loop remain separate. The reader counts later deaths through the end of the drill. The capture uses player vision one loop before that command. For parallel capture supply `--shards N --index I` once per index from zero through N minus one. Run the report after all shards finish.
+
+Of 70 matched games, 56 had a group redirect. In 26 pairs, both games had a group redirect and exactly one visible Cyclone in the sample. Six first stops in each arm lay beyond the estimated reach. The estimate adds weapon range, both unit radii and 2.14 seconds of travel at the bot's configured speed. It omits terrain, acceleration, other weapons and Lock On. The distance is to the commanded point. The replay cannot establish arrival from that command. Use `jobs.json` and the sampled frames to check the underlying positions.
+
+**Next experiment.** Measure time under fire along each feasible exit, including the next leg toward a working line. Check for delays before the first escape order. Run an unchanged control against itself before attributing small differences to a policy. Keep the 1700 release evaluation independent of these synthetic outcomes.
 
 ## Decide what changes next
 

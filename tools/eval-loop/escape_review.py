@@ -55,6 +55,7 @@ def timing(row, events, unit_tag, orders):
     home_attackers = set()
     first_main = {}
     redirects = {}
+    first_group_redirect = None
     move = None
     recalls = []
     attacks = []
@@ -88,9 +89,22 @@ def timing(row, events, unit_tag, orders):
             for tag in active:
                 first_main.setdefault(tag, tick)
         elif math.dist(natural, xy) < math.dist(main, xy):
-            for tag in active & first_main.keys():
-                if 0 < tick - first_main[tag] <= REDIRECT_LOOPS:
-                    redirects.setdefault(tag, tick)
+            # Separate selections at the same tick can send different groups
+            # to different stops. Keep only the first reversal per worker.
+            turning = {
+                tag
+                for tag in (active & first_main.keys()) - redirects.keys()
+                if 0 < tick - first_main[tag] <= REDIRECT_LOOPS
+            }
+            for tag in turning:
+                redirects[tag] = (tick, xy)
+            if first_group_redirect is None and len(turning) >= 2:
+                first_group_redirect = {
+                    "loop": tick,
+                    "point": xy,
+                    "tags": sorted(turning),
+                    "lost": len(turning & casualties.keys()),
+                }
 
     # These are recorded point orders. A worker can die before another order
     # becomes possible, so the complement of a redirect is not a success.
@@ -105,9 +119,15 @@ def timing(row, events, unit_tag, orders):
             name: {"workers": len(tags), "lost": len(tags & casualties.keys())}
             for name, tags in groups.items()
         },
+        "first_group_redirect": first_group_redirect,
         "redirects": [
-            {"tag": tag, "main_loop": first_main[tag], "redirect_loop": tick}
-            for tag, tick in sorted(redirects.items())
+            {
+                "tag": tag,
+                "main_loop": first_main[tag],
+                "redirect_loop": tick,
+                "point": xy,
+            }
+            for tag, (tick, xy) in sorted(redirects.items())
         ],
         "recall_orders": recalls,
         "main_attacks_after_kill": attacks if death is not None else None,
@@ -239,6 +259,13 @@ def aggregate(pairs):
     }
 
 
+def describe_redirect(group):
+    if group is None:
+        return "none"
+    x, y = group["point"]
+    return f"loop {group['loop']} to ({x:.1f}, {y:.1f}), {group['lost']} of {len(group['tags'])} lost"
+
+
 def summary(report):
     """One line per played pair, including exclusions, followed by matched totals."""
     pairs = report["pairs"]
@@ -254,6 +281,12 @@ def summary(report):
             continue
         delta = b["net_econ_score"] - a["net_econ_score"]
         yield f"{label}   {a['workers_lost']} to {b['workers_lost']}    {delta:+g}"
+        old, new = (p[arm]["first_group_redirect"] for arm in ARMS)
+        if old or new:
+            yield (
+                f"  First group redirect    baseline {describe_redirect(old)}"
+                f"    candidate {describe_redirect(new)}"
+            )
     if not report["matched"]:
         return
     yield "Matched totals and mean mining shares"
