@@ -730,8 +730,12 @@
             (eq? kind 'batch-move)
             (or (memq asym '(urgent-retreat disengage-retreat))
                 (memq sq-id '(urgent-retreat disengage-retreat)))))
+     (define support?
+       (and (eq? kind 'batch-attack-pos) (not req-vp?)
+            (eq? (tactical-command-batch-selection-mode batch) 'control-group-support)))
      (define src
        (cond
+         [support? 'tactical-support]
          [(and req-vp? (eq? asym 'aoe-dodge)) 'tactical-dodge]
          [req-vp? 'tactical-viewport]
          [urgent-retreat-batch?
@@ -746,6 +750,7 @@
               (memq asym '(guardian-shield aoe-dodge))) 0] ; governor-param: P0 active spells, Guardian Shield, and AoE dodge beat routine A-move under burst cap
          [urgent-retreat-batch? 1] ; governor-param: P1 urgent off-screen retreat claims tag ahead of routine moves
          [(memq kind '(cast-point cast-unit batch-ability-no-target)) 1] ; governor-param: P1 mode/unroot/buff claims tag over P2 move
+         [support? 2] ; governor-param: secondary point yields to the primary defense
          [(eq? sq-id 'home-defense) 1]
          [else 2]))
      (define tx (or (tactical-command-batch-target-x batch) 0.0))

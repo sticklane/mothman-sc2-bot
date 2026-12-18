@@ -76,6 +76,11 @@ def main():
         action="store_true",
         help="show ladder coverage by game build, entry and actual matchup",
     )
+    p.add_argument(
+        "--redirects",
+        action="store_true",
+        help="follow workers across the map after orders near paired contacts",
+    )
     args = p.parse_args()
     out, practice, fights = study(args.arena, args.batches)
     print(out)
@@ -107,6 +112,24 @@ def main():
         f"{c['pairs']} distinct-base pairs in {c['games']} games, "
         f"{c['pairs_without_worker_loss']} pairs without worker loss"
     )
+    if args.redirects:
+        import worker_redirects
+
+        follow = worker_redirects.report(args.arena, out)
+        (out / "redirects.json").write_text(
+            json.dumps(follow, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        )
+        print(
+            f"Worker orders in {follow['included_games']} games, "
+            f"{len(follow['excluded'])} excluded, {follow['incomplete_moves']} short follow-ups"
+        )
+        for key in ("groups", "redirects"):
+            workers = follow[key]
+            print(
+                f"{key} across the map, {workers['workers']} workers, "
+                f"{workers['lost_after_first']} killed within 30s of first order, "
+                f"{workers['lost']} within 30s of any order"
+            )
     print(
         "Most games with worker damage after a defense lacking a detailed local match"
     )

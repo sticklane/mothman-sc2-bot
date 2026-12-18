@@ -27,7 +27,18 @@ def snapshot(folder, name):
     return path
 
 
-def plan(arena, seed, baseline, candidate, harness=None, start=None, transfer=None):
+def plan(
+    arena,
+    seed,
+    baseline,
+    candidate,
+    harness=None,
+    start=None,
+    transfer=None,
+    guard=None,
+):
+    if guard and transfer:
+        raise ValueError("select one experiment")
     if start is not None and not valid_start(start):
         raise ValueError("expected two finite start coordinates")
     if not 0 < seed < 2**32:
@@ -48,12 +59,17 @@ def plan(arena, seed, baseline, candidate, harness=None, start=None, transfer=No
     shared = snapshot(freeze.ROOT, harness) if harness else arms["candidate"]
     runner = shared / "tools/sc2-tactics-arena.py"
     catalog = runner.with_name(
-        "parallel-transfer.json" if transfer else "parallel-defense.json"
+        "parallel-guards.json"
+        if guard
+        else "parallel-transfer.json"
+        if transfer
+        else "parallel-defense.json"
     )
     ids = [
         s["id"]
         for s in read(catalog)["scenarios"]
-        if not transfer or s["our_race"] == transfer
+        if (not transfer or s["our_race"] == transfer)
+        and (not guard or s["id"] == guard)
     ]
     if len(ids) != 1:
         raise ValueError("expected one two-base scenario for the selected race")
@@ -167,7 +183,9 @@ def main():
     p.add_argument(
         "--run", action="store_true", help="execute both arms after planning"
     )
-    p.add_argument(
+    panel = p.add_mutually_exclusive_group()
+    panel.add_argument("--guard", help="exact scenario ID from parallel-guards.json")
+    panel.add_argument(
         "--transfer",
         choices=("Terran", "Zerg"),
         help="run a synthetic defense for this race",
@@ -181,6 +199,7 @@ def main():
         args.harness,
         args.start,
         args.transfer,
+        args.guard,
     )
     print(out, flush=True)
     if args.run:

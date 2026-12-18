@@ -53,7 +53,8 @@ class StudyTests(unittest.TestCase):
             "defense_priorities": [],
         }
         fights = {"counts": {"pairs": 0, "games": 0, "pairs_without_worker_loss": 0}}
-        for flags in ([], ["--matchups"]):
+        (self.root / "contacts.json").write_text('{"games":[]}')
+        for flags in ([], ["--matchups", "--redirects"]):
             with (
                 patch(
                     "situation_study.study", return_value=(self.root, practice, fights)
@@ -62,6 +63,13 @@ class StudyTests(unittest.TestCase):
                 patch("sys.stdout", new_callable=StringIO) as output,
             ):
                 main()
+            redirect_file = self.root / "redirects.json"
+            self.assertEqual(redirect_file.exists(), "--redirects" in flags)
+            if redirect_file.exists():
+                self.assertEqual(
+                    json.loads(redirect_file.read_text())["included_games"], 0
+                )
+                self.assertIn("0 excluded", output.getvalue())
             lines = [
                 " ".join(r.split())
                 for r in output.getvalue().splitlines()
@@ -90,6 +98,9 @@ class StudyTests(unittest.TestCase):
                 (path / "tools/parallel-defense.json").write_text(
                     '{"scenarios":[{"id":"dual"}]}'
                 )
+                (path / "tools/parallel-guards.json").write_text(
+                    '{"scenarios":[{"id":"first"},{"id":"second"}]}'
+                )
                 (path / "tools/parallel-transfer.json").write_text(
                     json.dumps(
                         {
@@ -108,6 +119,13 @@ class StudyTests(unittest.TestCase):
             patch("parallel_practice.subprocess.run"),
             patch("parallel_practice.subprocess.check_output", return_value="{}"),
         ):
+            with self.assertRaisesRegex(ValueError, "expected one"):
+                plan(self.root, 2, "old", "new", "shared", guard="missing")
+            selected, _ = plan(self.root, 2, "old", "new", "shared", guard="second")
+            self.assertEqual(
+                json.loads((selected / "ids.json").read_text()),
+                {"scenario_ids": ["second"]},
+            )
             for race, expected in (("Terran", "a"), ("Zerg", "b")):
                 folder, arms = plan(self.root, 2, "old", "new", "shared", [1, 2], race)
                 self.assertEqual(

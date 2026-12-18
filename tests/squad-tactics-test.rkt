@@ -92,6 +92,69 @@
   (test-suite
    "Wave 41 Squad Micro, Self-Splash Prevention & Worker-Rush Defense Suite"
 
+   (test-case "A mixed defense keeps the two mineral lines separate through the wire"
+     (define (run mode)
+      (define n (if (eq? mode 'small) 3 8))
+      (define remote-x (if (eq? mode 'small) 48.0 36.0))
+      (define miners? (eq? mode 'miners))
+      (define guards
+        (for/list ([i n])
+          (mk-unit (+ i 100) (if miners? 'probe 'stalker) (+ remote-x 2.0) (+ 42.0 (* i 0.4)) #:order-ab 23)))
+      (define army (for/list ([i n]) (mk-unit (+ i 200) 'stalker 70.0 (+ 42.0 (* i 0.4)) #:order-ab 23)))
+      (define allies (append army guards))
+      (define tags (map (lambda (u) (hash-ref u 'id)) allies))
+      (define halls (list (mk-bldg 1 'nexus 72.0 42.0) (mk-bldg 2 'nexus remote-x 42.0)))
+      (define attackers
+        (for/list ([i 8] #:unless (and (eq? mode 'clear) (< i 4)))
+          (mk-unit (+ 300 i) 'zergling (if (< i 4) (if miners? 39.0 remote-x) 69.0) (+ 42.0 (* i 0.3)))))
+      (define fp (build-frame-perception 3100 allies halls attackers '() #:race 'Protoss))
+      ;; Only one target is visible at either edge. With neither in view the
+      ;; shared control group has only one minimap start, even with spare APM.
+      (for* ([x (list (- remote-x 11.0) 83.0 120.0)] [slots '(2 1)] [limited? '(#f #t)])
+        (define reg (make-squad-registry))
+        (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+        (set-squad-record-state! sq 'regroup)
+        (set-squad-record-state-entered-frame! sq 2750)
+        (set-squad-record-anchor-x! sq 72.0)
+        (set-squad-record-anchor-y! sq 42.0)
+        (hash-set! (squad-registry-tether-map reg) 0
+                   (hasheq 'base-x 72.0 'base-y 42.0 'nat-x remote-x 'nat-y 42.0
+                           'breached-mineral-lines `((72.0 . 42.0) (,remote-x . 42.0))))
+        (for ([tag tags]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+        (define sv (squad-view 'home-defense 'regroup tags #f 54.0 43.4 8.0 #f))
+        (define budget
+          (make-default-fairplay-tactical-budget
+           #:frame 3100 #:cam-x x #:cam-y 42.0 #:camera-fixated? #t #:focused-squad-id 'home-defense
+           #:max-onscreen-batches 4 #:max-offscreen-batches slots))
+        (define commands
+          (step-squad-micro! reg (make-squad-ability-state) fp (list sv) budget (make-order-ledger)))
+        (check-equal? (length commands) (if (eq? mode 'clear) 1 slots))
+        (define ctrl
+          (make-human-attention-controller
+           #:initial-cam-x x #:initial-cam-y 42.0
+           #:profile (if limited? (make-pro-fairplay-profile 'Protoss #:rolling-60s-epm-cap 1)
+                         (make-pro-fairplay-profile 'Protoss))))
+        (attention-controller-bind-control-group! ctrl 3 tags)
+        (define result
+          (step-human-attention-controller!
+           ctrl fp 3100 (map tactical-batch->intent-cmd commands)
+           (list (camera-bid 'home-defense x 42.0 1.24 #t 8))))
+        (define wire (fairplay-step-result-wire-unit-commands result))
+        (define both? (and (= slots 2) (not limited?) (< x 120.0)))
+        (check-equal?
+         (sort (for/list ([c wire])
+                 (list (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-unit-tags c)))
+               < #:key car)
+         (cond
+           [(eq? mode 'clear) (list (list 72.0 (sort tags <)))]
+           ;; Without two admitted intents, a lone three-unit click has
+           ;; no prior batch credit in this fresh controller.
+           [(and (eq? mode 'small) (or (= slots 1) (= x 120.0))) '()]
+           [else (append (if both? (list (list remote-x (range 100 (+ 100 n)))) '())
+                         (list (list 72.0 (range 200 (+ 200 n)))))])
+         (format "~a, camera ~a, slots ~a, limited ~a" mode x slots limited?))))
+     (for-each run '(miners guards small clear)))
+
    ;; --------------------------------------------------------------------------
    ;; 1. Friendly Purification Nova (`disruptor-phased`) Self-Splash Dodge
    ;; --------------------------------------------------------------------------

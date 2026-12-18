@@ -11864,14 +11864,43 @@
                     (set! rem-off (max 0 (- rem-off 1))))
                 (set! all-batches (append all-batches (list gs-batch))))))))))
 
+  ;; A squad can be on camera at the secondary fight while the guards
+  ;; at its assigned mineral line never get a turn. Reopen just the idle
+  ;; defenders there through the ordinary minimap path.
+  (define (off-camera-breach sv)
+    (and (eq? (squad-view-id sv) 'home-defense)
+         (eq? (squad-view-state sv) 'commit)
+         breach-target-xy (not leave-front?)
+         (let ([secondary (hash-ref nav-meta 'secondary-raiders #f)]
+               [x (car breach-target-xy)] [y (cdr breach-target-xy)])
+           (and secondary (not (point-in-budget-viewport? budget x y))
+                (fp-grid-nearest
+                 (frame-perception-enemy-all-grid fp) x y
+                 6.0 ; physics: mineral line around the assigned intercept
+                 #:include-bldgs? #f
+                 #:pred (lambda (e)
+                          (and (fp-entry-combat? e) (live-weapon-contact? e)
+                               (not (hash-ref secondary (fp-entry-tag e) #f)))))))))
+  (define (idle-guard? tag target)
+    (define u (fp-ally-unit-by-tag fp tag))
+    (and u (not (unit-busy-in-fp? fp tag))
+         (not (memq (uh-sym u) '(scv drone probe)))
+         (let-values ([(x y) (uh-xy u eff-home-x eff-home-y)])
+           (and (not (point-in-budget-viewport? budget x y))
+                (fl<= (dist2d x y (fp-entry-x target) (fp-entry-y target))
+                      9.0) ; physics: local engagement radius
+                (can-unit-attack-entry? u target x y)))))
+
   ;; 2. Execute off-camera combat squads via control groups and the minimap.
   (for ([sv (in-list squad-views)])
     (define sid (squad-view-id sv))
     (define sq (and (squad-registry? reg) (hash-ref (squad-registry-squads reg) sid #f)))
+    (define visible? (memq sid colocated-onscreen-sids))
+    (define remote (and visible? (positive? rem-off) (off-camera-breach sv)))
     (when (and sq (not (eq? sid 'detectors-support)) (> rem-off 0)
                ;; A camera change between the two clicks must not drop the
                ;; queued leg. Keep the normal minimap budget and acted tags.
-               (or (not (memq sid colocated-onscreen-sids))
+               (or (not visible?) remote
                    (pending-raid? sq sv fp nav-meta (squad-view-unit-tags sv) b-frame)))
       (define last-eval-f (hash-ref SQUAD-OFFSCREEN-MARCH-EVAL-TABLE sq -9999))
       (define elapsed-eval (- b-frame last-eval-f))
@@ -11890,10 +11919,11 @@
                 offscreen-contact-within-24t?)
         (hash-set! SQUAD-OFFSCREEN-MARCH-EVAL-TABLE sq b-frame)
         (define unacted-tags
-          (filter (lambda (t) (not (hash-has-key? global-acted-tags t)))
+          (filter (lambda (t) (and (not (hash-has-key? global-acted-tags t))
+                                   (or (not remote) (idle-guard? t remote))))
                   (squad-view-unit-tags sv)))
         (when (pair? unacted-tags)
-          (define off-b
+          (define planned
             (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
                                    fp budget oledger rem-off total-combat-cnt
                                    #:choke-door-tag choke-door-tag
@@ -11913,6 +11943,11 @@
                                                   (hash-ref vht (cons 'early-wipe-disengage-until sid) -9999))
                                               (and (eq? (squad-view-state sv) 'retreat)
                                                    (eq? (hash-ref vht (cons 'defend-outnumbered-retreat sid) #f) #t)))))))
+          (define off-b
+            (if remote
+                (for/list ([b (in-list planned)])
+                  (struct-copy tactical-command-batch b [selection-mode 'control-group-support]))
+                planned))
           (for ([ob (in-list off-b)])
             (for ([ot (in-list (tactical-command-batch-unit-tags ob))])
               (hash-set! global-acted-tags ot #t)))
@@ -12065,8 +12100,32 @@
                 (set-squad-record-last-offscreen-y! sq qy)
                 (set! all-batches (list sb)))))))))
 
-  ;; Both camera paths can produce a mixed minimap attack. Keep the
-  ;; army on its assigned breach and miners at their own melee contact.
+  ;; Use the registry's threatened bases, in priority order. A control
+  ;; group can span two occupied mineral lines. Once a line clears, its
+  ;; guards can reinforce the other one again.
+  (define lines (if (hash? nav-meta) (hash-ref nav-meta 'breached-mineral-lines '()) '()))
+  (define line-guards (make-hasheqv))
+  (when (and (pair? lines) (pair? (cdr lines)))
+    (for ([line (in-list lines)])
+      (define x (car line))
+      (define y (cdr line))
+      (define raid
+        (fp-grid-nearest (frame-perception-enemy-all-grid fp) x y
+                         11.0 ; physics: registry mineral-line breach zone
+                         #:include-bldgs? #f
+                         #:pred (lambda (e) (and (fp-entry-combat? e) (live-weapon-contact? e)))))
+      (when raid
+        (fp-grid-for-each-within
+         (frame-perception-ally-all-grid fp) x y
+         9.0 ; physics: guard within local engagement radius of the hall
+         (lambda (e _)
+           (when (and (not (fp-entry-true-worker? e))
+                      (can-unit-attack-entry? (fp-entry-unit e) raid (fp-entry-x e) (fp-entry-y e)))
+             (hash-set! line-guards (fp-entry-tag e) raid)))
+         #:include-bldgs? #f))))
+
+  ;; Both camera paths can produce a mixed minimap attack. Keep miners
+  ;; at their own melee contact and guards at their own live breach.
   (define (split-defense b)
     (define tags (tactical-command-batch-unit-tags b))
     (cond
@@ -12074,26 +12133,46 @@
             (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
             (not (tactical-command-batch-requires-viewport? b))
             (pair? tags) (pair? (cdr tags)))
+       (define tx (tactical-command-batch-target-x b))
+       (define ty (tactical-command-batch-target-y b))
        (define-values (miners army)
          (partition (lambda (t) (memq (uh-sym (fp-ally-unit-by-tag fp t)) '(scv probe drone))) tags))
-       (define local
-         (and (pair? army)
-              (local-worker-contact fp miners (tactical-command-batch-target-x b)
-                                    (tactical-command-batch-target-y b))))
+       (define local (and (pair? army) (local-worker-contact fp miners tx ty)))
+       (define groups (make-hash))
+       (define points '())
+       (define (reserve! tag x y)
+         (define pt (cons (quantize-minimap x) (quantize-minimap y)))
+         (unless (hash-has-key? groups pt) (set! points (cons pt points)))
+         (hash-update! groups pt (lambda (ts) (cons tag ts)) '()))
+       (define primary-tags
+         (for/list ([tag (in-list tags)]
+                    #:unless
+                    (let ([raid (hash-ref line-guards tag #f)])
+                      (cond
+                        [(and raid (fl> (dist2d tx ty (fp-entry-x raid) (fp-entry-y raid))
+                                        12.0)) ; physics: separate mineral-line contacts
+                         (reserve! tag (fp-entry-x raid) (fp-entry-y raid)) #t]
+                        [(and local (memq (uh-sym (fp-ally-unit-by-tag fp tag)) '(scv probe drone)))
+                         (reserve! tag (car local) (cdr local)) #t]
+                        [else #f])))
+           tag))
        (cond
-         [local
-          (define primary (struct-copy tactical-command-batch b [unit-tags army]))
-          (define hold
-            (struct-copy tactical-command-batch b [unit-tags miners]
-                         [target-x (quantize-minimap (car local))]
-                         [target-y (quantize-minimap (cdr local))]))
-          (cond
-            [(or (not (positive? rem-off)) (batch-redundant-in-ledger? oledger fp hold b-frame))
-             (list primary)]
-            [else
-             (set! rem-off (sub1 rem-off))
-             (list primary hold)])]
-         [else (list b)])]
+         [(null? points) (list b)]
+         [else
+          (define out
+            (if (pair? primary-tags)
+                (list (struct-copy tactical-command-batch b [unit-tags primary-tags])) '()))
+          (for ([point (in-list (reverse points))]
+                #:break (and (pair? out) (not (positive? rem-off))))
+            (define hold
+              (struct-copy tactical-command-batch b
+                           [unit-tags (reverse (hash-ref groups point))]
+                           [selection-mode (if (pair? out) 'control-group-support 'control-group)]
+                           [target-x (car point)] [target-y (cdr point)]))
+            (unless (batch-redundant-in-ledger? oledger fp hold b-frame)
+              (when (pair? out) (set! rem-off (sub1 rem-off)))
+              (set! out (cons hold out))))
+          (reverse out)])]
       [else (list b)]))
   ;; Recheck the final point after escort selection, splitting and rounding.
   (define (screen-observers b)

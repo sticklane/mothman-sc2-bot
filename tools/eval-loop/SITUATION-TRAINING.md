@@ -4,13 +4,14 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-For the latest experiment, [check a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+Start with [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
 ```bash
 arena="$HOME/sc2-local-arena"
-python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --matchups
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --matchups --redirects
 google-chrome "file://$arena/eval-loop/runtime/play/decisions/index.html#ladder-practice"
 ```
 
@@ -20,6 +21,7 @@ The first line of output is a new directory under `eval-loop/runtime/checks/situ
 | --- | --- |
 | `curriculum.json` | Coverage gained, rematches, offline prediction error and replay links for underpracticed defenses |
 | `contacts.json` | Pairs of distinct bases, sampled unit indices and positions, time of each observation, losses and kill credit |
+| `redirects.json` | With `--redirects`, worker tags, old and new destinations, later deaths anywhere on the map, incomplete windows and excluded games |
 | `exposure.js`, `review.js` | Exact dashboard inputs used for the coverage report. Both hashes are in the report. |
 
 To change the period, pass `--batches 25` or `--batches 50`. For individual JSON reports on stdout, run the following commands. Both accept `--out FILE`.
@@ -51,6 +53,93 @@ Track three questions separately for each bot and matchup.
 - **Did it encounter the problem?** Report first coverage and repeat exposure by distinct batch. Also count games and opponents. Multiple contacts in one game inform different decisions but share the game result.
 - **Did it learn to predict the problem?** Save the input features available at decision time, label horizon, checkpoint and split. Compare probability error on the same unseen games before and after supervised training. Keep all contacts from a game together. If the input lacks the deciding observation, fix capture first.
 - **Did it play better?** Check whether orders reached the intended units, then compare casualties, resources and time to resume work on both fronts. Verify transfer against fresh opponents. Consider reinforcement learning when multiple legal choices actually execute and their later costs can be measured. A replay only shows the action taken. Use paired starts to measure alternatives.
+
+## Two bases under attack
+
+### Why this is the next experiment
+
+In the Dec 18 study `checks/situation-study-2iw7b4ek`, 1,248 of 1,673 visits across 39 local games had a new type or detail. The same ten batches added detailed matches for only five ladder defenses with concurrent activity. In the full local history, just 46 of 2,122 such ladder visits had a detailed match and nine had matches in two or more batches. High novelty alone would give us little reason to practice this common weakness.
+
+Use four checks in order.
+
+1. **Find exposure gaps** in `curriculum.json`. Hold the population fixed and compare how many visits gained coverage. Record the game build, bot, matchup, opening, site and other demands. Compare a pro response only when the local threat and available options are similar.
+2. **Inspect outcomes** in `contacts.json` and `redirects.json`. Review successes and failures together. A contact can look clean when the workers die a screen away.
+3. **Check execution** in a paired drill. If a sensible order fails to reach the intended units, fix the layer that changed it. More examples of the same failed execution could train the model to avoid a valid choice.
+4. **Measure transfer** on unused starts and in fresh games. Save the frozen identities, study path, accepted and excluded pairs, per-base losses, mining uptime and replay orders. Keep the original cases as regression tests. Use [the decision table](#decide-what-changes-next) to choose between engine work, prediction and policy training.
+
+### Follow the workers after they leave
+
+A worker can escape a sampled contact and die on the way to safety. Count local losses at the contact, then follow the selected workers by full tag anywhere on the map. Keep these measurements separate because they can include the same death. The replay shows the click and later position samples. It cannot tell us which tactical decision caused a death.
+
+The Dec 18 study `checks/situation-study-2iw7b4ek` found 21 pairs of contacts in 15 ladder games. Fourteen pairs had zero local worker loss. In Z2 game 5213310 all four contacts showed zero. Yet 22 Drones received three different destinations at loops 17061, 17109 and 17157. Fifteen died within 30 seconds of the third order. Check their route before labeling this defense successful. Also inspect XC game 5211630, where 14 workers changed destinations and all survived the follow-up windows.
+
+Rebuild just this part of a saved study using the arena and Python path above.
+
+```bash
+checks="$arena/eval-loop/runtime/checks"
+study="$checks/situation-study-2iw7b4ek"
+work=$(mktemp -d "$checks/follow-workers.XXXXXX")
+python3 -B tools/eval-loop/worker_redirects.py "$arena" "$study" --out "$work/redirects.json"
+```
+
+On the verified local build, the reader checks Move orders anywhere from 10 seconds before to 30 seconds after a contact. A group has at least five workers. A redirect means an individual worker's next decoded Move destination changed by at least 18 tiles within 10 seconds of a group Move. The worker can be alone on that next order. Unknown selections can hide intervening commands.
+
+| Population | Distinct workers within games | Killed within 30s of first qualifying order | Killed within 30s of any qualifying order |
+| --- | ---: | ---: | ---: |
+| Group moves | 265 | 15 | 46 |
+| Redirects | 59 | 13 | 34 |
+
+The two rows overlap. Repeated orders extend the observed time at risk. Report both follow-ups and the number of games. In this sample all 34 redirect deaths came from just three games. Only count complete windows. Check `excluded` and `incomplete_moves` before comparing studies. Replay hashes, player side, command availability and build matter. These records are useful for finding cases. They do not establish that changing destination is harmful.
+
+### Test the defenders separately
+
+A home-defense squad can have units at both bases. Test whether guards at the assigned base receive orders while the camera is on the other fight. Inspect the final clicks as well as the tactical requests. In the mixed worker and army test the bot requested attacks at x=36 and x=72 but issued one at x=54. Both groups lost their intended destinations. Keep the two locations separate while preserving the shared minimap cooldown. With only one legal click the primary defense goes first.
+
+To reproduce the controlled experiment, pin both versions and the catalog. Run this on the arena host. The command writes a plan and checks the frozen sources. Add `--run` to execute both versions in SC2.
+
+```bash
+python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+  --baseline candidate-f755e6894105e873b274 --candidate candidate-67087c25f5ba1e965240 \
+  --harness candidate-25d0dc6c4711d8b02ded --seed 5207786 --start 33.5 138.5 \
+  --guard sc2-def-dual-tvz-5
+```
+
+Choose a scenario from `tools/parallel-guards.json`. Each base has 12 workers. The four-Ling and five-Ling variants also change where the units start. Compare within a single variant. Require both attacks, matched spawn, matching setup and identical start loops. Keep unmatched games as diagnostics. The regular comparison excludes mismatched starts.
+
+Read `comparison.json` first. After a run, set `pair` to the directory printed by the planner. The following command accepts one or more arm directories and prints one JSON object per replay.
+
+```bash
+python3 -B tools/eval-loop/guard_orders.py "$pair/baseline" "$pair/candidate" > "$pair/orders.jsonl"
+```
+
+Check `first_local`, `simultaneous`, `joint_orders` and the raw destinations. Times are relative to setup. A joint order selects guards born at both lines. A local order targets the nearer hall's side of the map or a unit born there. This is an approximation. Check the actual points for clicks between bases. The window ends just before the last original attacker from either line dies, or at the drill end if both waves have survivors. Surviving units can move away. Unknown selections can hide orders. Use `group_orders.py` for the full game, including legitimate regrouping after one wave dies.
+
+### Which layer changed the order
+
+The registry identifies the threatened halls. Squad micro checks local attackers and keeps eligible guards near their own line. It can also send idle guards to an off-camera breach while another group is fighting on camera. The attention controller gives the secondary destination lower priority and keeps the existing control group, cooldown and event costs.
+
+Two independent steps could undo that assignment. First, combining point orders by squad sent mixed defenders to the midpoint. Second, even after preserving a distinct target, the small-group pass could merge three guards at each base. The regression test reproduced two targets at 48 and 72 becoming a single order at 60. The batcher now separates the support click in both passes. For six or seven combat units the existing small-army rule also accepts two separate home-defense point attacks covering the full army more than half a viewport apart. A lone three-unit order can still be deferred without earlier batch credit. Check this explicitly if a replay shows no orders.
+
+### Replay checks on Dec 18
+
+All games used Acropolis. In three baseline starts of the harder Terran drill at seed 5207786 the bot sent all six Marines toward the main. SCV losses ranged from one to seven. With only the first merge corrected, `candidate-ba853858a13744225d01` sent them between bases in all three starts. With both corrections, each group of three received its own attack order five loops after setup in all three starts. The main target was (30, 135) and the natural target was (30, 111). One later order at +165 still selected both groups. The three trials lost four, one and two SCVs. Their setup loops were 68, 76 and 76 against 72 in each baseline game. None qualifies as a paired outcome.
+
+The easier Terran trial issued no detected local orders during overlap and lost no workers. Both Protoss trials issued simultaneous local orders but also had a later joint move. These three starts also differed from the baseline. To repeat the checks, use the command above with `sc2-def-dual-tvz-4`, `sc2-def-dual-pvz-4` and `sc2-def-dual-pvz-5` in addition to the three repetitions of `sc2-def-dual-tvz-5`.
+
+With the same seed in `sc2-def-dual-zvz-4` and `sc2-def-dual-zvz-5`, the trial never combined Queens during overlap. In the four-Ling variant one Drone died, one Ling survived and natural mining uptime was 34.6%. In the five-Ling variant the Queens got simultaneous local orders at +5, all Drones survived and both waves died. Both trials began at 76 against 72 in the controls. Keep the four-Ling case open. Check the first natural response at +25 and the surviving Ling before drawing conclusions.
+
+### Check on four more Terran starts
+
+Repeat the same five-Ling command once for each seed below. Keep every result, including a plan that exits with an excluded comparison. The guard reader can inspect both completed replays even when the ordinary comparison excludes them. These seeds have now been used.
+
+| Seed | Setup loops, control and trial | First simultaneous local orders in trial | SCVs lost, control and trial | Eligible |
+| --- | --- | --- | --- | --- |
+| 5207792 | 72 and 76 | +5 | 4 and 2 | No |
+| 5207793 | 72 and 72 | +5 | 2 and 2 | Yes |
+| 5207794 | 72 and 76 | +5 | 1 and 2 | No |
+| 5207795 | 72 and 72 | +45 | 2 and 1 | Yes |
+
+The control issued no simultaneous local orders on these four starts. Joint orders fell from ten to zero on 5207793 and from eight to one on 5207795 while both waves had survivors. In the two eligible comparisons, the main and natural mining uptimes rose from 77.4% and 46.8% to 86.1% and 64.5% on 5207793 and from 71.6% and 54.9% to 72.3% and 61.4% on 5207795. The control left two Lings alive in the latter game. The trial cleared both waves in both games. Check why the first local clicks were delayed on 5207795 and whether the joint focus fire at +229 was appropriate. Two pairs on one layout give little evidence about general worker survival or ladder strength.
 
 ## Check a defense order against its cost
 

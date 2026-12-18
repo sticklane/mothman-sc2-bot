@@ -8946,6 +8946,11 @@
                             'outer-base-observer-patrols outer-obs-patrol-alist
                             'proportional-home-peel? proportional-home-peel-active?
                             'home-breach-cluster-count (length breach-clusters)
+                            'breached-mineral-lines
+                            (for/list ([cl (in-list breach-clusters)]
+                                       #:when (and (home-breach-cluster-base-xy cl)
+                                                   (home-breach-cluster-in-mineral-line? cl)))
+                              (home-breach-cluster-base-xy cl))
                             'home-peel-hyst-locked? home-peel-hyst-locked?))))
 
   (define views-rev '())

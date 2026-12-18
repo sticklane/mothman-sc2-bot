@@ -1228,11 +1228,14 @@
          ;; A camera move and a minimap move can have opposite safe exits.
          ;; Share a click only when those destinations already agree.
          (define individual-point
-           (and (= ab-id 16) ; physics: SC2 Move
-                (not (intent-cmd-allow-2box-split? it*))
-                (or (single-transport-record fp fresh-tags)
-                    (and (pair? fresh-tags) (null? (cdr fresh-tags))
-                         (flyer-scout-tag-in-fp? fp (car fresh-tags))))
+           ;; A separate support destination still shares the squad's
+           ;; minimap cooldown. Never average it into the primary order.
+           (and (or (eq? (intent-cmd-source it*) 'tactical-support)
+                    (and (= ab-id 16) ; physics: SC2 Move
+                         (not (intent-cmd-allow-2box-split? it*))
+                         (or (single-transport-record fp fresh-tags)
+                             (and (pair? fresh-tags) (null? (cdr fresh-tags))
+                                  (flyer-scout-tag-in-fp? fp (car fresh-tags))))))
                 (cons (intent-cmd-target-x it*) (intent-cmd-target-y it*))))
          (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) individual-point))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]
@@ -1721,6 +1724,7 @@
   (define worker-gather-ht (selection-batcher-worker-last-gather-frame sb))
   (define gather-tags-this-step (mutable-seteqv))
   (define tag->group-ht (make-hasheqv))
+  (define support-tags (mutable-seteqv))
   (define tag->prio-ht (make-hasheqv))
   (define legal-intents
     (for/fold ([acc '()]) ([it (in-list locality-admitted-intents)])
@@ -1732,6 +1736,8 @@
         (when (or (not prev-p)
                   (< prio prev-p)
                   (and (= prio prev-p) (eq? grp-id 'nova-ball)))
+          (cond [(eq? (intent-cmd-source it) 'tactical-support) (set-add! support-tags t)]
+                [prev-p (set-remove! support-tags t)])
           (hash-set! tag->prio-ht t prio)
           (hash-set! tag->group-ht t grp-id)))
       (define unit-smart-cmd?
@@ -1918,9 +1924,18 @@
         [else (cons prio+cmd acc)])))
 
   ;; 3b. Coalesce same-step small combat Move/Attack batches (<= 8t for 1u; <= 12t for 1..3u when army >= 8)
+  ;; A separate support click must neither absorb stragglers nor be
+  ;; pulled into the primary order. Both still pay full event costs.
+  (define (support-order? c)
+    (define ts (fairplay-unit-cmd-unit-tags c))
+    (and (pair? ts) (set-member? support-tags (car ts))))
+  (define-values (support regular)
+    (if (set-empty? support-tags)
+        (values '() (reverse non-redundant-batches0))
+        (partition (lambda (p) (support-order? (cdr p))) (reverse non-redundant-batches0))))
   (define non-redundant-batches
-    (coalesce-same-step-stragglers sb fp (reverse non-redundant-batches0)
-                                   tag->group-ht live-combat-cnt frame))
+    (append support (coalesce-same-step-stragglers sb fp regular
+                                                   tag->group-ht live-combat-cnt frame)))
 
   (define (standalone-straggler-cmd? cmd)
     (define tags (fairplay-unit-cmd-unit-tags cmd))
@@ -1985,16 +2000,18 @@
   ;; Below the eight-unit audit threshold, two distinct groups can
   ;; deadlock. Neither three-unit order can earn credit toward an
   ;; eight-unit average. Require disjoint orders for the entire army,
-  ;; with a defensive move outside the attacking group's viewport.
+  ;; either a defensive move outside the attacking group's viewport
+  ;; or two separate home-defense contacts beyond one half-screen.
   (define split-orders
     (and (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
          (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR)
          (let ()
-           (define (group-order group ability)
+           (define (group-order group ability [support? #f])
              (for/first ([p (in-list ordered-batches)]
                          #:do [(define c (cdr p))
                                (define ts (fairplay-unit-cmd-unit-tags c))]
                          #:when (and (= (fairplay-unit-cmd-ability-id c) ability)
+                                     (eq? (support-order? c) support?)
                                      (eq? (fairplay-unit-cmd-target-kind c) 'point)
                                      (not (fairplay-unit-cmd-queue? c))
                                      (pair? ts) (pair? (cdr ts))
@@ -2002,15 +2019,16 @@
                                        (and (eq? (hash-ref tag->group-ht t #f) group)
                                             (single-combat-straggler-tag? sb fp t live-combat-cnt frame)))))
                c))
-           (define back (group-order 'home-defense 16))
-           (define front (group-order 'main-army 23))
+           (define second-line (and (pair? support) (group-order 'home-defense 23 #t)))
+           (define back (or second-line (group-order 'home-defense 16)))
+           (define front (group-order (if second-line 'home-defense 'main-army) 23))
            (and back front
                 (= live-combat-cnt (set-count (list->seteqv
                                               (append (fairplay-unit-cmd-unit-tags back)
                                                       (fairplay-unit-cmd-unit-tags front)))))
                 (> (fairplay-dist2d (fairplay-unit-cmd-target-x back) (fairplay-unit-cmd-target-y back)
                                     (fairplay-unit-cmd-target-x front) (fairplay-unit-cmd-target-y front))
-                   FAIRPLAY-VIEWPORT-WIDTH)
+                   (if second-line (/ FAIRPLAY-VIEWPORT-WIDTH 2) FAIRPLAY-VIEWPORT-WIDTH))
                 (list back front)))))
 
   (define p0-burst-starved? #f)

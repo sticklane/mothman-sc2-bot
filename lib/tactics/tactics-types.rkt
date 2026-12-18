@@ -84,7 +84,7 @@
 
 (struct tactical-command-batch
   (squad-id               ;; Symbol
-   selection-mode         ;; 'control-group | 'viewport-box | 'viewport-type-click | 'single-caster
+   selection-mode         ;; 'control-group | 'control-group-support | 'viewport-box | 'viewport-type-click | 'single-caster
    requires-viewport?     ;; Boolean
    kind                   ;; 'batch-attack-pos | 'batch-move | 'batch-attack-unit | 'batch-hold | 'batch-ability-no-target | 'cast-point | 'cast-unit
    ability-sym            ;; Symbol

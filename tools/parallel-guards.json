@@ -1,0 +1,168 @@
+{
+  "schema_version": 3,
+  "notes": "Dual mineral line attacks. Compare the same race, spawn and start loop. The larger wave also changes defender and attacker positions.",
+  "scenarios": [
+    {
+      "id": "sc2-def-dual-pvz-4",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "Both mineral lines attacked by four Lings each with 2 stalkers per base.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["probe", 12, -3, 0],
+        ["stalker", 2, 3, 2]
+      ],
+      "p2_units": [
+        ["zergling", 4, 7, 1]
+      ],
+      "p1_natural_units": [
+        ["probe", 12, -3, 0],
+        ["stalker", 2, 3, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 4, 7, 1]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-tvz-4",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Both mineral lines attacked by four Lings each with 3 marines per base.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["scv", 12, -3, 0],
+        ["marine", 3, 3, 2]
+      ],
+      "p2_units": [
+        ["zergling", 4, 7, 1]
+      ],
+      "p1_natural_units": [
+        ["scv", 12, -3, 0],
+        ["marine", 3, 3, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 4, 7, 1]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-zvz-4",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Queen defense at both mineral lines against simultaneous Zergling attacks.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_units": [
+        ["zergling", 4, 7, 1]
+      ],
+      "p1_natural_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 4, 7, 1]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-pvz-5",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "Five Lings on each mineral line, guards out toward the ramp.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["probe", 12, -3, 0],
+        ["stalker", 2, 5, 2]
+      ],
+      "p2_units": [
+        ["zergling", 5, -1, -4]
+      ],
+      "p1_natural_units": [
+        ["probe", 12, -3, 0],
+        ["stalker", 2, 5, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 5, -1, -4]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-tvz-5",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Five Lings on each mineral line, guards out toward the ramp.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["scv", 12, -3, 0],
+        ["marine", 3, 5, 2]
+      ],
+      "p2_units": [
+        ["zergling", 5, -1, -4]
+      ],
+      "p1_natural_units": [
+        ["scv", 12, -3, 0],
+        ["marine", 3, 5, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 5, -1, -4]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-zvz-5",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Queen defense at both mineral lines against simultaneous Zergling attacks.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 5, 2]
+      ],
+      "p2_units": [
+        ["zergling", 5, -1, -4]
+      ],
+      "p1_natural_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 5, 2]
+      ],
+      "p2_natural_units": [
+        ["zergling", 5, -1, -4]
+      ]
+    }
+  ]
+}
