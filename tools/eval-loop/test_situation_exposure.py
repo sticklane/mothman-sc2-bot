@@ -41,6 +41,38 @@ def example(batch, replay, losses=0, **changes):
 
 
 class ExposureTests(unittest.TestCase):
+    def test_depth_uses_distinct_earlier_training_batches_and_opponents(self):
+        records = [
+            example(1, "a"),
+            example(1, "b"),
+            example(2, "c", 2, enemy="C", split="validation"),
+            example(3, "d", 1, enemy="C"),
+            example(3, "d", 8, enemy="C", seq=1),
+            example(3, "e", enemy="C"),
+            example(4, "f", 5, enemy="C", split="validation"),
+            example(5, "g", 1, split="validation"),
+        ]
+        train, held = summarize(records)["rows"]
+
+        def depth(row):
+            return [
+                (p["batches"], p["same_enemy"], p["visits"], p["defend"], p["lost"])
+                for p in row["prior"]
+            ]
+
+        self.assertEqual(depth(train), [(0, False, 2, 2, 0), (1, False, 2, 2, 1)])
+        self.assertEqual(depth(held), [(1, False, 1, 1, 1), (2, True, 2, 2, 2)])
+
+    def test_worker_outcomes_are_directional_and_exclude_fallen_bases(self):
+        raid = example(1, "a", outcome={"worker": [0, 2]})
+        raid["context"]["role"] = "raid"
+        fallen = example(2, "b", 4)
+        fallen["context"]["site"] = "fallen base"
+        attack, defense = summarize([raid, fallen])["rows"]
+        self.assertEqual(attack["prior"][0]["killed"], 1)
+        self.assertEqual(attack["prior"][0]["raid"], 1)
+        self.assertNotIn("defend", defense["prior"][0])
+
     def test_same_batch_cannot_teach_itself_and_validation_never_teaches(self):
         report = summarize(
             [

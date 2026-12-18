@@ -42,6 +42,14 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p id="ex-total"></p>
 <div style="display:flex;height:13px;border-radius:4px;overflow:hidden" id="ex-bar"></div>
 <p id="ex-change"></p>
+<section id="ex-depth" hidden>
+<strong>How often have we faced this situation?</strong>
+<p id="ex-depth-summary"></p>
+<div class="scroll"><table><thead><tr><th>Earlier training batches</th><th>Opponent in earlier matches</th><th>Visits</th><th>Defenses with a worker lost</th><th>Raids with a worker kill</th></tr></thead>
+<tbody id="ex-depth-rows"></tbody></table></div>
+<p><small>We match the bot, patch, matchup, opening, phase, location type, threat and simultaneous activity. For combat we also match local unit types and sampled force sizes in bands. Each earlier batch counts once. Validation games never add practice. “Other opponents only” means this bot has faced the situation before but never against this opponent in an earlier training batch.</small></p>
+<p><small>Worker outcomes cover the next 30 seconds at bases still standing at contact. Windows can overlap and the groups face different challenges. Use the matched replays below to compare versions.</small></p>
+</section>
 <section id="ex-rematches" hidden>
 <strong>Did results improve after more practice?</strong>
 <p id="ex-evidence"></p>
@@ -188,6 +196,29 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
  $('ex-trend').textContent='Latest '+train.length+' training batches across all bots · '+period(train)+(previous.length?' Previous '+previous.length+' · '+period(previous):'')
  section.hidden=false
  let limit=40
+ function renderDepth(rows){
+  const prior=rows.flatMap(r=>r.prior||[])
+  $('ex-depth').hidden=!prior.length
+  if(!prior.length) return
+  const count=(items,key)=>items.reduce((n,p)=>n+(p[key]||0),0)
+  const rate=(items,key,total)=>{
+   const n=count(items,key), d=count(items,total)
+   return d?num(n)+' / '+num(d)+' ('+pct(n,d)+')':'n/a'
+  }
+  const repeats=prior.filter(p=>p.batches)
+  const other=repeats.filter(p=>!p.same_enemy)
+  const describe=(key,label)=>{
+   const total=count(prior,key), seen=count(repeats,key)
+   return total?num(seen)+' of '+num(total)+' '+label+' matched earlier training ('+pct(seen,total)+'). '+num(count(other,key))+' matched only against other opponents.':''
+  }
+  $('ex-depth-summary').textContent=[describe('defend','defenses'),describe('raid','raids')].filter(Boolean).join(' ')||describe('visits','visits')
+  $('ex-depth-rows').innerHTML=[[0,false],[1,false],[1,true],[2,false],[2,true]].map(([depth,same])=>{
+   const group=prior.filter(p=>Math.min(2,p.batches)===depth&&p.same_enemy===same)
+   if(!group.length) return ''
+   const cells=[depth===2?'2 or more':depth,!depth?'First encounter':same?'Same opponent seen':'Other opponents only',num(sum(group,'visits')),rate(group,'lost','defend'),rate(group,'killed','raid')]
+   return '<tr>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>'
+  }).join('')
+ }
  function renderRematches(rows){
   const pairs=rows.flatMap(r=>(r.rematches||[]).map(p=>({...p,r})))
   $('ex-rematches').hidden=!rows.length
@@ -217,6 +248,7 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
   $('ex-bar').style.display=total?'flex':'none'
   const counts=['better','same','worse'].map(k=>sum(rows,k))
   $('ex-change').textContent=total?num(sum(rows,'supported'))+' visits had at least three pro references. '+num(sum(rows,'scored'))+' received a pro score. '+(counts.some(Boolean)?'On repeat raids and defenses, '+counts[0]+' improved, '+counts[1]+' stayed level and '+counts[2]+' worsened.':'No comparable repeat raids or defenses.'):''
+  renderDepth(rows)
   renderRematches(rows)
   rows.sort((a,b)=>b.games-a.games || b.visits-a.visits)
   $('ex-body').innerHTML=rows.slice(0,limit).map(r=>{

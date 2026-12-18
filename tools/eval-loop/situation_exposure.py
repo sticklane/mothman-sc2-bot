@@ -118,6 +118,7 @@ def summarize(records):
     groups = {}
     visited = set()
     training = defaultdict(set)
+    first_opponent = {}
     families = {}
     repeats = {}
     rematches = {}
@@ -173,10 +174,14 @@ def summarize(records):
             continue
         # Validation can query the earlier training history but never change it.
         detail = (label[1:], build, state[2])
-        new = not training[detail] or training[detail] == {batch}
+        batches = training[detail]
+        depth = len(batches) - int(batch in batches)
+        new = depth == 0
+        same_enemy = first_opponent.get((detail, enemy), batch) != batch
         unfamiliar = families.get(family, batch) == batch
         if split == "train":
-            training[detail].add(batch)
+            batches.add(batch)
+            first_opponent.setdefault((detail, enemy), batch)
             families.setdefault(family, batch)
         g["unfamiliar"] += int(unfamiliar)
         visited.add((replay, state))
@@ -190,9 +195,16 @@ def summarize(records):
         slices[bucket]["visits"] += 1
         slices[bucket]["novel"] += int(new)
         slices[bucket]["unfamiliar"] += int(unfamiliar)
+        # Keep depth separate from the broad family novelty rate. Seeing a
+        # Marine raid for a second time can still mean facing new forces.
+        prior = g.setdefault("prior", {})
+        counts = prior.setdefault((depth, same_enemy), Counter())
+        counts["visits"] += 1
         if role in ("raid", "defend") and ctx["site"] != "fallen base":
             outcome = r["outcome"]
             value = outcome["worker"][1] if role == "raid" else -outcome["worker"][0]
+            counts[role] += 1
+            counts["lost" if role == "defend" else "killed"] += int(value != 0)
             key = (state, enemy)
             if key not in repeats:
                 repeats[key] = [batch, value, batch, value]
@@ -249,6 +261,10 @@ def summarize(records):
                 strict=True,
             )
         )
+        row["prior"] = [
+            dict(batches=n, same_enemy=same, **counts)
+            for (n, same), counts in sorted(values.pop("prior").items())
+        ]
         row.update({k: len(v) if isinstance(v, set) else v for k, v in values.items()})
         rows.append(row)
     return {
