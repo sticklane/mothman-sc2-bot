@@ -35,6 +35,7 @@
          "../sc2-game-constants.rkt"
          "air-cover.rkt"
          "worker-escape.rkt"
+         "worker-recall.rkt"
          (only-in "live-hazards.rkt" projectile-hazards)
          (prefix-in placement: "../sc2-placement.rkt")
          "../perception/frame-perception.rkt"
@@ -120,6 +121,7 @@
    intents                   ;; list of mld-intent-spec (newest-first, ready to append)
    cam-bids                  ;; list of mld-camera-spec
    pending-raid-commits      ;; list of #(wid tid dx dy) for v2-raid-evac-worker-ht commit
+   stranded-lines            ;; trapped miners and safe working receivers
    pending-effect-commits)   ;; list of #(wid tid dx dy) for v2-effect-circle-dodge-ht commit
   #:transparent)
 
@@ -1068,6 +1070,7 @@
   (define out-intents '())
   (define out-cam-bids '())
   (define out-raid-commits '())
+  (define stranded-lines '())
   (define out-effect-commits '())
   (define quarantined-th-tags '())
   (define quarantine-pts '())
@@ -2362,6 +2365,7 @@
 
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners [step-away-from #f]
                                   #:raiders [raiders '()] #:pursuers [pursuers raiders]
+                                  #:assess-rescue? [assess? #f]
                                   #:from-shelter? [resume? #f] #:sustained? [sustained? #f]
                                   #:avoid [avoid #f] #:flank [flank 0])
        ;; Use the moving cohort as the origin. The TownHall can be on the
@@ -2457,12 +2461,28 @@
                         (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
                       (clear? x y)))
                #:held-exit held-exit)))
+       ;; Assess the whole evacuation once. A local shelter may buy time,
+       ;; but it does not establish a way out to another base.
+       (define rescue?
+         (and assess? (rescue-cohort? miners)
+              (>= (count (lambda (u)
+                           (define sym (canon-unit-sym u))
+                           (and (worker-combat-threat? u sym)
+                                (sc2-unit-can-attack-ground? sym)))
+                         pursuers)
+                  2))) ; physics: multiple ground threats, not a lone harasser
+       (define alternatives
+         (if (or rescue? (not (or local-step shelter)))
+             (safer-adj-ths-for tid thx thy) '()))
        (define clear-routes
-         (and (not local-step) (not shelter)
-              (filter (lambda (th)
-                        (and (or (not resume?) (receiving-line? th))
-                             (escape-clear? (hash-ref th 'x) (hash-ref th 'y))))
-                      (safer-adj-ths-for tid thx thy))))
+         (filter (lambda (th)
+                   (and (or (not resume?) (receiving-line? th))
+                        (escape-clear? (hash-ref th 'x) (hash-ref th 'y))))
+                 alternatives))
+       (when (and rescue? (null? clear-routes))
+         (define receivers (filter receiving-line? alternatives))
+         (when (pair? receivers)
+           (set! stranded-lines (cons (stranded-line miners receivers) stranded-lines))))
        ;; Keep nearly finished bases under protection. During an air raid,
        ;; use one as an exit only if every completed base is cut off.
        (define safe-adj-ths
@@ -2670,10 +2690,12 @@
                (values mcx mcy)))
          ;; A siege unit can trigger evacuation alone. Include the full
          ;; perimeter when checking who can cut off the escaping workers.
-         (define (escape-destination ws [avoid #f])
+         (define (escape-destination ws [avoid #f] #:assess-rescue? [assess? #f])
            (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy ws #:avoid avoid
+                                #:assess-rescue? assess?
                                 #:raiders raiders-now #:pursuers (vector-ref bmeta 6)))
-         (define dst-xy (and (not clearing?) (escape-destination local-ws)))
+         (define dst-xy
+           (and (not clearing?) (escape-destination local-ws #:assess-rescue? (eq? race 'Protoss))))
          (define dx-tgt (and dst-xy (car dst-xy)))
          (define dy-tgt (and dst-xy (cdr dst-xy)))
          (for ([w (in-list local-ws)] #:unless clearing?)
@@ -3272,4 +3294,5 @@
    out-intents
    out-cam-bids
    out-raid-commits
+   stranded-lines
    out-effect-commits))

@@ -97,6 +97,9 @@
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (only-in "tactics/transport-drop-micro.rkt" transport-fit-for-pickup?)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
+         "fairplay/recall-stun.rkt"
+         "tactics/recall-control.rkt"
+         (only-in "tactics/worker-recall.rkt" choose-worker-recall)
          (only-in "tactics/recall-geometry.rkt" make-recall-geometry)
          (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
@@ -4122,22 +4125,6 @@
                       acc)))]
        [else (cons u acc)]))))
 
-(struct nexus-recall-decision
-  (nexus-tag target-x target-y mode captured-tags captured-supply captured-value)
-  #:transparent)
-
-(define RECALL-DECISION-ABILITY-HT (make-weak-hasheq))
-
-(define (make-nexus-recall-decision caster-tag tx ty mode ctags csup cval [ab-id 3757]) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS default
-  (define dec (nexus-recall-decision caster-tag tx ty mode ctags csup cval))
-  (hash-set! RECALL-DECISION-ABILITY-HT dec ab-id)
-  dec)
-
-(define (nexus-recall-decision-ability-id dec)
-  (if (nexus-recall-decision? dec)
-      (hash-ref RECALL-DECISION-ABILITY-HT dec 3757) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS
-      3757)) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS
-
 (define (v2-unit-combat-supply u)
   (define explicit-s (hash-ref u 'supply #f))
   (cond
@@ -4172,25 +4159,6 @@
         [(colossus immortal stalker) 0.625] ; sc2-constant: medium-large Protoss hull radius
         [(high-templar dark-templar) 0.375] ; sc2-constant: Templar hull radius
         [else 0.5]))) ; sc2-constant: 0.5t standard unit radius
-
-(define (filter-intents-by-recall-stun intents stun-ht loop)
-  (cond
-    [(or (not (hash? stun-ht)) (zero? (hash-count stun-ht))) intents]
-    [else
-     (for ([k (in-list (hash-keys stun-ht))])
-       (when (<= (hash-ref stun-ht k -1) loop)
-         (hash-remove! stun-ht k)))
-     (if (zero? (hash-count stun-ht))
-         intents
-         (filter-map
-          (lambda (ic)
-            (if (memv (fp2:intent-cmd-ability-id ic) '(3757 142)) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS, 142 EFFECT_MASSRECALL_STRATEGICRECALL
-                ic
-                (let ([rem (filter (lambda (t) (>= loop (hash-ref stun-ht t -1)))
-                                   (fp2:intent-cmd-unit-tags ic))])
-                  (and (pair? rem)
-                       (struct-copy fp2:intent-cmd ic [unit-tags rem])))))
-          intents))]))
 
 (define (v2-enemy-combat-power-within cx cy enemy-units enemy-bldgs radius)
   (+ (for/sum ([e (in-list enemy-units)]
@@ -4391,9 +4359,8 @@
          #:bound-cg4-tags [bound-cg4-tags '()]
          #:recall-latch-ht [recall-latch-ht #f]
          #:breakoff-active? [breakoff-active? #f])
-  (define eff-last (if (< loop last-recall-loop) -9999 last-recall-loop)) ; governor-param: rewind-safe Nexus Recall timestamp
   (define eff-last-ms (if (< loop last-mothership-recall-loop) -9999 last-mothership-recall-loop)) ; governor-param: rewind-safe Mothership Recall timestamp
-  (define nx-cd-ok? (>= (- loop eff-last) 2912)) ; sc2-constant: 2912f (130.0s) SC2 5.0.14 global Nexus Recall cooldown
+  (define nx-cd-ok? (nexus-recall-ready? loop last-recall-loop))
   (define ms-cd-ok? (>= (- loop eff-last-ms) 1994)) ; sc2-constant: 1994f (89.0s) SC2 Mothership Strategic Recall cooldown
   (define latch-key 'v2-recall-camera-latch)
   (when (and (hash? recall-latch-ht) (hash-has-key? recall-latch-ht latch-key))
@@ -11324,9 +11291,7 @@
                           (eq? (fast-canonical-structure-sym (unit-type-sym nb)) 'nexus)))
                    ally-bldgs))
          (define recall-cd-ready-for-reserve?
-           (let* ([lf0 (hash-ref rech-scratch 'v2-last-nexus-recall-loop -9999)] ; governor-param: -9999 initial ready loop
-                  [elf (if (< frame lf0) -9999 lf0)]) ; governor-param: rewind-safe timestamp
-             (>= (- frame elf) 2912))) ; sc2-constant: 2912f (130.0s) global Nexus Recall cooldown
+           (nexus-recall-ready? frame (hash-ref rech-scratch 'v2-last-nexus-recall-loop -9999)))
          (define deployed-protoss-sup
            (for/sum ([au (in-list ally-units)]
                      #:when (and (hash? au)
@@ -15791,10 +15756,11 @@
                (hash-ref squad-tags-by-id 'harass-prong-a '())
                (hash-ref squad-tags-by-id 'harass-prong-b '()))))
     (define cur-cg4-tags (hash-ref bound-cg-ht 4 '()))
-    (define rdec
+    (define last-recall (hash-ref (rt-l2-scratch rt) 'v2-last-nexus-recall-loop -9999))
+    (define army-recall
       (evaluate-protoss-nexus-strategic-recall
        #:loop frame
-       #:last-recall-loop (hash-ref (rt-l2-scratch rt) 'v2-last-nexus-recall-loop -9999)
+       #:last-recall-loop last-recall
        #:last-mothership-recall-loop (hash-ref (rt-l2-scratch rt) 'v2-last-mothership-recall-loop -9999)
        #:base-x base-x #:base-y base-y #:nat-x nat-x #:nat-y nat-y
        #:ally-bldgs ally-bldgs #:ally-units ally-units #:enemy-units enemy-units #:enemy-bldgs enemy-bldgs
@@ -15802,6 +15768,10 @@
        #:bound-cg4-tags cur-cg4-tags
        #:recall-latch-ht (rt-l2-scratch rt)
        #:breakoff-active? main-retreat-now?))
+    (define rdec
+      (or army-recall
+          (choose-worker-recall step-fp (mld:mineral-line-defense-result-stranded-lines mld-res)
+                                frame last-recall cur-cg4-tags)))
     (when rdec
       (define rnx (nexus-recall-decision-nexus-tag rdec))
       (define rtx (nexus-recall-decision-target-x rdec))
@@ -16682,8 +16652,10 @@
              (filter-tactical-intents-nuke-keepout other-tactical-intents)
              (filter-tactical-intents-nuke-keepout endgame-sweep-intents)
              (strip-nuke-evac-tags (reverse last-stand-intents)))
-     recall-stun-ht
-     frame))
+     recall-stun-ht frame
+     #:passengers (if (pair? urgent-recall-intents)
+                      (nexus-recall-decision-captured-tags pending-recall-decision)
+                      '())))
   (define main-army-combat-20t?
     (let ([msv (findf (lambda (sv) (eq? (t2:squad-view-id sv) 'main-army))
                       (t2:tactics-step-result-squad-views t-out))])
@@ -16965,10 +16937,12 @@
                (fp2:emitted-cmd-sig-present? emitted-sigs pending-energy-recharge-actor 4126)) ; physics: 4126 = NEXUS_ENERGY_RECHARGE
       (hash-set! (rt-l2-scratch rt) 'v2-last-energy-recharge-frame frame))
     (when (and pending-recall-decision
-               (fp2:emitted-cmd-sig-present?
+               (fp2:emitted-cmd-sig-point-near?
                 emitted-sigs
                 (nexus-recall-decision-nexus-tag pending-recall-decision)
-                (nexus-recall-decision-ability-id pending-recall-decision)))
+                (nexus-recall-decision-ability-id pending-recall-decision)
+                (nexus-recall-decision-target-x pending-recall-decision)
+                (nexus-recall-decision-target-y pending-recall-decision)))
       (if (= (nexus-recall-decision-ability-id pending-recall-decision) 142) ; sc2-constant: 142 EFFECT_MASSRECALL_STRATEGICRECALL
           (hash-set! (rt-l2-scratch rt) 'v2-last-mothership-recall-loop frame)
           (hash-set! (rt-l2-scratch rt) 'v2-last-nexus-recall-loop frame))
