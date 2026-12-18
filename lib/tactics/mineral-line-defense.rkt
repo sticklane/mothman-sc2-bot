@@ -35,7 +35,7 @@
          "../sc2-game-constants.rkt"
          "air-cover.rkt"
          "worker-escape.rkt"
-         (only-in "live-hazards.rkt" nova-hazards)
+         (only-in "live-hazards.rkt" projectile-hazards)
          (prefix-in placement: "../sc2-placement.rkt")
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt")
@@ -297,16 +297,16 @@
 ;; A Nova also carries its observed travel direction and projectile tag.
 ;; Each friendly scan circle is `#(cx cy detect-r)`.
 (define (extract-mineral-effect-circles raw-effects fp)
-  ;; Novas are units on the wire, including those fired by our side.
-  (define novas
+  ;; Novas and Reaper grenades arrive as units, separate from raw effects.
+  (define projectiles
     (if fp
-        (for/list ([hz (in-list (nova-hazards fp))])
+        (for/list ([hz (in-list (projectile-hazards fp))])
           (define r (third hz))
           (vector (first hz) (second hz) r (+ r 1.25) (+ r 1.75) (fifth hz) (sixth hz))) ; physics: squad warning and patch margin
         '()))
   (if (not (list? raw-effects))
-      (values novas '())
-      (for/fold ([haz novas] [scans '()]) ([ef (in-list raw-effects)] #:when (hash? ef))
+      (values projectiles '())
+      (for/fold ([haz projectiles] [scans '()]) ([ef (in-list raw-effects)] #:when (hash? ef))
         (define eid (safe-int (hash-ref ef 'effect-id (hash-ref ef 'effect_id (hash-ref ef 'id 0))) 0))
         (define etp (let ([t (hash-ref ef 'type 'none)]) (if (symbol? t) t 'none)))
         (define alliance (safe-int (hash-ref ef 'alliance 0) 0))

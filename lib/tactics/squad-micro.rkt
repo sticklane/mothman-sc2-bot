@@ -478,7 +478,7 @@
   (define out
     (if fp
         (filter (lambda (hz) (point-in-hazard-scan? (first hz) (second hz) (third hz)))
-                (nova-hazards fp))
+                (projectile-hazards fp))
         '()))
   (define (add-pbomb-if-new! px py)
     (unless (for/or ([hz (in-list out)])
@@ -1305,11 +1305,11 @@
                            (camera-salience-request-salience best)))
                   cand
                   best)))))))
-  ;; Share one Nova camera request across steering and dodging. Recheck
+  ;; Share one projectile camera request across steering and dodging. Recheck
   ;; the impact area every step, including while waiting for fixation.
   (define nova-ball-req
     (or (active-ally-nova-camera-request fp ability-st)
-        (let ([pt (incoming-nova-focus fp)])
+        (let ([pt (incoming-projectile-focus fp)])
           (and pt (camera-salience-request 'nova-ball (car pt) (cdr pt) 0.99 #t 12))))) ; governor-param: Nova priority, worker dodge dwell
   ;; W73-L2: Natural 1-tile wall-door Hold Position camera glance when a Protoss Zealot/Adept door-plug
   ;; needs viewport placement or snap-back onto the doorway gap (even when home-defense has >= 2 units!).

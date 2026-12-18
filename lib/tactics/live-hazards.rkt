@@ -6,7 +6,7 @@
          (only-in "../sc2-game-constants.rkt" SC2-SECONDS->FRAMES
                   sc2-spell-effect-radius sc2-unit-combat-stats unit-collision-radius))
 
-(provide nova-hazards incoming-nova-focus live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
+(provide projectile-hazards incoming-projectile-focus live-hazard-type live-hazard-radius disruptor-phased-fp-entry?
          GROUND-ONLY-HAZARD-SYMS AIR-ONLY-HAZARD-SYMS)
 
 (define LIVE-HAZARD-EFFECT-SYMS
@@ -20,7 +20,7 @@
 (define GROUND-ONLY-HAZARD-SYMS
   (hasheq 'liberator-defender-zone #t 'liberator-defender-zone-setup #t
           'blinding-cloud #t 'purification-nova #t 'disruptor-nova #t
-          'purification-nova-explosion #t 'lurker-spines #t 'baneling #t))
+          'purification-nova-explosion #t 'lurker-spines #t 'baneling #t 'kd8-charge #t))
 
 (define AIR-ONLY-HAZARD-SYMS
   (hasheq 'parasitic-bomb #t))
@@ -66,17 +66,22 @@
                   nova-warning 'purification-nova direction tag)
             zones))))
 
+(define (projectile-hazards fp #:enemy-only? [enemy-only? #f])
+  (append (nova-hazards fp #:enemy-only? enemy-only?)
+          (for/list ([e (in-list (frame-perception-enemy-grenades fp))])
+            (list (fp-entry-x e) (fp-entry-y e) 2.0 'kd8-charge #f (fp-entry-tag e))))) ; physics: KD8 blast radius
+
 ;; Focus the threatened group, which can be far from its base or squad
 ;; centroid. Count each sample independently so the same unit along the
 ;; flight does not increase the score of a longer path.
-(define (incoming-nova-focus fp)
+(define (incoming-projectile-focus fp)
   (define (can-dodge? e)
     (and (fp-entry-ready-ally? e)
          (or (fp-entry-true-worker? e)
              (and (fp-entry-combat? e) (not (disruptor-phased-fp-entry? e))
                   (positive? (hash-ref (sc2-unit-combat-stats (fp-entry-sym e)) 'speed))))))
   (for/fold ([best #f] [most 0] #:result best)
-            ([hz (in-list (nova-hazards fp #:enemy-only? #t))])
+            ([hz (in-list (projectile-hazards fp #:enemy-only? #t))])
     (define x (car hz))
     (define y (cadr hz))
     (define count

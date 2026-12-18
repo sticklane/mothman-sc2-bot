@@ -235,7 +235,7 @@
    18 'command-center 132 'orbital-command 130 'planetary-fortress
    19 'supply-depot 47 'supply-depot 20 'refinery 1943 'refinery-rich 21 'barracks 27 'factory 28 'starport
    24 'bunker 23 'missile-turret 22 'engineering-bay 29 'armory 30 'fusion-core 26 'ghost-academy
-   45 'scv 268 'mule 48 'marine 51 'marauder 49 'reaper 50 'ghost
+   45 'scv 268 'mule 48 'marine 51 'marauder 49 'reaper 830 'kd8-charge 50 'ghost
    53 'hellion 484 'hellbat 498 'widow-mine 500 'widow-mine-burrowed 692 'cyclone
    33 'siege-tank 32 'siege-tank-sieged 52 'thor 691 'thor-ap
    34 'viking 35 'viking-assault 54 'medivac 689 'liberator 734 'liberator-ag
@@ -614,6 +614,7 @@
    prismatic-alignment-tags
    revealed-tags
    nova-tracks
+   enemy-grenades
    ;; Aggregate army & macro signals
    ally-army-supply
    ally-army-val
@@ -1361,6 +1362,7 @@
   ;; The engine reports constant facing even as a Nova turns. Measure
   ;; displacement per loop only across consecutive visible observations.
   (define nova-tracks #hasheqv())
+  (define enemy-grenades '())
   (define (record-nova! e)
     (when (and (disruptor-phased-fp-entry? e)
                (not (fp-entry-hallucination? e))
@@ -1658,6 +1660,15 @@
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
             (record-motion! entry)
             (record-nova! entry)
+            ;; KD8 arrives as a stationary unit. Never carry a position
+            ;; through fog or past the frame in which the charge disappears.
+            (when (and (or (eq? sym 'kd8-charge)
+                           (and (memq sym '(unknown unit other))
+                                (or (eqv? (hash-ref u 'unit_type #f) 830) ; physics: KD8Charge
+                                    (eqv? (hash-ref u 'unit-type-id #f) 830)
+                                    (eqv? (hash-ref u 'type-id #f) 830))))
+                       (not hall?) (eqv? (hash-ref u 'display-type 1) 1))
+              (set! enemy-grenades (cons entry enemy-grenades)))
             (grid-insert! enemy-all-cells x y entry)
             (set! enemy-all-rev (cons entry enemy-all-rev))
             (unless air?
@@ -2018,6 +2029,7 @@
    prismatic-alignment-tags
    revealed-tags
    nova-tracks
+   enemy-grenades
    ally-army-supply
    ally-army-val
    enemy-visible-army-val

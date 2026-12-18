@@ -5,7 +5,7 @@
          "../lib/fairplay/fairplay-types.rkt")
 
 ;; In a mineral-line raid the grenade landed closer to the defenders
-;; than the Reaper. Neither the pull size nor the attack should change.
+;; than the Reaper. Keep the pull size, dodge, then resume fighting.
 (define (defend race hazard first? contact?)
   (define rt (make-live-bot-runtime #:race race))
   (define-values (worker hall)
@@ -29,7 +29,10 @@
   (define dodged? #f)
   (for ([frame (in-range 3324 3420 4)])
     (define live? (< frame 3380))
-    (define targets (if live? (cons raider decoy) decoy))
+    ;; Replay 5210072 shows 32 loops from KD8 appearance to detonation.
+    (define grenade? (and (eq? hazard 'kd8-charge) (< (- frame 3324) 32)))
+    (define hazards (if (and (eq? hazard 'kd8-charge) live? (not grenade?)) null decoy))
+    (define targets (if live? (cons raider hazards) hazards))
     (define obs
       (hash 'frame frame 'race race 'enemy-race 'Terran
             'base-x 40.0 'base-y 40.0 'enemy-x 130.0 'enemy-y 140.0
@@ -40,21 +43,23 @@
                            'fairplay-step-result))
     (define leased (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
     (define commands (fairplay-step-result-wire-unit-commands step))
-    (when (and live? (for/or ([cmd (in-list commands)])
+    (when (and live? (or grenade? (eq? hazard 'disruptor-phased))
+               (for/or ([cmd (in-list commands)])
                        (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                             (ormap (lambda (id) (member id leased)) (fairplay-unit-cmd-unit-tags cmd)))))
       (set! dodged? #t))
     (for ([cmd (in-list commands)]
           #:when (= (fairplay-unit-cmd-ability-id cmd) 23))
-      (check-true (and live? contact?) "A decoy alone must not trigger an attack")
+      (check-true (and live? contact? (not grenade?)) "Only fight after the grenade clears")
       (check-equal? (fairplay-unit-cmd-target-unit-tag cmd) 300)
       (check-true (andmap (lambda (id) (<= 100 id 113)) (fairplay-unit-cmd-unit-tags cmd)))
       (set! attacked? #t))
     (check-equal? (length leased) (if (and live? contact?) 3 0)
                   "Count only the Reaper and release the workers when it leaves"))
-  (if (and contact? (eq? hazard 'disruptor-phased))
-      (check-true dodged? "Keep dodging the nova even when it is not a target")
-      (check-equal? attacked? contact? "Only fight a Reaper within melee reach")))
+  (when (and contact? hazard)
+    (check-true dodged? "Dodge a projectile even when it is not a target"))
+  (unless (and contact? (eq? hazard 'disruptor-phased))
+    (check-equal? attacked? contact? "Only fight a Reaper within melee reach")))
 
 (for* ([race '(Protoss Terran Zerg)] [hazard '(#f kd8-charge disruptor-phased)]
        [first? '(#t #f)] [contact? '(#t #f)])

@@ -149,10 +149,35 @@
   (check-equal? (orders -1) null)
   (check-equal? (sort (remove-duplicates (orders 1)) <) (range 100 112)))
 
-(test-case "An offscreen Nova gets a camera visit before a legal worker dodge"
+(test-case "A visible enemy grenade closes its patch and clears on disappearance"
+  (define grenade (unit 210 'kd8-charge 80.0 40.0))
+  (define (observe enemy [ally null] [prev #f])
+    (build-frame-perception (if prev 12004 12000) (append workers ally) null enemy null
+                            #:previous prev #:race 'Zerg))
+  (define live (observe (list grenade)))
+  (for ([fp (list live
+                  (observe (list (hash-set (hash-remove grenade 'type) 'unit_type 830)))
+                  (observe (list (hash-set* grenade 'type 'unknown 'type-id 830))))])
+    (check-equal? (extract-hostile-keepout-circles null #:perception fp #:clearance 0.0)
+                  (list (vector 80.0 40.0 2.0)))
+    (check-equal? (map fourth (extract-live-hazards fp 80.0 40.0 null)) '(kd8-charge)))
+  (for ([fp (list (observe null (list grenade))
+                  (observe null null live)
+                  (observe (list (hash-remove grenade 'x)))
+                  (observe (list (hash-set grenade 'hallucination #t)))
+                  (observe (list (hash-set grenade 'display-type 2)))
+                  (observe (list (unit 210 'reaper 80.0 40.0)) null live))])
+    (check-equal? (extract-hostile-keepout-circles null #:perception fp) null)
+    (check-equal? (extract-live-hazards fp 80.0 40.0 null) null)))
+
+(for ([projectile '(disruptor-phased kd8-charge)])
+ (test-case (format "Offscreen ~a gets a camera visit and legal worker orders before impact" projectile)
   (define rt (make-live-bot-runtime #:race 'Zerg))
+  (define terran? (eq? projectile 'kd8-charge))
+  (define fighter (if terran? 'marine 'zealot))
   (define obs
-    (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 40.0 'base-y 40.0 'natural-x 80.0 'natural-y 40.0
+    (hash 'race 'Zerg 'enemy-race (if terran? 'Terran 'Protoss)
+          'base-x 40.0 'base-y 40.0 'natural-x 80.0 'natural-y 40.0
           'enemy-x 130.0 'enemy-y 130.0 'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
           'ally-buildings (list (unit 500 'hatchery 40.0 40.0)) 'ally-units workers))
   (define (step f foes)
@@ -163,8 +188,8 @@
   (define visit #f)
   (define seen (mutable-seteqv))
   (for ([f (in-range 12004 12036 4)])
-    (define r (step f (list (unit 210 'disruptor-phased 80.0 40.0)
-                           (unit 211 'zealot 45.0 40.0))))
+    (define r (step f (list (unit 210 projectile 80.0 40.0)
+                           (unit 211 fighter 45.0 40.0))))
     (define fb (fairplay-step-result-feedback r))
     (when (and (not visit) (eq? (attention-feedback-focused-region-id fb) 'nova-ball))
       (set! visit f)
@@ -175,13 +200,59 @@
            #:when (and (<= 100 tag 111) (= (fairplay-unit-cmd-ability-id cmd) 16)))
       (check-true (and visit (>= (- f visit) 4)))
       (check-true (attention-feedback-fixation-ready? fb))
+      (check-true (> (fairplay-dist2d 80.0 40.0 (fairplay-unit-cmd-target-x cmd)
+                                       (fairplay-unit-cmd-target-y cmd)) 2.0))
       (set-add! seen tag)))
   (check-equal? (set-count seen) 12)
   ;; The camera can stay put until another task asks for a visit.
   (check-true
    (for/or ([f (in-range 12036 12080 4)])
-     (define clear (step f (list (unit 211 'zealot 42.0 40.0))))
-     (< (attention-feedback-cam-x (fairplay-step-result-feedback clear)) 55.0))))
+     (define clear (step f (list (unit 211 fighter 42.0 40.0))))
+     (< (attention-feedback-cam-x (fairplay-step-result-feedback clear)) 55.0)))))
+
+(test-case "Mining Probes leave overlapping KD8 circles before the first detonation"
+  ;; Replay 5210072, first three charges in the main. Worker and attacker
+  ;; positions are synthetic. Check commands, not simulated survival.
+  (define probes
+    (for/list ([i (in-range 12)])
+      (hash-set (unit (+ 100 i) 'probe (+ 31.5 (* 0.5 (modulo i 4)))
+                      (+ 143.5 (* 0.5 (quotient i 4)))) 'order-ability-id 298)))
+  (define reapers
+    (for/list ([i (in-range 7)]) (unit (+ 220 i) 'reaper (+ 36.0 (* 0.5 i)) 144.0)))
+  (define obs
+    (hash 'race 'Protoss 'enemy-race 'Terran 'base-x 32.0 'base-y 139.0
+          'natural-x 59.0 'natural-y 138.0 'enemy-x 123.0 'enemy-y 24.0
+          'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
+          'ally-buildings (list (unit 500 'nexus 32.0 139.0)) 'ally-units probes))
+  (define (orders dt charges?)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define (step f foes)
+      (define r (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units foes)
+                                        #:skip-sexp-roundtrip? #t))
+      (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+    (step 6212 null)
+    (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x 51.0 #:initial-cam-y 136.0)
+    (define moved (mutable-seteqv))
+    ;; First charge at 6213, first detonation at 6245. Allow two steps
+    ;; for camera acquisition and the first escape commands.
+    (for ([f (in-list (list (+ 6212 dt) (+ 6212 (* 2 dt))))])
+      (define grenades
+        (for/list ([row '((6213 33.0 144.0) (6214 35.0 144.0) (6223 34.0 146.0))]
+                   [id (in-naturals 210)] #:when (and charges? (<= (car row) f)))
+          (unit id 'kd8-charge (second row) (third row))))
+      (define cmds (step f (append reapers grenades)))
+      (define confirmed (hash-ref (rt-l2-scratch rt) 'v2-effect-circle-dodge-ht))
+      (for ([cmd (in-list cmds)] #:when (= (fairplay-unit-cmd-ability-id cmd) 16))
+        (for ([g grenades])
+          (check-true (> (fairplay-dist2d (hash-ref g 'x) (hash-ref g 'y)
+                                          (fairplay-unit-cmd-target-x cmd)
+                                          (fairplay-unit-cmd-target-y cmd)) 2.0)))
+        (for ([tag (fairplay-unit-cmd-unit-tags cmd)] #:when (hash-has-key? confirmed tag))
+          (set-add! moved tag))))
+    (sort (set->list moved) <))
+  (for ([dt '(4 8)])
+    (check-equal? (orders dt #f) null)
+    (check-equal? (orders dt #t) (range 100 112))))
 
 (test-case "A trapped worker can cross a delayed Nova to escape, never another blast"
   (define ws (list (unit 102 'probe 81.0 40.0)))
