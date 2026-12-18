@@ -33,6 +33,7 @@
          "sc2-combat-eval.rkt"
          "tactics/order-ledger.rkt"
          "tactics/observer-flight.rkt"
+         (only-in "tactics/opening-scout.rkt" scout-return?)
          (only-in "tactics/squad-micro.rkt"
                   caster-escort-point
                   current-tactical-neutral-units
@@ -12296,8 +12297,8 @@
     ;;     (Overlord #1 holds opening scout role).
     ;;   - Monotonic cursor: `'to-enemy-nat` -> latch `'v2-scout-nat-visited?` at `<= 9.0t` ->
     ;;     `'orbit-enemy-main` around a `sc2-grid-pathable?` 4-point `8.5t` clearance ring ->
-    ;;     `'returning-home` on `(and (owm-scouted-enemy-main? b-owm) (>= orbit-steps 2))`,
-    ;;     `hp+shields < 55%`, or `frame > 2128`.
+    ;;     `'returning-home` after the main survey, on defense,
+    ;;     closing workers, low health or the opening deadline.
     (define m-posture (m2:macro-step-output-posture m-out))
     ;; Periodic peacetime recon summon (`every 1456f / 65s` after `3:30` when enemy tech/bases are stale):
     ;; O7d: For Protoss `hallucination-oracle (2114)`, enforce energy/econ gate
@@ -12382,23 +12383,6 @@
                      #:target-x (exact->inexact (hash-ref recon-caster 'x base-x))
                      #:target-y (exact->inexact (hash-ref recon-caster 'y base-y)))
                     macro-intents))))
-    (define (worker-hp-shield-frac w)
-      (define hp-pct-ov (hash-ref w 'hp-pct #f))
-      (cond
-        [(and (real? hp-pct-ov)
-              (not (hash-has-key? w 'shield))
-              (not (hash-has-key? w 'max-shield)))
-         (exact->inexact hp-pct-ov)]
-        [(hash-has-key? w 'hull-hp)
-         (define cur (max 0.0 (exact->inexact (safe-finite-real (hash-ref w 'hp 45.0) 45.0)))) ; physics: >=0.0 combined HP+shield
-         (define mx (max 1.0 (exact->inexact (safe-finite-real (hash-ref w 'max-hp (hash-ref w 'hp-max 45.0)) 45.0)))) ; physics: >=1.0 max combined HP+shield
-         (/ cur mx)]
-        [else
-         (define cur-hp (max 0.0 (exact->inexact (safe-finite-real (hash-ref w 'hp 45.0) 45.0)))) ; physics: >=0.0 hull HP
-         (define mx-hp (max 1.0 (exact->inexact (safe-finite-real (hash-ref w 'max-hp (hash-ref w 'hp-max (max 1.0 cur-hp))) 45.0)))) ; physics: >=1.0 max hull HP
-         (define cur-sh (max 0.0 (exact->inexact (safe-finite-real (hash-ref w 'shield 0.0) 0.0)))) ; physics: >=0.0 shield
-         (define mx-sh (max cur-sh (exact->inexact (safe-finite-real (hash-ref w 'max-shield (hash-ref w 'shield-max 0.0)) 0.0)))) ; physics: >=0.0 max shield
-         (/ (+ cur-hp cur-sh) (max 1.0 (+ mx-hp mx-sh)))])) ; physics: combined (hp+shield)/(max_hp+max_shield)
     (define near-enemy-main-th
       (findf (lambda (eb)
                (and (hash? eb)
@@ -12445,7 +12429,6 @@
        (define swx (exact->inexact (hash-ref cur-sw-rec 'x base-x)))
        (define swy (exact->inexact (hash-ref cur-sw-rec 'y base-y)))
        (define d-nat (fast-dist2d swx swy enemy-exp-x enemy-exp-y))
-       (define hp-frac (worker-hp-shield-frac cur-sw-rec))
        (define ph0 (hash-ref scout-st 'v2-scout-phase 'to-enemy-nat))
        ;; 1. Monotonic `'to-enemy-nat` -> `'orbit-enemy-main` latch at `dist <= 9.0t`
        (when (and (eq? ph0 'to-enemy-nat)
@@ -12483,12 +12466,10 @@
            (hash-set! scout-st 'v2-scout-anchor-frame frame)))
        ;; 3. Automatic transition -> `'returning-home`
        (when (and (not (eq? ph0 'returning-home))
-                  (or (and (>= (hash-ref scout-st 'v2-scout-orbit-steps 0) 3) ; pro-data: >=3 orbit legs sweep back-of-main tech pocket
-                           (or (and b-owm (owm-scouted-enemy-main? b-owm))
-                               (hash? near-enemy-main-th)))
-                      (< hp-frac 0.55) ; pro-data: <55% HP+shields evacuates scout before death
-                      (> frame 2128) ; pro-data: >95.0s (2128f) opening scout return cutoff
-                      (memq m-posture '(defend-worker-rush defend-rush))))
+                  (scout-return? step-fp cur-sw-rec frame m-posture
+                                 (hash-ref scout-st 'v2-scout-orbit-steps 0)
+                                 (or (and b-owm (owm-scouted-enemy-main? b-owm))
+                                     (hash? near-enemy-main-th))))
          (set! ph0 'returning-home)
          (hash-set! scout-st 'v2-scout-phase 'returning-home))
        (cond
@@ -12519,7 +12500,7 @@
                          (>= (- frame last-cmd-f) 112) ; governor-param: 112f (5.0s) minimap cruise cadence
                          (and sw-idle? (>= (- frame last-cmd-f) 48)))) ; governor-param: 48f idle scout recovery
             (hash-set! scout-st 'v2-scout-last-attempt-frame frame)
-            (set! pending-scout-commit (vector swid ph0 oidx))
+            (set! pending-scout-commit (vector swid ph0 oidx wp-pt))
             (set! macro-intents
                   (cons (fp2:make-intent-cmd
                          #:source 'macro-scout
@@ -12565,7 +12546,7 @@
                (compute-enemy-main-orbit-waypoint 0) ; physics: quadrant 0 entry
                (cons enemy-exp-x enemy-exp-y)))
          (set! pending-scout-wid swid)
-         (set! pending-scout-commit (vector swid init-ph 0)) ; physics: quadrant 0 initial cursor
+         (set! pending-scout-commit (vector swid init-ph 0 init-wp)) ; physics: quadrant 0 initial cursor
          (hash-set! scout-st 'v2-scout-last-attempt-frame frame)
          (hash-set! scout-st 'v2-scout-phase init-ph)
          (hash-set! scout-st 'v2-scout-nat-visited? init-nat-done?)
@@ -16894,7 +16875,8 @@
       (define s-wid (vector-ref pending-scout-commit 0)) ; governor-param: scout worker tag slot
       (define s-ph (vector-ref pending-scout-commit 1)) ; governor-param: scout phase slot
       (define s-idx (vector-ref pending-scout-commit 2)) ; governor-param: scout orbit index slot
-      (when (fp2:emitted-cmd-sig-present? emitted-sigs s-wid 16) ; physics: 16 = MOVE
+      (define wp (vector-ref pending-scout-commit 3))
+      (when (fp2:emitted-cmd-sig-point-near? emitted-sigs s-wid 16 (car wp) (cdr wp)) ; physics: MOVE
         (define ss (rt-scout-state rt))
         (hash-set! ss 'v2-scout-worker-id s-wid)
         (hash-set! ss 'v2-scout-dispatched? #t)

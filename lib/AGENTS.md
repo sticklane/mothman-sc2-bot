@@ -97,6 +97,7 @@ Lower layers MUST NOT depend on higher layers. Cross-layer shortcuts, duplicated
   - Always couple gas demand to mineral-feasible burn (`eff-g-burn-H`) and non-additive `max` escrow floors so mineral-starved banks neither starve early tech nor spiral into gas-rich/mineral-starved (`GRM`) deadlocks.
 
 ### Layer 3: Unified Operation Controller
+- Judge a scout's exit from observed pursuit and progress. A busy mineral line can be safe. Test converging workers, ordinary mining, lost vision and a blocked route. Only a Move to the intended waypoint confirms dispatch.
 - Check convoy cohesion before launch. Once the group is moving, recheck its observed destination and route before recalling a stretched column. Test crossing the launch threshold in both directions, a blocked route, split orders and a home breach.
 - When staging between bases, compare ground travel to both. A nearby third under construction can share coverage with the natural while the first two bases are staffed. Recheck staffing, actual foundations, occupancy and threats before reusing a route or squad order. Test emitted orders across arrival, cancellation, completion, a disconnected route, an emptied line and a new attack.
 - Recheck a regroup point against the current threat before reusing it. Preserve the original hold deadline when the point changes. Only count cover that can help now. Test lost power, spent energy, a second breach, and both camera paths.

@@ -1,0 +1,86 @@
+#lang racket/base
+
+(require rackunit racket/list
+         "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/tactics/opening-scout.rkt"
+         "../lib/perception/frame-perception.rkt")
+
+(define mps-8
+  (for/list ([i (in-range 8)])
+    (hash 'id (+ 42901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+(define home-nex
+  (hash 'id 42001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+(define home-pyl
+  (hash 'id 42002 'type 'pylon 'x 36.0 'y 35.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+(define home-probes-15
+  (for/list ([i (in-range 15)])
+    (hash 'id (+ 42102 i) 'type 'probe 'x (+ 29.0 (* 0.25 i)) 'y 30.5
+          'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 42901)))
+(define (worker sh)
+  (hash 'id 42101 'type 'probe 'x 132.0 'y 135.0
+        'hp 20 'max-hp 20 'shield sh 'max-shield 20 'order-ability-id 0))
+(define scvs
+  (for/list ([x '(132.7 133.6 134.5)] [i (in-naturals 1)])
+    (hash 'id i 'type 'scv 'x x 'y 135.0 'hp 45 'max-hp 45)))
+(define (scene w foes)
+  (build-frame-perception 1100 (list w) (list home-nex home-pyl) foes null #:race 'Protoss))
+
+(test-case "A damaged scout leaves a blocked approach while moving scouts keep exploring"
+  (define (leave w foes) (scout-return? (scene w foes) w 1100 'macro-expand 1 #t))
+  (check-false (leave (worker 20) (take scvs 1)))
+  (check-false (leave (worker 15) null))
+  (check-false (leave (worker 15) (list (hash-set (car scvs) 'display-type 2))))
+  (check-true (leave (worker 15) (take scvs 1)))
+  (check-true (leave (hash-set* (worker 15) 'hp 35 'max-hp 40 'hull-hp 20) (take scvs 1)))
+  (check-false (leave (worker 20) scvs))
+  (check-false (leave (hash-set (worker 15) 'order-ability-id 16) scvs))
+  (check-true (leave (hash-set (worker 15) 'order-ability-id 23) scvs)))
+
+(test-case "Two approaching workers turn a scout back before a hit"
+  (define w (worker 20))
+  (define (pair-at x)
+    (list (hash-set* (car scvs) 'x x 'y 134.5) (hash-set* (cadr scvs) 'x x 'y 135.5)))
+  (define (turn? old now [frame 1104])
+    (define fp (build-frame-perception frame (list w) null now null #:previous (scene w old)))
+    (scout-return? fp w frame 'macro-expand 1 #t))
+  (define before (pair-at 137.7))
+  (define after (pair-at 137.0))
+  (check-true (turn? before after))
+  (check-false (turn? after before))
+  (check-false (turn? before before))
+  (check-false (turn? (pair-at 137.25) after)) ; slowing down in a mineral line
+  (check-false (turn? (pair-at 141.0) after)) ; discontinuous position
+  (check-false (turn? (pair-at 137.7)
+                      (list (car after) (hash-set (cadr after) 'y 136.0))))
+  (check-false (turn? before after 1200))
+  (check-false (turn? (take before 1) after))
+  (check-false (turn? (map (lambda (e) (hash-set e 'display-type 2)) before) after)))
+
+(test-case "A close pursuit interrupts the orbit through the live controller"
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define (step frame w enemies)
+    (define res
+      (step-live-bot-runtime!
+       rt (hash 'frame frame 'race 'Protoss 'enemy-race 'Terran
+                'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+                'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+                'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+                'ally-buildings (list home-nex home-pyl)
+                'ally-units (cons w home-probes-15) 'enemy-units enemies
+                'mineral-patches mps-8)))
+    (for/list ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))]
+               #:when (member 42101 (fairplay-unit-cmd-unit-tags c)))
+      (list (fairplay-unit-cmd-ability-id c) (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))
+  (step 672 (hash-set* (worker 20) 'x 37.5 'y 35.5) null)
+  (step 1000 (hash-set* (worker 20) 'x 116.0 'y 127.0) null)
+  (check-equal? (hash-ref (rt-scout-state rt) 'v2-scout-phase) 'orbit-enemy-main)
+  (define cmds (step 1100 (worker 15) scvs))
+  (check-equal? (hash-ref (rt-scout-state rt) 'v2-scout-phase) 'returning-home)
+  (check-equal? (map car cmds) '(16))
+  (check-= (cadar cmds) 32.5 1.5)
+  (check-= (caddar cmds) 32.5 1.5)
+  (step 1300 (hash-set* (worker 20) 'x 39.0 'y 35.0) null)
+  (check-false (hash-ref (rt-scout-state rt) 'v2-scout-worker-id #f))
+  (check-true (hash-ref (rt-scout-state rt) 'v2-scout-dispatched?)))

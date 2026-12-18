@@ -5,7 +5,7 @@
          (only-in "../sc2-ground-distance.rkt" sc2-ground-bfs?)
          "../sc2-game-constants.rkt")
 
-(provide raider-speed worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
+(provide worker-closing? raider-speed worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
          armed-cannon? cannon-worker-range air-only-weapons?)
 
 ;; A flight can threaten buildings or other aircraft without firing on
@@ -62,6 +62,27 @@
                                         (max 0.0 (/ (- (+ (* x rx) (* y ry))) v2))))]
                             [px (+ x (* rx t))] [py (+ y (* ry t))])
                        (<= (+ (* px px) (* py py)) (* reach reach)))))))))
+
+;; Use the same motion sample, speed cap and horizon as a moving
+;; crossing. Here the scout is the fixed point the pursuer is aiming at.
+(define (worker-closing? fp e x y)
+  (define motion (hash-ref (frame-perception-enemy-motion fp) (fp-entry-tag e) #f))
+  (define dx (- (fp-entry-x e) x))
+  (define dy (- (fp-entry-y e) y))
+  (and motion (fp-entry-true-worker? e)
+       (let* ([stats (sc2-unit-combat-stats (fp-entry-sym e))]
+              [dt (/ (fp-motion-loops motion) SC2-FASTER-FPS)]
+              [advance (- (+ (* dx (fp-motion-dx motion)) (* dy (fp-motion-dy motion))))]
+              [stride (* (hash-ref stats 'speed) dt)])
+         ;; Mineral shuttles often turn toward the scout as they slow
+         ;; down. Require the forward speed of a direct pursuit within
+         ;; 30 degrees of the scout (cosine squared is 3/4).
+         (and (> advance 0.0)
+              (>= (* advance advance)
+                  (* 0.75 stride stride (+ (* dx dx) (* dy dy)))) ; geometry: projected speed
+              (intercept? fp e stats dx dy 0.0 0.0 (* forecast-sec worker-speed) 0.0
+                          (+ worker-radius (hash-ref stats 'radius)
+                             (hash-ref stats 'ground-range)))))))
 
 ;; Match the two-second deployment window in the combat simulator.
 ;; Workers can pass a mobile mine before its weapon comes online.
