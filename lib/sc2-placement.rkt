@@ -13,7 +13,7 @@
          racket/promise
          racket/set
          (only-in "perception/frame-perception.rkt"
-                  frame-perception-enemy-combat-units
+                  frame-perception-frame frame-perception-enemy-combat-units
                   frame-perception-enemy-all-grid frame-perception-ally-all-grid
                   fp-grid-ormap-within fp-grid-for-each-within fp-grid-count-within fp-entry-unit fp-entry-sym
                   fp-entry-hallucination? fp-entry-true-worker? fp-entry-bldg? fp-entry-air?
@@ -4223,22 +4223,54 @@
         (for/or ([tag (in-list (pending-ids))]) (hash-has-key? ready-barracks tag))))
   (values record! airborne? floor-blocked?))
 
-(define (make-terran-addon-checks obs map-grids under-siege? defending? airborne? rax-floor-blocked?)
+(define addon-retry-delay
+  ;; Allow two siege volleys for a hidden attacker to reappear.
+  (SC2-SECONDS->FRAMES (* 2 (hash-ref (sc2-unit-combat-stats 'siege-tank-sieged) 'weapon-period))))
+
+(define (make-terran-addon-checks obs map-grids under-siege? defending? airborne? rax-floor-blocked?
+                                  #:perception [fp #f] #:recent-building-losses [losses '()])
   (define pads (make-hasheq))
   (define planning-blocks (make-hasheq))
   (define (lift-blocked? family defend-now?)
     (or under-siege?
         (airborne? family)
         (and (eq? family 'barracks) (or defend-now? (rax-floor-blocked?)))))
-  (define (clear? b)
-    (or (not map-grids)
-        (hash-ref! pads b
-                   (lambda ()
-                     (terran-addon-pad-clear? (hash-ref b 'x #f) (hash-ref b 'y #f) obs)))))
+  ;; Index by the physical pad. A Reactor on a lost Tech Lab's footprint
+  ;; faces the same gun. Do not close the other production slots.
+  (define (pad-key x y) (cons (exact-round x) (exact-round y)))
+  (define lost
+    (and fp (pair? losses)
+         (for/hash ([site (in-list losses)]
+                    #:when (and (memq (vector-ref site 3)
+                                      '(barracks-techlab barracks-tech-lab barracks-reactor
+                                        factory-techlab factory-tech-lab factory-reactor
+                                        starport-techlab starport-tech-lab starport-reactor
+                                        techlab tech-lab reactor))
+                                (<= 0 (- (frame-perception-frame fp)
+                                         (- (vector-ref site 2) destroyed-site-lifetime))
+                                    addon-retry-delay)))
+           (values (pad-key (vector-ref site 0) (vector-ref site 1)) #t))))
+  (define (status-at bx by)
+    (cond
+      [(not (and (real? bx) (real? by))) 'unknown]
+      [else
+       (define-values (x y) (terran-addon-pad-pos bx by))
+       (cond
+         [(or (and lost (hash-ref lost (pad-key x y) #f))
+              (and fp (structure-site-under-fire? fp x y 'tech-lab))) 'exposed]
+         [(and map-grids (not (terran-addon-pad-clear? bx by obs))) 'blocked]
+         [else 'clear])]))
+  (define (status b)
+    (hash-ref! pads b (lambda () (status-at (hash-ref b 'x #f) (hash-ref b 'y #f)))))
+  (define clear?
+    (case-lambda
+      [(b) (eq? (status b) 'clear)]
+      [(x y) (eq? (status-at x y) 'clear)]))
   (define (open? b family)
-    (or (not map-grids)
-        (not (hash-ref! planning-blocks family (lambda () (lift-blocked? family defending?))))
-        (clear? b)))
+    (case (status b)
+      [(clear) #t]
+      [(blocked) (not (hash-ref! planning-blocks family (lambda () (lift-blocked? family defending?))))]
+      [else #f]))
   (values open? clear? lift-blocked?))
 
 ;; Checks whether the East (+2.5, -0.5) 2x2 add-on pad of a 3x3 Terran facility at `(bx, by)`
@@ -4646,6 +4678,8 @@
 ;; Placement checks the foundation, including the radii of both objects.
 ;; A hostile Bunker's passengers can be hidden from the builder.
 (define (structure-site-under-fire? fp x y structure)
+  ;; Add-ons have a 2x2 footprint even without a unit combat profile.
+  (define-values (radius _) (sc2-structure-half-dims structure))
   (fp-grid-ormap-within
    (frame-perception-enemy-all-grid fp) x y 18.0 ; physics: siege range plus collision radii
    (lambda (e d2)
@@ -4660,7 +4694,7 @@
                    (not (fp-entry-air? e))
                    (hash-ref u 'powered? (hash-ref u 'is-powered #t))))
           (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats sym) 'ground-range)
-                         (unit-collision-radius sym) (unit-collision-radius structure))))))))
+                         (unit-collision-radius sym) radius)))))))
 
 ;; The ledger decides whether to take gas. Choose among open foundations
 ;; before camera priority, using the same ground weapon check as other builds.

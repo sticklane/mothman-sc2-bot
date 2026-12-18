@@ -6544,7 +6544,8 @@
       (placement:make-terran-addon-checks
        obs map-grids (fp-enemy-near-th-26? step-fp)
        (eq? (live-bot-runtime-posture rt) 'defend-rush)
-       terran-fam-airborne? terran-rax-floor-blocked?))
+       terran-fam-airborne? terran-rax-floor-blocked?
+       #:perception step-fp #:recent-building-losses recent-bldg-death-sites))
     (define step-terran-addons
       (if (eq? race 'Terran)
           (for/fold ([acc '()]) ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
@@ -9273,7 +9274,7 @@
                (and (<= (fast-dist2d base-x base-y cx cy) max-main-d)
                     (or (zero-enemy-combat-within-20t? cx cy) (not main-clear-20?))
                     (build-fallback-site-clear? fac-sym cx cy #:require-addon? req-addon?)
-                    (or (not req-addon?) (not map-grids) (placement:terran-addon-pad-clear? cx cy obs))
+                    (or (not req-addon?) (addon-pad-clear? cx cy))
                     (cons cx cy)))))
       (define (try-dir pdir)
         (define saved-res step-reserved-pts)
@@ -9296,7 +9297,7 @@
               (and (pair? fb-in)
                    (<= (fast-dist2d (car raw-th) (cdr raw-th) (car fb-in) (cdr fb-in)) 14.0) ; physics: <=14.0t owned inner base ring
                    (zero-enemy-combat-within-20t? (car fb-in) (cdr fb-in))
-                   (or (not req-addon?) (not map-grids) (placement:terran-addon-pad-clear? (car fb-in) (cdr fb-in) obs))
+                   (or (not req-addon?) (addon-pad-clear? (car fb-in) (cdr fb-in)))
                    fb-in))
             (and (not req-addon?)
                  (cons (+ (floor (+ base-x 6.0)) 0.5) (+ (floor (+ base-y 4.0)) 0.5))))) ; physics: <=8t Main perimeter emergency pad
@@ -10170,9 +10171,7 @@
               [(not has-ready-naked-parent?)
                (void (try-execute-legal-addon-swap! parent-sym want-akind))]
               [else
-               ;; All naked facilities of `parent-sym` have blocked East (+2.5, -0.5) addon pads ->
-               ;; forbid relocation lifts under home siege (<26t), when any same-family facility is
-               ;; already airborne/in-transit, or when Barracks grounded count would fall below max(1, total-rax - 1).
+               ;; Only physical obstruction calls for relocation.
                (define addon-posture (and m-out (m2:macro-step-output-posture m-out)))
                (define addon-defend-rush?
                  (or (memq addon-posture '(defend-rush defend-worker-rush))
@@ -10194,6 +10193,8 @@
                              (zero? (bldg-order-cnt b))
                              (not (terran-fac-addon-kind b))
                              (not (stranded-noncheese-proxy-fac? b))
+                             (addon-slot-open? b parent-sym)
+                             (not (addon-pad-clear? b))
                              (terran-lift-ready? b-id)
                              (> (fast-dist2d bx0 by0 (car new-xy) (cdr new-xy)) 2.0)))) ; physics: >2.0t distinct landing site
                      '()))
