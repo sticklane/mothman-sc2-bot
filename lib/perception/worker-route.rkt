@@ -5,7 +5,7 @@
          (only-in "../sc2-ground-distance.rkt" sc2-ground-bfs?)
          "../sc2-game-constants.rkt")
 
-(provide worker-closing? raider-speed worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
+(provide worker-siege-zones worker-closing? raider-speed worker-route-hazard worker-group-origin worker-route-exposed? make-worker-route-check melee-blocks-repair?
          armed-cannon? cannon-worker-range air-only-weapons?)
 
 ;; A flight can threaten buildings or other aircraft without firing on
@@ -123,9 +123,21 @@
             (values wx wy d id)
             (values x y best tag)))))
 
+(define siege (sc2-unit-combat-stats 'siege-tank-sieged))
+(define siege-reach (+ worker-radius (hash-ref siege 'radius) (hash-ref siege 'ground-range)))
+(define siege-memory
+  (SC2-SECONDS->FRAMES (* 2 (hash-ref siege 'weapon-period)))) ; physics: two missed volleys
+
+;; Only the world model owns remembered positions. A brief loss of
+;; sight cannot reopen a crossing. Never add a target to the visible grid.
+(define (worker-siege-zones hidden frame)
+  (for/list ([u (in-list hidden)]
+             #:when (<= 1 (- frame (hash-ref u 'last-seen-frame)) siege-memory))
+    (vector (hash-ref u 'x) (hash-ref u 'y) siege-reach)))
+
 ;; Each live circle supplies its center, damage radius and worker buffer.
 ;; A worker already inside the buffer may leave along an outward segment.
-(define (worker-route-hazard circles sx sy tx ty #:within [within #f])
+(define (worker-route-hazard circles sx sy tx ty #:within [within #f] #:approach-only? [approach-only? #f])
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
@@ -138,7 +150,8 @@
     (define t (if (positive? len2) (min 1.0 (max 0.0 (/ dot len2))) 0.0))
     (define ax (- x (* t dx)))
     (define ay (- y (* t dy)))
-    (and (or (not within) (<= (+ (* x x) (* y y)) (* (+ r within) (+ r within))))
+    (and (or (not approach-only?) (positive? dot))
+         (or (not within) (<= (+ (* x x) (* y y)) (* (+ r within) (+ r within))))
          (<= (+ (* ax ax) (* ay ay)) (* r r))
          (or (<= (+ (* (- x dx) (- x dx)) (* (- y dy) (- y dy))) (* r r))
              (and (positive? dot)
@@ -160,13 +173,19 @@
 
 ;; Re-evaluate live threats on every segment, even when both endpoints
 ;; are away from the starting base. Carry deployment time across turns.
-(define (make-worker-route-check fp home #:circles [circles null] #:weapons? [weapons? #t])
+(define (make-worker-route-check fp home #:circles [circles null] #:weapons? [weapons? #t]
+                                 #:siege-zones [zones null])
   (define (hall? x y)
     (fp-grid-ormap-within
      (frame-perception-ally-all-grid fp) (+ x 0.5) (+ y 0.5) 0.75 ; physics: center of tile
      (lambda (e _)
        (and (fp-entry-bldg? e) (not (fp-entry-air? e))
             (memq (fp-entry-sym e) SC2-TOWNHALL-STRUCTURE-SYMS)))))
+  ;; A worker inside the last known range can still leave, including
+  ;; a short outward step. Recheck at every turn of the terrain route.
+  (define (siege-risk? x y tx ty)
+    (and (pair? zones) weapons?
+         (worker-route-hazard zones x y tx ty #:approach-only? #t) #t))
   (define corners (and fp (make-ground-detour home hall?)))
   (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f]
                        #:gas-end [gas-end #f] #:threat? [threat? #f])
@@ -178,11 +197,13 @@
          (define p (car pts))
          (define dx (- (car p) x))
          (define dy (- (cdr p) y))
-         (or (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
+         (or (siege-risk? x y (car p) (cdr p))
+             (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
              (and weapons? (segment-exposed? fp x y (car p) (cdr p) traveled #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
              (loop (car p) (cdr p) (cdr pts)
                    (+ traveled (sqrt (+ (* dx dx) (* dy dy))))))]
-        [else (or (and (pair? circles) (worker-route-hazard circles x y tx ty))
+        [else (or (siege-risk? x y tx ty)
+                  (and (pair? circles) (worker-route-hazard circles x y tx ty))
                   (and weapons? (segment-exposed? fp x y tx ty traveled #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.

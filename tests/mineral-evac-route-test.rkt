@@ -62,7 +62,7 @@
 
 ;; An offline line can also get a HARVEST_GATHER without any MOVE.
 (define (gather-targets blocker #:third? [third? #f] #:state [state (make-worker-sat-state)]
-                        #:home [home #f]
+                        #:home [home #f] #:siege-zones [zones null]
                         #:loop [frame 11000] #:previous [prev #f] #:idle? [idle? #f] #:split? [split? #f])
   (define fp (build-frame-perception frame '() '() (if blocker (list blocker) '()) '() #:race 'Zerg #:previous prev))
   (define ws
@@ -80,7 +80,7 @@
             (if third? (list (sat-mineral-info 503 35.0 109.0 1500 3 #t)) '())))
   (define dirs
     (evaluate-worker-saturation-policy!
-     state #:perception fp #:our-ground-bfs home #:loop frame #:race 'Zerg #:minerals 200 #:gas 50
+     state #:perception fp #:our-ground-bfs home #:siege-zones zones #:loop frame #:race 'Zerg #:minerals 200 #:gas 50
      #:workers ws #:bases bases #:gas-buildings '() #:minerals-fields patches #:closed-loop? #t))
   (for*/list ([d (in-list dirs)] #:when (eq? (sat-directive-kind d) 'harvest-gather)
               [tag (in-list (sat-directive-unit-tags d))])
@@ -108,7 +108,7 @@
 
 ;; Two outlying workers need different destinations. Inspect every emitted
 ;; order so an initial MOVE to the average of the two bases cannot pass.
-(define (check-returns blocker first second #:lost-base? [lost-base? #f])
+(define (check-returns blocker first second #:lost-base? [lost-base? #f] #:fog? [fog? #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads '((40.0 . 40.0) (100.0 . 110.0)))
   (define bases
@@ -128,9 +128,10 @@
     (for/list ([p '((100.0 . 40.0) (40.0 . 110.0))] [i (in-naturals)])
       (hash 'id (+ i 701) 'type 'drone 'x (car p) 'y (cdr p) 'hp 40 'max-hp 40 'order-ability-id 0)))
   (define sent (make-hasheqv))
-  (for ([f (in-range 11000 11064 4)])
+  (for ([f (in-range 11000 (if fog? 11176 11064) 4)])
     (define obs
-      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+      (hash 'frame f 'race 'Zerg 'enemy-race (if fog? 'Terran 'Protoss)
+            'enable-opponent-world-model fog?
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0 'expansion-pads pads
             'natural-x 100.0 'natural-y 110.0 'minerals 80 'gas 0 'supply-used 14 'supply-cap 23
             'mineral-patches patches 'ally-buildings (if (and lost-base? (>= f 11020)) (list (car bases)) bases)
@@ -142,7 +143,7 @@
            [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
            #:when (memv id '(701 702)))
       (define pt (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))
-      (when (and lost-base? (= id 701)) (check-true (>= f 11040) "Wait for the only crossing to clear"))
+      (when (and lost-base? (= id 701)) (check-true (>= f (if fog? 11136 11040)) "Wait for the only crossing to clear"))
       (define expected (list-ref pads (if (= id 701) first second)))
       (check-equal? (fairplay-unit-cmd-ability-id cmd) 16)
       (check-true (near? pt (car expected) (cdr expected)))
@@ -153,6 +154,19 @@
 (define suite
   (test-suite
    "Worker escape routes"
+   (test-case "Wait out a briefly hidden siege line on the only return crossing"
+     (check-returns (hash-set stalker 'type 'siege-tank-sieged) 0 0 #:lost-base? #t #:fog? #t))
+   (test-case "A hidden tank covers a terrain turn without trapping workers moving away"
+     (define tank (hash-set* crossing 'type 'siege-tank-sieged 'last-seen-frame 10980))
+     (define zones (worker-siege-zones (list tank) 11000))
+     (define fp (build-frame-perception 11000 '() '() '() '()))
+     (define exposed? (make-worker-route-check fp #f #:siege-zones zones))
+     (check-false (exposed? 35.0 40.0 90.0 40.0))
+     (check-true (exposed? 35.0 65.0 90.0 65.0))
+     (check-false (exposed? 58.0 65.0 56.0 65.0))
+     (check-equal? (gather-targets #f #:home detour #:siege-zones zones) '())
+     (check-equal? (gather-targets #f #:home detour #:siege-zones zones #:third? #t) (make-list 16 503))
+     (check-equal? (worker-siege-zones (list tank) 11112) '()))
    (test-case "Idle workers on opposite sides of a threat get separate safe destinations"
      (check-equal? (sort (gather-targets stalker #:idle? #t #:split? #t #:third? #t) <)
                    (append (make-list 8 502) (make-list 8 503))))

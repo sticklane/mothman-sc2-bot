@@ -90,6 +90,7 @@
          "macro/proxy-dispatch.rkt"
          "macro/expansion-cancel.rkt"
          "macro/terran-relocation.rkt"
+         (only-in "perception/worker-route.rkt" worker-siege-zones)
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          (only-in "plan/drone-larvae.rkt" make-drone-larva-picker)
          "tactics/expansion-recon.rkt"
@@ -5763,6 +5764,7 @@
      step-fp (list* (cons nat-x nat-y) (cons third-x third-y) expansion-pads) frame
      #:reset? (or cold-init-or-rewind? synth-snapshot-jump?)))
   (define hidden-siege (owm-hidden-siege-tanks b-owm))
+  (define siege-zones (worker-siege-zones hidden-siege frame))
   (define ally-bt-top (frame-perception-ally-by-tag step-fp))
   (define dead-tags-top
     (let ([dt (hash-ref obs 'dead-unit-tags '())])
@@ -7631,7 +7633,8 @@
     ;; active proxy workers (`proxy-wtags` when `(not prefer-proxy?)`).
     (define proxy-wtags (rt-cheese-proxy-worker-tags rt))
     (define select-builder
-      (wsat:make-builder-selector step-fp our-ground-bfs base-x base-y worker-carrying-minerals-or-gas?))
+      (wsat:make-builder-selector step-fp our-ground-bfs base-x base-y worker-carrying-minerals-or-gas?
+                                  #:siege-zones siege-zones))
     (define (available-builders pool prefer-proxy?)
       (wsat:builder-candidates
        pool frame claimed-builders raid-evac-worker-ht
@@ -13747,6 +13750,7 @@
     (hash-ref! raid-evac-l2s 'v2-effect-circle-dodge-ht (lambda () (make-hasheqv))))
   (define mld-res
     (mld:step-mineral-line-defense!
+     #:siege-zones siege-zones
      #:frame frame
      #:race race
      #:enemy-race enemy-race
@@ -14289,7 +14293,8 @@
     (when (positive? (hash-count ret-wht))
       (set! pending-returns
             (wsat:worker-return-batches sat-workers sat-bases ret-wht frame step-fp our-ground-bfs
-                                        #:evacuating raid-evac-active-wset #:circles zoned-keepout-circles))
+                                        #:evacuating raid-evac-active-wset #:circles zoned-keepout-circles
+                                        #:siege-zones siege-zones))
       (for ([batch (in-list pending-returns)])
         (define th (car batch))
         (define urgent?
@@ -14311,6 +14316,7 @@
     (define raw-sat-dirs
       (wsat:evaluate-worker-saturation-policy!
        (rt-worker-sat-state rt)
+       #:siege-zones siege-zones
        #:perception step-fp
        #:our-ground-bfs our-ground-bfs
        #:loop frame

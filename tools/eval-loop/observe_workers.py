@@ -122,16 +122,30 @@ def frame(obs, side, *, exact=False):
                     list(u.buff_ids),
                 ]
             )
-    return {
+    data = {
         "tick": obs.game_loop,
         "workers": workers,
         "halls": halls,
         "enemies": enemies,
         "minerals": minerals,
     }
+    if exact:
+        # Preserve the compact worker layout used by the mining reader.
+        data["active"] = []
+        for u in obs.raw_data.units:
+            if u.owner != side or u.display_type != 1 or u.unit_type not in WORKERS:
+                continue
+            order = u.orders[0] if u.orders else None
+            point = None
+            if order and order.HasField("target_world_space_pos"):
+                point = [order.target_world_space_pos.x, order.target_world_space_pos.y]
+            data["active"].append([u.tag, u.health + u.shield, point])
+    return data
 
 
-def observe(rpc, path, level, game, *, sample_ticks=None, exact=False):
+def observe(
+    rpc, path, level, game, *, sample_ticks=None, exact=False, wire=None, wire_ticks=()
+):
     from s2clientprotocol import sc2api_pb2 as sc
 
     side = game["side"]
@@ -146,6 +160,9 @@ def observe(rpc, path, level, game, *, sample_ticks=None, exact=False):
     ).start_replay
     if started.HasField("error"):
         raise ValueError(str(started))
+    if wire is not None:
+        info = rpc(game_info=sc.RequestGameInfo())
+        (wire / "info.pb").write_bytes(info.SerializeToString())
     cur = 0
     for tick in ticks(game["contacts"]) if sample_ticks is None else sample_ticks:
         while cur < tick:
@@ -160,11 +177,14 @@ def observe(rpc, path, level, game, *, sample_ticks=None, exact=False):
                     return
                 if observed.observation.game_loop != cur:
                     raise ValueError("replay clock mismatch while seeking")
-        data = rpc(observation=sc.RequestObservation()).observation
+        response = rpc(observation=sc.RequestObservation())
+        data = response.observation
         if data.player_result:
             return
         if data.observation.game_loop != tick:
             raise ValueError("replay clock mismatch")
+        if wire is not None and tick in wire_ticks:
+            (wire / f"{tick}.pb").write_bytes(response.SerializeToString())
         yield frame(data.observation, side, exact=exact)
 
 
@@ -181,7 +201,27 @@ def capture(args, game):
         raise ValueError("unsupported replay build")
     level = (args.maps / Path(meta["MapName"]).name).read_bytes()
     with tempfile.TemporaryDirectory() as tmp, client(args.home, tmp) as rpc:
-        frames = list(observe(rpc, path, level, game))
+        samples = game.get("sample_ticks")
+        wire = None
+        wire_ticks = set(game.get("wire_ticks", []))
+        if args.wire:
+            if not wire_ticks:
+                raise ValueError("stage redirect observations before --wire")
+            wire = args.out / str(mid)
+            wire.mkdir()
+            samples = sorted(wire_ticks.union(samples))
+        frames = list(
+            observe(
+                rpc,
+                path,
+                level,
+                game,
+                sample_ticks=samples,
+                exact=samples is not None,
+                wire=wire,
+                wire_ticks=wire_ticks,
+            )
+        )
     if not frames:
         raise ValueError("no observations")
     dest = args.out / f"{mid}.json.gz"
@@ -198,9 +238,66 @@ def capture(args, game):
     print(mid, len(frames), frames[0]["tick"], frames[-1]["tick"], flush=True)
 
 
-def stage(study, arena, dest):
+def order_ticks(game):
+    # Start with opening geography. Four-loop observations cover both
+    # the motion sample and the two-volley siege memory before each order.
+    return sorted(
+        {0}
+        | {
+            tick + delta
+            for m in game["moves"]
+            for r in m["redirects"]
+            for tick in (m["tick"], r["from_tick"])
+            for delta in range(-97, 0, 4)
+            if tick + delta >= 0
+        }
+    )
+
+
+def redirect_samples(game, horizon):
+    # Anchor at the actual order loops. Use the previous loop for vision,
+    # and the following loop to check the active order independently.
+    samples = set()
+    for move in game["moves"]:
+        if not move["redirects"]:
+            continue
+        tick = move["tick"]
+        starts = {r["from_tick"] for r in move["redirects"]}
+        start = min(starts)
+        if not 0 <= start <= max(starts) < tick <= game["end"]:
+            raise ValueError("redirect outside replay")
+        stop = min(tick + horizon, game["end"] - 1)
+        samples.update(range(start, stop + 1, STEP))
+        for at in starts | {tick}:
+            samples.update(t for t in (at - 1, at, at + 1) if 0 <= t < game["end"])
+    return sorted(samples)
+
+
+def stage(study, arena, dest, *, redirects=False):
     """Copy only the replays selected for training and verify each digest."""
-    games = json.loads((study / "contacts.json").read_text())["games"]
+    contacts = (study / "contacts.json").read_bytes()
+    games = json.loads(contacts)["games"]
+    if redirects:
+        raw = (study / "redirects.json").read_bytes()
+        report = json.loads(raw)
+        if hashlib.sha256(contacts).hexdigest() != report["contacts_sha256"]:
+            raise ValueError("redirects belong to another contact study")
+        index = {g["mid"]: g for g in games}
+        games = []
+        for row in report["games"]:
+            game = index[row["mid"]]
+            if (game["sha"], game["side"]) != (row["sha"], row["side"]):
+                raise ValueError("redirect replay or observer mismatch")
+            samples = redirect_samples(row, report["follow_up_loops"])
+            if samples:
+                games.append(
+                    dict(
+                        game,
+                        sample_ticks=samples,
+                        wire_ticks=order_ticks(row),
+                        redirects_sha256=hashlib.sha256(raw).hexdigest(),
+                    )
+                )
     files = []
     for game in games:
         mid = game["mid"]
@@ -234,11 +331,25 @@ def main():
     parser.add_argument(
         "--stage", action="store_true", help="prepare STUDY ARENA NEW_DIRECTORY"
     )
+    parser.add_argument(
+        "--redirects",
+        action="store_true",
+        help="stage observations around orders from redirects.json",
+    )
+    parser.add_argument(
+        "--wire",
+        action="store_true",
+        help="also save raw player observations before each redirect",
+    )
     args = parser.parse_args()
+    if args.stage and args.wire:
+        parser.error("use --wire during capture")
+    if args.redirects and not args.stage:
+        parser.error("use --redirects with --stage")
     if args.stage:
         if args.matches:
             parser.error("use --stage with STUDY ARENA NEW_DIRECTORY only")
-        stage(args.input, args.maps, args.out)
+        stage(args.input, args.maps, args.out, redirects=args.redirects)
         return
     games = json.loads((args.input / "contacts.json").read_text())["games"]
     if set(args.matches) - {g["mid"] for g in games}:

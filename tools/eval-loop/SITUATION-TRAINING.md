@@ -91,6 +91,37 @@ On the verified local build, the reader checks Move orders anywhere from 10 seco
 
 The two rows overlap. Repeated orders extend the observed time at risk. Report both follow-ups and the number of games. In this sample all 34 redirect deaths came from just three games. Only count complete windows. Check `excluded` and `incomplete_moves` before comparing studies. Replay hashes, player side, command availability and build matter. These records are useful for finding cases. They do not establish that changing destination is harmful.
 
+### Check a worker route under player vision
+
+Use the same follow-up time for both arms. In the first 38 eligible pairs of the Dec 18 trial, the baseline lost 138 of 664 redirected workers within 30 seconds of their first redirect. The challenger lost 88 of 502. Restricting each pair to follow-ups ending by the shorter game changed that comparison to 96 of 544 and 86 of 496. Nine pairs lost fewer workers, ten lost more and 19 tied. These games give little evidence of a consistent survival improvement.
+
+Run from the checkout on the arena host. Pin the trial before the evaluator rotates to a different build. Keep the local trial sample separate from the ladder contact study.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+work=$(mktemp -d "$arena/eval-loop/runtime/checks/vision.XXXXXX")
+mkdir "$work/out"
+python3 -B tools/eval-loop/trial_redirects.py "$arena" --first 38 --jobs 8 \
+  --baseline candidate-ce6f5fc7cc586d1bff84 --candidate candidate-6897270041d527a7ab0d \
+  --out "$work/trial.json"
+python3 -B tools/eval-loop/worker_vision.py stage "$work/trial.json" "$work/in" 258781761 231582431 227510973
+podman run --rm --network none -v "$work/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$work/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out --wire
+python3 -B tools/eval-loop/worker_vision.py report "$work/trial.json" "$work/out" "$work/review"
+tool="$PWD/tools/eval-loop/worker-routes.rktl"
+racket -f "$tool" < "$work/review/2.json" > "$work/check.json"
+(cd "$arena/snapshots/eval-loop/candidate-6897270041d527a7ab0d" &&
+  racket -f "$tool" < "$work/review/2.json" > "$work/control.json")
+```
+
+For ladder games use a new work directory. Stage with `observe_workers.py --stage --redirects "$study" "$arena" "$work/in"` and run the same capture. Supply `"$study/redirects.json"` to the report command and select a ladder match ID instead of 2. Use fresh captures with full wire history. A group Move can have different individual targets. Compare the active order before each change with the observation one loop after its previous command.
+
+The second local game is T2 against RustyNikolaj. At loop 22973, 27 SCVs received a Move toward the remaining base. The sieged Tank had disappeared from vision. Join `exposed` to input rows by index, then to workers by index. Deduplicate tags per click because one order can participate in two redirects. The trial checker flagged zero of those 27 routes. With recent siege sightings enabled the checker flagged all 27. Worker routing now keeps the last known firing range for up to two volleys, subject to the world model clearing the sighting. Workers can still move outward.
+
+This replays a route check against opening terrain and recorded observations, with four-loop samples for the preceding 96 loops. It does not simulate different movement, guarantee another exit, reconstruct the whole game state or estimate lives saved. Check the next emitted orders and measure time to resume mining before promotion.
+
 ### Test the defenders separately
 
 A home-defense squad can have units at both bases. Test whether guards at the assigned base receive orders while the camera is on the other fight. Inspect the final clicks as well as the tactical requests. In the mixed worker and army test the bot requested attacks at x=36 and x=72 but issued one at x=54. Both groups lost their intended destinations. Keep the two locations separate while preserving the shared minimap cooldown. With only one legal click the primary defense goes first.

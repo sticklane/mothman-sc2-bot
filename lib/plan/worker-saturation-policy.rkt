@@ -174,8 +174,8 @@
 ;; Select before claiming a worker. A local construction site can also be
 ;; under fire, even when the chosen town hall is still safe.
 ;; Scouts and dedicated proxies have their own mission and abort rules.
-(define (make-builder-selector fp home base-x base-y carrying?)
-  (define exposed? (make-worker-route-check fp home))
+(define (make-builder-selector fp home base-x base-y carrying? #:siege-zones [zones null])
+  (define exposed? (make-worker-route-check fp home #:siege-zones zones))
   (lambda (candidates tx ty mission)
     (define x (fl-num tx))
     (define y (fl-num ty))
@@ -539,14 +539,15 @@
 ;; A scout and workers displaced by different raids can be on opposite sides
 ;; of the same fight. Choose a route per worker before batching MOVE orders.
 (define (worker-return-batches workers bases returning frame fp home
-                               #:evacuating [evacuating (seteqv)] #:circles [circles null])
+                               #:evacuating [evacuating (seteqv)] #:circles [circles null]
+                               #:siege-zones [zones null])
   (define anchors
     (for/list ([b (in-list bases)]
                #:when (and (sat-base-info-ready? b)
                            (not (base-is-flying? b))
                            (not (th-lethal-evac? b))))
       b))
-  (define exposed? (make-worker-route-check fp home #:circles circles))
+  (define exposed? (make-worker-route-check fp home #:circles circles #:siege-zones zones))
   (define groups (make-hasheq))
   (for ([w (in-list workers)] #:when (pair? anchors))
     (define id (sat-worker-info-tag w))
@@ -769,6 +770,7 @@
          st
          #:perception [fp #f]
          #:our-ground-bfs [home #f]
+         #:siege-zones [zones null]
          #:loop cur-loop-raw
          #:race race-sym
          #:minerals cur-min-raw
@@ -969,7 +971,7 @@
     (filter gas-bldg-depleted? all-ready-gas-bldgs))
   ;; The nearest base tag can refer to the far side of the map after a
   ;; town hall falls. Check actual distance before reserving its miners.
-  (define exposed? (make-worker-route-check fp home))
+  (define exposed? (make-worker-route-check fp home #:siege-zones zones))
   (define (gas-distance g th)
     (fl-dist (fl-num (sat-gas-info-x g)) (fl-num (sat-gas-info-y g))
              (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))

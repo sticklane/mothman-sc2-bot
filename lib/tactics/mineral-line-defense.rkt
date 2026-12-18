@@ -916,6 +916,7 @@
          #:base-y base-y
          #:perception step-fp
          #:effects [raw-effects '()]
+         #:siege-zones [siege-zones null]
          #:minimap-coordinate [minimap-coordinate round]
          #:cannon-hazards [cannon-hazards (home-cannon-hazards step-fp)]
          #:l2s raid-evac-l2s
@@ -2342,7 +2343,7 @@
           (and (fp-entry-true-worker? e) (not (fp-entry-hallucination? e))
                (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))) ; physics: visible units
         #:include-bldgs? #f))
-     (define exposed? (make-worker-route-check step-fp home-grid #:circles effects))
+     (define exposed? (make-worker-route-check step-fp home-grid #:circles effects #:siege-zones siege-zones))
      (define (route-exposed? x y tx ty #:escaping? [escaping? #f])
        (exposed? x y tx ty #:include-workers? #t #:escaping? escaping?))
      ;; The attention controller can issue an exact point or a minimap
