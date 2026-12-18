@@ -81,6 +81,11 @@ def main():
         action="store_true",
         help="follow workers across the map after orders near paired contacts",
     )
+    p.add_argument(
+        "--learning",
+        action="store_true",
+        help="compare recent training batches to equal repeat practice on held-out games (PyTorch)",
+    )
     args = p.parse_args()
     out, practice, fights = study(args.arena, args.batches)
     print(out)
@@ -112,6 +117,10 @@ def main():
         f"{c['pairs']} distinct-base pairs in {c['games']} games, "
         f"{c['pairs_without_worker_loss']} pairs without worker loss"
     )
+    if args.learning:
+        import practice_learning
+
+        practice_learning.show(practice_learning.study(args.arena, args.batches, out))
     if args.redirects:
         import worker_redirects
 

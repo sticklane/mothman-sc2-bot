@@ -120,11 +120,11 @@ def learning_curve(training, held, targets, first, final):
     ]
 
 
-def fit(x, y, valid, *, checkpoint=False):
+def fit(x, y, valid, *, checkpoint=False, seed=1700):
     import torch
     from torch import nn
 
-    torch.manual_seed(1700)
+    torch.manual_seed(seed)
     net = nn.Sequential(nn.Linear(x.size(1), 16), nn.Tanh(), nn.Linear(16, 1))
     optimizer = torch.optim.AdamW(net.parameters(), lr=0.01)
     first = None
