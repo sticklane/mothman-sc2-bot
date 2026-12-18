@@ -149,14 +149,18 @@ def fit(x, y, valid, *, checkpoint=False, seed=1700):
 
 def predict(weights, match, tick, context, *, local=False):
     """JSON inference for a single offline review. No live policy dependencies."""
-    from math import exp, tanh
-
     x = features(match, tick, context)
     # Previous exports had the same prefix followed directly by concurrency.
     if len(weights["0.weight"][0]) == len(x) - 3:
         del x[-6:-3]
     if local:
         x[-3:] = [0, 0, 0]
+    return predict_values(weights, x)
+
+
+def predict_values(weights, x):
+    from math import exp, tanh
+
     hidden = [
         tanh(sum(w * v for w, v in zip(row, x, strict=True)) + b)
         for row, b in zip(weights["0.weight"], weights["0.bias"], strict=True)

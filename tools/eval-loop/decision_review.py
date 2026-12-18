@@ -641,6 +641,15 @@ def report(db):
     return stats
 
 
+def index_page(folder):
+    template = Path(__file__).with_name("decision_review.html").read_text()
+    if (folder / "vision.html").is_file():
+        return template.replace(
+            "</nav>", ' · <a href="vision.html">Bases under attack</a></nav>', 1
+        )
+    return template
+
+
 def sync(out=OUTPUT, force=False, *, folder=None):
     # A full reindex can be built and verified before replacing a live report.
     if folder is None:
@@ -674,7 +683,10 @@ def refresh_locked(out, folder, force=False):
                         "*/comparison.json",
                         "*/*/command-checks.json",
                     )
-                    for root in (out.parent / "runs", out.parent / "release/trials/runs")
+                    for root in (
+                        out.parent / "runs",
+                        out.parent / "release/trials/runs",
+                    )
                     for p in sorted(root.glob(pattern))
                 ],
             ]
@@ -736,10 +748,14 @@ def refresh_locked(out, folder, force=False):
                     }
                 ),
             )
-            templates = {s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]}
+            templates = {
+                s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]
+            }
             exposure = summarize(
-                encounters(db, out.parent), ladder_games(db, out),
-                latest_trial(db, out.parent), templates=templates,
+                encounters(db, out.parent),
+                ladder_games(db, out),
+                latest_trial(db, out.parent),
+                templates=templates,
             )
             leads = exposure["diagnostics"]
             save(folder / "ladder-drills.json", encode(leads))
@@ -758,10 +774,7 @@ def refresh_locked(out, folder, force=False):
             )
             save(inputs, stamp)
             print(stats, risk.get("validation"), flush=True)
-        save(
-            folder / "index.html",
-            Path(__file__).with_name("decision_review.html").read_text(),
-        )
+        save(folder / "index.html", index_page(folder))
         dirty.unlink()
     finally:
         db.close()

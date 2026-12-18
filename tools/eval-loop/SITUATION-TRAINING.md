@@ -93,6 +93,56 @@ In `checks/situation-study-g47fpiqg`, each of five seeds added 433 examples. The
 
 Targeting beat uniform practice on the ladder in two seeds. Of 585 ladder windows, 21 already matched local training, 23 could gain an exact match, 492 shared only a broader ladder family and 49 had no such family. Keep uniform ladder practice as the comparison for the next experiment. Choose recurring families from training games alone. Within each family, compare actual forces, local terrain, build, available defenders and competing orders. Test any proposed similarity rule on fresh games. Include clean holds and losses. Score worker losses and time back to mining at both bases before changing play.
 
+## Check defenses under player vision
+
+Use the [local defense report](file:///home/sjaconette/sc2-local-arena/eval-loop/runtime/play/decisions/vision.html) to find bases that fell without worker losses. Check both wins and losses. The report links to the exact case in the replay viewer. This is a dated snapshot. The ladder review can add games between runs.
+
+The Dec 18 run in `checks/transfer-1022/report` covers 348 games. Its 279 training games and 69 held-out games contain 3,950 complete defense windows. Of 854 grounded town hall losses at the reviewed sites, 309 had no worker loss in the same window, including 62 in wins. The table shows game-weighted Brier scores over five seeds.
+
+| Held-out outcome | Games | Windows | Tracker | Add workers | Add forces |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Another worker loss | 69 | 817 | 0.16979 | 0.16350 | 0.15164 |
+| Grounded town hall loss | 69 | 718 | 0.10981 | 0.10943 | 0.08925 |
+| Worker loss with two visible fronts | 32 | 118 | 0.20648 | 0.19786 | 0.17141 |
+| Town hall loss with two visible fronts | 32 | 118 | 0.15104 | 0.14964 | 0.10789 |
+
+The two-base slice requires distinct visible forces and includes support units. It can overlap both the busy and other slices. The full model also had lower error on two separately indexed games in `checks/transfer-1022/check/unseen.json`. That small check verifies the frozen evaluation path. It cannot establish a change in playing strength. The next test should use the visible forces to choose matched training cases, checking the actions taken and the outcomes at both sites.
+
+### Refresh the sample
+
+Run from the repository root. This requires the arena host, installed maps, the offline SC2 image and PyTorch. Use a new folder each time. For the initial pass omit `--reuse`. Reusing a pass checks replay identity, observer, map bytes, SC2 build and observation times. The local scheduler waits for active SC2 containers before starting new games, so reuse captures and check the queue before launching another pass.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+checks="$arena/eval-loop/runtime/checks"
+previous="$checks/transfer-1022"
+work=$(mktemp -d "$checks/defense.XXXXXX")
+capture="$work/capture"
+python3 -B tools/eval-loop/defense_vision.py "$arena" "$capture" --reuse "$previous"
+xargs -r -n 4 -P 4 podman run --rm --network none \
+  -v "$capture/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$capture/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out < "$capture/remaining.txt"
+```
+
+Score new games with frozen weights before refitting. Skip the frozen check on the first pass or when there are no new games. The check excludes every match ID and replay hash from the previous report. A newly downloaded game can be older than the training games. Save that distinction in the handoff.
+
+```bash
+python3 -B tools/eval-loop/vision_forecast.py "$arena" "$capture" "$work/check" --frozen "$previous/report"
+python3 -B tools/eval-loop/vision_forecast.py "$arena" "$capture" "$work/report"
+python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report"
+```
+
+### Interpret the results
+
+- Only complete home defense windows from numbered AI Arena games on build 75689 qualify. The bot must be identified on exactly one side. Validation games keep their original split. The replay reader fails on missing captures. Unsupported builds, local drills and pro games stay outside this comparison.
+- SC2 returns visible units at contact and 45 loops earlier. A mobile force includes support and transports. A missing tracker sample says nothing about whether the bot saw a force. Fog still hides enemies and the replay cannot tell us where the bot was paying attention.
+- The broad busy flag counts another recent contact, which can be the same army moving between sites. The two-base filter requires two standing grounded town halls with separate visible enemy forces in the same frame. Units in overlapping 18-tile circles cannot establish a second front. The filter does not establish separate enemy orders.
+- Match 5213716 illustrates why to separate outcomes. At loop 9827, Z2 had 30 Drones near its main. Marines destroyed the Lair at loop 10414. The tracker recorded no local worker deaths at contact or in the following window. Check the building and army losses before crediting a clean defense.
+- Each forecast compares three fits with the same examples, initial weights and training budget. The tracker control masks the extra channels. The next arm adds visible worker counts and injuries. The full arm adds nearby forces, health, support, distance to workers and other occupied sites. The inputs still include tracker evidence, so these are offline diagnostics. Neither network controls play.
+- The two targets are an additional worker death and an enemy-credited grounded town hall kill at the site within 30 seconds. The second fit requires a completed hall at contact. Lower Brier error is better. Compare `game_brier` first and check `window_brier` for sensitivity to long games. Five seeds check training variability on the same replays. Keep `windows.json` and `forecast.json` together for reproduction.
+
 ## Two bases under attack
 
 ### Why this is the next experiment

@@ -143,6 +143,32 @@ def frame(obs, side, *, exact=False):
     return data
 
 
+def force_frame(obs, side, types):
+    """Keep the visible army, structures and workers in world coordinates."""
+    if obs.player_common.player_id != side:
+        raise ValueError("unexpected observer")
+    units = []
+    for u in obs.raw_data.units:
+        if u.display_type != 1 or u.alliance not in (1, 4) or u.is_hallucination:
+            continue
+        name, structure = types[u.unit_type]
+        units.append(
+            [
+                u.tag,
+                int(u.alliance == 4),
+                name,
+                u.pos.x,
+                u.pos.y,
+                structure,
+                u.is_flying,
+                u.build_progress == 1,
+                u.health + u.shield,
+                u.health_max + u.shield_max,
+            ]
+        )
+    return {"tick": obs.game_loop, "units": units}
+
+
 def observe(
     rpc, path, level, game, *, sample_ticks=None, exact=False, wire=None, wire_ticks=()
 ):
@@ -163,6 +189,14 @@ def observe(
     if wire is not None:
         info = rpc(game_info=sc.RequestGameInfo())
         (wire / "info.pb").write_bytes(info.SerializeToString())
+    types = None
+    if game.get("capture_forces"):
+        from s2clientprotocol import data_pb2
+
+        data = rpc(data=sc.RequestData(unit_type_id=True)).data
+        types = {
+            u.unit_id: (u.name, data_pb2.Structure in u.attributes) for u in data.units
+        }
     cur = 0
     for tick in ticks(game["contacts"]) if sample_ticks is None else sample_ticks:
         while cur < tick:
@@ -185,7 +219,10 @@ def observe(
             raise ValueError("replay clock mismatch")
         if wire is not None and tick in wire_ticks:
             (wire / f"{tick}.pb").write_bytes(response.SerializeToString())
-        yield frame(data.observation, side, exact=exact)
+        if types is not None:
+            yield force_frame(data.observation, side, types)
+        else:
+            yield frame(data.observation, side, exact=exact)
 
 
 def capture(args, game):

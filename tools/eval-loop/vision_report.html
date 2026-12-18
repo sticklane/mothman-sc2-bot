@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bases under attack · Mothman</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0c151d;color:#e7f1f3;font:16px/1.5 system-ui;margin:0}
+main{max-width:1180px;margin:auto;padding:28px 4vw 72px}
+a,summary,strong{color:#86e6cb}a{text-underline-offset:4px}
+p,h1,h2,h3{margin:.55rem 0}h1{font-size:clamp(30px,5vw,46px);line-height:1.1;margin:22px 0 8px;letter-spacing:-.03em}
+p,small{color:#b9cbd4}p{max-width:85ch}
+section,details,article{background:#12222e;border:1px solid #294050;border-radius:12px;padding:18px;margin:16px 0}
+summary,button,select{cursor:pointer}
+select,button{background:#0c1923;color:inherit;font:inherit;border:1px solid #477184;border-radius:7px;padding:9px;max-width:100%}
+button:hover,select:hover{border-color:#86e6cb}
+button:disabled{opacity:.45;cursor:default}
+.filters,.cols,footer{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+label{display:grid;gap:4px;font-size:.9rem;color:#b9cbd4;flex:1 1 150px}
+select{color:#eef8fd}.cols{align-items:start}.cols div{flex:1 1 190px;min-width:0;overflow-wrap:anywhere}
+h3{font-size:1.08rem}article{margin:10px 0}article small{display:block}
+.warn{color:#ffbc86}footer{justify-content:center;margin:24px auto}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.94rem;font-variant-numeric:tabular-nums}
+th,td{padding:9px;text-align:right;border-bottom:1px solid #334958}th:first-child,td:first-child{text-align:left}
+@media(max-width:580px){section,details,article{padding:12px}.cols div{flex-basis:100%}label{flex-basis:100%}}
+</style>
+<main>
+<a href="index.html">← Situation review</a>
+<h1>Bases under attack</h1>
+<small id="scope"></small>
+<p id="lead"></p>
+<details>
+<summary>What did the bot see that the tracker missed?</summary>
+<p id="visibility"></p>
+<p>We replayed each defense with fog of war. Counts cover completed units within 18 tiles of the site, including transports and support. The two-base filter requires separate enemy units visible at the same time near different grounded town halls. Units in both circles cannot establish a second group. Sight alone does not prove both groups attacked.</p>
+</details>
+<details>
+<summary>Does player vision improve the forecasts?</summary>
+<p>Lower Brier scores mean better predictions over the next 30 seconds. Each held-out game has equal weight. The models share the same tracker data. The second adds worker counts and injuries. The third also sees local forces, their positions and other threatened bases. Predictions here are offline experiments.</p>
+<div class="scroll"><table><thead><tr><th>Outcome</th><th>Games</th><th>Tracker</th><th>+ Workers</th><th>+ Forces</th></tr></thead><tbody id="scores"></tbody></table></div>
+<p>Busy means another tracker contact within the past 30 seconds or at this instant, excluding scout defenses. A town hall must be standing at contact to enter the town hall forecast.</p>
+</details>
+<section>
+<h2>Review the decisions</h2>
+<div class="filters">
+<label>Situation<select id="scenario"><option value="quiet">Hall fell, no workers lost</option><option value="hall">Hall fell</option><option value="both">Two or more bases</option><option value="missed">Tracker missed units</option><option value="all">Any defense</option></select></label>
+<label>Bot<select id="bot"><option value="">All bots</option></select></label>
+<label>Matchup<select id="match"><option value="">All matchups</option></select></label>
+<label>Result<select id="result"><option value="">Any result</option><option value="1">Win</option><option value="2">Loss</option></select></label>
+<label>Replay set<select id="split"><option value="train">Training</option><option value="validation">Held out</option><option value="">Both sets</option></select></label>
+</div>
+<p id="counts" role="status"></p>
+<p>Use the match links to open the replay timeline. Losses cover the local 30-second window. A hall falling with no worker losses also requires no worker death at contact.</p>
+</section>
+<div id="cards"></div>
+<footer><button id="back">Previous</button><span id="page"></span><button id="next">Next</button></footer>
+</main>
+<script>
+const data=/*VISION*/;
+const el=id=>document.getElementById(id);
+function add(parent,tag,text,cls){
+ const node=document.createElement(tag);node.textContent=text;
+ if(cls)node.className=cls;
+ parent.append(node);return node;
+}
+const quiet=r=>r.hall_deaths.length&&!r.hit&&!r.lost;
+const games=rows=>new Set(rows.map(r=>r.mid)).size;
+const total=rows=>new Set(rows.flatMap(r=>r.hall_deaths.map(t=>[r.mid,t,...r.xy].join('/')))).size;
+const all=data.rows.sort((a,b)=>b.mid-a.mid||a.tick-b.tick);
+el("scope").textContent=games(all)+" ladder replays · SC2 build "+data.build+" · Snapshot "+data.date;
+el("lead").textContent=total(all.filter(quiet))+" of "+total(all)+" recorded town hall losses had no local worker deaths. "+total(all.filter(r=>quiet(r)&&r.result===1))+" of those happened in wins.";
+const samples=Object.values(data.coverage);
+const sum=k=>samples.reduce((n,v)=>n+v[k],0);
+el("visibility").textContent="Among "+sum("windows")+" busy defenses, "+sum("tracker_empty")+" had no local enemy force in tracker samples. Player vision showed units in "+sum("visible_despite_empty")+" of those cases.";
+for(const [label,model] of [["Worker loss",data.workers],["Town hall loss",data.halls]]){
+ for(const [key,scope] of [["all","all"],["busy","busy"],["distinct_sites","two bases"]]){
+  const s=model[key];if(!s)continue;
+  const tr=add(el("scores"),"tr","");
+  for(const txt of [label+" · "+scope,s.games,...["tracker","workers","vision"].map(k=>s.game_brier[k].toFixed(4))])add(tr,"td",txt);
+ }
+}
+for(const [id,k] of [["bot","entry"],["match","match"]]){
+ for(const value of [...new Set(all.map(r=>r[k]))].sort())el(id).add(new Option(value,value));
+}
+function troops(types){return Object.entries(types).map(([name,n])=>n+" "+name).join(", ")||"None seen"}
+function detail(parent,label,text){const d=add(parent,"div","");add(d,"small",label);add(d,"span",text)}
+function time(tick){const seconds=Math.floor(tick/22.4);return Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0")}
+function card(r){
+ const a=add(el("cards"),"article","");
+ const title=add(a,"h3","");
+ add(title,"a",r.entry+" · "+r.match+" · "+time(r.tick)+" · #"+r.mid).href="index.html#"+r.key.join(":");
+ add(title,"span"," · "+({1:"Win",2:"Loss",3:"Draw"}[r.result]||"Unknown")+" · "+r.site+" ("+r.xy.join(", ")+")");
+ add(a,"p",(r.hall_deaths.length?"Hall fell at "+time(r.hall_deaths[0]):"No hall kill recorded")+" · Workers lost at contact "+r.hit+" · Later "+r.lost+" · Units lost "+r.units_lost[0]+" vs "+r.units_lost[1],r.hall_deaths.length?"warn":"");
+ const c=add(a,"div","","cols");
+ detail(c,"Enemy about 2 seconds earlier",troops(r.prior));
+ detail(c,"Enemy at contact",troops(r.attackers));
+ detail(c,r.workers+" workers nearby · Our forces",troops(r.defenders));
+ if(r.other.length)detail(c,"Also visible at other bases",r.other.map(s=>troops(s.types)).join(" / "));
+}
+let page=0;
+const size=8;
+function render(){
+ const filter={quiet,hall:r=>r.hall_deaths.length,both:r=>r.other.length,missed:r=>r.empty&&Object.keys(r.attackers).length,all:()=>true}[el("scenario").value];
+ const rows=all.filter(r=>filter(r)&&[["bot","entry"],["match","match"],["result","result"],["split","split"]].every(([id,k])=>!el(id).value||el(id).value===String(r[k])));
+ el("counts").textContent=rows.length+" situations in "+games(rows)+" games";
+ el("cards").replaceChildren();
+ rows.slice(page*size,(page+1)*size).forEach(card);
+ el("page").textContent=rows.length?(page+1)+" of "+Math.ceil(rows.length/size):"No matches";
+ el("back").disabled=!page;
+ el("next").disabled=(page+1)*size>=rows.length;
+}
+for(const select of document.querySelectorAll("select"))select.onchange=()=>{page=0;render()};
+function move(d){page+=d;render();el("counts").scrollIntoView()}
+el("back").onclick=()=>move(-1);el("next").onclick=()=>move(1);
+render();
+</script>
+</html>
