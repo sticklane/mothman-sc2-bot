@@ -1,7 +1,9 @@
 """Count local candidate encounters separately from optimizer updates."""
 
 import json
+import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 from decision_pairs import contact_history, signature
@@ -57,9 +59,13 @@ def candidates(runtime):
                 seen.add(checksum)
 
 
+def activity(ctx):
+    return tuple(bool(n) for n in ctx["parallel"])
+
+
 def shape(match, tick, ctx):
     """Use only context available through contact, never the outcome or score."""
-    overlap = tuple(bool(n) for n in ctx["parallel"])
+    overlap = activity(ctx)
     base = signature(match, tick, ctx)
     if ctx["role"] == "economy":
         return base, overlap, ctx["workers"]
@@ -79,71 +85,192 @@ def shape(match, tick, ctx):
     )
 
 
+def windows(db, replay, entry, source):
+    rows = db.execute(
+        """
+        select sha,c.side,seq,tick,matchup,split,baseBuild,context,outcome,refs,gap,role,threat,x,y,result
+        from games join game_builds using(sha) join sides using(sha)
+        join cases c using(sha,side) left join pairs using(sha,side,seq)
+        where sha=? and bot and name=? and games.error='' and source=?
+        and split in ('train','validation') and complete and role!='loss'
+        order by tick,seq""",
+        (replay, entry, source),
+    )
+    opening = "unknown"
+    for row in contact_history(rows):
+        ctx = json.loads(row["context"])
+        if ctx["role"] == "economy":
+            opening = ctx["threat"]
+        yield dict(
+            row,
+            replay=replay,
+            entry=entry,
+            opening=opening,
+            context=ctx,
+            outcome=json.loads(row["outcome"]),
+            refs=json.loads(row["refs"] or "[]"),
+        )
+
+
 def encounters(db, runtime):
     for batch, replay, fixture, snapshot, spawn in candidates(runtime):
         entry, enemy, arena, seed = fixture
-        rows = db.execute(
-            """
-        select sha,c.side,seq,tick,matchup,split,baseBuild,context,outcome,refs,gap,role,threat,x,y
-        from games join game_builds using(sha) join sides using(sha)
-        join cases c using(sha,side) left join pairs using(sha,side,seq)
-        where sha=? and bot and name=? and games.error='' and source='loop'
-        and split in ('train','validation') and complete and role!='loss'
-        order by tick,seq""",
-            (replay, entry),
-        )
-        opening = "unknown"
-        for row in contact_history(rows):
-            ctx = json.loads(row["context"])
-            if ctx["role"] == "economy":
-                opening = ctx["threat"]
+        for row in windows(db, replay, entry, "loop"):
             yield dict(
                 row,
                 batch=batch,
-                replay=replay,
-                entry=entry,
                 enemy=enemy,
                 arena=arena,
                 seed=seed,
                 snapshot=snapshot,
                 spawn=spawn,
-                opening=opening,
-                context=ctx,
-                outcome=json.loads(row["outcome"]),
-                refs=json.loads(row["refs"] or "[]"),
             )
 
 
-def summarize(records):
+def ladder_games(db, out, limit=100):
+    """Only numbered AI Arena downloads. Historical archives include local games."""
+    from scorecard import ENTRIES
+
+    out = out.resolve()
+    catalog = out / "archive.sqlite"
+    if not catalog.exists():
+        return
+    by_id = defaultdict(set)
+    with closing(sqlite3.connect(f"file:{catalog}?mode=ro", uri=True)) as archive:
+        for path, replay in archive.execute(
+            "select path,sha from files where path like '%/replay-review-%'"
+        ):
+            p = Path(path)
+            if (
+                p.parent.parent == out.parents[2]
+                and p.parent.name.startswith("replay-review-")
+                and p.suffix == ".SC2Replay"
+                and p.stem.isdecimal()
+                and replay
+            ):
+                by_id[int(p.stem)].add(replay)
+    counts = Counter()
+    seen = set()
+    for mid, keys in sorted(by_id.items(), reverse=True):
+        if len(keys) != 1:
+            continue
+        (replay,) = keys
+        if replay in seen:
+            continue
+        seen.add(replay)
+        bots = db.execute(
+            """
+            select name from games join sides using(sha)
+            where sha=? and source='archive' and split='train' and error='' and bot
+        """,
+            (replay,),
+        ).fetchall()
+        if len(bots) != 1 or bots[0][0] not in ENTRIES:
+            continue
+        entry = bots[0][0]
+        if counts[entry] < limit:
+            counts[entry] += 1
+            for row in windows(db, replay, entry, "archive"):
+                yield dict(row, mid=mid)
+
+
+def identity(r):
+    ctx = r["context"]
+    role = "scout" if ctx.get("scout") else ctx["role"]
+    phase = "opening" if r["tick"] < 240 * FPS else "later"
+    family = (
+        r["entry"],
+        r["matchup"],
+        role,
+        ctx["threat"],
+        ctx["site"],
+        phase,
+        r["baseBuild"],
+    )
+    label = (r["split"], *family[:5], any(ctx["parallel"]), phase, r["opening"])
+    return family, (label, r["baseBuild"], shape(r["matchup"], r["tick"], ctx))
+
+
+def coverage(ladder, families, contexts, training):
+    """Current overlap only. Local runs may have happened after a ladder game."""
+    rows = {}
+    seen = set()
+    for r in ladder:
+        if r["split"] != "train":
+            continue
+        family, state = identity(r)
+        key = (r["replay"], state)
+        if key in seen:
+            continue
+        seen.add(key)
+        label, build, detail = state
+        entry, match, role, threat, site, phase, _ = family
+        if training.get((label[1:], build, detail)):
+            level = "detail"
+        elif (family, r["opening"], activity(r["context"])) in contexts:
+            level = "context"
+        elif family in families:
+            level = "type"
+        else:
+            level = "missing"
+        parallel = any(r["context"]["parallel"])
+        group = (family, parallel, level)
+        if group not in rows:
+            rows[group] = {
+                "entry": entry,
+                "match": match,
+                "role": role,
+                "threat": threat,
+                "site": site,
+                "phase": phase,
+                "build": build,
+                "parallel": parallel,
+                "level": level,
+                "games": {},
+                "damage": set(),
+                "wins": set(),
+                "visits": 0,
+            }
+        row = rows[group]
+        mid = r["mid"]
+        row["visits"] += 1
+        hurt = (
+            role == "defend" and site != "fallen base" and r["outcome"]["worker"][0] > 0
+        )
+        if mid not in row["games"] or (hurt and mid not in row["damage"]):
+            row["games"][mid] = [r["replay"], r["side"], r["seq"]]
+        if hurt:
+            row["damage"].add(mid)
+            if r["result"] == 1:
+                row["wins"].add(mid)
+    return [
+        dict(
+            row,
+            damage=sorted(row["damage"]),
+            wins=sorted(row["wins"]),
+        )
+        for row in rows.values()
+    ]
+
+
+def summarize(records, ladder=()):
     groups = {}
     visited = set()
     training = defaultdict(set)
     first_opponent = {}
     families = {}
+    contexts = set()
     repeats = {}
     rematches = {}
     slices = defaultdict(Counter)
     games = defaultdict(set)
     for r in records:
-        batch, replay, entry, enemy = r["batch"], r["replay"], r["entry"], r["enemy"]
-        match, split, build, tick = r["matchup"], r["split"], r["baseBuild"], r["tick"]
+        batch, replay, enemy = r["batch"], r["replay"], r["enemy"]
+        split, build = r["split"], r["baseBuild"]
         ctx, refs = r["context"], r["refs"]
-        role, threat = ctx["role"], ctx["threat"]
-        if ctx.get("scout"):
-            role = "scout"
-        phase = "opening" if tick < 240 * FPS else "later"
-        label = (
-            split,
-            entry,
-            match,
-            role,
-            threat,
-            ctx["site"],
-            any(ctx["parallel"]),
-            phase,
-            r["opening"],
-        )
-        family = (entry, match, role, threat, ctx["site"], phase, build)
+        family, state = identity(r)
+        label = state[0]
+        role = family[2]
         if label not in groups:
             groups[label] = {
                 "windows": 0,
@@ -167,7 +294,6 @@ def summarize(records):
         g["games"].add(replay)
         g["pros"].update(r[0] for r in refs)
 
-        state = (label, build, shape(match, tick, ctx))
         # One vote per distinct situation per replay. A batch can run
         # concurrently, so its games cannot make each other familiar.
         if (replay, state) in visited:
@@ -183,6 +309,7 @@ def summarize(records):
             batches.add(batch)
             first_opponent.setdefault((detail, enemy), batch)
             families.setdefault(family, batch)
+            contexts.add((family, r["opening"], activity(ctx)))
         g["unfamiliar"] += int(unfamiliar)
         visited.add((replay, state))
         g["link"] = [replay, r["side"], r["seq"]]
@@ -269,6 +396,7 @@ def summarize(records):
         rows.append(row)
     return {
         "rows": rows,
+        "ladder": coverage(ladder, families, contexts, training),
         "history": [
             dict(split=s, batch=b, games=len(games[s, b]), **t)
             for (s, b), t in sorted(slices.items())

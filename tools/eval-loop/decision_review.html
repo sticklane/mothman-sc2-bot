@@ -21,6 +21,28 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <nav><a href="../../dashboard.html#games">← Game summaries</a> · <a href="../index.html">Replay library</a> · <a href="recovery.html">After a worker dies</a> · <a href="walls.html">Terran walls</a></nav>
 <h1>What else was happening?</h1>
 <p id="coverage"></p>
+<details id="ladder-practice" hidden>
+<summary id="lp-title">Which ladder situations are missing from local games?</summary>
+<p>Compare AI Arena visits with verified local candidate games for the same bot. Both sides use the training split. The counts show overlap today, even when the local game came later.</p>
+<div class="row">
+<select id="lp-entry" aria-label="Ladder bot"><option value="">All bots</option></select>
+<select id="lp-match" aria-label="Ladder matchup"><option value="">All matchups</option></select>
+<select id="lp-role" aria-label="Ladder situation"><option value="">All situations</option></select>
+<select id="lp-parallel" aria-label="Ladder workload"><option value="">Any workload</option><option value="true">With other contacts</option><option value="false">Isolated</option></select>
+<input type="search" id="lp-query" placeholder="Threat, site or phase" aria-label="Ladder threat, site or phase">
+</div>
+<p id="lp-total"></p>
+<div class="scroll"><table><thead><tr><th>Closest local match</th><th>Visits</th><th>Share</th><th>Games</th><th>Games with worker loss</th><th>Of those, wins</th></tr></thead><tbody id="lp-counts"></tbody></table></div>
+<p><small>Type matches build, matchup, role, threat, site and phase. Context adds the recorded opening and the presence of other defenses, raids or field contacts in the previous 30 seconds. Detail also checks local units and force sizes in bands, or the economy at the same time. Sparse tracker samples can miss similarities. One visit per distinct situation per game.</small></p>
+<div class="row">
+<select id="lp-level" aria-label="Show replay examples by local match"><option value="missing">Missing type</option><option value="type">Type only</option><option value="context">Context only</option><option value="detail">Detailed match</option></select>
+<label><input id="lp-wins" type="checkbox" style="width:auto"> Only wins with worker loss</label>
+</div>
+<p id="lp-caption"></p>
+<div class="scroll"><table><thead><tr><th>Situation</th><th>Site and phase</th><th>Games</th><th>Worker loss</th><th>Of those, wins</th><th>Replay moments</th></tr></thead><tbody id="lp-rows"></tbody></table></div>
+<button id="lp-more">Show more</button>
+<p><small>Up to 100 highest match IDs per active entry from AI Arena downloads, excluding self-play. Games can occur in several rows. Worker loss counts distinct games with a worker death within 30 seconds of a defense at a standing base, regardless of killer. Links favor these moments. A worker loss can also be part of a favorable trade.</small></p>
+</details>
 <details id="exposure" hidden>
 <summary id="ex-title">Which situations are new?</summary>
 <p>Each visit counts a distinct situation once per candidate replay in a verified local pair. Baselines, self-play and incomplete windows stay out. These are encounters in games. A visit does not imply a neural weight update.</p>
@@ -179,6 +201,55 @@ if(typeof EXPOSURE!=='undefined' && Object.keys(EXPOSURE.drills||{}).length){
   const cells=[label,r.starts,units[r.metric],show(r.previous),show(r.latest),show(r.baseline),r.wins+'/'+r.latest.length,r.status,r.runners]
   return '<tr>'+cells.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>'
  }).join('')
+}
+if(typeof EXPOSURE!=='undefined' && EXPOSURE.ladder?.length){
+ const data=EXPOSURE.ladder, el=k=>$('lp-'+k), num=n=>n.toLocaleString()
+ const choices={missing:'Missing type',type:'Type only',context:'Context only',detail:'Detailed match'}
+ const visits=rows=>rows.reduce((n,r)=>n+r.visits,0)
+ const count=(rows,k)=>new Set(rows.flatMap(r=>k==='games'?Object.keys(r.games):r[k])).size
+ const fields=['entry','match','role','parallel']
+ for(const k of fields.slice(0,3)){
+  for(const v of [...new Set(data.map(r=>r[k]))].sort()) el(k).add(new Option(k==='role'?roles[v]:v,v))
+ }
+ $('ladder-practice').hidden=false
+ const gaps=data.filter(r=>r.level==='missing')
+ el('title').textContent='Which ladder situations are missing locally? '+num(visits(gaps))+' visits in '+num(count(gaps,'games'))+' games'
+ let limit=15
+ function renderLadder(){
+  const q=el('query').value.trim().toLowerCase()
+  const rows=data.filter(r=>fields.every(k=>!el(k).value||String(r[k])===el(k).value)&&
+    [r.threat,r.site,r.phase].join(' ').toLowerCase().includes(q))
+  const total=visits(rows)
+  el('total').textContent=total?num(total)+' visits across '+num(count(rows,'games'))+' ladder games.':'No ladder visits match these filters.'
+  el('counts').innerHTML=Object.entries(choices).map(([level,label])=>{
+   const xs=rows.filter(r=>r.level===level), n=visits(xs)
+   const cells=[label,num(n),total?(100*n/total).toFixed(1)+'%':'n/a',...['games','damage','wins'].map(k=>num(count(xs,k)))]
+   return '<tr>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>'
+  }).join('')
+  const wins=el('wins').checked
+  const games=r=>wins?r.wins:Object.keys(r.games).map(Number)
+  const damage=r=>wins?r.wins:r.damage
+  const selected=rows.filter(r=>r.level===el('level').value&&games(r).length)
+   .sort((a,b)=>damage(b).length-damage(a).length||games(b).length-games(a).length||b.visits-a.visits)
+  el('caption').textContent=selected.length?'Showing '+Math.min(limit,selected.length)+' of '+num(selected.length)+' groups, most games with worker loss first.':'No examples for this selection.'
+  el('rows').innerHTML=selected.slice(0,limit).map(r=>{
+   const ids=games(r).slice().sort((a,b)=>Number(r.damage.includes(b))-Number(r.damage.includes(a))||b-a)
+   const links=ids.map(id=>link(...r.games[id],id+(r.wins.includes(id)?' (win)':''))).join(' · ')
+   const cells=[[r.entry,r.match,roles[r.role],r.threat].join(' · '),[r.site,r.phase,r.parallel?'other contacts':'isolated'].join(' · '),ids.length,damage(r).length,r.wins.length]
+   return '<tr>'+cells.map(c=>'<td>'+esc(c)+'</td>').join('')+'<td>'+links+'</td></tr>'
+  }).join('')
+  el('more').hidden=selected.length<=limit
+ }
+ for(const k of [...fields,'query','level','wins']) el(k).oninput=()=>{limit=15;renderLadder()}
+ el('more').onclick=()=>{limit+=30;renderLadder()}
+ el('rows').onclick=e=>{
+  const a=e.target.closest('a')
+  if(!a||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey) return
+  const focus=()=>$('title').scrollIntoView()
+  if(a.hash===location.hash) focus()
+  else window.addEventListener('hashchange',focus,{once:true})
+ }
+ renderLadder()
 }
 if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
  const section=$('exposure'), data=EXPOSURE.rows
@@ -371,6 +442,7 @@ $('game').onchange=()=>location.hash=$('game').value
 $('filter').onchange=draw
 function route(){
  if(location.hash==="#practice") $("practice").open=true
+ if(location.hash==="#ladder-practice") $("ladder-practice").open=true
  if(["#exposure","#risk-progress"].includes(location.hash)) $("exposure").open=true
  if(location.hash==="#risk-progress") $("risk-progress").open=true
  if(location.hash==='#costly-wins'){

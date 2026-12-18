@@ -1,9 +1,15 @@
 """Exposure describes games, with validation querying only earlier training batches."""
 
+import json
+import tempfile
 import unittest
+from contextlib import closing
 from copy import deepcopy
+from pathlib import Path
 
-from situation_exposure import summarize
+import decision_mining
+import replay_archive
+from situation_exposure import ladder_games, summarize
 
 
 def example(batch, replay, losses=0, **changes):
@@ -182,6 +188,107 @@ class ExposureTests(unittest.TestCase):
                 self.assertFalse(any(r.get("rematches") for r in rows))
         pair = summarize([earlier, later])["rows"][0]["rematches"][0]
         self.assertEqual((pair["exposures"], pair["gain"]), (0, -1))
+
+
+class LadderTests(unittest.TestCase):
+    def test_ladder_queries_training_without_teaching_it(self):
+        train = example(1, "a")
+        held = example(2, "b", split="validation", entry="B")
+        exact = example(3, "c", 3, mid=12, result=1)
+        different_army = deepcopy(exact)
+        different_army["context"]["sample"][1]["Zergling"] = 8
+        parallel = deepcopy(exact)
+        parallel["context"]["parallel"] = [0, 1, 0]
+        other = dict(exact, entry="B", replay="d", mid=13)
+        probes = [
+            exact,
+            dict(exact, seq=2, outcome={"worker": [9, 0]}),
+            different_army,
+            parallel,
+            dict(exact, opening="unknown"),
+            other,
+            dict(other, replay="e", mid=14),
+            dict(exact, baseBuild=2),
+            dict(exact, split="validation", mid=15),
+        ]
+        result = summarize([train, held], probes)
+        self.assertEqual(result["rows"], summarize([train, held])["rows"])
+        rows = result["ladder"]
+        self.assertEqual(
+            [r["level"] for r in rows],
+            ["detail", "context", "type", "type", "missing", "missing"],
+        )
+        self.assertEqual(sum(r["visits"] for r in rows), 7)
+        self.assertEqual(rows[0]["games"], {12: ["c", 1, 0]})
+        self.assertEqual(rows[4]["wins"], [13, 14])
+        self.assertEqual(rows[5]["build"], 2)
+
+    def test_damage_counts_games_and_links_first_damaging_visit(self):
+        safe = example(1, "a", mid=1, result=1)
+        hit = example(1, "a", 2, seq=3, mid=1, result=1)
+        hit["context"]["sample"][1]["Zergling"] = 12
+        fallen = deepcopy(hit)
+        fallen["context"]["site"] = "fallen base"
+        live, lost = summarize(
+            [], [safe, hit, dict(hit, replay="b", mid=2, result=2), fallen]
+        )["ladder"]
+        self.assertEqual(live["visits"], 3)
+        self.assertEqual(live["damage"], [1, 2])
+        self.assertEqual(live["wins"], [1])
+        self.assertEqual(live["games"][1], ["a", 1, 3])
+        self.assertEqual(lost["damage"], [])
+
+    def test_numbered_external_downloads_only_and_limit_per_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "eval-loop/runtime/play"
+            with (
+                closing(replay_archive.connect(out)) as catalog,
+                closing(decision_mining.connect(out / "decisions")) as db,
+            ):
+                db.execute("create table pairs(sha,side,seq,refs,gap)")
+
+                def file(mid, key, folder="replay-review-1"):
+                    path = root / folder / f"{mid}.SC2Replay"
+                    catalog.execute(
+                        "insert into files values(?,0,0,?)", (str(path), key)
+                    )
+
+                for mid in range(1, 10):
+                    key = str(mid)
+                    file(mid, key, "old" if mid == 9 else "replay-review-1")
+                    db.execute(
+                        "insert into games(sha,source,split,error) values(?,?,?,'')",
+                        (key, "archive", "validation" if mid == 7 else "train"),
+                    )
+                    db.execute("insert into game_builds values(?,1,2026)", (key,))
+                    name = "Mothman-T" if mid == 2 else "Mothman-P"
+                    db.execute("insert into sides values(?,1,?,'PvZ',1,1)", (key, name))
+                    if mid == 8:
+                        db.execute(
+                            "insert into sides values(?,2,'Mothman-Z','ZvP',2,1)",
+                            (key,),
+                        )
+                    for seq in [0, 1]:
+                        db.execute(
+                            "insert into cases values(?,1,?,100,0,0,'defend','Zergling',?,?,?)",
+                            (
+                                key,
+                                seq,
+                                seq,
+                                json.dumps(example(1, key)["context"]),
+                                '{"worker":[0,0]}',
+                            ),
+                        )
+                file(6, "conflict", "replay-review-2")
+                file(5, "5", "replay-review-2")
+                file(10, "5", "replay-review-2")
+                catalog.commit()
+                rows = list(ladder_games(db, out, limit=1))
+                self.assertEqual(
+                    [(r["mid"], r["replay"], r["seq"]) for r in rows],
+                    [(10, "5", 1), (2, "2", 1)],
+                )
 
 
 class PracticeTests(unittest.TestCase):
