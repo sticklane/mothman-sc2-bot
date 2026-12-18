@@ -1955,6 +1955,22 @@ def sample_feint_defenders(state, ours):
                 stats["zealot_peak"] = max(stats["zealot_peak"] or 0, distance)
 
 
+def mining_spawn_loop(scenario, ready_loop):
+    # At step size four, fresh two-base lobbies were ready at loops 8 to 16.
+    # Wait before spawning workers so each side mines for the same interval.
+    # A late setup still gets the full preparation time and matching checks.
+    earliest = ready_loop + 4
+    return max(20, earliest) if scenario.p1_natural_units else earliest
+
+
+def mining_warmup_loops(scenario):
+    # Paired raids need active Gather orders before the first cargo return
+    # can redistribute workers. Keep the original single-line bank timing.
+    if scenario.p1_natural_units:
+        return 8
+    return 40 if scenario.p1_minerals > 0 else 48
+
+
 class TwoBaseDefense:
     """Keep worker cohorts and attacker assignments fixed through evacuations."""
 
@@ -1965,6 +1981,10 @@ class TwoBaseDefense:
         self.errors = []
         self.setup = {}
         self.cohorts = {}
+        self.guard_lines = {}
+        self.cooldowns = {}
+        self.resets = Counter()
+        self.first_reset = {}
         self.assignment = {}
         self.withdraw = None
         self.intervals = []
@@ -2010,6 +2030,10 @@ class TwoBaseDefense:
             if any(u.unit_type == UNIT_IDS["shield-battery"] and not u.is_powered for u in defenders):
                 self.errors.append(f"{key} Battery unpowered")
             self.cohorts[key] = {u.tag for u in workers}
+            for u in defenders:
+                if u.unit_type not in WORKER_IDS | STRUCTURE_IDS:
+                    self.guard_lines[u.tag] = key
+                    self.cooldowns[u.tag] = u.weapon_cooldown
             self.assignment.update((u.tag, key) for u in attackers)
             self.setup[key] = {
                 "xy": center, "workers": len(workers), "attackers": len(attackers),
@@ -2026,6 +2050,16 @@ class TwoBaseDefense:
                     self.errors.append(f"{key} {label} differ from plan")
             if not any(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
                 self.errors.append(f"{key} no mining orders")
+        # Worker displacement changes the first volley even at identical
+        # start loops. Match order targets by map position across lobbies.
+        targets = {u.tag: (u.pos.x, u.pos.y) for u in raw
+                   if u.unit_type in MINERAL_IDS or u.unit_type in TOWNHALL_IDS}
+        for key, cohort in self.cohorts.items():
+            self.setup[key]["miners"] = sorted(
+                (w.unit_type, w.pos.x, w.pos.y, w.orders[0].ability_id if w.orders else 0,
+                 targets.get(getattr(w.orders[0], "target_unit_tag", 0), ()) if w.orders else ())
+                for w in ours if w.tag in cohort
+            )
         self.valid = not self.errors
         self.limit = scen.max_loops
         self.withdraw = scen.p2_natural_withdraw
@@ -2043,11 +2077,6 @@ class TwoBaseDefense:
                     self.mining_targets[u.tag] = self.nearest(u)
             site = build_site_from_mineral_positions(self.centers["natural"], self.patches["natural"])
             self.destination = (site.cx + 24 * site.ux, site.cy + 24 * site.uy)
-            for key in self.centers:
-                self.setup[key]["miners"] = sorted(
-                    (w.unit_type, w.pos.x, w.pos.y, w.orders[0].ability_id if w.orders else 0)
-                    for w in ours if w.tag in self.cohorts[key]
-                )
 
     def phase(self, key, elapsed):
         if not self.withdraw or key != "natural" or elapsed < self.withdraw[0]:
@@ -2101,7 +2130,18 @@ class TwoBaseDefense:
             ), default=None)
             yield key, [u.tag for u in group], target.tag if target else None, self.patches[key][0]
 
-    def observe(self, workers, elapsed):
+    def observe(self, workers, elapsed, allies=()):
+        # Count observed cooldown rises by starting line. Attack commands
+        # can be cancelled, and a cooldown rise does not prove a hit.
+        current = {}
+        for u in allies:
+            line = self.guard_lines.get(u.tag)
+            if line is not None:
+                current[u.tag] = u.weapon_cooldown
+                if u.tag in self.cooldowns and u.weapon_cooldown > self.cooldowns[u.tag]:
+                    self.resets[line] += 1
+                    self.first_reset.setdefault(line, elapsed)
+        self.cooldowns = current
         # Ten seconds at Faster speed. Keep raw counts, including partial windows.
         start = elapsed // 224 * 224
         self.samples += 1
@@ -2128,6 +2168,8 @@ class TwoBaseDefense:
                 "workers_lost": len(cohort - alive),
                 "mining_uptime_pct": round(100 * self.active[key] / max(1, len(cohort) * self.samples), 1),
                 "attack_orders": self.orders[key],
+                "guard_cooldown_resets": self.resets[key],
+                "first_guard_reset_loop": self.first_reset.get(key),
                 "worker_samples": [
                     {"from_loop": start, **{k: counts[k] for k in ("mining", "idle", "other_order", "absent")}}
                     for start, counts in self.windows.get(key, {}).items()
@@ -7962,7 +8004,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 ))
                                             _advance_pipeline("pre_bank", scen, gl, obs)
 
-                                    elif dstate["phase"] == "mine_warmup_spawn" and gl >= dstate["phase_start_loop"] + 4:
+                                    elif dstate["phase"] == "mine_warmup_spawn" and gl >= mining_spawn_loop(
+                                        scenarios[dstate["scen_idx"]], dstate["phase_start_loop"]
+                                    ):
                                         scen = scenarios[dstate["scen_idx"]]
                                         an = dstate["analyzer"]
                                         site = _site_for_scen(scen)
@@ -8086,11 +8130,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 ]
                                                 await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=g_wu1)))
                                                 dstate["warmup_p1_mine_issued"] = True
-                                        # 40f when exact p1_minerals bank requested (< 1 return trip so bank stays exact!), 48f otherwise
-                                        wu_loops = 40 if scen.p1_minerals > 0 else 48
-                                        if scen.p2_natural_withdraw:
-                                            # Observe active orders before the first cargo return.
-                                            wu_loops = 8
+                                        wu_loops = mining_warmup_loops(scen)
                                         if gl >= dstate["phase_start_loop"] + wu_loops:
                                             _advance_pipeline("mine_warmup", scen, gl, obs)
 
@@ -8650,7 +8690,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["econ_seen_worker_tags"].update(cur_wtags)
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
                                                 if dstate.get("dual"):
-                                                    dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"])
+                                                    dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"], p1u)
                                                     dstate["dual"].evidence(obs.raw_data.units, cur_ws,
                                                                              gl - dstate["fight_start_loop"],
                                                                              dstate["econ_cur_minerals"])

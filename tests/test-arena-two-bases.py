@@ -22,6 +22,7 @@ def unit(tag, kind, x, y=0):
         unit_type=arena.UNIT_IDS[kind],
         pos=NS(x=x, y=y),
         alliance=1,
+        weapon_cooldown=0.0,
         is_powered=True,
         display_type=1,
         orders=[NS(ability_id=3666)],
@@ -48,6 +49,44 @@ class TwoBaseTest(unittest.TestCase):
     def start(self):
         self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
         self.drill.orders.update(["main", "natural"])
+
+    def test_align_before_spawning_without_shortening_late_warmups(self):
+        for ready in (8, 12, 16):
+            self.assertEqual(arena.mining_spawn_loop(self.spec, ready), 20)
+        self.assertEqual(arena.mining_spawn_loop(self.spec, 24), 28)
+        single = replace(self.spec, p1_natural_units=[])
+        self.assertEqual(arena.mining_spawn_loop(single, 8), 12)
+        self.assertEqual(arena.mining_warmup_loops(self.spec), 8)
+        self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=0)), 48)
+        self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=50)), 40)
+
+    def test_guard_setup_records_miner_motion_and_patch_coordinates(self):
+        patch = NS(tag=66, unit_type=min(arena.MINERAL_IDS), pos=NS(x=-6, y=0))
+        self.halls.append(patch)
+        self.workers[0].orders[0].target_unit_tag = patch.tag
+        self.start()
+        workers = self.drill.setup["main"]["miners"]
+        self.assertEqual(len(workers), 16)
+        self.assertIn((self.workers[0].unit_type, -4, 0, 3666, (-6, 0)), workers)
+        self.workers[0].pos.x += 0.1
+        self.start()
+        self.assertNotEqual(workers, self.drill.setup["main"]["miners"])
+
+    def test_count_cooldown_rises_by_original_line(self):
+        self.start()
+        guard = self.ours[32]
+        guard.pos.x = 0
+        for frame, cd in enumerate((0, 14, 10, 6, 2, 15)):
+            guard.weapon_cooldown = cd
+            self.drill.observe(self.workers, frame * 4, self.ours)
+        self.drill.observe(self.workers, 24, self.workers)
+        guard.weapon_cooldown = 16
+        self.drill.observe(self.workers, 28, self.ours)
+        lines = self.drill.report(set(range(32)))["two_base"]
+        self.assertEqual(lines["natural"]["guard_cooldown_resets"], 2)
+        self.assertEqual(lines["natural"]["first_guard_reset_loop"], 4)
+        self.assertEqual(lines["main"]["guard_cooldown_resets"], 0)
+        self.assertIsNone(lines["main"]["first_guard_reset_loop"])
 
     def test_zvp_swaps_only_the_two_attack_waves(self):
         cases = {

@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-For targeted exposure, start with [choosing practice across games](#choose-practice-that-helps-more-than-one-game) and [the mixed Protoss attacks](#mixed-protoss-attacks).
+For targeted exposure, start with [choosing practice across games](#choose-practice-that-helps-more-than-one-game) and [the mixed Protoss attacks](#mixed-protoss-attacks). See [the range correction and stricter starting conditions](#check-the-weapon-before-pulling-a-guard-back) for the follow-up.
 
 For worker recovery, start with [when miners can safely return](#when-can-miners-safely-return) and [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
@@ -486,6 +486,48 @@ A separate check used snapshot `candidate-c992ca6fe6c3b83a04fc` with the current
 | 5207722 | 142.5, 33.5 | Natural | 72 and 72 | 6 and 3 | 4 and 4 | Yes |
 
 The replays, per-base orders and comparisons are in `checks/proxy-1142` under `paired`, `mirror`, `latest`, `fresh5207721` and `fresh5207722`. The first four runs in `games` lack saved setup loops and are excluded. These drills do not contribute to ladder ratings.
+
+### Check the weapon before pulling a guard back
+
+On Dec 18 we replayed three ZvP pairs from the mixed attack study under player vision. The Queen was sometimes at full health, backing away while a Stalker closed on Drones. The kiting decision compared the Stalker's six-tile weapon with the Queen's eight-tile air weapon. Her ground weapon reaches five tiles. Squad micro now compares against the weapon for the visible target and still gives ground at point-blank range. The air and close-contact controls are in `tests/squad-micro-test.rkt`.
+
+**How to rerun the comparison**
+
+Use the frozen arena snapshots on the training host. Change the seed for new evidence. Switch the start to 142.5 33.5 for the opposite spawn. The runner prints a directory for each drill. Inspect `comparison.json` and both `arena.json` files. Keep excluded pairs in the record.
+
+```bash
+arena="$HOME/sc2-local-arena"
+for site in main natural
+do
+  python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+    --baseline candidate-c992ca6fe6c3b83a04fc --candidate candidate-a6315644d178c0aca329 \
+    --harness candidate-809a6518a39a2cdaf958 --seed 5207733 --start 33.5 138.5 \
+    --guard "sc2-def-dual-zvp-$site" --run
+done
+```
+
+The two bot snapshots differ only in `lib/tactics/squad-micro.rkt`. Both use the same test runner. The original warmup let workers switch patches before the attack. Even with the same spawn and setup loop, two of the three previous current-bot comparisons had different worker positions. Treat the earlier 24 versus 23 worker total as a diagnostic only.
+
+The new runner waits until at least loop 20 to spawn workers in a fresh two-base drill. It gives them eight loops to start mining, as in the withdrawal drills. It records each worker's position, active ability and target coordinates at setup. Comparing these fields excludes unequal starts even when the clock matches. With a 48-loop warmup all eight pairs from seeds 5207729 through 5207732 failed this check. With eight loops, six of eight pairs from 5207733 through 5207736 passed. Do not pool results from different warmups.
+
+**What changed in the fights**
+
+Read each pair as control followed by trial. A cooldown reset is an observed rise in a guard's weapon cooldown between consecutive samples. Count it at the guard's starting base. The count measures weapon use. It cannot establish a hit or attribute a kill.
+
+| Seed | Stalkers at | Queen cooldown resets | Drones lost | Drill result |
+| --- | --- | --- | --- | --- |
+| 5207733 | Main | 50 to 81 | 8 to 6 | Both lost |
+| 5207733 | Natural | 63 to 80 | 4 to 4 | Loss to win |
+| 5207734 | Main | | | Excluded, workers differed |
+| 5207734 | Natural | 72 to 77 | 7 to 5 | Loss to win |
+| 5207735 | Main | 68 to 86 | 5 to 9 | Both lost |
+| 5207735 | Natural | 69 to 80 | 8 to 7 | Both lost |
+| 5207736 | Main | | | Excluded, workers differed |
+| 5207736 | Natural | 60 to 86 | 8 to 7 | Both lost |
+
+Across the six eligible pairs, cooldown resets rose from 382 to 490. Drone losses fell from 40 to 38. Neither version had active mining orders in the second ten-second window. Inspect seed 5207735 at the main first. The trial fired more often but lost two extra Drones at each base. Check worker routes and target choice before tuning the retreat distance. This sample only covers one map and one attack pattern with the bases swapped.
+
+See `checks/queens-1156/results.json` and the matching `run<seed>` folders. The `verify` and `end` folders contain four replay checks from 5207733 at the natural and 5207735 at the main. Include the terminal observation at loop 484 to count the last volleys. The release trial and the competition bots use separate builds.
 
 ## Check a defense order against its cost
 
