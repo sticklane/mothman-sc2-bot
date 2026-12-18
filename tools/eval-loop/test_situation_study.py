@@ -45,6 +45,16 @@ class StudyTests(unittest.TestCase):
                 (path / "tools/parallel-defense.json").write_text(
                     '{"scenarios":[{"id":"dual"}]}'
                 )
+                (path / "tools/parallel-transfer.json").write_text(
+                    json.dumps(
+                        {
+                            "scenarios": [
+                                {"id": "a", "our_race": "Terran"},
+                                {"id": "b", "our_race": "Zerg"},
+                            ]
+                        }
+                    )
+                )
             (path / ".snapshot_meta.json").write_text(json.dumps({"rev_id": name}))
             (path / "identity.json").write_text(json.dumps(freeze.index(path)))
         with (
@@ -53,6 +63,17 @@ class StudyTests(unittest.TestCase):
             patch("parallel_practice.subprocess.run"),
             patch("parallel_practice.subprocess.check_output", return_value="{}"),
         ):
+            for race, expected in (("Terran", "a"), ("Zerg", "b")):
+                folder, arms = plan(self.root, 2, "old", "new", "shared", [1, 2], race)
+                self.assertEqual(
+                    json.loads((folder / "ids.json").read_text()),
+                    {"scenario_ids": [expected]},
+                )
+                for cmd in arms.values():
+                    self.assertEqual(
+                        Path(cmd[cmd.index("--catalog") + 1]).name,
+                        "parallel-transfer.json",
+                    )
             out, commands = plan(self.root, 2, "old", "new", "shared", [1, 2])
         self.assertEqual(
             json.loads((out / "starts.json").read_text()), {"dual": [1, 2]}

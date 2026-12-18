@@ -4,6 +4,8 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
+For the latest paired results and the next experiment, go to [Check transfer across races](#check-transfer-across-races). To choose another problem, start with the coverage study below.
+
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
 ```bash
@@ -40,7 +42,7 @@ The local and ladder denominators differ. For example, a Dec 17 study found 1,48
 
 ## How to tell whether practice is helping
 
-In the Dec 18 ten-batch study, 43 local games produced 1,852 situation visits. Of those, 1,378 had a new type or detail. The same batches added detailed coverage for 68 of 14,875 ladder visits. Only two additions involved defense with other activity. Across the whole local history, just 41 of 2,020 such ladder visits had detailed matches, and nine had matches in two distinct batches. The contact search found 19 candidate pairs in 14 games, including 12 pairs with no worker loss. Keep those controls when collecting more examples.
+In the Dec 18 study saved under `checks/situation-study-7lts3k18`, 43 local games over ten batches produced 1,791 situation visits. Of those, 1,303 had a new type or detail. The same batches added detailed coverage for 82 of 14,875 ladder visits. Five additions involved defense with other activity. Across the whole local history, just 44 of 2,020 such ladder visits had detailed matches, and nine had matches in two distinct batches. The contact search found 19 candidate pairs in 14 games, including 12 pairs with no worker loss. Keep those controls when collecting more examples.
 
 For the next review, save the study directory and model identity. Compare adjacent periods against the same ladder sample using the previous and latest columns in one report. A moving ladder sample can change coverage with no new practice. Prioritize a frequent costly family with few matches over a rare variation of a familiar drill. Check the exact local forces, site, build and simultaneous demands before comparing responses.
 
@@ -233,7 +235,57 @@ On Dec 18, 12 of 16 pairs matched. Four had different setup loops. The candidate
 
 Seven of the eight fewer deaths on fresh starts came from one east game, seed 5207796. On seed 5207793 west a Probe headed to the main at loop 197, turned back at 285 and died at 476. The control lost none. Net economy fell from 650 to 635 despite gathering 35 more minerals. No game reached the provisional target of 1,080. All games came from one Protoss defense on one map. The runtime tests check all three races, but the gameplay evidence is specific to this situation.
 
-**Next experiment.** Check transfer on independent games. Look for two fronts where both have local attackers, a mixed melee and ranged group, and a quiet control. A local threat can still recruit too many miners if distant attackers inflate the count. Compare local group size, attacks after the final local kill, time back to mining, losses and income by starting cohort. Test Terran and Zerg before drawing broader conclusions. Keep diagnostic drills separate from the release trial.
+## Check transfer across races
+
+**Current decision.** Keep the defense change under evaluation. It improved main mining in all three exercises. Worker survival and net economy went the other way in the small Terran and Zerg samples. Start with the Terran replays before trying a different worker allocation or changing weights.
+
+To review the saved games on the arena host, run from the checkout in Bash. Remove `--summary` for JSON with the replay paths, hashes, worker tags, orders, deaths and paired comparisons.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks"
+python3 -B tools/eval-loop/escape_review.py --summary "$checks/approach-0051"
+python3 -B tools/eval-loop/escape_review.py --summary "$checks/transfer-0058"/pair[1-4][EW]
+python3 -B tools/eval-loop/escape_review.py --summary "$checks/transfer-0058"/pair[5-8][EW]
+```
+
+To plan the same Terran and Zerg tests, use the frozen bots and shared harness below. Each invocation writes a new series directory on its first output line. Append `--run` to the Python command on the host to play all eight pairs for each race. Then pass each series directory separately to `escape_review.py --summary`. Use the preceding section for Protoss. For a new intervention, freeze both bot versions and choose unused seeds before looking at results.
+
+```bash
+arena="$HOME/sc2-local-arena"
+for race in Terran Zerg; do
+  python3 -B tools/eval-loop/practice_series.py "$arena" \
+    --baseline candidate-b8a6c14518a258ef22c5 \
+    --candidate candidate-f00447ad0ac29c1334a3 \
+    --harness candidate-5e8ae0e799bce973a00c \
+    --seeds 5207800 5207801 5207802 5207803 \
+    --start 142.5 33.5 --start 33.5 138.5 --transfer "$race"
+done
+```
+
+The two synthetic scenarios in `tools/parallel-transfer.json` put a Reaper at the main and six Marines and a Cyclone at the natural. The natural has one Marauder or Roach. This tests the same decision with different units. The defenses differ in strength and available abilities. Compare each race with its own control. The transfer exercises carry no pro labels and add no ladder games.
+
+On Dec 18 the frozen runner played both arms in isolated containers. Nine of 16 new pairs had different setup loops. Keep every played game, including exclusions. Retry only lobbies rejected before play. The table uses matched pairs, showing control to candidate. Mining is the average share of sampled orders for the original main cohort. Losses and net economy are sums.
+
+| Matchup | Matched | Main mining | Workers lost | Net economy | Pairs gaining net economy |
+| --- | --- | --- | --- | --- | --- |
+| PvT, earlier run | 12 of 16 | 35.2% to 71.9% | 23 to 12 | 6,000 to 7,660 | 11 |
+| TvT | 5 of 8 | 33.9% to 70.8% | 37 to 57 | 95 to -135 | 2 |
+| ZvT | 2 of 8 | 40.3% to 69.8% | 10 to 16 | 495 to 255 | 1 |
+
+**Follow each worker.** The group timing can miss individual orders. For every initial natural worker the reader also records its first selected Move targeting within six tiles of the main. A redirect is a later Move targeting a point closer to the natural than to the main within 96 loops of that first order. This roughly 4.3 second window is a diagnostic choice. Repeating the original order does not reset it. A worker counts once even after multiple redirects. A recorded selection cannot establish movement, arrival, path safety or cause of death. Death and the end of a game can cut the observation short.
+
+| Candidate | No recorded main move, lost / workers | Early redirect, lost / workers | Other main move, lost / workers |
+| --- | --- | --- | --- |
+| PvT | No cases | 4 / 24 | 8 / 168 |
+| TvT | 16 / 16 | 41 / 53 | 0 / 11 |
+| ZvT | 12 / 16 | 4 / 12 | 0 / 4 |
+
+**Next experiment.** In TvT seed 5207801 east, all 16 SCVs got the main order at loop 193. Eleven got a redirect at 237 and another two by 257. Twelve died. Check `pair2E` against its one-death control. In `pair4W` all 16 died without a recorded main move. Investigate the two failures separately.
+
+1. Replay both arms. At each order change log the local visible attackers, safe path, squad ownership and accepted order. Check whether a threatened worker actually had a viable route. Compare workers that survived the same contact.
+2. Test one tactical change at a time. Start with maintaining an escape destination while the path stays safe. Preserve immediate responses to new hazards. Separately test whether distant attackers inflate recruitment at the main. The candidate ordered 51 main SCVs to attack across five games, the control 50, through the Reaper kill or the end of the exercise. The counts alone cannot tell us how many were needed.
+3. Keep seeds used for diagnosis out of the next holdout. Include a quiet main, a threatened route and mixed melee and ranged pressure. Inspect both mineral lines, losses, income and the final trade. Check fresh full games in each matchup before relying on a local gain. Keep any learned risk estimate in shadow evaluation until the relevant inputs and executed alternatives are captured.
 
 ## Decide what changes next
 

@@ -4,14 +4,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from drill_worker import write_json
-from escape_review import aggregate, timing
+from escape_review import WORKERS, aggregate, summary, timing
 from loop import read
 from practice_series import execute, series
 
 
 class EscapeTests(unittest.TestCase):
-    def trace(self, moves, death=90, ability=42):
+    def trace(
+        self, moves, death=90, ability=42, scenario="sc2-def-dual-pvt-reaper-bio"
+    ):
         row = {
+            "id": scenario,
             "start_loop": 72,
             "two_base_setup": {
                 "main": {"xy": [10, 10], "workers": 1},
@@ -27,7 +30,7 @@ class EscapeTests(unittest.TestCase):
                 "m_x": 30 if i < 4 else 10,
                 "m_y": 30 if i < 4 else 10,
                 "m_controlPlayerId": 2 if i == 5 else 1,
-                "m_unitTypeName": b"Reaper" if i == 5 else b"Probe",
+                "m_unitTypeName": b"Reaper" if i == 5 else WORKERS[scenario],
             }
             for i in range(6)
         ]
@@ -68,7 +71,8 @@ class EscapeTests(unittest.TestCase):
             (85, {2, 12}, 30),
             (91, {2, 12}, 10),
         ]
-        self.assertEqual(self.trace(orders)["delay_loops"], 1)
+        for scenario in WORKERS:
+            self.assertEqual(self.trace(orders, scenario=scenario)["delay_loops"], 1)
         self.assertEqual(self.trace(orders, death=94)["delay_loops"], -3)
         self.assertIsNone(self.trace(orders, death=None)["delay_loops"])
         self.assertIsNone(self.trace([])["delay_loops"])
@@ -76,6 +80,7 @@ class EscapeTests(unittest.TestCase):
     def test_main_attack_requires_a_kill_and_a_main_worker(self):
         orders = [(90, {42}, 10), (92, {12}, 10), (96, {42, 22}, 10)]
         result = self.trace(orders, ability=45)
+        self.assertEqual(result["main_workers_ordered_to_attack"], 1)
         self.assertEqual(
             result["main_attacks_after_kill"],
             [{"loop": 96, "point": [10, 10], "tags": [42]}],
@@ -96,15 +101,47 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual([o["loop"] for o in loss["orders"]], [89, 91])
         self.assertEqual(result["move"], 89)
 
+    def test_move_groups_count_each_worker_once_from_first_order(self):
+        result = self.trace(
+            [
+                (60, {32}, 10),
+                (75, {2, 12, 22}, 10),
+                (88, {2, 12, 22}, 10),
+                (90, {2}, 40),
+                (91, {2}, 40),
+                (171, {12}, 40),
+                (172, {22, 32}, 40),
+            ]
+        )
+        self.assertEqual(
+            result["natural_moves"],
+            {
+                "no_main_move": {"workers": 1, "lost": 0},
+                "early_redirect": {"workers": 2, "lost": 1},
+                "other_main_move": {"workers": 1, "lost": 0},
+            },
+        )
+        self.assertEqual([o["redirect_loop"] for o in result["redirects"]], [90, 171])
+        late = self.trace([(93, {2, 12}, 10), (95, {2}, 40)])
+        self.assertIsNone(late["move"])
+        self.assertEqual(late["natural_moves"]["no_main_move"]["lost"], 1)
+        self.assertEqual(late["redirects"], [])
+
     def test_scoring_and_timing_use_different_denominators(self):
         def pair(n, matched, delay):
             return dict(
                 matched=matched,
+                comparison="start differs" if not matched else "comparable",
                 folder=str(n),
                 **{
                     arm: {
+                        "scenario": "pvt",
+                        "seed": n,
+                        "spawn": [1, 2],
+                        "main_workers_ordered_to_attack": 3,
                         "snapshot": arm,
                         "sha256": f"{arm}{n}",
+                        "natural_moves": self.trace([])["natural_moves"],
                         "workers_lost": n,
                         "minerals_gathered": 100,
                         "net_econ_score": 10,
@@ -123,15 +160,29 @@ class EscapeTests(unittest.TestCase):
         pairs = [pair(1, True, 50), pair(2, True, None), pair(8, False, 42)]
         self.assertIsNone(aggregate(pairs[2:])["totals"]["baseline"]["workers_lost"])
         report = aggregate(pairs)
+        lines = list(summary(report))
+        self.assertIn("2/3 matched pairs", lines[0])
+        self.assertIn("excluded, start differs", lines[6])
+        self.assertEqual(
+            report["totals"]["baseline"]["main_workers_ordered_to_attack"], 6
+        )
         self.assertEqual((report["matched"], report["timed"]), (2, 1))
         self.assertEqual(report["totals"]["candidate"]["workers_lost"], 3)
         self.assertEqual(report["totals"]["candidate"]["delays"], [8])
+        self.assertEqual(
+            report["totals"]["candidate"]["natural_moves"]["no_main_move"],
+            {"workers": 8, "lost": 2},
+        )
         self.assertEqual(report["both_killed_reaper"], 1)
         self.assertEqual(report["totals"]["candidate"]["main_attacks_after_kill"], 1)
         self.assertEqual(report["totals"]["baseline"]["mean_main_mining_pct"], 15)
         self.assertEqual(report["totals"]["candidate"]["recall_orders"], 0)
         with self.assertRaisesRegex(ValueError, "reused replay"):
             aggregate(pairs + pairs)
+        pairs[-1]["candidate"]["scenario"] = "tvt"
+        with self.assertRaisesRegex(ValueError, "scenario"):
+            aggregate(pairs)
+        pairs[-1]["candidate"]["scenario"] = "pvt"
         pairs[-1]["baseline"]["snapshot"] = "different"
         with self.assertRaisesRegex(ValueError, "distinct revisions"):
             aggregate(pairs)

@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "notes": "Synthetic transfer controls for the two-base Reaper and bio exercise. One ranged defender at the natural. Each race is compared with its own control.",
+  "scenarios": [
+    {
+      "id": "sc2-def-dual-tvt-reaper-bio",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Reaper at the main while Marines and a Cyclone attack the natural with one marauder defending.",
+      "source": "synthetic",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 1080,
+      "use_main_base": true,
+      "max_loops": 960,
+      "p1_units": [
+        [
+          "scv",
+          16,
+          -3,
+          0
+        ]
+      ],
+      "p2_units": [
+        [
+          "reaper",
+          1,
+          5,
+          1
+        ]
+      ],
+      "p1_natural_units": [
+        [
+          "scv",
+          16,
+          -3,
+          0
+        ],
+        [
+          "marauder",
+          1,
+          3,
+          2
+        ]
+      ],
+      "p2_natural_units": [
+        [
+          "marine",
+          6,
+          8,
+          -2
+        ],
+        [
+          "cyclone",
+          1,
+          10,
+          0
+        ]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-zvt-reaper-bio",
+      "our_race": "Zerg",
+      "enemy_race": "Terran",
+      "description": "Reaper at the main while Marines and a Cyclone attack the natural with one roach defending.",
+      "source": "synthetic",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 1080,
+      "use_main_base": true,
+      "max_loops": 960,
+      "p1_units": [
+        [
+          "drone",
+          16,
+          -3,
+          0
+        ]
+      ],
+      "p2_units": [
+        [
+          "reaper",
+          1,
+          5,
+          1
+        ]
+      ],
+      "p1_natural_units": [
+        [
+          "drone",
+          16,
+          -3,
+          0
+        ],
+        [
+          "roach",
+          1,
+          3,
+          2
+        ]
+      ],
+      "p2_natural_units": [
+        [
+          "marine",
+          6,
+          8,
+          -2
+        ],
+        [
+          "cyclone",
+          1,
+          10,
+          0
+        ]
+      ]
+    }
+  ]
+}

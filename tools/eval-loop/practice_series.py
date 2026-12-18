@@ -20,7 +20,9 @@ def execute(folder, commands):
             raise
 
 
-def series(arena, seeds, starts, baseline, candidate, harness, run=False):
+def series(
+    arena, seeds, starts, baseline, candidate, harness, run=False, transfer=None
+):
     checks = arena / "eval-loop/runtime/checks"
     checks.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="practice-series-", dir=checks))
@@ -30,7 +32,7 @@ def series(arena, seeds, starts, baseline, candidate, harness, run=False):
     for seed in seeds:
         for start in starts:
             folder, commands = practice.plan(
-                arena, seed, baseline, candidate, harness, start
+                arena, seed, baseline, candidate, harness, start, transfer
             )
             pairs.append({"seed": seed, "spawn": start, "folder": str(folder)})
             planned.append((folder, commands))
@@ -50,6 +52,11 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--start", type=float, nargs=2, action="append", required=True)
     parser.add_argument("--run", action="store_true")
+    parser.add_argument(
+        "--transfer",
+        choices=("Terran", "Zerg"),
+        help="run a synthetic defense for this race",
+    )
     args = parser.parse_args()
     series(
         args.arena.resolve(),
@@ -59,6 +66,7 @@ def main():
         args.candidate,
         args.harness,
         args.run,
+        args.transfer,
     )
 
 
