@@ -11,6 +11,7 @@ from pathlib import Path
 
 from clips import WORKERS, _streams
 from decision_risk import ARENA_BUILD
+from larva_capacity import measure
 from play_review import clean
 from production_commands import COMMAND, larva_starts, read_tracker
 from replay_archive import digest
@@ -74,6 +75,9 @@ def trace(path, zerg):
             "deaths": sorted(t for t, _ in facts.deaths),
         }
         if zerg:
+            # Reuse the decoded tracker for the main interval and each contact.
+            data["tracker"] = [e for e in events if "m_unitTagIndex" in e]
+            data["unit_tag"] = protocol.unit_tag
             raw = archive.read_file("replay.game.events")
             if not raw:
                 raise ValueError(f"missing command stream in {path}")
@@ -106,6 +110,10 @@ def window(data, start, end):
         eggs = {t: n for t, n in data["eggs"] if start < t <= end}
         orders = [(t, i) for t, i in data["orders"] if start < t <= end]
         result.update(
+            # Convert (start, end] to the stock counter's [first, stop).
+            larva_capacity=measure(
+                data["tracker"], data["unit_tag"], 1, start + 1, end + 1
+            ),
             eggs_started=sum(eggs.values()),
             larva_commands=Counter(str(i) for _, i in orders),
             drone_command_loops=[t for t, i in orders if i == 0],

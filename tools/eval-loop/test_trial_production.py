@@ -31,6 +31,22 @@ def trial():
 def events():
     return {
         "end": 2000,
+        "unit_tag": lambda i, r: i,
+        "tracker": [
+            {
+                "_event": "SUnitBornEvent",
+                "_gameloop": t,
+                "m_unitTagIndex": tag,
+                "m_unitTagRecycle": 1,
+                "m_controlPlayerId": 1,
+                "m_unitTypeName": unit,
+                "m_x": 1,
+                "m_y": 1,
+            }
+            for tag, (t, unit) in enumerate(
+                [(0, b"Hatchery"), (0, b"Larva"), (799, b"Larva"), (800, b"Larva")]
+            )
+        ],
         "births": [(0, "Drone"), (799, "Drone"), (800, "Drone"), (801, "Zergling")],
         "deaths": [800, 1600],
         "eggs": [(799, 2), (800, 1), (801, 1)],
@@ -44,6 +60,10 @@ class TrialProductionTests(unittest.TestCase):
         data = audit.review(events(), defenses, 0, 800)
         self.assertEqual(data["first_worker_killed_by_enemy"], 800)
         (d,) = data["defenses"]
+        (before,) = d["before"]["larva_capacity"]["halls"]
+        (after,) = d["after"]["larva_capacity"]["halls"]
+        self.assertEqual((before["capped_loops"], before["born"]), (1, 2))
+        self.assertEqual((after["capped_loops"], after["born"]), (audit.WINDOW, 0))
         self.assertEqual(d["before"]["workers_born"], 2)
         self.assertEqual(d["before"]["workers_killed_by_enemy"], 1)
         self.assertEqual(d["before"]["drone_command_loops"], [799])

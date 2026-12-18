@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-To pick up the current experiment, read [From exposure to a production decision](#from-exposure-to-a-production-decision). For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+Start with [Check production at each Hatchery](#check-production-at-each-hatchery) for the latest experiment. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
@@ -101,9 +101,86 @@ snapshot="$arena/snapshots/eval-loop/candidate-6897270041d527a7ab0d"
 
 Each of 16 rows starts a fresh Layer 2 engine with a synthetic guarded Warren position. The fixture has 19 Drones, three Queens, a Spine, two busy Hatcheries, five visible Reapers and eight in the estimate. At 20 Zerglings the target was 30 workers. With 50 minerals, one Larva produced a Zergling order and three available larvae produced a Drone order. With 150 minerals and three larvae it requested three Zergling eggs. The sampled checkout and frozen challenger agreed on every row. These are proposed orders from independent frames. The replay cannot tell us the exact internal state.
 
-**Next experiment.** Trace the planned worker share, affordable larvae, emergency reservations, submitted orders and confirmed eggs across consecutive frames. Check whether rounding repeatedly eliminates a positive worker share under adequate cover. Test the same bank with a breach, no cover, an imminent supply block and pressure that clears. Count each confirmed spend once even if several frames requested it. Keep the decision in the Layer 2 governor and resource ledger. A missing command after funding warrants a wire trace first.
+**Allocation hypothesis.** Trace the planned worker share, affordable larvae, emergency reservations, submitted orders and confirmed eggs across consecutive frames. Check whether rounding repeatedly eliminates a positive worker share under adequate cover. Test the same bank with a breach, no cover, an imminent supply block and pressure that clears. Count each confirmed spend once even if several frames requested it. Keep the decision in the Layer 2 governor and resource ledger. A missing command after funding warrants a wire trace first.
 
 Only consider retraining when legal choices reach the game and the prediction or ranking remains wrong on unseen starts. Compare against the frozen policy on fresh opponents, maps and openings. Record workers produced, mining, base survival, defensive trades and outcomes on every front. A worker gain that costs the base fails. Keep the replay used to choose the problem out of promotion evidence.
+
+## Check production at each Hatchery
+
+The worker budget tells us what the bot wanted to buy. It misses a second decision. Which Hatchery should supply the Larva? With three or more Larvae, passive spawning pauses. An injection can still add Larvae. Spending at the main while the expansion stays capped can therefore reduce future options on both fronts.
+
+**How we found it.** Six Z2 Reaper defenses had only one close pro match after checking the local forces, site, damage, static cover and parallel activity. At loop 4560 on Persephone the control had four sampled Reapers at home. A 2024 Reynor game on build 92440 had three at loop 4080. Both had two completed Hatcheries and lost no workers in the next minute. Our expansion spent all 1,344 loops capped and his spent 145. Across both bases we saw 11 new Larvae and zero new Drones versus 20 and eight. The armies, injections and patches differ. Use that example to choose a measurement. It cannot set a target Drone count or a build timing.
+
+**Repeat on a reviewed trial.** Run from the repository root. This uses the same frozen study as the worker analysis above. Substitute the next study directory to check later releases.
+
+```bash
+arena="$HOME/sc2-local-arena"
+study="$arena/eval-loop/runtime/checks/situation-study-k_mtcd0b"
+work=$(mktemp -d "$arena/eval-loop/runtime/checks/capacity-XXXXXX")
+echo "$work"
+python3 -B tools/eval-loop/trial_production.py "$arena" "$study" \
+  --start 4559 --end 5903 --out "$work/trial.json"
+python3 - "$work/trial.json" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as source:
+    trial = json.load(source)
+length = trial["end_inclusive"] - trial["start_exclusive"]
+for pair in trial["pairs"]:
+    for arm in ("baseline", "candidate"):
+        game = pair[arm]
+        capacity = (game["interval"] or {}).get("larva_capacity")
+        if not capacity or capacity["unassigned_larvae"]:
+            continue
+        bases = sorted(capacity["halls"], key=lambda h: h["ready"])[:2]
+        if len(bases) == 2 and all(h["observed_loops"] == length for h in bases):
+            print(pair["mid"], arm, game["outcome"], *(h["capped_loops"] for h in bases))
+PY
+```
+
+For every Zerg perspective, including Random, inspect `interval.larva_capacity` and the same field in each defense's `before` and `after`. A short interval stays null. Compare only games with the necessary bases alive for the whole window. Use coordinates and completion times to identify expansions. Include the games where defense succeeded. Overlapping contacts share production.
+
+**Repeat on isolated replays.** The standalone tool includes the first loop and excludes the last. The command below measures exactly the same 1,344 loops as the trial command. It needs Bash and the stored diagnostic replays. Use `--side 2` for the second player. Keep different game builds and opponents separate.
+
+```bash
+run="$arena/eval-loop/runtime/checks/larva-0144"
+for arm in baseline candidate
+do
+  python3 -B tools/eval-loop/larva_capacity.py --totals --start 4560 --end 5904 \
+    "$run"/picker/paired/"$arm"/{1,2,3}/workdirs/*/replays/*.SC2Replay \
+    "$run"/fresh/paired/"$arm"/{1,2}/workdirs/*/replays/*.SC2Replay \
+    > "$work/$arm.json" || break
+done
+```
+
+Read `capped_loops` against `observed_loops`. Two live bases contribute two loops of observation per game loop. Starting stock counts toward the cap. New births exclude starting Larvae and include injections. An Egg is a tracked Larva changing type. Count each tag once, including its recycle index. Birth location is a proxy for origin. The tool uses the nearest completed friendly base within 7.5 tiles and reports ties and distant Larvae as unassigned. Check that count before interpreting any difference. Time capped alone cannot tell us how many additional Larvae the bot could have produced.
+
+The Dec 18 study contained 29 reviewed pairs. Its 18 Zerg games yielded 187 defense visits with 374 complete before and after windows. Fifteen games had both opening bases alive throughout the separate minute above. The expansion spent longer capped in 13, including all four wins. The totals for each of those 15 games matched a direct replay scan. These are descriptive counts. Requiring two surviving bases excludes early failures.
+
+### Test one decision at a time
+
+The diagnostics used Z2 on build 75689, frozen control `candidate-f00447ad0ac29c1334a3` with the same library as `9b71848b`, and fresh seeds outside release qualification. Match both spawns, map, seed, opponent assets and actual races. Check for commands from both players and for the intended threat. A lobby rejected before play has no result.
+
+1. We tried carrying unused fractions of the worker budget between confirmed purchases. Restricting it to rush defense barely gave it a chance to act. Extending it to expansion play also failed to give a clear signal. Both variants lost the same three Reaper starts as the control. We dropped both.
+2. We tested changing only the origin of funded Larva orders in Layer 2. Keep command access first, then safe vacancies for Drones. Among otherwise equal options, prefer the Hatchery that needs the fewest purchases to get below three Larvae. Count only the purchases needed to cross that boundary. Leave unit choice, the budget and the neural policy unchanged. This tests whether production was being stranded at an expansion.
+
+We held back the second change. The four completed pairs cut the share of time capped from 53.3% to 43.2% across two bases. Births rose from 50 to 53, yet Eggs started fell from 47 to 43. The candidate won once and the control lost all four. The split below shows why we need more than a game score. The first three metrics cover the sampled minute across both bases. Workers are the last active count through loop 8000. Each cell shows control then candidate.
+
+| Reaper start | Capped loops | Larvae born | Eggs started | Workers | Result |
+| --- | --- | --- | --- | --- | --- |
+| Ultralove | 1898 / 995 | 13 / 14 | 6 / 12 | 29 / 17 | Both lost |
+| Pylon | 1232 / 1586 | 14 / 13 | 16 / 7 | 21 / 17 | Both lost |
+| Persephone | 1496 / 585 | 11 / 12 | 12 / 11 | 13 / 24 | Candidate won |
+| Incorporeal | 1105 / 1475 | 12 / 14 | 13 / 13 | 19 / 20 | Both lost |
+| LeyLines | 1358 / 589 | 15 / 12 | 15 / 16 | 24 / 25 | Candidate timed out at the game limit |
+
+The standalone command includes LeyLines for its complete early window. Across those five windows capped loops fell from 7,089 to 5,230 out of 13,440. Both arms produced 65 Larvae and started 62 versus 59 Eggs. Replace `{1,2}` with `1` in the fresh replay path to reproduce the four completed pairs. The five starts use the same clock interval to inspect spending. Reapers arrived at different times. For a defense comparison, align on local contact and verify each side's actual threat first.
+
+In a separate 12-pool check on Ultralove, both lost despite the candidate having 15 active workers against seven through loop 4344. Exclude Magannatha because the opponent produced no Zerglings. Also exclude the AxeFighter comparison because the control hit a wall timeout. These exploratory games cannot establish an Elo gain.
+
+**Next experiment.** Start with Ultralove and Persephone. Trace one funded purchase at a time from intended product through selected tag, actual Egg, unit birth and first contact. Check where reinforcements emerged and whether changing origin delayed defense. Compare injections, mining, casualties and simultaneous demands. Test a revised rule on unseen maps and opponents before promotion. A lower cap fraction earns no reward on its own.
+
+On the arena host, `$run/HOST.md` describes the isolated harness. Keep snapshot `candidate-0fb1ee20d1531fbd5b7e` for comparison. The experimental source and tests are in `$run/picker/saved` with SHA256SUMS. The review files are `picker/stats`, `fresh/stats` and `fresh/rush` under the run. The pro search in `compared.json` includes the Reynor replay starting with `e2d151c820`. The lookup and replay files stay on the host. The analysis tools can take new games without the old snapshots.
 
 ## Choose a problem
 
