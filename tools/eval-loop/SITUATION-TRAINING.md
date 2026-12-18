@@ -91,6 +91,21 @@ On the verified local build, the reader checks Move orders anywhere from 10 seco
 
 The two rows overlap. Repeated orders extend the observed time at risk. Report both follow-ups and the number of games. In this sample all 34 redirect deaths came from just three games. Only count complete windows. Check `excluded` and `incomplete_moves` before comparing studies. Replay hashes, player side, command availability and build matter. These records are useful for finding cases. They do not establish that changing destination is harmful.
 
+### Check the opponent opening before tracing a score change
+
+Run this on the arena host from the repository root. The terminal prints the counts and the pairs whose scores changed. The JSON retains every selected pair, including unchanged wins, errors and replay paths.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+work=$(mktemp -d "$arena/eval-loop/runtime/checks/openings.XXXXXX")
+python3 -B tools/eval-loop/trial_openings.py "$arena" --jobs 6 --out "$work/pairs.json"
+```
+
+To reproduce the first 42 pairs on Dec 18, append `--first 42 --baseline candidate-ce6f5fc7cc586d1bff84 --candidate candidate-8073f0381107b9521923`. Both score changes involved different openings. Against Chance, only the challenger faced a Command Center started on its natural at loop 890. Against Mulebot, only the baseline faced forward Barracks. Inspect both games before crediting a fix or diagnosing a regression.
+
+The comparison uses the promotion sample unchanged. It checks production, early defenses and town hall starts in the first two minutes. A forward structure lies at least one third of the way toward our start along the line between spawns. Similar openings can still differ in timing, scouting, army orders and local threats. Missing evidence stays unknown. Our extra town hall starts use the shorter game’s end in each pair. A start can be canceled, built at home or never mine. Tracker coordinates include information the bot might not have seen. Check player vision before changing a policy.
+
 ### Check a worker route under player vision
 
 Use the same follow-up time for both arms. In the first 38 eligible pairs of the Dec 18 trial, the baseline lost 138 of 664 redirected workers within 30 seconds of their first redirect. The challenger lost 88 of 502. Restricting each pair to follow-ups ending by the shorter game changed that comparison to 96 of 544 and 86 of 496. Nine pairs lost fewer workers, ten lost more and 19 tied. These games give little evidence of a consistent survival improvement.

@@ -162,15 +162,16 @@ def common_horizon(rows):
     return {"redirects": summary, "candidate_vs_baseline_pairs": changes}
 
 
-def report(arena, candidate=None, baseline=None, jobs=1, first=None):
+def sample(arena, candidate=None, baseline=None, first=None):
+    """Select the same pinned pairs before any diagnostic decoding."""
     root = arena.resolve() / "eval-loop/runtime/release"
     if (candidate is None) != (baseline is None):
         raise ValueError("supply both snapshot names or neither")
     if candidate is None:
         trial = read(root / "trial.json")
         candidate, baseline = trial["candidate"], trial["baseline"]
-    if not candidate or not baseline or candidate == baseline or jobs < 1:
-        raise ValueError("need distinct snapshots and at least one worker")
+    if not candidate or not baseline or candidate == baseline:
+        raise ValueError("need distinct snapshots")
     if first is not None and not 1 <= first <= SAMPLE:
         raise ValueError(f"expected 1 to {SAMPLE} pairs")
     pins = {"candidate": candidate, "baseline": baseline}
@@ -188,6 +189,13 @@ def report(arena, candidate=None, baseline=None, jobs=1, first=None):
     pairs = list(selected(runtime, pins, release["fixtures"]))
     if [[r["fixture"][0], r["race"], r["delta"]] for r in pairs] != release["sample"]:
         raise ValueError("release scores changed during selection")
+    return pins, release["excluded"], pairs
+
+
+def report(arena, candidate=None, baseline=None, jobs=1, first=None):
+    if jobs < 1:
+        raise ValueError("need at least one worker")
+    pins, excluded, pairs = sample(arena, candidate, baseline, first)
     if jobs == 1 or not pairs:
         results = list(map(analyze, pairs))
     else:
@@ -198,7 +206,7 @@ def report(arena, candidate=None, baseline=None, jobs=1, first=None):
         **pins,
         "scope": "local release trial, whole games",
         "release_pairs": len(pairs),
-        "release_excluded": release["excluded"],
+        "release_excluded": excluded,
         "decode_excluded": [error for _, error in results if error],
         "min_workers": workers.WORKER_GROUP_SIZE,
         "max_redirect_loops": workers.LOOKBACK,

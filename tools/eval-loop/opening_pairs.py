@@ -26,7 +26,8 @@ def opening(game):
     expansion = {"P": "Nexus", "T": "CommandCenter", "Z": "Hatchery"}[race]
     structures = [r for r in game["buildings"] if r[1] == 2 and 0 < r[0] <= 120 * FPS]
     production = [r for r in structures if r[2] in PRODUCTION]
-    if not production:
+    sites = [r for r in structures if r[2] in PRODUCTION or r[2] == expansion]
+    if not sites:
         return None
     name = profile(dict(game, buildings=structures), 1)["opening"]
     if name == "Unknown":
@@ -37,8 +38,11 @@ def opening(game):
     def depth(r):
         return ((r[3] - x) * dx + (r[4] - y) * dy) / norm
 
-    front = max(production, key=depth)
-    forward = [r[2] for r in production if depth(r) >= 1 / 3]
+    front = max(sites, key=depth)
+    forward = [r[2] for r in sites if depth(r) >= 1 / 3]
+    if expansion in forward:
+        # Keep build order distinctions when both opponents proxy a hall.
+        name = "Forward " + expansion + (" (" + name + ")" if production else "")
     return {
         "opening": name,
         "production": dict(Counter(r[2] for r in production)),
@@ -118,10 +122,10 @@ def arm_cell(item):
         return ", ".join(f"{v} × {escape(k)}" for k, v in sorted(group.items()))
 
     location = counts(item["forward"]) + " forward" if item["forward"] else "Home side"
-    expand = "Expansion started" if item["expanded"] else "One base"
+    expand = "Additional town hall started" if item["expanded"] else "One base"
     return (
         f'<a href="{link}">{escape(item["opening"])} ↗</a><br>'
-        f"{counts(item['production'])}<br>{location} · {item['distance']} tiles from start<br>{expand}"
+        f"{counts(item['production']) or 'No other tracked buildings'}<br>{location} · {item['distance']} tiles from start<br>{expand}"
     )
 
 
@@ -143,7 +147,7 @@ table{{border-collapse:collapse;text-align:left;width:100%}}td,th{{padding:12px 
 A better or worse result still counts in local testing. Replay both sides before attributing the difference to the bot.</p>
 <p>{len(rows)} scored pairs across local practice builds · {len(changed)} with differences ·
 {len(rows) - len(changed) - unknown} with similar openings · {unknown} without enough evidence.</p>
-<p>Compare the opponent’s opening label and the production buildings, early defenses and expansions started by 2:00.
+<p>Compare the opponent’s opening label and the production buildings, early defenses and additional town halls started by 2:00. A forward town hall can block our expansion.
 Forward in the placement count means at least a third of the way from their starting base toward ours along the line between bases.
 Distances refer to the building furthest along that line. These checks can miss differences in unit orders, scouting or timing.</p>
 <p><small>Includes repeat fixtures. Confirmation games stay separate. Links open each replay near the building placement.</small></p>
