@@ -369,8 +369,7 @@
 (define (current-air-range p)
   (if (eq? (sim-unit-profile-sym p) 'widow-mine) 0.0 (sim-unit-profile-air-range p)))
 
-(define (unit-max-range u)
-  (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+(define (unit-max-range u [p (lookup-sim-unit-profile (uh-mode-sym u))])
   (flmax (sim-unit-profile-gnd-range p) (sim-unit-profile-air-range p)))
 
 (define (unit-can-hit-air? u)
@@ -8079,7 +8078,9 @@
        (for ([u (in-list pool)])
          (define sym (uh-sym u))
          (define u-fly? (uh-flying? u))
-         (define rng (unit-max-range u))
+         (define mode (uh-mode-sym u))
+         (define profile (lookup-sim-unit-profile mode))
+         (define rng (unit-max-range u profile))
          (define cd (uh-weapon-cooldown-frames u))
          (define-values (ux uy) (uh-xy u scx scy))
          (cond
@@ -8307,12 +8308,15 @@
                                          (sim-unit-profile-air-range ep)
                                          (sim-unit-profile-gnd-range ep)))
                        (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                       ;; A Queen cannot use her longer air weapon against a ground
+                       ;; pursuer. Preserve the escape distance for unanswered fire.
+                       (define reach (or (attack-range-vs-visible mode profile ee ux uy) rng))
                        (define outrange-margin (if u-stim-bio? 1.25 0.25)) ; physics: Stimmed Bio (4.725 tps) stutters vs 6t Stalkers/Marauders/Hydras, only holds vs >=7t artillery
                        (and (fl> e-rng 0.0) ; physics: only kite enemies that can actually attack this unit's domain
                             (not (and covered-raiders (hash-ref covered-raiders ee #f)))
-                            (if (fl> e-rng (fl+ rng outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
-                                (fl<= d (flmax 2.2 (fl- rng 1.2)))
-                                (fl<= d (fl+ rng 1.2))))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
+                            (if (fl> e-rng (fl+ reach outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= reach - 1.2t
+                                (fl<= d (flmax 2.2 (fl- reach 1.2)))
+                                (fl<= d (fl+ reach 1.2))))))) ; physics: equal/shorter-range threat -> kite inside reach + 1.2t
                ;; W56-P0-2A: Scale mid-cooldown kite/hold thresholds proportionally to actual weapon cooldown
                ;; (Stimmed Marine full cd = 9.1f -> kites for cd >= 3.2f, never moves in last <=2.5f fire windup!)
                (define eff-weapon-cd-f (unit-eff-weapon-cooldown-frames u ability-st frame))

@@ -370,6 +370,19 @@
          (define focus (select-squad-focus-enemy shooters targets 50.0 50.0))
          (check-equal? (fp-entry-tag focus) 201 (format "~a using ~a" sym (object-name convert))))))
 
+   (test-case "Cooling defenders use the weapon that can hit the raider"
+     (define (orders distance #:air? [air? #f] #:cd [cd 12.0])
+       (define raider (if air? 'banshee 'stalker))
+       (map tactical-command-batch-kind
+            (bio-orders '((queen 75.5 49.0) (queen 76.5 49.0))
+                        (list (list raider 76.0 (- 49.0 distance))) cd
+                        #:enemy (lambda (u) (hash-set* u 'flying? air? 'is-flying air?))
+                        #:sid 'home-defense #:race 'Zerg)))
+     (check-not-false (memq 'batch-attack-unit (orders 5.5)))
+     (check-equal? (orders 2.0) '(batch-move))
+     (check-equal? (orders 5.5 #:air? #t) '(batch-move))
+     (check-not-false (memq 'batch-attack-unit (orders 5.5 #:cd 0.0))))
+
    (test-case "Cooling defenders sidestep toward a charged battery and fire when ready"
      (define defenders '((stalker 75.5 49.0) (stalker 76.5 49.0)))
      (define pursuers
