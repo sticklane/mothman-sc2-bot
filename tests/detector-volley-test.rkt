@@ -1,6 +1,7 @@
 #lang racket/base
 (require rackunit racket/list
          "../lib/perception/frame-perception.rkt"
+         (only-in "../lib/tactics/squad-registry.rkt" squad-registry-owner-of)
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/tactics-engine.rkt")
 
@@ -81,3 +82,19 @@
   (check-true (for/or ([b (in-list bs)])
                 (and (memv 20 (tactical-command-batch-unit-tags b))
                      (eq? 'batch-attack-unit (tactical-command-batch-kind b))))))
+
+(test-case "Only local fighters cover exposed defenders and leave when detection ends"
+  (define engine (make-tactics-engine-state))
+  (define (owner tag) (squad-registry-owner-of (tactics-engine-state-registry engine) tag))
+  (define wing
+    (list (unit 1 'viking-fighter 80.0 90.0)
+          (unit 2 'viking-fighter 77.0 90.0)
+          (unit 3 'viking-fighter 115.0 90.0)))
+  (fight #:engine engine #:wing wing #:home #t)
+  (check-eq? (owner 1) 'home-defense)
+  (check-eq? (owner 2) 'home-defense)
+  (check-not-eq? (owner 3) 'home-defense)
+  (fight #:engine engine #:frame 248 #:wing wing #:home #t
+         #:stealth (group 10 4 'ghost 80.0 88.0 #:cloak 3))
+  (check-not-eq? (owner 1) 'home-defense)
+  (check-not-eq? (owner 2) 'home-defense))

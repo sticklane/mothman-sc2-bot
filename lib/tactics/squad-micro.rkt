@@ -23,6 +23,7 @@
          "tactics-types.rkt"
          "reaper-height.rkt"
          "combat-sim.rkt"
+         "detector-cover.rkt"
          "obstacle-clearing.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
@@ -150,8 +151,6 @@
 (define MICRO-WEAPONLESS-DETECTOR-SYMS
   (hasheq 'overlord #t 'observer #t 'observer-siege-mode #t
           'overseer #t 'overseer-siege-mode #t))
-(define MOBILE-DETECTOR-COVER-SYMS
-  '(observer observer-siege-mode overseer overseer-siege-mode raven))
 (define OBSERVER-MICRO-REAR-TILES 4.0)     ; physics: 4.0t rear escort standoff (3.0..5.0t band, 11.0t detector covers front)
 (define OBSERVER-REAR-AA-POCKET-TILES 3.5) ; pro-data: 3.5t (3.0..4.0t band) Observer rear pocket behind frontline when enemy AA <=13t
 (define OBSERVER-STEALTH-REVEAL-FWD-TILES 2.0) ; physics: +2.0t Observer forward shift when unrevealed stealth <=13t needs reveal
@@ -2534,27 +2533,6 @@
                                    [else
                                     (capital-air-retreat tx0 ty0 ux0 uy0 tempests near-cannons)]))))))))))))
 
-(define (live-weapon-contact? e)
-  (define u (fp-entry-unit e))
-  (and (not (fp-entry-hallucination? e))
-       (eqv? (hash-ref u 'display-type 1) 1)
-       (not (hash-ref u 'snapshot? #f))))
-
-;; The general engagement filter ignores unarmed scouts. A detector can
-;; still expose a local fighter even when that fighter is busy channeling.
-(define (exposes-fighter? fp detector)
-  (fp-grid-ormap-within
-   (frame-perception-ally-all-grid fp)
-   (fp-entry-x detector) (fp-entry-y detector) SIM-DETECTOR-RADIUS
-   (lambda (ally _d2)
-     (define u (fp-entry-unit ally))
-     (and (not (fp-entry-hallucination? ally))
-          (or (memv (hash-ref u 'cloak 0) '(1 2 4))
-              (hash-ref u 'cloaked #f)
-              (hash-ref u 'burrowed #f))
-          (or (unit-can-hit-air? u) (unit-can-hit-ground? u))))
-   #:include-bldgs? #f))
-
 ;; Use spare air-only weapons. Keep the ordinary combat plan when other
 ;; air targets or anti-air fire compete for the wing.
 (define (detector-volley fp budget units contacts threats)
@@ -2572,12 +2550,8 @@
          (for/fold ([best #f] [count 0] #:result best)
                    ([e (in-list contacts)]
                     #:break (zero? (hash-count ready))
-                    #:when (and (memq (fp-entry-sym e) MOBILE-DETECTOR-COVER-SYMS)
-                                (positive? (fp-entry-tag e)) (fp-entry-air? e)
-                                (live-weapon-contact? e)
-                                (not (eqv? (hash-ref (fp-entry-unit e) 'cloak 0) 1))
-                                (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
-                                (exposes-fighter? fp e)))
+                    #:when (and (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                                (exposing-detector? fp e)))
            (define tags '())
            ;; Viking range bounds the air-only weapons, plus both hulls.
            (define pad (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym e))))

@@ -31,6 +31,7 @@
          "../plan/opening-muster.rkt"
          (only-in "retreat-route.rkt" withdrawal-step)
          "combat-sim.rkt"
+         (only-in "detector-cover.rkt" exposing-detector?)
          (only-in "transport-drop-micro.rkt"
                   COUNTER-DROP-DEFENSE-POWER-MULT
                   COUNTER-DROP-MAX-ARMY-PULL-FRACTION)
@@ -6096,8 +6097,29 @@
           0.0))
     (define air-only-room
       (fl* COUNTER-DROP-DEFENSE-POWER-MULT (fl+ dual-val combined-breach-fly-val)))
+    (define hd-enemy-x
+      (if primary-breach-cluster
+          (home-breach-cluster-cx primary-breach-cluster)
+          (if (pair? home-enemies) (rec-x (car home-enemies) SC2-DEFAULT-HOME-BASE-X) SC2-DEFAULT-HOME-BASE-X)))
+    (define hd-enemy-y
+      (if primary-breach-cluster
+          (home-breach-cluster-cy primary-breach-cluster)
+          (if (pair? home-enemies) (rec-y (car home-enemies) SC2-DEFAULT-HOME-BASE-Y) SC2-DEFAULT-HOME-BASE-Y)))
+    ;; Keep a local wing together while a detector exposes defenders.
+    ;; Micro picks ready shooters. These escorts cannot cover ground damage.
+    (define exposed-defense?
+      (and (pair? (frame-perception-enemy-detectors fp))
+           (fp-grid-ormap-within
+            (frame-perception-enemy-all-grid fp) hd-enemy-x hd-enemy-y SIM-DETECTOR-RADIUS
+            (lambda (e _d2) (exposing-detector? fp e)) #:include-bldgs? #f)))
+    (define (covers-defenders? ee)
+      (and exposed-defense? (ally-entry-has-aa-dps? ee)
+           (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) hd-enemy-x hd-enemy-y)
+                 SIM-DETECTOR-RADIUS)))
     (define (defense-credit! ee value)
       (cond
+        [(and (fl<= dual-val 0.0) (fl<= combined-breach-fly-val 0.0)
+              (not (ally-entry-has-gnd-dps? ee)) (covers-defenders? ee)) 0.0]
         [(or (fl<= dual-val 0.0) (ally-entry-has-gnd-dps? ee)) value]
         [(ally-entry-has-aa-dps? ee)
          (define used (flmin air-only-room value))
@@ -6112,7 +6134,8 @@
              (and (fl> air-only-room 0.0) (ally-entry-has-aa-dps? ee)))]
         [else (or (fl<= combined-breach-val 0.0)
                   (fl> combined-breach-fly-val 0.0)
-                  (ally-entry-has-gnd-dps? ee))]))
+                  (ally-entry-has-gnd-dps? ee)
+                  (covers-defenders? ee))]))
     ;; Return fighters whose last legal target left the breach before
     ;; measuring the defenders already present. Keep support assignments.
     (define-values (released hd-pre0)
@@ -6145,14 +6168,6 @@
       (for/fold ([mv 0.0]) ([ee (in-list main-pre0)]) (fl+ mv (entry-def-val ee))))
     (define tot-mobile-val-pre0 (fl+ cur-hd-val-pre0 (fl+ reinf-val-pre0 main-val-pre0)))
     (define eff-main-val-pre0 (fl+ main-val-pre0 already-peeled-mval-pre0))
-    (define hd-enemy-x
-      (if primary-breach-cluster
-          (home-breach-cluster-cx primary-breach-cluster)
-          (if (pair? home-enemies) (rec-x (car home-enemies) SC2-DEFAULT-HOME-BASE-X) SC2-DEFAULT-HOME-BASE-X)))
-    (define hd-enemy-y
-      (if primary-breach-cluster
-          (home-breach-cluster-cy primary-breach-cluster)
-          (if (pair? home-enemies) (rec-y (car home-enemies) SC2-DEFAULT-HOME-BASE-Y) SC2-DEFAULT-HOME-BASE-Y)))
     (define primary-base-xy
       (or (and primary-breach-cluster (home-breach-cluster-base-xy primary-breach-cluster))
           (and (pair? breach-base-anchors)
