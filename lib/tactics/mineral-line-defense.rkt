@@ -1975,6 +1975,19 @@
                             (append synthetic-quarantine-raiders raiders-13.0)
                             local-loss near-mps))
 
+         ;; A lost sighting is not a kill. Remember every unresolved attacker
+         ;; for this raid, including units on the outer edge of the line.
+         ;; Unknown tags and mine warnings keep the ordinary clear interval.
+         (define (pending-raiders)
+           (define prior (and prev-st (> (vector-length prev-st) 4) (vector-ref prev-st 4)))
+           (and (not base-mine-quarantined?)
+                (or (not prev-st) prior)
+                (for/fold ([pending (if prior (set-subtract prior dead-tags-top) (seteqv))])
+                          ([e (in-list (append raiders-13.0 hostile-raiders-16))]
+                           #:break (not pending))
+                  (define tag (hash-ref e 'id #f))
+                  (and (exact-positive-integer? tag) (set-add pending tag)))))
+
          (cond
            [nuke-near-th?
             (when prev-st (release-raid-base-workers! tid))]
@@ -1993,19 +2006,19 @@
             (when prev-st (release-raid-base-workers! tid))
             (set-add! rotate-only tid)]
            [prev-st
-            (cond
-              [(or base-mine-quarantined? (pair? raiders-13.0))
-               (hash-set! raid-evac-state-ht tid
-                          (vector (vector-ref prev-st 0) #f (vector-ref prev-st 2) (vector-ref prev-st 3)))]
-              [else
-               (define prev-clr (vector-ref prev-st 1))
-               (define clr-since (if (and (integer? prev-clr) (<= prev-clr frame)) prev-clr frame))
-               (if (>= (- frame clr-since) (SC2-SECONDS->FRAMES 2.14)) ; governor-param: 48f (~2.14s) clear hysteresis
-                   (begin
-                     (set! cleared-raid-halls (set-add cleared-raid-halls tid))
-                     (release-raid-base-workers! tid))
-                   (hash-set! raid-evac-state-ht tid
-                              (vector (vector-ref prev-st 0) clr-since (vector-ref prev-st 2) (vector-ref prev-st 3))))])]
+            (define pending (pending-raiders))
+            (define prev-clr (vector-ref prev-st 1))
+            (define clr-since
+              (and (not base-mine-quarantined?) (null? raiders-13.0)
+                   (if (and (integer? prev-clr) (<= prev-clr frame)) prev-clr frame)))
+            (if (and clr-since
+                     (or (and pending (set-empty? pending))
+                         (>= (- frame clr-since) (SC2-SECONDS->FRAMES 2.14)))) ; governor-param: wait after losing vision
+                (begin
+                  (set! cleared-raid-halls (set-add cleared-raid-halls tid))
+                  (release-raid-base-workers! tid))
+                (hash-set! raid-evac-state-ht tid
+                           (vector (vector-ref prev-st 0) clr-since thx thy pending)))]
            [(and (or base-mine-quarantined?
                      (pair? raiders-9.5)
                      (pair? univ-raiders-10)
@@ -2252,7 +2265,7 @@
                      (> wb-val (* 1.05 local-any-def-val-14t))))) ; pro-data: >1.05x busting army collapsing <45% wall triggers pre-breach evac (#5197582)
             (when (and (not single-line?)
                        (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
-              (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])
+              (hash-set! raid-evac-state-ht tid (vector frame #f thx thy (pending-raiders))))])
          (when (and (pair? arrivals) (not nuke-near-th?)
                     (not (hash-has-key? raid-evac-state-ht tid))
                     (not base-mine-quarantined?) (null? raiders-13.0)

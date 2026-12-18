@@ -259,3 +259,61 @@
       (check-true (<= 8000 target 8007))
       (when (>= (length leases) 6) (hash-set! gathers tag target))))
   (check-true (positive? (hash-count gathers))))
+
+;; The first line is temporarily unsafe. An unseen raider could return,
+;; but once all deaths are observed the other line can escape to it.
+(test-case "Two simultaneous raids reopen a crossing only after confirmed kills"
+  (define (exercise mode)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define (u tag kind x y hp)
+      (hash 'id tag 'type kind 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
+    (define minerals
+      (for*/list ([x '(34.0 72.0)] [i (in-range 8)])
+        (hash-set* (u (+ (if (< x 40) 8000 9000) i) 'mineral-field x (+ 36.5 i) 1500)
+                   'minerals 1500 'mineral-contents 1500)))
+    (define workers
+      (for/list ([i (in-range 32)])
+        (hash-set* (u (+ 100 i) 'probe (if (< i 16) 36.0 69.0) (+ 36.5 (* 0.45 (modulo i 16))) 40)
+                   'shield 20 'order-ability-id 3666
+                   'order-target-id (+ (if (< i 16) 8000 9000) (modulo i 8)))))
+    (define departures '())
+    (define cleared #f)
+    (for ([dt (in-range 0 236 4)])
+      (define attacks
+        (append (if (< dt 160) (list (u 400 'marine 34.0 40.0 45)) '())
+                (if (< dt 164) (list (u 401 'marine 34.0 41.0 45) (u 403 'marine 35.0 41.0 45)) '())
+                (if (and (eq? mode 'relief) (>= dt 164)) (list (u 402 'marine 34.0 40.0 45) (u 404 'marine 34.0 41.0 45)) '())
+                (for/list ([i (in-range 6)]) (u (+ 300 i) 'marine 74.0 (+ 37.0 i) 45))
+                (list (u 500 'cyclone 74.0 40.0 120))))
+      (define deaths
+        (cond [(and (= dt 160) (not (memq mode '(missing late)))) '(400)]
+              [(= dt 164) '(401 403)]
+              [(and (= dt 176) (eq? mode 'late)) '(400)]
+              [else '()]))
+      (define obs
+        (hash 'race 'Protoss 'enemy-race 'Terran 'frame (+ 9000 dt)
+              'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+              'natural-x 66.0 'natural-y 40.0 'dead-unit-tags deaths
+              'minerals 0 'gas 0 'supply-used 32 'supply-cap 40 'worker-supply 32
+              'expansion-pads '((40.0 . 40.0) (66.0 . 40.0))
+              'ally-buildings (list (u 200 'nexus 40.0 40.0 1000) (u 201 'nexus 66.0 40.0 1000))
+              'mineral-patches minerals 'ally-units workers 'enemy-units attacks))
+      (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+      (define active (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-state-ht))
+      (when (= dt 156)
+        (check-true (and (hash-has-key? active 200) (hash-has-key? active 201))))
+      (when (and (>= dt 160) (not cleared) (not (hash-has-key? active 200)))
+        (set! cleared dt))
+      (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))]
+             #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                         (< (abs (- (fairplay-unit-cmd-target-x cmd) 40.0)) 3.0))
+             [tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 116 tag 131))
+        (set! departures (cons dt departures))))
+    (list cleared (and (pair? departures) (apply min departures))))
+  (define confirmed (exercise 'killed))
+  (define missing (exercise 'missing))
+  (check-equal? (car confirmed) 164)
+  (check-equal? (car missing) 212)
+  (check-true (and (cadr confirmed) (< (cadr confirmed) (car missing))))
+  (check-equal? (exercise 'relief) '(#f #f))
+  (check-equal? (car (exercise 'late)) 176))

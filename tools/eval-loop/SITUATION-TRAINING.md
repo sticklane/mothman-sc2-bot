@@ -38,6 +38,18 @@ The curriculum reader can also use the saved study directory. Its links then poi
 
 The local and ladder denominators differ. For example, a Dec 17 study found 1,485 locally novel visits in 1,982 visits over 45 games. The same ten batches added detailed matches for 72 of 14,875 ladder visits. Only two additions were among the 2,020 defenses with other activity. Optimizing raw novelty would reward many variations that do little for common ladder problems.
 
+## How to tell whether practice is helping
+
+In the Dec 18 ten-batch study, 43 local games produced 1,852 situation visits. Of those, 1,378 had a new type or detail. The same batches added detailed coverage for 68 of 14,875 ladder visits. Only two additions involved defense with other activity. Across the whole local history, just 41 of 2,020 such ladder visits had detailed matches, and nine had matches in two distinct batches. The contact search found 19 candidate pairs in 14 games, including 12 pairs with no worker loss. Keep those controls when collecting more examples.
+
+For the next review, save the study directory and model identity. Compare adjacent periods against the same ladder sample using the previous and latest columns in one report. A moving ladder sample can change coverage with no new practice. Prioritize a frequent costly family with few matches over a rare variation of a familiar drill. Check the exact local forces, site, build and simultaneous demands before comparing responses.
+
+Track three questions separately for each bot and matchup.
+
+- **Did it encounter the problem?** Report first coverage and repeat exposure by distinct batch. Also count games and opponents. Multiple contacts in one game inform different decisions but share the game result.
+- **Did it learn to predict the problem?** Save the input features available at decision time, label horizon, checkpoint and split. Compare probability error on the same unseen games before and after supervised training. Keep all contacts from a game together. If the input lacks the deciding observation, fix capture first.
+- **Did it play better?** Check whether orders reached the intended units, then compare casualties, resources and time to resume work on both fronts. Verify transfer against fresh opponents. Consider reinforcement learning when multiple legal choices actually execute and their later costs can be measured. A replay only shows the action taken. Use paired starts to measure alternatives.
+
 ## Choose a problem
 
 - Inspect `defense_priorities` by entry and matchup. It ranks distinct training games with worker damage after a defense lacking a detailed local match. A game can appear in several families. Include wins. Check kill credit and resource trades before calling damage a mistake.
@@ -133,7 +145,46 @@ Run `tests/worker-saturation-policy-test.rkt` for the opening and later clock co
 
 On Dec 18 we played three pairs per spawn. Across all six pairs, minerals gathered rose from 1,230 to 2,200 and Probe deaths rose from 7 to 17. One pair started at 72 and 68 and is excluded under the new rule. In the remaining five, minerals rose from 1,035 to 2,020 and deaths from 7 to 13. Mean mining order share among the original natural workers rose from 1.3% to 39.8%. The candidate gathered more minerals in all five, but every game missed the provisional economy target. The exclusion rule was added after inspecting results. Repeat on new starts before making a release decision.
 
-**Next experiment.** Inspect escape moves before arrival. The dead Probes in the candidate drills had no recorded new gather command after the attack began. Check whether camera time for recovering workers delayed escape clicks for other workers. Compare command timing, path exposure and arrivals with the same controller and a full game clock. Keep release evidence separate.
+## Repeat the escape timing experiment
+
+The first question was whether new gather orders exposed workers on the way to safety. Nine of the 13 dead workers in the five matched pairs above had no new gather command from anyone between their last move and death. We could not establish camera contention from the replays. We did see the main stay unavailable after the Reaper died. This suggested a smaller experiment.
+
+Layer 4 already owns the evacuation decision. It can use the death tags present in the bot's observation. Keep unresolved attackers separately for each hall. Reopen the route when the last identified threat dies and the line is clear. Keep the ordinary delay after losing vision, an unknown tag or a mine warning. The runtime test in `tests/evac-arrival-test.rkt` covers a missing attacker, delayed confirmation, simultaneous reinforcements and a confirmed kill. A replay can reveal an enemy death before the bot sees it. Never feed replay truth into the live controller.
+
+On the arena host, review the saved games without starting SC2.
+
+```bash
+arena="$HOME/sc2-local-arena"
+python3 -B tools/eval-loop/escape_review.py "$arena/eval-loop/runtime/checks/escape-0014"
+```
+
+To plan the same eight pairs, run the following from the checkout. Add `--run` to the command for 16 games on a host with a free SC2 worker. The first line gives the series directory. All seeds and both spawns are planned before play. A missed control spawn or worker failure stops the run. A scored exclusion keeps both games and the series continues. Save the directory even if a run fails.
+
+```bash
+python3 -B tools/eval-loop/practice_series.py "$arena" \
+  --baseline candidate-6cfe017ca6d5f58dc3df \
+  --candidate candidate-b8a6c14518a258ef22c5 \
+  --harness candidate-06b638690c1f8cca37b4 \
+  --seeds 5207787 5207788 5207789 5207790 \
+  --start 142.5 33.5 --start 33.5 138.5
+```
+
+After a played series, pass its directory to `escape_review.py`. The script also accepts individual pair directories. It uses the normal scorer and rejects duplicate replay hashes and mixed bot revisions. Review every exclusion. The replay reader is specific to the Reaper and bio drill. It identifies the original natural Probes by spawn location and measures the first recorded Move toward the main within six tiles of its center by at least half the cohort in one selection. A negative delay means the order preceded the recorded kill. Missing timing stays unknown. An order alone tells us neither arrival nor the bot's reason for moving.
+
+On Dec 18 we ran the pinned runner directly in isolated Podman containers. We checked the snapshots, runner, map, catalog, seed and replay files before scoring. Four of eight pairs began on different setup loops. Preserve all 16 games. Only the four matched pairs below contribute to the comparison.
+
+| Seed | Spawn | Loops from kill to order, control / candidate | Probe deaths | Minerals gathered |
+| --- | --- | --- | --- | --- |
+| 5207787 | West | 57 / 7 | 0 / 4 | 425 / 405 |
+| 5207788 | East | 56 / 5 | 4 / 0 | 395 / 485 |
+| 5207788 | West | 54 / 6 | 0 / 0 | 470 / 440 |
+| 5207790 | West | 55 / 6 | 0 / 0 | 440 / 455 |
+
+The move came earlier in all four. Both lost four workers. Minerals rose from 1,730 to 1,785 across the four games. Losing four additional Probes on one west start deserves investigation. Every game missed the provisional economy target. These runs establish a timing change. They provide too little evidence to infer a survival or ladder improvement.
+
+Start with seed 5207787 west. In `candidate.natural_casualties` all four eventual casualties received the move at loop 201. Two died at loops 317 and 345 without a later command in a known selection. The other two were redirected at loop 265 and died at 407 and 704. Check the tracker tags in the report. These commands cannot tell us whether any particular move caused a death.
+
+**Next experiment.** Compare each worker's last accepted order, approach path, arrival and time to mining against survivors. Test new seeds on both sides and include one quiet line as a control. Hold the camera budget fixed. Count an early crossing as useful only if workers survive and recover income. Keep this drill outside release scoring.
 
 ## Decide what changes next
 
