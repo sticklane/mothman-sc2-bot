@@ -828,19 +828,35 @@
     (and (fp-entry-bldg? e)
          (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
          (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 1.0)))
-  (define (flanked? x y)
-    ;; A 3x3 footprint extends 1.5 tiles. Allow one more tile from
-    ;; the edge to the defender's center, including diagonal approaches.
-    (define a (fp-grid-nearest ag x y 2.5 #:pred side?)) ; physics: wall contact
+  (define (flanked? x y sym)
+    ;; The guard need not be centered. Check whether a Zergling could
+    ;; squeeze between its collision circle and either building footprint.
+    (define clearance
+      (+ (sim-unit-profile-radius (lookup-sim-unit-profile sym))
+         (* 2.0 (sim-unit-profile-radius (lookup-sim-unit-profile 'zergling)))))
+    (define half (wall-bldg-half-size 'gateway)) ; all eligible sides are 3x3
+    (define span (+ half half))
+    (define search (+ (dist2d 0.0 0.0 half half) clearance))
+    (define (blocks? e)
+      (and (side? e)
+           (< (dist2d 0.0 0.0
+                      (max 0.0 (- (abs (- x (rec-x e))) half))
+                      (max 0.0 (- (abs (- y (rec-y e))) half)))
+              clearance)))
+    (define a (fp-grid-nearest ag x y search #:pred blocks?))
     (and a
          (fp-grid-ormap-within
-          ag x y 2.5 ; physics: same contact on the opposite side
+          ag x y search
           (lambda (b _)
-            (and (side? b)
-                 (not (= (fp-entry-tag a) (fp-entry-tag b)))
+            (and (blocks? b)
+                 ;; Opposite sides of the defender, with an open gap or
+                 ;; diagonal corners. A shared straight edge needs no guard.
+                 (<= (+ (* (- (rec-x a) x) (- (rec-x b) x))
+                        (* (- (rec-y a) y) (- (rec-y b) y))) 0.0)
                  (<= (dist2d (rec-x a) (rec-y a) (rec-x b) (rec-y b)) 4.5) ; physics: at most 1.5t between 3x3 structures
-                 (<= (dist2d x y (* 0.5 (+ (rec-x a) (rec-x b)))
-                                   (* 0.5 (+ (rec-y a) (rec-y b)))) 0.75)))))) ; physics: half the 1.5t opening
+                 (let ([dx (abs (- (rec-x a) (rec-x b)))]
+                       [dy (abs (- (rec-y a) (rec-y b)))])
+                   (or (> (max dx dy) span) (>= (min dx dy) span))))))))
   (define (screening? x y)
     (define worker
       (fp-grid-nearest ag x y 12.0 #:pred (lambda (e) (eq? (fp-entry-sym e) 'probe)))) ; physics: nearby mineral line
@@ -864,7 +880,7 @@
          (define x (rec-x u))
          (define y (rec-y u))
          (define tag (hash-ref (rec-hash u) 'id #f))
-         (and tag (flanked? x y) (screening? x y) (cons tag (cons x y))))))
+         (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))

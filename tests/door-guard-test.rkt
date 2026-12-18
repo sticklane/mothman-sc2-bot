@@ -168,31 +168,84 @@
 
 ;; A worker line can be defended at a gap that was never part of the
 ;; natural wall plan. Keep the unit already there, even with a Zealot free.
-(for* ([nexus? '(#t #f)] [direction '(1.0 -1.0)])
-  (test-case (format "Guard a staffed production gap, Nexus ~a, approach ~a" nexus? direction)
+(for* ([nexus? '(#t #f)] [direction '(1.0 -1.0)] [cooldown '(0.0 20.0)])
+  (test-case (format "Guard a staffed production gap, Nexus ~a, approach ~a, cooldown ~a"
+                     nexus? direction cooldown)
     (define eng (make-tactics-engine-state))
     (define (at id kind dx dy)
       (unit id kind (+ 117.0 (* dx direction)) (+ 57.0 (* dy direction))))
     (define sides (list (at 33 'gateway -1.0 -2.0) (at 34 'cybernetics-core 2.0 1.0)))
     (define bs (if nexus? (cons (at 30 'nexus -5.0 5.0) sides) sides))
-    (define army (list (at 1 'adept 0.0 0.0) (at 2 'zealot -3.0 1.0)))
+    (define army (list (hash-set (at 1 'adept 0.0 0.0) 'weapon-cooldown cooldown)
+                       (at 2 'zealot -3.0 1.0)))
     (define workers (for/list ([i (in-range 5)]) (at (+ 50 i) 'probe (- i 8.0) 6.0)))
     (define wave (for/list ([i (in-range 8)]) (at (+ 100 i) 'zergling 4.0 (- (* i 0.5) 5.0))))
-    (define (check-step f guard? #:ws [ws workers] #:bs [buildings bs] #:enemy [enemy wave])
+    (define (check-step f guard? #:ws [ws workers] #:bs [buildings bs] #:enemy [enemy wave]
+                        #:staging? [staging? #f])
       (define out (step eng f (append army ws) buildings enemy))
-      (define orders (map tactical-command-batch-kind (commands-for 1 out)))
+      (define batches (commands-for 1 out))
+      (define orders (map tactical-command-batch-kind batches))
       (check-equal? (guard eng) (and guard? 1) (format "registry at ~a" f))
-      (if guard?
-          (check-equal? orders '(batch-hold))
-          (check-false (member 'batch-hold orders))))
+      (cond
+        [guard?
+         (check-equal? orders '(batch-hold))
+         (check-equal? (map tactical-command-batch-selection-mode batches) '(single-caster))]
+        ;; Without a Nexus the released Adept stages with home defense.
+        ;; Its normal volley holds only while a shot is ready.
+        [(and staging? (not nexus?) (zero? cooldown))
+         (check-equal? orders '(batch-hold))
+         (check-equal? (map tactical-command-batch-selection-mode batches) '(viewport-box))]
+        [(and staging? (not nexus?)) (check-equal? orders '(batch-move))]
+        [else (check-false (member 'batch-hold orders))]))
     (check-step 180 #t)
     (check-step 184 #f #:enemy (cons (at 120 'zergling -2.0 2.0) wave))
     (check-step 204 #t)
-    (check-step 208 #f #:ws (for/list ([w (in-list workers)]) (hash-set w 'x 65.0)))
+    (check-step 208 #f #:staging? #t #:ws (for/list ([w (in-list workers)]) (hash-set w 'x 65.0)))
     (check-step 228 #t)
-    (check-step 232 #f #:bs (cons (at 33 'gateway 6.0 2.0) (remq (car sides) bs)))
-    (check-step 236 #f #:enemy (cons (at 120 'roach 3.0 -2.0) wave))
+    (check-step 232 #f #:staging? #t #:bs (cons (at 33 'gateway 6.0 2.0) (remq (car sides) bs)))
+    (check-step 236 #f #:staging? #t #:enemy (cons (at 120 'roach 3.0 -2.0) wave))
     (check-step 240 #f #:enemy '())))
+
+;; The paired speedling drill placed the Adept just inside the diagonal
+;; corners. The two starts mirror the same observed sub-tile displacement.
+(for* ([direction '(1.0 -1.0)] [focus? '(#t #f)])
+  (test-case (format "Keep an offset Adept between the wall corners, facing ~a, focused ~a"
+                     direction focus?)
+    (define eng (make-tactics-engine-state))
+    (define (at id kind dx dy)
+      (unit id kind (+ 117.0 (* dx direction)) (+ 57.0 (* dy direction))))
+    (define sides (list (at 33 'gateway -1.5 -1.5) (at 34 'cybernetics-core 1.5 1.5)))
+    (define cover (list (at 31 'pylon -4.0 -1.0) (at 32 'shield-battery 1.0 -1.0)))
+    (define army (list (at 2 'stalker -0.44 1.82) (at 3 'stalker -0.44 3.0)
+                       (at 4 'probe -4.0 7.0) (at 5 'probe -6.0 8.0)))
+    (define wave
+      (for/list ([i (in-range 18)])
+        (at (+ 100 i) 'zergling (+ 2.0 (* (modulo i 6) 0.6)) (- (* (quotient i 6) 0.7) 4.0))))
+    (define adept (at 1 'adept -0.479248046875 0.760986328125))
+    (define (run f defender enemies [buildings sides])
+      (define out (step eng f (cons defender army) (append buildings cover) enemies focus?))
+      (map tactical-command-batch-kind (commands-for 1 out)))
+    (define held (run 180 adept wave))
+    (check-equal? (guard eng) 1)
+    (check-equal? held (if focus? '(batch-hold) '()))
+    (check-false (memq 'batch-hold (run 184 adept (cons (at 200 'zergling -2.0 2.0) wave))))
+    (check-false (guard eng))
+    (run 188 adept wave)
+    (check-equal? (guard eng) 1)
+    ;; A runner can fit on just one side even when the other is blocked.
+    (run 192 (at 1 'adept -0.5 1.5) wave)
+    (check-false (guard eng))
+    (run 196 adept wave (list (car sides)))
+    (check-false (guard eng))
+    (run 200 adept wave (list (car sides) (hash-set (cadr sides) 'build-progress 0.5)))
+    (check-false (guard eng))
+    (run 204 (at 1 'adept 0.0 0.0) wave
+         (list (at 33 'gateway -2.0 0.0) (at 34 'cybernetics-core 2.0 0.0)))
+    (check-equal? (guard eng) 1)
+    ;; Adjacent buildings share a straight edge. There is no door to staff.
+    (run 208 (at 1 'adept 0.0 2.0) wave
+         (list (at 33 'gateway -1.5 0.0) (at 34 'cybernetics-core 1.5 0.0)))
+    (check-false (guard eng))))
 
 (test-case "Request the camera at a staffed gap and keep the defender out of remote attacks"
   (define eng (make-tactics-engine-state))
