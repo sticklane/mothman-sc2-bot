@@ -67,6 +67,32 @@ Track three questions separately for each bot and matchup.
 - **Did it learn to predict the problem?** Save the input features available at decision time, label horizon, checkpoint and split. Compare probability error on the same unseen games before and after supervised training. Keep all contacts from a game together. If the input lacks the deciding observation, fix capture first.
 - **Did it play better?** Check whether orders reached the intended units, then compare casualties, resources and time to resume work on both fronts. Verify transfer against fresh opponents. Consider reinforcement learning when multiple legal choices actually execute and their later costs can be measured. A replay only shows the action taken. Use paired starts to measure alternatives.
 
+## Test targeted ladder practice
+
+Run this when the archive or reviewed training batches change. Compare outputs on the same held-out games before drawing a trend.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --targeted
+```
+
+Read `targeted.json` in the printed directory. This experiment trains the worker-loss forecast offline. It leaves the bot policy, release gates and scheduler alone.
+
+1. Start with the earlier and recent local training games together. Keep complete validation games and their local fixtures out of training. Use numbered AI Arena replays from the same SC2 build. A busy defense here excludes scouts and has another recorded contact in the preceding 30 seconds or on the same tick. See `contacts.json` to check which cases have evidence of two separate bases under attack.
+2. Add the same number of windows in each arm, capped by the recent local window count and available targets. Repeat local examples, sample uniformly from busy ladder defenses, or select unfamiliar signatures. The targeted arm requires the matchup, threat, phase and main or expansion to occur in at least three training replays. It samples one example per new signature and cycles through games to limit long-game bias. Selection ignores outcomes and validation examples.
+3. For each seed, use the same initialization, update count and held-out games. Read `summary["ladder/busy"]` first. Lower game-weighted Brier error means better prediction of additional worker losses within 30 seconds. Check `local/busy` and the other windows for regressions. The draw lists contain replay hash, side and case number. Use the ladder map in the file to recover match IDs.
+4. Use `busy_coverage` only after scoring. It splits held-out windows into existing local matches, possible new exact matches from the entire ladder training pool, broader families only, and absent families. Exact means the same forecast inputs with age grouped by phase. It does not establish identical terrain, builds, units or orders.
+
+In `checks/situation-study-g47fpiqg`, each of five seeds added 433 examples. The ladder training pool had 2,334 busy windows. The table gives mean error across seeds.
+
+| Held-out busy defenses | Games | Repeat local | Uniform ladder | Targeted ladder |
+| --- | ---: | ---: | ---: | ---: |
+| AI Arena | 61 | 0.19777 | 0.19446 | 0.19619 |
+| Local | 204 | 0.20561 | 0.20554 | 0.20519 |
+
+Targeting beat uniform practice on the ladder in two seeds. Of 585 ladder windows, 21 already matched local training, 23 could gain an exact match, 492 shared only a broader ladder family and 49 had no such family. Keep uniform ladder practice as the comparison for the next experiment. Choose recurring families from training games alone. Within each family, compare actual forces, local terrain, build, available defenders and competing orders. Test any proposed similarity rule on fresh games. Include clean holds and losses. Score worker losses and time back to mining at both bases before changing play.
+
 ## Two bases under attack
 
 ### Why this is the next experiment

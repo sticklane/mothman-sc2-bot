@@ -135,10 +135,8 @@ def encounters(db, runtime):
             )
 
 
-def ladder_games(db, out, limit=100):
+def ladder_replays(out):
     """Only numbered AI Arena downloads. Historical archives include local games."""
-    from scorecard import ENTRIES
-
     out = out.resolve()
     catalog = out / "archive.sqlite"
     if not catalog.exists():
@@ -157,7 +155,6 @@ def ladder_games(db, out, limit=100):
                 and replay
             ):
                 by_id[int(p.stem)].add(replay)
-    counts = Counter()
     seen = set()
     for mid, keys in sorted(by_id.items(), reverse=True):
         if len(keys) != 1:
@@ -166,6 +163,14 @@ def ladder_games(db, out, limit=100):
         if replay in seen:
             continue
         seen.add(replay)
+        yield mid, replay
+
+
+def ladder_games(db, out, limit=100):
+    from scorecard import ENTRIES
+
+    counts = Counter()
+    for mid, replay in ladder_replays(out):
         bots = db.execute(
             """
             select name from games join sides using(sha)

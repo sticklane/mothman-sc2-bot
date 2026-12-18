@@ -86,6 +86,11 @@ def main():
         action="store_true",
         help="compare recent training batches to equal repeat practice on held-out games (PyTorch)",
     )
+    p.add_argument(
+        "--targeted",
+        action="store_true",
+        help="test rare ladder defenses against equal random practice (PyTorch)",
+    )
     args = p.parse_args()
     out, practice, fights = study(args.arena, args.batches)
     print(out)
@@ -121,6 +126,10 @@ def main():
         import practice_learning
 
         practice_learning.show(practice_learning.study(args.arena, args.batches, out))
+    if args.targeted:
+        import targeted_practice
+
+        targeted_practice.study(args.arena, args.batches, out)
     if args.redirects:
         import worker_redirects
 
