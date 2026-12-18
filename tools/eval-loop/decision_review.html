@@ -21,6 +21,27 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <nav><a href="../../dashboard.html#games">← Game summaries</a> · <a href="../index.html">Replay library</a> · <a href="recovery.html">After a worker dies</a> · <a href="walls.html">Terran walls</a></nav>
 <h1>What else was happening?</h1>
 <p id="coverage"></p>
+<details id="trial-practice" hidden>
+<summary id="tp-title">How familiar were the situations in the release trial?</summary>
+<p id="tp-scope"></p>
+<div class="row">
+<select id="tp-arm" aria-label="Release trial build"></select>
+<select id="tp-entry" aria-label="Trial bot"><option value="">All bots</option></select>
+<select id="tp-match" aria-label="Trial matchup"><option value="">All matchups</option></select>
+<select id="tp-role" aria-label="Trial situation"><option value="">All situations</option></select>
+<select id="tp-parallel" aria-label="Trial workload"><option value="">Any workload</option><option value="true">With other contacts</option><option value="false">Isolated</option></select>
+<input type="search" id="tp-query" placeholder="Threat, opening, site or opponent" aria-label="Search trial visits">
+</div>
+<p id="tp-total"></p>
+<div class="scroll"><table><thead><tr><th>Earlier local practice</th><th>Visits</th><th>Trial games</th><th>Defenses with worker loss</th><th>Of those, in wins</th></tr></thead><tbody id="tp-counts"></tbody></table></div>
+<p><small>Type matches bot, patch, matchup, role, threat, site and phase. Context adds the opening and concurrent activity. Detailed matches also check local forces in size bands or the economy at the same time. Each distinct situation counts once per replay. A missing match can reflect sparse tracker samples.</small></p>
+<p><small>Losses cover the next 30 seconds at a standing base. Windows can overlap. The builds can reach different situations even on identical starts. These rates describe exposure and outcomes. They cannot establish that practice caused improvement.</small></p>
+<div class="row"><select id="tp-depth" aria-label="Filter trial examples by practice"><option value="">All practice levels</option></select>
+<label><input type="checkbox" id="tp-wins" style="width:auto"> Only wins with worker loss</label></div>
+<p id="tp-caption"></p>
+<div class="scroll"><table><thead><tr><th>Trial moment</th><th>Situation</th><th>Workers lost</th><th>Context games</th><th>Detailed games</th><th>Opponents in detailed games</th><th>Earlier example</th></tr></thead><tbody id="tp-rows"></tbody></table></div>
+<button id="tp-more">Show more</button>
+</details>
 <details id="ladder-practice" hidden>
 <summary id="lp-title">Which ladder situations are missing from local games?</summary>
 <p>Compare AI Arena visits with verified local candidate games for the same bot. Both sides use the training split. The counts show overlap today, even when the local game came later.</p>
@@ -184,6 +205,56 @@ function evidence(e){
  return e?esc(e.games)+'<small>'+(e.recent?esc(e.recent)+' from 2025 or 2026':'2024 only')+'</small>':'Unavailable'
 }
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+function focusReplay(e){
+ const a=e.target.closest('a')
+ if(!a||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey) return
+ const focus=()=>$('title').scrollIntoView()
+ if(a.hash===location.hash) focus()
+ else window.addEventListener('hashchange',focus,{once:true})
+}
+if(typeof EXPOSURE!=='undefined' && EXPOSURE.trial?.candidate?.length){
+ const trial=EXPOSURE.trial, el=k=>$('tp-'+k)
+ const all=trial.candidate.concat(trial.baseline)
+ const depth=r=>r.games>1?'several':r.level
+ const levels={missing:'New type',type:'Type only',context:'Context only',detail:'One detailed game',several:'Multiple detailed games'}
+ const fields=['entry','match','role','parallel']
+ for(const k of fields.slice(0,3)){
+  for(const v of [...new Set(all.map(r=>r[k]))].sort()) el(k).add(new Option(k==='role'?roles[v]:v,v))
+ }
+ for(const [key,label] of Object.entries(levels)) el('depth').add(new Option(label,key))
+ for(const arm of ['candidate','baseline']) el('arm').add(new Option((arm==='candidate'?'Challenger':'Baseline')+' · '+trial.snapshots[arm].replace(/^candidate-/,'').slice(0,8),arm))
+ $('trial-practice').hidden=false
+ el('title').textContent='Release trial · '+trial.candidate.filter(r=>r.games).length+' of '+trial.candidate.length+' challenger visits matched earlier practice in detail'
+ el('scope').textContent=Object.keys(trial.opponents).length+' verified pairs with complete visits on both sides. Both builds use local training games from batches finished before '+new Date(1000*trial.start).toLocaleString()+'. Trial games stay out of training.'
+ const games=rows=>new Set(rows.map(r=>r.mid)).size
+ let limit=15
+ function renderTrial(){
+  const q=el('query').value.trim().toLowerCase()
+  const rows=trial[el('arm').value].filter(r=>fields.every(k=>!el(k).value||String(r[k])===el(k).value)&&
+    [r.threat,r.opening,r.site,r.phase,trial.opponents[r.mid]].join(' ').toLowerCase().includes(q))
+  const n=games(rows)
+  el('total').textContent=rows.length+' visits in '+n+(n===1?' game. ':' games. ')+rows.filter(r=>r.opponents>1).length+' matched detailed practice against multiple opponents.'
+  el('counts').innerHTML=Object.entries(levels).map(([k,label])=>{
+   const group=rows.filter(r=>depth(r)===k), defenses=group.filter(r=>r.lost!=null), hurt=defenses.filter(r=>r.lost)
+   const rate=defenses.length?hurt.length+' / '+defenses.length+' ('+(100*hurt.length/defenses.length).toFixed(1)+'%)':'n/a'
+   return '<tr>'+[label,group.length,games(group),rate,hurt.filter(r=>r.win).length].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>'
+  }).join('')
+  const examples=rows.filter(r=>(!el('depth').value||depth(r)===el('depth').value)&&(!el('wins').checked||r.win&&r.lost))
+   .sort((a,b)=>b.lost-a.lost||a.games-b.games)
+  el('caption').textContent='Showing '+Math.min(limit,examples.length)+' of '+examples.length+' visits, largest worker losses first.'
+  el('rows').innerHTML=examples.slice(0,limit).map(r=>{
+   const title=[r.entry,r.match,'vs '+trial.opponents[r.mid],tm(r.tick),r.outcome].join(' · ')
+   const situation=[roles[r.role],r.threat,r.site,r.parallel?'other contacts':'isolated',r.opening].join(' · ')
+   return '<tr><td>'+link(...r.link,title)+'</td>'+[situation,r.lost??'n/a',r.context_games,r.games,r.opponents].map(v=>'<td>'+esc(v)+'</td>').join('')+
+    '<td>'+(r.example?link(...r.example,'Review') : esc(levels[depth(r)]))+'</td></tr>'
+  }).join('')
+  el('more').hidden=examples.length<=limit
+ }
+ for(const k of [...fields,'query','depth','wins','arm']) el(k).oninput=()=>{limit=15;renderTrial()}
+ el('more').onclick=()=>{limit+=30;renderTrial()}
+ el('rows').onclick=focusReplay
+ renderTrial()
+}
 if(typeof EXPOSURE!=='undefined' && Object.keys(EXPOSURE.drills||{}).length){
  const drills=Object.entries(EXPOSURE.drills)
  const units={workers_lost:'Workers lost ↓',enemy_workers_killed:'Workers killed ↑',points:'Points ↑'}
@@ -242,13 +313,7 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.ladder?.length){
  }
  for(const k of [...fields,'query','level','wins']) el(k).oninput=()=>{limit=15;renderLadder()}
  el('more').onclick=()=>{limit+=30;renderLadder()}
- el('rows').onclick=e=>{
-  const a=e.target.closest('a')
-  if(!a||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey) return
-  const focus=()=>$('title').scrollIntoView()
-  if(a.hash===location.hash) focus()
-  else window.addEventListener('hashchange',focus,{once:true})
- }
+ el('rows').onclick=focusReplay
  renderLadder()
 }
 if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
@@ -443,6 +508,7 @@ $('filter').onchange=draw
 function route(){
  if(location.hash==="#practice") $("practice").open=true
  if(location.hash==="#ladder-practice") $("ladder-practice").open=true
+ if(location.hash==="#trial-practice") $("trial-practice").open=true
  if(["#exposure","#risk-progress"].includes(location.hash)) $("exposure").open=true
  if(location.hash==="#risk-progress") $("risk-progress").open=true
  if(location.hash==='#costly-wins'){

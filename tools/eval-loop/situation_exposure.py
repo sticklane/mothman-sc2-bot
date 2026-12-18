@@ -92,7 +92,7 @@ def windows(db, replay, entry, source):
         from games join game_builds using(sha) join sides using(sha)
         join cases c using(sha,side) left join pairs using(sha,side,seq)
         where sha=? and bot and name=? and games.error='' and source=?
-        and split in ('train','validation') and complete and role!='loss'
+        and split in ('train','validation','trial') and complete and role!='loss'
         order by tick,seq""",
         (replay, entry, source),
     )
@@ -191,6 +191,132 @@ def identity(r):
     return family, (label, r["baseBuild"], shape(r["matchup"], r["tick"], ctx))
 
 
+def trial_visits(db, folder, job):
+    """Keep both perspectives of a verified fixture together or omit it."""
+    docs = {}
+    for arm in ("baseline", "candidate"):
+        path = folder / arm / "summary.json"
+        if not path.is_file():
+            return
+        docs[arm] = read(path)
+    if any(doc.get("repo_commit") != job[arm] for arm, doc in docs.items()):
+        return
+    comparison = reviewed_pairs(folder, read(folder / "comparison.json"), docs)
+    paths = defaultdict(dict)
+    for arm, doc in docs.items():
+        for match in doc["matches"]:
+            key = tuple(match[k] for k in ("bot1", "bot2", "map", "random_seed"))
+            if not match.get("replay_path"):
+                continue
+            path = Path(match["replay_path"])
+            if path.is_file() and path.resolve().is_relative_to(
+                (folder / arm).resolve()
+            ):
+                paths[key][arm] = (path, match.get("raw_result"))
+    for pair in comparison.get("pairs", []):
+        fixture = tuple(pair["fixture"])
+        entry, enemy, _, _ = fixture
+        if enemy.startswith("Mothman-") or len(paths[fixture]) != 2:
+            continue
+        arms = {}
+        for arm, (path, outcome) in paths[fixture].items():
+            # The runner has an adjudicated result even when the replay
+            # metadata records 0 (unknown) for both players.
+            result = {"Player1Win": 1, "Player2Win": 2, "Tie": 3}.get(outcome)
+            arms[arm] = [
+                dict(r, result=result)
+                for r in windows(db, sha(path), entry, "trial")
+                if result and r["split"] == "trial" and r["side"] == 1
+            ]
+        if all(arms.values()):
+            yield fixture, arms
+
+
+def latest_trial(db, runtime):
+    """Freeze the exposure history before the first job with these snapshots."""
+    jobs = []
+    for path in (runtime / "release/trials/runs").glob("*/job.json"):
+        if (path.parent / "comparison.json").is_file():
+            job = read(path)
+            jobs.append((job["start"], path.parent, job))
+    if not jobs:
+        return None
+    jobs.sort()
+    snapshots = {k: jobs[-1][2][k] for k in ("baseline", "candidate")}
+    jobs = [j for j in jobs if all(j[2][k] == v for k, v in snapshots.items())]
+    start = jobs[0][0]
+    earlier = {
+        p.parent.name
+        for p in (runtime / "runs").glob("*/comparison.json")
+        if p.stat().st_mtime < start
+    }
+    games = {}
+    visits = {arm: [] for arm in snapshots}
+    for _, folder, job in jobs:
+        for fixture, arms in trial_visits(db, folder, job):
+            if fixture in games:
+                continue
+            mid = len(games) + 1
+            games[fixture] = mid
+            for arm, rows in arms.items():
+                visits[arm].extend(dict(r, mid=mid) for r in rows)
+    return {
+        "snapshots": snapshots,
+        "start": start,
+        "earlier": earlier,
+        "opponents": {mid: fixture[1] for fixture, mid in games.items()},
+        "visits": visits,
+    }
+
+
+def trial_profile(visits, history):
+    """One decision per distinct situation per game, including wins."""
+    seen = set()
+    for r in visits:
+        family, state = identity(r)
+        key = r["replay"], state
+        if key in seen or r["split"] != "trial":
+            continue
+        seen.add(key)
+        label, build, detail = state
+        entry, match, role, threat, site, phase, _ = family
+        context = (family, r["opening"], activity(r["context"]))
+        matches = history.get((label[1:], build, detail), {})
+        level = (
+            "detail"
+            if matches
+            else "context"
+            if context in history
+            else "type"
+            if family in history
+            else "missing"
+        )
+        prior = history.get(context, {})
+        yield {
+            "mid": r["mid"],
+            "entry": entry,
+            "match": match,
+            "role": role,
+            "threat": threat,
+            "site": site,
+            "phase": phase,
+            "opening": r["opening"],
+            "parallel": any(r["context"]["parallel"]),
+            "level": level,
+            "tick": r["tick"],
+            "win": r["result"] == 1,
+            "outcome": {1: "win", 2: "loss", 3: "draw"}[r["result"]],
+            "lost": r["outcome"]["worker"][0]
+            if role == "defend" and site != "fallen base"
+            else None,
+            "link": [r["replay"], r["side"], r["seq"]],
+            "context_games": len(prior),
+            "games": len(matches),
+            "opponents": len({enemy for enemy, _ in matches.values()}),
+            "example": next((ref for _, ref in matches.values()), None),
+        }
+
+
 def coverage(ladder, families, contexts, training):
     """Current overlap only. Local runs may have happened after a ladder game."""
     rows = {}
@@ -253,7 +379,8 @@ def coverage(ladder, families, contexts, training):
     ]
 
 
-def summarize(records, ladder=()):
+def summarize(records, ladder=(), trial=None):
+    pretrial = defaultdict(dict)
     groups = {}
     visited = set()
     training = defaultdict(set)
@@ -309,7 +436,13 @@ def summarize(records, ladder=()):
             batches.add(batch)
             first_opponent.setdefault((detail, enemy), batch)
             families.setdefault(family, batch)
-            contexts.add((family, r["opening"], activity(ctx)))
+            context = (family, r["opening"], activity(ctx))
+            contexts.add(context)
+            if trial and batch in trial["earlier"]:
+                for key in (family, context, detail):
+                    pretrial[key].setdefault(
+                        replay, (enemy, [replay, r["side"], r["seq"]])
+                    )
         g["unfamiliar"] += int(unfamiliar)
         visited.add((replay, state))
         g["link"] = [replay, r["side"], r["seq"]]
@@ -397,6 +530,16 @@ def summarize(records, ladder=()):
     return {
         "rows": rows,
         "ladder": coverage(ladder, families, contexts, training),
+        "trial": trial
+        and {
+            "snapshots": trial["snapshots"],
+            "start": trial["start"],
+            "opponents": trial["opponents"],
+            **{
+                arm: list(trial_profile(visits, pretrial))
+                for arm, visits in trial["visits"].items()
+            },
+        },
         "history": [
             dict(split=s, batch=b, games=len(games[s, b]), **t)
             for (s, b), t in sorted(slices.items())

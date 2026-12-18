@@ -8,7 +8,7 @@
 (define (retreat race tower #:x [x 49.0] #:progress [progress 1.0]
                   #:two-raiders? [two-raiders? #f] #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
                   #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f]
-                  #:contact-gap? [gap? #f] #:receiving? [receiving? #f]
+                  #:contact-gap? [gap? #f] #:receiving? [receiving? #f] #:third [third #f]
                   #:blocked? [blocked? #f] #:reopen? [reopen? #f] #:finish? [finish? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
@@ -30,22 +30,35 @@
     (for/list ([i (in-range 8)])
       (hash-set (point (+ 8000 i) 'mineral-field 38.0 (+ 36.5 i) 1500)
                 'mineral-contents 1500)))
+  (define extra-halls
+    (if third
+        (list (hash-set* (point 4 hall 61.0 59.0 1500)
+                         'build-progress third 'ideal-harvesters 16))
+        '()))
+  (define extra-patches
+    (if third
+        (for/list ([i (in-range 8)])
+          (hash-set (point (+ 8200 i) 'mineral-field 66.0 (+ 55.5 i) 1500)
+                    'mineral-contents 1500))
+        '()))
   (define obs
     (hash 'frame 11000 'race race 'enemy-race 'Terran
           'base-x 44.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
           'natural-x 90.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
-          'expansion-pads '((44.0 . 40.0) (90.0 . 40.0)) 'mineral-patches
+          'expansion-pads (append '((44.0 . 40.0) (90.0 . 40.0)) (if third '((61.0 . 59.0)) '()))
+          'mineral-patches
           (if receiving?
-              (append minerals
+              (append minerals extra-patches
                       (for/list ([i (in-range 8)])
                         (hash-set (point (+ 8100 i) 'mineral-field 95.0 (+ 36.5 i) 1500)
                                   'mineral-contents 1500)))
-              minerals)
-          'ally-buildings (list (point 1 hall 44.0 40.0 1500)
+              (append minerals extra-patches))
+          'ally-buildings (list* (point 1 hall 44.0 40.0 1500)
                                 (hash-set (point 2 hall 90.0 40.0 1500)
                                           'ideal-harvesters (if receiving? 16 0))
                                 (hash-set* (point 3 tower x 40.0 200)
-                                           'build-progress progress 'powered? powered?))
+                                           'build-progress progress 'powered? powered?)
+                                extra-halls)
           'ally-units workers 'enemy-units '()))
   (void (step-live-bot-runtime! rt obs))
   (define arrived
@@ -107,6 +120,22 @@
       (check-= (car p) 90.0 1.0))
     (for ([p (in-list (retreat race tower #:crossfire? #t))])
       (check-true (> (abs (- (car p) 51.0)) 5.0)))))
+
+(for ([race '(Zerg Terran Protoss)] [tower '(spore-crawler missile-turret photon-cannon)])
+  (test-case (format "~a miners prefer the clear completed base during an air raid" race)
+    (define (first-exit third blocked?)
+      (car (retreat race tower #:progress 0.9 #:receiving? #t #:third third #:blocked? blocked?)))
+    (check-= (car (first-exit 0.86 #f)) 90.0 1.0)
+    (check-= (car (first-exit 1.0 #f)) 61.0 1.0)
+    ;; Keep the only clear escape when the completed base is cut off.
+    (check-= (car (first-exit 0.86 #t)) 61.0 1.0)))
+
+(test-case "Sheltered workers wait for a completed mineral line before leaving cover"
+  (define (sheltered third)
+    (retreat 'Protoss 'photon-cannon #:arrive? #t #:receiving? #t
+             #:third third #:blocked? #t))
+  (for ([p (in-list (sheltered 0.9))]) (check-= (car p) 51.0 1.0))
+  (check-true (for/or ([p (in-list (sheltered 1.0))]) (<= (abs (- (car p) 61.0)) 1.0))))
 
 (test-case "Arriving under cover does not send the group on to the exposed expansion"
   (for ([p (in-list (retreat 'Terran 'missile-turret #:arrive? #t))])

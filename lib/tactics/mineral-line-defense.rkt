@@ -1096,6 +1096,8 @@
                       (real? (hash-ref th 'x #f))
                       (real? (hash-ref th 'y #f))))
                (frame-perception-ally-ths step-fp)))
+     (define (completed-hall? th)
+       (>= (safe-fl (hash-ref th 'build-progress 1.0) 1.0) SC2-BUILD-COMPLETE-PROGRESS))
      (define peaceful-mineral-lines?
        (and (hash-empty? raid-evac-state-ht)
             (hash-empty? raid-evac-worker-ht)
@@ -1841,7 +1843,8 @@
                         (or (close? thx thy) (close? mcx mcy) (beside-live-patch? mp))))]
                 [else #f])))
        (define arrivals
-         (if (or prev-st (null? near-mps) (hash-empty? raid-evac-worker-ht))
+         (if (or prev-st (null? near-mps) (hash-empty? raid-evac-worker-ht)
+                 (not (completed-hall? th)))
              '()
              (for/list ([w (in-list local-ws)] #:when (arrived? w))
                (hash-ref w 'id))))
@@ -2338,7 +2341,8 @@
      (define (receiving-line? th)
        (define x (hash-ref th 'x))
        (define y (hash-ref th 'y))
-       (and (< (hash-ref th 'assigned-harvesters 0)
+       (and (completed-hall? th)
+            (< (hash-ref th 'assigned-harvesters 0)
                (hash-ref th 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
             (for/or ([mp (in-list (hash-ref patches-by-hall (cons x y) '()))]
                      #:when (usable-patch? mp x y))
@@ -2453,12 +2457,22 @@
                         (> (dist2d x y (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
                       (clear? x y)))
                #:held-exit held-exit)))
-       (define safe-adj-ths
+       (define clear-routes
          (and (not local-step) (not shelter)
               (filter (lambda (th)
                         (and (or (not resume?) (receiving-line? th))
                              (escape-clear? (hash-ref th 'x) (hash-ref th 'y))))
                       (safer-adj-ths-for tid thx thy))))
+       ;; Keep nearly finished bases under protection. During an air raid,
+       ;; use one as an exit only if every completed base is cut off.
+       (define safe-adj-ths
+         (if (and (pair? clear-routes) (not resume?)
+                  (for/or ([e (in-list raiders)])
+                    (define sym (canon-unit-sym e))
+                    (and (sc2-unit-is-flying-sym? sym) (sc2-unit-can-attack-ground? sym)))
+                  (ormap completed-hall? clear-routes))
+             (filter completed-hall? clear-routes)
+             clear-routes))
        (cond
          [local-step local-step]
          [shelter shelter]

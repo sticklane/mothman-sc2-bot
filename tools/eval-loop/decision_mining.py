@@ -285,11 +285,14 @@ def inventory(out):
         sqlite3.connect(f"file:{out / 'archive.sqlite'}?mode=ro", uri=True)
     ) as src:
         rows = src.execute("""select sha, status, version, max(mtime), max(path like '%-confirm/%'),
-          max(path like '%/replays/arena_%'), max(path like '%/eval-loop/runtime/runs/%')
+          max(path like '%/replays/arena_%'), max(path like '%/eval-loop/runtime/runs/%'),
+          max(path like '%/runtime/release/trials/runs/%/arena/runs/ladder/replays/%')
           from files join games using(sha) group by sha""")
-        for sha, status, version, mtime, confirm, practice, current in rows:
+        for sha, status, version, mtime, confirm, practice, current, trial in rows:
             label = (
-                "pro"
+                "trial"
+                if trial
+                else "pro"
                 if sha in pro
                 else "drill"
                 if practice or status == "scenario"
@@ -300,6 +303,8 @@ def inventory(out):
             split = (
                 "exclude"
                 if confirm or label == "drill" or sha in catalog["excluded"]
+                else "trial"
+                if trial
                 else "validation"
                 if int(sha[:8], 16) % 5 == 0
                 else "train"

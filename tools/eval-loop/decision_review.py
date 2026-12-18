@@ -22,7 +22,13 @@ from decision_walls import publish as publish_walls
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
 from replay_archive import OUTPUT, load
-from situation_exposure import drill_progress, encounters, ladder_games, summarize
+from situation_exposure import (
+    drill_progress,
+    encounters,
+    ladder_games,
+    latest_trial,
+    summarize,
+)
 
 CATALOG = Path(__file__).resolve().parent.parent / "arena-scenarios.json"
 if not CATALOG.exists():
@@ -683,7 +689,8 @@ def refresh_locked(out, folder, force=False):
                         "*/comparison.json",
                         "*/*/command-checks.json",
                     )
-                    for p in sorted((out.parent / "runs").glob(pattern))
+                    for root in (out.parent / "runs", out.parent / "release/trials/runs")
+                    for p in sorted(root.glob(pattern))
                 ],
             ]
         )
@@ -744,7 +751,9 @@ def refresh_locked(out, folder, force=False):
                     }
                 ),
             )
-            exposure = summarize(encounters(db, out.parent), ladder_games(db, out))
+            exposure = summarize(
+                encounters(db, out.parent), ladder_games(db, out), latest_trial(db, out.parent)
+            )
             exposure["drills"] = {
                 name: pick["practice_history"]
                 for name, pick in json.loads(

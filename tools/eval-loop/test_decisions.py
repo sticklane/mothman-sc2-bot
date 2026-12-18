@@ -119,6 +119,18 @@ class CompletedReviews(unittest.TestCase):
         self.assertEqual(self.scan.call_count, 2)
         self.assertEqual(self.refresh_locked.call_count, 2)
 
+    def test_trial_review_uses_both_completed_arms_and_skips_packaged_replays(self):
+        runs = self.out.parent / "release/trials/runs"
+        done = runs / "1-screen"
+        done.mkdir(parents=True)
+        (done / "comparison.json").write_text("{}")
+        (runs / "2-external").mkdir()
+        self.refresh()
+        self.assertEqual(
+            self.scan.call_args.kwargs["roots"][1:],
+            [done / arm / "arena/runs/ladder/replays" for arm in ("baseline", "candidate")],
+        )
+
     def test_arena_replays_trigger_review_without_a_local_batch(self):
         root = self.out.parents[2]
         arena = root / "replay-review-sample"

@@ -6,10 +6,11 @@ import unittest
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import decision_mining
 import replay_archive
-from situation_exposure import ladder_games, summarize
+from situation_exposure import ladder_games, latest_trial, summarize
 
 
 def example(batch, replay, losses=0, **changes):
@@ -47,6 +48,96 @@ def example(batch, replay, losses=0, **changes):
 
 
 class ExposureTests(unittest.TestCase):
+    def test_trial_games_never_train_and_practice_stops_at_first_trial_start(self):
+        earlier = example("early", "a")
+        other = example("early", "b", enemy="C")
+        changed = deepcopy(other)
+        changed["context"]["sample"][1]["Zergling"] = 9
+        new = dict(changed, batch="late", replay="c")
+        held = dict(changed, batch="early", replay="d", split="validation")
+        first = dict(earlier, replay="x", mid=1, split="trial", result=1)
+        second = dict(new, replay="y", mid=1, split="trial", result=2)
+        trial = {
+            "earlier": {"early"},
+            "start": 10,
+            "opponents": {1: "D"},
+            "snapshots": {"baseline": "old", "candidate": "new"},
+            "visits": {"baseline": [first, first], "candidate": [second, second]},
+        }
+        data = summarize([earlier, earlier, other, held, new], trial=trial)
+        self.assertEqual(sum(r["visits"] for r in data["rows"]), 4)
+        (old,) = data["trial"]["baseline"]
+        (current,) = data["trial"]["candidate"]
+        self.assertEqual(
+            (old["games"], old["opponents"], old["example"]), (2, 2, ["a", 1, 0])
+        )
+        self.assertEqual(
+            (current["level"], current["games"], current["context_games"]),
+            ("context", 0, 2),
+        )
+
+    def test_trial_requires_verified_pair_both_replays_and_the_recorded_builds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "release/trials/runs/1-screen"
+            folder.mkdir(parents=True)
+            job = {"start": 100, "baseline": "old", "candidate": "new"}
+            (folder / "job.json").write_text(json.dumps(job))
+            fixture = ["A", "B", "map", 1]
+            (folder / "comparison.json").write_text(
+                json.dumps({"pairs": [{"fixture": fixture}]})
+            )
+            for arm in ("baseline", "candidate"):
+                path = folder / arm / "game.SC2Replay"
+                path.parent.mkdir()
+                path.write_text(arm)
+                row = dict(zip(("bot1", "bot2", "map", "random_seed"), fixture))
+                row["raw_result"] = "Player1Win"
+                doc = {
+                    "repo_commit": job[arm],
+                    "matches": [dict(row, replay_path=str(path))],
+                }
+                (path.parent / "summary.json").write_text(json.dumps(doc))
+            with patch(
+                "situation_exposure.windows",
+                return_value=[example(1, "x", split="trial")],
+            ):
+                report = latest_trial(None, root)
+                self.assertEqual(report["opponents"], {1: "B"})
+                self.assertEqual(report["visits"]["candidate"][0]["result"], 1)
+                job["candidate"] = "wrong"
+                (folder / "job.json").write_text(json.dumps(job))
+                self.assertEqual(latest_trial(None, root)["opponents"], {})
+                job["candidate"] = "new"
+                (folder / "job.json").write_text(json.dumps(job))
+                path.unlink()
+                self.assertEqual(latest_trial(None, root)["opponents"], {})
+
+    def test_trial_copy_cannot_leak_into_archive_training(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "play"
+            with closing(replay_archive.connect(out)) as db:
+                (out / "players.json").write_text('{"rows":[],"excluded":[]}')
+                for key, path in (
+                    ("aaaaaaaa", "/home/copy.SC2Replay"),
+                    (
+                        "aaaaaaaa",
+                        "/runtime/release/trials/runs/1/baseline/arena/runs/ladder/replays/a.SC2Replay",
+                    ),
+                    (
+                        "bbbbbbbb",
+                        "/runtime/release/trials/runs/1/baseline/arena/bots/b.SC2Replay",
+                    ),
+                ):
+                    db.execute("insert into files values(?,1,2,?)", (path, key))
+                    db.execute(
+                        "insert or ignore into games values(?,'ready','',1)", (key,)
+                    )
+                db.commit()
+                kinds = {r[0]: r[3:5] for r in decision_mining.inventory(out)}
+                self.assertEqual(kinds["aaaaaaaa"], ("trial", "trial"))
+                self.assertEqual(kinds["bbbbbbbb"][0], "archive")
+
     def test_depth_uses_distinct_earlier_training_batches_and_opponents(self):
         records = [
             example(1, "a"),

@@ -151,9 +151,10 @@ def publish(out=OUTPUT):
     paths = db.execute("select sha,path,mtime from files order by mtime")
     for k, path, mtime in paths:
         stats["files"] += 1
+        trial = "/runtime/release/trials/runs/" in path and "/arena/runs/ladder/replays/" in path
         current = "/eval-loop/runtime/runs/" in path
-        if k not in sources or current:
-            sources[k] = (path, mtime, current)
+        if k not in sources or trial or (current and not sources[k][3]):
+            sources[k] = (path, mtime, current, trial)
     refs = references(out)
     refkeys = {r["key"][3:] for r in refs}
     roach_games = [
@@ -164,7 +165,7 @@ def publish(out=OUTPUT):
     for key, err, profiles, fault in db.execute(
         "select sha,games.error,profiles,review.error from games left join review using(sha)"
     ):
-        path, mtime, current = sources[key]
+        path, mtime, current, trial = sources[key]
         stats["unique"] += 1
         if err or fault or not profiles:
             reason = err or fault or "Pending"
@@ -177,15 +178,19 @@ def publish(out=OUTPUT):
         tag = ""
         arm = ""
         snapshot = ""
-        if current:
-            run_id = path.split("/runtime/runs/")[1].split("/")[0]
-            side = path.split("/" + run_id + "/")[1].split("/")[0]
-            meta = out.parent / "runs" / run_id / "job.json"
+        if current or trial:
+            run_id, side, _ = path.split(
+                "/runtime/release/trials/runs/" if trial else "/runtime/runs/"
+            )[1].split("/", 2)
+            root = out.parent / "release/trials" if trial else out.parent
+            meta = root / "runs" / run_id / "job.json"
             tag = run_id.split("-", 1)[1] + " · " + side
             if meta.exists():
                 job = json.loads(meta.read_text())
                 revision = job["revision"][:8]
                 snapshot = job.get(side, "") if side in ("candidate", "baseline") else ""
+                if trial:
+                    revision = snapshot.removeprefix("candidate-")[:8]
                 tag += " · " + revision
                 arm = f"{side} {revision}"
         for r in json.loads(profiles):
@@ -194,7 +199,9 @@ def publish(out=OUTPUT):
                 "MicroDummy" in [r["name"], r["opp"]] or "/replays/arena_" in path
             )
             group = (
-                "Pro"
+                "Trial"
+                if trial
+                else "Pro"
                 if key in refkeys
                 else "Drill"
                 if practice
@@ -226,6 +233,7 @@ def publish(out=OUTPUT):
             )
             if (
                 not bot
+                or trial
                 or practice
                 or not r["standard"]
                 or key in refkeys
@@ -350,8 +358,9 @@ def review_completed(out=OUTPUT):
             path for path in runs.glob("*/comparison.json")
             if path.parent.name.rsplit("-", 1)[-1] in lanes
         )
+        trials = sorted((out.parent / "release/trials/runs").glob("*/comparison.json"))
         inbox = out.parent.parent / "inputs" / "pro-packs"
-        sources = completed + sorted(inbox.glob("*.zip")) + sorted(inbox.glob("*/*.SC2Replay"))
+        sources = completed + trials + sorted(inbox.glob("*.zip")) + sorted(inbox.glob("*/*.SC2Replay"))
         # Arena writes finished replays atomically beside the evaluator.
         # Include earlier download folders, but ignore polling receipts.
         arena = []
@@ -375,7 +384,12 @@ def review_completed(out=OUTPUT):
         except Exception:
             logging.getLogger(__name__).exception("Replay pack import failed")
         # Include older batches so an interrupted worker cannot leave a hole.
-        scan(out, roots=[inbox, *(p.parent for p in completed), *arena], workers=2)
+        # Opponent packages can ship their own replay libraries.
+        trial_replays = [
+            p.parent / arm / "arena/runs/ladder/replays"
+            for p in trials for arm in ("baseline", "candidate")
+        ]
+        scan(out, roots=[inbox, *(p.parent for p in completed), *trial_replays, *arena], workers=2)
         run(out, workers=2)
         refresh_locked(out, decisions)
         publish(out)
