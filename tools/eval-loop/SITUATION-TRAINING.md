@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-Start with [Reproduce a blocked Drone order](#reproduce-a-blocked-drone-order) for the latest experiment. See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+For the latest experiment, [check a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
@@ -51,6 +51,84 @@ Track three questions separately for each bot and matchup.
 - **Did it encounter the problem?** Report first coverage and repeat exposure by distinct batch. Also count games and opponents. Multiple contacts in one game inform different decisions but share the game result.
 - **Did it learn to predict the problem?** Save the input features available at decision time, label horizon, checkpoint and split. Compare probability error on the same unseen games before and after supervised training. Keep all contacts from a game together. If the input lacks the deciding observation, fix capture first.
 - **Did it play better?** Check whether orders reached the intended units, then compare casualties, resources and time to resume work on both fronts. Verify transfer against fresh opponents. Consider reinforcement learning when multiple legal choices actually execute and their later costs can be measured. A replay only shows the action taken. Use paired starts to measure alternatives.
+
+## Check a defense order against its cost
+
+On Dec 18 the ten batches in `checks/situation-study-q_v3pmuo` covered 39 games. Of 1,673 local visits, 1,248 introduced a new detail or type. Those games added detailed coverage for 97 of 15,414 ladder visits. Only five additions were among 2,101 defenses with other activity. In the entire history, 46 of those defenses had a detailed local match and just nine had one in multiple batches. For Z2 against Terran the counts were one detailed match and zero repeats in 118 such defenses. This is a better reason to schedule targeted practice than the overall novelty rate.
+
+Keep the evaluation questions separate. In this study, four validation rematches had intervening practice. Worker damage improved once, tied twice and worsened once. The offline model's Brier error fell from 0.19253 to 0.18442 on 1,276 local windows with at least two prior games. It also fell on windows with no prior match. No policy weights changed. Use the next training pass to test whether a prediction improves on held-out games, then check whether the bot actually uses it.
+
+### Inspect a replay
+
+In one Ultralove loss, 32 Zerglings were directed at one Reaper. At loop 6997 a group of 29 was ordered back toward the main. Nine died by loop 7123 with that move as their last decoded order. Find the same sequence from the repository root on the arena host.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+checks="$arena/eval-loop/runtime/checks"
+work=$(mktemp -d "$checks/orders.XXXXXX")
+python3 -B tools/eval-loop/group_orders.py --player 1 --unit Zergling --start 3000 --end 8000   "$checks"/larva-0144/picker/paired/candidate/1/workdirs/*/replays/*.SC2Replay > "$work/orders.jsonl"
+python3 - "$work/orders.jsonl" <<'PYTHON'
+import json, sys
+for line in open(sys.argv[1]):
+    game = json.loads(line)
+    print(game["sha256"], game["losses_by_prior_order"])
+    for i, order in enumerate(game["orders"]):
+        if 6900 <= order["loop"] <= 7000:
+            lost = sum(d["prior_order"] == i and d["loop"] <= 7123 for d in game["deaths"])
+            print(order["loop"], order["action"], order["target"], order["count"], lost)
+PYTHON
+```
+
+Pass several replays to get one JSON line per game. The window includes both endpoints. The requested tracker unit type determines which orders and individual deaths appear. Team losses and kills include all unit types with opposing player credit, anywhere on the map. For simultaneous fights, inspect tags and positions before attributing a death to one base. The zero-based `prior_order` links to the last decoded order in this window. Check its age. Unknown selections, including many human control groups, can hide later orders. Never infer chase duration, contact or a causal effect from this field. Keep numeric ability links on other builds.
+
+### Repeat the controlled comparison
+
+The hypothesis was that a crowd of melee defenders can get stuck trying to hit one moving target. The candidate changed a single home-defense batch to attack the chosen location when a second similar raider was nearby and the defenders would crowd even two circles around the first. It preserved finishing shots and cliff checks. This was a squad order experiment. The geometry was a heuristic. It did not measure pathing or train a policy. Pro examples include both point orders and whole-group focus. Account for Queen support and spacing before comparing their trades.
+
+```bash
+base=candidate-f755e6894105e873b274
+trial=candidate-5d69b81dfa39be9beb0b
+drills="$checks/melee-0228/drills"
+study=(python3 -B tools/eval-loop/melee_study.py "$arena" "$base" "$trial")
+"${study[@]}" --plan-only
+"${study[@]}" --from-duels "$drills"
+for id in ling32-reaper14 ling24-reaper10; do
+  "${study[@]}" --from-duels "$drills/repeat" --scenario "$id"
+done
+```
+
+To run fresh games on a host with working Podman, run `"${study[@]}"` in the same Bash shell. Substitute two compiled candidate names to test another change. The baseline provides the common arena runner. Each invocation creates a new directory under `checks/melee-study-*`. Keep all draws and failures. Inspect the two manifests, replays and `orders.json` files before using `pair.json`. The opening lists loops since start, command, target kind and number of Zerglings selected. An absent opening means the decoder could not identify one.
+
+All games use the Acropolis main, 12 Drones, a dummy opponent and a 448-loop observation window. Require the same spawn, seed, build, starting composition and tracker birth positions. SC2 still varies between repeats. The script checks credited deaths against the end counts and stops on a mismatch. A pass alone can hide the loss of the entire defense.
+
+| Starting forces | Drone losses | Zergling losses | Reapers killed |
+| --- | --- | --- | --- |
+| 32 vs 14 | 5 to 0 | 32 to 28 | 6 to 14 |
+| 32 vs 14 repeat | 9 to 1 | 21 to 32 | 7 to 9 |
+| 24 vs 10 | 0 to 0 | 24 to 18 | 5 to 10 |
+| 24 vs 10 repeat | 0 to 0 | 24 to 24 | 6 to 7 |
+| 8 vs 3 control | 0 to 0 | 3 to 2 | 3 to 3 |
+
+Each cell goes from baseline to candidate. All four large openings switched to a point attack. Both small groups focused a unit, yet the first order came at different times. Treat repeated starts as a check on variability, never as independent ladder coverage.
+
+### Check transfer before promotion
+
+The three Z2 games against zig-reapers on each version are in `checks/melee-0228/fights`. The report in `results` checks matching starts and exclusions. Rebuild the opening evidence with the following command.
+
+```bash
+python3 -B tools/eval-loop/group_orders.py --unit Zergling --end 8000   "$checks"/melee-0228/fights/paired/*/*/workdirs/*/replays/*.SC2Replay > "$work/openings.jsonl"
+```
+
+| Map | Game outcome | Drones lost by 8000 | Zerglings lost | Reapers killed |
+| --- | --- | --- | --- | --- |
+| Ultralove | Both lost | 10 to 12 | 54 to 54 | 5 to 1 |
+| Persephone | Both won | 0 to 1 | 17 to 11 | 17 to 15 |
+| Pylon | Baseline hit time cap, candidate lost | 0 to 0 | 13 to 21 | 6 to 14 |
+
+**Decision.** Keep the tactic out of production. Exclude Pylon from paired outcome counts. Neither eligible result improved. The winning candidate also lost a Drone. The source and tests are preserved in `checks/melee-0228/defense.patch` against 618efbad, with the frozen trial on the arena host.
+
+Next, capture target distance, time in contact, the order that ends pursuit, Queen firing opportunities and mining recovery per base. Preserve the winning defenses and include a second occupied base. Test the decision to disengage separately from the decision to focus. Keep weapon and terrain legality in the engine. A neural score could rank feasible orders once the observations and downstream outcomes are reliable. Compare a fixed and a learned ranking on the same unseen starts before spending games on reinforcement learning.
 
 ## From exposure to a production decision
 
