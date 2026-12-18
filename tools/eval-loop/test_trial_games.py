@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pair
+from ladder_worker import match_limits
 from loop import digest, read
 
 
@@ -104,6 +105,9 @@ class TrialGames(unittest.TestCase):
             self.assertEqual([c[0] for c in calls], [False, False, True, True])
             self.assertEqual([c[1] for c in calls[2:]], [s for arm, s in self.fixed])
             for trial, _, _, manifest, flags in calls:
+                self.assertEqual(
+                    match_limits(manifest), (60480, 1350) if trial else (40320, 900)
+                )
                 if trial:
                     self.assertEqual(manifest["matches"][0]["bot"], "Mothman-X2")
                     self.assertEqual(manifest["matches"][0]["cheese_profile"], "")

@@ -178,6 +178,9 @@ def after_external(source, snapshots, run_pair):
     )
     if not fixtures["matches"]:
         return
+    # Give both frozen builds the confirmation window. Leave the source
+    # schedule and all previously recorded comparisons at their original limits.
+    fixtures["game_minutes"] = 45
     # Claim the rotation's unique timestamp only once. Each subsequent job
     # brings its own selected opponents, maps, seeds and Random start pairing.
     folder = trials / "runs" / source.name
