@@ -432,7 +432,7 @@
 ;; Search beyond the attackers eligible for a defense order. Reinforcements
 ;; can reach a miner during the walk or its first attack cycle.
 ;; Count a possible first volley or sustained exposure, whichever is larger.
-(define (exposed-worker-charge? grid w target pursuit-limit last-base?)
+(define (exposed-worker-charge? grid w target pursuit-limit)
   (define x (hash-ref w 'x))
   (define y (hash-ref w 'y))
   (define dx (- (fp-entry-x target) x))
@@ -449,7 +449,6 @@
   (cond
     [(<= d melee-contact-radius) #f]
     [(> d pursuit-limit) #t]
-    [(not last-base?) #f]
     [else
      (fp-grid-ormap-within
       grid (+ x (* dx (/ walk d))) (+ y (* dy (/ walk d)))
@@ -509,13 +508,32 @@
          [else melee-contact-radius]))
      (define grid (frame-perception-enemy-ground-grid fp))
      (define targets (for/seteqv ([e (in-list enemies)]) (hash-ref e 'id)))
-     (define (candidate? e) (set-member? targets (fp-entry-tag e)))
+     ;; The defense squad fights around its own hall. A ranged raid at
+     ;; another base cannot give these miners a target. Check both fresh
+     ;; and retained leases, even while the first base is evacuating.
+     (define hall-tags
+       (and (not last-base?)
+            (for/seteqv ([b (in-list bases)] #:when (hash? b)) (hash-ref b 'id #f))))
      (lambda (w)
+       (define x (hash-ref w 'x))
+       (define y (hash-ref w 'y))
+       (define hall
+         (and hall-tags
+              (fp-grid-nearest (frame-perception-ally-all-grid fp) x y
+                               22.0 ; physics: worker defense leash
+                               #:include-bldgs? #t
+                               #:pred (lambda (e) (set-member? hall-tags (fp-entry-tag e))))))
+       (define (candidate? e)
+         (and (set-member? targets (fp-entry-tag e))
+              (or (not hall)
+                  (<= (dist2d x y (fp-entry-x e) (fp-entry-y e)) melee-contact-radius)
+                  (<= (dist2d (fp-entry-x hall) (fp-entry-y hall) (fp-entry-x e) (fp-entry-y e))
+                      16.0)))) ; physics: combat breach perimeter around this hall
        (define target
-         (fp-grid-nearest grid (hash-ref w 'x) (hash-ref w 'y)
+         (fp-grid-nearest grid x y
                           38.0 ; physics: worker leash plus defense perimeter
                           #:include-bldgs? #f #:pred candidate?))
-       (or (not target) (exposed-worker-charge? grid w target pursuit-limit last-base?)))]))
+       (or (not target) (exposed-worker-charge? grid w target pursuit-limit)))]))
 
 ;; A lone scout at the wall can keep hitting an SCV while it builds.
 ;; Require a fresh hit and a real foundation. A build order alone can

@@ -10,11 +10,11 @@ from practice_series import execute, series
 
 
 class EscapeTests(unittest.TestCase):
-    def trace(self, moves, death=90):
+    def trace(self, moves, death=90, ability=42):
         row = {
             "start_loop": 72,
             "two_base_setup": {
-                "main": {"xy": [10, 10]},
+                "main": {"xy": [10, 10], "workers": 1},
                 "natural": {"xy": [30, 30], "workers": 4},
             },
         }
@@ -53,7 +53,7 @@ class EscapeTests(unittest.TestCase):
                 t,
                 tags,
                 {
-                    "m_abil": {"m_abilLink": 42, "m_abilCmdIndex": 0},
+                    "m_abil": {"m_abilLink": ability, "m_abilCmdIndex": 0},
                     "m_data": {"TargetPoint": {"x": 4096 * x, "y": 40960}},
                 },
             )
@@ -72,6 +72,22 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual(self.trace(orders, death=94)["delay_loops"], -3)
         self.assertIsNone(self.trace(orders, death=None)["delay_loops"])
         self.assertIsNone(self.trace([])["delay_loops"])
+
+    def test_main_attack_requires_a_kill_and_a_main_worker(self):
+        orders = [(90, {42}, 10), (92, {12}, 10), (96, {42, 22}, 10)]
+        result = self.trace(orders, ability=45)
+        self.assertEqual(
+            result["main_attacks_after_kill"],
+            [{"loop": 96, "point": [10, 10], "tags": [42]}],
+        )
+        self.assertIsNone(
+            self.trace(orders, death=None, ability=45)["main_attacks_after_kill"]
+        )
+        self.assertEqual(self.trace(orders)["main_attacks_after_kill"], [])
+        self.assertEqual(
+            self.trace([(92, {500}, 30)], ability=717)["recall_orders"],
+            [{"loop": 92, "point": [30, 10]}],
+        )
 
     def test_casualty_trace_includes_redirection_until_death(self):
         result = self.trace([(89, {2, 12}, 10), (91, {2}, 30), (93, {2}, 10)])
@@ -92,6 +108,12 @@ class EscapeTests(unittest.TestCase):
                         "workers_lost": n,
                         "minerals_gathered": 100,
                         "net_econ_score": 10,
+                        "main_mining_pct": n * 10,
+                        "natural_mining_pct": 50,
+                        "main_attacks_after_kill": None
+                        if n == 2 and arm == "baseline"
+                        else [n],
+                        "recall_orders": [],
                         "delay_loops": delay if arm == "baseline" else 8,
                     }
                     for arm in ("baseline", "candidate")
@@ -104,6 +126,10 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual((report["matched"], report["timed"]), (2, 1))
         self.assertEqual(report["totals"]["candidate"]["workers_lost"], 3)
         self.assertEqual(report["totals"]["candidate"]["delays"], [8])
+        self.assertEqual(report["both_killed_reaper"], 1)
+        self.assertEqual(report["totals"]["candidate"]["main_attacks_after_kill"], 1)
+        self.assertEqual(report["totals"]["baseline"]["mean_main_mining_pct"], 15)
+        self.assertEqual(report["totals"]["candidate"]["recall_orders"], 0)
         with self.assertRaisesRegex(ValueError, "reused replay"):
             aggregate(pairs + pairs)
         pairs[-1]["baseline"]["snapshot"] = "different"

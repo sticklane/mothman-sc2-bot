@@ -184,7 +184,56 @@ The move came earlier in all four. Both lost four workers. Minerals rose from 1,
 
 Start with seed 5207787 west. In `candidate.natural_casualties` all four eventual casualties received the move at loop 201. Two died at loops 317 and 345 without a later command in a known selection. The other two were redirected at loop 265 and died at 407 and 704. Check the tracker tags in the report. These commands cannot tell us whether any particular move caused a death.
 
-**Next experiment.** Compare each worker's last accepted order, approach path, arrival and time to mining against survivors. Test new seeds on both sides and include one quiet line as a control. Hold the camera budget fixed. Count an early crossing as useful only if workers survive and recover income. Keep this drill outside release scoring.
+## Separate defense orders from mining and escape outcomes
+
+The west casualties above had two different histories. Two workers reversed direction. Two more stopped after a Nexus Recall at loop 289. Ten other workers stopped at the same time and appeared at the main after Recall. An idle order can mean the worker is waiting for a spell. We replayed all 16 games with player vision, sampled every four loops and followed the original natural workers. Of 34 deaths, 26 followed a redirect and eight occurred during Recall. This includes unmatched games for diagnosis. An exposed worker can be more likely to receive a new order in the first place.
+
+The same replays showed a second problem. After the Reaper died, the bot kept eight main workers on defense while the enemy attacked the natural. The squad had no target at the main and attacked the ground near its own minerals. Fix the decision to assign a worker before the squad takes control. Suppressing repeated orders alone would leave the worker unavailable to mine.
+
+Use the same shared harness as above. The following experiments reuse frozen control `candidate-b8a6c14518a258ef22c5`. Seeds 5207791 through 5207794 at both spawns provide eight control games shared by the experiments. Each candidate must match its own controls. The matched subset can differ, so compare within rows only.
+
+| Experiment | Candidate | Matched pairs | Probe deaths, control / candidate | Minerals | Net economy |
+| --- | --- | --- | --- | --- | --- |
+| Gather on the far side during a crowded crossing | `candidate-2af12a9ad6b26231355b` | 4 | 9 / 8 | 1,710 / 1,660 | 1,960 / 1,960 |
+| Restrict pulls to workers near the attacked hall | `candidate-3afbae21687c768d403a` | 4 | 9 / 31 | 1,710 / 1,920 | 1,960 / 1,070 |
+
+Neither experiment justified the change on its own. In the second trial the main workers received four attack orders after the Reaper died, down from 137. But the bot then drafted the workers fleeing the natural into a lethal charge. The next candidate checks projected damage on the approach and through the worker's first swing, even with other bases alive. Workers already in melee contact can fight. The existing emergency, proxy and mixed melee responses stay separate.
+
+The replay report records each original cohort's active mining share, attack orders involving main workers after the kill, and Recall orders. Each command counts once regardless of selection size. Count attacks only for pairs where both arms killed the Reaper. Inspect `main_attacks_after_kill` by loop and worker tag before inferring a wasted command. A later threat may justify a new pull.
+
+### Repeat both changes together
+
+Run the commands from the checkout. Add `--run` to the series command on the arena host to play. The review commands below use the saved games. The last command limits the report to fresh seeds.
+
+```bash
+arena="$HOME/sc2-local-arena"
+python3 -B tools/eval-loop/practice_series.py "$arena" \
+  --baseline candidate-b8a6c14518a258ef22c5 \
+  --candidate candidate-f00447ad0ac29c1334a3 \
+  --harness candidate-06b638690c1f8cca37b4 \
+  --seeds 5207791 5207792 5207793 5207794 5207795 5207796 5207797 5207798 \
+  --start 142.5 33.5 --start 33.5 138.5
+checks="$arena/eval-loop/runtime/checks"
+python3 -B tools/eval-loop/escape_review.py "$checks/approach-0051"
+python3 -B tools/eval-loop/escape_review.py "$checks/approach-0051"/pair[5-8][EW]
+```
+
+Earlier trials are in `crossing-0028` and `leases-0041` under the same checks directory. Review them separately because they share controls and have different candidates. All games used the frozen SC2 runner directly in isolated containers. The replay comparison checks the absolute start loop and both attack offsets.
+
+On Dec 18, 12 of 16 pairs matched. Four had different setup loops. The candidate gained net economy in 11 of the matched pairs. The eight fresh pairs used seeds 5207795 through 5207798. All eight gained net economy. The table gives sums except for average mining order shares.
+
+| Measure | Control | Both changes | Fresh control | Fresh with both changes |
+| --- | --- | --- | --- | --- |
+| Main attack commands after the kill | 416 | 0 | 279 | 0 |
+| Main mining | 35.2% | 71.9% | 35.2% | 72.2% |
+| Natural mining | 48.1% | 49.6% | 48.4% | 50.4% |
+| Probes lost | 23 | 12 | 14 | 6 |
+| Minerals gathered | 5,050 | 6,160 | 3,340 | 4,145 |
+| Net economy | 6,000 | 7,660 | 4,040 | 5,245 |
+
+Seven of the eight fewer deaths on fresh starts came from one east game, seed 5207796. On seed 5207793 west a Probe headed to the main at loop 197, turned back at 285 and died at 476. The control lost none. Net economy fell from 650 to 635 despite gathering 35 more minerals. No game reached the provisional target of 1,080. All games came from one Protoss defense on one map. The runtime tests check all three races, but the gameplay evidence is specific to this situation.
+
+**Next experiment.** Check transfer on independent games. Look for two fronts where both have local attackers, a mixed melee and ranged group, and a quiet control. A local threat can still recruit too many miners if distant attackers inflate the count. Compare local group size, attacks after the final local kill, time back to mining, losses and income by starting cohort. Test Terran and Zerg before drawing broader conclusions. Keep diagnostic drills separate from the release trial.
 
 ## Decide what changes next
 

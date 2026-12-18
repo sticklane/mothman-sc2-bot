@@ -19,7 +19,7 @@ def timing(row, events, unit_tag, orders):
     """First recorded group move, even if it precedes the kill. Neither implies arrival."""
     setup = row["two_base_setup"]
     main, natural = (setup[k]["xy"] for k in ("main", "natural"))
-    probes, reapers, deaths = set(), set(), {}
+    probes, home, reapers, deaths = set(), set(), set(), {}
     for e in events:
         if "m_unitTagIndex" not in e:
             continue
@@ -30,16 +30,26 @@ def timing(row, events, unit_tag, orders):
         elif e["_event"].endswith("SUnitBornEvent") and 0 < tick <= row["start_loop"]:
             point = e["m_x"], e["m_y"]
             unit = e["m_controlPlayerId"], e["m_unitTypeName"]
-            if unit == (1, b"Probe") and math.dist(natural, point) < math.dist(
-                main, point
-            ):
-                probes.add(tag)
+            if unit == (1, b"Probe"):
+                cohort = (
+                    probes
+                    if math.dist(natural, point) < math.dist(main, point)
+                    else home
+                )
+                cohort.add(tag)
             if unit == (2, b"Reaper"):
                 reapers.add(tag)
-    if not probes or len(probes) != setup["natural"]["workers"] or len(reapers) != 1:
-        raise ValueError("unexpected initial natural workers or Reaper count")
+    if (
+        not probes
+        or len(probes) != setup["natural"]["workers"]
+        or len(home) != setup["main"]["workers"]
+        or len(reapers) != 1
+    ):
+        raise ValueError("unexpected initial worker or Reaper count")
     death = deaths.get(next(iter(reapers)))
     move = None
+    recalls = []
+    attacks = []
     # Keep a trace for workers that died. A recorded selection cannot prove
     # that the unit accepted the command or moved along a particular path.
     casualties = {tag: [] for tag in probes if deaths.get(tag, 0) > row["start_loop"]}
@@ -50,6 +60,12 @@ def timing(row, events, unit_tag, orders):
         point = event["m_data"].get("TargetPoint")
         xy = [point["x"] / 4096, point["y"] / 4096] if point else None
         code = (ability.get("m_abilLink"), ability.get("m_abilCmdIndex"))
+        # Record the order separately from its effect. Workers can die
+        # during Recall and a later attack can be a legitimate response.
+        if code == (717, 0) and xy:
+            recalls.append({"loop": tick, "point": xy})
+        if death is not None and tick > death and code == (45, 0) and selected & home:
+            attacks.append({"loop": tick, "point": xy, "tags": sorted(selected & home)})
         for tag in selected & casualties.keys():
             if tick <= deaths[tag]:
                 casualties[tag].append({"loop": tick, "ability": code, "point": xy})
@@ -62,6 +78,8 @@ def timing(row, events, unit_tag, orders):
         ):
             move = tick
     return {
+        "recall_orders": recalls,
+        "main_attacks_after_kill": attacks if death is not None else None,
         "natural_casualties": [
             {"tag": tag, "death": deaths[tag], "orders": casualties[tag]}
             for tag in sorted(casualties, key=lambda t: (deaths[t], t))
@@ -103,6 +121,7 @@ def review(path):
         "workers_lost": row["workers_lost"],
         "minerals_gathered": row["minerals_gathered"],
         "net_econ_score": row["net_econ_score"],
+        "main_mining_pct": row["two_base"]["main"]["mining_uptime_pct"],
         "natural_mining_pct": row["two_base"]["natural"]["mining_uptime_pct"],
     }
 
@@ -133,16 +152,37 @@ def aggregate(pairs):
         raise ValueError("expected a single pair of distinct revisions")
     matched = [p for p in pairs if p["matched"]]
     timed = [p for p in matched if all(p[a]["delay_loops"] is not None for a in ARMS)]
+    killed = [
+        p
+        for p in matched
+        if all(p[a]["main_attacks_after_kill"] is not None for a in ARMS)
+    ]
     totals = {}
     for arm in ARMS:
         totals[arm] = {
             k: sum(p[arm][k] for p in matched) if matched else None
             for k in ("workers_lost", "minerals_gathered", "net_econ_score")
         }
+        for site in ("main", "natural"):
+            key = f"{site}_mining_pct"
+            totals[arm][f"mean_{key}"] = (
+                round(sum(p[arm][key] for p in matched) / len(matched), 2)
+                if matched
+                else None
+            )
+        totals[arm]["recall_orders"] = (
+            sum(len(p[arm]["recall_orders"]) for p in matched) if matched else None
+        )
+        totals[arm]["main_attacks_after_kill"] = (
+            sum(len(p[arm]["main_attacks_after_kill"]) for p in killed)
+            if killed
+            else None
+        )
         totals[arm]["delays"] = [p[arm]["delay_loops"] for p in timed]
     return {
         "matched": len(matched),
         "timed": len(timed),
+        "both_killed_reaper": len(killed),
         "totals": totals,
         "pairs": pairs,
     }

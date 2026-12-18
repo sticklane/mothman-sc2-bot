@@ -463,3 +463,40 @@
 (for ([mode '(distant approaching idle reinforce mixed death)])
   (test-case (format "Recheck the Zergling fight before holding the line, ~a" mode)
     (crossing-melee 'Zerg 1 mode)))
+
+;; A local fight ends while the other hall is still under attack.
+;; The remote force must neither retain these miners nor draft replacements.
+(test-case "Workers return to mining after the local ranged threat leaves"
+  (define (exercise race hall miner)
+    (define rt (make-live-bot-runtime #:race race))
+    (define (unit id type x y)
+      (hash 'id id 'type type 'x x 'y y 'hp 40 'max-hp 40 'build-progress 1.0))
+    (define workers
+      (for/list ([i (in-range 16)])
+        (hash-set* (unit (+ i 100) miner 36.0 (+ 36.5 (* i 0.45)))
+                   'order-ability-id 3666 'order-target-id (+ 8000 (modulo i 8)))))
+    (define minerals
+      (for/list ([i (in-range 8)])
+        (hash-set* (unit (+ 8000 i) 'mineral-field 34.0 (+ 36.5 i))
+                   'minerals 1500 'mineral-contents 1500)))
+    (define remote
+      (for/list ([i (in-range 6)]) (unit (+ i 300) 'marine 70.0 (+ 37.0 i))))
+    (define local (unit 400 'marine 37.0 40.0))
+    (define (step f attackers)
+      (define obs
+        (hash 'race race 'enemy-race 'Terran 'frame f 'base-x 40.0 'base-y 40.0
+              'natural-x 66.0 'natural-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+              'supply-used 16 'supply-cap 40 'minerals 0 'gas 0
+              'expansion-pads '((40.0 . 40.0) (66.0 . 40.0))
+              'ally-buildings (list (unit 200 hall 40.0 40.0) (unit 201 hall 66.0 40.0))
+              'mineral-patches minerals 'ally-units workers 'enemy-units attackers))
+      (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t)
+      (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+    (step 3000 '())
+    (check-equal? (step 3004 remote) '())
+    (check-true (pair? (step 3008 (cons local remote))))
+    (check-equal? (step 3012 remote) '())
+    (check-equal? (step 3016 remote) '()))
+  (for ([race '(Protoss Zerg Terran)] [hall '(nexus hatchery command-center)]
+        [miner '(probe drone scv)])
+    (exercise race hall miner)))

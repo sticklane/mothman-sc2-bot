@@ -752,7 +752,9 @@
          (define force (wave unit 10 x))
          (check-true (skip? force))
          (check-false (skip? force '(main) #t))
-         (check-false (skip? force '(main natural)))
+         ;; Another hall does not make a lethal walk safe.
+         (check-true (skip? force '(main natural)))
+         (check-false (skip? (wave unit 2 35.8) '(main natural)))
          (define front (hash-set* marine 'type 'zergling 'x x))
          (check-true (skip? (cons front force)))
          (check-false (skip? (cons (hash-set front 'x 35.8) force)))

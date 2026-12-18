@@ -213,8 +213,8 @@
   (check-equal? (picks #t) '(2)))
 
 ;; Hold a second line under fire after the main clears. Inject arrivals
-;; and feed each emitted Gather back into the next observation. This
-;; exercises the real defense roster, camera and command budget.
+;; and feed each emitted Gather back into the next observation. Leave
+;; defenders at the attacked base so the large pull is local to the raid.
 (test-case "A large defense pull leaves local mining open for free arrivals"
   (define rt (make-live-bot-runtime #:race 'Protoss))
   (define (unit tag type x y hp)
@@ -228,11 +228,12 @@
   (for ([dt (in-range 0 636 4)])
     (define arrived? (>= dt 244))
     (define workers
-      (for/list ([i (in-range 32)])
+      (for/list ([i (in-range 40)])
         (define tag (+ 100 i))
         (define home? (< i 16))
-        (define mining? (or home? (zero? dt) (hash-has-key? gathers tag)))
-        (hash-set* (unit tag 'probe (cond [home? 36.0] [arrived? 42.5] [else 69.0])
+        (define stays? (>= i 32))
+        (define mining? (or stays? home? (zero? dt) (hash-has-key? gathers tag)))
+        (hash-set* (unit tag 'probe (cond [home? 36.0] [stays? 71.0] [arrived? 42.5] [else 69.0])
                          (+ 36.5 (* 0.45 (modulo i 16))) 40)
                    'shield 20 'order-ability-id (cond [mining? 3666] [arrived? 0] [else 16])
                    'order-target-id (if mining?
@@ -241,7 +242,7 @@
     (define obs
       (hash 'race 'Protoss 'enemy-race 'Terran 'frame (+ 3332 dt)
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0 'natural-x 66.0 'natural-y 40.0
-            'minerals 0 'gas 0 'supply-used 32 'supply-cap 40 'worker-supply 32
+            'minerals 0 'gas 0 'supply-used 40 'supply-cap 48 'worker-supply 40
             'expansion-pads '((40.0 . 40.0) (66.0 . 40.0))
             'ally-buildings (list (unit 200 'nexus 40.0 40.0 1000) (unit 201 'nexus 66.0 40.0 1000))
             'mineral-patches patches 'ally-units workers 'enemy-units
@@ -251,6 +252,7 @@
     (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
     (define commands (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
     (define leases (hash-ref scratch 'v2-sticky-def-worker-tags '()))
+    (when arrived? (check-true (andmap (lambda (id) (>= id 132)) leases)))
     (for* ([cmd (in-list commands)]
            #:when (and arrived? (= (fairplay-unit-cmd-ability-id cmd) 3666))
            [tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 116 tag 131))
