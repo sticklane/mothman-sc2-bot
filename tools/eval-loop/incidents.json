@@ -1,4 +1,5 @@
 [
+ {"id":"reaper-approach","scenario":"sc2-runby-ro18-tvp-reaper-harass-probes","control":"sc2-runby-ro17-tvz-reaper-harass-drones","origin":"Three Reapers turned for home on the first move in 11 of 12 drills. Compare the approach, worker attacks and surviving raiders against both defenses.","status":"active"},
  {"id":"lurker-retreat","scenario":"sc2-real-p18-glaive-adept-oracle-revelation-vs-lurker-hydra","control":"sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra","origin":"Two paired losses against Lurkers and Hydralisks followed repeated reversals during retreat. Check both the Oracle and Disruptor armies.","status":"active"},
  {"id":"worker-rush-zerg","scenario":"sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Drones chased one retreating worker during a mass rush","status":"active"},
  {"id":"drone-stack-retention","scenario":"sc2-nc-06-drone-drill-stack-counter-vs-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Four Drones returned to mining with six enemy Probes still fighting","status":"active"},

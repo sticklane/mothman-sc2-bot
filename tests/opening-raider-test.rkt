@@ -12,7 +12,7 @@
   (hash 'id tag 'type sym 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
 
 (define (raid #:home [home 'far] #:type [type 'hellion] #:size [size 4]
-              #:workers [workers 16] #:guard [guard 'queen] #:hp [hp 90]
+              #:workers [workers 16] #:guard [guard 'queen] #:hp [hp (if (eq? type 'reaper) 60 90)]
               #:progress [progress 1.0] #:snapshot? [snapshot? #f] #:fog? [fog? #f] #:static? [static? #f])
   (define tower (if (symbol? static?) static? 'spine-crawler))
   (define race (if (memq type '(adept dark-templar)) 'Protoss 'Terran))
@@ -36,20 +36,26 @@
                                  (if static? (list (entity 56 tower 139.0 34.0 300)) '()))))
   (lambda (frame close? guards [seen workers] #:damage [damage 0] #:cooldown [cooldown 0.0]
           #:miners [miners #f] #:guards-at [guards-at '(140.0 . 35.0)]
-          #:detector [detector #f] #:revealed? [revealed? #f])
+          #:detector [detector #f] #:revealed? [revealed? #f]
+          #:escort [escort '()] #:trailer [trailer #f])
     (define units
       (for/list ([i (in-range size)])
-        (define u (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
-                          (+ (if close? 31.0 38.0) i) 90))
+        (define trailing? (and trailer (= i (sub1 size))))
+        (define u (entity (+ 100 i) type
+                          (if trailing? (car trailer) (+ (if close? 139.0 135.0) (* 0.1 i)))
+                          (if trailing? (cdr trailer) (+ (if close? 31.0 38.0) i))
+                          (if (eq? type 'reaper) 60 90)))
         (if (eq? type 'adept)
             (let ([remaining (if (zero? i) (- 140 damage) 140)])
               (hash-set* u 'weapon-cooldown-frames cooldown 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
                          'shield (max 0 (- remaining 70))))
             (if (eq? type 'dark-templar)
                 (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))
-                (hash-set* u 'hp hp 'weapon-cooldown-frames cooldown)))))
+                (hash-set* u 'hp (if (zero? i) (- hp damage) hp)
+                           'weapon-cooldown-frames cooldown)))))
     (define enemies
-      (append (if detector
+      (append escort
+              (if detector
                   (list (hash-set (entity 560 'overseer (car detector) (cdr detector) 200) 'flying? #t))
                   '())
               (for/list ([i (in-range guards)])
@@ -76,6 +82,65 @@
   (for/or ([cmd (in-list cmds)])
     (and (= 23 (fairplay-unit-cmd-ability-id cmd))
          (<= 700 (fairplay-unit-cmd-target-unit-tag cmd) 715))))
+
+;; These groups have reached the far base before seeing its mineral line.
+;; No proxy or additional recruits are available.
+(for* ([home '(far #f)] [guard '(stalker queen)])
+  (test-case (format "A small raid already at the base passes the ~a (home ~a)" guard home)
+    (define step (raid #:type 'reaper #:size 3 #:home home #:guard guard))
+    (define support
+      (if (eq? guard 'stalker)
+          (list (entity 620 'adept 141.0 36.0 140))
+          (for/list ([i (in-range 4)])
+            (entity (+ 620 i) 'zergling (+ 139.0 (modulo i 2)) (+ 35.0 (quotient i 2)) 35))))
+    (define (advance f)
+      (define-values (state priority? orders)
+        (step f (>= f 100) 1 (cond [(< f 96) 0] [(= f 96) 1] [else 16])
+              #:escort support #:miners '(142.0 . 29.0)))
+      (check-eq? state 'commit)
+      (check-not-false priority?)
+      orders)
+    (define approaches (for/list ([f (in-range 76 100 4)]) (advance f)))
+    (check-true
+     (for*/or ([orders (in-list approaches)] [c (in-list orders)])
+       (and (= 16 (fairplay-unit-cmd-ability-id c))
+            (> (fairplay-unit-cmd-target-x c) 142.5)
+            (< (fairplay-unit-cmd-target-y c) 33.5))))
+    (check-true (for/or ([f (in-range 100 144 4)]) (shoots-worker? (advance f))))
+    (define-values (_state priority? orders) (step 144 #t 4 #:escort support))
+    (check-false priority?)
+    (check-false (shoots-worker? orders))))
+
+(test-case "A hit before the first sighting breaks parity, a hit in firing range allows a shot"
+  (define support (list (entity 620 'adept 141.0 36.0 140)))
+  (for ([close? '(#f #t)])
+    (define step (raid #:type 'reaper #:size 3 #:guard 'stalker))
+    (define-values (_s active? _orders) (step 76 #f 1 0 #:escort support))
+    (check-not-false active?)
+    (define shots
+      (for/list ([f (in-range 80 116 4)])
+        (define-values (_state priority? cmds)
+          (step f close? 1 (if close? 16 0) #:escort support #:damage 13))
+        (check-equal? (and priority? #t) close?)
+        (shoots-worker? cmds)))
+    (check-equal? (and (memq #t shots) #t) close?)))
+
+(test-case "Keep incomplete waves and defended approaches out of worker focus"
+  (for ([step (list (raid #:type 'reaper #:size 1)
+                    (raid #:type 'reaper #:size 3 #:home 'near)
+                    (raid #:type 'reaper #:size 3 #:static? #t)
+                    (raid #:type 'reaper #:size 3 #:snapshot? #t)
+                    (raid #:type 'marine #:size 3)
+                    (raid #:type 'reaper #:size 3 #:hp 20))])
+    (define-values (_state priority? _cmds) (step 76 #f 1 0))
+    (check-false priority?))
+  ;; Keep the group center close while the last raider is outside the
+  ;; base perimeter. A unit back home can also have a different assignment.
+  (for ([trailer '((128.0 . 41.0) (39.0 . 135.0))])
+    (define-values (_state priority? _cmds)
+      ((raid #:type 'reaper #:size 3 #:guard 'stalker)
+       76 #f 1 0 #:trailer trailer #:escort (list (entity 620 'adept 141.0 36.0 140))))
+    (check-false priority?)))
 
 (for ([home '(far #f)])
   (test-case (format "Finish a raid already in range after shield damage (home ~a)" home)

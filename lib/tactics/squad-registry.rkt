@@ -1793,6 +1793,10 @@
   (define total (fp-unit-total-hp uh 1.0))
   (fl/ total (flmax 1.0 (flmax total (fp-unit-max-total-hp uh)))))
 
+(define (mobile-opening-raiders? ents)
+  (for/and ([ee (in-list ents)])
+    (memq (fp-entry-sym ee) '(hellion adept reaper))))
+
 ;; A raiding group can see the town hall before it sees a single miner.
 ;; Approach only until the far side should be visible to a member of the
 ;; group. Known defenses and local defender strength still govern the raid.
@@ -6821,6 +6825,22 @@
             (fl<= rspread0 reinf-cohere-r)
             (pair? base-pts)
             (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0))) ; physics: >30.0t cohesive forward squad already on map
+     ;; The convoy minimum keeps fresh units from crossing the map alone.
+     ;; A mobile group already together at an exposed enemy base has no
+     ;; crossing left. Give the regular raid controller the whole group.
+     (define (arrived-raid?)
+       (and (null? main-entries0)
+            (not home-breach?)
+            (> n-reinf0 1)
+            (fl<= rsup0 MIDGAME-RUNBY-MAX-COHORT-SUP)
+            (fl<= rspread0 reinf-cohere-r)
+            (or (null? base-pts)
+                (fl> (min-dist-to-own-bases rcx0 rcy0) OWN-TERRITORY-RADIUS-TILES))
+            (mobile-opening-raiders? reinf-entries0)
+            (for/or ([th (in-list (frame-perception-enemy-ths fp))])
+              (and (for/and ([ee (in-list reinf-entries0)])
+                     (arrived? ee (rec-x th) (rec-y th) HARASS-RETREAT-ENTER-DIST))
+                   (opening-raid-site fp owm th reinf-entries0 rcx0 rcy0 home-xy #f #t)))))
      (cond
        [split-forward-vanguard-only?
         ;; Only the units that can join count toward a viable wave.
@@ -6834,6 +6854,7 @@
             (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
        [(and (pair? reinf-entries0)
              (or already-forward-army?
+                 (arrived-raid?)
                  (and opening-rally (null? main-entries0)
                       (not corridor-blocked?)
                       (fl>= rsup0 CONVOY-MIN-SUPPLY)
@@ -8999,9 +9020,7 @@
               (fl<= sp80 cohere-r)
               (or (null? base-pts) (fl> (min-dist-to-own-bases cx cy) 38.0)) ; physics: home defense perimeter
               (let ()
-                (define mobile?
-                  (for/and ([ee (in-list ents)])
-                    (memq (fp-entry-sym ee) '(hellion adept reaper))))
+                (define mobile? (mobile-opening-raiders? ents))
                 (define detectors
                   (and (not mobile?) (hidden-templars?)
                        (for/hasheqv ([d (in-list (frame-perception-enemy-detectors fp))])
@@ -9401,10 +9420,14 @@
                         HARASS-RAIDER-RETREAT-DEFENDER-MIN
                         1.0)))
              HARASS-WORKER-FOCUS-DEFENDER-MAX))
+       ;; Match the approach and final targeting decisions at exact parity.
+       ;; Wounded groups and detached prongs retain their strict limits.
+       (define (within-worker-focus-limit? ratio)
+         (or (fl< ratio worker-focus-limit)
+             (and raid-base (fl= worker-focus-limit 1.0) (fl= ratio 1.0))))
        (define harass-pre-worker-focus?
          (and is-harass-prong?
-              (fl< (fl/ harass-pre-def-val (flmax 1.0 squad-est-val))
-                   worker-focus-limit)))
+              (within-worker-focus-limit? (fl/ harass-pre-def-val (flmax 1.0 squad-est-val)))))
        (define raw-best-clus
          (and (not defended-line)
               (not is-harass-prong?)
@@ -9680,7 +9703,7 @@
                      prev-lf))
                (define worker-focus?
                  (and (not new-latched?)
-                      (fl< def-ratio worker-focus-limit)))
+                      (within-worker-focus-limit? def-ratio)))
                (values new-latched? min-td eff-lf def-ratio overwhelmed-115? worker-focus?))))
        (when is-harass-prong?
          (define tm-hw (hash-ref (squad-registry-tether-map reg) 0 #f))
