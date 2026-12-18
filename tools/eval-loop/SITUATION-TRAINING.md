@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-Start with [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+Start with [when miners can safely return](#when-can-miners-safely-return) and [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. The learning check requires PyTorch. It saves offline checkpoints and leaves the scheduler, release queue and deployed weights alone.
 
@@ -203,6 +203,41 @@ job="$arena/eval-loop/runtime/checks/fronts-1049/recover.json"
 ```
 
 The output shows the local workers, evacuation state, saturation hold and commands. In this test the first Gather for all 11 Drones moved from loop 15560 to 15516. This diagnostic starts with a fresh standard runtime and skips from the opening to loop 15000. Commands do not affect later observations. Validate worker survival, harvest recovery and match results in real games before promotion.
+
+## When can miners safely return?
+
+Use a training replay to choose a decision that rarely gets repeated. In 5212281 raiders visibly withdrew. An earlier Gather command on the saved frames leaves two questions open. Will workers actually mine sooner? What happens if the raiders come back while the main is still under attack?
+
+The six synthetic drills in `tools/withdrawal.json` give Protoss, Terran and Zerg 12 workers per base. A Reaper attacks the main throughout. Three Marines attack the natural and leave at loop 56. In half the drills they return at 280. All end at 560. A stationary spotter helps the defender see the withdrawal. The spotter differs by race. Compare the same race and scenario across versions. These games isolate the decision and cannot count as exact matches to validation replays.
+
+From the repository root, run the panel with the existing arena snapshots. The harness must include this catalog. Omit `--run` to freeze the current tree and inspect the plan. For a single drill use its exact ID in place of `all`.
+
+```bash
+arena="$HOME/sc2-local-arena"
+old=candidate-c49149f149a388df51b1
+new=candidate-5daf2006ba82dfee419e
+plan=$(python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+  --baseline "$old" --withdrawal all --seed 5214327)
+harness=$(python3 -c 'import json,sys,pathlib; print(pathlib.Path(json.load(open(sys.argv[1]))["snapshot"]).name)' "$plan/candidate-plan.json")
+python3 -B tools/eval-loop/parallel_practice.py "$arena" --seed 5214327 \
+  --baseline "$old" --candidate "$new" --harness "$harness" --withdrawal all --run
+```
+
+The run prints its directory before playing. Read `withdrawal.json` there, including the paths to both replays. Even with the same seed a spawn or a mining position may differ. The command reports an incomplete comparison in that case. Preserve both sides. Repeat with the same inputs and collect the run folders under a dedicated directory. Recompute across those runs with `python3 -B tools/eval-loop/withdrawal.py "$directory" "$old" "$new"`. It pairs observations in path order within a recorded start. Check the unmatched and excluded lists. Track how many pairs each scenario contributes. Baseline repeats reuse games to estimate variability.
+
+The start includes map, seed, both halls, unit positions, worker orders and attack timing. The worker runner also checks the map, catalog, image and harness identity. Equal recorded starts can still diverge. Count visible Marines beyond 16 tiles separately from accepted retreat orders. Check for a Marine within 11 tiles after the return order. Visibility alone cannot tell us whether the tactical rule fired.
+
+Track the original natural workers. Every four loops count workers within 11 tiles of the hall whose current order is mining. Integrate from loop 56 to 560. Check how often mining drops to zero after six workers resume. New captures also count these workers at the main, current mining orders anywhere and main workers mining near the natural. Older captures leave those fields unknown. A mining order can involve travel. Read both bases' worker deaths and the whole player's collected minerals alongside the order counts.
+
+### Results on Dec 18
+
+In `checks/withdrawal-1111/eight.json`, 72 SC2 games gave 17 matched pairs across two seeds. The other 38 games lacked a partner with the same recorded start. The candidate gathered 150 more minerals in total. Ten repeat pairs of the baseline differed by 25 minerals per pair on average in absolute terms. The candidate lost one more worker at the natural and six fewer at the main.
+
+The next seed tested both spawns in 24 games. Seven pairs matched and ten games had no match. Both versions gathered 435 minerals in those pairs. Worker losses fell from nine to six, but natural mining time fell in six of seven pairs. In one ZvT withdrawal six Drones resumed at loop 232 instead of 324. By loop 400 all twelve had left the natural. Both games ended with 80 minerals collected. Review the orders and the other base before crediting an earlier restart.
+
+An eight-game ZvT follow-up used the same seed and recorded worker movement between bases. Three pairs matched. In the return pair the old version lost three workers at the natural. The candidate lost three at the main. Read `routes.json` for the replay paths. In each withdrawal pair the candidate collected fewer minerals. These repeats share starts with the previous panel. Keep them separate.
+
+Keep random practice as a control. Test predictions on fresh opponents and maps at equal practice budgets. Reserve validation for scoring. A drill can reveal an execution problem even when it adds no new validation matches. These results provide no reason to promote weights or infer a ladder gain.
 
 ## Two bases under attack
 

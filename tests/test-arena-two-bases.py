@@ -138,6 +138,52 @@ class TwoBaseTest(unittest.TestCase):
         site.terrain = "mineral-line-harass"
         self.assertIsNone(arena.TwoBaseDefense.locate(terrain, obs, (0, 0), [(-7, 0)]))
 
+    def test_withdrawal_catalog_and_phase_boundaries(self):
+        drills = arena.load_scenarios(str(TOOLS / "withdrawal.json"))
+        self.assertEqual(len(drills), 6)
+        self.assertFalse(arena.validate_scenarios(drills))
+        for schedule in ([0, 80], [56, 56], [56, 561], [True, 56], "16"):
+            self.assertTrue(
+                arena.validate_scenarios(
+                    [replace(drills[0], p2_natural_withdraw=schedule)]
+                )
+            )
+        self.spec = replace(self.spec, p2_natural_withdraw=[56, 280])
+        self.start()
+        self.assertEqual(self.drill.phase("main", 140), "attack")
+        self.assertEqual(
+            [self.drill.phase("natural", n) for n in [55, 56, 279, 280]],
+            ["attack", "withdraw", "withdraw", "return"],
+        )
+        self.drill.withdraw[1] = self.spec.max_loops
+        self.assertEqual(self.drill.phase("natural", self.spec.max_loops), "withdraw")
+
+    def test_withdrawal_evidence_and_confirmation(self):
+        self.spec = replace(self.spec, p2_natural_withdraw=[56, 280])
+        self.start()
+        self.workers[-1].orders.insert(0, NS(ability_id=16))
+        self.workers[-2].pos.x = 0
+        self.workers[0].pos.x = 25
+        self.drill.observe(self.workers, 56)
+        enemy = self.theirs[-1]
+        enemy.alliance = 4
+        enemy.display_type = 2
+        self.drill.evidence([enemy], self.workers, 56, 20)
+        sample = self.drill.intervals[0]
+        self.assertIsNone(sample["nearest"])
+        self.assertEqual(sample["local_mining"], 14)
+        self.assertEqual(sample["local_workers"], 15)
+        self.assertEqual(sample["cohort_mining"], 15)
+        self.assertEqual(sample["mining_at_main"], 1)
+        self.assertEqual(sample["incoming_mining"], 1)
+        enemy.display_type = 1
+        self.drill.evidence([enemy], self.workers, 60, 25)
+        self.assertEqual(self.drill.intervals[1]["nearest"], 8)
+        for phase in ("return", "withdraw", "attack"):
+            self.assertFalse(self.drill.report(set(range(32)))["two_base_valid"])
+            self.drill.accepted[phase] += 1
+        self.assertTrue(self.drill.report(set(range(32)))["two_base_valid"])
+
     def test_isolation_and_missing_arm(self):
         self.assertFalse(arena.validate_scenarios([self.spec]))
         self.assertTrue(arena._needs_isolated_batch(self.spec))

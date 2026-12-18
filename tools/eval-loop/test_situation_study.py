@@ -95,6 +95,9 @@ class StudyTests(unittest.TestCase):
             path = self.root / "snapshots/eval-loop" / name
             (path / "tools").mkdir(parents=True)
             if name == "shared":
+                (path / "tools/withdrawal.json").write_bytes(
+                    (Path(__file__).parents[1] / "withdrawal.json").read_bytes()
+                )
                 (path / "tools/parallel-defense.json").write_text(
                     '{"scenarios":[{"id":"dual"}]}'
                 )
@@ -121,6 +124,14 @@ class StudyTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "expected one"):
                 plan(self.root, 2, "old", "new", "shared", guard="missing")
+            for choice, count in (("all", 6), ("sc2-def-dual-pvt-return", 1)):
+                folder, arms = plan(
+                    self.root, 2, "old", "new", "shared", withdrawal=choice
+                )
+                ids = json.loads((folder / "ids.json").read_text())["scenario_ids"]
+                self.assertEqual(len(ids), count)
+                self.assertIn("sc2-def-dual-pvt-return", ids)
+                self.assertIn("--paired-reference", arms["candidate"])
             selected, _ = plan(self.root, 2, "old", "new", "shared", guard="second")
             self.assertEqual(
                 json.loads((selected / "ids.json").read_text()),

@@ -11,6 +11,7 @@ import freeze
 from drill_worker import valid_start, write_json
 from loop import read
 from tactics import summarize
+from withdrawal import SCENARIOS, analyze
 
 HERE = Path(__file__).resolve().parent
 
@@ -36,8 +37,9 @@ def plan(
     start=None,
     transfer=None,
     guard=None,
+    withdrawal=None,
 ):
-    if guard and transfer:
+    if sum(bool(option) for option in (guard, transfer, withdrawal)) > 1:
         raise ValueError("select one experiment")
     if start is not None and not valid_start(start):
         raise ValueError("expected two finite start coordinates")
@@ -59,7 +61,9 @@ def plan(
     shared = snapshot(freeze.ROOT, harness) if harness else arms["candidate"]
     runner = shared / "tools/sc2-tactics-arena.py"
     catalog = runner.with_name(
-        "parallel-guards.json"
+        "withdrawal.json"
+        if withdrawal
+        else "parallel-guards.json"
         if guard
         else "parallel-transfer.json"
         if transfer
@@ -70,8 +74,12 @@ def plan(
         for s in read(catalog)["scenarios"]
         if (not transfer or s["our_race"] == transfer)
         and (not guard or s["id"] == guard)
+        and (not withdrawal or withdrawal in ("all", s["id"]))
     ]
-    if len(ids) != 1:
+    if withdrawal == "all":
+        if len(set(ids)) != 6 or len(ids) != 6:
+            raise ValueError("expected six distinct withdrawal scenarios")
+    elif len(ids) != 1:
         raise ValueError("expected one two-base scenario for the selected race")
     subprocess.run(
         [
@@ -154,9 +162,23 @@ def run(out, commands):
             check_start(out)
     rows = summarize(out / "candidate/arena.json", out / "baseline/arena.json")
     write_json(out / "comparison.json", rows)
-    if {r["id"] for r in rows} != set(read(out / "ids.json")["scenario_ids"]) or any(
-        r["delta"] is None for r in rows
-    ):
+    ids = set(read(out / "ids.json")["scenario_ids"])
+    if ids & SCENARIOS.keys():
+        revisions = [
+            Path(read(out / f"{arm}-plan.json")["snapshot"]).name
+            for arm in ("baseline", "candidate")
+        ]
+        study = analyze(out, *revisions)
+        write_json(out / "withdrawal.json", study)
+        if (
+            study["excluded"]
+            or study["unmatched"]
+            or {p["scenario"] for p in study["pairs"]} != ids
+        ):
+            raise RuntimeError(
+                f"incomplete withdrawal comparison, inspect {out}/withdrawal.json"
+            )
+    if {r["id"] for r in rows} != ids or any(r["delta"] is None for r in rows):
         raise RuntimeError(
             f"incomplete or excluded pair, inspect {out}/comparison.json"
         )
@@ -190,6 +212,7 @@ def main():
         choices=("Terran", "Zerg"),
         help="run a synthetic defense for this race",
     )
+    panel.add_argument("--withdrawal", help="exact ID from withdrawal.json or all")
     args = p.parse_args()
     out, commands = plan(
         args.arena.resolve(),
@@ -200,6 +223,7 @@ def main():
         args.start,
         args.transfer,
         args.guard,
+        args.withdrawal,
     )
     print(out, flush=True)
     if args.run:

@@ -1734,6 +1734,7 @@ class SkirmishSpec:
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_feint_loops: int | None = None  # zero runs the direct attack control
+    p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
 
 
 @dataclass
@@ -1965,6 +1966,9 @@ class TwoBaseDefense:
         self.setup = {}
         self.cohorts = {}
         self.assignment = {}
+        self.withdraw = None
+        self.intervals = []
+        self.accepted = Counter()
         self.orders = Counter()
         self.active = Counter()
         self.windows = {}
@@ -1995,7 +1999,7 @@ class TwoBaseDefense:
     def nearest(self, unit):
         return min(self.centers, key=lambda k: math.dist(self.centers[k], (unit.pos.x, unit.pos.y)))
 
-    def start(self, scen, ours, theirs, raw, dummy):
+    def start(self, scen, ours, theirs, raw, dummy, loop=None, seed=None, map_name=None):
         self.errors = [] if dummy else ["missing current attacker observation"]
         for key, own, enemy in (("main", scen.p1_units, scen.p2_units),
                                 ("natural", scen.p1_natural_units, scen.p2_natural_units)):
@@ -2023,6 +2027,48 @@ class TwoBaseDefense:
             if not any(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
                 self.errors.append(f"{key} no mining orders")
         self.valid = not self.errors
+        self.limit = scen.max_loops
+        self.withdraw = scen.p2_natural_withdraw
+        if self.withdraw:
+            self.setup["natural"].update(start_loop=loop, seed=seed, map=map_name)
+            site = build_site_from_mineral_positions(self.centers["natural"], self.patches["natural"])
+            self.destination = (site.cx + 24 * site.ux, site.cy + 24 * site.uy)
+            for key in self.centers:
+                self.setup[key]["miners"] = sorted(
+                    (w.unit_type, w.pos.x, w.pos.y, w.orders[0].ability_id if w.orders else 0)
+                    for w in ours if w.tag in self.cohorts[key]
+                )
+
+    def phase(self, key, elapsed):
+        if not self.withdraw or key != "natural" or elapsed < self.withdraw[0]:
+            return "attack"
+        return "withdraw" if elapsed < self.withdraw[1] or self.withdraw[1] == self.limit else "return"
+
+    def evidence(self, raw, workers, elapsed, minerals):
+        """Record the defender's view. Moving beyond vision does not prove withdrawal."""
+        if not self.withdraw:
+            return
+        center = self.centers["natural"]
+        visible = [u for u in raw if u.alliance == 4 and u.display_type == 1
+                   and self.assignment.get(u.tag) == "natural"]
+        cohort = [w for w in workers if w.tag in self.cohorts["natural"]]
+        def near(w, site):
+            return math.dist(self.centers[site], (w.pos.x, w.pos.y)) <= 11
+        local = [w for w in cohort if near(w, "natural")]
+        at_main = [w for w in cohort if near(w, "main")]
+        mining = {w.tag for w in workers if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS}
+        self.intervals.append({
+            "loop": elapsed, "visible": len(visible),
+            "workers": len(cohort), "local_workers": len(local),
+            "at_main": len(at_main),
+            "mining_at_main": sum(w.tag in mining for w in at_main),
+            "cohort_mining": sum(w.tag in mining for w in cohort),
+            "incoming_mining": sum(w.tag in mining and w.tag in self.cohorts["main"] and near(w, "natural")
+                                   for w in workers),
+            "nearest": min((math.dist(center, (u.pos.x, u.pos.y)) for u in visible), default=None),
+            "local_mining": sum(w.tag in mining for w in local),
+            "minerals": minerals,
+        })
 
     def attacks(self, army, visible):
         """Use the dummy's visible workers only. Advance to that line if unseen."""
@@ -2074,6 +2120,18 @@ class TwoBaseDefense:
         if not self.samples:
             errors.append("missing mining observations")
         errors.extend(f"{key} no accepted attacks" for key in self.centers if not self.orders[key])
+        if self.withdraw:
+            for phase in ("attack", "withdraw", "return"):
+                if phase == "return" and self.withdraw[1] == self.limit:
+                    continue
+                if not self.accepted[phase]:
+                    errors.append(f"natural no accepted {phase} orders")
+            if not self.intervals:
+                errors.append("missing withdrawal observations")
+            stats["natural"]["withdrawal"] = {
+                "schedule": self.withdraw, "destination": self.destination,
+                "orders": dict(self.accepted), "observations": self.intervals,
+            }
         return {"two_base_setup": self.setup, "two_base": stats,
                 "two_base_errors": errors, "two_base_valid": self.valid and not errors}
 
@@ -2586,6 +2644,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             focus_check=sc.get("focus_check"),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
+            p2_natural_withdraw=sc.get("p2_natural_withdraw"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
@@ -2663,6 +2722,12 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                         or any(UNIT_IDS[u] in WORKER_IDS | STRUCTURE_IDS | PURE_UNARMED_IDS for u, *_ in attackers)
                         or any(n < 1 or not math.hypot(x, y) <= 12 for _, n, x, y in defenders + attackers)):
                     errs.append(f"{s.id}: both bases require workers and mobile attackers within 12 tiles")
+        retreat = s.p2_natural_withdraw
+        if retreat is not None and not (
+            s.p1_natural_units and isinstance(retreat, list) and len(retreat) == 2
+            and all(type(t) is int for t in retreat) and 0 < retreat[0] < retreat[1] <= s.max_loops
+        ):
+            errs.append(f"{s.id}: p2_natural_withdraw needs two bases and ordered exit and return loops")
         if s.p2_feint_loops is not None and (
             not 0 <= s.p2_feint_loops < s.max_loops
             or not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
@@ -6040,16 +6105,25 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if dual and dual.assignment and obs.game_loop > dstate["fight_start_loop"]:
                                         targets = [u for u in obs.raw_data.units if u.display_type == 1 and u.alliance == 4]
                                         attacks = list(dual.attacks(my_u, targets))
+                                        elapsed = int(obs.game_loop) - dstate["fight_start_loop"]
                                         for key, group, tag, point in attacks:
+                                            leaving = dual.phase(key, elapsed) == "withdraw"
+                                            if leaving:
+                                                tag, point = None, dual.destination
                                             target = ({"target_unit_tag": tag} if tag else
                                                       {"target_world_space_pos": common_pb2.Point2D(x=point[0], y=point[1])})
                                             acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
-                                                unit_command=raw_pb2.ActionRawUnitCommand(ability_id=23, unit_tags=group, **target)
+                                                unit_command=raw_pb2.ActionRawUnitCommand(ability_id=16 if leaving else 23, unit_tags=group, **target)
                                             )))
                                         if acts_p2:
                                             response = await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
                                             for (key, *_), code in zip(attacks, response.action.result):
                                                 if code == 1:  # ActionResult.Success
+                                                    phase = dual.phase(key, elapsed)
+                                                    if key == "natural":
+                                                        dual.accepted[phase] += 1
+                                                    if phase == "withdraw":
+                                                        continue
                                                     dual.orders[key] += 1
                                                     dual.setup[key].setdefault(
                                                         "first_attack_loop", int(obs.game_loop) - dstate["fight_start_loop"]
@@ -6880,6 +6954,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if sample:
                                         for unit in sample["p1"] + sample["p2"]:
                                             unit["value"] = UNIT_VALUES.get(UNIT_IDS.get(unit["type"]))
+                        if scen.p2_natural_withdraw and rec.get("two_base") and args.save_replay_path:
+                            rec["two_base"]["natural"]["withdrawal"]["replay"] = Path(args.save_replay_path).name
                         dstate["results"].append(rec)
                         if getattr(args, "stream_jsonl", ""):
                             append_stream_jsonl_record(
@@ -7137,7 +7213,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     debug=[debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=[u.tag for u in rem_u]))]
                                                 )
                                             ))
-                                        elif dstate["p2_clear_ok"] and gl >= dstate["phase_start_loop"] + 4:
+                                        # Both controllers clear their starts asynchronously.
+                                        # Give withdrawal trials the same warmup boundary.
+                                        elif (dstate["p2_clear_ok"]
+                                              and gl >= dstate["phase_start_loop"] + 4
+                                              and (not next_sc or not next_sc.p2_natural_withdraw or gl >= 20)):
                                             scen = scenarios[dstate["scen_idx"]]
                                             need_p2_mtags = bool(scen.use_p2_main_base or scen.p2_worker_micro != "brawl")
                                             if need_p2_mtags and not dstate["p2_main_mineral_tags"] and gl < dstate["phase_start_loop"] + 28:
@@ -7991,6 +8071,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["warmup_p1_mine_issued"] = True
                                         # 40f when exact p1_minerals bank requested (< 1 return trip so bank stays exact!), 48f otherwise
                                         wu_loops = 40 if scen.p1_minerals > 0 else 48
+                                        if scen.p2_natural_withdraw:
+                                            # Observe active orders before the first cargo return.
+                                            wu_loops = 8
                                         if gl >= dstate["phase_start_loop"] + wu_loops:
                                             _advance_pipeline("mine_warmup", scen, gl, obs)
 
@@ -8298,7 +8381,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     focus.valid = False
                                                 dstate["focus"] = focus
                                             if dstate.get("dual"):
-                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, opp_mode == "dummy" and p2_obs_fresh)
+                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, opp_mode == "dummy" and p2_obs_fresh, gl, args.duel_seed, args.map)
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
@@ -8551,6 +8634,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
                                                 if dstate.get("dual"):
                                                     dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"])
+                                                    dstate["dual"].evidence(obs.raw_data.units, cur_ws,
+                                                                             gl - dstate["fight_start_loop"],
+                                                                             dstate["econ_cur_minerals"])
                                                 sample_mining(dstate, cur_ws, gl)
                                             elif scen.scoring_mode == "non-combat" and isinstance(dstate.get("nc"), dict) and dstate["nc"]:
                                                 nc = dstate["nc"]
