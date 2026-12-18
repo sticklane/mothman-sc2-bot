@@ -7,7 +7,13 @@ from contextlib import closing
 from pathlib import Path
 
 from decision_mining import credited_losses
-from decision_pairs import contact_history, signature
+from decision_pairs import (
+    attackers,
+    contact_history,
+    local_forces,
+    sampled_attack,
+    signature,
+)
 from decision_risk import ARENA_BUILD
 from ladder_worker import reviewed_pairs
 from loop import digest, read, sha
@@ -319,8 +325,15 @@ def trial_profile(visits, history):
         }
 
 
-def coverage(ladder, families, contexts, training):
-    """Current overlap only. Local runs may have happened after a ladder game."""
+def force_key(context, detail, ctx):
+    # Keep the contact signature (including static defenses), without
+    # count bands. A scout or absent attacker cannot confirm a fight.
+    if not ctx.get("scout") and sampled_attack(ctx) and ctx["threat"] in attackers(ctx):
+        return context, detail[0]
+
+
+def coverage(ladder, families, contexts, training, samples):
+    """Replay local coverage growth against one fixed sample of ladder visits."""
     rows = {}
     seen = set()
     for r in ladder:
@@ -333,9 +346,11 @@ def coverage(ladder, families, contexts, training):
         seen.add(key)
         label, build, detail = state
         entry, match, role, threat, site, phase, _ = family
-        if training.get((label[1:], build, detail)):
+        context = (family, r["opening"], activity(r["context"]))
+        batches = training.get((label[1:], build, detail))
+        if batches:
             level = "detail"
-        elif (family, r["opening"], activity(r["context"])) in contexts:
+        elif context in contexts:
             level = "context"
         elif family in families:
             level = "type"
@@ -358,8 +373,37 @@ def coverage(ladder, families, contexts, training):
                 "damage": set(),
                 "wins": set(),
                 "visits": 0,
+                "first": {},
+                "sampled": 0,
+                "similar": 0,
             }
         row = rows[group]
+        # Audit sensitivity to count bands separately. Missing attackers
+        # cannot establish that similar forces were actually present.
+        ctx = r["context"]
+        key = force_key(context, detail, ctx)
+        if key is not None:
+            row["sampled"] += 1
+            row["similar"] += int(
+                any(
+                    local_forces(ctx, other) is not None
+                    for other in samples.get(key, ())
+                )
+            )
+        # A visit can reach several milestones in one batch. Repeated windows
+        # or parallel games in that batch cannot earn a second batch.
+        milestones = {}
+        if family in families:
+            milestones["type"] = families[family]
+        if context in contexts:
+            milestones["context"] = contexts[context]
+        if batches:
+            ordered = sorted(batches)
+            milestones["detail"] = ordered[0]
+            if len(ordered) > 1:
+                milestones["repeat"] = ordered[1]
+        for milestone, batch in milestones.items():
+            row["first"].setdefault(batch, Counter())[milestone] += 1
         mid = r["mid"]
         row["visits"] += 1
         hurt = (
@@ -465,7 +509,8 @@ def summarize(records, ladder=(), trial=None, *, templates=None):
     training = defaultdict(set)
     first_opponent = {}
     families = {}
-    contexts = set()
+    contexts = {}
+    samples = defaultdict(list)
     repeats = {}
     rematches = {}
     slices = defaultdict(Counter)
@@ -516,7 +561,10 @@ def summarize(records, ladder=(), trial=None, *, templates=None):
             first_opponent.setdefault((detail, enemy), batch)
             families.setdefault(family, batch)
             context = (family, r["opening"], activity(ctx))
-            contexts.add(context)
+            contexts.setdefault(context, batch)
+            force = force_key(context, state[2], ctx)
+            if force is not None:
+                samples[force].append(ctx)
             if trial and batch in trial["earlier"]:
                 for key in (family, context, detail):
                     pretrial[key].setdefault(
@@ -611,7 +659,7 @@ def summarize(records, ladder=(), trial=None, *, templates=None):
     return {
         "rows": rows,
         "diagnostics": ladder_drills(ladder, training, templates) if templates else {},
-        "ladder": coverage(ladder, families, contexts, training),
+        "ladder": coverage(ladder, families, contexts, training, samples),
         "trial": trial
         and {
             "snapshots": trial["snapshots"],

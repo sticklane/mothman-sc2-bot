@@ -53,6 +53,18 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <input type="search" id="lp-query" placeholder="Threat, site or phase" aria-label="Ladder threat, site or phase">
 </div>
 <p id="lp-total"></p>
+<section id="lp-growth" hidden>
+<div class="row"><strong>What did local play add?</strong>
+<select id="lp-span" aria-label="Local training batches per period"><option value="10">10 batches</option><option value="25">25 batches</option><option value="50">50 batches</option></select></div>
+<p id="lp-gain"></p>
+<div class="scroll"><table><thead><tr><th>Local match</th><th>Before both periods</th><th id="lp-previous"></th><th id="lp-recent"></th><th>Covered now</th></tr></thead><tbody id="lp-growth-rows"></tbody></table></div>
+<small>Each column uses the same ladder visits selected above. Gains count visits that reached each level for the first time. A detailed match also counts toward context and type. Repeat requires a detailed match in a second training batch, which can include the same opponent. These counts measure exposure. Check held-out results for learning.</small>
+<div id="lp-forces" hidden>
+<p id="lp-sample"></p>
+<small>This separate check requires the named attacker in both samples. It keeps the context, contact history and static defenses, then allows overlapping units with up to a twofold difference in numbers on each side. Mixed attacks must share an escort type. Sparse samples can leave an attack unverified even if the recorded details match.</small>
+</div>
+</section>
+<strong>Closest match today</strong>
 <div class="scroll"><table><thead><tr><th>Closest local match</th><th>Visits</th><th>Share</th><th>Games</th><th>Games with worker loss</th><th>Of those, wins</th></tr></thead><tbody id="lp-counts"></tbody></table></div>
 <p><small>Type matches build, matchup, role, threat, site and phase. Context adds the recorded opening and the presence of other defenses, raids or field contacts in the previous 30 seconds. Detail also checks local units and force sizes in bands, or the economy at the same time. Sparse tracker samples can miss similarities. One visit per distinct situation per game.</small></p>
 <div class="row">
@@ -306,11 +318,38 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.ladder?.length){
  const gaps=data.filter(r=>r.level==='missing')
  el('title').textContent='Which ladder situations are missing locally? '+num(visits(gaps))+' visits in '+num(count(gaps,'games'))+' games'
  let limit=15
+ function growth(rows,total){
+  const span=Number(el('span').value)
+  const history=EXPOSURE.history.filter(r=>r.split==='train')
+  el('growth').hidden=!total||!rows.every(r=>r.first)||!history.length
+  if(el('growth').hidden)return
+  const previous=history.slice(-2*span,-span), recent=history.slice(-span)
+  const heading=h=>h.length?h.length+' batches · '+num(h.reduce((n,r)=>n+r.games,0))+' games':'No batches'
+  el('previous').textContent='Previous · '+heading(previous)
+  el('recent').textContent='Latest · '+heading(recent)
+  const bins=new Map(history.map((r,i)=>[String(r.batch),i<history.length-2*span?0:i<history.length-span?1:2]))
+  const counts={type:[0,0,0],context:[0,0,0],detail:[0,0,0],repeat:[0,0,0]}
+  for(const r of rows)for(const [batch,values] of Object.entries(r.first)){
+   for(const [k,n] of Object.entries(values))counts[k][bins.get(batch)]+=n
+  }
+  el('gain').textContent='The latest '+recent.length+' batches added detailed matches for '+num(counts.detail[2])+' of '+num(total)+' ladder visits.'
+  const combat=rows.filter(r=>['defend','raid'].includes(r.role))
+  const sampled=combat.reduce((n,r)=>n+r.sampled,0), similar=combat.reduce((n,r)=>n+r.similar,0)
+  el('forces').hidden=!combat.length
+  el('sample').textContent='The tracker recorded the named attacker in '+num(sampled)+' of '+num(visits(combat))+' raid or defense visits. Of those, '+num(similar)+' faced similar forces in local play.'
+  const labels={type:'Type',context:'Context',detail:'Detail',repeat:'Repeat'}
+  el('growth-rows').innerHTML=Object.entries(labels).map(([k,label])=>{
+   const [before,prior,latest]=counts[k], now=before+prior+latest
+   const cells=[label,num(before),previous.length?'+'+num(prior):'n/a','+'+num(latest),num(now)+' ('+(100*now/total).toFixed(1)+'%)']
+   return '<tr>'+cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>'
+  }).join('')
+ }
  function renderLadder(){
   const q=el('query').value.trim().toLowerCase()
   const rows=data.filter(r=>fields.every(k=>!el(k).value||String(r[k])===el(k).value)&&
     [r.threat,r.site,r.phase].join(' ').toLowerCase().includes(q))
   const total=visits(rows)
+  growth(rows,total)
   el('total').textContent=total?num(total)+' visits across '+num(count(rows,'games'))+' ladder games.':'No ladder visits match these filters.'
   el('counts').innerHTML=Object.entries(choices).map(([level,label])=>{
    const xs=rows.filter(r=>r.level===level), n=visits(xs)
@@ -331,7 +370,7 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.ladder?.length){
   }).join('')
   el('more').hidden=selected.length<=limit
  }
- for(const k of [...fields,'query','level','wins']) el(k).oninput=()=>{limit=15;renderLadder()}
+ for(const k of [...fields,'query','level','wins','span']) el(k).oninput=()=>{limit=15;renderLadder()}
  el('more').onclick=()=>{limit+=30;renderLadder()}
  el('rows').onclick=focusReplay
  renderLadder()

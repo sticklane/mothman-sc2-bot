@@ -372,6 +372,57 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(rows[4]["wins"], [13, 14])
         self.assertEqual(rows[5]["build"], 2)
 
+    def test_ladder_coverage_grows_only_with_distinct_training_batches(self):
+        games = [
+            example("01", "a", opening="unknown"),
+            example("02", "b"),
+            example("03", "c", split="validation"),
+            example("04", "d"),
+            example("04", "e"),
+            example("05", "f", baseBuild=2),
+            example("06", "g"),
+            example("07", "h"),
+        ]
+        games[1]["context"]["sample"][1]["Zergling"] = 10
+        visit = example("00", "x", mid=1, result=1)
+        probes = [visit, dict(visit, seq=2), dict(visit, replay="y", mid=2)]
+        self.assertEqual(summarize([], probes)["ladder"][0]["first"], {})
+        row = summarize(games, probes)["ladder"][0]
+        self.assertEqual(row["visits"], 2)
+        self.assertEqual(
+            row["first"],
+            {
+                "01": {"type": 2},
+                "02": {"context": 2},
+                "04": {"detail": 2},
+                "06": {"repeat": 2},
+            },
+        )
+
+    def test_similar_forces_require_evidence_and_preserve_context(self):
+        visit = example(0, "x", mid=1, result=1)
+        train = example(1, "a")
+        train["context"]["sample"][1]["Zergling"] = 8
+
+        def counts(game):
+            row = summarize([game], [visit])["ladder"][0]
+            return row["level"], row["sampled"], row["similar"]
+
+        self.assertEqual(counts(train), ("context", 1, 1))
+        self.assertEqual(counts(dict(train, split="validation")), ("missing", 1, 0))
+        self.assertEqual(counts(dict(train, opening="other")), ("type", 1, 0))
+        for change in [
+            {"static": ["PhotonCannon"]},
+            {"parallel": [0, 1, 0]},
+            {"sample": [{"Zealot": 1}, {"Zergling": 9}]},
+            {"sample": [{"Zealot": 1}, {"Zergling": 4, "Roach": 1}]},
+        ]:
+            self.assertEqual(
+                counts(dict(train, context=train["context"] | change))[2], 0
+            )
+        visit["context"]["sample"][1].clear()
+        self.assertEqual(counts(train), ("context", 0, 0))
+
     def test_damage_counts_games_and_links_first_damaging_visit(self):
         safe = example(1, "a", mid=1, result=1)
         hit = example(1, "a", 2, seq=3, mid=1, result=1)
