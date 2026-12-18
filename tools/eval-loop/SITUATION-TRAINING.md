@@ -121,7 +121,7 @@ The comparison uses the promotion sample unchanged. It checks production, early 
 
 ### Test a blocked natural
 
-The early proxy defense is a worker tactic. It needs current vision of an SCV inside a qualifying unfinished foundation. Once a scout leaves, the existing workers may continue a confirmed Move on a safe route. They must see the builder again before focus fire. Keep this separate from the learned loss forecast and from expansion spending.
+The early proxy defense is a worker tactic. It needs current vision of an SCV inside a qualifying unfinished foundation. Once a scout leaves, workers may continue an observed Move toward the foundation or an active attack on the same SCV while the route stays safe. A fresh attack requires current vision. Keep this separate from the learned loss forecast and from expansion spending.
 
 The Dec 18 drill is in `checks/proxy-0940`. Frozen control `candidate-95deb64b56ad7839930d` and challenger `candidate-6af7a4d09b92c22d3ea3` used the same scripted opponent on AcropolisAIE. It sends one SCV, starts a Command Center on our natural at loop 885 and never replaces a dead builder. Both starts were checked for P2, T2 and Z2. Each game ended at the planned loop 3320. See `outcomes.json` and the saved replays under `drills`.
 
@@ -131,7 +131,25 @@ The Dec 18 drill is in `checks/proxy-0940`. Frozen control `candidate-95deb64b56
 | T2 | 1219 | 1173 | 2485 |
 | Z2 | 1355 | 1754 | 2485 |
 
-All times are game loops. In four of six pairs the challenger had a lower mineral collection rate at loop 1120. The other two tied. No challenger lost a worker to the opponent. None started another town hall by the cutoff. Test recovery next, including a replacement builder, a canceled foundation, supporting fire and a safe alternate expansion. This drill cannot establish an Elo change.
+All times are game loops. In four of six pairs the challenger had a lower mineral collection rate at loop 1120. The other two tied. No challenger lost a worker to the opponent. None started another town hall by the cutoff.
+
+### Follow a blocked expansion through recovery
+
+The six-minute follow-up paired nine games per snapshot on one Acropolis start. The scripted opponent left the foundation, sent one replacement SCV or canceled. Compare the saved games from the repository root.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+root="$arena/eval-loop/runtime/checks/recovery-1000/dense"
+for mode in abandon replace cancel
+do
+  python3 -B tools/eval-loop/expansion_recovery.py "$root/$mode" "$root/fog-$mode" 1 2 3
+done
+```
+
+Each folder holds the opponent script `fixture.py`, numbered replays in `in` and matching player captures from `observe_workers.py` in `out`. Verify the requested seed and bot snapshots in the match records. The reader checks the opponent script, map, players, build, starting bases, first foundation, duration, sample schedule and replay hashes. Capture from loop zero and sample every loop during the first second of construction. A 16-loop stride missed a six-loop SCV sighting. Later times are sampled. `first_run_end` ends the initial sequence of positive samples. A gap can hide movement or attacks.
+
+The first enemy Command Center finished twice with `candidate-6af7a4d09b92c22d3ea3` and once with `candidate-bd6cbe91c1283bd977df`. Both original misses cleared in the rerun. T2 then missed a brief sighting in the unattended case. All 18 games showed a worker gathering from a local patch followed at the next sample by a mineral return to the new hall. This establishes an order, not a deposit time. Keep the opening with each result. In the Z2 cancellation pair the later Hatchery followed a Roach Warren, reversing their earlier order. All games ended at the time limit. Repeat with new spawns and supporting fire before drawing a ladder conclusion.
 
 ### Check a worker route under player vision
 

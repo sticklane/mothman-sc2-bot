@@ -1,6 +1,7 @@
 #lang racket/base
 
 (require racket/math racket/set
+         (only-in "cannon-defense.rkt" attacking-target?)
          "../perception/frame-perception.rkt"
          (only-in "../perception/worker-route.rkt" make-worker-route-check)
          (only-in "../sc2-tech-graph.rkt" lookup-sc2-tech-node sc2-tech-node-build-frames)
@@ -77,11 +78,14 @@
      (define (walking? w)
        (define tx (hash-ref w 'order-target-x #f))
        (define ty (hash-ref w 'order-target-y #f))
-       (and (memv (hash-ref w 'order-ability-id 0) '(16 3794)) ; physics: MOVE
-            (real? tx) (real? ty)
-            (<= (+ (sqr (- tx x)) (sqr (- ty y))) (sqr SC2-TERRAN-BUILDER-RADIUS))
+       ;; Scout vision can disappear mid-attack. The search radius covers
+       ;; the whole foundation and does not imply melee contact.
+       (and (or (attacking-target? w tag)
+                (and (memv (hash-ref w 'order-ability-id 0) '(16 3794)) ; physics: MOVE
+                     (real? tx) (real? ty)
+                     (<= (+ (sqr (- tx x)) (sqr (- ty y))) (sqr SC2-TERRAN-BUILDER-RADIUS))))
             (> (+ (sqr (- (hash-ref w 'x) x)) (sqr (- (hash-ref w 'y) y)))
-               (sqr SC2-TERRAN-BUILDER-RADIUS))
+               (sqr 1.0)) ; physics: adjacent workers
             (eligible? w) (not (unsafe? w))))
      (define retained
        (if (or (set-member? dead tag) (fp-enemy-unit-by-tag fp tag))
