@@ -158,6 +158,25 @@ class ProductionReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate friendly casualty"):
             attach_splash(data, 1, report)
 
+    def test_opposing_multikills_are_not_extra_losses_or_friendly_fire(self):
+        groups = [
+            dict(tick=WINDOW, killer=1, weapon="Disruptor", source="9.2",
+                 casualties=[["Probe", f"{i}.1", 3, 4] for i in range(12)]),
+            dict(tick=WINDOW - 1, killer=2, weapon="Baneling", source="11.2",
+                 casualties=[["Marine", "12.2", 5, 7], ["SCV", "13.2", 6, 7]]),
+        ]
+        data = {"summary": {"losses": 12}, "periods": [{"start": 0}, {"start": 30}]}
+        for side, lost, killed in [(2, 12, 1), (1, 1, 12)]:
+            attach_splash(data, side, [[], [], []], groups)
+            self.assertEqual(data["summary"]["losses"], 12)
+            self.assertEqual(data["summary"]["friendly_losses"], 0)
+            self.assertEqual(data["splash"], [])
+            self.assertEqual(data["summary"]["multikill_workers_lost"], lost)
+            self.assertEqual(data["summary"]["multikill_workers_killed"], killed)
+            self.assertEqual([g["start"] for g in data["combat_splash"]], [30, 0])
+            self.assertEqual([g["ours"] for g in data["combat_splash"]], [side == 1, side == 2])
+        self.assertNotIn("ours", groups[0])
+
     def test_relocated_orbital_anchors_defense_only_after_grounded_sighting(self):
         # 5207675. A CC built at (125,57) lifted at 5589. Tracker positions
         # confirm an Orbital at (95,50) before the expansion fell at 19040.

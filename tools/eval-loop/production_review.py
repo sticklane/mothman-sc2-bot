@@ -630,7 +630,7 @@ def analyze(row, game, decisions, *, income=None):
     }
 
 
-def attach_splash(data, side, report):
+def attach_splash(data, side, report, multikills=()):
     """Attribute friendly losses separately. A caster can kill several units at once."""
     periods = data["periods"]
     for period in periods:
@@ -653,10 +653,25 @@ def attach_splash(data, side, report):
         ))
         group["casualties"].append([name, tag, x, y])
     data["splash"] = list(groups.values())
+    # These casualties are already included in verified combat losses.
+    # Keep them separate even when the same source also hit friendly units.
+    data["combat_splash"] = []
+    worker_counts = Counter()
+    for group in multikills:
+        ours = group["killer"] == side
+        period = periods[min(group["tick"] // round(PERIOD * FPS), len(periods) - 1)]
+        data["combat_splash"].append(dict(group, start=period["start"], ours=ours))
+        for name, tag, *_ in group["casualties"]:
+            if tag in victims:
+                raise ValueError(f"Duplicate combat casualty {tag}")
+            victims.add(tag)
+            worker_counts[ours] += name in WORKERS
     data["summary"].update(
         splash_sources=report[side - 1],
         friendly_losses=sum(len(g["casualties"]) for g in groups.values()),
         friendly_workers=workers,
+        multikill_workers_lost=worker_counts[False],
+        multikill_workers_killed=worker_counts[True],
     )
 
 
@@ -748,6 +763,7 @@ def review_match(job):
         game = parse(path, include_uncredited_halls=True, on_tracker_event=observe)
         game["build_tags"] = replay_build_tags(path, setup)
         splash = friendly_fire.report(tracker.result())
+        multikills = tracker.multikills()
         del tracker
         decisions = list(extract(game, full_game=True))
     except Exception as exc:  # noqa: BLE001 - isolate a malformed recording
@@ -756,7 +772,7 @@ def review_match(job):
         try:
             data = analyze(row, game, decisions, income=income)
             side = game["names"].index(row["name"]) + 1
-            attach_splash(data, side, splash)
+            attach_splash(data, side, splash, multikills)
             key = f"{int(match)}-{side}"
             try:
                 expected_ticks = [

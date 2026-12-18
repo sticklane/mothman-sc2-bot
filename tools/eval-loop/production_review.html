@@ -52,6 +52,7 @@ if(data.games){
  '<label><input type="checkbox" id="subsequent"> Friendly unit lost on the same tile within 2s after a transport</label>'+
  '<label><input type="checkbox" id="turrets"> Transport killed by a Missile Turret</label>'+
  '<label><input type="checkbox" id="air"> Air-only attackers targeting ground units</label>'+
+ '<label><input type="checkbox" id="worker_multikills"> Workers lost in enemy multi-kills</label>'+
  '<label><input type="checkbox" id="friendly"> Friendly fire casualties</label>'+
  '<label><input type="checkbox" id="friendly_workers"> Workers killed by friendly fire</label>'+
  '<label><input type="checkbox" id="earlier"> Worker deaths after a group Move with at least one minute left</label>'+
@@ -180,6 +181,7 @@ if(data.games){
    &&(!document.querySelector('#subsequent').checked||g.subsequent_losses>0)
    &&(!document.querySelector('#turrets').checked||g.turret_losses>0)
    &&(!document.querySelector('#air').checked||g.air_focus>0)
+   &&(!document.querySelector('#worker_multikills').checked||g.multikill_workers_lost>0)
    &&(!document.querySelector('#friendly').checked||g.friendly_losses>0)
    &&(!document.querySelector('#friendly_workers').checked||g.friendly_workers>0)
    &&(!document.querySelector('#recovery').checked||g.delayed_workers>0)
@@ -197,8 +199,8 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -210,6 +212,9 @@ if(data.games){
  update()
 }else{
  const g=data.summary
+ function casualties(s){
+  return s.casualties.map(([unit,tag,x,y])=>esc(unit)+' '+esc(tag)+' at '+(x??'?')+', '+(y??'?')).join('<br>')
+ }
  function repairGroup(r){
   const start=r.orders[0][0]/22.4
   const period=Math.min(Math.floor(start/30)*30,data.periods.at(-1).start)
@@ -264,12 +269,17 @@ if(data.games){
  '<p>Tracker data includes units outside our vision. Statistics use the latest sample at or before each boundary. Each interval lists our side first. Contact outcomes follow the encounter and can cross interval boundaries. Use interval totals for casualty counts.</p>'+
  '<p>Jump to the largest 30-second changes in army value difference and the first five worker deaths within ten seconds on each side.</p>'+
  g.points.map(pt=>'<a href="#t'+Math.min(Math.floor(pt.time/30)*30,data.periods.at(-1).start)+'">'+time(pt.time)+' '+esc(pt.kind)+'</a> '+(pt.sources?counts(pt.sources):pt.change)+'<br>').join('')+
+ (data.combat_splash.length?'<details id="combat-splash"><summary>Opposing multi-kills · '+data.combat_splash.length+' groups · Workers lost '+g.multikill_workers_lost+' / killed '+g.multikill_workers_killed+'</summary>'+
+ '<p>Each row shows two or more opposing casualties credited to one unit on the same loop. This can indicate splash damage. The tracker cannot confirm a single shot or spell. These deaths already count toward combat losses.</p>'+
+ table(['Time','Loop','Attacker','Source and tag','Deaths','Casualties, tags and locations'],data.combat_splash.map(s=>[
+  '<a href="#t'+s.start+'">'+time(s.tick/22.4)+'</a>',s.tick,s.ours?'Ours':'Enemy',esc(s.weapon)+' '+esc(s.source),s.casualties.length,casualties(s)
+ ]))+'</details>':'')+
  '<details id="splash"><summary>Friendly fire · '+g.friendly_losses+' casualties including '+g.friendly_workers+' workers</summary>'+
  '<p>Our worker losses with known combat credit · '+g.losses+' to the enemy plus '+g.friendly_workers+' to friendly fire = '+(g.losses+g.friendly_workers)+'. The encounter totals count enemy kills only.</p>'+
  '<p>Tracked sources include sieged Tanks, burrowed Widow Mines, High Templar, Disruptors and Ravagers. Each row groups victims credited to one source on one game loop. Enemy kills on that loop can come from a different attack by the same unit.</p>'+
  (data.splash.length?table(['Time','Loop','Source and tag','Enemy kills','Our casualties, tags and locations'],data.splash.map(s=>[
   '<a href="#t'+s.start+'">'+time(s.tick/22.4)+'</a>',s.tick,esc(s.weapon)+' '+esc(s.source),s.enemy,
-  s.casualties.map(([unit,tag,x,y])=>esc(unit)+' '+esc(tag)+' at '+(x??'?')+', '+(y??'?')).join('<br>')
+  casualties(s)
  ])):'<p>No casualties attributed to these friendly sources.</p>')+'</details>'+
  (data.hall_losses.length?'<details id="bases"><summary>Town halls lost or destroyed · '+data.hall_losses.length+'</summary>'+
  '<p>Completed town halls with no enemy credit count toward the owner’s bases lost. They are excluded from combat losses and the opponent’s destruction count. The tracker does not establish the cause.</p>'+

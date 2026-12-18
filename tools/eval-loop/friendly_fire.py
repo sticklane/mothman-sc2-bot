@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from functools import cache
@@ -33,7 +32,7 @@ class Tracker:
     def __init__(self):
         self.live, self.dead = {}, {}
         self.seen = {1: set(), 2: set()}
-        self.friendly, self.enemy = [], Counter()
+        self.friendly, self.enemy = [], {}
 
     def observe(self, event):
         if "m_unitTagIndex" not in event:
@@ -69,17 +68,33 @@ class Tracker:
                 self.friendly.append([t, owner, name, event.get("m_x"), event.get("m_y"), unit[1],
                                  f"{source[0]}.{source[1]}", f"{tag[0]}.{tag[1]}"])
             else:
-                self.enemy[t, killer, f"{source[0]}.{source[1]}"] += 1
+                key = t, killer, f"{source[0]}.{source[1]}"
+                if key not in self.enemy:
+                    self.enemy[key] = dict(weapon=unit[1], casualties=[])
+                self.enemy[key]["casualties"].append(
+                    [name, f"{tag[0]}.{tag[1]}", event.get("m_x"), event.get("m_y")]
+                )
             return
         else:
             return
         if owner in self.seen:
             self.seen[owner].add(name)
 
+    def multikills(self):
+        """Opposing kills credited to one unit on one loop, regardless of friendly fire."""
+        return [
+            dict(tick=tick, killer=killer, source=source, **group)
+            for (tick, killer, source), group in self.enemy.items()
+            if len(group["casualties"]) > 1
+        ]
+
     def result(self):
         if not any(self.seen.values()):
             raise ValueError("No player units in tracker")
-        rows = [row + [self.enemy[row[0], row[1], row[6]]] for row in self.friendly]
+        rows = []
+        for row in self.friendly:
+            group = self.enemy.get((row[0], row[1], row[6]))
+            rows.append(row + [len(group["casualties"]) if group else 0])
         return [sorted(self.seen[1]), sorted(self.seen[2]), rows]
 
 
