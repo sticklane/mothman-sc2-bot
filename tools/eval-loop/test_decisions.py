@@ -21,7 +21,14 @@ from decision_review import (
     supports_defense,
     ungraded_losses,
 )
-from decision_risk import FEATURES, examples, features, predict
+from decision_risk import (
+    FEATURES,
+    examples,
+    exposure_key,
+    features,
+    learning_curve,
+    predict,
+)
 from play_review import encode
 from situations import WINDOW
 
@@ -160,6 +167,22 @@ class CompletedReviews(unittest.TestCase):
 
 
 class Decisions(unittest.TestCase):
+    def test_offline_exposure_and_held_out_error(self):
+        group = ("PvZ", "Zergling")
+        key = exposure_key(group, [0.2, 1, 0])
+        self.assertEqual(key, exposure_key(group, [0.3, 1, 0]))
+        self.assertNotEqual(key, exposure_key(group, [0.4, 1, 0]))
+        self.assertNotEqual(key, exposure_key(("PvZ", "Roach"), [0.2, 1, 0]))
+        other = exposure_key(group, [0.2, 1, 1])
+        training = {key: {"a"}, other: {"a", "b"}}
+        held = [("loop", "c", k) for k in (key, key, other, "unseen")]
+        rows = learning_curve(training, held, [0, 1, 0, 0], [0.5] * 4, [0, 0, 0.5, 0])
+        self.assertEqual([r["games_seen"] for r in rows], ["0", "1", "2+"])
+        self.assertEqual([r["final"] for r in rows], [0, 0.5, 0.25])
+        self.assertEqual(rows[1]["first"], 0.25)
+        self.assertEqual((rows[1]["windows"], rows[1]["games"]), (2, 1))
+        self.assertNotIn("unseen", training)
+
     def test_follow_up_kills_are_local_directional_and_outcome_only(self):
         g = game()
         before, _ = records(g)[1200]

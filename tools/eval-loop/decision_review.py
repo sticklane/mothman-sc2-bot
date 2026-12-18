@@ -714,6 +714,8 @@ def refresh_locked(out, folder, force=False):
             )
             or (folder / "review.js").stat().st_mtime_ns
             < Path(__file__).stat().st_mtime_ns
+            or (folder / "review.js").stat().st_mtime_ns
+            < Path(__file__).with_name("decision_risk.py").stat().st_mtime_ns
         ):
             publish_walls(db, out, folder)
             recoveries = publish_recovery(db, out, folder)

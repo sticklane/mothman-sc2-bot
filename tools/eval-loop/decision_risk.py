@@ -1,7 +1,7 @@
 """Offline diagnostic. Predict additional worker damage from current tracker evidence."""
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from math import log1p
 
 from play_review import encode, save
@@ -93,14 +93,42 @@ def examples(db):
         )
 
 
-def fit(x, y, valid):
+def exposure_key(group, values):
+    # Keep every forecast input except exact age within the opening or later play.
+    # Age reaches 1 at ten minutes. Group retains the actual threat name.
+    return group, values[0] < 4 / 10, tuple(values[1:])
+
+
+def learning_curve(training, held, targets, first, final):
+    """Score the same held-out windows twice, counting each training replay once."""
+    groups = defaultdict(list)
+    for (domain, replay, context), y, a, b in zip(
+        held, targets, first, final, strict=True
+    ):
+        n = len(training.get(context, ()))
+        groups[domain, min(n, 2)].append((replay, (a - y) ** 2, (b - y) ** 2))
+    return [
+        {
+            "source": domain,
+            "games_seen": ("0", "1", "2+")[bucket],
+            "games": len({r[0] for r in rows}),
+            "windows": len(rows),
+            "first": round(sum(r[1] for r in rows) / len(rows), 5),
+            "final": round(sum(r[2] for r in rows) / len(rows), 5),
+        }
+        for (domain, bucket), rows in sorted(groups.items())
+    ]
+
+
+def fit(x, y, valid, *, checkpoint=False):
     import torch
     from torch import nn
 
     torch.manual_seed(1700)
     net = nn.Sequential(nn.Linear(x.size(1), 16), nn.Tanh(), nn.Linear(16, 1))
     optimizer = torch.optim.AdamW(net.parameters(), lr=0.01)
-    for _ in range(8):
+    first = None
+    for epoch in range(8):
         for idx in torch.randperm(len(y)).split(1024):
             loss = nn.functional.binary_cross_entropy_with_logits(
                 net(x[idx]).flatten(), y[idx]
@@ -108,10 +136,15 @@ def fit(x, y, valid):
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+        if checkpoint and epoch == 0:
+            with torch.no_grad():
+                first = net(valid).flatten().sigmoid()
     with torch.no_grad():
-        return net(valid).flatten().sigmoid(), {
-            k: v.tolist() for k, v in net.state_dict().items()
-        }
+        weights = {k: v.tolist() for k, v in net.state_dict().items()}
+        pred = net(valid).flatten().sigmoid()
+        if checkpoint:
+            return pred, weights, first
+        return pred, weights
 
 
 def predict(weights, match, tick, context, *, local=False):
@@ -141,14 +174,19 @@ def train(db, folder):
     torch.set_num_threads(1)
     x, y, v, target, keys = [], [], [], [], []
     counts, hits, domains = Counter(), Counter(), Counter()
+    training = defaultdict(set)
+    held = []
     for split, domain, group, key, values, label in examples(db):
+        context = exposure_key(group, values)
         if split == "train":
+            training[context].add(key[0])
             counts[group] += 1
             hits[group] += label
             domains[domain] += 1
             x.append(values)
             y.append(label)
         else:
+            held.append((domain, key[0], context))
             keys.append((domain, key, group))
             v.append(values)
             target.append(label)
@@ -156,7 +194,10 @@ def train(db, folder):
         save(folder / "risk.json", encode({}))
         return {}
     x, y, v, target = (torch.tensor(a, dtype=torch.float32) for a in (x, y, v, target))
-    pred, weights = fit(x, y, v)
+    pred, weights, first = fit(x, y, v, checkpoint=True)
+    curve = learning_curve(
+        training, held, target.tolist(), first.tolist(), pred.tolist()
+    )
     # Control for initialization and minibatch order in the ablation.
     local_x, local_v = x.clone(), v.clone()
     local_x[:, -3:] = 0
@@ -171,7 +212,12 @@ def train(db, folder):
     baseline = torch.tensor(
         [(hits[g] + 10 * prior) / (counts[g] + 10) for _, _, g in keys]
     )
-    report = {"training": domains, "validation": {}, "baseBuild": ARENA_BUILD}
+    report = {
+        "training": domains,
+        "validation": {},
+        "baseBuild": ARENA_BUILD,
+        "curve": curve,
+    }
     for domain in sorted({d for d, _, _ in keys}):
         mask = torch.tensor([d == domain for d, _, _ in keys])
         metrics = {

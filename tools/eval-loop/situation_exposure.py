@@ -36,7 +36,24 @@ def candidates(runtime):
                 continue
             checksum = sha(replay)
             if checksum not in seen:
-                yield folder.name, checksum, key
+                starts = (m.get("p1_start_xy"), m.get("p2_start_xy"))
+                spawn = (
+                    tuple(map(tuple, starts))
+                    if all(
+                        isinstance(p, list)
+                        and len(p) == 2
+                        and all(type(x) in (float, int) for x in p)
+                        for p in starts
+                    )
+                    else None
+                )
+                yield (
+                    folder.name,
+                    checksum,
+                    key,
+                    summaries["candidate"].get("repo_commit"),
+                    spawn,
+                )
                 seen.add(checksum)
 
 
@@ -63,7 +80,8 @@ def shape(match, tick, ctx):
 
 
 def encounters(db, runtime):
-    for batch, replay, (entry, enemy, arena, seed) in candidates(runtime):
+    for batch, replay, fixture, snapshot, spawn in candidates(runtime):
+        entry, enemy, arena, seed = fixture
         rows = db.execute(
             """
         select sha,c.side,seq,tick,matchup,split,baseBuild,context,outcome,refs,gap,role,threat,x,y
@@ -87,6 +105,8 @@ def encounters(db, runtime):
                 enemy=enemy,
                 arena=arena,
                 seed=seed,
+                snapshot=snapshot,
+                spawn=spawn,
                 opening=opening,
                 context=ctx,
                 outcome=json.loads(row["outcome"]),
@@ -97,9 +117,10 @@ def encounters(db, runtime):
 def summarize(records):
     groups = {}
     visited = set()
-    first_training = {}
+    training = defaultdict(set)
     families = {}
     repeats = {}
+    rematches = {}
     slices = defaultdict(Counter)
     games = defaultdict(set)
     for r in records:
@@ -152,10 +173,10 @@ def summarize(records):
             continue
         # Validation can query the earlier training history but never change it.
         detail = (label[1:], build, state[2])
-        new = first_training.get(detail, batch) == batch
+        new = not training[detail] or training[detail] == {batch}
         unfamiliar = families.get(family, batch) == batch
         if split == "train":
-            first_training.setdefault(detail, batch)
+            training[detail].add(batch)
             families.setdefault(family, batch)
         g["unfamiliar"] += int(unfamiliar)
         visited.add((replay, state))
@@ -177,9 +198,38 @@ def summarize(records):
                 repeats[key] = [batch, value, batch, value]
             elif repeats[key][2] != batch:
                 repeats[key][2:] = [batch, value]
+            if r.get("snapshot") and r.get("spawn") and r["seed"] is not None:
+                fixture = (state, enemy, r["arena"], r["seed"], r["spawn"])
+                point = (batch, r["snapshot"], value, g["link"])
+                if fixture not in rematches:
+                    rematches[fixture] = [point, point]
+                elif rematches[fixture][1][0] != batch:
+                    rematches[fixture][1] = point
     for ((label, _, _), _), (start, a, end, b) in repeats.items():
         if start != end:
             groups[label]["better" if b > a else "worse" if b < a else "same"] += 1
+    # Keep the first and last observations per start regardless of outcome.
+    # Neither endpoint contributes to the intervening exposure count.
+    for (state, enemy, arena, seed, _), (first, last) in rematches.items():
+        start, old, a, before = first
+        end, current, b, after = last
+        if old == current:
+            continue
+        label, build, context = state
+        batches = training[label[1:], build, context]
+        groups[label].setdefault("rematches", []).append(
+            {
+                "enemy": enemy,
+                "arena": arena,
+                "seed": seed,
+                "exposures": sum(start < t < end for t in batches),
+                "earlier": before,
+                "later": after,
+                "versions": [old, current],
+                "workers": [abs(a), abs(b)],
+                "gain": b - a,
+            }
+        )
     rows = []
     for label, values in groups.items():
         row = dict(

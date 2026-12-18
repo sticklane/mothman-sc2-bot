@@ -25,6 +25,12 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <summary id="ex-title">Which situations are new?</summary>
 <p>Each visit counts a distinct situation once per candidate replay in a verified local pair. Baselines, self-play and incomplete windows stay out. These are encounters in games. A visit does not imply a neural weight update.</p>
 <p id="ex-trend"></p>
+<details id="risk-progress" hidden>
+<summary>What did the offline worker loss predictor learn?</summary>
+<p>We score the same held-out windows after one and eight passes through the training data. The predictor estimates the chance of losing another worker at this base within 30 seconds. A lower Brier score means smaller errors. Compare the two scores within each row.</p>
+<div class="scroll"><table><thead><tr><th>Held-out source</th><th>Matching training games</th><th>Held-out games</th><th>Windows</th><th>Pass 1</th><th>Pass 8</th></tr></thead><tbody id="risk-curve"></tbody></table></div>
+<p><small>Each match requires the same matchup, threat and predictor inputs, including simultaneous contacts. Time is grouped before or after four minutes. One game can appear in several rows. This covers all eligible defenses on arena build 75689 across all bots, including both sides of local evaluations. The predictor runs only in replay review. Filters below apply to candidate play.</small></p>
+</details>
 <div class="row">
 <select id="ex-split" aria-label="Replay split"><option value="train">Training split</option><option value="validation">Validation split</option></select>
 <select id="ex-entry" aria-label="Bot"><option value="">All bots</option></select>
@@ -36,6 +42,17 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p id="ex-total"></p>
 <div style="display:flex;height:13px;border-radius:4px;overflow:hidden" id="ex-bar"></div>
 <p id="ex-change"></p>
+<section id="ex-rematches" hidden>
+<strong>Did results improve after more practice?</strong>
+<p id="ex-evidence"></p>
+<div class="scroll"><table><thead><tr><th>Matching training batches in between</th><th>Comparisons</th><th>Better</th><th>Same</th><th>Worse</th><th>Distinct later games</th></tr></thead>
+<tbody id="ex-groups"></tbody></table></div>
+<p><small>Each comparison uses the first and latest occurrence in the selected split. The candidate snapshot must change while the detailed situation, opponent, map, seed and both starting positions match. Count only intervening training batches with the same detailed situation against any opponent. Multiple situations can come from one game. Build changes and differences in play can affect the result. This cannot establish that the network learned.</small></p>
+<details><summary>Compare the replay moments</summary>
+<div class="scroll"><table><thead><tr><th>Situation</th><th>Opponent and start</th><th>Training batches</th><th>Workers in 30s</th><th>Earlier</th><th>Later</th></tr></thead>
+<tbody id="ex-replays"></tbody></table></div>
+</details>
+</section>
 <div class="scroll"><table><thead><tr><th>Latest example</th><th>Games</th><th>Opponents</th><th>Fixtures</th><th>Visits</th><th>New details</th><th>Pro games</th><th>Scored</th><th>Better / Same / Worse</th></tr></thead>
 <tbody id="ex-body"></tbody></table></div>
 <p><button id="ex-more">Show more</button></p>
@@ -106,6 +123,10 @@ const tm=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
 const key=r=>r[0]+':'+r[1], games=new Map(LIB.map(r=>[key(r),r])), roles={defend:'Defense',raid:'Raid',field:'Field',scout:'Scouting',economy:'Economy',loss:'Losses'}
 const duration=r=>r[4].role==='loss'?1:672
 const {stats,queue,logs,risk}=REVIEW
+if(risk.curve?.length){
+ $('risk-progress').hidden=false
+ $('risk-curve').innerHTML=risk.curve.map(m=>'<tr>'+[m.source==='loop'?'Local evaluation':m.source,m.games_seen,m.games.toLocaleString(),m.windows.toLocaleString(),m.first.toFixed(5),m.final.toFixed(5)].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
+}
 const editions=new Map(PRO.map(r=>[r.key.slice(3), [r.year,r.patch].filter(Boolean).join(' · ')]))
 $('coverage').textContent=stats.scored.toLocaleString()+' of '+stats.windows.toLocaleString()+' windows scored across both players. '+stats.references+' of '+(stats.pro||0)+' pro games are eligible. '+(stats.unreadable||0)+' replays could not be decoded.'
 if(stats.coverage){
@@ -167,6 +188,24 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
  $('ex-trend').textContent='Latest '+train.length+' training batches across all bots · '+period(train)+(previous.length?' Previous '+previous.length+' · '+period(previous):'')
  section.hidden=false
  let limit=40
+ function renderRematches(rows){
+  const pairs=rows.flatMap(r=>(r.rematches||[]).map(p=>({...p,r})))
+  $('ex-rematches').hidden=!rows.length
+  const exposed=pairs.filter(p=>p.exposures>0)
+  $('ex-evidence').textContent=pairs.length?
+   exposed.length+' of '+pairs.length+' comparisons had matching training play between the two attempts.':
+   'No repeat raids or defenses with matching starts and different builds in this selection.'
+  $('ex-groups').innerHTML=[[exposed,'One or more'],[pairs.filter(p=>!p.exposures),'None']].map(([ps,label])=>{
+   const counts=[ps.length,...[1,0,-1].map(sign=>ps.filter(p=>Math.sign(p.gain)===sign).length),new Set(ps.map(p=>p.later[0])).size]
+   return '<tr><td>'+label+'</td>'+counts.map(n=>'<td>'+num(n)+'</td>').join('')+'</tr>'
+  }).join('')
+  $('ex-replays').innerHTML=pairs.sort((a,b)=>Number(!!b.exposures)-Number(!!a.exposures)||a.gain-b.gain).map(p=>{
+   const r=p.r
+   const cells=[[r.entry,r.match,r.threat,r.site].join(' · '),[p.enemy,p.arena,p.seed].join(' · '),String(p.exposures),r.role==='raid'?'Killed':'Lost']
+   return '<tr>'+cells.map(c=>'<td>'+esc(c)+'</td>').join('')+
+    [p.earlier,p.later].map((ref,i)=>'<td>'+link(...ref,String(p.workers[i]))+'<small>'+esc(p.versions[i].replace(/^candidate-/,'').slice(0,8))+'</small></td>').join('')+'</tr>'
+  }).join('')
+ }
  function renderExposure(){
   const get=k=>$('ex-'+k).value
   const rows=data.filter(r=>['split',...fields,'parallel'].every(k=>!get(k)||get(k)===String(r[k])) &&
@@ -178,6 +217,7 @@ if(typeof EXPOSURE!=='undefined' && EXPOSURE.rows.length){
   $('ex-bar').style.display=total?'flex':'none'
   const counts=['better','same','worse'].map(k=>sum(rows,k))
   $('ex-change').textContent=total?num(sum(rows,'supported'))+' visits had at least three pro references. '+num(sum(rows,'scored'))+' received a pro score. '+(counts.some(Boolean)?'On repeat raids and defenses, '+counts[0]+' improved, '+counts[1]+' stayed level and '+counts[2]+' worsened.':'No comparable repeat raids or defenses.'):''
+  renderRematches(rows)
   rows.sort((a,b)=>b.games-a.games || b.visits-a.visits)
   $('ex-body').innerHTML=rows.slice(0,limit).map(r=>{
    const description=[r.entry,r.match,roles[r.role],r.threat].join(' · ')
@@ -299,7 +339,8 @@ $('game').onchange=()=>location.hash=$('game').value
 $('filter').onchange=draw
 function route(){
  if(location.hash==="#practice") $("practice").open=true
- if(location.hash==="#exposure") $("exposure").open=true
+ if(["#exposure","#risk-progress"].includes(location.hash)) $("exposure").open=true
+ if(location.hash==="#risk-progress") $("risk-progress").open=true
  if(location.hash==='#costly-wins'){
   $('costly-wins').open=true
   $('costly-wins').querySelector('details')?.setAttribute('open','')

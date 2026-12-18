@@ -108,6 +108,49 @@ class ExposureTests(unittest.TestCase):
             r["outcome"]["worker"] = [0, i]
         self.assertEqual(summarize(rows)["rows"][0]["better"], 1)
 
+    def test_rematches_only_count_intervening_training_batches(self):
+        start = {"split": "validation", "spawn": ((1, 2), (3, 4)), "snapshot": "old"}
+        end = dict(start, snapshot="updated")
+        rows = [
+            example(1, "prior"),
+            example(2, "a", 4, **start),
+            example(2, "peer"),
+            example(3, "held", **start),
+            example(4, "opponent", enemy="other"),
+            example(4, "also"),
+            example(5, "different", opening="different"),
+            example(6, "b", 1, **end),
+            example(6, "peer2"),
+            example(7, "future"),
+        ]
+        (pair,) = [p for r in summarize(rows)["rows"] for p in r.get("rematches", [])]
+        self.assertEqual(pair["exposures"], 1)
+        self.assertEqual((pair["earlier"][0], pair["later"][0]), ("a", "b"))
+        self.assertEqual(pair["versions"], ["old", "updated"])
+        self.assertEqual((pair["gain"], pair["workers"]), (3, [4, 1]))
+
+    def test_rematches_require_same_start_and_different_snapshots(self):
+        start = {"spawn": ((1, 2), (3, 4)), "snapshot": "old"}
+        earlier = example(1, "a", **start)
+        later = example(2, "b", 1, **dict(start, snapshot="new"))
+        for change in [
+            {"snapshot": "old"},
+            {"snapshot": None},
+            {"seed": 4},
+            {"enemy": "D"},
+            {"arena": "other"},
+            {"spawn": None},
+            {"spawn": ((3, 4), (1, 2))},
+            {"split": "validation"},
+            {"baseBuild": 2},
+            {"batch": 1},
+        ]:
+            with self.subTest(change=change):
+                rows = summarize([earlier, dict(later, **change)])["rows"]
+                self.assertFalse(any(r.get("rematches") for r in rows))
+        pair = summarize([earlier, later])["rows"][0]["rematches"][0]
+        self.assertEqual((pair["exposures"], pair["gain"]), (0, -1))
+
 
 class PracticeTests(unittest.TestCase):
     def test_worker_cost_and_raid_direction(self):
