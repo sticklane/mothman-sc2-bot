@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "notes": "Dual mineral line attacks. Compare the same race, spawn and start loop. The larger wave also changes defender and attacker positions.",
+  "notes": "Dual mineral line attacks. Match race, spawn and start loop. Larger Zergling waves also change positions. The ZvP drills swap the two attacks observed together in ladder game 5208076, with equal Queen guards and synthetic positions.",
   "scenarios": [
     {
       "id": "sc2-def-dual-pvz-4",
@@ -162,6 +162,62 @@
       ],
       "p2_natural_units": [
         ["zergling", 5, -1, -4]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-zvp-main",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Three Stalkers at the main and two Adepts with a Zealot at the other mineral line.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_units": [
+        ["stalker", 3, 7, 1]
+      ],
+      "p1_natural_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_natural_units": [
+        ["adept", 2, 7, 1],
+        ["zealot", 1, 6, -1]
+      ]
+    },
+    {
+      "id": "sc2-def-dual-zvp-natural",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Three Stalkers at the natural and two Adepts with a Zealot at the other mineral line.",
+      "source": "custom",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "use_main_base": true,
+      "max_loops": 448,
+      "p1_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_units": [
+        ["adept", 2, 7, 1],
+        ["zealot", 1, 6, -1]
+      ],
+      "p1_natural_units": [
+        ["drone", 12, -3, 0],
+        ["queen", 2, 3, 2]
+      ],
+      "p2_natural_units": [
+        ["stalker", 3, 7, 1]
       ]
     }
   ]

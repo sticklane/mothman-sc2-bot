@@ -126,6 +126,43 @@ class FrontTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             study.draw(a, b + fronts(4, "validation"), 1700, 1)
 
+    def test_cover_rewards_other_games_only(self):
+        base, rare, b, c = (fronts(i) for i in range(4))
+        rare[0]["current"]["theirs"]["types"] = {"Marine": 80}
+        repeat = copy.deepcopy(rare)
+        for row in repeat:
+            row["tick"] += 500
+        for pair in (b, c):
+            pair[0]["current"]["workers"] = 5
+        c.reverse()
+        chosen, support = next(study.cover([base], [rare, repeat, b, c]))
+        self.assertEqual(chosen, b)
+        self.assertEqual(support["closest_improved"]["mid"], 3)
+        self.assertEqual(support["other_games"], 1)
+        self.assertGreater(support["gain"], 0)
+        pool = b + c + rare + repeat
+        _, picks = study.draw(base, pool, 1, 1)
+        for row in pool:
+            row.update(lost=[120], hall_deaths=[200], result=2, orders=[[1]])
+        self.assertEqual(study.draw(base, pool, 1, 1)[1], picks)
+        self.assertIn(picks[0]["coverage"]["mid"], (2, 3))
+
+    def test_exposure_counts_whole_pairs_and_separates_missing_matchups(self):
+        base, new = fronts(1), fronts(2)
+        held = fronts(3, "validation")
+        other = fronts(4, "validation")
+        for row in other:
+            row["match"] = "ZvZ"
+        base[0]["current"]["workers"] = 5
+        arms = {"uniform": new[:1], "matched": base, "coverage": new, "paired": new}
+        rows = study.exposure(base, arms, held + other)
+        summary = study.exposure_summary(rows)
+        self.assertEqual(summary["pairs"], 2)
+        self.assertEqual(summary["missing_matchup"], 1)
+        self.assertEqual(summary["arms"]["coverage"], {"closer": 1, "first_exact": 1})
+        self.assertEqual(summary["arms"]["matched"]["closer"], 0)
+        self.assertNotIn("uniform", rows[0]["after"])
+
     def test_rank_only_different_outcomes_same_tick(self):
         a = fronts(events=[(102, 1, "Drone", 10, 10)])
         b = fronts(2)

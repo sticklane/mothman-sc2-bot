@@ -23,10 +23,10 @@ class GuardOrders(unittest.TestCase):
             },
         }
         self.births = {
-            1: ("Marine", (2, 0)),
-            2: ("Marine", (23, 0)),
-            3: ("Zergling", (3, 0)),
-            4: ("Zergling", (22, 0)),
+            1: (1, (2, 0)),
+            2: (1, (23, 0)),
+            3: (2, (3, 0)),
+            4: (2, (22, 0)),
         }
         self.point = {"TargetPoint": {"x": 4096, "y": 0}}
 
@@ -49,6 +49,15 @@ class GuardOrders(unittest.TestCase):
         self.assertEqual(report["orders"][0]["target_line"], "main")
         self.assertIsNone(report["first_local"]["natural"])
         self.assertEqual(report["simultaneous"], [])
+
+    def test_enemy_clicks_do_not_count_as_guard_orders(self):
+        events = [
+            click(76, [3], self.point),
+            click(77, [1], {"TargetUnit": {"m_tag": 3}}),
+        ]
+        report = trace(self.row, self.births, {}, events)
+        self.assertEqual([o["tags"] for o in report["orders"]], [[1]])
+        self.assertEqual(report["first_local"]["main"], 5)
 
     def test_mismatched_births(self):
         del self.births[3]

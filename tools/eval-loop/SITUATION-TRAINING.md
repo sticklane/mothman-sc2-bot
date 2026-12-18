@@ -4,7 +4,9 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-Start with [when miners can safely return](#when-can-miners-safely-return) and [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+For targeted exposure, start with [choosing practice across games](#choose-practice-that-helps-more-than-one-game) and [the mixed Protoss attacks](#mixed-protoss-attacks).
+
+For worker recovery, start with [when miners can safely return](#when-can-miners-safely-return) and [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. The learning check requires PyTorch. It saves offline checkpoints and leaves the scheduler, release queue and deployed weights alone.
 
@@ -178,6 +180,33 @@ Keep random practice. Across five seeds, matches were closer by our distance mea
 | --- | ---: | ---: | ---: |
 | Worker loss | 0.18603 | 0.18623 | 0.18670 |
 | Town hall loss | 0.11863 | 0.11929 | 0.11937 |
+
+### Choose practice that helps more than one game
+
+Use this when another batch adds few exact matches. The earlier count of three first matches used a single site's forecast signature. A two-base fight has a different test. Both sites must match at once, in either order. A distance of zero means the measured features agree. The observation omits wall geometry, enemy intent and many other details. Keep both measurements separate.
+
+Run this on an existing player vision capture or use the fresh study above. It only trains offline loss forecasts. Reuse the output until the games or the method change.
+
+```bash
+checks="$HOME/sc2-local-arena/eval-loop/runtime/checks"
+work=$(mktemp -d "$checks/coverage.XXXXXX")
+python3 -B tools/eval-loop/front_practice.py "$checks/fronts-1049/sites.json" "$work/study.json"
+```
+
+1. Split the training games into a starting set and a practice pool. For each race matchup, compare each pool fight with its closest two-base example in the starting set. Choose the example that most reduces the remaining distances in **other games** in the pool. Average over each game's fights so one long replay gets one vote. Update the distances and repeat. Outcomes, orders and validation examples stay out of selection.
+2. Look in each run's `picks` at `coverage`. Start with positive gains that helped several other games. Use the match ID and tick together with `closest_improved` to inspect both scenes. When no choice improves another game the remaining slots use the shuffled order. In the first five runs, 43 of 160 selections improved examples in at least two other games, 71 improved one and 46 improved none. These are repeated draws from the same archive.
+3. Compare the same number of pairs per matchup with `paired` (random) and `matched` (closest to earlier examples). Score the held-out games only after selection. The `coverage` counts for each run use complete two-site frames. Frames with no starting example in that matchup are counted separately. The forecast also scores larger fights. `uniform` trains on independent sites, so it has no pair distance.
+
+The Dec 18 study in `checks/proxy-1142/result.json` used 32 pairs per run. Of 67 held-out two-site frames, the new selections gave 5, 19, 24, 15 and 8 a closer example. Random pairs gave 6, 22, 18, 11 and 9. Four frames lacked a starting matchup in the second run. No arm gained an exact pair. The table shows game-weighted means over the five runs. Lower Brier error and higher ranking accuracy are better.
+
+| Outcome | Games | Random pairs | Cover more games |
+| --- | ---: | ---: | ---: |
+| Worker loss on concurrent fronts | 32 | 0.18623 | 0.18533 |
+| Hall loss on concurrent fronts | 32 | 0.11929 | 0.11906 |
+| Rank the base losing workers | 19 | 61.58% | 61.05% |
+| Worker loss at a single front | 65 | 0.20479 | 0.20532 |
+
+Keep random practice as the control. Worker forecasts improved on 16 of 32 games after averaging seeds. To test actual orders, use [the mixed Protoss attacks](#mixed-protoss-attacks) below. Check the terrain before drawing a tactical conclusion. In one separate PvT pair, replaying player observations through the same runtime assigned a Zealot to guard a gap at loop 3908 in the win. It held position at 3960. In the loss there was no guard assignment and it kept pursuing a Marauder. These fixed observations can explain an order but cannot predict what would have happened after a different one.
 
 ### Check when mining can resume
 
@@ -417,6 +446,46 @@ Repeat the same five-Ling command once for each seed below. Keep every result, i
 | 5207795 | 72 and 72 | +45 | 2 and 1 | Yes |
 
 The control issued no simultaneous local orders on these four starts. Joint orders fell from ten to zero on 5207793 and from eight to one on 5207795 while both waves had survivors. In the two eligible comparisons, the main and natural mining uptimes rose from 77.4% and 46.8% to 86.1% and 64.5% on 5207793 and from 71.6% and 54.9% to 72.3% and 61.4% on 5207795. The control left two Lings alive in the latter game. The trial cleared both waves in both games. Check why the first local clicks were delayed on 5207795 and whether the joint focus fire at +229 was appropriate. Two pairs on one layout give little evidence about general worker survival or ladder strength.
+
+### Mixed Protoss attacks
+
+The training selection linked ZvP game 5208076 at loop 15403 to 5207718 at 12607. The first had three Stalkers at one site and two Adepts with a Zealot at the other. The second had the same split with extra units. The first lost eight and three Drones. The second lost five and one plus a Hatchery. These attacks are useful for testing which site gets attention.
+
+Use the two ZvP cases from `tools/parallel-guards.json`. Each has two Queens and 12 Drones per base. Swap which wave attacks each base. The attackers come from the first game. The guards, worker counts, map positions and attack orders are controlled. The games had different supporting units, buildings and terrain.
+
+```bash
+arena="$HOME/sc2-local-arena"
+harness=candidate-d0a9b3a4f12c228603ff
+for site in main natural
+do
+  python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+    --baseline candidate-f755e6894105e873b274 --candidate candidate-67087c25f5ba1e965240 \
+    --harness "$harness" --seed 5207718 --start 142.5 33.5 \
+    --guard "sc2-def-dual-zvp-$site" --run
+done
+```
+
+Run the guard reader above on each output. The Dec 18 results below use the same arena runner and guard catalog for both arms. The control predates the changes to local orders and the trial includes them. The table lists Drones lost at the main and natural respectively.
+
+| Seed | Stalkers at | Start loops | Control | Trial | Eligible |
+| --- | --- | --- | --- | --- | --- |
+| 5207718 | Main | 72 and 72 | 2 and 3 | 5 and 1 | Yes |
+| 5207718 | Natural | 76 and 76 | 4 and 1 | 6 and 6 | Yes |
+| 5207719 | Main | 76 and 76 | 0 and 3 | 1 and 6 | Yes |
+| 5207719 | Natural | 76 and 72 | 0 and 4 | 3 and 3 | No |
+
+The second seed used the opposite spawn at 33.5, 138.5. In every eligible pair the trial issued local orders at both sites on at least one shared tick and the control never did. The trial still lost 25 Drones versus 13. In the worst pair, the trial's first local main order came 33 loops after setup versus one loop for the control. Both waves still had survivors at the end. Inspect which targets the Queens could hit, when workers left and how long mining stopped. A count of simultaneous orders alone would reward the worse result.
+
+A separate check used snapshot `candidate-c992ca6fe6c3b83a04fc` with the current bot source against the same historical control. The first seed used both waves. Two further seeds checked Stalkers at the natural after a start mismatch. The cumulative result was 24 Drones lost versus 23 across three eligible pairs. The control won one of the three drills and the current bot won none. There is no consistent worker advantage in this small sample.
+
+| Seed | Main spawn | Stalkers at | Start loops | Control | Current | Eligible |
+| --- | --- | --- | --- | --- | --- | --- |
+| 5207720 | 142.5, 33.5 | Main | 76 and 76 | 2 and 9 | 2 and 8 | Yes |
+| 5207720 | 142.5, 33.5 | Natural | 72 and 76 | 4 and 3 | 5 and 1 | No |
+| 5207721 | 33.5, 138.5 | Natural | 76 and 76 | 1 and 2 | 3 and 3 | Yes |
+| 5207722 | 142.5, 33.5 | Natural | 72 and 72 | 6 and 3 | 4 and 4 | Yes |
+
+The replays, per-base orders and comparisons are in `checks/proxy-1142` under `paired`, `mirror`, `latest`, `fresh5207721` and `fresh5207722`. The first four runs in `games` lack saved setup loops and are excluded. These drills do not contribute to ladder ratings.
 
 ## Check a defense order against its cost
 

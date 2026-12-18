@@ -49,6 +49,24 @@ class TwoBaseTest(unittest.TestCase):
         self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
         self.drill.orders.update(["main", "natural"])
 
+    def test_zvp_swaps_only_the_two_attack_waves(self):
+        cases = {
+            s.id: s for s in arena.load_scenarios(str(TOOLS / "parallel-guards.json"))
+        }
+        a, b = (cases["sc2-def-dual-zvp-" + site] for site in ("main", "natural"))
+        self.assertEqual(a.p1_units, a.p1_natural_units)
+        self.assertNotEqual(a.p2_units, a.p2_natural_units)
+        self.assertEqual(
+            replace(
+                a,
+                id=b.id,
+                description=b.description,
+                p2_units=a.p2_natural_units,
+                p2_natural_units=a.p2_units,
+            ),
+            b,
+        )
+
     def test_independent_attackers_when_only_one_line_is_visible(self):
         self.start()
         self.assertTrue(self.drill.valid)

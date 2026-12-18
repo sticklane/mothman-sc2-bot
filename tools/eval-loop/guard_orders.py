@@ -16,6 +16,7 @@ from clips import RENDERER_BUILD, _streams
 from production_commands import describe, read_tracker, selected_orders
 
 GUARDS = {"Marine", "Stalker", "Queen"}
+ATTACKERS = {"Zergling", "Stalker", "Adept", "Zealot"}
 
 
 def trace(row, births, deaths, orders):
@@ -28,7 +29,8 @@ def trace(row, births, deaths, orders):
         return min(setup, key=lambda k: math.dist(point, setup[k]["xy"]))
 
     origins = {tag: line(point) for tag, (_, point) in births.items()}
-    guards = {tag for tag, (name, _) in births.items() if name in GUARDS}
+    # A Stalker can be either the guard or the attacker.
+    guards = {tag for tag, (owner, _) in births.items() if owner == 1}
     clear = {}
     for k, data in setup.items():
         attackers = [tag for tag in births if origins[tag] == k and tag not in guards]
@@ -107,8 +109,8 @@ def review(arm):
             if not e["_event"].endswith("SUnitBornEvent"):
                 continue
             owner, kind = facts.unit_at(tag, row["start_loop"])
-            if (owner == 1 and kind in GUARDS) or (owner == 2 and kind == "Zergling"):
-                births[tag] = (kind, (e["m_x"], e["m_y"]))
+            if (owner == 1 and kind in GUARDS) or (owner == 2 and kind in ATTACKERS):
+                births[tag] = (owner, (e["m_x"], e["m_y"]))
         events = protocol.decode_replay_game_events(
             archive.read_file("replay.game.events")
         )
