@@ -5,7 +5,6 @@ import fcntl
 import json
 import logging
 import os
-import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
@@ -22,6 +21,7 @@ from decision_walls import publish as publish_walls
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
 from replay_archive import OUTPUT, load
+from resource_evidence import scheduled_orders
 from situation_exposure import (
     drill_progress,
     encounters,
@@ -494,20 +494,13 @@ def practice(db, folder, catalog, recoveries=(), *, runtime=None):
     return queue
 
 
-SCHEDULE = re.compile(r"\[SCBOT_STATE\] f=(\d+) .*?sched=\(([^)]*)\)")
 ORDERS = {"P": "nexus", "Z": "hatchery", "T": "command-center"}
 
 
 def expansion_delays(game, lines):
     """Pair repeated schedule entries with the next foundation, never infer a cause."""
     order = ORDERS[game["bases"]["1"][0]]
-    plans = [
-        int(t)
-        for line in lines
-        if (m := SCHEDULE.search(line))
-        for t, actions in [m.groups()]
-        if order in actions.split()
-    ]
+    plans = sorted({t for t, actions in scheduled_orders(lines) if order in actions})
     starts = [r[0] for r in game["buildings"] if r[0] and r[1] == 1 and r[2] in BASE]
     previous = 0
     for i, start in enumerate([*sorted(starts), None], 2):

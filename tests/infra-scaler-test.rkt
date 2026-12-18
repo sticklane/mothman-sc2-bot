@@ -1076,35 +1076,86 @@
   ;;     OWM remembered `stargate` + `fleet-beacon` still drives anti-air Queen scaling (vs 0-air OWM control)!
   (define (mk-u id sym x y)
     (hasheq 'id id 'type sym 'x x 'y y 'z 12.0 'hp 500.0 'max-hp 500.0 'build-progress 1.0))
-  (define fp-empty-fog
-    (build-frame-perception
-     7600
-     (list (mk-u 1 'drone 32.0 32.0) (mk-u 2 'queen 34.0 32.0))
-     (list (mk-u 10 'hatchery 32.0 32.0) (mk-u 11 'hatchery 52.0 32.0) (mk-u 12 'spawning-pool 36.0 34.0))
-     '() '() #:race 'Zerg #:minerals 320 #:vespene 100 #:supply-used 56 #:supply-cap 84)) ; 0 visible enemy units or buildings!
-  (define (run-zerg-fog-air-queen owm-arg)
+  (define (run-zerg-fog-air-queen owm-arg [bank 320] [supply 28] [slots 2] [reserve? #f]
+                                  #:spire? [spire? #f] #:larvae [larvae 2]
+                                  #:gas [gas 100] #:corruptors? [corruptors? #f])
+    (define fp-empty-fog
+      (build-frame-perception
+       7600
+       (list (mk-u 1 'drone 32.0 32.0) (mk-u 2 'queen 34.0 32.0))
+       (list (mk-u 10 'hatchery 32.0 32.0) (mk-u 11 'hatchery 52.0 32.0) (mk-u 12 'spawning-pool 36.0 34.0))
+       '() '() #:race 'Zerg #:minerals bank #:vespene gas #:supply-used 56 #:supply-cap (+ 56 supply)))
     (define inp-z-fog
       (mk-input #:frame 7600 #:race 'Zerg #:enemy-race 'Protoss
-                #:minerals 320 #:gas 100 #:supply-used 56 #:supply-cap 84 #:larva-count 2
+                #:minerals bank #:gas gas #:supply-used 56 #:supply-cap (+ 56 supply) #:larva-count larvae
                 #:mineral-harvesters 26 #:gas-harvesters 6
-                #:ready-bldgs (hasheq 'hatchery 1 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                #:ready-bldgs (hasheq 'hatchery 1 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 2
+                                      'spire (if spire? 1 0))
                 #:units (hasheq 'drone 32 'queen 3 'roach 4 'overlord 10)
                 #:researched-upgrades '(metabolic-boost)
-                #:open-slots (hasheq 'townhall-any 2 'worker 32)
+                #:open-slots (hasheq 'townhall-any slots 'worker 32 'larva larvae)
                 #:perception fp-empty-fog
                 #:owm owm-arg))
     (define l-zf (make-resource-ledger inp-z-fog))
+    (when reserve?
+      (check-not-false
+       (ledger-reserve! l-zf (ledger-request 'overlord 'bo 'T0-survival 'train 100 0 0
+                                             'larva 18.0 1 #f 'supply-unblock))))
     (run-infra-scaler! l-zf inp-z-fog #f
                        (mk-we-plan #:posture 'macro #:worker-target 44 #:target-bases 2 #:ally-sup 14.0 #:s-safe 14.0)
-                       (hasheq 'roach 0.60 'queen 0.25 'zergling 0.15))
+                       (if corruptors?
+                           (hasheq 'corruptor 1.0)
+                           (hasheq 'roach 0.60 'queen 0.25 'zergling 0.15)))
     l-zf)
-  (define l-zf-sg
-    (run-zerg-fog-air-queen
-     (mk-owm #:frame 7600 #:enemy-race 'Protoss #:confirmed-bases 2
-             #:known-units (hasheq 'void-ray 2 'oracle 1)
-             #:known-bldgs (hasheq 'nexus 2 'stargate 2 'fleet-beacon 1))))
-  (check-true (ledger-has-commit? l-zf-sg 'queen)
-              "w70-is6: OWM remembered Stargate/FleetBeacon scales defensive AA Queens even when 0 enemy buildings are in live vision"))
+  (define fog-air
+    (mk-owm #:frame 7600 #:enemy-race 'Protoss #:confirmed-bases 2
+            #:known-units (hasheq 'void-ray 2 'oracle 1)
+            #:known-bldgs (hasheq 'nexus 2 'stargate 2 'fleet-beacon 1)))
+  (check-true (ledger-has-commit? (run-zerg-fog-air-queen fog-air) 'queen)
+              "w70-is6: OWM remembered Stargate/FleetBeacon scales defensive AA Queens even when 0 enemy buildings are in live vision")
+
+  ;; A partial batch must still pay the full cost of each Queen.
+  (define price (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
+  (define (check-batch expected bank supply slots [reserve? #f])
+    (define ledger (run-zerg-fog-air-queen fog-air bank supply slots reserve?))
+    (define orders (ledger-committed-requests ledger))
+    (define queens (filter (lambda (req) (eq? (ledger-request-id req) 'queen)) orders))
+    (check-equal? (apply + (map ledger-request-count queens)) expected)
+    (check-equal? (apply + (map ledger-request-min-cost queens)) (* price expected))
+    (check-equal? (apply + (map ledger-request-supply-cost queens)) (* 2 expected))
+    (check-equal? (ledger-open-slot-count ledger 'townhall-any) (- slots expected))
+    (check-equal? (resource-ledger-avail-min ledger)
+                  (- bank (apply + (map ledger-request-min-cost orders))))
+    (check-equal? (resource-ledger-avail-supply ledger) (- supply (* 2 expected)))
+    (when reserve?
+      (check-true (ledger-has-resv? ledger 'overlord))
+      (check-true (>= (resource-ledger-avail-min ledger) 100))))
+  (check-batch 2 (* 2 price) 4 2)
+  (check-batch 1 (sub1 (* 2 price)) 4 2)
+  (check-batch 1 price 4 2)
+  (check-batch 0 (sub1 price) 4 2)
+  (check-batch 1 (* 2 price) 3 2)
+  (check-batch 1 (* 2 price) 4 1)
+  (check-batch 1 (* 2 price) 4 2 #t)
+
+  ;; With a ready mobile counter, the second Queen needs room for both.
+  (define counter (lookup-sc2-tech-node 'corruptor))
+  (define both (+ (* 2 price) (sc2-tech-node-min-cost counter)))
+  (define (queen-count bank supply #:spire? [spire? #t] #:larvae [larvae 2]
+                       #:gas [gas 100] #:corruptors? [corruptors? #t])
+    (define ledger
+      (run-zerg-fog-air-queen fog-air bank supply 2 #f #:spire? spire? #:larvae larvae
+                              #:gas gas #:corruptors? corruptors?))
+    (for/sum ([req (in-list (ledger-committed-requests ledger))]
+              #:when (eq? (ledger-request-id req) 'queen))
+      (ledger-request-count req)))
+  (check-equal? (queen-count both 6) 2)
+  (check-equal? (queen-count (sub1 both) 6) 1)
+  (check-equal? (queen-count both 5) 1)
+  (check-equal? (queen-count both 5 #:spire? #f) 2)
+  (check-equal? (queen-count both 5 #:larvae 0) 2)
+  (check-equal? (queen-count both 5 #:gas 0) 2)
+  (check-equal? (queen-count both 5 #:corruptors? #f) 2))
 
 ;; -----------------------------------------------------------------------------
 ;; 10. Wave 71 Lane W71-P0-C: 3-4b 7..8 Rax / 8..10 Gate Scaling & Backbone

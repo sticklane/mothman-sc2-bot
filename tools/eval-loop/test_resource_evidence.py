@@ -203,7 +203,7 @@ class ReportTests(unittest.TestCase):
             (run / "comparison.json").write_text("{}")
             (arm / "bot.log").write_text(
                 "[SCBOT_STATE] f=1300 other sched=(drone extractor)\n" * 2
-                + "[SCBOT_STATE] f=1390 other sched=(extractor)\n"
+                + "[SCBOT_STATE] f=1390 other sched=(drone,extractor,overlord)\n"
             )
             row = {
                 "bot1": "Mothman-Z2",

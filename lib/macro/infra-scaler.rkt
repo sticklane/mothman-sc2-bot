@@ -2694,26 +2694,43 @@
                (>= queen-ground-cap-rem 2)) ; physics: Queen costs 2 ground supply
       (define qnode (lookup-sc2-tech-node 'queen))
       (define max-q-sup (quotient queen-ground-cap-rem (max 1 (sc2-tech-node-supply-cost qnode))))
+      ;; Do not let a second Queen displace the next mobile anti-air unit.
+      (define mobile-aa
+        (and core-queen-t1? zerg-aa-queen-boost?
+             (for/first ([unit '(corruptor hydralisk)]
+                         #:when (and (positive? (ht-fl comp-mix unit 0.0))
+                                     (tech-prereqs-ready? unit rdy units r-upgs))
+                         #:do [(define node (lookup-sc2-tech-node unit))]
+                         #:when (ledger-ready-except-minerals?
+                                 ledger unit 'larva (sc2-tech-node-gas-cost node)
+                                 (sc2-tech-node-supply-cost node)))
+               node)))
       (define q-batch
-        (if core-queen-t1?
+        (if (and core-queen-t1?
+                 (or (not mobile-aa)
+                     (and (>= (resource-ledger-avail-min ledger)
+                              (+ (* 2 (sc2-tech-node-min-cost qnode))
+                                 (sc2-tech-node-min-cost mobile-aa)))
+                          (>= (resource-ledger-avail-supply ledger)
+                              (+ (* 2 (sc2-tech-node-supply-cost qnode))
+                                 (sc2-tech-node-supply-cost mobile-aa))))))
             (max 1 (min 2 max-q-sup (- q-star have-q) (ledger-open-slot-count ledger 'townhall-any))) ; pro-data: dual-Hatch AA Queen surge
             1))
+      ;; The ledger prices partial commitments from the full batch totals.
       (define qreq
         (ledger-request 'queen
                         'infra
                         (if core-queen-t1? 'T1-core 'T2-macro)
                         'train
-                        (sc2-tech-node-min-cost qnode)
-                        0
-                        (sc2-tech-node-supply-cost qnode)
+                        (* q-batch (sc2-tech-node-min-cost qnode))
+                        (* q-batch (sc2-tech-node-gas-cost qnode))
+                        (* q-batch (sc2-tech-node-supply-cost qnode))
                         'townhall-any
                         (tech-node-slot-duration-sec qnode)
                         q-batch
                         #f
                         'zerg-queen-target))
-      (unless (ledger-try-commit! ledger qreq)
-        (when (> q-batch 1)
-          (ledger-try-commit! ledger (struct-copy ledger-request qreq [count 1]))))))
+      (ledger-try-commit! ledger qreq)))
 
   ;; 3. Steady-State Production Facility Throughput Scaling (`N*_F`) driven by Dual Mineral & Vespene
   ;;    Flow-to-Drain Stoichiometry (`#5175427` 9-Fac/9-Starport & `#5175397` 4-Robo fix!):

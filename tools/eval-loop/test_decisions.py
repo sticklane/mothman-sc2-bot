@@ -732,7 +732,11 @@ class Decisions(unittest.TestCase):
 
     def test_group_repeated_schedule_and_keep_missing_start(self):
         lines = [
-            f"[SCBOT_STATE] f={t} matchup=PvZ sched=(nexus) " for t in (500, 600, 1000)
+            "[SCBOT_STATE] f=500 matchup=PvZ sched=(probe,nexus)",
+            "[SCBOT_STATE] f=500 matchup=PvZ sched=(nexus,probe)",
+            "[SCBOT_STATE] f=600 matchup=PvZ sched=(nexus probe)",
+            "[SCBOT_STATE] f=700 matchup=PvZ sched=(nexus-extra)",
+            "[SCBOT_STATE] f=1000 matchup=PvZ sched=(nexus)",
         ]
         self.assertEqual(
             list(expansion_delays(game(), lines)),

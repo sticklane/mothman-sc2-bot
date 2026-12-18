@@ -106,21 +106,26 @@ def measure(replay_path: Path, player: int, *, name=None) -> dict:
         raise ValueError(f"Could not read gas evidence from {replay_path}") from exc
 
 
+SCHEDULE = re.compile(r"\[SCBOT_STATE\] f=(\d+) .*?\bsched=\(([^)]*)\)")
+
+
+def scheduled_orders(lines):
+    """Current bot logs separate orders with commas. Older logs use spaces."""
+    for line in lines:
+        match = SCHEDULE.search(line)
+        if match:
+            yield int(match[1]), match[2].replace(",", " ").split()
+
+
 def plans(path):
     """Count distinct sampled planner frames, never infer an intention from elapsed time."""
     frames = set()
     sampled = False
     with path.open(errors="replace") as stream:
-        for line in stream:
-            if "[SCBOT_STATE]" not in line:
-                continue
-            match = re.search(r"\bf=(\d+) .*?\bsched=\(([^)]*)\)", line)
-            if match:
-                sampled = True
-                if {"extractor", "refinery", "assimilator"}.intersection(
-                    match[2].split()
-                ):
-                    frames.add(int(match[1]))
+        for tick, actions in scheduled_orders(stream):
+            sampled = True
+            if {"extractor", "refinery", "assimilator"}.intersection(actions):
+                frames.add(tick)
     return len(frames) if sampled else None
 
 

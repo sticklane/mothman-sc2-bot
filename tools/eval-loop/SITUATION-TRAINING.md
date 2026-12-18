@@ -4,7 +4,7 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-Start with [Check production at each Hatchery](#check-production-at-each-hatchery) for the latest experiment. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
+Start with [Reproduce a blocked Drone order](#reproduce-a-blocked-drone-order) for the latest experiment. See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
@@ -181,6 +181,74 @@ In a separate 12-pool check on Ultralove, both lost despite the candidate having
 **Next experiment.** Start with Ultralove and Persephone. Trace one funded purchase at a time from intended product through selected tag, actual Egg, unit birth and first contact. Check where reinforcements emerged and whether changing origin delayed defense. Compare injections, mining, casualties and simultaneous demands. Test a revised rule on unseen maps and opponents before promotion. A lower cap fraction earns no reward on its own.
 
 On the arena host, `$run/HOST.md` describes the isolated harness. Keep snapshot `candidate-0fb1ee20d1531fbd5b7e` for comparison. The experimental source and tests are in `$run/picker/saved` with SHA256SUMS. The review files are `picker/stats`, `fresh/stats` and `fresh/rush` under the run. The pro search in `compared.json` includes the Reynor replay starting with `e2d151c820`. The lookup and replay files stay on the host. The analysis tools can take new games without the old snapshots.
+
+## Reproduce a blocked Drone order
+
+A supply milestone can arrive early when a defense produces many Zerglings. On Ultralove the experimental Larva picker had 20 active workers through the early raid, yet the log repeatedly showed a target above 20 and 450 minerals reserved with the Hatchery first. From loop 5033 through 5881 it issued 11 Zergling commands and one Roach command. Each had an Egg transition. There were no Drone commands. The last log before a command was between 1 and 41 loops old. It gives a lead to investigate and only identifies the first goal.
+
+Use the following controlled check to identify the requests. Run it from the repo root on the arena host. The last column lists each reservation, its source and mineral cost. Run the same probe against both frozen snapshots. The experimental policy is available on the arena host. It was held back after the games below.
+
+```bash
+arena="$HOME/sc2-local-arena"
+probe="$PWD/tools/eval-loop/larva-budget.rktl"
+base="$arena/snapshots/eval-loop/candidate-f00447ad0ac29c1334a3"
+experiment="$arena/snapshots/eval-loop/candidate-0d4c861247b3786c867f"
+work=$(mktemp -d "$arena/eval-loop/runtime/checks/opening-XXXXXX")
+echo "$work"
+(
+  cache=$(mktemp -d /tmp/lane_opening_XXXXXX)
+  trap 'rm -rf "$cache"' EXIT
+  export PLTCOMPILEDROOTS="$cache:"
+  (cd "$base" && racket -f "$probe" -- --opening) > "$work/before.tsv" &&
+    (cd "$experiment" && racket -f "$probe" -- --opening) > "$work/after.tsv" &&
+    diff -u "$work/before.tsv" "$work/after.tsv"
+)
+```
+
+Each of nine positions has 19 Drones, two idle Hatcheries, three Queens, 24 Zerglings, a Spine, three Larvae and a Warren under construction. The experiment varies visible Reapers and minerals without adding an estimated enemy force. The two low-bank rows with five Reapers expose the interaction. The opening reserved 275 minerals for the third Hatchery and 175 for another Queen. Emergency army orders could pass those savings while workers waited. Deferring just those savings let the existing worker plan order one Drone with 50 minerals and three with 150. Zero or one Reaper left the opening unchanged. A bank of 300 still funded the Hatchery. A difference gives `diff` exit code 1.
+
+Separate that mechanism from fighting. In the same Ultralove loss the bot ordered 32 Zerglings onto one Reaper at loop 6913, then moved 29 toward the main at 6997. Nine died by 7123 with that move as their last decoded order. In the control, two Banelings received credit for seven Reaper kills at 7492 and 7505. On Persephone, the winning variation got most of its early Reaper kills from Roaches. Check orders and local force balance before deciding whether the bot needs to change its unit mix, movement or spending. Replays alone cannot establish what a different command would have achieved.
+
+### What happened in the games
+
+The Dec 18 run in `checks/pressure-0211` reused the five frozen Reaper controls. Only the build-order reservation rule differed in the challenger. The earlier Larva picker and the Queen pricing correction were absent. Each pair matched the map, both spawns, races, opponent assets and seed. We counted Drone completions from loop 2970 through 7999 and active workers at loop 8000. Each cell shows control then experiment.
+
+| Map | Drones completed | Active workers | Result |
+| --- | --- | --- | --- |
+| Ultralove | 11 / 4 | 29 / 21 | Both lost |
+| Pylon | 2 / 5 | 21 / 24 | Both lost |
+| Persephone | 1 / 0 | 13 / 10 | Both lost |
+| Incorporeal | 1 / 4 | 19 / 23 | Experiment won |
+| LeyLines | 5 / 4 | 24 / 24 | Both lost |
+
+Together the experiment finished 17 Drones against 20. Enemy kills of Drones rose from seven to 11. Army resources lost rose from 8,375 to 9,500 and enemy army resources killed rose from 4,400 to 4,600. On Ultralove and Persephone the experiment lost a Drone before loop 3500. Early contacts can differ even with matched starts. A separate Ultralove 12-pool pair ended in two losses. Both lost their expansion even though the experiment still had 16 workers against seven at loop 4344. Keep this rule out of the release. Next isolate the clash at the edge of the base, checking whether the melee units can actually reach their selected target before the squad turns around.
+
+The host folder contains `PLAN.md`, `opening/results`, `follow/results`, `follow/rush` and `opening/saved`. To inspect the actual replay orders run the following from the repo root on the arena host.
+
+```bash
+arena="$HOME/sc2-local-arena"
+run="$arena/eval-loop/runtime/checks/pressure-0211"
+D="$run" H="$arena/eval-loop/runtime/checks/larva-0144" PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs" \
+  python3 -B "$run/orders.py" pi1b pi1c pi3b pi3c
+```
+These four names select the earlier control and picker games on Ultralove and Persephone. The output lists only orders for which a selection was decoded.
+
+### Check the ledger independently
+
+In a separate test the infrastructure planner requested two Queens at the price and supply of one. The ledger divides a batch total by its count to find an affordable subset. That let it approve two Queens on 174 minerals when one cost 175. Submit the full batch costs, let the ledger choose the count and keep enough supply and minerals for a ready mobile anti-air counter before ordering a second Queen. Test the case with a Spire, a Larva and enough gas for a Corruptor, then remove each condition. The Battlecruiser scenario in the macro suite also checks whether a Corruptor actually gets an order.
+
+```bash
+(
+  cache=$(mktemp -d /tmp/lane_queens_XXXXXX)
+  trap 'rm -rf "$cache"' EXIT
+  export PLTCOMPILEDROOTS="$cache:"
+  raco test tests/infra-scaler-test.rkt tests/resource-ledger-test.rkt tests/macro-engine-test.rkt
+)
+```
+
+### Read sampled orders correctly
+
+The live bot separates orders in a single `sched=(...)` entry with commas. Older logs also use spaces. Count a frame once even when the unit repeats. In the 58 logs of the same 29-pair study, recognizing batched orders raised the count of sampled frames with an expansion plan from 846 to 1,577 and a gas building from 775 to 1,959. These counts measure planner activity. Use replay foundations to check starts and income samples to check collection. Recompute old reports from their source logs before comparing changes across this parser update.
 
 ## Choose a problem
 
