@@ -4385,6 +4385,35 @@
               (format "W68-P0-2A: Outer-base wave-muster anchor (~a t from enemies) clamps strictly outside 14.0t weapon range"
                       re-dist-enemy))
 
+  ;; Five more Stalkers reach the leading four before they reach the
+  ;; attack. The other five remain at the natural. Test both sides of
+  ;; the arrival boundary without changing group size or enemy strength.
+  (define (outer-hold? frame x #:split? [split? #f])
+    (define group
+      (for/list ([u (in-list (append stk-front-4 stk-rear-10))] [i (in-naturals)])
+        (hash-set* u 'x (if split?
+                            (cond [(< i 3) 90.0] [(< i 10) x] [else 70.0])
+                            (cond [(< i 4) 96.0] [(< i 9) x] [else 56.0]))
+                     'y (+ 30.0 (modulo i 5)))))
+    (define-values (views _new _breach)
+      (step-squad-registry! reg-ob68
+                            (build-frame-perception frame (append probes-50 group)
+                                                    p-ths-3b e-roach-12 '()
+                                                    #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                            owm-ob68 int-ob68))
+    (define hold? (hash-ref (hash-ref (squad-registry-tether-map reg-ob68) 0)
+                            'outer-base-wave-muster-hold? #f))
+    (when hold?
+      (define hd (findf (lambda (s) (eq? (squad-view-id s) 'home-defense)) views))
+      (check-not-false (memq (squad-view-state hd) '(stage retreat regroup))))
+    hold?)
+  ;; Each grouping circle contains at least ten of fourteen Stalkers.
+  ;; Only the seven in the middle belong to both.
+  (check-true (outer-hold? 12060 78.5 #:split? #t))
+  (check-true (outer-hold? 12080 88.0))
+  (check-true (outer-hold? 12084 88.5))
+  (check-false (outer-hold? 12124 94.0))
+
   ;; Once the 10 Stalkers physically group with the 4 Stalkers (28 sup / 2450v >= 2.0x > 0.72x & 100% within 10t),
   ;; outer-base-wave-muster-hold? clears and the unified wave commits!
   (define stk-rear-grouped

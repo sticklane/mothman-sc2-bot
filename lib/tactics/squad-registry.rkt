@@ -4571,9 +4571,14 @@
          (or (not home-breach?) safe-main-nat-unbreached? small-outer-home-poke-10sup?)
          (fl>= (fp-ally-army-supply fp) 18.0))) ; pro-data: >=18.0 total combat supply keeps 4..8-sup cg2 bypass raider active
 
+  ;; Centroid and P80 spread can hide an isolated straggler. Check each
+  ;; arrival at a breach and when forming or joining a vanguard.
+  (define (arrived? ee x y [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
+    (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) x y) radius))
+
   ;; W68-P0-2: Universal Outer-Base Wave-Muster Cohesion Gate (closes own-terr? <= 24t blind spot for 3rd/4th-base fights).
   ;; Hold newly produced & trailing reinforcement streams at rear-muster-anchor (outside enemy 14t range)
-  ;; until EITHER pooled local supply reaches >=72% of local enemy threat OR >=70% of mobile army is grouped
+  ;; until EITHER supply at the breach reaches >=72% of local enemy threat OR >=70% of mobile army is grouped
   ;; within 10.0t (bounded by anti-stall timeout, bypassed ONLY on Main/Natural core breach, cheese-commit,
   ;; skirmish-mode, near-maxout >=188, or >=25m stalemate closeout).
   (when (or (< frame prev-f) (zero? prev-f))
@@ -4621,20 +4626,21 @@
                              (compute-vanguard-locus-and-supply outer-mob-ents
                                                                 (car siege-locus-xy) (cdr siege-locus-xy)
                                                                 omcx omcy WAVE-MUSTER-COHESION-RADIUS)]
-                            [(in10-cx-sup in10-vg-sup)
-                             (for/fold ([cs 0.0] [vs 0.0]) ([ae (in-list outer-mob-ents)])
+                            [(grouped-sup arrived-sup)
+                             (for/fold ([grouped 0.0] [ready 0.0]) ([ae (in-list outer-mob-ents)])
                                (define usup (flmax 0.5 (fp-entry-sup ae)))
-                               (define ax0 (fp-entry-x ae))
-                               (define ay0 (fp-entry-y ae))
-                               (values (if (fl<= (dist2d ax0 ay0 omcx omcy) WAVE-MUSTER-COHESION-RADIUS)
-                                           (fl+ cs usup) cs)
-                                       (if (fl<= (dist2d ax0 ay0 ovgx ovgy) WAVE-MUSTER-COHESION-RADIUS)
-                                           (fl+ vs usup) vs)))])
-                (define grp-frac
-                  (flmin (fl/ in10-cx-sup outer-mob-sup)
-                         (fl/ in10-vg-sup outer-mob-sup)))
+                               ;; Count the same fighters at the center and front.
+                               (values (if (and (arrived? ae omcx omcy WAVE-MUSTER-COHESION-RADIUS)
+                                                (arrived? ae ovgx ovgy WAVE-MUSTER-COHESION-RADIUS))
+                                           (fl+ grouped usup) grouped)
+                                       (if (arrived? ae (car siege-locus-xy) (cdr siege-locus-xy)
+                                                     WAVE-MUSTER-COHESION-RADIUS)
+                                           (fl+ ready usup) ready)))])
+                (define grp-frac (fl/ grouped-sup outer-mob-sup))
+                ;; Grouping permits a joint approach. Only members near
+                ;; the attack can justify an early release on strength.
                 (define loc-parity
-                  (fl/ in10-vg-sup (flmax 1.0 local-enemy-siege-sup)))
+                  (fl/ arrived-sup (flmax 1.0 local-enemy-siege-sup)))
                 (define raw-hold?
                   (and (fl< loc-parity WAVE-MUSTER-LOCAL-PARITY-MIN)
                        (fl< grp-frac WAVE-MUSTER-COHESION-FRAC-MIN)))
@@ -6668,10 +6674,6 @@
                (flmax CONVOY-MIN-SUPPLY
                       (fl- 196.0 (fl- (exact->inexact sup-used-0) rsup)))) ; physics: supply-cap ceiling guard near 200/200
         CONVOY-MIN-SUPPLY))
-  ;; Centroid and P80 spread can hide an isolated straggler. Check each
-  ;; arrival both when forming a vanguard and when joining one in combat.
-  (define (arrived? ee x y [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
-    (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) x y) radius))
   (define (all-at-main? [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
     (for/and ([ee (in-list reinf-entries0)])
       (arrived? ee mvx0 mvy0 radius)))
