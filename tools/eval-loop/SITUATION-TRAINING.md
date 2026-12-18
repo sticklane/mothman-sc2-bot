@@ -4,13 +4,13 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
-For the latest paired results and the next experiment, go to [Why we rejected the longer escape](#why-we-rejected-the-longer-escape). To choose another problem, start with the coverage study below.
+To pick up the current experiment, read [From exposure to a production decision](#from-exposure-to-a-production-decision). For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
 
 Run from the repository root on the arena host. These commands use the existing review data. They leave the scheduler, release queue and neural weights alone.
 
 ```bash
 arena="$HOME/sc2-local-arena"
-python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10
+python3 -B tools/eval-loop/situation_study.py "$arena" --batches 10 --matchups
 google-chrome "file://$arena/eval-loop/runtime/play/decisions/index.html#ladder-practice"
 ```
 
@@ -51,6 +51,59 @@ Track three questions separately for each bot and matchup.
 - **Did it encounter the problem?** Report first coverage and repeat exposure by distinct batch. Also count games and opponents. Multiple contacts in one game inform different decisions but share the game result.
 - **Did it learn to predict the problem?** Save the input features available at decision time, label horizon, checkpoint and split. Compare probability error on the same unseen games before and after supervised training. Keep all contacts from a game together. If the input lacks the deciding observation, fix capture first.
 - **Did it play better?** Check whether orders reached the intended units, then compare casualties, resources and time to resume work on both fronts. Verify transfer against fresh opponents. Consider reinforcement learning when multiple legal choices actually execute and their later costs can be measured. A replay only shows the action taken. Use paired starts to measure alternatives.
+
+## From exposure to a production decision
+
+Start by asking which common ladder situations the local games rarely reproduce. In `curriculum.json`, `ladder.by_entry_matchup` separates the game build, bot entry and races actually played. Random as Zerg has its own row for each observed opponent race. An absent matchup means no observations. Each row includes `busy_defense` and `isolated_defense`. Busy means another contact in the preceding 30 seconds or on the same tick. Check actual overlap with the contact study before designing a two-front drill.
+
+On Dec 18 the ten latest batches yielded 1,259 novel visits out of 1,715 in 41 games. They added five detailed matches for the 2,056 busy ladder defenses in a fixed 245-game sample. Across all batches only 45 of those defenses had a detailed match and nine had a second batch. Mothman-Z2 against Terran had 82 detailed matches in 636 visits overall, yet none in 102 busy defenses. Use that gap to choose what to practice.
+
+The same study had just four validation rematches with intervening practice. Worker outcomes improved once, tied twice and worsened once. The offline worker damage predictor reduced Brier error from 0.19360 to 0.18424 on 1,272 held-out local windows with two or more prior training games. Error also fell on windows with no prior matching games. The predictor uses its own feature groups. Neither result establishes that playing more local games improves the deployed policy.
+
+### Reproduce the comparison
+
+Use the saved study below for the Dec 18 case or substitute the directory printed by a fresh run. Run from the repo root. The local replay archive and its Python dependencies in `$arena/pylibs` are required.
+
+```bash
+arena="$HOME/sc2-local-arena"
+study="$arena/eval-loop/runtime/checks/situation-study-k_mtcd0b"
+work=$(mktemp -d "$arena/eval-loop/runtime/checks/production-XXXXXX")
+echo "$work"
+python3 -B tools/eval-loop/trial_production.py "$arena" "$study" \
+  --start 2969 --end 8000 --out "$work/production.json"
+```
+
+The script reads the reviewed release pairs saved in `exposure.js`, checks its hash against `curriculum.json` and verifies both replay hashes against the files on disk. Keep the study, raw replays and output together. A study without a trial or a missing replay stops the analysis. Omit `--out` for JSON on stdout. Add `--matchup ZvT` to include all ZvT games, including Random. Never feed trial examples into training.
+
+Read each pair in two ways.
+
+1. Compare the same interval in both games. It excludes the start loop and includes the end. A short interval is null. Count only pairs with complete evidence on both sides. The example uses the last common Drone birth before the divergence and stops before the challenger's first Drone casualty. This is a retrospective investigation. Choose a window before scoring a new experiment.
+2. Read each defense's `visit`, including its site, opening, threat, earlier training games, opponents and replay link. Open `index.html#<sha>:<side>:<seq>` in the decisions dashboard. Compare the 30 seconds through contact with the following 30 seconds. `visit.lost` concerns the local contact. Production and enemy kills in `before` and `after` cover the whole player. Windows can overlap. Never sum them to get game totals or pair contacts by list position.
+
+The saved study had 29 pairs and 28 complete intervals. In pair 29, Z2 lost to Reapers after the baseline won. Both arms started 37 eggs. The baseline issued 18 Drone commands and finished 14 Drones and 20 Zerglings. The challenger issued zero Drone commands and finished zero Drones and 46 Zerglings. It first lost a Drone to the enemy at loop 8030. Both arms had 11 distinct defense visits over the game, none with a detailed pretrial match. In pair 20 both won and finished 42 Drones each. This is a matchup control. Check the actual pressure and build before comparing decisions.
+
+On build 75689, `larva_commands` counts player one's explicit ability 193 commands by index. Index 0 trains a Drone. One command may select several larvae. An Egg transition on the same loop corroborates spending without identifying the product or proving that a given order succeeded. Check unmatched loops in both directions. Births can follow earlier orders. A worker consumed by construction is not an enemy kill.
+
+### Isolate the allocation decision
+
+```bash
+probe="$PWD/tools/eval-loop/larva-budget.rktl"
+snapshot="$arena/snapshots/eval-loop/candidate-6897270041d527a7ab0d"
+(
+  cache=$(mktemp -d /tmp/lane_larva_XXXXXX)
+  trap 'rm -rf "$cache"' EXIT
+  export PLTCOMPILEDROOTS="$cache:"
+  (cd "$snapshot" && racket -f "$probe") > "$work/frozen.tsv" &&
+    racket -f "$probe" > "$work/current.tsv" &&
+    diff -u "$work/frozen.tsv" "$work/current.tsv"
+)
+```
+
+Each of 16 rows starts a fresh Layer 2 engine with a synthetic guarded Warren position. The fixture has 19 Drones, three Queens, a Spine, two busy Hatcheries, five visible Reapers and eight in the estimate. At 20 Zerglings the target was 30 workers. With 50 minerals, one Larva produced a Zergling order and three available larvae produced a Drone order. With 150 minerals and three larvae it requested three Zergling eggs. The sampled checkout and frozen challenger agreed on every row. These are proposed orders from independent frames. The replay cannot tell us the exact internal state.
+
+**Next experiment.** Trace the planned worker share, affordable larvae, emergency reservations, submitted orders and confirmed eggs across consecutive frames. Check whether rounding repeatedly eliminates a positive worker share under adequate cover. Test the same bank with a breach, no cover, an imminent supply block and pressure that clears. Count each confirmed spend once even if several frames requested it. Keep the decision in the Layer 2 governor and resource ledger. A missing command after funding warrants a wire trace first.
+
+Only consider retraining when legal choices reach the game and the prediction or ranking remains wrong on unseen starts. Compare against the frozen policy on fresh opponents, maps and openings. Record workers produced, mining, base survival, defensive trades and outcomes on every front. A worker gain that costs the base fails. Keep the replay used to choose the problem out of promotion evidence.
 
 ## Choose a problem
 

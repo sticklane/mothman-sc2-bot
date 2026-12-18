@@ -53,6 +53,25 @@ def coverage(rows, windows):
     return data
 
 
+def entry_matchups(rows, windows):
+    """Use the races in each replay so Random entries retain all matchups."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["build"], r["entry"], r["match"]].append(r)
+    for (build, entry, match), group in sorted(groups.items()):
+        defenses = [r for r in group if r["role"] == "defend"]
+        yield {
+            "build": build,
+            "entry": entry,
+            "match": match,
+            **coverage(group, windows),
+            "busy_defense": coverage([r for r in defenses if r["parallel"]], windows),
+            "isolated_defense": coverage(
+                [r for r in defenses if not r["parallel"]], windows
+            ),
+        }
+
+
 def defense_priorities(rows, dashboard):
     """Rank games with damage after an uncovered defense, including eventual wins."""
     families = defaultdict(dict)
@@ -133,6 +152,7 @@ def report(folder, batches):
         "local": {name: local(group) for name, group in windows.items()},
         "ladder": {
             "all": coverage(rows, windows),
+            "by_entry_matchup": list(entry_matchups(rows, windows)),
             "by_role": {k: coverage(v, windows) for k, v in roles.items()},
             "by_role_parallel": [
                 {"role": role, "parallel": busy, **coverage(v, windows)}

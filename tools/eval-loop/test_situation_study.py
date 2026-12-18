@@ -1,12 +1,13 @@
 import json
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import freeze
 from parallel_practice import check_start, plan, snapshot
-from situation_study import study
+from situation_study import main, study
 
 
 class StudyTests(unittest.TestCase):
@@ -26,6 +27,50 @@ class StudyTests(unittest.TestCase):
         (self.folder / "pending").touch()
         with self.assertRaisesRegex(ValueError, "unfinished"):
             study(self.root, 10)
+
+    def test_matchups_table_is_optional(self):
+        row = {
+            "visits": 12,
+            "total": {"detail": 4, "repeat": 2},
+            "latest": {"detail": 1},
+        }
+        entry = dict(
+            row,
+            build=75689,
+            entry="Mothman-X",
+            match="PvT",
+            games=3,
+            busy_defense=dict(row, visits=5, latest={"detail": 0}),
+        )
+        practice = {
+            "local": {"latest": {"games": 3, "batches": 1, "visits": 6, "novel": 2}},
+            "ladder": {
+                "all": row,
+                "by_role": {},
+                "by_role_parallel": [],
+                "by_entry_matchup": [entry],
+            },
+            "defense_priorities": [],
+        }
+        fights = {"counts": {"pairs": 0, "games": 0, "pairs_without_worker_loss": 0}}
+        for flags in ([], ["--matchups"]):
+            with (
+                patch(
+                    "situation_study.study", return_value=(self.root, practice, fights)
+                ),
+                patch("sys.argv", ["situation_study.py", str(self.root), *flags]),
+                patch("sys.stdout", new_callable=StringIO) as output,
+            ):
+                main()
+            lines = [
+                " ".join(r.split())
+                for r in output.getvalue().splitlines()
+                if "Mothman-X" in r
+            ]
+            self.assertEqual(
+                lines,
+                ["75689 Mothman-X PvT 3 12 4 2 1 5 4 2 0"] if flags else [],
+            )
 
     def test_changed_exports_are_rejected(self):
         with (

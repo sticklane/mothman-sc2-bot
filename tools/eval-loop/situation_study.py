@@ -48,10 +48,34 @@ def study(arena, batches):
     return out, practice, fights
 
 
+def print_matchups(rows):
+    print(
+        "Busy defense means another contact in the preceding 30 seconds or on the same tick."
+    )
+    print("New counts first detailed matches in the latest batches.")
+    print(
+        "Build  Entry       Match  Games  Visits  Detail  Repeat  New   Busy defenses  Detail  Repeat  New"
+    )
+    for row in rows:
+        busy = row["busy_defense"]
+        print(
+            f"{row['build']:5}  {row['entry']:11} {row['match']:5} {row['games']:6} "
+            f"{row['visits']:7} {row['total']['detail']:7} {row['total']['repeat']:7} "
+            f"{row['latest']['detail']:4} {busy['visits']:15} "
+            f"{busy['total']['detail']:7} {busy['total']['repeat']:7} "
+            f"{busy['latest']['detail']:4}"
+        )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("arena", type=Path, help="local arena directory")
     p.add_argument("--batches", type=int, default=10)
+    p.add_argument(
+        "--matchups",
+        action="store_true",
+        help="show ladder coverage by game build, entry and actual matchup",
+    )
     args = p.parse_args()
     out, practice, fights = study(args.arena, args.batches)
     print(out)
@@ -76,6 +100,8 @@ def main():
             f"{key:35} {row['visits']:7} {row['total']['detail']:10} "
             f"{row['total']['repeat']:8} {row['latest']['detail']:14}"
         )
+    if args.matchups:
+        print_matchups(practice["ladder"]["by_entry_matchup"])
     c = fights["counts"]
     print(
         f"{c['pairs']} distinct-base pairs in {c['games']} games, "

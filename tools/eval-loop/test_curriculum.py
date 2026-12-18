@@ -6,7 +6,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from curriculum import coverage, defense_priorities, periods, rematches, report
+from curriculum import (
+    coverage,
+    defense_priorities,
+    entry_matchups,
+    periods,
+    rematches,
+    report,
+)
 
 
 def visit(level="context", games=(9,), **changes):
@@ -83,11 +90,46 @@ class CurriculumTests(unittest.TestCase):
             self.assertEqual(ladder["all"]["before"]["type"], 1)
             self.assertEqual(ladder["all"]["previous"]["detail"], 1)
             self.assertEqual(ladder["all"]["latest"]["repeat"], 1)
+            (only,) = ladder["by_entry_matchup"]
+            self.assertEqual(only["games"], 1)
+            self.assertEqual(only["busy_defense"]["latest"]["repeat"], 1)
+            self.assertEqual(only["isolated_defense"]["total"]["type"], 0)
             self.assertEqual(ladder["by_role"]["defend"]["total"]["detail"], 1)
             self.assertEqual([r["sampled"] for r in ladder["by_role_parallel"]], [1, 1])
             (folder / "exposure.js").write_text(exposure + ";alert(1)")
             with self.assertRaises(ValueError):
                 report(folder, 1)
+
+    def test_entry_matchups_keep_build_bot_and_random_race_separate(self):
+        windows = periods([{"split": "train", "batch": i} for i in ("a", "b")], 1)
+        rows = [
+            visit(entry="X", match="TvP", games=(1,)),
+            visit(entry="X", build=75690, games=(2,)),
+            visit(entry="XC", games=(3,)),
+            visit(entry="X", role="raid", games=(4,), first={"a": {"type": 1}}),
+            visit(entry="X", parallel=False, games=(4,)),
+            visit(entry="X", games=(4, 5), similar=1, first={"b": {"type": 2}}),
+        ]
+        groups = list(entry_matchups(rows, windows))
+        self.assertEqual(groups, list(entry_matchups(reversed(rows), windows)))
+        self.assertEqual(
+            [(r["build"], r["entry"], r["match"]) for r in groups],
+            [
+                (75689, "X", "PvT"),
+                (75689, "X", "TvP"),
+                (75689, "XC", "PvT"),
+                (75690, "X", "PvT"),
+            ],
+        )
+        group = groups[0]
+        self.assertEqual(group["games"], 2)
+        self.assertEqual(group["visits"], 4)
+        self.assertEqual(group["total"]["type"], 3)
+        self.assertEqual(group["busy_defense"]["previous"]["type"], 0)
+        self.assertEqual(group["busy_defense"]["latest"]["type"], 2)
+        self.assertEqual(group["busy_defense"]["similar"], 1)
+        self.assertEqual(group["isolated_defense"]["visits"], 1)
+        self.assertEqual(groups[1]["isolated_defense"]["visits"], 0)
 
     def test_rank_distinct_damage_games_with_wins_and_omit_detailed_matches(self):
         rows = [
