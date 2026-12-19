@@ -90,7 +90,7 @@ else
     # tactics modules. Compile tests and the packaged bot with the same limit.
     export PLT_CS_COMPILE_LIMIT=1000000
     # Compile the same dynamic sub-suites the full runner will load.
-    checks=(tests/{patch-valuation,chrono-priorities,first-wall-pylon,air-raid-shelter,spine-recovery,worker-defense-rotation,l87-owm-full-belief-telemetry,owm-upgrade-evidence,evac-arrival,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,wall-builder,proxy-production}-test.rkt)
+    checks=(tests/{patch-valuation,chrono-priorities,first-wall-pylon,air-raid-shelter,spine-recovery,worker-defense-rotation,defender-return,l87-owm-full-belief-telemetry,owm-upgrade-evidence,evac-arrival,l89-transport-nydus,l91-protoss-energy-wall-prism,opening-raider,wall-builder,proxy-production}-test.rkt)
     raco make -j 3 ladder/build-aiarena-zip.rkt tests/run-all-tests.rkt
     racket tests/run-all-tests.rkt --list >"$state/suites"
     mapfile -t tests <"$state/suites"

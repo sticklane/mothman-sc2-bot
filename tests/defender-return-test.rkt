@@ -210,3 +210,19 @@
   (check-false (lethal? (shooter 36.0 39.0)))
   (check-false (lethal? (shooter 36.0 39.0)))
   (check-true (lethal? (shooter 37.0 36.0))))
+
+(test-case "A released defender can mineral walk without a ready town hall"
+  ;; Without a grounded hall there is no return leg. Keep checking the
+  ;; outward path, including when the worker already has a Move order.
+  (define patch (at 800 'mineral-field 26.0 40.0 1500))
+  (define (respond enemies move?)
+    (define scv (hash-set (at 100 'scv 31.0 40.0 21) 'order-ability-id (if move? 16 0)))
+    (define fp (build-frame-perception 5140 (list scv) '() enemies '() #:race 'Terran))
+    (define-values (orders focus)
+      (released-worker-orders fp '(100) '(100) '() (list patch) (lambda (x y) 'base-1)
+                              30.0 40.0 in-fairplay-viewport?))
+    (check-false focus)
+    (map mld-intent-spec-target-unit-tag orders))
+  (for ([moving? '(#f #t)])
+    (check-equal? (respond '() moving?) '(800))
+    (check-equal? (respond (list (at 99 'stalker 26.0 41.0 160)) moving?) '())))

@@ -76,19 +76,21 @@
       (define w (worker tag))
       (define x (hash-ref mp 'x))
       (define y (hash-ref mp 'y))
-      ;; Gather automatically turns the miner back toward the hall. A
-      ;; safe walk out can still lead into a lethal shot on the way in.
-      (define dx (- x (car hall)))
-      (define dy (- y (cdr hall)))
-      (define span (max (abs dx) (abs dy)))
-      (define edge 2.5) ; physics: half the five-tile town hall footprint
+      ;; A defender can mineral walk without a grounded hall. Check the
+      ;; approach in every case. Only a working line has a return leg.
+      (define (safe-return?)
+        (define dx (- x (car hall)))
+        (define dy (- y (cdr hall)))
+        (define span (max (abs dx) (abs dy)))
+        (define edge 2.5) ; physics: half the five-tile town hall footprint
+        (or (<= span edge)
+            (not (exposed? x y (+ (car hall) (* dx (/ edge span)))
+                               (+ (cdr hall) (* dy (/ edge span)))
+                           #:threat? (make-worker-volley-check w)))))
       (and (not (exposed? (hash-ref w 'x) (hash-ref w 'y) x y))
-           ;; A miner without a move can still use Gather as its escape.
-           (or (not (eqv? (hash-ref w 'order-ability-id #f) 16)) ; physics: MOVE
-               (<= span edge)
-               (not (exposed? x y (+ (car hall) (* dx (/ edge span)))
-                                  (+ (cdr hall) (* dy (/ edge span)))
-                              #:threat? (make-worker-volley-check w))))))
+           (or (not hall)
+               (not (eqv? (hash-ref w 'order-ability-id #f) 16)) ; physics: MOVE
+               (safe-return?))))
     (define (request-view! tag)
       (define w (worker tag))
       (define wx (hash-ref w 'x))
