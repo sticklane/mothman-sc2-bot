@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "notes": "Based on AI Arena 5214233. Synthetic attacks at two bases with a scouted expansion. The original had an Orbital at the natural.",
+  "scenarios": [
+    {
+      "id": "sc2-def-dual-tvt-evac-reapers",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "A Reaper attack on the natural during a second raid on the main.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "parallel-pressure"],
+      "p1_units": [["scv", 12, -3.2, 0], ["bunker", 1, 5, 0]],
+      "p2_units": [["reaper", 2, 9.5, 0]],
+      "max_loops": 1904,
+      "p1_natural_units": [["scv", 4, -3, 0]],
+      "p2_natural_units": [["reaper", 9, 7.5, 0]],
+      "scout_depot": true,
+      "allow_macro": true,
+      "origin_match_id": "011dccc258a813d35b5fe0efb2f53f2bb9caaa29815dc172ce21ce2883abcf08"
+    },
+    {
+      "id": "sc2-def-dual-tvt-evac-marines",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Marines accompany the Reapers at the natural. Lifting can still expose the base to fire.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "parallel-pressure"],
+      "p1_units": [["scv", 12, -3.2, 0], ["bunker", 1, 5, 0]],
+      "p2_units": [["reaper", 2, 9.5, 0]],
+      "max_loops": 1904,
+      "p1_natural_units": [["scv", 4, -3, 0]],
+      "p2_natural_units": [["reaper", 9, 7.5, 0], ["marine", 4, 7, 2]],
+      "scout_depot": true,
+      "allow_macro": true,
+      "origin_match_id": "011dccc258a813d35b5fe0efb2f53f2bb9caaa29815dc172ce21ce2883abcf08"
+    }
+  ]
+}

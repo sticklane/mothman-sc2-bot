@@ -1433,3 +1433,22 @@ In the archived Queen defense against three Stalkers, a Drone moved out of range
 When releasing a moving defender, the tactical layer checks the approach from the patch to the near edge of the hall. It estimates one volley from each visible attacker covering the route. A lethal total rules out that patch for this worker. The estimate assumes the attackers can focus the miner. It does not predict actual target choices or projectiles already in flight. Workers without a move can still use a mineral walk to escape. Run `tests/defender-return-test.rkt` for the mixed selection, alternative patch, overlapping weapons and repeated shooter cases.
 
 Recheck lost workers and time spent mining together. Six equal-window pairs on the original Stalker defense recorded 29 worker deaths on the baseline and 22 with the check. Minerals fell from 2,860 to 2,795. In 11 equal-window pairs from pro raids, deaths went from 54 to 49 and minerals from 335 to 360. A twelfth pro attack with seven Stalkers ended in an early defeat only on the candidate. Neither rerun reproduced the defeat. Keep that matchup in the regression set. Most of these pro contacts came from 2024. Use them to test geometry and local decisions, with separate checks for current balance.
+
+### Can the natural escape while the main needs attention?
+
+In Arena game 5214233 the natural Orbital was losing health to Reapers. Its line was empty and a bunker at the main kept requesting the camera. We replayed the last 30 seconds of player observations through the bot with fresh runtime state. With eight loops between samples the planner proposed 15 evacuations. None reached the wire. Matching the bunker request in the home defense queue brought the Orbital on screen. The order still requires fixation, recent damage, an idle evacuated hall, another completed base and a safe route to a mineral line. A Marine arriving before the click can close this window. See `tests/expansion-relocation-test.rkt`.
+
+For live SC2, run both cases from `tools/parallel-relocation.json` with a compiled snapshot and a fresh output directory. This adapts the situation to Command Centers with workers and macro enabled. The added Supply Depot gives ordinary player vision at a third mineral line. The second case adds Marines at the natural.
+
+```bash
+mkdir -p "$raid_dir"
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race Terran \
+  --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 6543 --workers 2 \
+  --scenarios tools/parallel-relocation.json --out "$raid_dir/results.json" \
+  --stream-jsonl "$raid_dir/results.jsonl" --save-replays-dir "$raid_dir/replays"
+```
+
+Compare equal starting loops, `two_base_setup`, map, seed and durations with `two_base_valid` true. Check the depot position on new maps. A depot near the center of the mineral arc blocked the landing in an early experiment. Read `two_base.natural.hall` and the corresponding main history. Times are observed state changes in loops since combat began. A flying hall must return to ground to count as landed. Confirm the landing coordinates and check how much was mined. Keep deaths, missing observations and bases still in flight separate. Workers remain in their starting groups. The total also includes `other_worker_losses` among workers added later.
+
+In the Dec 19 check (arena checks directory `flight-1448`), the original bot issued a lift in one of 24 recorded attacks and the revised bot did so in two. The extra order was for 5214233. Replay observations stay fixed after each command. Only count the first lift per hall. In live drills from both starts, both builds landed in all four Reaper-only runs per build across two rounds. The revised build landed with more health in three. Both builds lost the natural against Marines in all three comparable pairs. One Marine pair differed at setup. In the final round the Reaper-only totals were 24 versus 15 workers lost and 150 versus 105 minerals gathered. One revised run saved the building and gathered zero. Check where surviving workers can resume mining before calling this an economic improvement.

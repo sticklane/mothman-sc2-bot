@@ -82,6 +82,7 @@ METRICS = (
     "net_econ_score",
     "pass_net_econ_min",
     "workers_lost",
+    "other_worker_losses",
     "two_base",
     "feint",
     "focus",
@@ -191,6 +192,26 @@ def _two_base_problem(row):
         total += lost
     if setup["main"]["xy"] == setup["natural"]["xy"]:
         return "both defenses occupied the same site"
+    if "scout_depot" in setup["natural"]:
+        extra = row.get("other_worker_losses")
+        if type(extra) is not int or extra < 0:
+            return "invalid worker losses outside the starting cohorts"
+        total += extra
+        for site in sites:
+            history = metrics[site].get("hall")
+            if (
+                not isinstance(history, list)
+                or not history
+                or any(
+                    not isinstance(event, dict)
+                    or event.get("state")
+                    not in ("grounded", "flying", "missing", "destroyed")
+                    for event in history
+                )
+            ):
+                return f"missing {site} hall history"
+            if history[-1]["state"] == "missing":
+                return f"unknown {site} hall outcome"
     if type(row.get("workers_lost")) is not int or row["workers_lost"] != total:
         return "worker losses disagree with the two bases"
     return None
@@ -272,6 +293,16 @@ def _verdict(report, row):
                 f", {site} lost {stats['workers_lost']}/{row['two_base_setup'][site]['workers']} workers"
                 f" with {stats['mining_uptime_pct']:g}% mining uptime"
             )
+            if "scout_depot" in row["two_base_setup"]["natural"]:
+                states = [e["state"] for e in stats["hall"]]
+                outcome = (
+                    "landed"
+                    if states[-1] == "grounded" and "flying" in states
+                    else states[-1]
+                )
+                details += f", original hall {outcome}"
+        if row.get("other_worker_losses"):
+            details += f", lost {row['other_worker_losses']} additional workers"
     if "cloak_setup" in row:
         details += f", {row['cloak_setup']['observed']} started cloaked"
         if "detector_attack_orders" in row:

@@ -9736,10 +9736,11 @@
         (define x (hall-flight-x flight))
         (define y (hall-flight-y flight))
         (define rescue? (hall-flight-urgent? flight))
+        ;; Lifting an evacuated hall is a home defense click. In 5214233
+        ;; a bunker request at the main outlasted the safe flight window.
         (when rescue?
           (set! macro-cam-bids
-                (cons (fp2:make-camera-bid #:region-id 'base-defense #:focus-x x #:focus-y y
-                                           #:urgent-crisis? #t #:salience 1.0)
+                (cons (fp2:camera-bid 'home-defense x y 1.15 #t 8) ; governor-param: match bunker urgency for one crisis dwell
                       macro-cam-bids)))
         (when (or (not (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y x y))
                   (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y x y 22.0 15.0))

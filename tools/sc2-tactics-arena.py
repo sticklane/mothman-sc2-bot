@@ -1738,6 +1738,7 @@ class SkirmishSpec:
     focus_check: dict[str, Any] | None = None
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
+    scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
 
@@ -2369,6 +2370,9 @@ class TwoBaseDefense:
         self.moving_workers = set()
         self.open_pauses = {}
         self.worker_pauses = {key: [] for key in self.centers}
+        self.scout_xy = None
+        self.hall_tags = {}
+        self.hall_history = {}
         self.guard_lines = {}
         self.cooldowns = {}
         self.resets = Counter()
@@ -2404,11 +2408,66 @@ class TwoBaseDefense:
             return None
         return cls(home, xy, {"main": main_patches, "natural": patches})
 
+    def place_scout(self, terrain, raw):
+        # Stay outside both bases. A depot on top of a patch gets displaced
+        # by SC2 even when the underlying terrain is buildable.
+        minerals = [(u.pos.x, u.pos.y) for u in raw if u.unit_type in MINERAL_IDS]
+        distant = [p for p in minerals if all(math.dist(p, xy) > 25 for xy in self.centers.values())]
+        if not distant:
+            return None
+        patch = min(distant, key=lambda p: (math.dist(p, self.centers["main"]), p))
+        # Put the depot outside the mineral arc. Snapping toward the
+        # middle of the line can occupy the Command Center landing pad.
+        line = [p for p in minerals if math.dist(p, patch) <= 10]
+        if len(line) < 6:
+            return None
+        mx, my = (sum(axis) / len(line) for axis in zip(*line))
+        dx, dy = patch[0] - mx, patch[1] - my
+        self.scout_xy = terrain.snap_buildable_footprint(
+            *patch, 2, avoid=[(x, y, 3.5) for x, y in minerals], max_rad=7,
+            accepts=lambda x, y: (x - patch[0]) * dx + (y - patch[1]) * dy > 0)
+        return self.scout_xy
+
+    def other_worker_losses(self, seen, alive):
+        # Production can add SCVs to either line after both cohorts are fixed.
+        return len((seen - alive).difference(*self.cohorts.values()))
+
+    def observe_halls(self, raw, dead, elapsed):
+        if not self.hall_tags:
+            return
+        by_tag = {u.tag: u for u in raw if u.tag in self.hall_tags}
+        for tag, key in self.hall_tags.items():
+            history = self.hall_history[key]
+            u = by_tag.get(tag)
+            if tag in dead:
+                state = "destroyed"
+            elif u is None:
+                if history and history[-1]["state"] == "destroyed":
+                    continue
+                state = "missing"
+            else:
+                state = "flying" if u.is_flying else "grounded"
+            if not history or history[-1]["state"] != state:
+                event = {"loop": elapsed, "state": state}
+                if u is not None:
+                    event.update(x=u.pos.x, y=u.pos.y, hp=u.health)
+                history.append(event)
+
     def nearest(self, unit):
         return min(self.centers, key=lambda k: math.dist(self.centers[k], (unit.pos.x, unit.pos.y)))
 
     def start(self, scen, ours, theirs, raw, dummy, loop=None, seed=None, map_name=None):
         self.errors = [] if dummy else ["missing current attacker observation"]
+        if scen.scout_depot:
+            depots = [u for u in ours if u.unit_type == UNIT_IDS["supply-depot"]]
+            if (not self.scout_xy or len(depots) != 1 or
+                    math.dist((depots[0].pos.x, depots[0].pos.y), self.scout_xy) >= 1):
+                self.errors.append("scout depot misplaced")
+            elif not any(u.unit_type in MINERAL_IDS and u.mineral_contents > 0
+                         and math.dist((u.pos.x, u.pos.y), self.scout_xy) < 10 for u in raw):
+                self.errors.append("no visible minerals at scout depot")
+            else:
+                ours = [u for u in ours if u.tag != depots[0].tag]
         for key, own, enemy in (("main", scen.p1_units, scen.p2_units),
                                 ("natural", scen.p1_natural_units, scen.p2_natural_units)):
             center = self.centers[key]
@@ -2429,9 +2488,14 @@ class TwoBaseDefense:
                 "positions": sorted((u.unit_type, u.pos.x, u.pos.y)
                                     for u in defenders + attackers if u.unit_type not in WORKER_IDS),
             }
-            if not any(u.alliance == 1 and u.unit_type in TOWNHALL_IDS
-                       and math.dist(center, (u.pos.x, u.pos.y)) < 1 for u in raw):
+            hall = next((u for u in raw if u.alliance == 1 and u.unit_type in TOWNHALL_IDS
+                         and math.dist(center, (u.pos.x, u.pos.y)) < 1), None)
+            if hall is None:
                 self.errors.append(f"{key} town hall missing")
+            elif scen.scout_depot:
+                self.setup[key]["scout_depot"] = self.scout_xy
+                self.hall_tags[hall.tag] = key
+                self.hall_history[key] = []
             for label, units, entries in (("allies", defenders, own), ("attackers", attackers, enemy)):
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in entries for _ in range(n))
                 if Counter(u.unit_type for u in units) != expected:
@@ -2448,6 +2512,7 @@ class TwoBaseDefense:
                  targets.get(getattr(w.orders[0], "target_unit_tag", 0), ()) if w.orders else ())
                 for w in ours if w.tag in cohort
             )
+        self.observe_halls(raw, (), 0)
         self.valid = not self.errors
         self.limit = scen.max_loops
         self.withdraw = scen.p2_natural_withdraw
@@ -2621,6 +2686,8 @@ class TwoBaseDefense:
                 "schedule": self.withdraw, "destination": self.destination,
                 "orders": dict(self.accepted), "observations": self.intervals,
             }
+        for key, history in self.hall_history.items():
+            stats[key]["hall"] = history
         return {"two_base_setup": self.setup, "two_base": stats,
                 "two_base_errors": errors, "two_base_valid": self.valid and not errors}
 
@@ -3141,6 +3208,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             home_workers=bool(fights and (sc.get("home_workers") or sc.get("allow_macro"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
+            scout_depot=sc.get("scout_depot", False),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
@@ -3208,9 +3276,13 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
         if s.focus_check is not None and not valid_focus_check(s):
             errs.append(f"{s.id}: focus_check needs a ranged shooter, guards, one target and valid reach counts")
+        if not isinstance(s.scout_depot, bool) or (s.scout_depot and (
+                s.our_race != "Terran" or not s.allow_macro or not s.p1_natural_units
+                or s.p2_natural_withdraw is not None)):
+            errs.append(f"{s.id}: scout_depot requires a Terran two-base macro defense")
         if s.p1_natural_units or s.p2_natural_units or s.id.startswith("sc2-def-dual-"):
             if (not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
-                    or s.allow_macro or s.p2_feint_loops is not None or s.focus_check
+                    or (s.allow_macro and not s.scout_depot) or s.p2_feint_loops is not None or s.focus_check
                     or s.p1_loaded_transports or s.p2_loaded_transports or s.p1_starter_buildings):
                 errs.append(f"{s.id}: two-base drills require isolated mineral defense")
             for defenders, attackers in ((s.p1_units, s.p2_units), (s.p1_natural_units, s.p2_natural_units)):
@@ -3642,6 +3714,9 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "concurrent" in rec:
         payload["concurrent"] = rec["concurrent"]
+    if "other_worker_losses" in rec:
+        for key in ("start_loop", "workers_lost", "other_worker_losses", "minerals_gathered"):
+            payload[key] = rec.get(key)
     if "two_base_valid" in rec:
         for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors"):
             payload[key] = rec.get(key)
@@ -7204,6 +7279,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "net_econ_score": net_econ,
                                 "pass_net_econ_min": scen.pass_net_econ_min,
                             }
+                            if scen.scout_depot and dstate.get("dual"):
+                                econ_extra["other_worker_losses"] = dstate["dual"].other_worker_losses(
+                                    dstate["econ_seen_worker_tags"], dstate["econ_cur_worker_tags"])
                             if kite_req_kills > 0:
                                 econ_extra["pass_kite_kills_min"] = kite_req_kills
                             econ_ctx = (
@@ -8532,6 +8610,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dbg_wu.append(debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
                                                 unit_type=UNIT_IDS[hall], owner=1, pos=common_pb2.Point2D(x=nx, y=ny), quantity=1,
                                             )))
+                                            if scen.scout_depot:
+                                                scout = dual.place_scout(an, obs.raw_data.units)
+                                                if scout:
+                                                    dbg_wu.append(debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                        unit_type=UNIT_IDS["supply-depot"], owner=1,
+                                                        pos=common_pb2.Point2D(x=scout[0], y=scout[1]), quantity=1,
+                                                    )))
                                             for name, count, *_ in scen.p1_natural_units:
                                                 if UNIT_IDS[name] in WORKER_IDS:
                                                     for wx, wy in compute_per_patch_worker_positions(dual.patches["natural"], (nx, ny), count):
@@ -9193,6 +9278,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
                                                 if dstate.get("dual"):
                                                     dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"], p1u)
+                                                    dstate["dual"].observe_halls(obs.raw_data.units, obs.raw_data.event.dead_units,
+                                                                                 gl - dstate["fight_start_loop"])
                                                     dstate["dual"].evidence(obs.raw_data.units, cur_ws,
                                                                              gl - dstate["fight_start_loop"],
                                                                              dstate["econ_cur_minerals"])

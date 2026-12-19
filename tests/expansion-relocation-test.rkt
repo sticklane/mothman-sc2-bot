@@ -176,3 +176,44 @@
 (test-case "An issued landing keeps its pad during travel and changes it after a true stall"
   (check-false (landing-diversion #f))
   (check-equal? (landing-diversion #t) far))
+
+;; In 5214233 a bunker at the main kept the camera away from an evacuated
+;; Orbital. Keep both attacks live and watch the actual camera and selection.
+(define (contested-rescue anti-air?)
+  (define rt (make-live-bot-runtime #:race 'Terran))
+  (define (step frame)
+    (define raw (obs frame #f #f))
+    (define base (car (hash-ref raw 'ally-buildings)))
+    (define orbital
+      (hash-set* (cadr (hash-ref raw 'ally-buildings))
+                 'assigned-harvesters 0 'hp (if (< frame 8064) 1150.0 900.0)))
+    (define bunker
+      (hash-set* (hall 401 'bunker 139.5 38.5) 'hp 400.0 'max-hp 400.0))
+    (define input
+      (hash-set* raw
+                 'ally-buildings (list base orbital bunker)
+                 'ally-units
+                 (for/list ([i (in-range 4)])
+                   (hasheq 'id (+ 501 i) 'type 'scv 'x (+ 138.5 i) 'y 40.5 'hp 45.0))
+                 'enemy-units
+                 (list (hasheq 'id 601 'type 'reaper 'x 137.0 'y 35.0 'hp 60.0)
+                       (hasheq 'id 602 'type 'reaper 'x 114.5 'y 28.5 'hp 60.0)
+                       ;; A Marine is already in the exclusion perimeter or
+                       ;; enters it 32 loops after the first hit.
+                       (hasheq 'id 603 'type 'marine 'hp 45.0 'y 28.5
+                               'x (if anti-air? 100.0
+                                      (min 111.0 (+ 95.5 (* 0.125 (- frame 8064)))))))))
+    (hash-ref (step-live-bot-runtime! rt input) 'fairplay-step-result))
+  (for/or ([f (in-range 8000 8176 4)])
+    (define result (step f))
+    (define fb (fp2:fairplay-step-result-feedback result))
+    (for/or ([cmd (in-list (fp2:fairplay-step-result-wire-unit-commands result))]
+             #:when (= (fp2:fairplay-unit-cmd-ability-id cmd) 3679))
+      (list (fp2:fairplay-unit-cmd-unit-tags cmd)
+            (fp2:attention-feedback-fixation-ready? fb)
+            (fp2:in-fairplay-viewport? (fp2:attention-feedback-cam-x fb)
+                                      (fp2:attention-feedback-cam-y fb) 117.5 28.5)))))
+
+(test-case "An evacuated hall can lift during a second attack at the main"
+  (check-equal? (contested-rescue #f) '((308) #t #t))
+  (check-false (contested-rescue #t)))

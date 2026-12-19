@@ -50,6 +50,75 @@ class TwoBaseTest(unittest.TestCase):
         self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
         self.drill.orders.update(["main", "natural"])
 
+    def test_scout_requires_a_terran_macro_defense(self):
+        spec, anti_air = arena.load_scenarios(str(TOOLS / "parallel-relocation.json"))
+        self.assertEqual(arena.validate_scenarios([spec, anti_air]), [])
+        for change in (
+            {"allow_macro": False},
+            {"our_race": "Protoss"},
+            {"p2_natural_withdraw": [40, 80]},
+            {"scout_depot": "yes"},
+            {"p1_natural_units": []},
+        ):
+            self.assertTrue(arena.validate_scenarios([replace(spec, **change)]))
+
+    def test_replacement_workers_are_counted_separately(self):
+        self.start()
+        self.assertEqual(self.drill.other_worker_losses({0, 16, 80, 81}, {81}), 1)
+
+    def test_scout_depot_stays_outside_the_landing_area(self):
+        minerals = [unit(i, "scv", 60 + i) for i in range(6)]
+        for patch in minerals:
+            patch.unit_type = next(iter(arena.MINERAL_IDS))
+
+        def snap(x, y, size, avoid, max_rad, accepts):
+            self.assertEqual(size, 2)
+            self.assertFalse(accepts(x + 4, y))
+            self.assertTrue(accepts(x - 4, y))
+            self.assertEqual(len(avoid), 6)
+            return x - 4, y
+
+        terrain = NS(snap_buildable_footprint=snap)
+        self.assertIsNone(self.drill.place_scout(terrain, minerals[:1]))
+        self.assertEqual(self.drill.place_scout(terrain, minerals), (56, 0))
+
+    def test_hall_history_follows_the_original_tag(self):
+        hall = unit(71, "command-center", 25)
+        hall.health = 950
+        self.drill.hall_tags[hall.tag] = "natural"
+        self.drill.hall_history["natural"] = []
+        for t, air in enumerate([False, True, True, False]):
+            hall.is_flying = air
+            hall.pos.x = 25 + t * 10
+            self.drill.observe_halls([hall], (), t * 4)
+        self.drill.observe_halls([unit(72, "command-center", 25)], (), 16)
+        self.drill.observe_halls([], [71], 20)
+        self.drill.observe_halls([], (), 24)
+        history = self.drill.hall_history["natural"]
+        self.assertEqual(
+            [e["state"] for e in history],
+            ["grounded", "flying", "grounded", "missing", "destroyed"],
+        )
+        self.assertEqual(history[2]["x"], 55)
+        self.assertEqual(history[1]["loop"], 4)
+
+    def test_scout_needs_live_minerals_and_the_expected_spawn(self):
+        spec = replace(self.spec, scout_depot=True)
+        self.drill.scout_xy = (60, 0)
+        depot = unit(74, "supply-depot", 60)
+        patch = unit(75, "scv", 64)
+        patch.unit_type = next(iter(arena.MINERAL_IDS))
+        for hall in self.halls:
+            hall.is_flying = False
+            hall.health = 1500
+        for x, minerals, valid in ((60, 0, False), (55, 900, False), (60, 900, True)):
+            depot.pos.x = x
+            patch.mineral_contents = minerals
+            self.drill.start(
+                spec, self.ours + [depot], self.theirs, self.halls + [patch], True
+            )
+            self.assertEqual(self.drill.valid, valid, self.drill.errors)
+
     def test_align_before_spawning_without_shortening_late_warmups(self):
         for ready in (8, 12, 16):
             self.assertEqual(arena.mining_spawn_loop(self.spec, ready), 20)
