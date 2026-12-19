@@ -6,6 +6,16 @@ import json
 from collections import Counter
 from pathlib import Path
 
+WEAPON_FIELDS = (
+    "distant_moves",
+    "distant_attack_moves",
+    "ours_resets",
+    "enemy_resets",
+    "ours_shooters",
+    "enemy_shooters",
+    "ours_first_reset",
+    "enemy_first_reset",
+)
 RECOVERY_FIELDS = (
     "withdraw_order",
     "clear_loop",
@@ -110,6 +120,8 @@ def summarize(catalog, games):
                     filter(None, ["8 workers" if raid else "", army("p1_units")])
                 ),
                 "opponent": army("p2_units"),
+                "our_start_value": front.get("ours_start"),
+                "enemy_start_value": front.get("enemy_start"),
                 "our_value_lost": front["ours_lost"],
                 "enemy_value_lost": front["enemy_lost"],
                 "survivors": front["ours_alive"],
@@ -120,6 +132,7 @@ def summarize(catalog, games):
                 "local_orders": front["local_orders"],
                 "shared_orders": front["shared_orders"],
                 "orders": front["orders"],
+                **{k: front.get(k) for k in WEAPON_FIELDS},
                 "end_loop": front.get("end_loop"),
                 "source_replay": src["key"],
                 "pro_side": src["side"],
@@ -195,7 +208,7 @@ def load_games(paths):
     return games
 
 
-def mismatch(left, right):
+def mismatch(left, right, *, swap=False):
     """Reject the whole exercise if even one group started differently."""
     for field in (
         "engine",
@@ -212,9 +225,22 @@ def mismatch(left, right):
             return field
     if not left["duel_seed"] or not left["p1_start_xy"]:
         return "missing seed or spawn"
-    for a, b in zip(
-        left["concurrent"]["fights"], right["concurrent"]["fights"], strict=True
+    for i, (a, b) in enumerate(
+        zip(left["concurrent"]["fights"], right["concurrent"]["fights"], strict=True)
     ):
+        if swap and i:
+            # SC2 can displace spawned units to avoid overlap. Compare the
+            # two actual starting rosters and site, not individual offsets.
+            if a["site"] != b["site"]:
+                return "combat site"
+
+            def rosters(f):
+                return [sorted(u[0] for u in team) for team in f.get("positions", [])]
+
+            teams = rosters(a)
+            if len(teams) != 2 or not all(teams) or teams != rosters(b)[::-1]:
+                return "field rosters"
+            continue
         if (
             not a.get("positions")
             or a["positions"] != b.get("positions")
@@ -222,6 +248,46 @@ def mismatch(left, right):
         ):
             return "combat positions"
     return ""
+
+
+def swap_pairs(catalog, games, swapped):
+    """Same bot and home raid. Only the distant rosters change sides."""
+    from mine_fights import swap_field
+
+    revisions = {g.get("revision") for g in [*games, *swapped]}
+    if len(revisions) != 1 or not all(revisions):
+        raise ValueError("field swaps require one bot revision")
+    plan = [swap_field(s) for s in catalog]
+    names = {s["id"]: p["id"] for s, p in zip(catalog, plan, strict=True)}
+    reverse = {(r["exercise"], r["site"]): r for r in summarize(plan, swapped)}
+    trials = {s["id"]: s for s in swapped}
+    rows = list(summarize(catalog, games))
+    excluded = {s["id"]: mismatch(s, trials[names[s["id"]]], swap=True) for s in games}
+    for row in rows:
+        key = row["exercise"]
+        other = reverse[names[key], row["site"]]
+        yield {
+            **row,
+            "excluded": excluded[key],
+            "swap_exercise": names[key],
+            **{
+                "swap_" + k: other[k]
+                for k in (
+                    "result",
+                    "reason",
+                    "ours",
+                    "opponent",
+                    "our_value_lost",
+                    "enemy_value_lost",
+                    "local_orders",
+                    "shared_orders",
+                    "game_end",
+                    "home_destroyed",
+                    *RAID_FIELDS,
+                    *WEAPON_FIELDS,
+                )
+            },
+        }
 
 
 def compare(catalog, baseline, candidate, *, alone=False):
@@ -262,6 +328,7 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "candidate": trials[sid]["revision"],
             "excluded": rejected[sid],
             **{f"prior_{k}": prior[k] for k in (*RAID_FIELDS, *RECOVERY_FIELDS)},
+            **{f"prior_{k}": prior[k] for k in WEAPON_FIELDS},
             "prior_game_end": prior["game_end"],
             "prior_home_destroyed": prior["home_destroyed"],
             "prior_home_loss_observed": prior["home_loss_observed"],
@@ -297,6 +364,7 @@ def with_repeat(catalog, baseline, candidate, repeat):
                 for k in (
                     *RAID_FIELDS,
                     *RECOVERY_FIELDS,
+                    *WEAPON_FIELDS,
                     "game_end",
                     "economy_loops",
                     "result",
@@ -327,6 +395,9 @@ if __name__ == "__main__":
         type=Path,
         help="paired control files, after the candidate reports",
     )
+    choice.add_argument(
+        "--swapped", nargs="+", type=Path, help="same bot with distant armies exchanged"
+    )
     parser.add_argument(
         "--repeat", nargs="+", type=Path, help="second run of the unchanged baseline"
     )
@@ -346,7 +417,25 @@ if __name__ == "__main__":
     catalog = json.loads(args.catalog.read_text())["scenarios"]
     if not catalog:
         parser.error("no exercises in catalog")
-    if args.baseline or args.alone:
+    if args.swapped:
+        rows = list(swap_pairs(catalog, games, load_games(args.swapped)))
+        print(
+            "Excluded swaps",
+            dict(
+                Counter(r["excluded"] for r in rows if r["site"] == 1 and r["excluded"])
+            ),
+        )
+        print(
+            "Original and swapped field results",
+            dict(
+                Counter(
+                    (r["result"], r["swap_result"])
+                    for r in rows
+                    if not r["excluded"] and r["site"] > 1
+                )
+            ),
+        )
+    elif args.baseline or args.alone:
         baseline = load_games(args.baseline or args.alone)
         prefixes = ("prior_", "")
         if args.repeat:
@@ -424,6 +513,21 @@ if __name__ == "__main__":
         for objective in ("protect_workers", "hold"):
             group = [r for r in local if r["objective"] == objective]
             if group:
+                scored = [
+                    r
+                    for r in group
+                    if r["ours_resets"] is not None and not r["local_orders"]
+                ]
+                if scored:
+                    print(
+                        n,
+                        "sites,",
+                        objective,
+                        sum(r["ours_resets"] > 0 for r in scored),
+                        "of",
+                        len(scored),
+                        "groups without a local order showed weapon activity",
+                    )
                 unique, peak_uses = source_counts(group)
                 print(
                     n,

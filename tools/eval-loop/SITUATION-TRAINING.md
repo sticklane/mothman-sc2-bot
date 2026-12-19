@@ -1291,3 +1291,32 @@ Of the original workers alive without mining orders at clearance, `resumed_end` 
 Pass `--play "$arena/eval-loop/runtime/play"` to `fight_report.py` to add each side's nearest completed grounded town hall distance, deaths and deaths beyond the drill roster by unit type. The audit uses the pro contact location, a radius of 11 and the 120 loops before and after the sample. Excess deaths can reflect missing units, reinforcements or earlier losses. Count distinct replay, side, sample and location combinations before using repeated failures to choose a training target.
 
 For stricter comparisons, add `--open-field` to the `--recovery --stack` command in the loop above, using a fresh directory. This removes added fights within 12 units of a completed town hall on either side and those with excess deaths. The home raid stays unchanged. Skip sizes with no qualifying stacks. The check cannot recover unseen units, creep, elevation or upgrades. Keep broader stress tests separate and review the pro replay before changing tactics or creating labels for training.
+
+### Did the distant group actually fight?
+
+Read weapons and orders separately. A point Attack outside the site can still engage enemies along the way. The report counts these as `distant_attack_moves` and plain Move clicks outside the same radius as `distant_moves`. Check both sides' cooldown rises within 12 map units of the starting site until the local objective resolves. For each original team, `ours_shooters` and `enemy_shooters` count distinct units with a rise. The corresponding `_resets` columns count all observed rises and `_first_reset` records the first elapsed loop. A rise indicates weapon activity and does not confirm damage or identify the target. Short cycles can fall between samples. Blank weapon counts mean the recording lacks this instrumentation.
+
+In mirror matchups, exchange the armies away from home while keeping the bot, home defense and map start fixed. Each distant group takes the opposing pro perspective. This tests how the bot performs with either army. Unit collision, supply use and the path back home can still change. Use the following with `run_raid_drills` above and a fresh directory. Set `n` to the number of sites.
+
+```bash
+n=5
+for side in original swapped; do
+  python3 -B tools/eval-loop/mine_fights.py --recovery --stack "$n" --open-field \
+    --field-side "$side" "$raid_dir/$side.json"
+done
+run_raid_drills original
+python3 -B - "$raid_dir" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+games = json.loads((d / "original-results.json").read_text())["scenarios"]
+starts = {g["id"] + "-swap": g["p1_start_xy"] for g in games}
+(d / "swap-starts.json").write_text(json.dumps(starts))
+PY
+run_raid_drills swapped --start-file "$raid_dir/swap-starts.json"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/original.json" "$raid_dir/sides.csv" \
+  "$raid_dir/original-results.json" --swapped "$raid_dir/swapped-results.json" \
+  --play "$arena/eval-loop/runtime/play"
+```
+
+Exclude the entire pair for a changed home setup, site or incorrect roster. The swap check allows SC2 to separate overlapping units within each validated spawn. Ordinary revision comparisons still require exact starting positions. Keep unchanged armies as repeat controls, including one-on-one fights. For uneven groups, review losses on both sides first. Before diagnosing a bad retreat, compare value traded with the cost of giving up the site. Check the original pro contact and nearby support before labeling a training example.

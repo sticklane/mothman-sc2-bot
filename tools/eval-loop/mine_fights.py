@@ -391,6 +391,35 @@ def stack_recovery(rows, groups, sites):
                 break
 
 
+def swap_field(row):
+    """Reverse distant rosters in a mirror matchup, keeping the same home defense."""
+    if (
+        row["our_race"] != row["enemy_race"]
+        or len(row["fights"]) < 2
+        or row["fights"][0]["source"].get("objective") != "protect_workers"
+    ):
+        raise ValueError("expected a simultaneous raid in a mirror matchup")
+    home, *field = row["fights"]
+
+    def reflect(units):
+        return [[name, n, -x, y] for name, n, x, y in units]
+
+    swapped = [
+        {
+            "source": dict(f["source"], side=3 - f["source"]["side"]),
+            "p1_units": reflect(f["p2_units"]),
+            "p2_units": reflect(f["p1_units"]),
+        }
+        for f in field
+    ]
+    return {
+        **row,
+        "id": row["id"] + "-swap",
+        "fights": [home, *swapped],
+        "description": row["description"] + " Distant armies exchanged.",
+    }
+
+
 def exercises(groups):
     """Keep true concurrent samples separate from deliberately stacked challenges."""
     rows = []
@@ -463,7 +492,14 @@ if __name__ == "__main__":
         action="store_true",
         help="omit extra fights near bases or with unrepresented deaths",
     )
+    parser.add_argument(
+        "--field-side",
+        choices=("original", "swapped"),
+        help="only stacked mirror matchups, optionally exchanging distant armies",
+    )
     args = parser.parse_args()
+    if args.field_side and (not args.stack or args.alone):
+        parser.error("--field-side requires --stack and cannot use --alone")
     if args.open_field and not args.stack:
         parser.error("--open-field requires --stack")
     if args.stack and not args.recovery:
@@ -484,6 +520,12 @@ if __name__ == "__main__":
         scenarios = exercises(groups)
     if args.stack:
         scenarios = list(stack_recovery(scenarios, groups, args.stack))
+    if args.field_side:
+        scenarios = [
+            (swap_field(s) if args.field_side == "swapped" else s)
+            for s in scenarios
+            if s["our_race"] == s["enemy_race"]
+        ]
     if args.alone:
         scenarios = [isolated_raid(s) for s in scenarios]
     args.catalog.write_text(

@@ -12,6 +12,7 @@ from fight_report import (
     compare,
     source_counts,
     summarize,
+    swap_pairs,
     with_repeat,
 )
 from mine_fights import (
@@ -21,6 +22,7 @@ from mine_fights import (
     raids,
     scenario,
     stack_recovery,
+    swap_field,
 )
 
 spec = importlib.util.spec_from_file_location(
@@ -52,7 +54,12 @@ def game():
 
 def unit(tag, name, x):
     return NS(
-        tag=tag, unit_type=arena.UNIT_IDS[name], pos=NS(x=x, y=20), health=35, shield=0
+        tag=tag,
+        unit_type=arena.UNIT_IDS[name],
+        pos=NS(x=x, y=20),
+        health=35,
+        shield=0,
+        weapon_cooldown=0,
     )
 
 
@@ -314,6 +321,7 @@ class ConcurrentTests(unittest.TestCase):
         self.trial.command(
             NS(
                 unit_tags=[1, 2],
+                ability_id=23,
                 WhichOneof=lambda _: "target_world_space_pos",
                 target_world_space_pos=NS(x=41, y=20),
             ),
@@ -321,6 +329,90 @@ class ConcurrentTests(unittest.TestCase):
         )
         self.assertEqual([r["shared_orders"] for r in self.trial.rows], [1, 1])
         self.assertEqual([r["first_local_order"] for r in self.trial.rows], [8, None])
+
+        self.assertEqual([r["distant_attack_moves"] for r in self.trial.rows], [0, 1])
+        self.ours[1].weapon_cooldown = 10
+        self.enemy[1].weapon_cooldown = 12
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=112))
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=116))
+        self.ours[1].weapon_cooldown = 14
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=120))
+        a, b = self.trial.rows
+        self.assertEqual((a["ours_resets"], a["ours_first_reset"]), (0, None))
+        self.assertEqual(
+            (b["ours_resets"], b["ours_shooters"], b["ours_first_reset"]), (2, 1, 12)
+        )
+        self.assertEqual(b["enemy_resets"], 1)
+        self.ours[1].pos.x = 45
+        self.ours[1].weapon_cooldown = 20
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=124))
+        self.assertEqual(b["ours_resets"], 2)
+        self.assertEqual(a["ours_resets"], 0)
+
+    def test_swapped_armies_keep_home_and_reverse_pro_perspective(self):
+        from copy import deepcopy
+
+        plan = deepcopy(self.row)
+        plan.update(allow_macro=True, enemy_race="Terran")
+        home, field = plan["fights"]
+        home["source"]["objective"] = "protect_workers"
+        field["p2_units"] = [["marauder", 2, 1.5, 0]]
+        rev = swap_field(plan)
+        self.assertEqual(rev["fights"][0], home)
+        self.assertEqual(rev["fights"][1]["p1_units"], [["marauder", 2, -1.5, 0]])
+        self.assertEqual(rev["fights"][1]["source"]["side"], 2)
+        self.assertEqual(field["source"]["side"], 1)
+        with self.assertRaises(ValueError):
+            swap_field(dict(plan, enemy_race="Protoss"))
+
+        def run(s):
+            report = deepcopy(self.trial.report())
+            report["macro"] = {
+                "mining_start": 8,
+                "original_workers_end": 7,
+                "original_mining_end": 7,
+                "workers_end": 8,
+                "mining_end": 8,
+                "mined": 100,
+            }
+            for row, f in zip(report["fights"], s["fights"], strict=True):
+                row["source"] = f["source"]
+            return {
+                "id": s["id"],
+                "concurrent": report,
+                "revision": "same",
+                "engine": "SC2",
+                "effective_map": "m",
+                "duel_seed": 5,
+                "p1_start_xy": [10, 10],
+                "race": "Terran",
+                "enemy_race": "Terran",
+                "applied_p1_upgrade_ids": [],
+                "applied_p2_upgrade_ids": [],
+                "allow_macro": True,
+                "start_loop": 40,
+                "end_loop": 600,
+                "end_reason": "economy_window_complete",
+                "opponent_mode": "dummy",
+            }
+
+        first, second = run(plan), run(rev)
+        a, b = first["concurrent"]["fights"], second["concurrent"]["fights"]
+        a[1]["positions"] = [[(48, 90, 20)], [(51, 92, 20), (51, 92, 21)]]
+        b[1]["positions"] = [[(51, 90, 20), (51, 90, 21)], [(48, 92, 20)]]
+
+        def pair():
+            return list(swap_pairs([plan], [first], [second]))
+
+        self.assertEqual(pair()[1]["excluded"], "")
+        self.assertEqual(pair()[1]["swap_ours"], "2 marauder")
+        b[1]["positions"][0].pop()
+        self.assertEqual(pair()[0]["excluded"], "field rosters")
+        b[0]["positions"] = []
+        self.assertEqual(pair()[1]["excluded"], "combat positions")
+        second["revision"] = "different"
+        with self.assertRaises(ValueError):
+            pair()
 
     def test_mixed_sizes_and_macro_control(self):
         groups = {}

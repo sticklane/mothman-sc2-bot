@@ -2061,6 +2061,8 @@ class ConcurrentFights:
         self.raid = worker_raid(spec)
         self.withdraw_after = spec.fights[0][0].get("withdraw_after") if self.raid else None
         self.paused_at_clear = set()
+        self.cooldowns = {}
+        self.fired = set()
         self.workers = set()
         self.start_loop = None
 
@@ -2095,6 +2097,7 @@ class ConcurrentFights:
             row = {"site": self.centers[i], "source": source, "orders": 0,
                    "first_order": None, "first_damage": None, "last_damage": None,
                    "local_orders": 0, "first_local_order": None, "shared_orders": 0,
+                   "distant_moves": 0, "distant_attack_moves": 0,
                    "result": "unresolved", "positions": []}
             for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
                 local = [u for u in units if self.nearest(u) == i]
@@ -2105,6 +2108,11 @@ class ConcurrentFights:
                     self.errors.add(f"fight {i+1} {side} spawn mismatch")
                 if i == 0 and side == "ours":
                     local.extend(workers)
+                for u in local:
+                    self.cooldowns[u.tag] = u.weapon_cooldown
+                row[side + "_resets"] = 0
+                row[side + "_shooters"] = 0
+                row[side + "_first_reset"] = None
                 teams.append({u.tag for u in local})
                 row["positions"].append(sorted((u.unit_type, u.pos.x, u.pos.y) for u in local))
                 row[side + "_start"] = units_total_value(local)
@@ -2152,6 +2160,11 @@ class ConcurrentFights:
                     row["local_orders"] += 1
                     if row["first_local_order"] is None:
                         row["first_local_order"] = elapsed
+                elif point is not None:
+                    if cmd.ability_id == 16:
+                        row["distant_moves"] += 1
+                    elif cmd.ability_id in (23, 3674):
+                        row["distant_attack_moves"] += 1
                 row["orders"] += 1
                 if row["first_order"] is None:
                     row["first_order"] = elapsed
@@ -2207,6 +2220,18 @@ class ConcurrentFights:
                 row["last_damage"] = elapsed
             for side, tags in (("ours", own), ("enemy", enemy)):
                 units = [live[t] for t in tags if t in live]
+                # Score weapons independently from commands. Attack-move can
+                # fire locally even when its destination is another fight.
+                for u in units:
+                    previous = self.cooldowns.get(u.tag)
+                    if (previous is not None and u.weapon_cooldown > previous
+                            and math.dist((u.pos.x, u.pos.y), row["site"]) <= 12):
+                        row[side + "_resets"] += 1
+                        if row[side + "_first_reset"] is None:
+                            row[side + "_first_reset"] = elapsed
+                        if u.tag not in self.fired:
+                            self.fired.add(u.tag)
+                            row[side + "_shooters"] += 1
                 row[side + "_alive"] = len(units)
                 row[side + "_lost"] = row[side + "_start"] - units_total_value(units)
                 row[side + "_on_site"] = sum(
@@ -2225,6 +2250,7 @@ class ConcurrentFights:
             elif not row["ours_on_site"] and row["enemy_on_site"]:
                 row.update(end_loop=elapsed, result="loss", reason="position conceded")
         self.previous = hp
+        self.cooldowns = {t: u.weapon_cooldown for t,u in live.items()}
         # One 22-loop window of observed damage. Spawns alone do not count.
         active = sum(r["last_damage"] is not None and elapsed - r["last_damage"] <= 22 for r in self.rows)
         self.peak = max(self.peak, active)
