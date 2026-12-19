@@ -87,12 +87,16 @@ def summarize(catalog, games):
             raid = src.get("objective") == "protect_workers"
             # Export the shared economy once per mixed game, beside the control site.
             economy = (
-                i == 1 and spec.get("source") == "mixed-drills" and spec["allow_macro"]
+                not raid
+                and i == 1
+                and spec.get("source") == "mixed-drills"
+                and spec["allow_macro"]
             )
             macro = report.get("macro", {}) if raid or economy else {}
             duration = (
                 game["end_loop"] - game["start_loop"] if raid or economy else None
             )
+            workers = src.get("worker_spawn", [None, 8])[1]
             if economy and (
                 macro.get("workers_start") != 8
                 or duration != spec["max_loops"]
@@ -103,7 +107,8 @@ def summarize(catalog, games):
             ):
                 raise ValueError(f"{sid} missing full mining window")
             if raid and (
-                macro.get("mining_start") != 8
+                macro.get("mining_start") != workers
+                or ("worker_spawn" in src and macro.get("workers_start") != workers)
                 or not (0 < duration <= spec["max_loops"])
                 or (
                     not defeat
@@ -187,7 +192,9 @@ def summarize(catalog, games):
                 if defeat and raid
                 else front.get("reason", "unresolved"),
                 "ours": ", ".join(
-                    filter(None, ["8 workers" if raid else "", army("p1_units")])
+                    filter(
+                        None, [f"{workers} workers" if raid else "", army("p1_units")]
+                    )
                 ),
                 "opponent": army("p2_units"),
                 "our_start_value": front.get("ours_start"),
@@ -650,7 +657,24 @@ if __name__ == "__main__":
                 sum(r["our_deaths"] for r in sites),
                 "losses to other groups",
                 sum(r["our_losses_to_other_sites"] for r in sites),
+                "friendly fire deaths",
+                sum(r["our_friendly_fire_deaths"] for r in sites),
             )
+            defenses = [r for r in sites if r["objective"] == "protect_workers"]
+            if defenses:
+                wins = [r for r in defenses if r["result"] == "win"]
+                print(
+                    window,
+                    "loops, original worker deaths",
+                    sum(r["original_worker_deaths"] for r in defenses),
+                    "in",
+                    len(defenses),
+                    "defenses, including",
+                    sum(r["original_worker_deaths"] for r in wins),
+                    "in",
+                    len(wins),
+                    "wins",
+                )
     if args.alone:
         rows = list(summarize(catalog, games))
     for n in sorted({r["total_sites"] for r in rows}):

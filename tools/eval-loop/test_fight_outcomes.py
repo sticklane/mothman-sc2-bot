@@ -58,6 +58,24 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(second["enemy_deaths"], 1)
         self.assertEqual(self.fronts[0]["result"], "loss")
 
+    def test_worker_death_requires_a_death_event_in_worker_form(self):
+        self.replay.births[1] = (18, 1, "drone", 40, 20)
+        self.replay.births[3] = (18, 1, "drone", 90, 20)
+        self.replay.deaths = {1: 70, 3: 80}
+        self.replay.killers = {1: 3, 3: 3}
+        self.replay.changes = [(50, 1, "droneburrowed"), (77, 3, "extractor")]
+        first, second = outcomes(self.game, self.replay)
+        self.assertEqual(first["original_worker_deaths"], 1)
+        self.assertEqual(first["our_friendly_fire_deaths"], 1)
+        (hit,) = json.loads(first["friendly_fire_events"])
+        self.assertEqual((hit["from_site"], hit["loop"]), (2, 50))
+        self.assertEqual(second["our_friendly_fire_deaths"], 0)
+        self.assertEqual(second["original_worker_deaths"], 0)
+        del self.replay.deaths[1]
+        self.assertEqual(
+            outcomes(self.game, self.replay)[0]["original_worker_deaths"], 0
+        )
+
     def test_missing_killer_and_unrelated_death(self):
         self.replay.deaths = {1: 50, 5: 51}
         self.replay.killers = {5: 3}

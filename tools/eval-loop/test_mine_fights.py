@@ -758,6 +758,56 @@ class ConcurrentTests(unittest.TestCase):
         (pair,) = compose(arena, drills, {}, 2, 1, picks=["b"])[0]
         self.assertEqual(pair["fights"][0]["source"]["drill_id"], "b")
 
+    def test_mineral_defense_with_legacy_and_pro_fights(self):
+        miners = ["scv", 16, -3.2, 0.0]
+        raid = self.original(
+            "home",
+            terrain="mineral-line-harass",
+            use_main_base=True,
+            scoring_mode="mineral-defense",
+            p1_units=[miners, ["marine", 2, 3, 0]],
+            p2_units=[["zergling", 6, 9.5, 0]],
+            pass_net_econ_min=300,
+        )
+        drills = [raid, self.original("field")]
+        groups = {("TvZ", "pro"): self.fights}
+        (row,), blocked = compose(arena, drills, groups, 3, 1, home_defense=True)
+        self.assertFalse(blocked)
+        self.assertTrue(row["allow_macro"] and row["home_workers"])
+        solo = isolated_drill(row)
+        parsed = arena.parse_fights(row)
+        self.assertEqual(arena.parse_fights(solo), parsed[:1])
+        self.assertEqual(arena.home_worker_spawn(parsed, "Terran"), tuple(miners))
+        self.assertEqual(len(raid["p1_units"]), 2)
+        self.assertEqual(parsed[0][1], [("marine", 2, 3, 0)])
+        self.assertEqual(parsed[0][2], [("zergling", 6, 9.5, 0)])
+        self.assertEqual(parsed[1][0]["drill_id"], "field")
+        self.assertIn("key", parsed[2][0])
+        for picks in (["field"], ["home", "second"]):
+            with self.assertRaisesRegex(ValueError, "pick one"):
+                compose(
+                    arena,
+                    [*drills, dict(raid, id="second")],
+                    groups,
+                    3,
+                    1,
+                    picks=picks,
+                    home_defense=True,
+                )
+        for extra in (
+            {"p2_pre_cloaked": True},
+            {"p2_loaded_transports": [{}]},
+            {"p1_units": [["probe", 16, -3.2, 0]]},
+        ):
+            self.assertFalse(
+                compose(
+                    arena, [{**raid, **extra}, drills[1]], {}, 2, 1, home_defense=True
+                )[0]
+            )
+        row["fights"][0]["source"]["worker_spawn"] = ["scv", 0, -3.2, 0]
+        with self.assertRaisesRegex(ValueError, "worker spawn"):
+            arena.parse_fights(row)
+
     def test_incompatible_drills_remain_separate(self):
         for changes in (
             {"p1_upgrades": ["Stim"]},

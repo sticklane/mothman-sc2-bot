@@ -1965,6 +1965,11 @@ def worker_raid(scenario):
     return bool(fights and fights[0][0].get("objective") == "protect_workers")
 
 
+def home_worker_spawn(fights, race):
+    worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[race]
+    return tuple(fights[0][0].get("worker_spawn", (worker, 8, -4, 0)))
+
+
 def mining_spawn_loop(scenario, ready_loop):
     # At step size four, fresh two-base lobbies were ready at loops 8 to 16.
     # Wait before spawning workers so each side mines for the same interval.
@@ -2001,6 +2006,15 @@ def parse_fights(sc):
     for index, group in enumerate(groups):
         legacy = bool(group.get("source", {}).get("drill_id"))
         home = group.get("source", {}).get("objective") == "protect_workers"
+        if "worker_spawn" in group.get("source", {}):
+            spawn = group["source"]["worker_spawn"]
+            worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}.get(sc.get("our_race"))
+            if (not home or not legacy or not worker or not isinstance(spawn, list)
+                    or len(spawn) != 4 or spawn[0] != worker or type(spawn[1]) is not int
+                    or not 1 <= spawn[1] <= 16
+                    or any(type(v) not in (int, float) for v in spawn[2:])
+                    or not math.hypot(*spawn[2:]) <= 9):
+                raise ValueError("invalid mineral defense worker spawn")
         delay = group.get("source", {}).get("withdraw_after")
         if delay is not None and (not home or type(delay) is not int
                                   or not 0 < delay < sc["max_loops"]):
@@ -2016,9 +2030,12 @@ def parse_fights(sc):
             allowed = COMBAT_IDS - STRUCTURE_IDS - WORKER_IDS - STATIC_TRAP_IDS
             if not legacy:
                 allowed -= PURE_UNARMED_IDS
+            # A mineral-line approach can start farther out. The actual
+            # spawn must still pass the 11-tile check in ConcurrentFights.
+            radius = 11 if legacy and home else 9 if legacy else 6
             if not any(UNIT_IDS[name] not in PURE_UNARMED_IDS for name, *_ in entries) or any(
                 UNIT_IDS[name] not in allowed or n < 1
-                or not math.hypot(dx, dy) <= (9 if legacy else 6)
+                or not math.hypot(dx, dy) <= radius
                 for name, n, dx, dy in entries
             ):
                 raise ValueError("each fight needs nearby combat units on both sides")
@@ -2084,6 +2101,7 @@ class ConcurrentFights:
         self.peak = 0
         self.macro = {"accepted": []} if spec.home_workers else {}
         self.raid = worker_raid(spec)
+        self.worker_count = spec.fights[0][0].get("worker_spawn", [None, 8])[1]
         self.withdraw_after = spec.fights[0][0].get("withdraw_after") if self.raid else None
         self.paused_at_clear = set()
         self.cooldowns = {}
@@ -2110,9 +2128,9 @@ class ConcurrentFights:
             self.macro["mining_start"] = sum(
                 bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS for w in workers
             )
-            if self.macro["mining_start"] != 8:
+            if self.macro["mining_start"] != self.worker_count:
                 self.errors.add("workers must be gathering before the raid")
-            if len(self.workers) != 8 or any(
+            if len(self.workers) != self.worker_count or any(
                 math.dist((w.pos.x, w.pos.y), self.centers[0]) > 11 for w in workers
             ):
                 self.errors.add("missing worker cohort at raid site")
@@ -2312,7 +2330,7 @@ class ConcurrentFights:
         self.peak = max(self.peak, active)
         if self.spec.home_workers:
             workers = [u for u in obs.raw_data.units if u.alliance == 1 and u.unit_type in WORKER_IDS]
-            if self.macro.setdefault("workers_start", len(workers)) != 8:
+            if self.macro.setdefault("workers_start", len(workers)) != self.worker_count:
                 self.errors.add("missing home workers")
             self.macro["workers_end"] = len(workers)
             self.macro["mining_end"] = sum(bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS
@@ -3054,8 +3072,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_u = [entry for _, own, _ in fights for entry in own]
             p2_u = [entry for _, _, enemy in fights for entry in enemy]
             if fights[0][0].get("objective") == "protect_workers":
-                worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[our_race]
-                p1_u.append((worker, 8, -4, 0))
+                p1_u.append(home_worker_spawn(fights, our_race))
         p1_lt = _parse_loaded_transports(sc.get("p1_loaded_transports"), sid, "p1_loaded_transports")
         p2_lt = _parse_loaded_transports(sc.get("p2_loaded_transports"), sid, "p2_loaded_transports")
         p1_sb = _parse_starter_buildings(sc.get("p1_starter_buildings"), sid)
@@ -8710,8 +8727,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if scen.home_workers:
                                                 if not dstate["p1_main_mineral_site"]:
                                                     raise ValueError("no home mineral line for macro exercise")
-                                                worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[scen.our_race]
-                                                _spawn_side_entries([(worker, 8, -4, 0)], 1, dstate["p1_main_mineral_site"])
+                                                miners = home_worker_spawn(scen.fights, scen.our_race)
+                                                _spawn_side_entries([miners], 1, dstate["p1_main_mineral_site"])
                                         else:
                                             _spawn_side_entries(scen.p1_units, 1, site_ov)
                                             _spawn_side_entries(scen.p2_units, 2, site_ov)

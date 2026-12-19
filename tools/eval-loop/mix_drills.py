@@ -57,6 +57,30 @@ def rules(row, shared):
     )
 
 
+def defense(row):
+    if row.get("terrain") != "mineral-line-harass" or not row.get("use_main_base"):
+        raise ValueError("requires a main mineral line")
+    # Keep the original offsets and worker count. The arena spawns the mining
+    # cohort separately and scores its survival through the full macro window.
+    worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[row["our_race"]]
+    miners = [u for u in row["p1_units"] if u[0] == worker]
+    if len(miners) != 1:
+        raise ValueError("expected one starting worker cohort")
+    site = convert(
+        {
+            k: v
+            for k, v in row.items()
+            if k
+            not in {"use_main_base", "terrain", "scoring_mode", "pass_net_econ_min"}
+        }
+    )
+    site["p1_units"] = [u for u in row["p1_units"] if u[0] != worker]
+    site["source"].update(
+        objective="protect_workers", worker_spawn=miners[0], fingerprint=digest(row)
+    )
+    return site
+
+
 def convert(row):
     if row.get("scoring_mode", "combat") != "combat":
         raise ValueError("special objective")
@@ -80,17 +104,42 @@ def convert(row):
 
 
 def compose(
-    arena, drills, groups, count, seed, macro=False, picks=(), *, share_upgrades=False
+    arena,
+    drills,
+    groups,
+    count,
+    seed,
+    macro=False,
+    picks=(),
+    *,
+    share_upgrades=False,
+    home_defense=False,
 ):
     """Take compatible fixtures first. Fill unused sites from different replay contacts."""
     pools = defaultdict(list)
     blocked = {}
     by_id = {}
+    homes = {}
+    if home_defense:
+        macro = True
     for row in drills:
         key = row["id"]
         if key in by_id or key in blocked:
             raise ValueError(f"duplicate drill {key}")
         try:
+            if home_defense and row.get("scoring_mode") == "mineral-defense":
+                f = defense(row)
+                arena.parse_fights(
+                    {
+                        "id": key,
+                        "our_race": row["our_race"],
+                        "allow_macro": True,
+                        "fights": [f],
+                    }
+                )
+                homes[key] = f
+                by_id[key] = row
+                continue
             f = convert(row)
             # Use the arena's roster, support and geometry checks.
             arena.parse_fights({"id": key, "fights": [f]})
@@ -106,6 +155,12 @@ def compose(
             raise ValueError(f"{key}: {blocked.get(key, 'unknown drill')}")
     if len({rules(by_id[key], share_upgrades) for key in picks}) > 1:
         raise ValueError("drills require different races, upgrades or time limits")
+    if (
+        home_defense
+        and picks
+        and (picks[0] not in homes or any(n in homes for n in picks[1:]))
+    ):
+        raise ValueError("pick one mineral defense first, then field drills")
     contacts = defaultdict(list)
     for key, fs in sorted(groups.items()):
         contacts[key[0]].extend(fs)
@@ -118,7 +173,7 @@ def compose(
         else sorted(by_id)
     )
     for anchor in picks[:1] or order:
-        if anchor in used:
+        if anchor in used or (home_defense and anchor not in homes):
             continue
         key = rules(by_id[anchor], share_upgrades)
         match, limit = key[:2]
@@ -127,7 +182,7 @@ def compose(
             others = [n for n in pools[key] if n not in used and n not in names]
             others.sort(key=lambda n: digest([seed, anchor, n]))
             names.extend(others[: count - len(names)])
-        sites = [convert(by_id[n]) for n in names]
+        sites = [homes[n] if n in homes else convert(by_id[n]) for n in names]
         # SC2 can only apply one tech state per player. Record every
         # addition to a fixture when combining different tech states.
         upgrades = {}
@@ -163,6 +218,10 @@ def compose(
             home_workers=macro,
             source="mixed-drills",
         )
+        if home_defense:
+            row["description"] = (
+                "Defend the original mineral line while fighting at distant sites."
+            )
         row["id"] += "-" + digest(row)[:12]
         arena.parse_fights(row)
         rows.append(row)
@@ -189,6 +248,11 @@ def main():
     p.add_argument("--sites", type=int, choices=range(2, 6), default=3)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--macro", action="store_true")
+    p.add_argument(
+        "--home-defense",
+        action="store_true",
+        help="start with an archived mineral defense and run the economy",
+    )
     p.add_argument(
         "--share-upgrades",
         action="store_true",
@@ -228,6 +292,7 @@ def main():
             args.macro,
             args.pick,
             share_upgrades=args.share_upgrades,
+            home_defense=args.home_defense,
         )
     except ValueError as e:
         p.error(str(e))

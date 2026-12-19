@@ -1402,3 +1402,20 @@ A lower death count can come from avoiding a necessary fight. Check what the gro
 For drills with expected abilities, `first_ability_loops` records the first accepted command for each ability ID at that site. The time is relative to the start of combat. `first_cast_loop` is the earliest of those times. `first_cast_minus_damage` subtracts the first damage observed at that site on either side. A negative value means the order preceded that damage. A blank means a required event or its timing was unavailable. Old runs with counts alone keep blank timing fields.
 
 Compare repeats of the same drill with the same upgrades, spawn and local forces. For example, separate a Disruptor's Purification Nova from a Stalker's Blink even when one command selected several groups. Inspect the target and eventual hits before attributing a loss to timing. A shared deadline across different builds or fights would hide the situations where waiting was appropriate.
+
+### Reuse a mineral defense under simultaneous pressure
+
+Run the mixed drill procedure above with this generation step. The example adds three fights to the original Mutalisk defense. Drop the pick to cover every compatible home defense. Change the site count to three or five to vary the pressure.
+
+```bash
+python3 -B tools/eval-loop/mix_drills.py "$raid_dir/both.json" \
+  --controls "$raid_dir/alone.json" --home-defense --sites 4 --seed 123 \
+  --play "$arena/eval-loop/runtime/play" --since 2025 --open-field \
+  --pick sc2-def-rd12-pvz-mutalisk-harass-defense
+```
+
+Site one keeps the archived worker count, guards, raiders, time limit and upgrades. The arena distributes workers across the live mineral patches. Every worker must start gathering. Both arms run macro. Additional picks select compatible archived fights. Otherwise the generator uses compatible field drills first and fills remaining sites from distinct pro games. The open field filter applies to those pro contacts. The combination is synthetic. Use the original suite for drops, cloaked starts, buildings, special opponent scripts and the original net economy threshold.
+
+In the mixed exercise, clearing the raiders while retaining a worker can count as a win. Check the town hall, minerals, remaining original workers and how many of them are mining. Add `--follow` to both report commands to trace casualties through the end of the game. Compare only rows with matching starts and equal observation windows. A Drone can leave the workforce to build. Count `original_worker_deaths` from replay deaths in worker form and keep other disappearances separate.
+
+`our_friendly_fire_deaths` counts deaths credited to a different friendly starter. They remain part of `our_deaths_unattributed` because no enemy starting group gets credit. The victim's row lists `friendly_fire_events` with the loop since combat began, the killer's original site and both starting unit types. Check the replay for the actual ability and damage to survivors.

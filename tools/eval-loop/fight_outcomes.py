@@ -12,6 +12,9 @@ FIELDS = (
     "tracking_loops",
     "loops_after_result",
     "our_deaths",
+    "original_worker_deaths",
+    "our_friendly_fire_deaths",
+    "friendly_fire_events",
     "enemy_deaths",
     "our_late_deaths",
     "enemy_late_deaths",
@@ -97,7 +100,15 @@ def outcomes(game, replay):
         for t, _, name, *_ in replay.births.values()
     ):
         raise ValueError("cannot follow merged units")
+    # A worker can leave the economy without a recorded death. Count deaths
+    # only while the starting tag is still a worker, including burrowed Drones.
+    workers = {"drone", "droneburrowed", "probe", "scv"}
+    forms = {tag: replay.births[tag][2] for tag in tags}
+    for tick, tag, name in replay.changes:
+        if tag in tags and tick <= min(stop, replay.deaths.get(tag, stop)):
+            forms[tag] = name
     counts = [Counter() for f in fronts]
+    friendly = [[] for f in fronts]
     losses = [Counter() for f in fronts]
     kills = [Counter() for f in fronts]
     for victim, (i, side) in tags.items():
@@ -108,7 +119,25 @@ def outcomes(game, replay):
         counts[i][label + "_deaths"] += 1
         if death - start > fronts[i].get("end_loop", stop - start):
             counts[i][label + "_late_deaths"] += 1
-        actor = tags.get(replay.killers.get(victim))
+        if (
+            side == 0
+            and replay.births[victim][2] in workers
+            and forms[victim] in workers
+        ):
+            counts[i]["original_worker_deaths"] += 1
+        killer = replay.killers.get(victim)
+        actor = tags.get(killer)
+        if side == 0 and actor and actor[1] == side and killer != victim:
+            # A subset of deaths without credit to an opposing starting group.
+            counts[i]["our_friendly_fire_deaths"] += 1
+            friendly[i].append(
+                {
+                    "loop": death - start,
+                    "from_site": actor[0] + 1,
+                    "starting_killer": replay.births[killer][2],
+                    "starting_victim": replay.births[victim][2],
+                }
+            )
         if actor is None or actor[1] == side:
             counts[i][label + "_deaths_unattributed"] += 1
         elif side == 1:
@@ -123,6 +152,9 @@ def outcomes(game, replay):
     for i, (f, c) in enumerate(zip(fronts, counts, strict=True)):
         if not 0 <= f.get("end_loop", 0) <= stop - start:
             raise ValueError("site result outside exercise")
+        c["friendly_fire_events"] = json.dumps(
+            sorted(friendly[i], key=lambda event: event["loop"])
+        )
         c["our_losses_by_enemy_site"] = json.dumps(losses[i], sort_keys=True)
         c["our_kills_by_enemy_site"] = json.dumps(kills[i], sort_keys=True)
         c["tracking_loops"] = stop - start
