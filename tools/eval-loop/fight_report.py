@@ -6,6 +6,14 @@ import json
 from collections import Counter
 from pathlib import Path
 
+RECOVERY_FIELDS = (
+    "withdraw_order",
+    "clear_loop",
+    "paused_at_clear",
+    "resumed_end",
+    "first_resume",
+    "mined_after_clear",
+)
 RAID_FIELDS = (
     "mining_start",
     "original_workers_end",
@@ -74,13 +82,21 @@ def summarize(catalog, games):
                 )
             ):
                 raise ValueError(f"{sid} missing worker defense measurements")
+            if raid and (delay := src.get("withdraw_after")) is not None:
+                issued = macro.get("withdraw_order")
+                if issued is None:
+                    # Elimination can resolve the objective before the move.
+                    if not defeat and front.get("end_loop") is None:
+                        raise ValueError(f"{sid} missing withdrawal order")
+                elif not delay <= issued <= duration:
+                    raise ValueError(f"{sid} withdrawal outside the scheduled window")
             yield {
                 "objective": src.get("objective", "hold"),
                 "game_end": game["end_reason"],
                 "economy_loops": duration,
                 "home_destroyed": macro.get("home_destroyed"),
                 "home_loss_observed": macro.get("home_loss_observed"),
-                **{k: macro.get(k) for k in RAID_FIELDS},
+                **{k: macro.get(k) for k in (*RAID_FIELDS, *RECOVERY_FIELDS)},
                 "exercise": sid,
                 "site": i,
                 "simultaneous_damage": report["peak_damage_fronts_22_loops"],
@@ -112,6 +128,8 @@ def summarize(catalog, games):
                 "patch": src["patch"],
                 "pro_victim": src.get("victim"),
                 "pro_killer": src.get("killer"),
+                "planned_withdrawal": src.get("withdraw_after"),
+                "pro_next_loop": src.get("next_loop"),
                 "pro_hall_xy": src.get("hall_xy"),
                 "pro_map": src["map"],
                 "sample_loop": src["loop"],
@@ -123,6 +141,42 @@ def summarize(catalog, games):
                 "start_loop": game.get("start_loop"),
                 "arena_map": game.get("effective_map"),
             }
+
+
+def annotate_sources(rows, catalog, folder):
+    """Audit sparse pro contacts against nearby base and casualty records."""
+    from collections import defaultdict
+
+    from mine_fights import contact_context
+    from replay_archive import load
+    from situations import hall_sites
+
+    groups = defaultdict(list)
+    plans = {s["id"]: s["fights"] for s in catalog}
+    for row in rows:
+        groups[row["source_replay"]].append(row)
+    for key, group in groups.items():
+        game = load(folder, key)
+        halls = list(hall_sites(game))
+        for row in group:
+            site = plans[row["exercise"]][row["site"] - 1]
+            if game["patch"] != row["patch"] or game["map"] != row["pro_map"]:
+                raise ValueError("pro source changed")
+            for prefix, distance, local, excess in contact_context(game, halls, site):
+                row[f"pro_{prefix}_hall_distance"] = (
+                    round(distance, 2) if distance is not None else None
+                )
+                row[f"pro_{prefix}_deaths"] = json.dumps(local, sort_keys=True)
+                row[f"pro_{prefix}_excess_deaths"] = json.dumps(excess, sort_keys=True)
+
+
+def source_counts(rows):
+    """Separate practice repetitions from coverage of distinct pro contacts."""
+    contacts = Counter(
+        (r["source_replay"], r["pro_side"], r["sample_loop"], tuple(r["pro_xy"]))
+        for r in rows
+    )
+    return len(contacts), max(contacts.values(), default=0)
 
 
 def load_games(paths):
@@ -207,7 +261,7 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "baseline": controls[sid]["revision"],
             "candidate": trials[sid]["revision"],
             "excluded": rejected[sid],
-            **{f"prior_{k}": prior[k] for k in RAID_FIELDS},
+            **{f"prior_{k}": prior[k] for k in (*RAID_FIELDS, *RECOVERY_FIELDS)},
             "prior_game_end": prior["game_end"],
             "prior_home_destroyed": prior["home_destroyed"],
             "prior_home_loss_observed": prior["home_loss_observed"],
@@ -242,6 +296,7 @@ def with_repeat(catalog, baseline, candidate, repeat):
                 "repeat_" + k: again[k]
                 for k in (
                     *RAID_FIELDS,
+                    *RECOVERY_FIELDS,
                     "game_end",
                     "economy_loops",
                     "result",
@@ -274,6 +329,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--repeat", nargs="+", type=Path, help="second run of the unchanged baseline"
+    )
+    parser.add_argument(
+        "--play",
+        type=Path,
+        help="audit pro base distances and nearby deaths in the tracker archive",
     )
     args = parser.parse_args()
     if args.repeat and not args.baseline:
@@ -336,9 +396,23 @@ if __name__ == "__main__":
             print(len(complete), "matched raids with full mining windows in every run")
             for key in ("original_workers_end", "original_mining_end", "mined"):
                 print(key, *(sum(r[p + key] for r in complete) for p in prefixes))
+            if any(r["planned_withdrawal"] is not None for r in raids):
+                clear = [
+                    r
+                    for r in complete
+                    if r["planned_withdrawal"] is not None
+                    and all(r[p + "clear_loop"] is not None for p in prefixes)
+                ]
+                print(
+                    len(clear), "matched recoveries with a clear interval in every run"
+                )
+                for key in ("paused_at_clear", "resumed_end", "mined_after_clear"):
+                    print(key, *(sum(r[p + key] for r in clear) for p in prefixes))
         print("All candidate exercises including unmatched starts")
     else:
         rows = list(summarize(catalog, games))
+    if args.play:
+        annotate_sources(rows, catalog, args.play)
     with args.output.open("w", newline="") as dst:
         writer = csv.DictWriter(dst, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -347,6 +421,20 @@ if __name__ == "__main__":
         rows = list(summarize(catalog, games))
     for n in sorted({r["total_sites"] for r in rows}):
         local = [r for r in rows if r["total_sites"] == n]
+        for objective in ("protect_workers", "hold"):
+            group = [r for r in local if r["objective"] == objective]
+            if group:
+                unique, peak_uses = source_counts(group)
+                print(
+                    n,
+                    "sites,",
+                    objective,
+                    len(group),
+                    "attempts from",
+                    unique,
+                    "distinct pro contacts, most uses of one contact",
+                    peak_uses,
+                )
         peak = sum(r["site"] == 1 and r["simultaneous_damage"] == n for r in local)
         print(
             n,

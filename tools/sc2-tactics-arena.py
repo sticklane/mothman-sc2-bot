@@ -1997,6 +1997,10 @@ def parse_fights(sc):
     out = []
     for index, group in enumerate(groups):
         home = group.get("source", {}).get("objective") == "protect_workers"
+        delay = group.get("source", {}).get("withdraw_after")
+        if delay is not None and (not home or type(delay) is not int
+                                  or not 0 < delay < sc["max_loops"]):
+            raise ValueError("withdrawal must be during a worker raid")
         if home and (index != 0 or not sc.get("allow_macro")):
             raise ValueError("worker defense needs the first site and an active economy")
         sides = []
@@ -2055,6 +2059,8 @@ class ConcurrentFights:
         self.peak = 0
         self.macro = {"accepted": []} if spec.home_workers else {}
         self.raid = worker_raid(spec)
+        self.withdraw_after = spec.fights[0][0].get("withdraw_after") if self.raid else None
+        self.paused_at_clear = set()
         self.workers = set()
         self.start_loop = None
 
@@ -2105,6 +2111,19 @@ class ConcurrentFights:
             self.teams.append(teams)
             self.rows.append(row)
 
+    def orders(self, army, visible, loop, home):
+        retreat = (self.withdraw_after is not None and self.start_loop is not None
+                   and loop - self.start_loop >= self.withdraw_after)
+        for group, tag, xy in self.attacks(army, visible):
+            if retreat and group[0] in self.teams[0][1]:
+                if home is None:
+                    self.errors.add("missing raider retreat destination")
+                    continue
+                self.macro.setdefault("withdraw_order", loop - self.start_loop)
+                yield 16, group, None, home
+            else:
+                yield 23, group, tag, xy
+
     def attacks(self, army, visible):
         for i, (own, enemy) in enumerate(self.teams):
             group = [u.tag for u in army if u.tag in enemy]
@@ -2139,6 +2158,27 @@ class ConcurrentFights:
         if self.spec.allow_macro and cmd.ability_id in MACRO_ALL_ABILITY_IDS:
             self.macro["accepted"].append([elapsed, cmd.ability_id])
 
+    def observe_recovery(self, elapsed, starters, theirs, minerals):
+        # Use both clients for scoring only. A return of any hostile force
+        # interrupts the window, even if the original raiders were eliminated.
+        m = self.macro
+        if any(math.dist(self.centers[0], (u.pos.x, u.pos.y)) <= 15 for u in theirs):
+            m.pop("clear_loop", None)
+            m.pop("minerals_at_clear", None)
+            for key in ("paused_at_clear", "resumed_end", "mined_after_clear", "first_resume"):
+                m.pop(key, None)
+            return
+        gathering = {w.tag for w in starters if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS}
+        if "clear_loop" not in m:
+            m["clear_loop"] = elapsed
+            m["minerals_at_clear"] = minerals
+            self.paused_at_clear = {w.tag for w in starters} - gathering
+            m["paused_at_clear"] = len(self.paused_at_clear)
+        m["resumed_end"] = len(self.paused_at_clear & gathering)
+        m["mined_after_clear"] = minerals - m["minerals_at_clear"]
+        if m["resumed_end"]:
+            m.setdefault("first_resume", elapsed - m["clear_loop"])
+
     def observe(self, ours, theirs, obs):
         elapsed = obs.game_loop - self.start_loop
         live = {u.tag: u for u in ours + theirs}
@@ -2150,6 +2190,7 @@ class ConcurrentFights:
                 self.macro["home_destroyed"] = True
                 self.macro.setdefault("home_loss_observed", elapsed)
             live.update((u.tag, u) for u in starters)
+            self.observe_recovery(elapsed, starters, theirs, obs.score.score_details.collected_minerals)
             self.macro["original_workers_end"] = len(starters)
             self.macro["original_mining_end"] = sum(
                 bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS for w in starters
@@ -6467,11 +6508,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if trial.raid:
                                         en_u.extend(u for u in obs.raw_data.units if u.alliance == 4
                                                     and u.display_type == 1 and u.tag in trial.workers)
-                                    for group, tag, xy in trial.attacks(my_u, en_u):
+                                    for ability, group, tag, xy in trial.orders(
+                                            my_u, en_u, obs.game_loop, dstate["p2_orig_th_pos"]):
                                         target = ({"target_unit_tag": tag} if tag else
                                                   {"target_world_space_pos": common_pb2.Point2D(x=xy[0], y=xy[1])})
                                         acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
-                                            unit_command=raw_pb2.ActionRawUnitCommand(ability_id=23, unit_tags=group, **target)
+                                            unit_command=raw_pb2.ActionRawUnitCommand(ability_id=ability, unit_tags=group, **target)
                                         )))
                                     if acts_p2:
                                         await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))

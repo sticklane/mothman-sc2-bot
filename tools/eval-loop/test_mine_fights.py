@@ -7,8 +7,21 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from fight_report import compare, summarize, with_repeat
-from mine_fights import contacts, exercises, isolated_raid, raids, scenario
+from fight_report import (
+    annotate_sources,
+    compare,
+    source_counts,
+    summarize,
+    with_repeat,
+)
+from mine_fights import (
+    contacts,
+    exercises,
+    isolated_raid,
+    raids,
+    scenario,
+    stack_recovery,
+)
 
 spec = importlib.util.spec_from_file_location(
     "simultaneous", Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
@@ -81,6 +94,115 @@ class ConcurrentTests(unittest.TestCase):
             {"positions": g["positions"][:-1]},
         ):
             self.assertFalse(list(raids({**g, **change}, key, groups)))
+
+    def test_recovery_requires_all_raiders_to_move_away(self):
+        g = game()
+        g["buildings"] = [[0, 1, "CommandCenter", 90, 20, 0, None, 17]]
+        g["kills"].append([254, 1, "SCV", 90, 20, "Zergling", False])
+        g["born"] = []
+        g["positions"].extend(
+            [
+                [240, 2, "Zergling", 91, 20, 95],
+                [480, 2, "Zergling", 117, 20, 92],
+                [480, 2, "Zergling", 116, 20, 95],
+            ]
+        )
+        key = self.fights[0]["source"]["key"]
+
+        def mine(**changes):
+            return list(raids({**g, **changes}, key, {}, recovery=True))
+
+        (solo,) = mine()
+        self.assertEqual(len(solo["fights"]), 1)
+        source = solo["fights"][0]["source"]
+        self.assertEqual(source["withdraw_after"], 120)
+        self.assertEqual(source["next_loop"], 480)
+        self.assertEqual(len(source["raider_positions"]), 2)
+        (paired,) = raids(g, key, {("TvZ", key, 240, 1): self.fights}, recovery=True)
+        self.assertEqual(paired["fights"], [*solo["fights"], self.fights[0]])
+        self.assertFalse(mine(positions=g["positions"][:-1]))
+        self.assertFalse(
+            mine(positions=g["positions"] + [[480, 2, "Roach", 93, 20, 96]])
+        )
+        self.assertFalse(mine(born=[[360, 2, "Zergling", 91, 20, 92]]))
+        self.assertFalse(mine(hall_moves=[[320, 1, 17, None, None]]))
+        self.assertFalse(mine(buildings=[[0, 1, "CommandCenter", 90, 20, 0, 477, 17]]))
+        groups = {}
+        for i in range(6):
+            other = dict(
+                self.fights[0],
+                p2_units=[["zergling", 2, 1, 0]],
+                source=dict(
+                    self.fights[0]["source"],
+                    key=f"game{i}",
+                    year=2024 if i == 4 else 2025,
+                    patch="other" if i == 5 else source["patch"],
+                ),
+            )
+            groups["TvZ", f"game{i}", 240, 1] = [other, other]
+        (full,) = stack_recovery([solo, paired], groups, 5)
+        self.assertEqual(
+            {f["source"]["key"] for f in full["fights"]},
+            {key, "game0", "game1", "game2", "game3"},
+        )
+        (small,) = stack_recovery([solo], groups, 3)
+        self.assertEqual(full["fights"][:3], small["fights"])
+        self.assertEqual(isolated_raid(full)["id"], solo["id"])
+        self.assertEqual(len(arena.parse_fights(full)), 5)
+        groups["TvZ", "cheap", 240, 1] = [
+            dict(self.fights[0], source=dict(self.fights[0]["source"], key="cheap"))
+        ]
+        del groups["TvZ", "game0", 240, 1]
+        self.assertFalse(list(stack_recovery([solo], groups, 5)))
+
+    def test_raid_withdrawal_and_interrupted_recovery(self):
+        from copy import deepcopy
+
+        row = deepcopy(self.row)
+        row.update(allow_macro=True, home_workers=True, max_loops=560)
+        source = row["fights"][0]["source"]
+        source.update(objective="protect_workers", withdraw_after=120)
+        trial = arena.ConcurrentFights(
+            NS(fights=arena.parse_fights(row), home_workers=True),
+            [arena.ArenaSite("open", x, 20) for x in (41, 91)],
+        )
+        hall = NS(tag=55, unit_type=18, alliance=1, pos=NS(x=41, y=20))
+        workers = [unit(i, "scv", 41) for i in range(10, 18)]
+        for w in workers:
+            w.alliance = 1
+            w.orders = [NS(ability_id=3666)]
+        trial.start(self.ours, self.enemy, 100, [hall, *workers])
+        self.assertTrue(trial.report()["valid"])
+
+        def orders(t):
+            return list(trial.orders(self.enemy, self.ours, t, (150, 22)))
+
+        self.assertEqual([r[0] for r in orders(216)], [23, 23])
+        self.assertEqual(
+            orders(220), [(16, [3], None, (150, 22)), (23, [4], 2, (91, 20))]
+        )
+        self.assertEqual(trial.macro["withdraw_order"], 120)
+        workers[0].orders = []
+        trial.observe_recovery(140, workers, self.enemy, 50)
+        self.assertNotIn("clear_loop", trial.macro)
+        self.enemy[0].pos.x = 65
+        trial.observe_recovery(200, workers, self.enemy, 60)
+        self.assertEqual(trial.macro["paused_at_clear"], 1)
+        workers[0].orders = workers[1].orders
+        trial.observe_recovery(216, workers, self.enemy, 70)
+        self.assertEqual(trial.macro["resumed_end"], 1)
+        self.assertEqual(trial.macro["first_resume"], 16)
+        self.assertEqual(trial.macro["mined_after_clear"], 10)
+        self.enemy[1].pos.x = 42
+        trial.observe_recovery(240, workers, self.enemy, 75)
+        self.assertNotIn("first_resume", trial.macro)
+        trial.observe_recovery(260, workers, [], 80)
+        self.assertEqual(trial.macro["clear_loop"], 260)
+        self.assertEqual(trial.macro["paused_at_clear"], 0)
+        self.assertEqual(trial.macro["mined_after_clear"], 0)
+        source["withdraw_after"] = 0
+        with self.assertRaises(ValueError):
+            arena.parse_fights(row)
 
     def test_worker_raid_tracks_the_same_workers_after_evacuation(self):
         from copy import deepcopy
@@ -365,14 +487,79 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(after["economy_loops"], 516)
         self.assertEqual(after["prior_economy_loops"], 560)
         self.assertFalse(after["excluded"])
-        _, distant = summarize([plan], [both])
+        home, distant = summarize([plan], [both])
+        self.assertEqual(source_counts([home, distant, distant]), (2, 2))
+        self.assertEqual(source_counts([home, dict(home, pro_side=2)]), (2, 1))
         self.assertEqual(distant["result"], report["fights"][1]["result"])
         both["end_reason"] = "sc2_game_ended"
         with self.assertRaises(ValueError):
             pair()
         both.update(end_loop=600, end_reason="economy_window_complete")
+        plan["fights"][0]["source"]["withdraw_after"] = 120
+        single["concurrent"]["fights"][0]["source"]["withdraw_after"] = 120
+        with self.assertRaisesRegex(ValueError, "missing withdrawal"):
+            pair()
+        for run in (both, single):
+            run["concurrent"]["macro"].update(
+                withdraw_order=120,
+                clear_loop=240,
+                paused_at_clear=3,
+                resumed_end=2,
+                mined_after_clear=60,
+            )
+        self.assertEqual(pair()["prior_resumed_end"], 2)
+        self.assertEqual(pair()["planned_withdrawal"], 120)
         single["concurrent"]["fights"][0]["positions"] = []
         self.assertEqual(pair()["excluded"], "combat positions")
+
+    def test_open_field_checks_both_armies_and_halls(self):
+        from mine_fights import open_field
+        from situations import hall_sites
+
+        g = game()
+        site = self.fights[0]
+        self.assertFalse(open_field(g, [], site))
+        g["kills"] = g["kills"][:1]
+        self.assertTrue(open_field(g, [], site))
+        for owner, kind in ((1, "CommandCenter"), (2, "Hatchery")):
+            g["buildings"] = [[0, owner, kind, 52, 20, 0, None, 17]]
+            self.assertFalse(open_field(g, list(hall_sites(g)), site))
+            g["buildings"][0][6] = 239
+            self.assertTrue(open_field(g, list(hall_sites(g)), site))
+        g["kills"].append([241, 2, "Drone", 42, 20, "Marine", False])
+        self.assertFalse(open_field(g, [], site))
+
+    def test_source_audit_detects_missing_fighters_and_base_context(self):
+        from unittest.mock import patch
+
+        g = game()
+        g["buildings"] = [
+            [0, 1, "CommandCenter", 37, 24, 0, None, 17],
+            [0, 2, "Hatchery", 45, 20, 242, None, 18],
+        ]
+        g["kills"].extend(
+            [
+                [251, 2, "Roach", 41, 21, "Marine", False],
+                [361, 2, "Drone", 40, 20, "Marine", False],
+            ]
+        )
+        row = {
+            "exercise": self.row["id"],
+            "site": 1,
+            "source_replay": "pro1",
+            "sample_loop": 240,
+            "pro_side": 1,
+            "pro_xy": [40, 20],
+            "patch": g["patch"],
+            "pro_map": g["map"],
+            "objective": "hold",
+        }
+        with patch("replay_archive.load", return_value=g):
+            annotate_sources([row], [self.row], Path("archive"))
+        self.assertEqual(row["pro_our_hall_distance"], 5)
+        self.assertIsNone(row["pro_enemy_hall_distance"])
+        self.assertEqual(json.loads(row["pro_our_excess_deaths"]), {"Marine": 1})
+        self.assertEqual(json.loads(row["pro_enemy_excess_deaths"]), {"Roach": 1})
 
     def test_map_capacity(self):
         terrain = NS(

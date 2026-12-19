@@ -1,12 +1,13 @@
 """Build simultaneous combat exercises from the reviewed professional tracker index."""
 
 import argparse
+import hashlib
 import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from clips import WORKERS
+from clips import UNIT_NAME_VALUE, WORKERS
 from play_review import exclusion
 from replay_archive import OUTPUT, load
 from situations import hall_sites
@@ -104,8 +105,31 @@ def contacts(g, key):
                 )
 
 
-def raids(g, key, groups):
-    """Pair a worker kill at a completed live base with a distant fight at the same sample."""
+def departure(g, samples, tick, side, hall, raiders):
+    """Require positive evidence for every sampled raider. A missing index proves nothing."""
+    later = samples.get(tick + 240, {})
+    if any(u[0] != side and math.dist(u[2:], hall) <= 15 for u in later.values()):
+        return None
+    if any(
+        tick < birth[0] <= tick + 240 and birth[-1] in raiders for birth in g["born"]
+    ):
+        return None
+    positions = []
+    for tag, u in sorted(raiders.items()):
+        v = later.get(tag)
+        if not v or v[:2] != u[:2] or math.dist(v[2:], hall) < 20:
+            return None
+        positions.append([tag, u[1], *u[2:], *v[2:]])
+    # The tracker brackets the departure. It does not record the move order.
+    return {
+        "next_loop": tick + 240,
+        "raider_positions": positions,
+        "withdraw_after": 120,
+    }
+
+
+def raids(g, key, groups, *, recovery=False):
+    """Keep simultaneous fights. Recovery also admits raids without distant combat."""
     halls = list(hall_sites(g))
     samples = position_samples(g)
     seen = set()
@@ -121,8 +145,9 @@ def raids(g, key, groups):
             for f in groups.get((match, key, tick, side), ())
             if math.dist(f["source"]["xy"], (x, y)) >= 32
         ]
-        if not distant or killer not in ROSTER[match[-1]]:
+        if (not distant and not recovery) or killer not in ROSTER[match[-1]]:
             continue
+        through = tick + 240 if recovery else max(tick, when)
         base = next(
             (
                 b
@@ -130,15 +155,19 @@ def raids(g, key, groups):
                 if b[1] == side
                 and b[5] is not None
                 and max(first, b[5]) <= min(tick, when)
-                and max(tick, when) < last
-                and (b[6] is None or b[6] > max(tick, when))
+                and through < last
+                and (b[6] is None or b[6] > through)
                 and math.dist((x, y), b[3:5]) <= 12
             ),
             None,
         )
         if not base:
             continue
-        local = [u for u in samples[tick].values() if math.dist((x, y), u[2:]) <= 11]
+        center, radius = (base[3:5], 12) if recovery else ((x, y), 11)
+        nearby = {
+            k: u for k, u in samples[tick].items() if math.dist(center, u[2:]) <= radius
+        }
+        local = nearby.values()
         guards = Counter(u[1] for u in local if u[0] == side and u[1] not in WORKERS)
         attackers = Counter(u[1] for u in local if u[0] != side)
         if not attackers[killer] or any(
@@ -146,15 +175,33 @@ def raids(g, key, groups):
             for c, r in ((guards, match[0]), (attackers, match[-1]))
         ):
             continue
-        source = dict(
-            distant[0]["source"],
-            objective="protect_workers",
-            loss_loop=when,
-            xy=[x, y],
-            hall_xy=base[3:5],
-            victim=victim,
-            killer=killer,
-        )
+        source = {
+            "key": key,
+            "players": g["names"],
+            "patch": g["patch"],
+            "year": g["year"],
+            "map": g["map"],
+            "loop": tick,
+            "side": side,
+            "objective": "protect_workers",
+            "loss_loop": when,
+            "xy": [x, y],
+            "hall_xy": base[3:5],
+            "victim": victim,
+            "killer": killer,
+        }
+        if recovery:
+            evidence = departure(
+                g,
+                samples,
+                tick,
+                side,
+                center,
+                {k: u for k, u in nearby.items() if u[0] != side},
+            )
+            if not evidence:
+                continue
+            source.update(evidence)
         home = {
             "source": source,
             "p1_units": [
@@ -169,6 +216,11 @@ def raids(g, key, groups):
         row = scenario(match, [home, *distant[:4]], "raid", macro=True)
         row["id"] += f"-{key[3:15]}-{tick}-{side}"
         row["description"] = "Protect the mineral line while holding distant positions."
+        if recovery:
+            row["id"] += "-recovery"
+            row["description"] = (
+                "Protect workers and resume mining after raiders pull back."
+            )
         seen.add((tick, side))
         yield row
 
@@ -181,13 +233,54 @@ def isolated_raid(row):
         raise ValueError("expected a raid during combat")
     return {
         **row,
-        "id": row["id"] + "-alone",
+        "id": row.get("solo_id", row["id"] + "-alone"),
         "fights": row["fights"][:1],
         "description": "Protect the same mineral line without distant combat.",
     }
 
 
-def mine(folder, *, raid_rows=None, since=2024):
+def contact_context(game, halls, site):
+    """Compare the sampled armies with casualties in the same tracker window."""
+    src = site["source"]
+    tick, xy = src["loop"], src["xy"]
+    for prefix, side, army in (
+        ("our", src["side"], "p1_units"),
+        ("enemy", 3 - src["side"], "p2_units"),
+    ):
+        distances = [
+            math.dist(xy, b[3:5])
+            for first, last, b in halls
+            if b[1] == side
+            and b[5] is not None
+            and max(first, b[5]) <= tick < last
+            and (b[6] is None or tick < b[6])
+        ]
+        local = Counter(
+            name
+            for t, owner, name, x, y, _, _ in game["kills"]
+            if owner == side and abs(t - tick) <= 120 and math.dist(xy, (x, y)) <= 11
+        )
+        roster = Counter()
+        for name, n, *_ in site[army]:
+            roster[name] += n
+        if army == "p1_units" and src.get("objective") == "protect_workers":
+            roster[src["victim"].lower()] += 8
+        excess = {
+            name: count - roster[name.lower()]
+            for name, count in local.items()
+            if count > roster[name.lower()]
+        }
+        yield prefix, min(distances, default=None), local, excess
+
+
+def open_field(game, halls, site):
+    return all(
+        (distance is None or distance > 12) and not excess
+        for _, distance, _, excess in contact_context(game, halls, site)
+    )
+
+
+def mine(folder, *, raid_rows=None, since=2024, recovery=False, open_only=False):
     by_game = defaultdict(list)
     games = sorted(
         {r["key"] for r in json.loads((folder / "players.json").read_text())["rows"]}
@@ -196,11 +289,22 @@ def mine(folder, *, raid_rows=None, since=2024):
         g = load(folder, key)
         if exclusion(g) or g["year"] < since:
             continue
+        added = set()
         for matchup, fight in contacts(g, key):
             s = fight["source"]
-            by_game[(matchup, key, s["loop"], s["side"])].append(fight)
+            group = (matchup, key, s["loop"], s["side"])
+            by_game[group].append(fight)
+            added.add(group)
         if raid_rows is not None:
-            raid_rows.extend(raids(g, key, by_game))
+            raid_rows.extend(raids(g, key, by_game, recovery=recovery))
+        # Keep the actual simultaneous raids intact. Filter only the pool
+        # of extra contacts used to build independent stacks.
+        if open_only:
+            halls = list(hall_sites(g))
+            for group in added:
+                by_game[group] = [f for f in by_game[group] if open_field(g, halls, f)]
+                if not by_game[group]:
+                    del by_game[group]
     return by_game
 
 
@@ -224,6 +328,67 @@ def scenario(match, fronts, mode, macro=False):
         "max_loops": 560,
         "fights": fronts,
     }
+
+
+def stack_recovery(rows, groups, sites):
+    """Add independent fights to solo raids. Never label a composite as observed."""
+    if sites not in (2, 3, 4, 5):
+        raise ValueError("expected two to five sites")
+    races = {v: k for k, v in RACES.items()}
+    costs = {
+        alias: UNIT_NAME_VALUE[name]
+        for roster in ROSTER.values()
+        for name, alias in roster.items()
+    }
+    for row in rows:
+        if len(row["fights"]) != 1:
+            continue
+        (home,) = row["fights"]
+        source = home["source"]
+        match = races[row["our_race"]] + "v" + races[row["enemy_race"]]
+        options = []
+        for (other, key, _, _), fights in groups.items():
+            if other != match or key == source["key"]:
+                continue
+            for fight in fights:
+                src = fight["source"]
+                if (src["year"], src["patch"]) != (source["year"], source["patch"]):
+                    continue
+                sizes = [sum(u[1] for u in fight[k]) for k in ("p1_units", "p2_units")]
+                values = [
+                    sum(costs[unit] * n for unit, n, *_ in fight[k])
+                    for k in ("p1_units", "p2_units")
+                ]
+                if max(sizes) <= 3 * min(sizes) and max(values) <= 1.5 * min(values):
+                    options.append(fight)
+        # Keep added armies small. Use the same prefix for each larger drill.
+        options.sort(
+            key=lambda f: (
+                sum(u[1] for u in f["p1_units"]),
+                hashlib.sha256(f"{row['id']}/{f['source']['key']}".encode()).digest(),
+                f["source"]["loop"],
+            )
+        )
+        chosen = [home]
+        used = set()
+        for fight in options:
+            key = fight["source"]["key"]
+            if key in used:
+                continue
+            used.add(key)
+            chosen.append(fight)
+            if len(chosen) == sites:
+                combined = scenario(match, chosen, "raid", macro=True)
+                combined["solo_id"] = row["id"]
+                lineup = hashlib.sha256(
+                    json.dumps(chosen, sort_keys=True).encode()
+                ).hexdigest()[:12]
+                combined["id"] += f"-composite-recovery-{lineup}"
+                combined["description"] = (
+                    f"Composite. Resume mining while fighting at {sites - 1} other locations."
+                )
+                yield combined
+                break
 
 
 def exercises(groups):
@@ -282,15 +447,43 @@ if __name__ == "__main__":
     parser.add_argument(
         "--alone", action="store_true", help="omit distant fights from raid controls"
     )
+    parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help="mine observed departures, keeping any simultaneous fights",
+    )
+    parser.add_argument(
+        "--stack",
+        type=int,
+        choices=range(2, 6),
+        help="combine a solo recovery drill with separate fights to reach this many sites",
+    )
+    parser.add_argument(
+        "--open-field",
+        action="store_true",
+        help="omit extra fights near bases or with unrepresented deaths",
+    )
     args = parser.parse_args()
-    if args.alone and not args.raids:
+    if args.open_field and not args.stack:
+        parser.error("--open-field requires --stack")
+    if args.stack and not args.recovery:
+        parser.error("--stack requires --recovery")
+    if args.recovery and (args.raids or (args.alone and not args.stack)):
+        parser.error("--recovery already includes solo and simultaneous raids")
+    if args.alone and not (args.raids or args.stack):
         parser.error("--alone requires --raids")
     scenarios = []
     groups = mine(
-        args.play, raid_rows=scenarios if args.raids else None, since=args.since
+        args.play,
+        raid_rows=scenarios if args.raids or args.recovery else None,
+        since=args.since,
+        recovery=args.recovery,
+        open_only=args.open_field,
     )
-    if not args.raids:
+    if not (args.raids or args.recovery):
         scenarios = exercises(groups)
+    if args.stack:
+        scenarios = list(stack_recovery(scenarios, groups, args.stack))
     if args.alone:
         scenarios = [isolated_raid(s) for s in scenarios]
     args.catalog.write_text(
@@ -302,5 +495,7 @@ if __name__ == "__main__":
         sum(len(v) > 1 for v in groups.values()) // 2,
         "with multiple locations,",
         len(scenarios),
-        "raid exercises" if args.raids else "exercises across both perspectives",
+        "raid exercises"
+        if args.raids or args.recovery
+        else "exercises across both perspectives",
     )

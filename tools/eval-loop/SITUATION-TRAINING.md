@@ -1246,3 +1246,48 @@ python3 -B tools/eval-loop/fight_report.py "$out/catalog.json" "$out/three.csv" 
 ```
 
 A mismatch in any run excludes that exercise from both comparisons. The report checks the repeated bot revision. Columns beginning with `prior_` and `repeat_` describe the two unchanged runs. Unprefixed results describe the candidate. A changed win in the repeat shows that even matched starts can play out differently. Check for worker losses, interrupted mining and SC2 defeats across all three runs. A single repeat cannot establish statistical significance.
+
+### Do workers return when a raid leaves?
+
+Use `--recovery` to mine worker losses where all sampled raiders left the mineral line. The miner checks a 12-unit radius around a completed town hall. It requires the same tracker indices, owners and types at least 20 units from home 240 loops later, with no intervening birth or type change at those indices. The hall must stay in place and no opponent may be sampled within 15 units at that next observation. Sparse positions can miss units. This selects a subset of ground raids with positive evidence of departure. It does not measure the professional player's mining orders.
+
+Each home source stores `raider_positions` as rows of index, type, first x and y, then next x and y. The arena orders surviving home attackers back toward their own base halfway between samples, at loop 120 of the drill. That timing and path are experimental choices. Distant groups keep fighting. A clean withdrawal can leave the combat result unresolved.
+
+Run the following after defining `run_raid_drills` above. The first catalog keeps any observed simultaneous combat. The optional stacks add fights from distinct games to solo raids. Each extra fight matches the matchup, year and patch. The larger side has at most three times the unit count and 1.5 times the approximate unit cost from the replay review weights. These filters still allow counters and terrain advantages. Report composites separately. They reuse the same opening groups as the number of sites increases and omit raids without enough qualifying games.
+
+```bash
+python3 -B tools/eval-loop/mine_fights.py --recovery "$raid_dir/recovery.json"
+run_raid_drills recovery
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/recovery.json" "$raid_dir/recovery.csv" \
+  "$raid_dir/recovery-results.json"
+
+for n in 3 4 5; do
+  python3 -B tools/eval-loop/mine_fights.py --recovery --stack "$n" "$raid_dir/load$n.json"
+  python3 -B - "$raid_dir" "$n" <<'PY'
+import json, sys
+from pathlib import Path
+d, n = Path(sys.argv[1]), sys.argv[2]
+games = json.loads((d / "recovery-results.json").read_text())
+by_id = {g["id"]: g for g in games["scenarios"]}
+plan = json.loads((d / f"load{n}.json").read_text())["scenarios"]
+assert plan, "No qualifying stacks for this size"
+starts = {s["id"]: by_id[s["solo_id"]]["p1_start_xy"] for s in plan}
+games["scenarios"] = [by_id[s["solo_id"]] for s in plan]
+(d / f"prior{n}.json").write_text(json.dumps(games))
+(d / f"starts{n}.json").write_text(json.dumps(starts))
+PY
+  run_raid_drills "load$n" --start-file "$raid_dir/starts$n.json"
+  python3 -B tools/eval-loop/fight_report.py "$raid_dir/load$n.json" "$raid_dir/load$n.csv" \
+    "$raid_dir/load$n-results.json" --alone "$raid_dir/prior$n.json"
+done
+```
+
+Check `withdraw_order` against the planned delay. The last uninterrupted interval without opposing combat units within 15 units starts at `clear_loop`. Both clients supply positions for scoring. A blank means there was no such interval at the end or the run predates tracking. Raiders can still threaten an evacuated worker outside that radius.
+
+Of the original workers alive without mining orders at clearance, `resumed_end` counts how many of those same workers have mining orders at the end. Compare it with `paused_at_clear`. The delay to the first such order is `first_resume` in loops. A missing delay can mean nobody paused or nobody resumed. Check the replay for deaths, construction or other tasks before calling anyone idle. `mined_after_clear` counts minerals from the whole economy during the final clear interval. Its duration varies. Use total minerals over equal windows for comparisons and check supply, since extra units can change production. Check `simultaneous_damage` before counting a full overlap. Compare the same matched home situations across sizes and rerun unchanged controls before attributing a difference to the bot.
+
+### Check the original fight before drawing a lesson
+
+Pass `--play "$arena/eval-loop/runtime/play"` to `fight_report.py` to add each side's nearest completed grounded town hall distance, deaths and deaths beyond the drill roster by unit type. The audit uses the pro contact location, a radius of 11 and the 120 loops before and after the sample. Excess deaths can reflect missing units, reinforcements or earlier losses. Count distinct replay, side, sample and location combinations before using repeated failures to choose a training target.
+
+For stricter comparisons, add `--open-field` to the `--recovery --stack` command in the loop above, using a fresh directory. This removes added fights within 12 units of a completed town hall on either side and those with excess deaths. The home raid stays unchanged. Skip sizes with no qualifying stacks. The check cannot recover unseen units, creep, elevation or upgrades. Keep broader stress tests separate and review the pro replay before changing tactics or creating labels for training.
