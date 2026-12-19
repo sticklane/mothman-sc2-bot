@@ -127,6 +127,39 @@ def windows(data, radius):
         }
 
 
+def impacts(events, sources, victims, *, radius=11, lookback=224):
+    """Group credited losses by actor and tick. Retain only earlier local evidence."""
+    groups = defaultdict(list)
+    direct = []
+    for event in events:
+        if event["kind"] not in ("kill", "target"):
+            continue
+        direct.append(event)
+        if (
+            event["kind"] == "kill"
+            and event["source"] in sources
+            and event["target"] in victims
+        ):
+            groups[event["loop"], event["tags"][0]].append(event)
+    direct.sort(key=lambda e: e["loop"])
+    ticks = [e["loop"] for e in direct]
+    for (loop, actor), hits in groups.items():
+        prior = [
+            e
+            for e in direct[
+                bisect_left(ticks, loop - lookback) : bisect_left(ticks, loop)
+            ]
+            if any(math.dist(e["xy"], hit["xy"]) <= radius for hit in hits)
+        ]
+        yield {
+            "loop": loop,
+            "actor": actor,
+            "side": hits[0]["side"],
+            "hits": hits,
+            "prior": prior,
+        }
+
+
 def signature(e, side, normalize):
     """Use only directed observations for drill lookups. Do not score proximity."""
     if e["kind"] == "product":

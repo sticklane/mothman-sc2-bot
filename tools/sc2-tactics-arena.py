@@ -1755,6 +1755,7 @@ class SkirmishSpec:
     focus_check: dict[str, Any] | None = None
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
+    paired_mining: bool = False  # Compare the first combat observation across isolated runs.
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
@@ -1993,15 +1994,76 @@ def mining_spawn_loop(scenario, ready_loop):
     # Wait before spawning workers so each side mines for the same interval.
     # A late setup still gets the full preparation time and matching checks.
     earliest = ready_loop + 4
+    if scenario.paired_mining:
+        # Single-line lobbies at step four were ready through loop 20.
+        return max(24, earliest)
     return max(20, earliest) if scenario.p1_natural_units else earliest
 
 
 def mining_warmup_loops(scenario):
     # Paired raids need active Gather orders before the first cargo return
     # can redistribute workers. Keep the original single-line bank timing.
-    if scenario.p1_natural_units or worker_raid(scenario):
+    if scenario.paired_mining or scenario.p1_natural_units or worker_raid(scenario):
         return 8
     return 40 if scenario.p1_minerals > 0 else 48
+
+
+def mining_dispatch(loop, workers, actions):
+    """Keep tags only until the first combat observation, to verify each target."""
+    targets = {u.tag: (u.unit_type, u.pos.x, u.pos.y, action.action_raw.unit_command.target_unit_tag)
+               for u, action in zip(workers, actions, strict=True)}
+    return loop, targets
+
+
+def mining_setup(scen, defenders, attackers, obs, fresh, seed, step, issued):
+    """Capture both armies and current mining assignments before the bot acts."""
+    raw = obs.raw_data.units
+    patches = {u.tag: (u.pos.x, u.pos.y) for u in raw if u.unit_type in MINERAL_IDS}
+    errors = []
+    if not fresh:
+        errors.append("missing same-loop opponent observation")
+    if seed is None:
+        errors.append("missing duel seed")
+    if not issued:
+        errors.append("missing worker dispatch")
+    dispatch_loop, targets = issued or (None, {})
+    dispatch = {"loop": dispatch_loop, "orders": sorted(
+        (kind, x, y, patches.get(tag, ())) for kind, x, y, tag in targets.values()
+    )}
+    for side, units, requested in (("defenders", defenders, scen.p1_units),
+                                   ("attackers", attackers, scen.p2_units)):
+        expected = Counter(UNIT_IDS[name] for name, count, *_ in requested for _ in range(count))
+        if expected != Counter(u.unit_type for u in units):
+            errors.append(f"wrong {side}")
+    miners = []
+    retargeted = 0
+    for u in defenders:
+        if u.unit_type not in WORKER_IDS:
+            continue
+        order = u.orders[0] if u.orders else None
+        patch = patches.get(getattr(order, "target_unit_tag", 0), ())
+        if not patch or order.ability_id not in ACTIVE_MINING_ORDERS:
+            errors.append("missing active mineral assignment")
+        elif u.tag not in targets or targets[u.tag][-1] not in patches:
+            errors.append("unverified worker dispatch")
+        elif targets[u.tag][-1] != order.target_unit_tag:
+            # SC2 can redirect a second worker from a busy mineral patch.
+            retargeted += 1
+        miners.append((u.unit_type, u.pos.x, u.pos.y, getattr(order, "ability_id", 0), patch))
+    if not miners or len(targets) != len(miners):
+        errors.append("incomplete worker dispatch")
+
+    def positions(units):
+        return sorted((u.unit_type, u.pos.x, u.pos.y, u.health, u.shield, u.weapon_cooldown)
+                      for u in units)
+    return {
+        "loop": obs.game_loop, "seed": seed, "step": step, "dispatch": dispatch,
+        "minerals": obs.player_common.minerals, "miners": sorted(miners),
+        "retargeted": retargeted,
+        "defenders": positions(defenders), "attackers": positions(attackers),
+        "visible": positions([u for u in raw if u.alliance == 4 and u.display_type == 1]),
+        "errors": sorted(set(errors)),
+    }
 
 
 def parse_fights(sc):
@@ -3225,6 +3287,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             home_workers=bool(fights and (sc.get("home_workers") or sc.get("allow_macro"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
+            paired_mining=sc.get("paired_mining", False),
             scout_depot=sc.get("scout_depot", False),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
@@ -3293,6 +3356,13 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
         if s.focus_check is not None and not valid_focus_check(s):
             errs.append(f"{s.id}: focus_check needs a ranged shooter, guards, one target and valid reach counts")
+        if not isinstance(s.paired_mining, bool) or (s.paired_mining and (
+                not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
+                or s.allow_macro or s.p1_natural_units or s.p2_natural_units or s.fights
+                or not any(UNIT_IDS.get(name) in WORKER_IDS for name, *_ in s.p1_units)
+                or s.p1_minerals or s.p1_vespene or s.p1_starter_buildings
+                or s.p1_loaded_transports or s.p2_loaded_transports)):
+            errs.append(f"{s.id}: paired_mining needs an isolated single-line mineral defense")
         if not isinstance(s.scout_depot, bool) or (s.scout_depot and (
                 s.our_race != "Terran" or not s.allow_macro or not s.p1_natural_units
                 or s.p2_natural_withdraw is not None)):
@@ -3736,6 +3806,9 @@ def format_stream_jsonl_record(
     if "other_worker_losses" in rec:
         for key in ("start_loop", "workers_lost", "other_worker_losses", "minerals_gathered"):
             payload[key] = rec.get(key)
+    if "mining_setup" in rec:
+        for key in ("mining_setup", "workers_lost", "minerals_gathered", "mining_uptime_pct"):
+            payload[key] = rec.get(key)
     if "two_base_valid" in rec:
         for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors"):
             payload[key] = rec.get(key)
@@ -3807,6 +3880,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.fights
         or s.focus_check is not None
         or s.p1_natural_units
+        or s.paired_mining
         or s.p2_feint_loops is not None
     )
 
@@ -7298,6 +7372,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "net_econ_score": net_econ,
                                 "pass_net_econ_min": scen.pass_net_econ_min,
                             }
+                            if scen.paired_mining:
+                                econ_extra["mining_setup"] = dstate.get("mining_setup")
                             if scen.scout_depot and dstate.get("dual"):
                                 econ_extra["other_worker_losses"] = dstate["dual"].other_worker_losses(
                                     dstate["econ_seen_worker_tags"], dstate["econ_cur_worker_tags"])
@@ -7859,6 +7935,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["warmup_spawned_p1_workers"] = False
                                                 dstate["warmup_spawned_p2_workers"] = False
                                                 dstate["warmup_spawned_creep_tumors"] = False
+                                                dstate.pop("mining_setup", None)
+                                                dstate.pop("mining_dispatch", None)
                                                 dstate["warmup_p1_mine_issued"] = False
                                                 dstate["warmup_p2_mine_issued"] = False
                                                 dstate["carrier_fill_issued_p1"] = False
@@ -8659,6 +8737,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["warmup_spawned_creep_tumors"] = True
                                         if dbg_wu:
                                             await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg_wu)))
+                                            dstate.pop("mining_dispatch", None)
                                             dstate["warmup_p1_mine_issued"] = False
                                             dstate["warmup_p2_mine_issued"] = False
                                             dstate["phase"] = "mine_warmup_wait"
@@ -8670,7 +8749,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         scen = scenarios[dstate["scen_idx"]]
                                         if dstate["warmup_spawned_p1_workers"] and not dstate["warmup_p1_mine_issued"]:
                                             mtags1 = list(dstate["p1_main_mineral_tags"])
-                                            mpos1 = list(dstate["p1_main_mineral_positions"])
                                             p1_ws_wu = [
                                                 u for u in obs.raw_data.units
                                                 if u.display_type == 1 and u.alliance == 1
@@ -8706,6 +8784,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     )
                                                     for i_w, wu in enumerate(p1_ws_wu)
                                                 ]
+                                                if scen.paired_mining:
+                                                    # Compare the positions and requested targets before movement.
+                                                    # SC2 can move identical assignments differently by combat.
+                                                    dstate["mining_dispatch"] = mining_dispatch(gl, p1_ws_wu, g_wu1)
                                                 await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=g_wu1)))
                                                 dstate["warmup_p1_mine_issued"] = True
                                         wu_loops = mining_warmup_loops(scen)
@@ -8973,7 +9055,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        dual_start = bool(scen.fights or (dstate.get("dual") and not dstate["p1_start_cnt"]))
+                                        dual_start = bool(scen.fights or ((dstate.get("dual") or scen.paired_mining) and not dstate["p1_start_cnt"]))
                                         if args.opening_trial or dual_start:
                                             deadline = time.monotonic() + (0.5 if dual_start else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
@@ -9043,6 +9125,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 if scen.use_main_base and dstate["p1_main_mineral_site"] is None:
                                                     focus.valid = False
                                                 dstate["focus"] = focus
+                                            if scen.paired_mining:
+                                                dstate["mining_setup"] = mining_setup(
+                                                    scen, p1u, p2u, obs, opp_mode == "dummy" and p2_obs_fresh,
+                                                    args.duel_seed, args.step_size, dstate.get("mining_dispatch"),
+                                                )
                                             if dstate.get("dual"):
                                                 dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, opp_mode == "dummy" and p2_obs_fresh, gl, args.duel_seed, args.map)
                                             if scen.p2_feint_loops is not None:

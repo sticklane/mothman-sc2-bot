@@ -1564,8 +1564,8 @@ for batch in short long; do
   study="$out/mine-trials/$batch"
   mkdir -p "$study"
   seed=6543
-  options=()
-  if [ "$batch" = long ]; then seed=3357; options=(--long); fi
+  options=(--paired-mining)
+  if [ "$batch" = long ]; then seed=3357; options+=(--long); fi
   score=(python3 -B tools/eval-loop/mine_defense.py "$study" "${options[@]}")
   "${score[@]}" > "$study/ids"
   paired=()
@@ -1600,3 +1600,20 @@ Review the two mine cases separately from supported attacks. A group can change 
 In `mines-1618` 11 of 18 final pairs matched map, build, starting base, spawn loops and whole tile positions. Count deaths over the first 672 or 1120 loops after the enemy spawn. The optional order capture ends at absolute loop 672 or 1120, before the death window ends. Orders indicate assignments and cannot establish delivered income. Check net score only with matching start and duration. The net score includes enemy value destroyed and a penalty per lost worker.
 
 The five matched two-mine pairs lost 22 workers on baseline and 10 on candidate. Both cleared all ten mines. The four matched Marine-supported pairs lost 20 and 18 workers respectively. Restricting the latter to the three with equal scoring durations gives 10 and 13. Both Terran controls lost more SCVs with the candidate. In those runs five of the six additional deaths occurred before the first sampled frame with a mine visible without Marines. Compare the first Marine volley and SCV targets in these runs before attributing the difference to the isolated mine response. Keep the remaining seven pairs available to review setup differences.
+
+### Work backward from a mine hitting a worker
+
+Run the following after building the pro pair index above. The first command reads the indexed replays and joins their hashes to the dated player records. The report keeps 2024 separate.
+
+```bash
+python3 -B tools/eval-loop/mine_defense.py "$out" --pro-pairs "$out/pairs"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+In both samples, group opposing worker deaths by game, full killer tag and loop. Search the preceding 224 loops for credited kills within 11 tiles of any worker in the group. Include a Marine on the mine's side as either killer or victim. The coordinates refer to the victim. Earlier events can suggest related fights but cannot establish that the Marine covered the mine. Keep events on the impact loop out of the history. Use the replay hash, loop, tags and prior kills in `pro-mines.json` to inspect the original game. This sample misses nonlethal contacts and unidentified attackers. Never give the bot the future killer or outcome.
+
+For repeated tests use a fresh study directory for each batch. Add `--guards` to the options above to run only the Marine cases. Repeat with the same frozen bot on both sides of the comparison to measure variation. Use `--paired-mining` throughout generation, staging and scoring. Omit it throughout for old single-base replays. The option changes mining warmup and records the actual Gather commands and first combat observations. Match coordinates and mineral assignments across runs because the engine assigns different tags. Identical commands can produce different movement and observed orders. Count a verified early wipe as a failed defense and keep it outside equal-window totals. For paired captures, inspect each worker's last order, movement and player vision before impact. Samples fall one to four loops before the kill. A worker targeting a unit may still be walking toward it.
+
+In `guard-1635`, 54 repeated drills with one mine and three Marines produced 56 lethal mine impacts. A Marine killed a worker or a worker killed a Marine before 36 of them. The same pattern preceded none of 22 impacts in 66 recent pro games and 17 of 245 in 603 games from 2024. Only one recent replay was from 2026. Broader Marine combat appeared before two recent impacts. Review `pro6a88420112` at loop 16162 for ten Probe deaths after a Nexus fell, and `procaeb4edace` at loop 18140 for a Drone death after an Overseer fell. Test detector loss and an army fighting beside the workers separately. Preserve worker-only drills as stress tests.
+
+Of 27 trial pairs, 12 lacked the earlier dispatch record. Fourteen matched Gather commands and none matched the full observed combat start. In six same-bot pairs the two groups lost 24 and 32 workers. In the other eight pairs the current bot lost 35 and the delayed reinforcement experiment lost 52. The experiment stayed out of the bot. These are repeated observations with varying starts. They cannot isolate a causal effect or predict ladder rating.

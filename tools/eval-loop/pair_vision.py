@@ -47,11 +47,13 @@ def describe_order(ability, raw_target, by_tag, attacker):
     ]
 
 
-def leadup(e, frames):
+def leadup(e, frames, *, samples=None):
     attacker, victim = e["tags"]
     points = []
     victim_seen = False
-    for t in history(e["loop"]):
+    for t in history(e["loop"]) if samples is None else samples:
+        if not e["loop"] - LOOKBACK <= t < e["loop"]:
+            raise ValueError("invalid pre-impact sample")
         # The SC2 API includes a high word for the game instance. The low
         # word contains the full unit index and recycle bits from the tracker.
         by_tag = {u[0] & 0xFFFFFFFF: u for u in frames[t]}

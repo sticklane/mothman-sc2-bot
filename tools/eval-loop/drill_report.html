@@ -24,6 +24,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <div id="cards"></div>
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
 <section id="visibility"></section>
+<section id="minePro"></section>
 <section id="mines"></section>
 <div id="lines"></div>
 <div id="trials"></div>
@@ -41,7 +42,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -61,6 +62,11 @@ el('gaps').innerHTML='<h3>Why a roster can miss</h3>'+table(['Recent pro evidenc
  ['Matchup absent',missing],['Types never recorded together in one game',absentTypes],
  ['Types in one game, no local match',eligible-missing-absentTypes-strict],['Comparable local roster',strict]])+
  '<small>The older search matched '+n(r=>r.recent.original_sites)+' drills. A shared action needs the same matchup and unit types involved in a kill or order, or the requested spell and caster. Other units, objectives and upgrades can differ.</small>';
+function unitHistory(e,count){
+  const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo',1183:'Gather',1184:'Return cargo',3666:'Gather',3667:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
+  return '<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+count+' of the selected deaths on this loop. Positions and distances in tiles.</p><div style="max-height:320px;overflow:auto">'+table(['Loops before','Victim orders','Distance','Attacker','Victim'],e.leadup.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
+   dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
+}
 if(sight.length){
  const group=e=>[e.mid,e.loop,e.tags[0]].join('/');
  const groups=new Map();
@@ -73,11 +79,28 @@ if(sight.length){
  '<div class="panel"><select aria-label="Death to review" id="death">'+sight.map((e,i)=>'<option value="'+i+'">'+e.mid+' · loop '+e.loop+' · '+esc(e.target)+' #'+e.tags[1]+'</option>').join('')+'</select><div id="history"></div><small>Samples every four loops for up to 224 loops before death while the victim was visible. The player can have vision through other units. One blast can kill multiple workers.</small></div>';
  function trace(){
   const e=sight[Number(el('death').value)];
-  const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
-  el('history').innerHTML='<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+groups.get(group(e))+' of the selected deaths on this loop. Positions and distances in tiles.</p><div style="max-height:320px;overflow:auto">'+table(['Loops before','Victim orders','Distance','Attacker','Victim'],e.leadup.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
-   dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
+  el('history').innerHTML=unitHistory(e,groups.get(group(e)));
  }
  el('death').onchange=trace;trace();
+}
+if(proMines.length){
+ const workers=new Set(['Drone','Probe','SCV']);
+ const rows=proMines.flatMap(g=>g.impacts.filter(h=>h.escort.length).map(h=>({...h,year:g.year,key:g.key}))).sort((a,b)=>b.year-a.year||b.hits.length-a.hits.length);
+ const drills=mines.flatMap(([,results])=>Object.values(results).flatMap(r=>[r.baseline,r.candidate])).filter(r=>r.impacts);
+ function stats(label,games){
+  const hits=games.flatMap(g=>g.impacts);
+  return [label,games.length,hits.length,hits.reduce((n,h)=>n+h.hits.length,0),hits.filter(h=>h.escort.length).length,
+   hits.filter(h=>h.escort.some(e=>workers.has(e.target)||workers.has(e.source))).length];
+ }
+ const cohorts=[stats('2025 and 2026',proMines.filter(g=>g.year>=2025)),stats('2024',proMines.filter(g=>g.year===2024))];
+ if(drills.length)cohorts.push(stats('Local drills',drills));
+ el('minePro').innerHTML='<h2>Do pro mine attacks look like these drills?</h2>'+
+ '<p>Start with workers killed by the same mine on the same loop. Look back 224 loops for kills within 11 tiles of any of those workers. A Marine on the mine’s side can be the killer or the victim.</p>'+
+ table(['Sample','Games','Lethal impacts','Worker deaths','With Marine combat','With Marine vs worker kill'],cohorts)+
+ '<small>Only impacts with an identified killer are counted. A nearby kill locates the victim. It does not establish where the Marine stood, whether it was guarding the mine or what the player saw. Local drills deliberately repeat threats.</small>'+
+ '<details class="panel"><summary>Review '+rows.length+' pro impacts with prior Marine combat</summary>'+
+ table(['Year','Replay','Impact loop','Mine','Workers lost','Earlier kills, loops before impact'],rows.map(h=>[
+  h.year,esc(h.key.slice(0,13)),h.loop,h.actor,h.hits.length+' '+esc(h.hits[0].target),h.escort.map(e=>(h.loop-e.loop)+' · '+esc(e.source)+' → '+esc(e.target)).join('<br>')]))+'</details>';
 }
 if(mines.length){
  const tests=mines.flatMap(([batch,results])=>Object.entries(results).map(([id,r])=>{
@@ -85,24 +108,42 @@ if(mines.length){
   return {...r,batch,race:({p:'Protoss',t:'Terran',z:'Zerg'})[race],kind};
  }));
  const kinds={two:'Two mines',one:'One mine',guard:'Mine with Marines'};
+ const detailed=tests.filter(r=>r.baseline.mining_setup||r.candidate.mining_setup);
+ const matchingOrders=detailed.filter(r=>r.same_dispatch);
+ const lossRows=tests.flatMap(r=>['baseline','candidate'].flatMap(arm=>
+   (r[arm].contacts||[]).filter(e=>e.side===2&&e.leadup?.length).map(e=>({r,arm,e}))));
+ const causes=a=>Object.entries(a.causes||{}).map(([k,v])=>v+' '+esc(k)).join(', ')||(a.causes?'None':'?');
+ const guards=a=>a.guard_losses?a.guard_losses.filter(e=>e.side===2&&e.source?.startsWith('WidowMine')).length+' / '+a.guard_losses.length:'?';
  const matched=r=>Object.keys(r.differences).every(key=>key==='duration');
  const pair=(r,field)=>esc(r.baseline[field])+' → '+esc(r.candidate[field]);
  const totals=(rows,field)=>['baseline','candidate'].map(arm=>rows.reduce((n,r)=>n+r[arm][field],0)).join(' → ');
  const jobs=a=>a.orders?a.orders.mining_orders+' / '+a.orders.workers:'?';
  const top=Object.entries(kinds).map(([kind,label])=>{
   const rows=tests.filter(r=>r.kind===kind&&matched(r));
+  if(!rows.length)return null;
   return [label,rows.length,totals(rows,'lost'),totals(rows,'cleared'),totals(rows,'hall_lost')];
- });
+ }).filter(Boolean);
  el('mines').innerHTML='<h2>Can workers clear mines without bunching up?</h2>'+
- '<p>The candidate sends one worker ahead against isolated mines. It watches each mine separately before sending help. Marines can force a different response.</p>'+
- table(['Threat','Matched pairs','Worker deaths','Mines cleared','Bases lost'],top)+
- '<small>Baseline → candidate. Both runs have the same map, game build, starting base and spawn loops and tiles. Deaths use equal windows after the mine appears. Worker movement can already differ by then.</small>'+
+ (detailed.length?'<p>Of '+detailed.length+' instrumented pairs, '+matchingOrders.length+' had the same Gather commands at the same starting positions. '+detailed.filter(matched).length+' matched the recorded combat state and completed the full window.</p>':'')+
+ (top.length?table(['Threat','Matched pairs','Worker deaths','Mines cleared','Bases lost'],top):'')+
+ '<small>Baseline → candidate. Totals require the same map, build, base and spawn loops and tiles. Instrumented runs also require the same observed positions, orders and visible enemies at combat start. Early wipes stay in the individual results.</small>'+
  '<details class="panel"><summary>Review all '+tests.length+' pairs, including different starts</summary>'+
- table(['Run','Race','Threat','Differences','Deaths','Mines cleared','Mining / alive','Net score'],tests.map(r=>[
-  esc(r.batch),esc(r.race),esc(kinds[r.kind]),esc(Object.keys(r.differences).join(', ')||'None'),
-  pair(r,'lost'),pair(r,'cleared'),jobs(r.baseline)+' → '+jobs(r.candidate),
+ table(['Run','Race','Threat','Same Gather orders','Differences','Deaths','Credited killers','Friendly mine / all Marine deaths','Mines cleared','Mining / alive','Net score'],tests.map(r=>[
+  esc(r.batch),esc(r.race),esc(kinds[r.kind]),r.same_dispatch==null?'?':r.same_dispatch?'Yes':'No',esc(Object.keys(r.differences).join(', ')||'None'),
+  pair(r,'lost'),causes(r.baseline)+' → '+causes(r.candidate),guards(r.baseline)+' → '+guards(r.candidate),pair(r,'cleared'),jobs(r.baseline)+' → '+jobs(r.candidate),
   Object.keys(r.differences).length?'':pair(r,'net')]))+
  '<small>Mining counts workers with gather or return orders at the sampling cutoff. Net score includes minerals, enemy losses and worker losses. It is shown only for matching starts and durations.</small></details>';
+ if(lossRows.length){
+  el('mines').insertAdjacentHTML('beforeend','<h3>Who was each worker attacking?</h3><div class="panel"><select id="mineDeath" aria-label="Drill death to review">'+
+   lossRows.map(({r,arm,e},i)=>'<option value="'+i+'">'+esc(r.batch)+' · '+esc(r.race)+' · '+kinds[r.kind]+' · '+arm+' · '+esc(e.source)+' → '+esc(e.target)+' #'+e.tags[1]+' · loop '+e.loop+'</option>').join('')+
+   '</select><div id="mineHistory"></div><small>Player vision sampled every four loops. Only deaths with both unit tags and a player capture are listed. A target order does not prove a hit.</small></div>');
+  function showLoss(){
+   const {r,arm,e}=lossRows[Number(el('mineDeath').value)];
+   const count=r[arm].contacts.filter(other=>other.loop===e.loop&&other.tags[0]===e.tags[0]).length;
+   el('mineHistory').innerHTML=unitHistory(e,count);
+  }
+  el('mineDeath').onchange=showLoss;showLoss();
+ }
 }
 function support(groups) {
  const missing=groups?.flat()||[];

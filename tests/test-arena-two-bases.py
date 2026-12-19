@@ -129,6 +129,44 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=0)), 48)
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=50)), 40)
 
+    def test_paired_mining_records_dispatch_and_observed_orders_separately(self):
+        scen = arena.SkirmishSpec(
+            "paired", "Protoss", "Terran", "mining", [("probe", 1, -4, 0)],
+            [("marine", 1, 4, 0)], use_main_base=True,
+            scoring_mode="mineral-defense", paired_mining=True,
+            terrain="mineral-line-harass", category="runby-defense",
+        )
+        self.assertEqual(arena.validate_scenarios([scen]), [])
+        for change in ({"allow_macro": True}, {"paired_mining": "true"}, {"use_main_base": False}):
+            self.assertTrue(arena.validate_scenarios([replace(scen, **change)]))
+        self.assertEqual(arena.mining_spawn_loop(scen, 8), 24)
+        self.assertEqual(arena.mining_spawn_loop(scen, 24), 28)
+        self.assertEqual(arena.mining_warmup_loops(scen), 8)
+
+        def setup(offset=0, target=66, fresh=True):
+            w = unit(1 + offset, "probe", -4)
+            m = unit(2 + offset, "marine", 4)
+            w.health, w.shield, m.health, m.shield = 20, 20, 45, 0
+            m.alliance = 4
+            patches = [NS(tag=k+offset, alliance=3, unit_type=min(arena.MINERAL_IDS), pos=NS(x=-6,y=k-66))
+                       for k in (66, 67)]
+            obs = NS(game_loop=40, player_common=NS(minerals=0), raw_data=NS(units=[w, m, *patches]))
+            command = NS(action_raw=NS(unit_command=NS(target_unit_tag=66+offset)))
+            dispatch = arena.mining_dispatch(28, [w], [command])
+            w.pos.x -= 0.5
+            w.orders[0].target_unit_tag = target+offset
+            return arena.mining_setup(scen, [w], [m], obs, fresh, 42, 4, dispatch)
+
+        first = setup()
+        self.assertFalse(first["errors"])
+        self.assertEqual(first, setup(100))
+        self.assertEqual(first["dispatch"]["orders"][0][1], -4)
+        self.assertEqual(first["miners"][0][1], -4.5)
+        self.assertEqual(first["dispatch"], setup(target=67)["dispatch"])
+        self.assertEqual(setup(target=67)["retargeted"], 1)
+        self.assertTrue(setup(target=68)["errors"])
+        self.assertTrue(setup(fresh=False)["errors"])
+
     def test_guard_setup_records_miner_motion_and_patch_coordinates(self):
         patch = NS(tag=66, unit_type=min(arena.MINERAL_IDS), pos=NS(x=-6, y=0))
         self.halls.append(patch)

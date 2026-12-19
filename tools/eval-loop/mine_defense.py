@@ -9,8 +9,12 @@ from collections import Counter
 from pathlib import Path
 
 from clips import WORKERS
+from interactions import impacts, windows
 from mix_drills import arena_module
+from pair_events import extract, tag
+from pair_vision import LOOKBACK, STEP, leadup
 from play_review import parse, save
+from replay_archive import OUTPUT
 from tactics import _verdict
 
 DEFENDERS = {
@@ -21,7 +25,7 @@ DEFENDERS = {
 MINE = "widow-mine-burrowed"
 
 
-def scenarios(long=False):
+def scenarios(long=False, paired_mining=False, guards=False):
     # The first mine in 5212975 stopped 5.5 tiles from the last Nexus.
     # Rotate the approach away from minerals and vary the second mine's flank.
     rear = [MINE, 1, 7.25, -2] if long else [MINE, 1, 8, 2]
@@ -31,7 +35,10 @@ def scenarios(long=False):
             ("one", []),
             ("guard", [["marine", 3, 4, 2]]),
         ):
+            if guards and case != "guard":
+                continue
             yield {
+                "paired_mining": paired_mining,
                 "id": f"sc2-def-mine-{race[0].lower()}-{case}",
                 "our_race": race,
                 "enemy_race": "Terran",
@@ -62,6 +69,9 @@ def stage(folder, rows):
         (replay,) = (folder / spec["id"] / "replays").glob("*.SC2Replay")
         data = replay.read_bytes()
         (dest / f"{mid}.SC2Replay").write_bytes(data)
+        stop = spec["max_loops"]
+        if spec.get("paired_mining"):
+            stop = parse(replay)["end"] - 1
         games.append(
             {
                 "mid": mid,
@@ -69,13 +79,13 @@ def stage(folder, rows):
                 "side": 1,
                 "capture_forces": True,
                 "capture_pairs": True,
-                "sample_ticks": list(range(0, spec["max_loops"] + 1, 4)),
+                "sample_ticks": list(range(0, stop + 1, 4)),
             }
         )
     save(dest / "contacts.json", json.dumps({"games": games}))
 
 
-def worker_orders(folder, replay, build, stop):
+def player_frames(folder, replay, build, stop):
     path = folder / "in/contacts.json"
     if not path.exists():
         return None
@@ -91,13 +101,88 @@ def worker_orders(folder, replay, build, stop):
         or [f["tick"] for f in frames] != list(range(0, stop + 1, 4))
     ):
         raise ValueError(f"incomplete or mismatched player capture for {replay}")
-    workers = [u for u in frames[-1]["units"] if not u[1] and u[2] in WORKERS]
+    return {f["tick"]: f["units"] for f in frames}
+
+
+def worker_orders(folder, replay, build, stop):
+    return mining_at(player_frames(folder, replay, build, stop), stop)
+
+
+def mining_at(frames, stop):
+    if not frames or stop not in frames:
+        return None
+    workers = [u for u in frames[stop] if not u[1] and u[2] in WORKERS]
     mining = sum(
         bool(u[14])
         and u[14][0][0] in (166, 167, 295, 296, 298, 299, 1183, 1184, 3666, 3667)
         for u in workers
     )
     return {"loop": stop, "workers": len(workers), "mining_orders": mining}
+
+
+def guard_losses(index, tracker, start, end):
+    """A mine can kill its own escort. Do not attribute those kills to workers."""
+    units = index["units"]
+    for event in tracker:
+        loop = event["_gameloop"]
+        if not start <= loop <= end or not event["_event"].endswith(".SUnitDiedEvent"):
+            continue
+        source, target = tag(event, "m_killerUnit"), tag(event)
+        victim, killer = units.get(target), units.get(source)
+        if not victim or victim[0] != 2 or victim[2] != "Marine":
+            continue
+        credit = event.get("m_killerPlayerId")
+        name = killer[2] if killer and killer[0] == credit else None
+        yield {"loop": loop, "tags": [source, target], "source": name, "side": credit}
+
+
+def mine_impacts(events):
+    for impact in impacts(events, {"WidowMine", "WidowMineBurrowed"}, WORKERS):
+        # Only count Marines on the same side as the mine. The tracker
+        # coordinates describe the target and cannot locate the shooter.
+        impact["escort"] = [
+            e
+            for e in impact["prior"]
+            if e["source" if e["side"] == impact["side"] else "target"] == "Marine"
+        ]
+        yield impact
+
+
+def pro_impacts(folder, players):
+    years = {r["key"]: r["year"] for r in json.loads(players.read_text())["rows"]}
+    for path in sorted(folder.glob("pro*.json")):
+        year = years.get(path.stem)
+        if year not in (2024, 2025, 2026):
+            continue
+        data = json.loads(path.read_text())
+        # Only tracker kills are available across all supported builds.
+        events = [e for e in data["events"] if e[1] == "kill"]
+        evidence = windows(dict(data, events=events, positions=[]), 11)
+        yield {
+            "key": path.stem,
+            "year": year,
+            "build": data["build"],
+            "impacts": list(mine_impacts(evidence)),
+        }
+
+
+def contacts(events, frames, start, end):
+    """Use the same two full unit tags and player vision as pro replay review."""
+    result = []
+    for e in events:
+        if (
+            e["kind"] != "kill"
+            or not start <= e["loop"] <= end
+            or (e["target"] if e["side"] == 2 else e["source"]) not in WORKERS
+        ):
+            continue
+        if frames and e["side"] == 2:
+            # Arena captures run on an absolute four-loop grid. Never sample
+            # the impact itself, even if it falls exactly on that grid.
+            ticks = range(0, e["loop"], STEP)[-(LOOKBACK // STEP) :]
+            e = dict(e, leadup=leadup(e, frames, samples=ticks))
+        result.append(e)
+    return result
 
 
 def trial(folder, spec):
@@ -108,7 +193,8 @@ def trial(folder, spec):
     if verdict not in ("win", "loss") or row["id"] != spec["id"] or row["allow_macro"]:
         raise ValueError(f"wrong trial at {path}")
     (replay,) = (path / "replays").glob("*.SC2Replay")
-    game = parse(replay)
+    tracker = []
+    game = parse(replay, on_tracker_event=tracker.append)
     if (
         game["names"] != [row["bot"], row["p2_bot"]]
         or game["bases"]["1"][0] != spec["our_race"][0]
@@ -129,13 +215,34 @@ def trial(folder, spec):
     if Counter((p, n.lower()) for t, p, n, *_ in spawns) != expected:
         raise ValueError(f"unexpected spawn at {path}")
     end = start + spec["max_loops"]
-    if (
-        game["end"] < end
-        or not spec["max_loops"] <= row["elapsed_frames"] <= spec["max_loops"] + 8
+    deaths = [d for d in game["kills"] if start <= d[0] <= end]
+    causes = Counter(d[5] or "unknown" for d in deaths if d[1] == 1 and d[2] in WORKERS)
+    workers = sum(causes.values())
+    worker = DEFENDERS[spec["our_race"]][0]
+    wipe = workers == expected[1, worker] > 0
+    early = game["end"] < end or row["elapsed_frames"] < spec["max_loops"]
+    if not 0 < row["elapsed_frames"] <= spec["max_loops"] + 8 or (
+        early
+        and not (
+            wipe
+            and row["end_reason"] == "ko_eliminated"
+            and row.get("workers_lost") == workers
+        )
     ):
         raise ValueError(f"wrong duration at {path}")
-    deaths = [(p, n) for t, p, n, *_ in game["kills"] if start <= t <= end]
-    workers = sum(p == 1 and n in WORKERS for p, n in deaths)
+    setup = row.get("mining_setup")
+    if bool(spec.get("paired_mining")) != bool(setup):
+        raise ValueError(f"wrong mining setup mode at {path}")
+    cutoff = game["end"] - 1 if spec.get("paired_mining") else spec["max_loops"]
+    frames = player_frames(folder, replay, game["build"], cutoff)
+    index = extract(tracker, [])
+    events = [
+        e
+        for e in windows(index, 11)
+        if e["kind"] == "kill" and start <= e["loop"] <= end
+    ]
+    pairs = contacts(events, frames if spec.get("paired_mining") else None, start, end)
+    deaths = [(d[1], d[2]) for d in deaths]
     cleared = sum(p == 2 and n.startswith("WidowMine") for p, n in deaths)
     hall_lost = any(
         p == 1 and n in ("Nexus", "Hatchery", "CommandCenter") for p, n in deaths
@@ -147,7 +254,14 @@ def trial(folder, spec):
         "base": game["bases"]["1"][1:],
         "spawns": spawns,
         "lost": workers,
-        "orders": worker_orders(folder, replay, game["build"], spec["max_loops"]),
+        "orders": mining_at(frames, spec["max_loops"]),
+        "mining_setup": setup,
+        "early_wipe": early,
+        "causes": causes,
+        "contacts": pairs,
+        "impacts": list(mine_impacts(events)),
+        "guard_losses": list(guard_losses(index, tracker, start, end)),
+        "minerals": row.get("minerals_gathered"),
         "cleared": cleared,
         "hall_lost": hall_lost,
         "net": row["net_econ_score"],
@@ -155,20 +269,79 @@ def trial(folder, spec):
     }
 
 
+def valid_dispatch(row):
+    setup = row.get("mining_setup") or {}
+    issued = setup.get("dispatch") or {}
+    orders = issued.get("orders")
+    return bool(
+        orders
+        and issued.get("loop") is not None
+        and setup.get("seed") is not None
+        and setup.get("step")
+        and len(orders) == len(setup.get("miners", []))
+        and all(order[-1] for order in orders)
+    )
+
+
+def same_dispatch(a, b):
+    """Earlier Gather commands can match even when the engine redirects workers."""
+    if not valid_dispatch(a) or not valid_dispatch(b):
+        return None
+    return all(a[k] == b[k] for k in ("map", "build", "base", "spawns")) and all(
+        a["mining_setup"][k] == b["mining_setup"][k]
+        for k in ("seed", "step", "dispatch")
+    )
+
+
 def compare(a, b):
     # Tracker coordinates are whole tiles. Do not claim identical sub-tile
     # starts or equal mining windows when the game advances an extra step.
-    return {
+    diff = {
         k: [a[k], b[k]]
         for k in ("map", "build", "base", "spawns", "duration")
         if a[k] != b[k]
     }
 
+    if a.get("early_wipe") or b.get("early_wipe"):
+        diff["early_wipe"] = [a["early_wipe"], b["early_wipe"]]
+    x, y = a.get("mining_setup"), b.get("mining_setup")
+    if x is not None or y is not None:
+        if not all(valid_dispatch(r) for r in (a, b)):
+            diff["missing_setup"] = True
+        else:
+            if x["errors"] or y["errors"]:
+                diff["errors"] = [x["errors"], y["errors"]]
+            for key in (
+                "loop",
+                "step",
+                "seed",
+                "dispatch",
+                "minerals",
+                "miners",
+                "defenders",
+                "attackers",
+                "visible",
+                "retargeted",
+            ):
+                if x.get(key) != y.get(key):
+                    diff[key] = True
+    return diff
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
+    parser.add_argument(
+        "--pro-pairs",
+        type=Path,
+        help="summarize earlier contacts around pro mine kills",
+    )
+    parser.add_argument("--players", type=Path, default=OUTPUT / "players.json")
     parser.add_argument("--long", action="store_true")
+    parser.add_argument("--paired-mining", action="store_true")
+    parser.add_argument(
+        "--guards", action="store_true", help="only Marine-supported raids"
+    )
     parser.add_argument(
         "--stage", type=Path, help="prepare player captures for a trial folder"
     )
@@ -178,7 +351,25 @@ def main():
     if args.candidate and not args.baseline:
         parser.error("--candidate requires --baseline")
     args.folder.mkdir(parents=True, exist_ok=True)
-    rows = list(scenarios(args.long))
+    if args.pro_pairs:
+        games = list(pro_impacts(args.pro_pairs, args.players))
+        if not games:
+            raise ValueError("no dated pro replays in the pair index")
+        save(args.folder / "pro-mines.json", json.dumps(games))
+        for year in (2024, 2025, 2026):
+            subset = [g for g in games if g["year"] == year]
+            hits = [h for g in subset for h in g["impacts"]]
+            print(
+                year,
+                len(subset),
+                "games",
+                len(hits),
+                "impacts",
+                sum(bool(h["escort"]) for h in hits),
+                "with nearby Marine events",
+            )
+        return
+    rows = list(scenarios(args.long, args.paired_mining, args.guards))
     if args.stage:
         stage(args.stage, rows)
         return
@@ -204,7 +395,12 @@ def main():
         sid = spec["id"]
         a, b = base[sid], trial(args.candidate, spec)
         diff = compare(a, b)
-        results[sid] = {"baseline": a, "candidate": b, "differences": diff}
+        results[sid] = {
+            "baseline": a,
+            "candidate": b,
+            "differences": diff,
+            "same_dispatch": same_dispatch(a, b),
+        }
         print(
             sid,
             "worker losses",
