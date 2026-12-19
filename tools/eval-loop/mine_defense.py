@@ -17,7 +17,7 @@ from pair_vision import LOOKBACK, STEP, leadup, visible
 from play_review import parse, save
 from replay_archive import OUTPUT
 from tactics import _verdict
-from worker_routes import recovery
+from worker_routes import recovery, reinforcement_timing
 
 DEFENDERS = {
     "Protoss": ("probe", "observer"),
@@ -27,14 +27,22 @@ DEFENDERS = {
 MINE = "widow-mine-burrowed"
 
 
-def scenarios(long=False, paired_mining=False, guards=False, marines=3, shelter=False):
+# Combat power at the same supply varies across races.
+SUPPORT = {"Protoss": ("stalker", 2), "Terran": ("marine", 1), "Zerg": ("roach", 2)}
+
+
+def scenarios(
+    long=False, paired_mining=False, guards=False, marines=3, shelter=False, support=0
+):
+    if support and (not shelter or support not in (2, 4, 6)):
+        raise ValueError("reinforcements require a shelter drill with 2, 4 or 6 supply")
     if shelter and paired_mining:
         raise ValueError("paired mining needs a single base")
     # The first mine in 5212975 stopped 5.5 tiles from the last Nexus.
     # Rotate the approach away from minerals and vary the second mine's flank.
     rear = [MINE, 1, 7.25, -2] if long else [MINE, 1, 8, 2]
     for race, (worker, detector) in DEFENDERS.items():
-        for case, support in (
+        for case, companions in (
             ("two", [rear]),
             ("one", []),
             ("guard", [["marine", marines, 4, 2]]),
@@ -42,15 +50,24 @@ def scenarios(long=False, paired_mining=False, guards=False, marines=3, shelter=
             if (guards or shelter) and case != "guard":
                 continue
             mode = "shelter" if shelter else "mine"
+            description = (
+                "Guarded mine raid with an unopposed natural."
+                if shelter
+                else "Workers defending a single mining base against a mine with or without support."
+            )
+            natural = [[worker, 8, -4, 0]]
+            if support:
+                unit, cost = SUPPORT[race]
+                natural.append([unit, support // cost, 4, 0])
+                mode = "shelter-backup"
+                description = f"{support} supply of ground defenders start at the natural during a guarded mine raid at the main."
             yield {
                 "paired_mining": paired_mining,
                 "id": f"sc2-def-{mode}-{race[0].lower()}-{case}",
                 "our_race": race,
                 "enemy_race": "Terran",
-                "description": "Guarded mine raid with an unopposed natural."
-                if shelter
-                else "Workers defending a single mining base against a mine with or without support.",
-                **({"p1_natural_units": [[worker, 8, -4, 0]]} if shelter else {}),
+                "description": description,
+                **({"p1_natural_units": natural} if shelter else {}),
                 "tier": "econ-harass",
                 "category": "runby-defense",
                 "fast_core": False,
@@ -61,7 +78,7 @@ def scenarios(long=False, paired_mining=False, guards=False, marines=3, shelter=
                 "use_main_base": True,
                 "patterns": ["mineral-defense-uptime"],
                 "p1_units": [[worker, 16, -4, 0], [detector, 1, 1, 0]],
-                "p2_units": [[MINE, 1, 5.5, 0], *support],
+                "p2_units": [[MINE, 1, 5.5, 0], *companions],
                 "max_loops": 1120 if long else 672,
             }
 
@@ -272,6 +289,11 @@ def trial(folder, spec):
         for e in windows(index, 11)
         if e["kind"] == "kill" and start <= e["loop"] <= end
     ]
+    if shelter and len(spec["p1_natural_units"]) > 1:
+        unit, count, *_ = spec["p1_natural_units"][1]
+        extra["reinforcements"] = reinforcement_timing(
+            frames, row, unit, count, index, end
+        )
     pairs = contacts(events, frames if full else None, start, end)
     early_losses = sum(
         d[0] <= start + LOOKBACK and d[1] == 1 and d[2] in WORKERS for d in deaths
@@ -401,6 +423,13 @@ def main():
         help="guarded raid at the main with a second mining base",
     )
     parser.add_argument(
+        "--support",
+        type=int,
+        choices=[2, 4, 6],
+        default=0,
+        help="supply of defenders starting at the natural",
+    )
+    parser.add_argument(
         "--marines", type=int, default=3, help="Marine count for the guarded variant"
     )
     parser.add_argument(
@@ -435,9 +464,16 @@ def main():
         return
     if args.marines < 1:
         parser.error("--marines must be positive")
+    if args.support and not args.shelter:
+        parser.error("--support requires --shelter")
     rows = list(
         scenarios(
-            args.long, args.paired_mining, args.guards, args.marines, args.shelter
+            args.long,
+            args.paired_mining,
+            args.guards,
+            args.marines,
+            args.shelter,
+            args.support,
         )
     )
     if args.stage:

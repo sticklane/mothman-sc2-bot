@@ -128,3 +128,73 @@ def recovery(frames, start, stop, setup, stats):
         ),
         "routes": routes,
     }
+
+
+def reinforcement_timing(frames, row, unit, count, index, end):
+    """Track the original natural defenders even if both sides have Marines."""
+    start = row["start_loop"]
+    setup = row["two_base_setup"]
+    line = row["two_base"]["natural"]
+    main, natural = (setup[k]["xy"] for k in ("main", "natural"))
+    guards = {
+        tag
+        for tag, u in frame_units(frames[start]).items()
+        if not u[1]
+        and u[2].lower() == unit
+        and math.dist(u[3:5], natural) < math.dist(u[3:5], main)
+    }
+    if not len(guards) == count == setup["natural"]["defenders"] or any(
+        index["units"][tag][0] != 1 or index["units"][tag][2].lower() != unit
+        for tag in guards
+    ):
+        raise ValueError("reinforcements disagree with arena or tracker")
+    first = line["first_guard_reset_loop"]
+    resets = line["guard_cooldown_resets"]
+    if (
+        type(resets) is not int
+        or resets < 0
+        or (first is None) != (resets == 0)
+        or (
+            first is not None
+            and (type(first) is not int or not 0 <= first <= end - start)
+        )
+    ):
+        raise ValueError("invalid firing time")
+    arrival = {}
+    threat = None
+    for t in sorted(frames):
+        if not start <= t <= end:
+            continue
+        units = frame_units(frames[t])
+        for tag in guards & units.keys():
+            if math.dist(units[tag][3:5], main) <= 12:
+                arrival.setdefault(tag, t - start)
+        if threat is None and any(
+            u[1] and visible(u) and math.dist(u[3:5], natural) <= 12
+            for u in units.values()
+        ):
+            threat = t - start
+    deaths = [
+        t - start
+        for owner, born, name, _, _, t, _ in index["units"].values()
+        if owner == 1
+        and name in WORKERS
+        and born <= start
+        and t is not None
+        and start < t <= end
+    ]
+    return {
+        "unit": unit,
+        "count": count,
+        "arrivals": arrival,
+        "first_fire_signal": first,
+        "cooldown_resets": resets,
+        "workers_lost_before_fire": sum(t < first for t in deaths)
+        if first is not None
+        else None,
+        "lost": sum(
+            index["units"][tag][5] is not None and index["units"][tag][5] <= end
+            for tag in guards
+        ),
+        "first_natural_threat": threat,
+    }

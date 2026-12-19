@@ -7,6 +7,7 @@ These local games do not use the ladder contact filter.
 
 import argparse
 import json
+import math
 import struct
 import zlib
 from collections import Counter
@@ -162,6 +163,91 @@ def common_horizon(rows):
     return {"redirects": summary, "candidate_vs_baseline_pairs": changes}
 
 
+# Same-area repeats use a tighter radius than the local replay review.
+REPEAT_RADIUS = 5
+LOCAL_RADIUS = 11
+
+
+def repeated_destinations(rows):
+    """Review the first nearby repeat per worker even if the worker survives.
+
+    Only group Move selections are compared. Other orders may intervene.
+    Keep a fixed outcome window and the earlier end of each pair.
+    """
+    games = []
+    for row in rows:
+        stop = min(row[a]["end"] for a in ARMS)
+        for arm in ARMS:
+            previous, seen = {}, set()
+            examples = []
+            for move in row[arm]["moves"]:
+                tick = move["tick"]
+                if not move["group"] or tick + workers.WINDOW > stop:
+                    continue
+                xy = move["target"]
+                deaths = {v["tag"]: v for v in move["deaths"]}
+                for tag in move["tags"]:
+                    prior = previous.get(tag)
+                    previous[tag] = tick, xy
+                    if tag in seen or not prior:
+                        continue
+                    last, point = prior
+                    if (
+                        not 0 < tick - last <= workers.LOOKBACK
+                        or math.dist(point, xy) > REPEAT_RADIUS
+                    ):
+                        continue
+                    seen.add(tag)
+                    death = deaths.get(tag)
+                    distance = (
+                        math.dist(death["xy"], xy)
+                        if death and death["xy"] is not None
+                        else None
+                    )
+                    examples.append(
+                        {
+                            "worker": tag,
+                            "previous": last,
+                            "tick": tick,
+                            "target": xy,
+                            "death": death,
+                            "death_near_target": distance <= LOCAL_RADIUS
+                            if distance is not None
+                            else None,
+                        }
+                    )
+            games.append(
+                {
+                    "arm": arm,
+                    "fixture": row["fixture"],
+                    "through": stop,
+                    "result": row[arm]["result"],
+                    "visits": examples,
+                }
+            )
+    totals = {}
+    for arm in ARMS:
+        sample = [g for g in games if g["arm"] == arm]
+        visits = [v for g in sample for v in g["visits"]]
+        totals[arm] = {
+            "games": len(sample),
+            "with_repeat": sum(bool(g["visits"]) for g in sample),
+            "workers": len(visits),
+            "lost": sum(v["death"] is not None for v in visits),
+            "lost_near_target": sum(v["death_near_target"] is True for v in visits),
+            "missing_location": sum(
+                v["death"] is not None and v["death_near_target"] is None
+                for v in visits
+            ),
+        }
+    return {
+        "radius": REPEAT_RADIUS,
+        "nearby": LOCAL_RADIUS,
+        "games": games,
+        "totals": totals,
+    }
+
+
 def sample(arena, candidate=None, baseline=None, first=None):
     """Select the same pinned pairs before any diagnostic decoding."""
     root = arena.resolve() / "eval-loop/runtime/release"
@@ -214,6 +300,7 @@ def report(arena, candidate=None, baseline=None, jobs=1, first=None):
         "follow_up_loops": workers.WINDOW,
         "totals": {arm: totals(rows, arm) for arm in ARMS},
         "common_horizon": common_horizon(rows),
+        "repeated_destinations": repeated_destinations(rows),
         "pairs": rows,
     }
 

@@ -1663,3 +1663,46 @@ In the long runs, the baseline was 108f718a and the experimental bot was 17ba691
 | Three Marines | 10 → 8 | 16 → 18 | 1,580 → 1,610 | 0 → 0 | 9 → 9 | 3 → 3 |
 
 Keep the patch experimental. In the matched heavy Protoss raid the baseline Probes killed six Marines and the mine killed another. The Nexus survived. The experiment saved 11 more Probes but lost the Nexus at combat loop 664 with all nine Marines alive. The other heavy Protoss start showed the same tradeoff. Test a smaller counterattack with arriving defenders and measure whether the surviving force reaches the natural. The scripted raid ends too early to establish the eventual game result.
+
+### How many workers die before help arrives?
+
+Repeat the long shelter drill above in separate folders with nine Marines, then add `--support 2`, `--support 4` or `--support 6` to every generation, staging and scoring command. This is the supply of the Stalkers, Roaches or Marines placed at the natural. Equal supply has different combat value across races. The bot decides whether to send them. The attacker still targets the main. A force surviving there can threaten the natural later in a full game.
+
+In `backup-1734` all nine pairs matched the recorded starts and duration. The baseline and experimental builds were the same as in the long shelter study. Each row covers three pairs, one per race. First fire is the first observed weapon cooldown increase from the natural defenders. Worker deaths on the same loop are excluded from the count before fire. A defender can fire from outside the 12-tile arrival radius. Check the observed firing time, arrival count and casualties together.
+
+| Support supply | Workers lost before fire | Total workers lost | Main halls lost | Defenders lost | Mines cleared |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 21 → 2 | 34 → 13 | 2 → 3 | 3 → 4 | 0 → 2 |
+| 4 | 2 → 3 | 5 → 7 | 2 → 2 | 8 → 8 | 2 → 3 |
+| 6 | 3 → 3 | 6 → 9 | 1 → 0 | 9 → 9 | 3 → 3 |
+
+At low support the experiment saved workers but again lost the Nexus. At high support the outcome varied by race. In both Terran runs with six defending Marines, all six died. The experimental bot kept the Command Center. Keep the volley change out of the bot. A policy learned from these examples needs an estimate of when help can fire, the approach path and the likely cost of losing the hall.
+
+### Follow repeated group orders under player vision
+
+Run from the repository root with the arena and output folder from the drill comparison. Use a fresh directory for captures. Leave off the snapshot and pair arguments to study the current release trial. To reproduce the first 32 pairs of the withdrawn build use the commands below. Keep the captures outside the repository.
+
+```bash
+set -e
+export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs"
+python3 -B tools/eval-loop/trial_redirects.py "$arena" --jobs 5 --first 32 \
+  --baseline candidate-ce6f5fc7cc586d1bff84 --candidate candidate-8c00f222bbc9ec537a92 \
+  --out "$out/redirects.json"
+study="$out/repeated"
+python3 -B tools/eval-loop/repeat_vision.py "$out/redirects.json" "$study" --stage
+podman run --rm --network none -v "$study/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$study/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out
+python3 -B tools/eval-loop/repeat_vision.py "$out/redirects.json" "$study"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+To parallelize capture, pass disjoint groups of match IDs from `in/contacts.json` at the end of the Podman command. Each worker enters once per game when consecutive group Moves selecting that tag have destinations within five tiles and occur one to 224 loops apart. A group includes at least five workers. Other commands can intervene. Keep only orders with 672 loops of follow-up by the earlier of the two game endings. A worker may have been at the destination before the second order. The moves alone cannot show that the worker was trapped.
+
+Use the observation one loop before the second order to identify visible opponents within 11 tiles of its target. Record worker arrival, exit, health drops and enemy proximity every four loops. Compare death positions to the same destination. The order at +671 can indicate mining, though a Gather order alone cannot establish a deposit. A missing worker without a death stays unknown. The schematic clips use every fourth observation plus the last one and show only observed units in the local square.
+
+The 32 pairs yielded 41 games with repeat orders. The baseline lost 111 of 363 selected workers, 69 near the destination. The candidate lost 84 of 326, 59 nearby. Six baseline and three candidate workers had unknown outcomes. Of the 59 nearby candidate losses, 28 had a visible enemy near the target before the order and 31 had one appear later. Those workers share games and battles. Check each game's exposure and duration before attributing the difference to a code change.
+
+Review seeds 51297135 and 150091887. Against PolyMorph, 21 of 22 nearby candidate losses had an enemy already visible at the destination. Against SmoothBrain, only two of 13 did. Both arms lost three early SCVs to Reapers. The builds faced different later economies and attacks. Test whether to leave a gathering point as danger approaches, separately from how to select the initial destination.
+
+The old release candidate 8c00f222 was withdrawn on an independent crash reproduction. The same code crashed in the Terran cheese trial on Persephone, seed 28625964. The only Command Center changed type at loop 5136. A released worker can use a clear mineral walk even without a ready hall. Verify the outward path first and evaluate a return leg only when a hall exists. The release checks include `tests/defender-return-test.rkt`.

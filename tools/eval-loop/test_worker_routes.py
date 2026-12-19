@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from mine_defense import compare, scenarios
-from worker_routes import recovery
+from worker_routes import recovery, reinforcement_timing
 
 
 def unit(tag, name, x, *, cargo=False, enemy=False, order=(), cloak=3):
@@ -99,6 +99,52 @@ class RouteTests(unittest.TestCase):
         del self.frames[4][1]
         with self.assertRaisesRegex(ValueError, "cohorts"):
             self.score()
+
+    def test_reinforcement_rosters(self):
+        for supply in (2, 4, 6):
+            for spec in scenarios(shelter=True, support=supply):
+                _, (kind, count, *_) = spec["p1_natural_units"]
+                self.assertEqual(count * (1 if kind == "marine" else 2), supply)
+        with self.assertRaises(ValueError):
+            list(scenarios(support=2))
+
+    def test_defender_fires_before_arrival_and_ignores_enemy_marine(self):
+        setup = deepcopy(self.setup)
+        setup["natural"]["defenders"] = 1
+        line = {"first_guard_reset_loop": 4, "guard_cooldown_resets": 1}
+        row = {"start_loop": 4, "two_base_setup": setup, "two_base": {"natural": line}}
+        index = {
+            "units": {
+                1: [1, 2, "Marine", 25, 0, 15, []],
+                2: [2, 2, "Marine", 20, 0, None, []],
+                3: [1, 2, "SCV", 1, 0, 7, []],
+                4: [1, 2, "SCV", 1, 0, 8, []],
+            }
+        }
+        frames = {
+            t: [
+                unit(1, "Marine", 25 - t * 1.2),
+                unit(2, "Marine", 20, enemy=True, cloak=1 if t == 4 else 3),
+            ]
+            for t in (4, 8, 12)
+        }
+
+        def score():
+            return reinforcement_timing(frames, row, "marine", 1, index, 16)
+
+        v = score()
+        self.assertEqual(v["arrivals"], {1: 8})
+        self.assertEqual(v["first_natural_threat"], 4)
+        self.assertEqual(v["workers_lost_before_fire"], 1)
+        self.assertEqual(v["lost"], 1)
+        line["first_guard_reset_loop"] = None
+        with self.assertRaisesRegex(ValueError, "firing"):
+            score()
+        line["guard_cooldown_resets"] = 0
+        self.assertIsNone(score()["workers_lost_before_fire"])
+        index["units"][1][0] = 2
+        with self.assertRaisesRegex(ValueError, "reinforcements"):
+            score()
 
     def test_generation_and_comparison(self):
         variants = list(scenarios(shelter=True, marines=9))

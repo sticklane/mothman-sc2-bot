@@ -17,12 +17,17 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 #rows details{overflow-wrap:anywhere;padding:13px 0;border-bottom:1px solid #dce3e2}#rows summary small{float:right}
 #rows summary{font-size:.96rem}code{overflow-wrap:anywhere;font-size:.84em}
 @media(max-width:680px){.grid{display:block}section{margin-top:12px}#rows summary small{float:none;display:block}.panel{padding:10px}}
+#repeatMap{display:block;width:100%;max-width:400px;border-radius:8px}
+#repeatPlay{background:#0b695e;color:white;font:inherit;border:0;border-radius:5px;padding:8px 18px;cursor:pointer}
+#repeatTime{min-width:80px;padding:0;accent-color:#08786c}
+#repeatEnemies{color:#9a3729}
 </style>
 <header><p class="meta">MOTHMAN &nbsp; / &nbsp; TACTICAL PRACTICE</p>
 <h1>Which fights do our drills cover?</h1>
 <p>Start with two units. Trace what they did before a kill, an order or a spell. Then check whether a drill recreates the surrounding fight.</p></header>
 <div id="cards"></div>
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
+<section id="repeats"></section>
 <section id="visibility"></section>
 <section id="exposure"></section>
 <section id="minePro"></section>
@@ -44,7 +49,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines,proMines,exposure]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -71,6 +76,103 @@ function pairHistory(points){
   const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo',1183:'Gather',1184:'Return cargo',3666:'Gather',3667:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
   return '<div style="max-height:320px;overflow:auto">'+table(['Loops before','Orders','Distance','Opponent','Worker'],points.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
    dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
+}
+if(repeats?.games.length){
+ const games=[...repeats.games].sort((a,b)=>b.visits.filter(v=>v.death_near_target).length-a.visits.filter(v=>v.death_near_target).length);
+ const near=v=>v.death_near_target===true;
+ const rows=['baseline','candidate'].flatMap(arm=>{
+  const sample=games.filter(g=>g.arm===arm);
+  return [true,false].map(visible=>{
+   const visits=sample.flatMap(g=>g.visits).filter(v=>!!v.before.enemy_at_target===visible);
+   const count=f=>visits.filter(f).length;
+   return [arm,visible?'Yes':'No',visits.length,count(v=>v.first_at_target!=null),count(near),
+    count(v=>v.outcome==='lost'),count(v=>v.outcome==='mining_order'),count(v=>v.outcome==='unknown')];
+  });
+ });
+ const label=g=>esc([g.arm,g.fixture[0]+' vs '+g.fixture[1],g.result,'seed '+g.fixture[3]].join(' · '));
+ const timing=(t,v)=>t==null?'—':t<v.tick?'Before':'+'+(t-v.tick);
+ const sighting=(e,v)=>e?esc(e.name)+' #'+esc(e.tag)+' · '+timing(e.tick,v):'—';
+ el('repeats').innerHTML='<h2>What happened when workers were sent back to the same area?</h2>'+
+  '<p>Across '+repeats.pairs+' release pairs, '+games.length+' games contained repeat orders. Compare '+esc(repeats.baseline)+' with '+esc(repeats.candidate)+'. Each worker counts once per game, at its first qualifying repeat.</p>'+
+  table(['Build','Enemy seen before','Workers','Reached area','Died nearby','All deaths','Mining order at end','Unknown'],rows)+
+  '<small>Two group Move orders for the same worker within 224 loops, with targets at most five tiles apart. Other orders may intervene. An enemy seen before was within 11 tiles of the second target under player vision one loop before the order. Nearby deaths use the same radius. The final order is sampled after 671 loops. Only complete 672-loop windows through the earlier game end count.</small>'+
+  '<h3>Follow the group under player vision</h3><div class="panel"><div class="tools"><select id="repeatGame" aria-label="Select a release game">'+games.map((g,i)=>'<option value="'+i+'">'+label(g)+'</option>').join('')+
+  '</select><select id="repeatMove" aria-label="Select a repeat order"></select></div>'+
+  '<div class="grid"><canvas id="repeatMap" width="640" height="640" aria-label="Sampled positions around the destination"></canvas>'+
+  '<section><b id="repeatClock"></b><div class="tools"><button id="repeatPlay">Play</button><input type="range" id="repeatTime" min="0" aria-label="Replay observation"></div>'+
+  '<p id="repeatState"></p><b>Visible opponents</b><p id="repeatEnemies"></p>'+
+  '<small>Gold dots track workers on their first repeat. Other workers are green, other allies blue, and enemies red triangles. The square marks the ordered destination. Rings show five and 11 tiles. Player observations are sampled every 16 loops with a final observation at +671. Terrain is omitted.</small></section></div></div>'+
+  '<details class="panel"><summary>Review all workers in this game</summary><div id="repeatRows"></div><small>Offsets are game loops after the repeat. Before means the worker or opponent was already in the area on the preceding observation. Arrival and exit use five tiles. Positions are sampled every four loops. Proximity alone cannot establish who fired.</small></details>';
+ function reviewClip(game){
+  stopPlayback();
+  const choices=el('repeatMove');
+  choices.innerHTML=game.clips.map((c,i)=>'<option value="'+i+'">Loop '+c.tick+' · '+c.cohort.length+' workers tracked · '+c.xy.map(n=>n.toFixed(1)).join(', ')+'</option>').join('');
+  choices.onchange=()=>{
+   stopPlayback();
+   const c=game.clips[Number(choices.value)];
+   const selected=new Set(c.cohort);
+   const visits=game.visits.filter(v=>selected.has(v.worker));
+   const deaths=visits.filter(v=>v.death);
+   const bar=el('repeatTime');
+   bar.max=c.frames.length-1;
+   bar.value=0;
+   function draw(){
+    const [tick,points]=c.frames[Number(bar.value)];
+    const g=el('repeatMap').getContext('2d');
+    g.fillStyle='#102d36';g.fillRect(0,0,640,640);
+    g.save();g.translate(320,320);
+    g.strokeStyle='#214049';g.lineWidth=1;
+    for(let i=-240;i<=240;i+=80){
+     g.beginPath();g.moveTo(i,-320);g.lineTo(i,320);g.moveTo(-320,i);g.lineTo(320,i);g.stroke();
+    }
+    g.lineWidth=2;g.setLineDash([5,7]);g.strokeStyle='#6b9297';
+    for(const r of [100,220]){g.beginPath();g.arc(0,0,r,0,2*Math.PI);g.stroke()}
+    g.setLineDash([]);g.strokeStyle='#fff';g.strokeRect(-6,-6,12,12);
+    const enemies=new Map();
+    const colors={selected:'#ffdd6f',worker:'#4ed9c1',ally:'#87bafb',base:'#87bafb',enemy:'#ff806b'};
+    let tracked=0;
+    for(const [x,y,index] of points){
+     const [kind,name]=c.names[index];
+     if(kind==='enemy')enemies.set(name,(enemies.get(name)||0)+1);
+     if(kind==='selected')tracked++;
+     g.fillStyle=colors[kind];g.strokeStyle='#102d36';
+     g.beginPath();
+     if(kind==='base')g.rect(2*x-20,-2*y-20,40,40);
+     else if(kind==='enemy'){g.moveTo(2*x,-2*y-9);g.lineTo(2*x-9,-2*y+7);g.lineTo(2*x+9,-2*y+7);g.closePath()}
+     else g.arc(2*x,-2*y,kind==='selected'?9:6,0,2*Math.PI);
+     g.fill();g.stroke();
+    }
+    g.restore();
+    el('repeatClock').textContent='Loop '+tick+' · '+(tick<c.tick?'before order':'+'+(tick-c.tick)+' loops');
+    el('repeatState').textContent=tracked+' tracked workers in view · '+deaths.filter(v=>v.death.tick<=tick).length+' of '+c.cohort.length+' lost so far';
+    el('repeatEnemies').textContent=[...enemies].map(([name,n])=>n+' '+name).join(', ')||'None in view';
+   }
+   bar.oninput=()=>{stopPlayback();draw()};
+   el('repeatPlay').onclick=()=>{
+    if(timer!==null){stopPlayback();return}
+    if(bar.value===bar.max)bar.value=0;
+    el('repeatPlay').textContent='Pause';
+    draw();
+    timer=setInterval(()=>{
+     bar.value=Number(bar.value)+1;draw();
+     if(bar.value===bar.max)stopPlayback();
+    },180);
+   };
+   draw();
+  };
+  choices.onchange();
+ }
+ let timer=null;
+ function stopPlayback(){clearInterval(timer);timer=null;el('repeatPlay').textContent='Play'}
+ function showRepeats(){
+  const game=games[Number(el('repeatGame').value)];
+  reviewClip(game);
+  el('repeatRows').innerHTML=table(['Worker','Loop','Destination','Halls','Workers there','Enemy nearby','Arrival','Exit','HP drop','Outcome'],game.visits.map(v=>[
+   esc(v.worker),esc(v.tick),v.target.map(x=>x.toFixed(1)).join(', '),v.before.halls.length,v.before.workers_at_target,
+   sighting(v.first_enemy_at_target,v),timing(v.first_at_target,v),timing(v.first_exit,v),timing(v.first_damage,v),
+   v.death?(near(v)?'Died nearby':v.death.xy?'Died elsewhere':'Died')+' · '+timing(v.death.tick,v):({unknown:'Unknown',mining_order:'Mining order',other:'Other or idle'})[v.outcome]]));
+ }
+ el('repeatGame').onchange=showRepeats;showRepeats();
 }
 if(sight.length){
  const group=e=>[e.mid,e.loop,e.tags[0]].join('/');
@@ -140,6 +242,7 @@ if(mines.length){
  const shelter=tests.filter(r=>r.kind==='shelter');
  if(shelter.length){
   const change=(r,get)=>['baseline','candidate'].map(key=>esc(get(r[key]))).join(' → ');
+  const supported=shelter.filter(r=>r.baseline.reinforcements&&r.candidate.reinforcements);
   const matched=shelter.filter(r=>!Object.keys(r.differences).length);
   const groups=new Map();
   for(const r of matched){
@@ -157,6 +260,14 @@ if(mines.length){
      esc(rows[0].batch),rows[0].baseline.marines,rows.length,sum(rows,a=>a.lost),sum(rows,a=>a.recovery.repeated),
      sum(rows,a=>a.minerals),sum(rows,mainLost),sum(rows,a=>a.guard_losses.length),sum(rows,a=>a.cleared)]))+
     '<small>Marine deaths include friendly fire. A drill can save workers while losing the original base.</small>':'')+
+   (supported.length?'<h3>Did reinforcements arrive in time?</h3>'+
+    table(['Run','Race','Start','Defenders','Reached main','First fire','Workers lost before fire','Defenders lost','Main lost','Enemy near natural'],supported.map(r=>[
+     esc(r.batch),esc(r.race),Object.keys(r.differences).length?'Differs':'Matched',
+     esc(r.baseline.reinforcements.count+' × '+r.baseline.reinforcements.unit),
+     change(r,a=>Object.keys(a.reinforcements.arrivals).length),
+     change(r,a=>a.reinforcements.first_fire_signal??'—'),change(r,a=>a.reinforcements.workers_lost_before_fire??'—'),
+     change(r,a=>a.reinforcements.lost),change(r,mainLost),change(r,a=>a.reinforcements.first_natural_threat??'—')]))+
+    '<small>Loops since setup. First fire uses the first observed weapon cooldown increase among defenders from the natural. A shot can precede arrival within 12 tiles of the main. Enemy near natural records the first visible opponent within 12 tiles of that base. The scripted attack targets the main throughout.</small>':'')+
    '<h3>Every run by race</h3>'+
    table(['Run','Race','Marines','Loops','Start','Main lost','Marine deaths','Main deaths','Reached natural','Delivered','Twice or more','Resident deaths','Minerals'],shelter.map(r=>[
     esc(r.batch),esc(r.race),r.baseline.marines,change(r,a=>a.duration),Object.keys(r.differences).length?'Differs':'Matched',
