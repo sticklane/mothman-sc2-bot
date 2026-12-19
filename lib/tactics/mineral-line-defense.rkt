@@ -1538,11 +1538,11 @@
             (dist2d (hash-ref w 'x) (hash-ref w 'y) (hash-ref e 'x) (hash-ref e 'y)))
           (remember (take (sort healthy < #:key distance #:cache-keys? #t) (min shots (length healthy))))]))
 
-     ;; Count each melee attacker against just one miner. When the
+     ;; Attribute each focused volley to just one miner. When the
      ;; target is hidden, a closer defender can draw the blow instead.
-     (define melee-targets (make-hasheq))
-     (define (melee-target e)
-       (hash-ref! melee-targets e
+     (define likely-targets (make-hasheq))
+     (define (likely-target e reach)
+       (hash-ref! likely-targets e
                   (lambda ()
                     (define tag (hash-ref e 'engaged-target-tag 0))
                     (cond
@@ -1550,7 +1550,7 @@
                       [else
                        (define near
                          (fp-grid-nearest (frame-perception-ally-ground-grid step-fp)
-                                          (hash-ref e 'x) (hash-ref e 'y) melee-contact-radius
+                                          (hash-ref e 'x) (hash-ref e 'y) reach
                                           #:include-bldgs? #f))
                        (and near (fp-entry-tag near))]))))
 
@@ -1571,12 +1571,23 @@
           (and stats (univ-hostile-raider? e sym)
                (positive? (hash-ref stats 'speed)) ; exclude siege modes with dead zones
                (or (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged weapon
-                   (and (melee-raider? sym) (eqv? (melee-target e) (hash-ref w 'id))))
+                   (and (melee-raider? sym) (eqv? (likely-target e melee-contact-radius) (hash-ref w 'id))))
                (positive? (hash-ref stats 'ground-dps))
                (<= d2 (sqr (+ wr (unit-collision-radius sym) (hash-ref stats 'ground-range))))
-               (let ([amount (if (or (fp-entry-air? ee) (melee-raider? sym))
-                                 (damage-before-retry e sym stats w)
-                                 (* worker-retry-sec (hash-ref stats 'ground-dps)))])
+               ;; A concentrated first volley can kill before sustained
+               ;; damage would. Only credit the extra burst at the likely
+               ;; target. Other miners still face the sustained threat.
+               (let* ([shots (damage-before-retry e sym stats w)]
+                      [sustained (* worker-retry-sec (hash-ref stats 'ground-dps))]
+                      [amount
+                       (cond
+                         [(or (fp-entry-air? ee) (melee-raider? sym)) shots]
+                         [(and (> shots sustained)
+                               (eqv? (likely-target e (+ wr (unit-collision-radius sym)
+                                                         (hash-ref stats 'ground-range)))
+                                     (hash-ref w 'id)))
+                          shots]
+                         [else sustained])])
                  (when (positive? amount)
                    (set! shooters (add1 shooters))
                    (set! damage (+ damage amount)))

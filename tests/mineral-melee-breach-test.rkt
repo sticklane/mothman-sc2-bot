@@ -68,7 +68,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee oracle phoenix stalker queen marauder roach hydralisk)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee oracle phoenix stalker queen marauder roach hydralisk adept)))))
   result)
 
 (define (moved r)
@@ -446,6 +446,22 @@
      (check-equal? (orders #:distance 2.0) '())
      (check-equal? (orders #:age 60) '())
      (check-equal? (orders #:cooldown 0.8) '() "Only one volley each before retry"))
+   (test-case "Rotate a light miner before two ready Adepts can fire again"
+     (define (orders #:count [n 2] #:cooldown [cd 0.0] #:worker [worker 'drone] #:lost? [loss? #t]
+                     #:offset [offset -0.75] #:target [target 0])
+       (define state (make-hasheq))
+       (when loss?
+         (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 40.0 9800))))
+       (moved (breach #:worker worker #:enemy 'adept #:count n #:distance 3.8 #:offset-y offset #:target target
+                      #:damage 0 #:hit? #f #:frame 9800 #:scratch state #:cooldown cd)))
+     (check-equal? (orders) '(100))
+     (check-equal? (orders #:offset 0.0) '() "Split targets")
+     (check-equal? (orders #:target 102) '(102) "Observed focus overrides proximity")
+     (check-equal? (orders #:target 500) '())
+     (check-equal? (orders #:count 1) '())
+     (check-equal? (orders #:worker 'scv) '() "A healthy SCV survives the volley")
+     (check-equal? (orders #:cooldown 1.2) '())
+     (check-equal? (orders #:lost? #f) '()))
    (test-case "A casualty at the last base exposes only miners under concentrated ranged fire"
      (define (after-loss worker count distance #:age [age 0] #:y [y 40.0]
                          #:illusion? [illusion? #f] #:visible? [visible? #t])

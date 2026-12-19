@@ -26,7 +26,11 @@ def summarize(catalog, games):
     for game in games:
         sid = game["id"]
         spec = plan[sid]
-        if game["end_reason"] not in {
+        defeat = (
+            game["end_reason"] == "sc2_game_defeat"
+            and spec["fights"][0]["source"].get("objective") == "protect_workers"
+        )
+        if not defeat and game["end_reason"] not in {
             "all_fights_resolved",
             "economy_window_complete",
             "max_loops",
@@ -52,10 +56,17 @@ def summarize(catalog, games):
 
             raid = src.get("objective") == "protect_workers"
             macro = report.get("macro", {}) if raid else {}
+            duration = game["end_loop"] - game["start_loop"] if raid else None
             if raid and (
                 macro.get("mining_start") != 8
-                or game["end_loop"] - game["start_loop"] != spec["max_loops"]
-                or game["end_reason"] != "economy_window_complete"
+                or not (0 < duration <= spec["max_loops"])
+                or (
+                    not defeat
+                    and (
+                        duration != spec["max_loops"]
+                        or game["end_reason"] != "economy_window_complete"
+                    )
+                )
                 or any(
                     macro.get(k) is None
                     for k in RAID_FIELDS
@@ -65,13 +76,20 @@ def summarize(catalog, games):
                 raise ValueError(f"{sid} missing worker defense measurements")
             yield {
                 "objective": src.get("objective", "hold"),
+                "game_end": game["end_reason"],
+                "economy_loops": duration,
+                "home_destroyed": macro.get("home_destroyed"),
+                "home_loss_observed": macro.get("home_loss_observed"),
                 **{k: macro.get(k) for k in RAID_FIELDS},
                 "exercise": sid,
                 "site": i,
                 "simultaneous_damage": report["peak_damage_fronts_22_loops"],
                 "total_sites": len(fronts),
-                "result": front["result"],
-                "reason": front.get("reason", "unresolved"),
+                # Older runs could record a draw when SC2 had already ended the game.
+                "result": "loss" if defeat and raid else front["result"],
+                "reason": game["end_reason"]
+                if defeat and raid
+                else front.get("reason", "unresolved"),
                 "ours": ", ".join(
                     filter(None, ["8 workers" if raid else "", army("p1_units")])
                 ),
@@ -190,6 +208,10 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "candidate": trials[sid]["revision"],
             "excluded": rejected[sid],
             **{f"prior_{k}": prior[k] for k in RAID_FIELDS},
+            "prior_game_end": prior["game_end"],
+            "prior_home_destroyed": prior["home_destroyed"],
+            "prior_home_loss_observed": prior["home_loss_observed"],
+            "prior_economy_loops": prior["economy_loops"],
             "prior_result": prior["result"],
             "prior_reason": prior["reason"],
             "prior_our_value_lost": prior["our_value_lost"],
@@ -199,6 +221,36 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "win_delta": None
             if rejected[sid]
             else int(row["result"] == "win") - int(prior["result"] == "win"),
+        }
+
+
+def with_repeat(catalog, baseline, candidate, repeat):
+    """Use the same exercises for baseline variation and the proposed change."""
+    controls = {
+        (r["exercise"], r["site"]): r for r in compare(catalog, baseline, repeat)
+    }
+    if baseline[0]["revision"] != repeat[0]["revision"]:
+        raise ValueError("repeat must run the baseline revision")
+    for row in compare(catalog, baseline, candidate):
+        again = controls[row["exercise"], row["site"]]
+        if again["excluded"]:
+            row["excluded"] = row["excluded"] or "repeat " + again["excluded"]
+            row["win_delta"] = None
+        yield {
+            **row,
+            **{
+                "repeat_" + k: again[k]
+                for k in (
+                    *RAID_FIELDS,
+                    "game_end",
+                    "economy_loops",
+                    "result",
+                    "reason",
+                    "home_destroyed",
+                    "home_loss_observed",
+                )
+            },
+            "repeat_win_delta": None if row["excluded"] else again["win_delta"],
         }
 
 
@@ -220,20 +272,32 @@ if __name__ == "__main__":
         type=Path,
         help="paired control files, after the candidate reports",
     )
+    parser.add_argument(
+        "--repeat", nargs="+", type=Path, help="second run of the unchanged baseline"
+    )
     args = parser.parse_args()
+    if args.repeat and not args.baseline:
+        parser.error("--repeat requires --baseline")
+    if args.repeat and {p.resolve() for p in args.repeat} & {
+        p.resolve() for p in args.baseline + args.reports
+    }:
+        parser.error("repeat needs its own run")
     games = load_games(args.reports)
     catalog = json.loads(args.catalog.read_text())["scenarios"]
     if not catalog:
         parser.error("no exercises in catalog")
     if args.baseline or args.alone:
-        rows = list(
-            compare(
-                catalog,
-                load_games(args.baseline or args.alone),
-                games,
-                alone=bool(args.alone),
+        baseline = load_games(args.baseline or args.alone)
+        prefixes = ("prior_", "")
+        if args.repeat:
+            rows = list(with_repeat(catalog, baseline, games, load_games(args.repeat)))
+            prefixes = ("prior_", "repeat_", "")
+            print(
+                "Unchanged baseline site win changes",
+                dict(Counter(r["repeat_win_delta"] for r in rows if not r["excluded"])),
             )
-        )
+        else:
+            rows = list(compare(catalog, baseline, games, alone=bool(args.alone)))
         print(
             "Matched site win changes",
             dict(Counter(r["win_delta"] for r in rows if not r["excluded"])),
@@ -248,13 +312,30 @@ if __name__ == "__main__":
             r for r in rows if r["objective"] == "protect_workers" and not r["excluded"]
         ]
         if raids:
-            print(len(raids), "matched mineral lines, prior and current totals")
+            print("Columns", *[p.rstrip("_") or "current" for p in prefixes])
+            print(
+                len(raids),
+                "matched raids, SC2 defeats",
+                *(
+                    sum(r[p + "game_end"] == "sc2_game_defeat" for r in raids)
+                    for p in prefixes
+                ),
+            )
+            print(
+                "Observed town hall deaths / raids with tracking",
+                *(
+                    f"{sum(r[p + 'home_destroyed'] is True for r in raids)}/{sum(r[p + 'home_destroyed'] is not None for r in raids)}"
+                    for p in prefixes
+                ),
+            )
+            complete = [
+                r
+                for r in raids
+                if all(r[p + "game_end"] == "economy_window_complete" for p in prefixes)
+            ]
+            print(len(complete), "matched raids with full mining windows in every run")
             for key in ("original_workers_end", "original_mining_end", "mined"):
-                print(
-                    key,
-                    sum(r["prior_" + key] for r in raids),
-                    sum(r[key] for r in raids),
-                )
+                print(key, *(sum(r[p + key] for r in complete) for p in prefixes))
         print("All candidate exercises including unmatched starts")
     else:
         rows = list(summarize(catalog, games))

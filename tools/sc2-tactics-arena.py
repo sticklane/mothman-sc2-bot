@@ -2068,6 +2068,12 @@ class ConcurrentFights:
         if self.raid:
             workers = [u for u in raw if u.alliance == 1 and u.unit_type in WORKER_IDS]
             self.workers = {u.tag for u in workers}
+            halls = [u.tag for u in raw if u.alliance == 1 and u.unit_type in TOWNHALL_IDS
+                     and math.dist((u.pos.x, u.pos.y), self.centers[0]) <= 1]
+            if len(halls) != 1:
+                self.errors.add("missing original town hall at raid site")
+            self.home_tag = halls[0] if halls else None
+            self.macro["home_destroyed"] = False
             self.macro["mining_start"] = sum(
                 bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS for w in workers
             )
@@ -2139,6 +2145,10 @@ class ConcurrentFights:
         if self.raid:
             starters = [u for u in obs.raw_data.units if u.alliance == 1
                         and u.tag in self.workers and u.unit_type in WORKER_IDS]
+            # A lifted or morphed town hall keeps its tag. Only credit a death event.
+            if self.home_tag in obs.raw_data.event.dead_units:
+                self.macro["home_destroyed"] = True
+                self.macro.setdefault("home_loss_observed", elapsed)
             live.update((u.tag, u) for u in starters)
             self.macro["original_workers_end"] = len(starters)
             self.macro["original_mining_end"] = sum(
@@ -2191,12 +2201,18 @@ class ConcurrentFights:
                 self.macro.setdefault("mined_by_combat_end", self.macro["mined"])
                 self.macro.setdefault("workers_at_combat_end", len(workers))
 
-    def report(self):
+    def report(self, end_reason=None):
         if not self.rows:
             self.errors.add("no starting observations")
-        return {"valid": not self.errors, "errors": sorted(self.errors), "fights": self.rows,
+        rows = self.rows
+        if self.raid and rows and (end_reason == "sc2_game_defeat" or self.macro.get("home_destroyed")):
+            # SC2 can end the raid before the last economy observation.
+            # Preserve distant results even when the home objective fails.
+            reason = "town hall destroyed" if self.macro.get("home_destroyed") else end_reason
+            rows = [dict(rows[0], result="loss", reason=reason), *rows[1:]]
+        return {"valid": not self.errors, "errors": sorted(self.errors), "fights": rows,
                 "peak_damage_fronts_22_loops": self.peak, "macro": self.macro,
-                "all_won": not self.errors and all(r["result"] == "win" for r in self.rows)}
+                "all_won": not self.errors and all(r["result"] == "win" for r in rows)}
 
 
 class TwoBaseDefense:
@@ -7159,7 +7175,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         else:
                             spell_ctx = f" | Spell={'OK' if spell_ver else 'MISS'}({exp_acc_map})"
                         if scen.fights:
-                            report = dstate["concurrent"].report()
+                            report = dstate["concurrent"].report(end_reason)
                             lost = any(row["result"] == "loss" for row in report["fights"])
                             winner = p1_tag if report["all_won"] else p2_tag if lost and report["valid"] else "Draw"
                             win_type = "all_fronts" if report["valid"] else "invalid_setup"

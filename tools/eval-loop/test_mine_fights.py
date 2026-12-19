@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from fight_report import compare, summarize
+from fight_report import compare, summarize, with_repeat
 from mine_fights import contacts, exercises, isolated_raid, raids, scenario
 
 spec = importlib.util.spec_from_file_location(
@@ -103,9 +103,11 @@ class ConcurrentTests(unittest.TestCase):
 
         workers = [worker(i) for i in range(10, 18)]
 
+        hall = NS(tag=55, unit_type=18, alliance=1, pos=NS(x=41, y=20))
+
         def begin():
             trial = arena.ConcurrentFights(spec, [arena.ArenaSite("open", 41, 20)])
-            trial.start([], self.enemy[:1], 100, workers)
+            trial.start([], self.enemy[:1], 100, [hall, *workers])
             return trial
 
         trial = begin()
@@ -115,7 +117,7 @@ class ConcurrentTests(unittest.TestCase):
         self.assertFalse(begin().report()["valid"])
         obs = NS(
             game_loop=100,
-            raw_data=NS(units=workers),
+            raw_data=NS(units=workers, event=NS(dead_units=[999])),
             score=NS(score_details=NS(collected_minerals=0)),
         )
         trial.observe([], self.enemy[:1], obs)
@@ -128,6 +130,17 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(trial.macro["first_worker_missing"], 16)
         trial.observe([], [], obs)
         self.assertTrue(trial.report()["all_won"])
+        defeat = trial.report("sc2_game_defeat")
+        self.assertFalse(defeat["all_won"])
+        self.assertEqual(defeat["fights"][0]["result"], "loss")
+        self.assertTrue(trial.report()["all_won"])
+        self.assertFalse(trial.macro["home_destroyed"])
+        obs.raw_data.event.dead_units = [55]
+        trial.observe([], [], obs)
+        final = trial.report("economy_window_complete")
+        self.assertFalse(final["all_won"])
+        self.assertEqual(final["fights"][0]["reason"], "town hall destroyed")
+        self.assertEqual(final["macro"]["home_loss_observed"], 16)
         with self.assertRaises(ValueError):
             arena.parse_fights(dict(single, allow_macro=False))
         with self.assertRaises(ValueError):
@@ -262,6 +275,21 @@ class ConcurrentTests(unittest.TestCase):
         def deltas(game):
             return [r["win_delta"] for r in compare([self.row], [old], [game])]
 
+        again = deepcopy(old)
+        again["concurrent"]["fights"][0]["result"] = "win"
+
+        def repeated():
+            return list(with_repeat([self.row], [old], [new], [again]))
+
+        self.assertEqual([r["repeat_win_delta"] for r in repeated()], [1, 0])
+        again["duel_seed"] += 1
+        for row in repeated():
+            self.assertEqual(row["excluded"], "repeat duel_seed")
+            self.assertIsNone(row["win_delta"])
+            self.assertIsNone(row["repeat_win_delta"])
+        again["revision"] = "b"
+        with self.assertRaises(ValueError):
+            repeated()
         self.assertEqual(deltas(new), [0, 1])
         for field in (
             "duel_seed",
@@ -329,6 +357,20 @@ class ConcurrentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair()
             single[field] = old
+        both.update(end_loop=556, end_reason="sc2_game_defeat")
+        # A legacy report can still have an unresolved home objective.
+        after = pair()
+        self.assertEqual(after["result"], "loss")
+        self.assertEqual(after["reason"], "sc2_game_defeat")
+        self.assertEqual(after["economy_loops"], 516)
+        self.assertEqual(after["prior_economy_loops"], 560)
+        self.assertFalse(after["excluded"])
+        _, distant = summarize([plan], [both])
+        self.assertEqual(distant["result"], report["fights"][1]["result"])
+        both["end_reason"] = "sc2_game_ended"
+        with self.assertRaises(ValueError):
+            pair()
+        both.update(end_loop=600, end_reason="economy_window_complete")
         single["concurrent"]["fights"][0]["positions"] = []
         self.assertEqual(pair()["excluded"], "combat positions")
 

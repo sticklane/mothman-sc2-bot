@@ -1230,6 +1230,19 @@ python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/site
   "$raid_dir/both-results.json"
 ```
 
-Read one home row per matched pair in `pressure.csv`. Columns starting with `prior_` refer to defense alone. Compare the original workers still present, how many of those have mining orders and total minerals collected over 560 loops. Workers trained later can mask losses. A missing worker tag can also mean a morph. Check replay kills before attributing a death. A home win requires eliminating the raiders while retaining an original worker. If both sides remain, use the worker and mining measurements even when the result is unresolved. Join to the distant result in `sites.csv` by exercise ID.
+Read one home row per matched pair in `pressure.csv`. Columns starting with `prior_` refer to defense alone. Compare the original workers still present, how many of those have mining orders and total minerals collected over 560 loops. Workers trained later can mask losses. A missing worker tag can also mean a morph. Check replay kills before attributing a death. A home win requires eliminating the raiders while retaining an original worker and the original town hall. If both sides remain, use the worker and mining measurements even when the result is unresolved. Join to the distant result in `sites.csv` by exercise ID.
+
+Count a confirmed SC2 defeat or the destruction of the original town hall as a home loss. The arena records the death event by tag so lifting a Command Center still counts as survival. Older reports leave the town hall columns blank. Check their saved replays, especially for a death on the last step. Keep the result of any distant fight and inspect the replay for a destroyed town hall. Workers can survive a defeat. A shorter game cuts off mineral collection, so the report shows the defeat totals for all matched pairs and compares mining totals only when both sides finished the full window. Check both counts together. The CSV retains the last measurements and the duration for each side. A timeout or unknown game ending is still an incomplete run.
 
 Use `--baseline` with two simultaneous runs to compare revisions. Keep that separate from `--alone`, which tests the effect of distant combat within one revision. Count source games separately from repeated situations. The default starts in 2025. For older validation add `--since 2024` to both mining commands and separate years by the source metadata in the catalog.
+
+### Check how much the unchanged bot varies
+
+Run the baseline again with the same catalog, starting locations, seed, arena script, map and step size. Save separate results and replays. Use the three reports together.
+
+```bash
+python3 -B tools/eval-loop/fight_report.py "$out/catalog.json" "$out/three.csv" \
+  "$out/new.json" --baseline "$out/arena.json" --repeat "$out/repeat.json"
+```
+
+A mismatch in any run excludes that exercise from both comparisons. The report checks the repeated bot revision. Columns beginning with `prior_` and `repeat_` describe the two unchanged runs. Unprefixed results describe the candidate. A changed win in the repeat shows that even matched starts can play out differently. Check for worker losses, interrupted mining and SC2 defeats across all three runs. A single repeat cannot establish statistical significance.
