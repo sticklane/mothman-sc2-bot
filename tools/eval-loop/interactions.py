@@ -255,7 +255,12 @@ class Evidence:
             elif b not in enemy:
                 continue
             elif row["role"] == "defend":
-                if not k.startswith("worker "):
+                # Distance is symmetric and has no attacker. The lookup
+                # perspective already puts the defending unit first.
+                if k == "distance":
+                    if a not in worker_names:
+                        continue
+                elif not k.startswith("worker "):
                     continue
             elif row["role"] == "raid":
                 if b not in worker_names:

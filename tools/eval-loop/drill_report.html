@@ -46,7 +46,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <h2>Find a drill</h2>
 <div class="tools"><input id="query" aria-label="Search drills" placeholder="Unit, player, tactic or drill">
 <select id="period" aria-label="Pro sample"><option value="recent">2025 and 2026</option><option value="2024">2024</option></select>
-<select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
+<select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>Movement only</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
 const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats]=/*data*/;
@@ -68,7 +68,12 @@ el('pairs').innerHTML='<h3>What the old search missed</h3>'+table(['Interaction'
 el('gaps').innerHTML='<h3>Why a roster can miss</h3>'+table(['Recent pro evidence','Drills'],[
  ['Matchup absent',missing],['Types never recorded together in one game',absentTypes],
  ['Types in one game, no local match',eligible-missing-absentTypes-strict],['Comparable local roster',strict]])+
- '<small>The older search matched '+n(r=>r.recent.original_sites)+' drills. A shared action needs the same matchup and unit types involved in a kill or order, or the requested spell and caster. Other units, objectives and upgrades can differ.</small>';
+ '<small>The older search matched '+n(r=>r.recent.original_sites)+' drills. A shared action needs the same matchup and unit types involved in a kill or order, or the requested spell and caster. Other units, objectives and upgrades can differ.</small>'+
+ '<h3>Which encounters can we trace?</h3>'+table(['Drill','Combat drills','Shared action','Movement only','Neither'],
+ [['field','Field combat'],['raid','Raiding workers'],['defend','Base defense']].map(([role,name])=>{
+  const rows=all.filter(([,r])=>r.role===role&&r.recent.status!=='non-combat').map(([,r])=>r.recent);
+  return [name,rows.length,rows.filter(acts).length,rows.filter(v=>v.movement&&!acts(v)).length,rows.filter(v=>!v.movement&&!acts(v)).length];
+ }))+'<small>Movement only means the same two units changed their distance from each other between observations and the drill has no shared action in this sample. Check what the player could see before inferring pursuit, retreat or a response.</small>';
 function unitHistory(e,count){
   return '<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+count+' of the selected deaths on this loop. Positions and distances in tiles.</p>'+pairHistory(e.leadup);
 }
@@ -410,7 +415,7 @@ function render(){
  const list=all.filter(([id,r])=>{
  const v=r[period],miss=r.local?.verified===false;
  return (!term||JSON.stringify([id,r.matchup,r.category,r.our,r.enemy,v.best?.players,v.effects,v.actions,v.movement]).toLowerCase().replaceAll('-','').includes(term))&&
- (!filter||({'Comparable':v.close_sites,'Unit interaction':acts(v),'Interaction only':acts(v)&&!v.close_sites,'Spell creator':v.actions?.product,'Movement':v.movement,'New roster match':v.close_sites&&!v.original_sites,Parallel:v.parallel_sites,'Missing support':v.close_sites&&!v.without_missing_actors,'Missing units':v.missing_our?.length||v.missing_enemy?.length,'Ability missed':miss,'Win with missed ability':miss&&r.local.result==='win'})[filter])});
+ (!filter||({'Comparable':v.close_sites,'Unit interaction':acts(v),'Interaction only':acts(v)&&!v.close_sites,'Spell creator':v.actions?.product,'Movement':v.movement,'Movement only':v.movement&&!acts(v),'New roster match':v.close_sites&&!v.original_sites,Parallel:v.parallel_sites,'Missing support':v.close_sites&&!v.without_missing_actors,'Missing units':v.missing_our?.length||v.missing_enemy?.length,'Ability missed':miss,'Win with missed ability':miss&&r.local.result==='win'})[filter])});
  el('total').textContent=list.length+' drills';
  el('rows').innerHTML=list.map(([id,r])=>{
  const v=r[period],b=v.best,l=r.local;

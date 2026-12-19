@@ -134,6 +134,37 @@ class InteractionTests(unittest.TestCase):
         row.update(our=["reaper"], enemy=["drone"], matchup="TvZ")
         self.assertFalse(evidence.lookup(row, {"drone"}, set())["actions"])
 
+    def test_worker_movement_without_attacks_from_either_side(self):
+        self.data["events"] = []
+        row = {
+            "our": ["drone"],
+            "enemy": ["reaper"],
+            "matchup": "ZvT",
+            "role": "defend",
+            "expected_effects": [],
+        }
+        for swap in (False, True):
+            if swap:
+                for unit in self.data["units"].values():
+                    unit[0] = 3 - unit[0]
+                for pos in self.game["positions"]:
+                    pos[1] = 3 - pos[1]
+                bases = self.game["bases"]
+                bases["1"], bases["2"] = bases["2"], bases["1"]
+            evidence = Evidence()
+            evidence.record(
+                "g", self.game, windows(self.data, 11), [], str.lower, Counter(), 11
+            )
+            result = evidence.lookup(row, {"drone"}, set())
+            self.assertEqual(result["actions"], {})
+            self.assertEqual(result["movement"]["example"]["range"], [240, 12, 5])
+            self.assertEqual(
+                result["movement"]["example"]["perspective"], 1 if swap else 2
+            )
+            reverse = dict(row, our=["reaper"], enemy=["drone"], matchup="TvZ")
+            self.assertIsNone(evidence.lookup(reverse, {"drone"}, set())["movement"])
+            self.assertIsNone(evidence.lookup(row, {"scv"}, set())["movement"])
+
     def test_neutral_product_uses_exact_caster(self):
         self.game["bases"]["1"][0] = "P"
         self.data["units"][10][2] = self.game["positions"][0][2] = "Sentry"
