@@ -85,7 +85,7 @@ else
     jj diff --git --from main@origin --to "$build" lib builds bots sim >"$state/game.diff"
     python3 tools/audit-generality-layering.py --diff-file "$state/game.diff" --require-all-owm-dims --strict-pro-constants --require-perception
     zo=$(mktemp -d /tmp/lane_release_XXXXXXXX_zo)
-    export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${build:0:12}"
+    export TMPDIR="$zo" PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${build:0:12}"
     # Racket CS otherwise interprets large functions in the runtime and
     # tactics modules. Compile tests and the packaged bot with the same limit.
     export PLT_CS_COMPILE_LIMIT=1000000

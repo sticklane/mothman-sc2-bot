@@ -29,6 +29,7 @@ All production bot code under `lib/`, `bots/`, and `sim/` follows a strict 5-lay
 ## 3. Repository, VCS (`jj`) & Hygiene Rules
 - Prefer Jujutsu (`jj`) over raw `git` for day-to-day VCS operations (`jj status`, `jj diff`, `jj describe`, `jj new`, `jj bookmark`, `jj git push`).
 - Keep `tests/run-all-tests.rkt` fast (`< 5s` default) and compile test runs into isolated temporary `PLTCOMPILEDROOTS=/tmp/...:` directories (deleting them afterward so `STRAY_ZO=0`).
+- Use `tools/racket-lane-test.sh <lane> <test.rkt> ...` for script tests. Add `--raco-test` after the lane name to execute `module+ test` submodules. For manual checks set `TMPDIR` to the same private directory as the bytecode root. The sandbox can mount `/var/tmp` read-only and reuse PIDs across shells.
 - Never commit `.zo` bytecode, `ladder/.cache/mothman_standalone_elf`, dirty `data/racket_native_match_telemetry.jsonl`, `scratch/*`, `.sqlite`, or media files.
 - Keep prose in code comments, docs, and public reports plain and crisp with zero prose em dashes (`EM_DASH=0`) or en dashes (`EN_DASH=0`).
 - Every AI Arena release must pass compiled BotZip smoke across `Mothman-{Z,T,P,X,XC}`, verify all `12/12` active bots (`v1`, `v2`, `Version C`) live after `deploy-aiarena.yml`, and pass Carbon prose review before publishing `gh-pages`.

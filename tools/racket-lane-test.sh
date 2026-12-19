@@ -5,7 +5,7 @@
 #   tools/racket-lane-test.sh --warm-base [target1.rkt ...] [--base-zo-dir <dir>]
 #   tools/racket-lane-test.sh <lane-name> [--base-zo-dir <dir>] [--no-base-cache] --compile <src1.rkt ...> -- <test1.rkt ...>
 #   tools/racket-lane-test.sh <lane-name> [--base-zo-dir <dir>] [--no-base-cache] -- <test1.rkt ...>
-#   tools/racket-lane-test.sh <lane-name> <test1.rkt> [test2.rkt ...]
+#   tools/racket-lane-test.sh <lane-name> [--raco-test] <test1.rkt> [test2.rkt ...]
 #
 # When BASE_ZO_DIR (/tmp/mothman-base-zo-<tree_id> or --base-zo-dir) exists and is
 # non-empty, sets PLTCOMPILEDROOTS="${ZO_DIR}:${BASE_ZO_DIR}:" so raco make writes ONLY
@@ -34,7 +34,7 @@ Usage:
   tools/racket-lane-test.sh --warm-base [target1.rkt ...] [--base-zo-dir <dir>]
   tools/racket-lane-test.sh <lane-name> [--base-zo-dir <dir>] [--no-base-cache] --compile <src1.rkt> [src2.rkt ...] -- <test1.rkt> [test2.rkt ...]
   tools/racket-lane-test.sh <lane-name> [--base-zo-dir <dir>] [--no-base-cache] -- <test1.rkt> [test2.rkt ...]
-  tools/racket-lane-test.sh <lane-name> <test1.rkt> [test2.rkt ...]
+  tools/racket-lane-test.sh <lane-name> [--raco-test] <test1.rkt> [test2.rkt ...]
 EOF
 }
 
@@ -50,6 +50,7 @@ WARM_BASE=0
 WARM_FILES=()
 COMPILE_FILES=()
 TEST_FILES=()
+RUNNER=(racket)
 MODE="init"
 
 while [[ $# -gt 0 ]]; do
@@ -68,6 +69,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --base-zo-dir=*)
       BASE_ZO_DIR="${1#*=}"
+      shift
+      ;;
+    --raco-test)
+      RUNNER=(raco test)
       shift
       ;;
     --no-base-cache)
@@ -126,6 +131,12 @@ fmt_sec() {
   printf '%d.%02ds' $((ms / 1000)) $(((ms % 1000) / 10))
 }
 
+# Separate sandbox invocations can have the same PID and share /tmp.
+# Racket otherwise defaults to /var/tmp, which can be read-only.
+ZO_DIR="$(mktemp -d /tmp/mothman-test.XXXXXXXX)"
+trap 'rm -rf -- "$ZO_DIR"' EXIT
+export TMPDIR="$ZO_DIR"
+
 if [[ "$WARM_BASE" -eq 1 ]]; then
   if [[ ${#WARM_FILES[@]} -eq 0 ]]; then
     if [[ -f "${REPO_ROOT}/lib/bot-runtime.rkt" ]]; then
@@ -151,7 +162,11 @@ if [[ "$WARM_BASE" -eq 1 ]]; then
   LOCK_FILE="${BASE_ZO_DIR}.lock"
   if command -v flock >/dev/null 2>&1; then
     (
-      flock -x 9
+      echo "[racket-lane-test] waiting for warm-base lock $LOCK_FILE" >&2
+      flock -x -w 120 9 || {
+        echo "[racket-lane-test] could not acquire $LOCK_FILE within 120s" >&2
+        exit 1
+      }
       env PLTCOMPILEDROOTS="${BASE_ZO_DIR}:" raco make "${WARM_FILES[@]}"
     ) 9>"$LOCK_FILE"
   else
@@ -201,10 +216,6 @@ for tf in "${TEST_FILES[@]}"; do
 done
 TEST_FILES=("${RESOLVED_TESTS[@]}")
 
-ZO_DIR="/tmp/zo-${SAFE_LANE}-$$"
-trap 'rm -rf "$ZO_DIR"' EXIT
-mkdir -p "$ZO_DIR"
-
 BASE_CACHE_DESC="none"
 COMPILED_ROOTS="${ZO_DIR}:"
 if [[ "$USE_BASE_CACHE" -eq 1 ]] && [[ -d "$BASE_ZO_DIR" ]] && [[ -n "$(ls -A "$BASE_ZO_DIR" 2>/dev/null)" ]]; then
@@ -219,6 +230,7 @@ if [[ ${#COMPILE_FILES[@]} -gt 0 ]]; then
 fi
 MAKE_TARGETS+=("${TEST_FILES[@]}")
 
+echo "[racket-lane-test] lane=${SAFE_LANE} compiling ${#MAKE_TARGETS[@]} targets (base_cache=${BASE_CACHE_DESC})"
 COMPILE_T0="$(now_ms)"
 env PLTCOMPILEDROOTS="$COMPILED_ROOTS" raco make "${MAKE_TARGETS[@]}"
 COMPILE_MS=$(( $(now_ms) - COMPILE_T0 ))
@@ -226,7 +238,7 @@ echo "[racket-lane-test] lane=${SAFE_LANE} compiled=${#MAKE_TARGETS[@]} files in
 
 for test_file in "${TEST_FILES[@]}"; do
   TEST_T0="$(now_ms)"
-  env PLTCOMPILEDROOTS="$COMPILED_ROOTS" racket "$test_file"
+  env PLTCOMPILEDROOTS="$COMPILED_ROOTS" "${RUNNER[@]}" "$test_file"
   TEST_MS=$(( $(now_ms) - TEST_T0 ))
   echo "[racket-lane-test] PASS ${test_file} ($(fmt_sec "$TEST_MS"))"
 done
