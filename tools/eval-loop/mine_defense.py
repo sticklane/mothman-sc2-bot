@@ -10,6 +10,7 @@ from pathlib import Path
 
 from clips import WORKERS
 from interactions import impacts, windows
+from mine_exposure import encounters
 from mix_drills import arena_module
 from pair_events import extract, tag
 from pair_vision import LOOKBACK, STEP, leadup
@@ -25,7 +26,7 @@ DEFENDERS = {
 MINE = "widow-mine-burrowed"
 
 
-def scenarios(long=False, paired_mining=False, guards=False):
+def scenarios(long=False, paired_mining=False, guards=False, marines=3):
     # The first mine in 5212975 stopped 5.5 tiles from the last Nexus.
     # Rotate the approach away from minerals and vary the second mine's flank.
     rear = [MINE, 1, 7.25, -2] if long else [MINE, 1, 8, 2]
@@ -33,7 +34,7 @@ def scenarios(long=False, paired_mining=False, guards=False):
         for case, support in (
             ("two", [rear]),
             ("one", []),
-            ("guard", [["marine", 3, 4, 2]]),
+            ("guard", [["marine", marines, 4, 2]]),
         ):
             if guards and case != "guard":
                 continue
@@ -242,6 +243,9 @@ def trial(folder, spec):
         if e["kind"] == "kill" and start <= e["loop"] <= end
     ]
     pairs = contacts(events, frames if spec.get("paired_mining") else None, start, end)
+    early_losses = sum(
+        d[0] <= start + LOOKBACK and d[1] == 1 and d[2] in WORKERS for d in deaths
+    )
     deaths = [(d[1], d[2]) for d in deaths]
     cleared = sum(p == 2 and n.startswith("WidowMine") for p, n in deaths)
     hall_lost = any(
@@ -254,11 +258,23 @@ def trial(folder, spec):
         "base": game["bases"]["1"][1:],
         "spawns": spawns,
         "lost": workers,
+        "lost_224": early_losses,
+        "marines": expected[2, "marine"],
         "orders": mining_at(frames, spec["max_loops"]),
         "mining_setup": setup,
         "early_wipe": early,
         "causes": causes,
         "contacts": pairs,
+        "encounters": list(
+            encounters(
+                ({"tick": t, "units": u} for t, u in frames.items() if t >= start),
+                index,
+                1,
+                STEP,
+            )
+        )
+        if frames and spec.get("paired_mining")
+        else None,
         "impacts": list(mine_impacts(events)),
         "guard_losses": list(guard_losses(index, tracker, start, end)),
         "minerals": row.get("minerals_gathered"),
@@ -340,6 +356,9 @@ def main():
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--paired-mining", action="store_true")
     parser.add_argument(
+        "--marines", type=int, default=3, help="Marine count for the guarded variant"
+    )
+    parser.add_argument(
         "--guards", action="store_true", help="only Marine-supported raids"
     )
     parser.add_argument(
@@ -369,7 +388,9 @@ def main():
                 "with nearby Marine events",
             )
         return
-    rows = list(scenarios(args.long, args.paired_mining, args.guards))
+    if args.marines < 1:
+        parser.error("--marines must be positive")
+    rows = list(scenarios(args.long, args.paired_mining, args.guards, args.marines))
     if args.stage:
         stage(args.stage, rows)
         return

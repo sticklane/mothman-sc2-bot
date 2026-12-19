@@ -1617,3 +1617,28 @@ For repeated tests use a fresh study directory for each batch. Add `--guards` to
 In `guard-1635`, 54 repeated drills with one mine and three Marines produced 56 lethal mine impacts. A Marine killed a worker or a worker killed a Marine before 36 of them. The same pattern preceded none of 22 impacts in 66 recent pro games and 17 of 245 in 603 games from 2024. Only one recent replay was from 2026. Broader Marine combat appeared before two recent impacts. Review `pro6a88420112` at loop 16162 for ten Probe deaths after a Nexus fell, and `procaeb4edace` at loop 18140 for a Drone death after an Overseer fell. Test detector loss and an army fighting beside the workers separately. Preserve worker-only drills as stress tests.
 
 Of 27 trial pairs, 12 lacked the earlier dispatch record. Fourteen matched Gather commands and none matched the full observed combat start. In six same-bot pairs the two groups lost 24 and 32 workers. In the other eight pairs the current bot lost 35 and the delayed reinforcement experiment lost 52. The experiment stayed out of the bot. These are repeated observations with varying starts. They cannot isolate a causal effect or predict ladder rating.
+
+### Count survivors and repeated encounters
+
+A kill cannot establish how often the same threat failed. To sample both outcomes, start at each opposing mine deployment in the ladder pair index. Supply an opponent from the archive. Use a fresh directory per opponent and keep the existing `comparison.json` in the report root. The standalone capture accepts one or more match IDs at the end of the Podman command for parallel runs. Assign each match exactly once.
+
+```bash
+set -e
+for opponent in widowfruit Slowpoke; do
+  trial="$out/exposure/$opponent"
+  python3 -B tools/eval-loop/mine_exposure.py "$trial" "$out" --stage "$opponent"
+  podman run --rm --network none -v "$trial/in:/input:ro" -v "$arena/maps:/maps:ro" \
+    -v "$trial/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+    -B /input/observe_workers.py /input /maps /out
+  python3 -B tools/eval-loop/mine_exposure.py "$trial" "$out"
+done
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+The observer uses player vision on build 75689. It samples every eight loops starting at least 24 loops before deployment and ending just before 224 loops afterward, clipped to the replay. Overlapping windows share samples. A worker enters the study the first time a visible burrowed mine is within five tiles, measured center to center. Cloaked units without detection and blips cannot trigger entry. The mine might be reloading. A later crossing or a gap in observation starts another episode. Store all episodes in `exposure.json` but count only the first per game and worker. Several mines can threaten the same worker at once.
+
+Record the order, target, nearby workers and visible forces before looking at outcomes. Check the worker again after 48 loops. Require every intermediate sample, even if the tracker recorded a kill. Treat a disappearance without an opposing kill as unknown. A surviving worker can still be wounded or away from mining. Track later game results separately. When comparing orders, check how many distinct games, players and attacks contributed each group.
+
+In `contact-1657`, 25 games contained 323 episodes across 254 workers. At the first follow-up 158 workers were alive and 92 had died. Three windows ended early and one worker went missing. Initial mines received credit for 30 of the 92 deaths. Of 24 workers attacking an in-range mine against widowfruit, 17 died. All 17 came from game 5212975. Do not generalize that rate to a new army or train a blanket ban on fighting mines.
+
+For the supported drill above, add `--guards --marines 9` throughout generation, staging and scoring. The default guard has three Marines. In six heavy attacks, checking whether the escort could kill an approaching worker in one volley cut worker deaths at 224 loops from 76 to 32. By the end of the 672-loop drill or a full worker wipe, deaths were 94 and 93. No mine was cleared. The experiment avoided all visible mine contacts but lost 93 workers to Marines. Five pairs matched initial Gather commands. None matched every position when the fight started. Keep the experimental patch out of the bot. Compare reachable shelter and arriving reinforcements before treating extra time as a benefit.

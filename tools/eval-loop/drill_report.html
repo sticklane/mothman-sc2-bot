@@ -24,6 +24,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <div id="cards"></div>
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
 <section id="visibility"></section>
+<section id="exposure"></section>
 <section id="minePro"></section>
 <section id="mines"></section>
 <div id="lines"></div>
@@ -42,7 +43,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines,proMines]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines,exposure]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -83,6 +84,30 @@ if(sight.length){
  }
  el('death').onchange=trace;trace();
 }
+if(exposure.length){
+ const first=g=>g.encounters.filter(e=>e.first);
+ const summary=(label,games)=>{
+  const entries=games.flatMap(first);
+  const n=fn=>entries.filter(fn).length;
+  return [esc(label),games.length,games.filter(g=>first(g).length).length,entries.length,n(e=>e.outcome==='alive'),
+   n(e=>e.mining),n(e=>e.outcome==='killed'),n(e=>e.same_mine),n(e=>e.outcome==='partial'||e.outcome==='unknown')];
+ };
+ const groups=[...new Set(exposure.map(g=>g.opponent))].sort();
+ const details=exposure.flatMap(g=>first(g).map(e=>({g,e})));
+ const headers=['Opponent','Games','With contact','Workers','Alive','Mining','Dead','Killed by initial mine','Unresolved'];
+ const rows=groups.map(name=>summary(name,exposure.filter(g=>g.opponent===name)));
+ const games=exposure.map(g=>[g.mid,esc(g.bot),esc(g.opponent),esc(g.result),...summary('',[g]).slice(3)]);
+ el('exposure').innerHTML='<h2>What happened to workers who got close to a mine?</h2>'+
+  '<p>Each worker counts once per ladder game, starting when a visible burrowed mine was within five tiles. Check the same worker 48 loops later. Some mines may already have fired.</p>'+
+  table(headers,rows)+'<small>Mining is an active gather or return order among survivors. Initial mines are those visible in range at first contact. Missing observations and unexplained disappearances stay unresolved.</small>'+
+  '<details class="panel"><summary>Review all '+games.length+' ladder games</summary>'+
+  table(['Game','Bot','Opponent','Result',...headers.slice(3)],games)+'</details>'+
+  '<details class="panel"><summary>Inspect '+details.length+' workers at first contact</summary>'+
+  table(['Game','Loop','Worker','Order','Target','Mine tags','Entry','Nearby workers','Nearby enemies','After 48 loops'],details.map(({g,e})=>[
+   g.mid,e.tick,esc(e.type)+' #'+e.worker,esc(e.order),e.target||'',Object.keys(e.threats).map(esc).join(', '),esc(e.entry),e.neighbors,roster(e.enemy),
+   e.outcome==='killed'?'Killed by '+esc(e.killer_type||'unknown unit')+(e.killer?' #'+e.killer:''):e.mining?'Alive, mining':esc(e.outcome)
+  ]))+'<small>Sampled every eight loops around mine deployments. Crossing means both units were visible in the previous sample. Appeared means the pair became observable. Gap means the previous sample was unavailable. Nearby workers are within 1.75 tiles. Visible enemies are within 11 tiles. An observed order can predate contact. Game state and exposure differ across opponents.</small></details>';
+}
 if(proMines.length){
  const workers=new Set(['Drone','Probe','SCV']);
  const rows=proMines.flatMap(g=>g.impacts.filter(h=>h.escort.length).map(h=>({...h,year:g.year,key:g.key}))).sort((a,b)=>b.year-a.year||b.hits.length-a.hits.length);
@@ -110,6 +135,8 @@ if(mines.length){
  const kinds={two:'Two mines',one:'One mine',guard:'Mine with Marines'};
  const detailed=tests.filter(r=>r.baseline.mining_setup||r.candidate.mining_setup);
  const matchingOrders=detailed.filter(r=>r.same_dispatch);
+ const contactCount=a=>a.encounters?.filter(e=>e.first).length??'?';
+ const checks=tests.filter(r=>r.baseline.lost_224!=null&&r.candidate.lost_224!=null);
  const lossRows=tests.flatMap(r=>['baseline','candidate'].flatMap(arm=>
    (r[arm].contacts||[]).filter(e=>e.side===2&&e.leadup?.length).map(e=>({r,arm,e}))));
  const causes=a=>Object.entries(a.causes||{}).map(([k,v])=>v+' '+esc(k)).join(', ')||(a.causes?'None':'?');
@@ -125,6 +152,10 @@ if(mines.length){
  }).filter(Boolean);
  el('mines').innerHTML='<h2>Can workers clear mines without bunching up?</h2>'+
  (detailed.length?'<p>Of '+detailed.length+' instrumented pairs, '+matchingOrders.length+' had the same Gather commands at the same starting positions. '+detailed.filter(matched).length+' matched the recorded combat state and completed the full window.</p>':'')+
+ (checks.length?'<h3>Did workers survive the whole drill?</h3>'+
+  table(['Run','Race','Marines','Workers in mine range','Deaths by loop 224','Deaths by end','Bases lost','Early wipe'],checks.map(r=>[
+   esc(r.batch),esc(r.race),r.baseline.marines,contactCount(r.baseline)+' → '+contactCount(r.candidate),pair(r,'lost_224'),pair(r,'lost'),pair(r,'hall_lost'),pair(r,'early_wipe')]))+
+  '<small>Baseline → candidate. All runs, including different starts. Workers in range counts unique workers observed within five tiles of a visible burrowed mine at four-loop intervals. Loops counted from the mine spawn. Early wipes end when every worker has died.</small>':'')+
  (top.length?table(['Threat','Matched pairs','Worker deaths','Mines cleared','Bases lost'],top):'')+
  '<small>Baseline → candidate. Totals require the same map, build, base and spawn loops and tiles. Instrumented runs also require the same observed positions, orders and visible enemies at combat start. Early wipes stay in the individual results.</small>'+
  '<details class="panel"><summary>Review all '+tests.length+' pairs, including different starts</summary>'+
