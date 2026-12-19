@@ -26,6 +26,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <section id="visibility"></section>
 <section id="exposure"></section>
 <section id="minePro"></section>
+<section id="shelter"></section>
 <section id="mines"></section>
 <div id="lines"></div>
 <div id="trials"></div>
@@ -64,8 +65,11 @@ el('gaps').innerHTML='<h3>Why a roster can miss</h3>'+table(['Recent pro evidenc
  ['Types in one game, no local match',eligible-missing-absentTypes-strict],['Comparable local roster',strict]])+
  '<small>The older search matched '+n(r=>r.recent.original_sites)+' drills. A shared action needs the same matchup and unit types involved in a kill or order, or the requested spell and caster. Other units, objectives and upgrades can differ.</small>';
 function unitHistory(e,count){
+  return '<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+count+' of the selected deaths on this loop. Positions and distances in tiles.</p>'+pairHistory(e.leadup);
+}
+function pairHistory(points){
   const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo',1183:'Gather',1184:'Return cargo',3666:'Gather',3667:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
-  return '<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+count+' of the selected deaths on this loop. Positions and distances in tiles.</p><div style="max-height:320px;overflow:auto">'+table(['Loops before','Victim orders','Distance','Attacker','Victim'],e.leadup.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
+  return '<div style="max-height:320px;overflow:auto">'+table(['Loops before','Orders','Distance','Opponent','Worker'],points.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
    dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
 }
 if(sight.length){
@@ -130,9 +134,52 @@ if(proMines.length){
 if(mines.length){
  const tests=mines.flatMap(([batch,results])=>Object.entries(results).map(([id,r])=>{
   const [race,kind]=id.split('-').slice(-2);
-  return {...r,batch,race:({p:'Protoss',t:'Terran',z:'Zerg'})[race],kind};
+  return {...r,batch,race:({p:'Protoss',t:'Terran',z:'Zerg'})[race],kind:r.baseline.recovery?'shelter':kind};
  }));
- const kinds={two:'Two mines',one:'One mine',guard:'Mine with Marines'};
+ const kinds={two:'Two mines',one:'One mine',guard:'Mine with Marines',shelter:'Raid with a second base'};
+ const shelter=tests.filter(r=>r.kind==='shelter');
+ if(shelter.length){
+  const change=(r,get)=>['baseline','candidate'].map(key=>esc(get(r[key]))).join(' → ');
+  const matched=shelter.filter(r=>!Object.keys(r.differences).length);
+  const groups=new Map();
+  for(const r of matched){
+   const id=JSON.stringify([r.batch,r.baseline.revision,r.candidate.revision,r.baseline.marines,r.baseline.duration]);
+   if(!groups.has(id))groups.set(id,[]);
+   groups.get(id).push(r);
+  }
+  const sum=(rows,get)=>['baseline','candidate'].map(key=>rows.reduce((n,r)=>n+get(r[key]),0)).join(' → ');
+  const mainLost=a=>Number(a.lines.main.hall.at(-1).state==='destroyed');
+  const arms=shelter.flatMap(r=>['baseline','candidate'].map(key=>[r,key]));
+  el('shelter').innerHTML='<h2>Did the escaping workers mine again?</h2>'+
+   '<p>Baseline → candidate. Each raid starts at the main. Eight other workers mine at the natural. Income includes both groups. Check differences in the starting positions before comparing outcomes.</p>'+
+   (groups.size?'<h3>Same recorded start and duration</h3>'+
+    table(['Run','Marines','Pairs','Workers lost','Repeated delivery','Minerals','Main halls lost','Marine deaths','Mines cleared'],[...groups.values()].map(rows=>[
+     esc(rows[0].batch),rows[0].baseline.marines,rows.length,sum(rows,a=>a.lost),sum(rows,a=>a.recovery.repeated),
+     sum(rows,a=>a.minerals),sum(rows,mainLost),sum(rows,a=>a.guard_losses.length),sum(rows,a=>a.cleared)]))+
+    '<small>Marine deaths include friendly fire. A drill can save workers while losing the original base.</small>':'')+
+   '<h3>Every run by race</h3>'+
+   table(['Run','Race','Marines','Loops','Start','Main lost','Marine deaths','Main deaths','Reached natural','Delivered','Twice or more','Resident deaths','Minerals'],shelter.map(r=>[
+    esc(r.batch),esc(r.race),r.baseline.marines,change(r,a=>a.duration),Object.keys(r.differences).length?'Differs':'Matched',
+    change(r,mainLost),change(r,a=>a.guard_losses.length),change(r,a=>a.lines.main.workers_lost),change(r,a=>a.recovery.arrived),change(r,a=>a.recovery.delivered),
+    change(r,a=>a.recovery.repeated),change(r,a=>a.lines.natural.workers_lost),change(r,a=>a.minerals)]))+
+   '<small>Arrivals are original main workers seen within ten tiles of the natural. Deliveries count survivors who picked up minerals there and lost the cargo beside the grounded hall.</small>'+
+   '<details class="panel"><summary>Trace worker movements, orders and deliveries</summary><select id="routeRun" aria-label="Select raid">'+
+   arms.map(([r,key],i)=>'<option value="'+i+'">'+esc(r.batch)+' · '+esc(r.race)+' · '+key+'</option>').join('')+
+   '</select><div id="routes"></div><small>Expand a contact to see earlier orders and positions. Times are replay loops. The first attack target, HP drop near an enemy or approach within five tiles takes priority. Otherwise the closest visible approach within 11 tiles is shown. A nearby enemy may not have fired. Kill credit comes from the replay.</small></details>';
+  function showRoutes(){
+   const [r,key]=arms[Number(el('routeRun').value)];
+   const a=r[key];
+   el('routes').innerHTML='<p>'+esc(a.revision)+' · main '+esc(a.lines.main.hall.at(-1).state)+' · natural '+esc(a.lines.natural.hall.at(-1).state)+'</p>'+
+    table(['Worker','From','Opponent','Contact','First HP drop','Arrival','Deliveries','Outcome'],Object.entries(a.recovery.routes).map(([tag,w])=>{
+     const e=w.encounter;
+     const hit=a.contacts.find(c=>c.side===2&&String(c.tags[1])===tag);
+     return [esc(tag),esc(w.origin),e?esc(e.type)+' #'+esc(e.enemy):'Unobserved',e?'<details><summary>'+esc(e.evidence)+' · '+esc(e.tick)+'</summary>'+pairHistory(e.leadup)+'</details>':'—',
+       esc(w.first_damage??'—'),esc(w.arrival??'—'),esc(w.deliveries.join(', ')||'—'),
+       w.alive?'Alive':hit?'Killed by '+esc(hit.source)+' #'+esc(hit.tags[0])+' · '+esc(hit.loop):'Lost'];
+    }));
+  }
+  el('routeRun').onchange=showRoutes;showRoutes();
+ }
  const detailed=tests.filter(r=>r.baseline.mining_setup||r.candidate.mining_setup);
  const matchingOrders=detailed.filter(r=>r.same_dispatch);
  const contactCount=a=>a.encounters?.filter(e=>e.first).length??'?';
@@ -147,6 +194,7 @@ if(mines.length){
  const jobs=a=>a.orders?a.orders.mining_orders+' / '+a.orders.workers:'?';
  const top=Object.entries(kinds).map(([kind,label])=>{
   const rows=tests.filter(r=>r.kind===kind&&matched(r));
+  if(kind==='shelter')return null;
   if(!rows.length)return null;
   return [label,rows.length,totals(rows,'lost'),totals(rows,'cleared'),totals(rows,'hall_lost')];
  }).filter(Boolean);

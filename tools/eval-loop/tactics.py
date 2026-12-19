@@ -167,6 +167,7 @@ def _two_base_problem(row):
     ):
         return "missing or unverified two-base defense"
     total = 0
+    shelter = row.get("id", "").startswith("sc2-def-shelter-")
     for site in sites:
         start, end = setup[site], metrics[site]
         if not isinstance(start, dict) or not isinstance(end, dict):
@@ -178,10 +179,15 @@ def _two_base_problem(row):
             and all(type(v) is int or (type(v) is float and math.isfinite(v)) for v in xy)
         ):
             return f"invalid {site} coordinates"
-        for key, minimum in (("workers", 1), ("attackers", 1), ("defenders", 0)):
+        safe = site == "natural" and shelter
+        if start.get("shelter", False) is not safe:
+            return f"wrong {site} shelter setup"
+        for key, minimum in (("workers", 1), ("attackers", int(not safe)), ("defenders", 0)):
             if type(start.get(key)) is not int or start[key] < minimum:
                 return f"invalid starting {site} {key}"
-        if type(end.get("attack_orders")) is not int or end["attack_orders"] < 1:
+        if safe and (start["attackers"] or end.get("attack_orders") != 0):
+            return "unexpected attackers at shelter"
+        if type(end.get("attack_orders")) is not int or end["attack_orders"] < int(not safe):
             return f"missing {site} attack orders"
         uptime = end.get("mining_uptime_pct")
         if type(uptime) not in (int, float) or not 0 <= uptime <= 100:
@@ -197,6 +203,7 @@ def _two_base_problem(row):
         if type(extra) is not int or extra < 0:
             return "invalid worker losses outside the starting cohorts"
         total += extra
+    if shelter or "scout_depot" in setup["natural"]:
         for site in sites:
             history = metrics[site].get("hall")
             if (
@@ -250,7 +257,7 @@ def _verdict(report, row):
         or (win_type.endswith("_fail") and result != "loss")
     ):
         return "fault", "contradictory arena verdict"
-    dual = row["id"].startswith("sc2-def-dual-") or any(
+    dual = row["id"].startswith(("sc2-def-dual-", "sc2-def-shelter-")) or any(
         key in row for key in ("two_base_setup", "two_base", "two_base_valid", "two_base_errors")
     )
     if dual:

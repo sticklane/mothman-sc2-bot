@@ -13,10 +13,11 @@ from interactions import impacts, windows
 from mine_exposure import encounters
 from mix_drills import arena_module
 from pair_events import extract, tag
-from pair_vision import LOOKBACK, STEP, leadup
+from pair_vision import LOOKBACK, STEP, leadup, visible
 from play_review import parse, save
 from replay_archive import OUTPUT
 from tactics import _verdict
+from worker_routes import recovery
 
 DEFENDERS = {
     "Protoss": ("probe", "observer"),
@@ -26,7 +27,9 @@ DEFENDERS = {
 MINE = "widow-mine-burrowed"
 
 
-def scenarios(long=False, paired_mining=False, guards=False, marines=3):
+def scenarios(long=False, paired_mining=False, guards=False, marines=3, shelter=False):
+    if shelter and paired_mining:
+        raise ValueError("paired mining needs a single base")
     # The first mine in 5212975 stopped 5.5 tiles from the last Nexus.
     # Rotate the approach away from minerals and vary the second mine's flank.
     rear = [MINE, 1, 7.25, -2] if long else [MINE, 1, 8, 2]
@@ -36,14 +39,18 @@ def scenarios(long=False, paired_mining=False, guards=False, marines=3):
             ("one", []),
             ("guard", [["marine", marines, 4, 2]]),
         ):
-            if guards and case != "guard":
+            if (guards or shelter) and case != "guard":
                 continue
+            mode = "shelter" if shelter else "mine"
             yield {
                 "paired_mining": paired_mining,
-                "id": f"sc2-def-mine-{race[0].lower()}-{case}",
+                "id": f"sc2-def-{mode}-{race[0].lower()}-{case}",
                 "our_race": race,
                 "enemy_race": "Terran",
-                "description": "Workers defending a single mining base against a mine with or without support.",
+                "description": "Guarded mine raid with an unopposed natural."
+                if shelter
+                else "Workers defending a single mining base against a mine with or without support.",
+                **({"p1_natural_units": [[worker, 8, -4, 0]]} if shelter else {}),
                 "tier": "econ-harass",
                 "category": "runby-defense",
                 "fast_core": False,
@@ -71,7 +78,8 @@ def stage(folder, rows):
         data = replay.read_bytes()
         (dest / f"{mid}.SC2Replay").write_bytes(data)
         stop = spec["max_loops"]
-        if spec.get("paired_mining"):
+        shelter = spec["id"].startswith("sc2-def-shelter-")
+        if spec.get("paired_mining") or shelter:
             stop = parse(replay)["end"] - 1
         games.append(
             {
@@ -80,6 +88,7 @@ def stage(folder, rows):
                 "side": 1,
                 "capture_forces": True,
                 "capture_pairs": True,
+                **({"capture_cargo": True} if shelter else {}),
                 "sample_ticks": list(range(0, stop + 1, 4)),
             }
         )
@@ -187,6 +196,7 @@ def contacts(events, frames, start, end):
 
 
 def trial(folder, spec):
+    shelter = bool(spec.get("p1_natural_units"))
     path = folder / spec["id"]
     (record,) = (path / "stream.jsonl").read_text().splitlines()
     row = json.loads(record)
@@ -211,7 +221,9 @@ def trial(folder, spec):
     )
     expected = Counter()
     for side in (1, 2):
-        for name, count, *_ in spec[f"p{side}_units"]:
+        for name, count, *_ in spec[f"p{side}_units"] + spec.get(
+            f"p{side}_natural_units", []
+        ):
             expected[side, name.replace("-", "")] += count
     if Counter((p, n.lower()) for t, p, n, *_ in spawns) != expected:
         raise ValueError(f"unexpected spawn at {path}")
@@ -234,15 +246,33 @@ def trial(folder, spec):
     setup = row.get("mining_setup")
     if bool(spec.get("paired_mining")) != bool(setup):
         raise ValueError(f"wrong mining setup mode at {path}")
-    cutoff = game["end"] - 1 if spec.get("paired_mining") else spec["max_loops"]
+    full = spec.get("paired_mining") or shelter
+    cutoff = game["end"] - 1 if full else spec["max_loops"]
     frames = player_frames(folder, replay, game["build"], cutoff)
+    extra = {}
+    if shelter:
+        tick = row["start_loop"]
+        if not frames or tick not in frames or not start <= tick <= start + STEP:
+            raise ValueError("need a complete shelter replay at the observed start")
+        sites = row["two_base_setup"]
+        extra = {
+            # Compare the observed forces and orders independently of the
+            # game-specific high word of each unit's own tag.
+            "shelter_setup": [
+                tick,
+                sites,
+                sorted(u[1:] for u in frames[tick] if not u[1] or visible(u)),
+            ],
+            "lines": row["two_base"],
+            "recovery": recovery(frames, tick, cutoff, sites, row["two_base"]),
+        }
     index = extract(tracker, [])
     events = [
         e
         for e in windows(index, 11)
         if e["kind"] == "kill" and start <= e["loop"] <= end
     ]
-    pairs = contacts(events, frames if spec.get("paired_mining") else None, start, end)
+    pairs = contacts(events, frames if full else None, start, end)
     early_losses = sum(
         d[0] <= start + LOOKBACK and d[1] == 1 and d[2] in WORKERS for d in deaths
     )
@@ -251,7 +281,15 @@ def trial(folder, spec):
     hall_lost = any(
         p == 1 and n in ("Nexus", "Hatchery", "CommandCenter") for p, n in deaths
     )
+    if shelter:
+        # A missing kill credit can hide a destroyed hall in the tracker.
+        hall_lost = any(
+            v["hall"][-1]["state"] == "destroyed" for v in extra["lines"].values()
+        )
+        if workers != row["workers_lost"]:
+            raise ValueError(f"worker death credits disagree with arena at {path}")
     return {
+        **extra,
         "revision": row["rev_id"],
         "map": game["map"],
         "build": game["build"],
@@ -260,7 +298,7 @@ def trial(folder, spec):
         "lost": workers,
         "lost_224": early_losses,
         "marines": expected[2, "marine"],
-        "orders": mining_at(frames, spec["max_loops"]),
+        "orders": mining_at(frames, max(frames) if shelter else spec["max_loops"]),
         "mining_setup": setup,
         "early_wipe": early,
         "causes": causes,
@@ -273,7 +311,7 @@ def trial(folder, spec):
                 STEP,
             )
         )
-        if frames and spec.get("paired_mining")
+        if frames and full
         else None,
         "impacts": list(mine_impacts(events)),
         "guard_losses": list(guard_losses(index, tracker, start, end)),
@@ -320,6 +358,8 @@ def compare(a, b):
 
     if a.get("early_wipe") or b.get("early_wipe"):
         diff["early_wipe"] = [a["early_wipe"], b["early_wipe"]]
+    if a.get("shelter_setup") != b.get("shelter_setup"):
+        diff["shelter_setup"] = True
     x, y = a.get("mining_setup"), b.get("mining_setup")
     if x is not None or y is not None:
         if not all(valid_dispatch(r) for r in (a, b)):
@@ -356,6 +396,11 @@ def main():
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--paired-mining", action="store_true")
     parser.add_argument(
+        "--shelter",
+        action="store_true",
+        help="guarded raid at the main with a second mining base",
+    )
+    parser.add_argument(
         "--marines", type=int, default=3, help="Marine count for the guarded variant"
     )
     parser.add_argument(
@@ -390,7 +435,11 @@ def main():
         return
     if args.marines < 1:
         parser.error("--marines must be positive")
-    rows = list(scenarios(args.long, args.paired_mining, args.guards, args.marines))
+    rows = list(
+        scenarios(
+            args.long, args.paired_mining, args.guards, args.marines, args.shelter
+        )
+    )
     if args.stage:
         stage(args.stage, rows)
         return

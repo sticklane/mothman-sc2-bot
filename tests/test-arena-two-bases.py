@@ -50,6 +50,32 @@ class TwoBaseTest(unittest.TestCase):
         self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
         self.drill.orders.update(["main", "natural"])
 
+    def test_only_shelter_can_leave_the_natural_unopposed(self):
+        empty = replace(self.spec, p2_natural_units=[])
+        self.assertTrue(arena.validate_scenarios([empty]))
+        spec = replace(empty, id="sc2-def-shelter-p-guard")
+        self.assertEqual(arena.validate_scenarios([spec]), [])
+        for change in ({"p1_natural_units": []}, {"p2_units": []},
+                       {"p2_natural_units": self.spec.p2_natural_units},
+                       {"p2_natural_withdraw": [40, 80]}):
+            self.assertTrue(arena.validate_scenarios([replace(spec, **change)]))
+        for hall in self.halls:
+            hall.is_flying, hall.health = False, 1000
+        self.drill.start(spec, self.ours, self.theirs[:1], self.halls, True)
+        self.drill.observe(self.workers, 4, self.ours)
+        self.assertFalse(self.drill.report(set(range(32)))["two_base_valid"])
+        self.drill.orders["main"] = 1
+        result = self.drill.report(set(range(32)))
+        self.assertTrue(result["two_base_valid"], result["two_base_errors"])
+        self.assertTrue(result["two_base_setup"]["natural"]["shelter"])
+        stream = arena.format_stream_jsonl_record(dict(result, id=spec.id, start_loop=36,
+                                                      workers_lost=0, minerals_gathered=50))
+        self.assertEqual(stream["start_loop"], 36)
+        self.assertEqual(stream["workers_lost"], 0)
+        self.assertEqual(stream["minerals_gathered"], 50)
+        self.drill.orders["natural"] = 1
+        self.assertFalse(self.drill.report(set(range(32)))["two_base_valid"])
+
     def test_scout_requires_a_terran_macro_defense(self):
         spec, anti_air = arena.load_scenarios(str(TOOLS / "parallel-relocation.json"))
         self.assertEqual(arena.validate_scenarios([spec, anti_air]), [])

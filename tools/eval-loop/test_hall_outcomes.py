@@ -42,6 +42,27 @@ class HallOutcomes(unittest.TestCase):
     def score(self):
         return _verdict({"opponent_mode": "dummy"}, self.row)
 
+    def test_shelter_requires_verified_empty_raid_and_hall_history(self):
+        for start in self.row["two_base_setup"].values():
+            del start["scout_depot"]
+        del self.row["other_worker_losses"]
+        self.row["workers_lost"] = 2
+        natural = self.row["two_base_setup"]["natural"]
+        natural.update(attackers=0, shelter=True)
+        self.row["two_base"]["natural"]["attack_orders"] = 0
+        self.assertEqual(self.score()[0], "excluded")
+        self.row["id"] = "sc2-def-shelter-t-guard"
+        self.assertEqual(self.score()[0], "loss")
+        for key, value in (("attackers", 1), ("shelter", False)):
+            old, natural[key] = natural[key], value
+            self.assertEqual(self.score()[0], "excluded")
+            natural[key] = old
+        self.row["two_base"]["natural"]["attack_orders"] = 1
+        self.assertEqual(self.score()[0], "excluded")
+        self.row["two_base"]["natural"]["attack_orders"] = 0
+        del self.row["two_base"]["main"]["hall"]
+        self.assertEqual(self.score()[0], "excluded")
+
     def test_landing_preserves_economic_loss(self):
         self.row["two_base"]["natural"]["hall"].extend(
             [{"state": "flying", "loop": 40}, {"state": "grounded", "loop": 240}]

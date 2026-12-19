@@ -143,7 +143,7 @@ def frame(obs, side, *, exact=False):
     return data
 
 
-def force_frame(obs, side, types, *, pairs=False):
+def force_frame(obs, side, types, *, pairs=False, cargo=False):
     """Keep the visible army, structures and workers in world coordinates."""
     if obs.player_common.player_id != side:
         raise ValueError("unexpected observer")
@@ -176,6 +176,8 @@ def force_frame(obs, side, types, *, pairs=False):
                     [[o.ability_id, o.target_unit_tag] for o in u.orders],
                 ]
             )
+        if cargo:
+            units[-1].append(any(buff in (271, 272) for buff in u.buff_ids))
     return {"tick": obs.game_loop, "units": units}
 
 
@@ -231,7 +233,11 @@ def observe(
             (wire / f"{tick}.pb").write_bytes(response.SerializeToString())
         if types is not None:
             yield force_frame(
-                data.observation, side, types, pairs=game.get("capture_pairs", False)
+                data.observation,
+                side,
+                types,
+                pairs=game.get("capture_pairs", False),
+                cargo=game.get("capture_cargo", False),
             )
         else:
             yield frame(data.observation, side, exact=exact)

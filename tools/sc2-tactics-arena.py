@@ -2571,8 +2571,11 @@ class TwoBaseDefense:
                          and math.dist(center, (u.pos.x, u.pos.y)) < 1), None)
             if hall is None:
                 self.errors.append(f"{key} town hall missing")
-            elif scen.scout_depot:
-                self.setup[key]["scout_depot"] = self.scout_xy
+            elif scen.scout_depot or scen.id.startswith("sc2-def-shelter-"):
+                if scen.scout_depot:
+                    self.setup[key]["scout_depot"] = self.scout_xy
+                elif key == "natural":
+                    self.setup[key]["shelter"] = True
                 self.hall_tags[hall.tag] = key
                 self.hall_history[key] = []
             for label, units, entries in (("allies", defenders, own), ("attackers", attackers, enemy)):
@@ -2752,7 +2755,12 @@ class TwoBaseDefense:
         errors = list(self.errors)
         if not self.samples:
             errors.append("missing mining observations")
-        errors.extend(f"{key} no accepted attacks" for key in self.centers if not self.orders[key])
+        for key in self.centers:
+            if self.setup.get(key, {}).get("shelter"):
+                if self.orders[key]:
+                    errors.append("unexpected attack orders at shelter")
+            elif not self.orders[key]:
+                errors.append(f"{key} no accepted attacks")
         if self.withdraw:
             for phase in ("attack", "withdraw", "return"):
                 if phase == "return" and self.withdraw[1] == self.limit:
@@ -3367,17 +3375,21 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                 s.our_race != "Terran" or not s.allow_macro or not s.p1_natural_units
                 or s.p2_natural_withdraw is not None)):
             errs.append(f"{s.id}: scout_depot requires a Terran two-base macro defense")
-        if s.p1_natural_units or s.p2_natural_units or s.id.startswith("sc2-def-dual-"):
+        shelter = s.id.startswith("sc2-def-shelter-")
+        if shelter and (s.p2_natural_units or s.p2_natural_withdraw is not None or s.scout_depot):
+            errs.append(f"{s.id}: shelter requires an unopposed natural without a scout depot")
+        if s.p1_natural_units or s.p2_natural_units or s.id.startswith("sc2-def-dual-") or shelter:
             if (not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
                     or (s.allow_macro and not s.scout_depot) or s.p2_feint_loops is not None or s.focus_check
                     or s.p1_loaded_transports or s.p2_loaded_transports or s.p1_starter_buildings):
                 errs.append(f"{s.id}: two-base drills require isolated mineral defense")
-            for defenders, attackers in ((s.p1_units, s.p2_units), (s.p1_natural_units, s.p2_natural_units)):
-                if (not attackers or not any(UNIT_IDS[u] in WORKER_IDS for u, *_ in defenders)
+            for defenders, attackers, required in ((s.p1_units, s.p2_units, True),
+                                                    (s.p1_natural_units, s.p2_natural_units, not shelter)):
+                if ((required and not attackers) or not any(UNIT_IDS[u] in WORKER_IDS for u, *_ in defenders)
                         or any(UNIT_IDS[u] in TOWNHALL_IDS for u, *_ in defenders)
                         or any(UNIT_IDS[u] in WORKER_IDS | STRUCTURE_IDS | PURE_UNARMED_IDS for u, *_ in attackers)
                         or any(n < 1 or not math.hypot(x, y) <= 12 for _, n, x, y in defenders + attackers)):
-                    errs.append(f"{s.id}: both bases require workers and mobile attackers within 12 tiles")
+                    errs.append(f"{s.id}: both bases require workers and each raid needs mobile attackers within 12 tiles")
         retreat = s.p2_natural_withdraw
         if retreat is not None and not (
             s.p1_natural_units and isinstance(retreat, list) and len(retreat) == 2
@@ -3810,7 +3822,8 @@ def format_stream_jsonl_record(
         for key in ("mining_setup", "workers_lost", "minerals_gathered", "mining_uptime_pct"):
             payload[key] = rec.get(key)
     if "two_base_valid" in rec:
-        for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors"):
+        for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors",
+                    "start_loop", "workers_lost", "minerals_gathered"):
             payload[key] = rec.get(key)
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
