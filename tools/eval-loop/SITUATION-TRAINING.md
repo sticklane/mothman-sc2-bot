@@ -529,6 +529,39 @@ Across the six eligible pairs, cooldown resets rose from 382 to 490. Drone losse
 
 See `checks/queens-1156/results.json` and the matching `run<seed>` folders. The `verify` and `end` folders contain four replay checks from 5207733 at the natural and 5207735 at the main. Include the terminal observation at loop 484 to count the last volleys. The release trial and the competition bots use separate builds.
 
+### Did the bot move the workers before they took damage?
+
+A Drone can have a Move order when it dies even if the bot issued no command as it started moving. Check the preceding pause. In the earlier seed 5207735 trial, all five casualties at the natural lost health as they resumed moving. Four had no player command in that interval. The fifth had no confirmed Move selecting that worker. These observations cannot identify the cause of the movement.
+
+Use the instrumented runner for both arms. This command checks the experiment plan on the arena host. Add `--run` to play. The candidate tests a camera change that we rejected.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+  --baseline candidate-a6315644d178c0aca329 --candidate candidate-324fd5485e6968326533 \
+  --harness candidate-f16a4c5658d9a0450afa --seed 5207737 --start 33.5 138.5 \
+  --guard sc2-def-dual-zvp-natural
+```
+
+Set `pair` to the printed directory after playing. Inspect `comparison.json` for unequal starts before comparing outcomes.
+
+```bash
+python3 -B tools/eval-loop/guard_orders.py "$pair/baseline" "$pair/candidate" > "$pair/orders.jsonl"
+```
+
+* In `outcomes`, read `pauses_after_move` by starting mineral line. Each pause begins at the first sample with no active order following Move. `hp_drops` sums observed health and shield decreases between idle samples. `exit_hp_drop` covers only the interval ending at the next order. Open pauses and missing workers have no exit measurement. Sampling can miss short orders or damage between observations.
+* `worker_resumes` covers the entire drill. Older reports without pause data return null. For each return to Move, inspect commands after the last idle sample through the next sample. `selected_move` requires a decoded Move selecting that worker. `other_or_unknown` includes unrelated commands and uncertain selections. `no_command` means the replay recorded no command or target update by this player during the interval. An earlier order may still take effect.
+* In `damaged_workers`, each worker appears once at its first return to Move with a health or shield drop. The tag is the replay's low 32 bits. Times are relative to setup. A kill requires a later tracker death credited to the opponent by the end of the drill. Missing kill evidence cannot establish survival.
+
+**Dec 18 camera trial**
+
+We tested keeping nearby workers in view on a defense camera jump. Of ten pairs on one map, seven started with matching workers. The original won four and lost 42 Drones. The camera change won three and lost 43. Both had 134 recorded camera displacements of at least 12 tiles between successive player camera updates during the fights. Neither restored mining in the second ten seconds. We kept the original scheduler.
+
+For diagnosis we replayed all 20 games under player vision, including unmatched starts, every four loops through loop 480. Both complete mining windows matched the live counts at each base. We counted 1,082 returns to Move after a pause. A matching Move was recorded for 925 of 968 returns without a health drop and 8 of 114 with a drop. Of the latter 114, 70 had no command and 36 had other or uncertain commands. Counting each worker once per game, 110 took damage as they resumed and 53 later died to the opponent. Test whether workers can leave before contact. Check when a safe route existed, which workers the camera could select and when a matching command was sent. Keep the other base's losses and mining in the comparison.
+
+Evidence is in `checks/escape-2044` under the evaluator runtime. See `comparison`, `resumes-escape-2044.json` and `resumes-verify.json`. Two fresh control drills at seed 5207741 verified live reporting in both attack orientations. They are outside the 20-game analysis.
+
 ## Check a defense order against its cost
 
 On Dec 18 the ten batches in `checks/situation-study-q_v3pmuo` covered 39 games. Of 1,673 local visits, 1,248 introduced a new detail or type. Those games added detailed coverage for 97 of 15,414 ladder visits. Only five additions were among 2,101 defenses with other activity. In the entire history, 46 of those defenses had a detailed local match and just nine had one in multiple batches. For Z2 against Terran the counts were one detailed match and zero repeats in 118 such defenses. This is a better reason to schedule targeted practice than the overall novelty rate.

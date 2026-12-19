@@ -88,6 +88,72 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(lines["main"]["guard_cooldown_resets"], 0)
         self.assertIsNone(lines["main"]["first_guard_reset_loop"])
 
+    def test_pause_after_move_follows_workers_across_sites_and_windows(self):
+        self.start()
+        w = self.workers[0]
+        w.orders = [NS(ability_id=16)]
+        self.drill.observe(self.workers, 216)
+        w.pos.x = 25
+        w.orders = []
+        w.health, w.shield = 20, 12
+        self.drill.observe(self.workers, 220)
+        w.shield = 5
+        self.drill.observe(self.workers, 224)
+        w.shield = 6
+        self.drill.observe(self.workers, 228)
+        earlier = self.drill.report(set(range(32)))["two_base"]
+        self.assertEqual(earlier["natural"]["pauses_after_move"], [])
+        w.health, w.shield = 16, 0
+        self.drill.observe(self.workers, 232)
+        w.health = 9
+        w.orders = [NS(ability_id=3666)]
+        self.drill.observe(self.workers, 236)
+        self.assertEqual(earlier["main"]["pauses_after_move"][0]["outcome"], "open")
+        events = self.drill.report(set(range(32)))["two_base"]["main"][
+            "pauses_after_move"
+        ]
+        self.assertEqual(
+            events,
+            [
+                {
+                    "tag": 0,
+                    "from_loop": 220,
+                    "last_idle_loop": 232,
+                    "hp_drops": 17,
+                    "first_drop_loop": 224,
+                    "next_loop": 236,
+                    "next_ability": 3666,
+                    "outcome": "ordered",
+                    "exit_hp_drop": 7,
+                }
+            ],
+        )
+
+    def test_absence_breaks_pause_and_never_implies_damage(self):
+        self.start()
+        w = self.workers[0]
+        w.health, w.shield = 20, 20
+        for tick, order in enumerate((None, 16, 16, None, "missing", None, 16, None)):
+            w.orders = [NS(ability_id=order)] if order else []
+            self.drill.observe(
+                self.workers[1:] if order == "missing" else self.workers, tick * 4
+            )
+        events = self.drill.report(set(range(32)))["two_base"]["main"][
+            "pauses_after_move"
+        ]
+        self.assertEqual(
+            [(p["from_loop"], p["outcome"]) for p in events],
+            [(12, "absent"), (28, "open")],
+        )
+        self.assertTrue(
+            all(
+                p["exit_hp_drop"] is None
+                and p["first_drop_loop"] is None
+                and not p["hp_drops"]
+                for p in events
+            )
+        )
+
     def test_zvp_swaps_only_the_two_attack_waves(self):
         cases = {
             s.id: s for s in arena.load_scenarios(str(TOOLS / "parallel-guards.json"))

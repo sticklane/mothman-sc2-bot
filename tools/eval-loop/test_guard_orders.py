@@ -1,6 +1,7 @@
 import unittest
 
-from guard_orders import trace
+from guard_orders import resume_evidence, trace
+from replay_commands import COMMAND
 
 
 def click(t, tags, target):
@@ -63,3 +64,65 @@ class GuardOrders(unittest.TestCase):
         del self.births[3]
         with self.assertRaisesRegex(ValueError, "spawns"):
             trace(self.row, self.births, {}, [])
+
+    def test_pair_live_worker_with_replay_selection_only_during_resume(self):
+        def pause(t, drop):
+            return {
+                "tag": 2**32 + 7,
+                "next_ability": 16,
+                "last_idle_loop": t,
+                "next_loop": t + 4,
+                "exit_hp_drop": drop,
+            }
+
+        pauses = [pause(0, 2), pause(4, 3), pause(8, 4), pause(12, 0)]
+        pauses.append({"tag": 8, "next_ability": None})
+        self.row["two_base"] = {
+            "main": {"pauses_after_move": pauses},
+            "natural": {"pauses_after_move": []},
+        }
+        events = [
+            {"_event": COMMAND, "_gameloop": tick, "_userid": {"m_userId": user}}
+            for tick, user in [(76, 0), (77, 1), (81, 0), (86, 0)]
+        ]
+        move = {"m_abil": {"m_abilLink": 42, "m_abilCmdIndex": 0}, "m_data": self.point}
+        orders = [(76, {7}, move), (81, {8}, move), (86, {7}, move)]
+        report = resume_evidence(self.row, events, 0, orders, {7: 100})
+        self.assertEqual(
+            report["main"]["with_hp_drop"],
+            {"selected_move": 1, "other_or_unknown": 1, "no_command": 1},
+        )
+        self.assertEqual(report["main"]["without_hp_drop"], {"selected_move": 1})
+        self.assertFalse(report["natural"]["with_hp_drop"])
+        self.assertEqual(
+            report["main"]["damaged_workers"],
+            [
+                {
+                    "tag": 7,
+                    "resume_loop": 4,
+                    "evidence": "selected_move",
+                    "killed_loop": 28,
+                }
+            ],
+        )
+        for death in (76, 101, None):
+            report = resume_evidence(self.row, events, 0, orders, {7: death})
+            self.assertIsNone(report["main"]["damaged_workers"][0]["killed_loop"])
+        pauses.append({"tag": 7, "next_ability": None})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            resume_evidence(self.row, events, 0, orders, {7: 100})
+
+    def test_missing_pause_data_and_invalid_times(self):
+        self.row["two_base"] = {"main": {}}
+        self.assertIsNone(resume_evidence(self.row, [], 0, [], {}))
+        self.row["two_base"]["main"]["pauses_after_move"] = [
+            {
+                "tag": 4,
+                "next_ability": 16,
+                "last_idle_loop": 27,
+                "next_loop": 31,
+                "exit_hp_drop": 0,
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "interval"):
+            resume_evidence(self.row, [], 0, [], {})

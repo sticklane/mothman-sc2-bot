@@ -1981,6 +1981,9 @@ class TwoBaseDefense:
         self.errors = []
         self.setup = {}
         self.cohorts = {}
+        self.moving_workers = set()
+        self.open_pauses = {}
+        self.worker_pauses = {key: [] for key in self.centers}
         self.guard_lines = {}
         self.cooldowns = {}
         self.resets = Counter()
@@ -2130,6 +2133,46 @@ class TwoBaseDefense:
             ), default=None)
             yield key, [u.tag for u in group], target.tag if target else None, self.patches[key][0]
 
+    def observe_worker_pause(self, key, tag, worker, elapsed):
+        """Track consecutive no-order samples immediately following Move."""
+        if worker is None or worker.orders:
+            previous = self.open_pauses.pop(tag, None)
+            if previous is not None:
+                event, previous_hp = previous
+                if worker is not None:
+                    # A hit and a new order can first appear together.
+                    # Keep this interval separate from fully idle samples.
+                    event["exit_hp_drop"] = max(0.0, previous_hp - (worker.health + worker.shield))
+                event["next_loop"] = elapsed
+                event["next_ability"] = worker.orders[0].ability_id if worker is not None else None
+                event["outcome"] = "ordered" if worker is not None else "absent"
+            if worker is not None and worker.orders[0].ability_id == 16:
+                self.moving_workers.add(tag)
+            else:
+                self.moving_workers.discard(tag)
+            return
+
+        if tag not in self.moving_workers and tag not in self.open_pauses:
+            return
+        hp = worker.health + worker.shield
+        if tag in self.moving_workers:
+            self.moving_workers.remove(tag)
+            event = {
+                "tag": tag, "from_loop": elapsed, "last_idle_loop": elapsed,
+                "first_drop_loop": None, "hp_drops": 0.0, "outcome": "open",
+                "next_loop": None, "next_ability": None, "exit_hp_drop": None,
+            }
+            self.worker_pauses[key].append(event)
+        else:
+            event, previous_hp = self.open_pauses[tag]
+            event["last_idle_loop"] = elapsed
+            # Both samples must be idle. Never infer damage from disappearance.
+            if hp < previous_hp:
+                event["hp_drops"] += previous_hp - hp
+                if event["first_drop_loop"] is None:
+                    event["first_drop_loop"] = elapsed
+        self.open_pauses[tag] = event, hp
+
     def observe(self, workers, elapsed, allies=()):
         # Count observed cooldown rises by starting line. Attack commands
         # can be cancelled, and a cooldown rise does not prove a hit.
@@ -2151,6 +2194,7 @@ class TwoBaseDefense:
             counts = windows.setdefault(start, Counter())
             for tag in cohort:
                 worker = by_tag.get(tag)
+                self.observe_worker_pause(key, tag, worker, elapsed)
                 if worker is None:
                     counts["absent"] += 1
                 elif not worker.orders:
@@ -2169,6 +2213,7 @@ class TwoBaseDefense:
                 "mining_uptime_pct": round(100 * self.active[key] / max(1, len(cohort) * self.samples), 1),
                 "attack_orders": self.orders[key],
                 "guard_cooldown_resets": self.resets[key],
+                "pauses_after_move": [p.copy() for p in self.worker_pauses[key]],
                 "first_guard_reset_loop": self.first_reset.get(key),
                 "worker_samples": [
                     {"from_loop": start, **{k: counts[k] for k in ("mining", "idle", "other_order", "absent")}}

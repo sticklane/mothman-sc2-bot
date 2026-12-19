@@ -14,6 +14,7 @@ from pathlib import Path
 
 from clips import RENDERER_BUILD, _streams
 from production_commands import describe, read_tracker, selected_orders
+from replay_commands import COMMAND, TARGETS
 
 GUARDS = {"Marine", "Stalker", "Queen"}
 ATTACKERS = {"Zergling", "Stalker", "Adept", "Zealot"}
@@ -79,6 +80,67 @@ def trace(row, births, deaths, orders):
     }
 
 
+def resume_evidence(row, events, user, orders, kills):
+    """Compare observed idle-to-Move intervals with replay commands.
+
+    A matching selection is evidence of an order, not its execution.
+    Other commands can have ambiguous selections or be unrelated.
+    """
+    lines = row["two_base"]
+    if not all("pauses_after_move" in data for data in lines.values()):
+        return None
+    start = row["start_loop"]
+    clicks = {
+        e["_gameloop"] - start
+        for e in events
+        if (e.get("_userid") or {}).get("m_userId") == user
+        and (e["_event"] == COMMAND or e["_event"] in TARGETS)
+    }
+    moves = [
+        (t - start, tags) for t, tags, event in orders if describe(event)[0] == "Move"
+    ]
+    # Live tags include a high word that is absent from replay selections.
+    tags = {p["tag"] for data in lines.values() for p in data["pauses_after_move"]}
+    if len({tag & 0xFFFFFFFF for tag in tags}) != len(tags):
+        raise ValueError("ambiguous worker tags")
+    result = {}
+    for site, data in lines.items():
+        counts = {"with_hp_drop": Counter(), "without_hp_drop": Counter()}
+        # Keep the first damaging transition per worker so repeated
+        # escapes cannot multiply the same casualty.
+        affected = {}
+        for pause in data["pauses_after_move"]:
+            if pause["next_ability"] != 16:
+                continue
+            a, b = pause["last_idle_loop"], pause["next_loop"]
+            if not 0 <= a < b <= row["end_loop"] - start:
+                raise ValueError("invalid pause interval")
+            if any(
+                a < t <= b and (pause["tag"] & 0xFFFFFFFF) in selection
+                for t, selection in moves
+            ):
+                evidence = "selected_move"
+            elif any(a < t <= b for t in clicks):
+                evidence = "other_or_unknown"
+            else:
+                evidence = "no_command"
+            group = "with_hp_drop" if pause["exit_hp_drop"] > 0 else "without_hp_drop"
+            counts[group][evidence] += 1
+            tag = pause["tag"] & 0xFFFFFFFF
+            if group == "with_hp_drop" and tag not in affected:
+                death = kills.get(tag)
+                affected[tag] = {
+                    "tag": tag,
+                    "resume_loop": b,
+                    "evidence": evidence,
+                    "killed_loop": death - start
+                    if death is not None and start + b < death <= row["end_loop"]
+                    else None,
+                }
+        result[site] = {**counts, "damaged_workers": list(affected.values())}
+    return result
+
+
 def review(arm):
     report = arm / "arena.json"
     if not report.exists():
@@ -111,10 +173,14 @@ def review(arm):
             owner, kind = facts.unit_at(tag, row["start_loop"])
             if (owner == 1 and kind in GUARDS) or (owner == 2 and kind in ATTACKERS):
                 births[tag] = (owner, (e["m_x"], e["m_y"]))
-        events = protocol.decode_replay_game_events(
-            archive.read_file("replay.game.events")
+        events = list(
+            protocol.decode_replay_game_events(archive.read_file("replay.game.events"))
         )
-        result = trace(row, births, deaths, selected_orders(events, user, []))
+        orders = list(selected_orders(events, user, []))
+        result = trace(row, births, deaths, orders)
+        result["worker_resumes"] = resume_evidence(
+            row, events, user, orders, facts.enemy_kills
+        )
     return dict(
         replay=str(path),
         sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
