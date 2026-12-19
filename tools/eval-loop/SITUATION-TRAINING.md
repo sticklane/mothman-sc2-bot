@@ -1497,7 +1497,7 @@ python3 -B tools/eval-loop/spell_drills.py "$out" --results "$out/spell-drills"
 python3 -B tools/eval-loop/drill_report.py "$out"
 ```
 
-The results check both armies at spawn and look for the bot's named tracker product. An effect alone cannot establish targeting or damage. Neutral Force Fields lack an owner. Blink, Corrosive Bile and Psi Storm remain unverified by this method. The archived ability check in the catalog uses the latest scored run per unchanged drill across builds and may accept several alternative commands.
+The results check both armies at spawn and look for the bot's named tracker product. An effect alone cannot establish targeting or damage. For neutral Force Fields use the Sentry creator tag to identify the player. Blink, Corrosive Bile and Psi Storm remain unverified by this method. The archived ability check in the catalog uses the latest scored run per unchanged drill across builds and may accept several alternative commands.
 
 In the Dec 19 audit in `return-1521`, 36 of 303 combat drills matched a 2025 or 2026 site. Six had missing unit types in follow-up kills at every matching site. All seven optional trials on local build 75689 had the requested starting armies. The two Raven trials illustrate why a missing effect needs review. One drill ended in 40 loops before the pro Auto-Turret appeared at offset 110. In the other, a Siege Tank killed a Stalker 36 loops after the sample, but the sample contained no tank. Treat these as diagnostic cases and keep them out of release scoring.
 
@@ -1528,3 +1528,26 @@ python3 -B tools/eval-loop/drill_report.py "$out"
 The arena records the enemy types visible in the first playable observation delivered to the bot, the first contact loop and the largest simultaneous count of visible enemies of those types. These counts come from player vision. The replay check separately confirms the spawn and follows type changes for the original group through the shorter of 120 loops and the local drill. Mobilizing describes a change to mobile form. It does not prove displacement. Compare the first change only when the full opponent composition was visible at the start. Pro vision, health, terrain, reinforcements and objectives may differ.
 
 In the Dec 19 check under `line-1545`, both builds matched the first change in two of the three full-contact starts on seed 3357. Both deployed against six Zealots where Serral first unburrowed and both won. Against seven Zealots at loop 28560 of the same game, one build saw the opponent late and the other never saw one. Keep both outcomes in the record. That pair cannot measure the effect of the planner change. Check the regression in `tests/siege-leapfrog-test.rkt` for a controlled example where a mobile front unit must deploy before the last covering Lurker can leave.
+
+### Work backwards from a pair of units
+
+The drill comparison above builds a replay hash index in `pairs/`. Reuse it when adding games. Each event links the full index and recycle bits of two units. A credited kill gives the victim and killer, even for a projectile that outlives its source. A targeted order requires one unambiguous selected unit and an enemy tag. Unknown selections and builds without a command decoder stay unclassified. Repeated targets can produce many orders. A named spell product links the creator to the spawned object. It does not identify who took damage.
+
+Look at the preceding two position reports within 480 loops and earlier events for that pair. A change in separation needs the same tags at both times. Check each unit's path before inferring pursuit or retreat. The nearest opposing neighbor within 11 tiles can suggest a place to look even when nobody dies. Proximity alone establishes neither vision nor combat.
+
+The report keeps the old casualty samples, adds disjoint local samples around interactions and checks the same roster criteria. The interaction filter can also find relevant pairs in very different armies. For example, review a Reaper attacking a worker even when an unrelated army is fighting elsewhere. Check role, other threats, reinforcements, terrain and upgrades before using an example as a drill. Spell generation now requires the actual creator to be in the starting sample. Keep trials with inconsistent spawn loops in `spell-exclusions.json` and out of the denominator.
+
+For actual player vision, start with the comparison directory above before staging any previous captures. These examples use AI Arena build 75689 and the matching local map files. The ladder index accepts a folder of numbered replays. Use a fresh output directory for a different capture set. Pass the same `--source` and `--targets` to both vision commands to examine other unit types. Choose games with one victim side for that interaction.
+
+```bash
+python3 -B tools/eval-loop/pair_events.py "$out" --ladder "$arena/replay-review-867078a6"
+python3 -B tools/eval-loop/pair_vision.py "$out" --stage 5213174 5212978 5212975
+podman run --rm --network none -v "$out/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$out/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 -B /input/observe_workers.py /input /maps /out
+python3 -B tools/eval-loop/pair_vision.py "$out"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+Match the two exact tags under the victim player's fog of war at four-loop intervals for the preceding 224 loops. Preserve frames where the victim's order is visible and the attacker disappears. Hidden attackers and radar blips get no position. The player may see a threat through another unit. A sampled order can have been issued earlier. Group victims by game, killer and death loop to spot clustered losses.
+
+In `detector-1556` the 66 recent pro games gave 231 of 303 combat drills a related action and 38 a comparable roster, up from 36 on casualty samples alone. The 603 games from 2024 stayed separate. In three selected ladder losses, 61 worker deaths shared 29 game, killer and loop combinations. In game 5212975 at loop 19219, ten Probes died to a different mine from their attack target. Test the worker response with two mines, a gap in detection and a control with one mine. Compare worker losses, time away from mining and cleanup of the threat across identical starts. Use the future killer only for review. The playing bot gets the information available at each decision.

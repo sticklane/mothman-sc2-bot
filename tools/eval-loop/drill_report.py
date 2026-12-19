@@ -19,9 +19,15 @@ def render(folder):
 
     probes = trials("spell-drills.json", "spell-results.json")
     lines = trials("lines.json", "line-results.json")
-    payload = json.dumps([data, probes, lines], separators=(",", ":")).replace(
-        "<", r"\u003c"
+    sight = read("sight.json") if (folder / "sight.json").is_file() else []
+    excluded = (
+        read("spell-exclusions.json")
+        if (folder / "spell-exclusions.json").is_file()
+        else []
     )
+    payload = json.dumps(
+        [data, probes, lines, sight, excluded], separators=(",", ":")
+    ).replace("<", r"\u003c")
     html = Path(__file__).with_name("drill_report.html").read_text()
     (folder / "drills.html").write_text(html.replace("/*data*/", payload))
 

@@ -22,12 +22,15 @@ from drill_comparison import (
     trades,
     unit,
 )
+from interactions import indexed_windows
 from mine_fights import RACES
 from mix_drills import arena_module
+from pair_events import tag
 from play_review import clean, parse
 from tactics import _verdict
 
 CASTERS = {
+    "ForceField": "sentry",
     "AdeptPhaseShift": "adept",
     "KD8Charge": "reaper",
     "PurificationNovaTargeted": "disruptor",
@@ -75,9 +78,9 @@ def field_units(game, scene, positions, names, upgrades):
     return result
 
 
-def probes(game, key, index, names, upgrades):
+def probes(game, key, index, names, upgrades, pairs=None):
     by_tick = position_samples(game)
-    for site in contacts(key, game, index):
+    for site in contacts(key, game, index, pairs or ()):
         tick = site["loop"]
         x, y = site["xy"]
         for side, ability in sorted(set(site["effects"])):
@@ -99,6 +102,35 @@ def probes(game, key, index, names, upgrades):
                 and 0 < e[0] - tick < 120
                 and math.dist(e[4:], (x, y)) <= RADIUS
             ]
+            caster = None
+            if pairs is not None:
+                # The same spell can be cast simultaneously by several units.
+                # Only use one whose exact creator was present at the start.
+                caster = next(
+                    (
+                        e
+                        for e in pairs
+                        if e["kind"] == "product"
+                        and e["target"] == ability
+                        and e["side"] == side
+                        and 0 < e["loop"] - tick < HALF
+                        and e["caster_xy"]
+                        and math.dist(e["caster_xy"], (x, y)) <= RADIUS
+                        and math.dist(e["xy"], (x, y)) <= RADIUS
+                        and unit(e["source"]) == CASTERS[ability]
+                    ),
+                    None,
+                )
+                if not caster:
+                    continue
+                events = [
+                    [t, side, name, product, px, py]
+                    for t, owner, name, product, px, py in index["events"]
+                    if t == caster["loop"]
+                    and owner in (0, side)
+                    and name == ability
+                    and [px, py] == caster["xy"]
+                ]
             if not events:
                 continue
             armies = field_units(game, scene, by_tick[tick], names, upgrades)
@@ -114,9 +146,13 @@ def probes(game, key, index, names, upgrades):
                 "expected_abilities": [EFFECTS[ability]],
                 "max_loops": 560,
                 "fast_core": False,
-                "reference": dict(scene, product=events[0]),
+                "reference": dict(scene, product=events[0], caster=caster),
             }
             yield {**result, **armies}
+
+
+class SpawnMismatch(ValueError):
+    """The requested units did not all spawn together exactly once."""
 
 
 def check_spawn(row, births):
@@ -127,7 +163,7 @@ def check_spawn(row, births):
             want[i][unit(name)] += n
     ticks = [t for t, groups in births.items() if groups == want]
     if len(ticks) != 1:
-        raise ValueError(
+        raise SpawnMismatch(
             f"{row['id']}: expected one matching spawn, found {len(ticks)}"
         )
     return ticks[0]
@@ -143,6 +179,7 @@ def observations(row, folder, play=OUTPUT):
     (replay,) = (folder / "replays").glob("*.SC2Replay")
     births = defaultdict(lambda: [Counter(), Counter()])
     effects = []
+    caster_births = {}
     ref = row["reference"]
     ability = ref["product"][2]
 
@@ -150,17 +187,25 @@ def observations(row, folder, play=OUTPUT):
         if not e["_event"].endswith(".SUnitBornEvent"):
             return
         player, t = e["m_controlPlayerId"], e["_gameloop"]
+        if clean(e.get("m_creatorAbilityName") or b"") == ability:
+            effects.append((t, tag(e, "m_creatorUnit")))
         if player not in (1, 2) or t <= 0:
             return
         births[t][player - 1][unit(clean(e["m_unitTypeName"]))] += 1
-        if player == 1 and clean(e.get("m_creatorAbilityName") or b"") == ability:
-            effects.append(t)
+        if (
+            player == 1
+            and unit(clean(e["m_unitTypeName"])) == CASTERS[ability]
+            and tag(e) is not None
+        ):
+            caster_births[tag(e)] = t
 
     game = parse(replay, on_tracker_event=record)
     if game["names"] != [rec["bot"], rec["p2_bot"]]:
         raise ValueError(f"{folder}: player mismatch")
     spawn = check_spawn(row, births)
-    times = [t - spawn for t in effects if t >= spawn]
+    times = [
+        t - spawn for t, i in effects if t >= spawn and caster_births.get(i) == spawn
+    ]
     pro = load(play, ref["key"])
     # Use the same window for each side even when a drill ends early.
     # Check the full pro window separately for omitted support.
@@ -221,10 +266,15 @@ def main():
     args = parser.parse_args()
     if args.results:
         catalog = json.loads((args.folder / "spell-drills.json").read_text())
-        rows = [
-            observations(row, args.results / row["id"], args.play)
-            for row in catalog["scenarios"]
-        ]
+        rows = []
+        excluded = []
+        for row in catalog["scenarios"]:
+            try:
+                rows.append(observations(row, args.results / row["id"], args.play))
+            except SpawnMismatch as error:
+                excluded.append({"id": row["id"], "reason": str(error)})
+        save(args.folder / "spell-exclusions.json", json.dumps(excluded, indent=2))
+        print(len(excluded), "excluded for spawn mismatch")
         save(args.folder / "spell-results.json", json.dumps(rows, indent=2))
         print(
             len(rows),
@@ -246,7 +296,8 @@ def main():
         game = load(args.play, key)
         if exclusion(game) or key not in idx:
             continue
-        rows.extend(probes(game, key, idx[key], names, arena.UPGRADE_SPECS))
+        pairs, _ = indexed_windows(args.folder / "pairs", key, game, RADIUS)
+        rows.extend(probes(game, key, idx[key], names, arena.UPGRADE_SPECS, pairs))
     if not rows:
         raise SystemExit("No eligible spell situations")
     out = args.folder / "spell-drills.json"

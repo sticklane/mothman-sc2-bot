@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from clips import WORKERS
+from interactions import Evidence, indexed_windows, sample_tick
 from mine_fights import ROSTER, position_samples
 from play_review import clean, exclusion, parse, save
 from replay_archive import OUTPUT, load
@@ -162,13 +163,20 @@ def trades(events, armies):
     return {"losses": losses, "absent": [sorted(group) for group in absent]}
 
 
-def contacts(key, game, effects):
-    """Disjoint casualty sites per sample. Never invent a position from a kill."""
+def contacts(key, game, effects, pairs=()):
+    """Keep the old loss sites, then add disjoint interaction sites. Never invent a position from a kill."""
     if effects and game["build"] != effects["build"]:
         raise ValueError(f"{key}: mismatched effect index")
     events = defaultdict(list)
+    creators = defaultdict(set)
+    for e in pairs:
+        if e["kind"] == "product":
+            creators[e["loop"], e["target"], *e["xy"]].add(e["side"])
     for t, owner, ability, _, x, y in (effects or {}).get("events", []):
         if ability in EFFECTS and x is not None and y is not None:
+            owners = creators.get((t, ability, x, y), set())
+            if owner == 0 and len(owners) == 1:
+                owner = next(iter(owners))
             events[((t + HALF) // (2 * HALF)) * 2 * HALF].append((owner, ability, x, y))
     losses = defaultdict(list)
     for t, owner, victim, x, y, killer, _ in game["kills"]:
@@ -176,13 +184,27 @@ def contacts(key, game, effects):
             losses[((t + HALF) // (2 * HALF)) * 2 * HALF].append(
                 (t, owner, victim, x, y, killer)
             )
+    anchors = defaultdict(list)
+    for e in pairs:
+        anchors[sample_tick(e["loop"])].append(e)
     halls = list(hall_sites(game))
     defenses = [b for b in game["buildings"] if b[2] in STATIC]
     for tick, positions in position_samples(game).items():
         sites = []
-        for when, owner, victim, x, y, killer in losses.get(tick, []):
+        seeds = [("loss", None, *loss) for loss in losses.get(tick, ())]
+        for e in sorted(
+            anchors.get(tick, ()),
+            key=lambda r: {"target": 0, "product": 1, "kill": 2, "near": 3}[r["kind"]],
+        ):
+            seeds.append((e["kind"], e, None, None, None, *e["xy"], None))
+        for origin, pair, when, owner, victim, x, y, killer in seeds:
             xy = (x, y)
-            if any(math.dist(xy, s["xy"]) < 32 for s in sites):
+            if any(
+                math.dist(xy, s["xy"]) < 32
+                if origin == "loss"
+                else math.dist(xy, s["xy"]) <= 2 * RADIUS
+                for s in sites
+            ):
                 continue
             local = {
                 tag: (side, name)
@@ -258,13 +280,18 @@ def contacts(key, game, effects):
                     "bases": sorted(bases),
                     "upgrades": upgrades,
                     "worker_losses": workers,
-                    "loss": [owner, victim, killer],
+                    "origin": origin,
+                    "interaction": pair,
+                    "loss": [owner, victim, killer] if when is not None else None,
                     "after": after,
                     "effects": nearby if effects else None,
                 }
             )
         for site in sites:
-            yield dict(site, parallel=len(sites))
+            yield dict(
+                site,
+                parallel=1 + sum(math.dist(site["xy"], s["xy"]) >= 32 for s in sites),
+            )
 
 
 def perspective(site, side):
@@ -370,7 +397,9 @@ def recent_runs(folder, catalog):
     return last
 
 
-def cohort(play, keys, index):
+def cohort(play, keys, index, pair_dir=None):
+    evidence = Evidence()
+    counts = Counter()
     stats = Counter()
     coverage = Counter()
     effects = Counter()
@@ -386,7 +415,16 @@ def cohort(play, keys, index):
         if raw:
             stats["with_effect_stream"] += 1
             effects.update(e[2] for e in raw["events"] if e[2] in EFFECTS)
-        for scene in contacts(key, game, raw):
+        pairs = []
+        if pair_dir:
+            pairs, has_orders = indexed_windows(pair_dir, key, game, RADIUS)
+            if has_orders is not None:
+                counts["games"] += 1
+                counts["with_commands"] += has_orders
+        sites = list(contacts(key, game, raw, pairs))
+        evidence.record(key, game, pairs, sites, unit, counts, RADIUS)
+        for scene in sites:
+            stats["origin_" + scene["origin"]] += 1
             stats["sites"] += 1
             stats["incomplete_sites"] += any(scene["after"]["absent"])
             stats["parallel_sites"] += scene["parallel"] > 1
@@ -401,12 +439,17 @@ def cohort(play, keys, index):
             for side in (1, 2):
                 matchup = races[side - 1] + "v" + races[2 - side]
                 samples[matchup].append(perspective(scene, side))
-    return samples, {
-        "counts": stats,
-        "products": effects,
-        "local_effect_sites": local_effects,
-        "unit_sides": coverage,
-    }
+    return (
+        samples,
+        evidence,
+        {
+            "interactions": counts,
+            "counts": stats,
+            "products": effects,
+            "local_effect_sites": local_effects,
+            "unit_sides": coverage,
+        },
+    )
 
 
 def missing_upgrades(row, scene):
@@ -456,6 +499,8 @@ def compare(row, group, covered):
     res = {
         "status": status,
         "close_sites": len(close),
+        "original_sites": sum(s["origin"] == "loss" for s in close),
+        "direct_sites": sum(s["origin"] != "near" for s in close),
         "without_missing_actors": sum(not any(s["after"]["absent"]) for s in close),
         "overlap_sites": len(overlap),
         "typed_sites": len(typed),
@@ -492,7 +537,7 @@ def compare(row, group, covered):
     return res
 
 
-def audit(catalog, play, index, runs):
+def audit(catalog, play, index, runs, pair_dir=None):
     keys = {
         r["key"]: r["year"]
         for r in json.loads((play / "players.json").read_text())["rows"]
@@ -518,8 +563,8 @@ def audit(catalog, play, index, runs):
             "enemy_upgrades": row.get("p2_upgrades", []),
         }
     for label, years in (("recent", (2025, 2026)), ("2024", (2024,))):
-        group, stats = cohort(
-            play, sorted(k for k, y in keys.items() if y in years), index
+        group, evidence, stats = cohort(
+            play, sorted(k for k, y in keys.items() if y in years), index, pair_dir
         )
         result["cohorts"][label] = stats
         stats["matchups"] = {m: len(sites) for m, sites in group.items()}
@@ -527,6 +572,8 @@ def audit(catalog, play, index, runs):
         for sid, row in catalog.items():
             item = result["drills"][sid]
             item[label] = compare(row, group.get(item["matchup"], []), covered)
+            if item[label]["status"] != "non-combat":
+                item[label].update(evidence.lookup(item, WORKER_NAMES, HALLS))
         stats["counts"]["covered_sites"] = len(covered)
         unsampled = Counter()
         examples = {}
@@ -566,7 +613,15 @@ def main():
         r["key"] for r in json.loads((args.play / "players.json").read_text())["rows"]
     }
     index = index_effects(args.play, keys, args.out / "effects.json", args.workers)
-    result = audit(catalog, args.play, index, args.runs)
+    from pair_events import index_games
+
+    pair_dir = args.out / "pairs"
+    if any(not (pair_dir / (key + ".json")).exists() for key in keys):
+        paths = sources(args.play)
+        index_games(
+            pair_dir, {k: paths[k] for k in sorted(keys) if k in paths}, args.workers
+        )
+    result = audit(catalog, args.play, index, args.runs, pair_dir)
     save(args.out / "comparison.json", json.dumps(result, indent=2, sort_keys=True))
     for label, stats in result["cohorts"].items():
         print(label, stats["counts"])

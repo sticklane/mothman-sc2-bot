@@ -14,38 +14,70 @@ input{flex:1;min-width:180px}.scroll{overflow:auto}
 table{width:100%;font-size:.93rem;border-collapse:collapse;background:white;text-align:left}
 td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{white-space:nowrap;color:#385256}td:first-child{min-width:150px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin-top:12px}section{min-width:0;overflow-wrap:anywhere}
-#rows details{padding:13px 0;border-bottom:1px solid #dce3e2}#rows summary small{float:right}
+#rows details{overflow-wrap:anywhere;padding:13px 0;border-bottom:1px solid #dce3e2}#rows summary small{float:right}
 #rows summary{font-size:.96rem}code{overflow-wrap:anywhere;font-size:.84em}
 @media(max-width:680px){.grid{display:block}section{margin-top:12px}#rows summary small{float:none;display:block}.panel{padding:10px}}
 </style>
 <header><p class="meta">MOTHMAN &nbsp; / &nbsp; TACTICAL PRACTICE</p>
 <h1>Which fights do our drills cover?</h1>
-<p>Compare the units at one fight with both sides of a drill. Open a drill below for the closest available replay, missing units, research and local results.</p></header>
+<p>Start with two units. Trace what they did before a kill, an order or a spell. Then check whether a drill recreates the surrounding fight.</p></header>
 <div id="cards"></div>
+<section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
+<section id="visibility"></section>
 <div id="lines"></div>
 <div id="trials"></div>
-<h2>Coverage by tactic</h2>
+<h2>Roster matches by tactic</h2>
 <div class="grid"><section id="bars"></section><section>
 <p id="context"></p><p id="live"></p><h3>Spells near recent fights</h3><div id="spells"></div>
 <details class="panel"><summary>How to read these comparisons</summary>
-<p>Each site is centered on a casualty with both sides sampled within 11 tiles. We separate centers by at least 32 tiles at a given tracker update. A second site at that update indicates concurrent pressure. The samples omit units that did not report positions.</p>
+<p>Each site has both sides sampled within 11 tiles. We keep the original casualty sites and add nonoverlapping sites around targeted orders, spell effects, kills and nearby opponents. Centers at least 32 tiles apart indicate concurrent activity. Proximity cannot confirm an attack or player vision. The samples omit units that did not report positions.</p>
 <p>A match needs the same races and role, every requested combat type on each side, and at least two thirds count overlap per side. Overlap is twice the sum of shared counts divided by the combined count. Workers count separately through observed presence or loss. The research check asks whether the pro had the listed upgrades by that sample. A drill with none passes that check automatically.</p>
-<p>Similar rosters can face different terrain, objectives and spell opportunities. Local history uses the last scored candidate per unchanged scenario across versions. A verified command can be one of several alternatives. The missing support filter finds drills where every comparable snapshot lacked at least one unit type involved in a subsequent kill or death. A pro effect shows a product appeared nearby, with no claim about damage or intent. Neutral Force Fields have no assigned player.</p>
+<p>Similar rosters can face different terrain, objectives and spell opportunities. Local history uses the last scored candidate per unchanged scenario across versions. A verified command can be one of several alternatives. The missing support filter finds drills where every comparable snapshot lacked at least one unit type involved in a subsequent kill or death. A pro effect shows a product appeared nearby, with no claim about damage or intent. Force Fields use the Sentry creator tag when available.</p>
 </details></section></div>
 <h2>Find a drill</h2>
 <div class="tools"><input id="query" aria-label="Search drills" placeholder="Unit, player, tactic or drill">
 <select id="period" aria-label="Pro sample"><option value="recent">2025 and 2026</option><option value="2024">2024</option></select>
-<select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
+<select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines]=/*data*/;
+const [data,probes,lines,sight,excluded]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
 const n=fn=>all.filter(([,r])=>fn(r)).length;
 const table=(heads,lines)=>'<div class="scroll"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+lines.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
 const eligible=n(r=>r.recent.status!=='non-combat');
-el('cards').innerHTML=[[recent.games||0,'recent pro games'],[n(r=>r.recent.close_sites)+' / '+eligible,'drills with a match'],[n(r=>r.recent.upgrades_supported),'also meet research needs'],[n(r=>r.recent.parallel_sites),'include concurrent pressure']].map(([v,t])=>'<div class="panel"><b>'+v+'</b>'+t+'</div>').join('');
+const acts=v=>Object.keys(v.actions||{}).length>0;
+const signals=data.cohorts.recent.interactions||{};
+const strict=n(r=>r.recent.close_sites);
+const missing=n(r=>r.recent.status==='no matchup sample');
+const absentTypes=n(r=>r.recent.available_games===0&&r.recent.status!=='no matchup sample');
+el('cards').innerHTML=[[recent.games||0,'recent pro games'],[n(r=>acts(r.recent))+' / '+eligible,'drills sharing an action'],[strict,'comparable rosters'],[n(r=>r.recent.parallel_sites),'also under parallel pressure']].map(([v,t])=>'<div class="panel"><b>'+v+'</b>'+t+'</div>').join('');
+el('pairs').innerHTML='<h3>What the old search missed</h3>'+table(['Interaction','Indexed','Outside old sites'],
+ [['kill','Credited kill'],['target','Target order'],['product','Spell product'],['near','Nearby pair']].map(([key,title])=>[title,signals[key]||0,signals['outside_'+key]||0]))+
+ '<small>Counts are observations. One fight can contain many. Outside means farther than 11 tiles from every old site at the nearest tracker update. Single-unit orders decoded in '+(signals.with_commands||0)+' games.</small>';
+el('gaps').innerHTML='<h3>Why a roster can miss</h3>'+table(['Recent pro evidence','Drills'],[
+ ['Matchup absent',missing],['Types never recorded together in one game',absentTypes],
+ ['Types in one game, no local match',eligible-missing-absentTypes-strict],['Comparable local roster',strict]])+
+ '<small>The older search matched '+n(r=>r.recent.original_sites)+' drills. A shared action needs the same matchup and unit types involved in a kill or order, or the requested spell and caster. Other units, objectives and upgrades can differ.</small>';
+if(sight.length){
+ const group=e=>[e.mid,e.loop,e.tags[0]].join('/');
+ const groups=new Map();
+ for(const e of sight)groups.set(group(e),(groups.get(group(e))||0)+1);
+ sight.sort((a,b)=>groups.get(group(b))-groups.get(group(a))||a.loop-b.loop);
+ const early=sight.filter(e=>e.leadup.some(row=>row[1]));
+ const last=early.map(e=>e.leadup.at(-1)).filter(row=>row[0]===4&&row[1]);
+ const attacking=target=>last.filter(row=>row[6][0]?.[0]===23&&row[6][0][1]===target).length;
+ el('visibility').innerHTML='<h2>What could the bot see before a loss?</h2><p>'+early.length+' of '+sight.length+' deaths in the selected ladder replays had both exact units visible to our side in at least one earlier observation. These deaths involved '+groups.size+' distinct combinations of game, killer and loop. Four loops before impact, both units were visible in '+last.length+' cases. Of those victims, '+attacking('other unit')+' were ordered to attack another unit and '+attacking('attacker')+' to attack the killer.</p>'+
+ '<div class="panel"><select aria-label="Death to review" id="death">'+sight.map((e,i)=>'<option value="'+i+'">'+e.mid+' · loop '+e.loop+' · '+esc(e.target)+' #'+e.tags[1]+'</option>').join('')+'</select><div id="history"></div><small>Samples every four loops for up to 224 loops before death while the victim was visible. The player can have vision through other units. One blast can kill multiple workers.</small></div>';
+ function trace(){
+  const e=sight[Number(el('death').value)];
+  const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
+  el('history').innerHTML='<p><b>'+esc(e.source)+' #'+e.tags[0]+'</b> was credited with '+groups.get(group(e))+' of the selected deaths on this loop. Positions and distances in tiles.</p><div style="max-height:320px;overflow:auto">'+table(['Loops before','Victim orders','Distance','Attacker','Victim'],e.leadup.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
+   dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
+ }
+ el('death').onchange=trace;trace();
+}
 function support(groups) {
  const missing=groups?.flat()||[];
  return missing.length?'<br><em>Absent from snapshot · '+missing.map(esc).join(', ')+'</em>':'';
@@ -74,8 +106,8 @@ if(lines.length){
 function losses(groups){
  return groups.map(o=>Object.keys(o).length?roster(o):'0').join(' / ');
 }
-if(probes.length){
- el('trials').innerHTML='<h2>Spells in live SC2 drills</h2>'+
+if(probes.length||excluded.length){
+ el('trials').innerHTML='<h2>Spells in live SC2 drills</h2>'+ (excluded.length?'<p><em>'+excluded.length+' excluded because the armies did not spawn together.</em></p>':'')+
  '<p>Compare the first spell effect after the pro snapshot and local spawn, in game loops. “None” means no matching effect appeared. Losses show the caster’s team first, then its opponent.</p>'+
  table(['Pro player','Ability and armies','Pro / bot effect','Early losses','Drill outcome'],probes.map(({local:l,pro:p})=>[
   esc(p.players[p.side-1])+' vs '+esc(p.players[2-p.side])+'<br><small>'+esc(p.map)+' · loop '+p.loop+' · patch '+esc(p.patch)+'</small>',
@@ -102,12 +134,26 @@ el('spells').innerHTML=table(['Effect','Pro sites','Drills requesting it','With 
  Object.entries(fx).sort((a,b)=>b[1]-a[1]).map(([name,count])=>[
  esc(name),count,n(r=>r.expected_effects.includes(name)),n(r=>r.recent.effects?.[name]?.observed)
  ]))+'<small>Pro use requires a comparable site with an effect credited to our side. The tracker cannot show every spell. For example, Blink and Psi Storm are unverified here.</small>';
+function interactions(v){
+ const entries=Object.values(v.actions||{});
+ if(v.movement)entries.push(v.movement);
+ if(!entries.length)return '';
+ return '<h3>Earlier interactions</h3>'+entries.map(({games,events,example:e})=>{
+  const [a,b]=e.before;
+  const prior=e.prior?'Earlier '+esc(e.prior[1])+' at loop '+e.prior[0]+'. ':'';
+  const range=e.range?'Distance changed from '+e.range[1]+' to '+e.range[2]+' tiles since loop '+e.range[0]+'. ':'';
+  const trail=(name,pts)=>pts.length?esc(name)+' · '+pts.map(([t,x,y])=>'loop '+t+' ('+x+', '+y+')').join(' → '):'';
+  return '<p>Example · <b>'+esc(e.source)+' '+({product:'created',kill:'killed',target:'targeted',near:'near'})[e.kind]+' '+esc(e.target)+'</b> · '+events+' observations across all compatible pairs in '+games+' games<br>'+
+   esc(e.players[e.side-1])+' vs '+esc(e.players[2-e.side])+' · '+esc(e.map)+' · loop '+e.loop+' · patch '+esc(e.patch)+'<br>'+
+   '<small>'+prior+range+[trail(e.source,a),trail(e.target,b)].filter(Boolean).join('<br>')+'<br>'+esc(e.key)+'</small></p>';
+ }).join('');
+}
 function render(){
  const period=el('period').value, term=el('query').value.toLowerCase().replaceAll('-',''),filter=el('filter').value;
  const list=all.filter(([id,r])=>{
  const v=r[period],miss=r.local?.verified===false;
- return (!term||JSON.stringify([id,r.matchup,r.category,r.our,r.enemy,v.best?.players,v.effects]).toLowerCase().replaceAll('-','').includes(term))&&
- (!filter||({'Comparable':v.close_sites,Parallel:v.parallel_sites,'Missing support':v.close_sites&&!v.without_missing_actors,'Missing units':v.missing_our?.length||v.missing_enemy?.length,'Ability missed':miss,'Win with missed ability':miss&&r.local.result==='win'})[filter])});
+ return (!term||JSON.stringify([id,r.matchup,r.category,r.our,r.enemy,v.best?.players,v.effects,v.actions,v.movement]).toLowerCase().replaceAll('-','').includes(term))&&
+ (!filter||({'Comparable':v.close_sites,'Unit interaction':acts(v),'Interaction only':acts(v)&&!v.close_sites,'Spell creator':v.actions?.product,'Movement':v.movement,'New roster match':v.close_sites&&!v.original_sites,Parallel:v.parallel_sites,'Missing support':v.close_sites&&!v.without_missing_actors,'Missing units':v.missing_our?.length||v.missing_enemy?.length,'Ability missed':miss,'Win with missed ability':miss&&r.local.result==='win'})[filter])});
  el('total').textContent=list.length+' drills';
  el('rows').innerHTML=list.map(([id,r])=>{
  const v=r[period],b=v.best,l=r.local;
@@ -115,7 +161,7 @@ function render(){
  const results=l?esc(l.result)+' · '+(l.verified===false?'<em>ability missed</em>':l.verified?'ability verified':'no ability verdict')+'<br><small>'+esc(l.revision)+'</small>':'No scored run';
  const pro=b?esc(b.players[b.side-1])+' vs '+esc(b.players[2-b.side])+' · '+esc(b.map)+' · loop '+b.loop+' · patch '+esc(b.patch)+'<p>'+roster(b.armies[b.side-1])+' vs '+roster(b.armies[2-b.side])+'</p><p>'+b.parallel+' sites · '+b.worker_losses.reduce((a,b)=>a+b,0)+' worker losses · '+(b.effects?.map(x=>esc(x[1])).join(', ')||'no indexed effect')+'</p><small>'+esc(b.key)+'</small>'+support(b.after.absent):'No local example';
  const gaps=b?[...v.missing_our,...v.missing_enemy,...v.missing_upgrades,...(v.workers_present?[]:['worker evidence'])]:[];
- return '<details><summary><small>'+title+'</small> <b>'+esc(r.matchup)+'</b> &nbsp;'+esc(id)+'</summary><div class="grid"><section><b>Drill · '+esc(r.role)+'</b><p>'+roster(r.our)+' vs '+roster(r.enemy)+'</p><p>'+results+'</p>'+(r.expected.length?'<small>Requested ability IDs and accepted commands</small><p>'+r.expected.map(a=>a+' × '+(l?.accepted?l.accepted[a]||0:'?')).join(', ')+'</p>':'')+'</section><section><b>'+(v.close_sites?'Matching sample':'Closest partial sample')+'</b><p>'+pro+'</p>'+(gaps.length?'<em>Missing evidence for '+esc(gaps.join(', '))+'</em>':'')+'</section></div></details>'
+ return '<details><summary><small>'+title+'</small> <b>'+esc(r.matchup)+'</b> &nbsp;'+esc(id)+'</summary><div class="grid"><section><b>Drill · '+esc(r.role)+'</b><p>'+roster(r.our)+' vs '+roster(r.enemy)+'</p><p>'+results+'</p>'+(r.expected.length?'<small>Requested ability IDs and accepted commands</small><p>'+r.expected.map(a=>a+' × '+(l?.accepted?l.accepted[a]||0:'?')).join(', ')+'</p>':'')+'</section><section><b>'+(v.close_sites?'Matching sample':'Closest partial sample')+'</b><p>'+pro+'</p>'+(gaps.length?'<em>Missing evidence for '+esc(gaps.join(', '))+'</em>':'')+'</section></div>'+interactions(v)+'</details>'
  }).join('')||'No drills match these filters.';
 }
 for(const id of ['query','period','filter'])el(id).addEventListener('input',render);
