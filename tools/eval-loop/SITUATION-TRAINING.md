@@ -1396,3 +1396,9 @@ For paired totals use only rows with `matched_tracking` true. This requires matc
 - The host records a replay checksum with each new saved concurrent game. Older isolated reports can use a single sibling replay in `replays/` and aligned opening snapshots. Their recorded digest identifies the file used for this analysis. `checksum_verified` is false without an original checksum. Keep incomplete or ambiguous captures out of training.
 
 A lower death count can come from avoiding a necessary fight. Check what the group protected, damage dealt, and mining during the same interval. Count repeated runs of the same situation separately from unique exposures.
+
+### Check whether the first cast came in time
+
+For drills with expected abilities, `first_ability_loops` records the first accepted command for each ability ID at that site. The time is relative to the start of combat. `first_cast_loop` is the earliest of those times. `first_cast_minus_damage` subtracts the first damage observed at that site on either side. A negative value means the order preceded that damage. A blank means a required event or its timing was unavailable. Old runs with counts alone keep blank timing fields.
+
+Compare repeats of the same drill with the same upgrades, spawn and local forces. For example, separate a Disruptor's Purification Nova from a Stalker's Blink even when one command selected several groups. Inspect the target and eventual hits before attributing a loss to timing. A shared deadline across different builds or fights would hide the situations where waiting was appropriate.

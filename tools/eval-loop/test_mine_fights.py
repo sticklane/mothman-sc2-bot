@@ -846,9 +846,19 @@ class ConcurrentTests(unittest.TestCase):
         self.assertTrue(first["met_cast_count"])
         self.assertFalse(second["met_cast_count"])
         self.assertEqual(json.loads(first["accepted_abilities"]), {"3675": 1})
+        self.assertEqual(json.loads(first["first_ability_loops"]), {"3675": 4})
+        self.assertEqual(first["first_cast_minus_damage"], -4)
+        self.assertIsNone(second["first_cast_minus_damage"])
         control = run(isolated_drill(row))
         (matched,) = compare([row], [control], [full], alone=True)
         self.assertFalse(matched["excluded"])
+        self.assertEqual(matched["prior_first_cast_loop"], 4)
+        field = full["concurrent"]["fights"][0]
+        field["first_ability_loops"]["3675"] = 12
+        with self.assertRaisesRegex(ValueError, "invalid ability timing"):
+            list(summarize([row], [full]))
+        del field["first_ability_loops"]
+        self.assertIsNone(next(summarize([row], [full]))["first_cast_loop"])
         with self.assertRaises(ValueError):
             list(summarize([row], [dict(full, p1_upgrades=["Stim"])]))
 

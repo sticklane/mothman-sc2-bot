@@ -9,6 +9,7 @@ from pathlib import Path
 from fight_outcomes import FIELDS as OUTCOME_FIELDS
 from fight_outcomes import follow
 
+CAST_TIMES = ("first_ability_loops", "first_cast_loop", "first_cast_minus_damage")
 WEAPON_FIELDS = (
     "distant_moves",
     "distant_attack_moves",
@@ -128,12 +129,35 @@ def summarize(catalog, games):
                     raise ValueError(f"{sid} withdrawal outside the scheduled window")
             expected = src.get("expected_abilities", [])
             casts = front.get("accepted_abilities")
+            # Older captures have counts without event times. Never infer a time
+            # from the first command of another group in the same lobby.
+            times = front.get("first_ability_loops")
+            if times is not None and (
+                casts is None
+                or times.keys() != casts.keys()
+                or any(
+                    not isinstance(t, int)
+                    or t < 0
+                    or t > front.get("end_loop", spec["max_loops"])
+                    for t in times.values()
+                )
+            ):
+                raise ValueError(f"{sid} invalid ability timing at site {i}")
+            first_cast = min(times.values()) if times else None
+            damage = front.get("first_damage")
             if expected and casts is None:
                 raise ValueError(f"{sid} missing site ability evidence")
             yield {
                 **front.get("outcomes", {}),
                 "drill_id": src.get("drill_id"),
                 "drill_category": src.get("category"),
+                "first_ability_loops": json.dumps(times, sort_keys=True)
+                if times is not None
+                else None,
+                "first_cast_loop": first_cast,
+                "first_cast_minus_damage": first_cast - damage
+                if first_cast is not None and damage is not None
+                else None,
                 "expected_abilities": expected or None,
                 "accepted_abilities": json.dumps(casts, sort_keys=True)
                 if expected
@@ -337,6 +361,7 @@ def swap_pairs(catalog, games, swapped):
                     "home_destroyed",
                     *(k for k in OUTCOME_FIELDS if k in other),
                     *RAID_FIELDS,
+                    *CAST_TIMES,
                     *WEAPON_FIELDS,
                 )
             },
@@ -391,6 +416,7 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "prior_home_destroyed": prior["home_destroyed"],
             "prior_home_loss_observed": prior["home_loss_observed"],
             "prior_economy_loops": prior["economy_loops"],
+            **{f"prior_{k}": prior[k] for k in CAST_TIMES},
             "prior_accepted_abilities": prior["accepted_abilities"],
             "prior_met_cast_count": prior["met_cast_count"],
             **{f"prior_{k}": prior[k] for k in OUTCOME_FIELDS if k in prior},
@@ -426,6 +452,7 @@ def with_repeat(catalog, baseline, candidate, repeat):
                     *(k for k in OUTCOME_FIELDS if k in again),
                     *RAID_FIELDS,
                     *RECOVERY_FIELDS,
+                    *CAST_TIMES,
                     *WEAPON_FIELDS,
                     "pull_order",
                     "accepted_abilities",

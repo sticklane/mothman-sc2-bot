@@ -2126,6 +2126,7 @@ class ConcurrentFights:
                    "result": "unresolved", "positions": [], "starting_tags": []}
             if source.get("expected_abilities"):
                 row["accepted_abilities"] = {}
+                row["first_ability_loops"] = {}
             for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
                 local = [u for u in units if self.nearest(u) == i]
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in plan for _ in range(n))
@@ -2203,6 +2204,7 @@ class ConcurrentFights:
                     counts = row["accepted_abilities"]
                     key = str(cmd.ability_id)
                     counts[key] = counts.get(key, 0) + len(issued & own)
+                    row["first_ability_loops"].setdefault(key, elapsed)
                 row["shared_orders"] += int(shared)
                 target = cmd.WhichOneof("target")
                 point = cmd.target_world_space_pos if target == "target_world_space_pos" else None
