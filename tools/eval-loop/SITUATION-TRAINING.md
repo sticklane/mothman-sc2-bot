@@ -1339,3 +1339,42 @@ python3 -B tools/eval-loop/fight_report.py "$raid_dir/pursuit.json" "$raid_dir/p
 The pro replay supplies local rosters. The arena standardizes geometry and starting health. The scripted opponent pulls one unit toward the edge of the site once its combined health and shields drop below its maximum hull health while another of the same type survives. The rest keep attacking. A blank `pull_order` means the script never issued that move. A recorded loop measures the first order. Verify movement and actual chasing from player vision before attributing a loss to targeting.
 
 Repeat the unchanged bot and the candidate at matched starts using the same catalog. Pass the original and repeat reports to `fight_report.py` with `--baseline` and `--repeat`. Compare `baseline_pull_order`, `repeat_pull_order` and `pull_order`. Keep all starts in the outcome comparison, including fights that ended before a pull. Report trigger counts separately. A change in damage output can itself affect whether a pull happens.
+
+### Mix the older drills with each other and with pro contacts
+
+Start with a situation the bot mishandles. Keep it at site one and play it twice on the same bot, first with simultaneous pressure and then by itself. The control keeps the same upgrades, time limit and home economy. Use the `run_raid_drills` function defined above with a frozen snapshot. This example tests whether the Ravagers still use Corrosive Bile against sieged tanks while the bot runs its base and fights in three other places.
+
+```bash
+raid_dir=$(mktemp -d "$arena/eval-loop/runtime/checks/mix.XXXXXX")
+python3 -B tools/eval-loop/mix_drills.py "$raid_dir/both.json" \
+  --controls "$raid_dir/alone.json" --sites 4 --macro --seed 4 \
+  --play "$arena/eval-loop/runtime/play" --since 2025 \
+  --pick sc2-real-z02-roach-ravager-vs-tank-bio
+run_raid_drills both
+python3 -B - "$raid_dir" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+games = json.loads((d / "both-results.json").read_text())["scenarios"]
+(d / "starts.json").write_text(json.dumps({s["id"] + "-alone": s["p1_start_xy"] for s in games}))
+PY
+run_raid_drills alone --start-file "$raid_dir/starts.json"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/sites.csv" \
+  "$raid_dir/both-results.json" --play "$arena/eval-loop/runtime/play"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/pressure.csv" \
+  "$raid_dir/both-results.json" --alone "$raid_dir/alone-results.json"
+```
+
+Repeat `--pick` to name more drills. Remaining spots take contacts from distinct pro replays of the same matchup. Without picks, the generator groups compatible original drills first. It uses each at most once per catalog. Change the seed to vary partners. Keep the generated catalogs with the results because the replay pool grows. Use `--open-field` to filter out pro contacts near bases. Each composite is a new test. Its open ground, upgrades and simultaneous opponents can differ from the source replay.
+
+To run older drills only, use this generation command in a fresh directory and follow the same run and reporting steps.
+
+```bash
+raid_dir=$(mktemp -d "$arena/eval-loop/runtime/checks/archive.XXXXXX")
+python3 -B tools/eval-loop/mix_drills.py "$raid_dir/both.json" \
+  --controls "$raid_dir/alone.json" --legacy-only --share-upgrades --sites 5 --macro --seed 5
+```
+
+The default requires identical upgrades for each player across original drills. SC2 applies them everywhere, including any pro sites. With `--share-upgrades`, each player receives the union of that player's upgrades. Check `added_our_upgrades` and `added_enemy_upgrades` before grouping these variants. The generator always matches the two races and time limit. The catalog lists exclusions. Keep running special terrain, static traps, transports with passengers, preconfigured forces and custom objectives in their native suites.
+
+Use `sites.csv` for all fights and `pressure.csv` for site one. Exclude rows with a nonempty `excluded` field. Check how many sites actually took damage within 22 loops. Compare local orders, weapon activity, value lost, accepted ability commands and minerals mined over the full window. Mining appears once per game. Ability counts track accepted commands per issuing unit before the site resolves. Verify hits and targets in the replay. Support units count toward losses but cannot hold a position alone. A retreat can concede ground and still save the right units. Compare the native drill objective and replay before treating it as a mistake. Repeat the unchanged bot to check variation before changing policy.

@@ -1,0 +1,258 @@
+"""Combine existing open fights and pro contacts in one SC2 lobby."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from mine_fights import OUTPUT, mine, scenario
+
+TOOLS = Path(__file__).resolve().parents[1]
+FIELDS = {
+    "id",
+    "our_race",
+    "enemy_race",
+    "description",
+    "p1_units",
+    "p2_units",
+    "max_loops",
+    "tier",
+    "category",
+    "fast_core",
+    "terrain",
+    "source",
+    "patterns",
+    "scoring_mode",
+    "origin_match_id",
+    "p1_upgrades",
+    "p2_upgrades",
+    "expected_abilities",
+    "min_expected_casts",
+}
+
+
+def arena_module():
+    spec = importlib.util.spec_from_file_location(
+        "mix_arena", TOOLS / "sc2-tactics-arena.py"
+    )
+    arena = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = arena
+    spec.loader.exec_module(arena)
+    return arena
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+def rules(row, shared):
+    return (
+        row["our_race"][0] + "v" + row["enemy_race"][0],
+        row["max_loops"],
+        () if shared else tuple(sorted(row.get("p1_upgrades", []))),
+        () if shared else tuple(sorted(row.get("p2_upgrades", []))),
+    )
+
+
+def convert(row):
+    if row.get("scoring_mode", "combat") != "combat":
+        raise ValueError("special objective")
+    if row.get("terrain", "open") != "open":
+        raise ValueError("special terrain")
+    extra = set(row) - FIELDS
+    if extra:
+        raise ValueError("custom setup: " + ", ".join(sorted(extra)))
+    return {
+        "source": {
+            "drill_id": row["id"],
+            "category": row["category"],
+            "expected_abilities": row.get("expected_abilities", []),
+            "min_expected_casts": row.get("min_expected_casts", 1),
+            "original_source": row.get("source"),
+            "fingerprint": digest(row),
+        },
+        "p1_units": row["p1_units"],
+        "p2_units": row["p2_units"],
+    }
+
+
+def compose(
+    arena, drills, groups, count, seed, macro=False, picks=(), *, share_upgrades=False
+):
+    """Take compatible fixtures first. Fill unused sites from different replay contacts."""
+    pools = defaultdict(list)
+    blocked = {}
+    by_id = {}
+    for row in drills:
+        key = row["id"]
+        if key in by_id or key in blocked:
+            raise ValueError(f"duplicate drill {key}")
+        try:
+            f = convert(row)
+            # Use the arena's roster, support and geometry checks.
+            arena.parse_fights({"id": key, "fights": [f]})
+        except ValueError as e:
+            blocked[key] = str(e)
+            continue
+        by_id[key] = row
+        pools[rules(row, share_upgrades)].append(key)
+    if not 2 <= count <= 5 or len(set(picks)) != len(picks) or len(picks) > count:
+        raise ValueError("choose distinct drills within the site count")
+    for key in picks:
+        if key not in by_id:
+            raise ValueError(f"{key}: {blocked.get(key, 'unknown drill')}")
+    if len({rules(by_id[key], share_upgrades) for key in picks}) > 1:
+        raise ValueError("drills require different races, upgrades or time limits")
+    contacts = defaultdict(list)
+    for key, fs in sorted(groups.items()):
+        contacts[key[0]].extend(fs)
+    rows = []
+    used = set()
+    visits = Counter()
+    order = (
+        sorted(by_id, key=lambda n: digest([seed, n]))
+        if share_upgrades
+        else sorted(by_id)
+    )
+    for anchor in picks[:1] or order:
+        if anchor in used:
+            continue
+        key = rules(by_id[anchor], share_upgrades)
+        match, limit = key[:2]
+        names = list(picks) or [anchor]
+        if not picks or not groups:
+            others = [n for n in pools[key] if n not in used and n not in names]
+            others.sort(key=lambda n: digest([seed, anchor, n]))
+            names.extend(others[: count - len(names)])
+        sites = [convert(by_id[n]) for n in names]
+        # SC2 can only apply one tech state per player. Record every
+        # addition to a fixture when combining different tech states.
+        upgrades = {}
+        for field in ("p1_upgrades", "p2_upgrades"):
+            tech = set().union(*(by_id[n].get(field, []) for n in names))
+            upgrades[field] = sorted(tech)
+            if share_upgrades:
+                for site, n in zip(sites, names):
+                    site["source"]["extra_" + field] = sorted(
+                        tech.difference(by_id[n].get(field, []))
+                    )
+        # Prefer fresh contacts. Never stack successive samples of one pro game.
+        seen = set()
+        for f in sorted(
+            contacts[match],
+            key=lambda f: (visits[f["source"]["key"]], digest([seed, anchor, f])),
+        ):
+            if len(sites) == count:
+                break
+            replay = f["source"]["key"]
+            if replay not in seen:
+                seen.add(replay)
+                sites.append(f)
+        if len(sites) < count:
+            blocked[anchor] = "too few compatible fights"
+            continue
+        visits.update(seen)
+        used.update(names)
+        row = scenario(match, sites, "mixed", macro)
+        row.update(
+            max_loops=limit,
+            **upgrades,
+            home_workers=macro,
+            source="mixed-drills",
+        )
+        row["id"] += "-" + digest(row)[:12]
+        arena.parse_fights(row)
+        rows.append(row)
+    return rows, blocked
+
+
+def isolated_drill(row):
+    if len(row["fights"]) < 2 or not row["fights"][0]["source"].get("drill_id"):
+        raise ValueError("expected an original drill with additional fights")
+    return {
+        **row,
+        "id": row["id"] + "-alone",
+        "fights": row["fights"][:1],
+        "description": "Play the first original drill without the other fights.",
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("output", type=Path)
+    p.add_argument("--catalog", type=Path, default=TOOLS / "arena-scenarios.json")
+    p.add_argument("--play", type=Path, default=OUTPUT)
+    p.add_argument("--since", type=int, choices=(2024, 2025, 2026), default=2025)
+    p.add_argument("--sites", type=int, choices=range(2, 6), default=3)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--macro", action="store_true")
+    p.add_argument(
+        "--share-upgrades",
+        action="store_true",
+        help="apply the union of the selected drills' upgrades per player and mark variants",
+    )
+    p.add_argument(
+        "--pick",
+        action="append",
+        default=[],
+        help="require this original drill, repeat for a specific combination",
+    )
+    p.add_argument("--open-field", action="store_true")
+    p.add_argument(
+        "--legacy-only", action="store_true", help="use only existing drills"
+    )
+    p.add_argument(
+        "--controls",
+        type=Path,
+        help="also write a catalog playing the first drill alone",
+    )
+    args = p.parse_args()
+    if args.controls and args.controls.resolve() == args.output.resolve():
+        p.error("use separate files for controls and exercises")
+    archive = json.loads(args.catalog.read_text())["scenarios"]
+    groups = (
+        {}
+        if args.legacy_only
+        else mine(args.play, since=args.since, open_only=args.open_field)
+    )
+    try:
+        rows, blocked = compose(
+            arena_module(),
+            archive,
+            groups,
+            args.sites,
+            args.seed,
+            args.macro,
+            args.pick,
+            share_upgrades=args.share_upgrades,
+        )
+    except ValueError as e:
+        p.error(str(e))
+    if not rows:
+        p.error("no compatible combinations at this size")
+    args.output.write_text(
+        json.dumps(
+            {"schema_version": 3, "scenarios": rows, "excluded": blocked}, indent=2
+        )
+        + "\n"
+    )
+    if args.controls:
+        args.controls.write_text(
+            json.dumps(
+                {"schema_version": 3, "scenarios": [isolated_drill(r) for r in rows]},
+                indent=2,
+            )
+            + "\n"
+        )
+    legacy = sum("drill_id" in f["source"] for r in rows for f in r["fights"])
+    print(
+        f"{len(rows)} exercises, {legacy} original drills, {len(rows) * args.sites - legacy} pro sites"
+    )
+    print("Exclusions", dict(Counter(blocked.values())))
+
+
+if __name__ == "__main__":
+    main()

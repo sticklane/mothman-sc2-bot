@@ -1987,8 +1987,10 @@ def parse_fights(sc):
     groups = sc["fights"]
     if not isinstance(groups, list) or not 1 <= len(groups) <= 5:
         raise ValueError("expected one to five fights")
-    if len(groups) == 1 and groups[0].get("source", {}).get("objective") != "protect_workers":
-        raise ValueError("only a worker defense control may omit the other fights")
+    if len(groups) == 1:
+        src = groups[0].get("source", {})
+        if src.get("objective") != "protect_workers" and not src.get("drill_id"):
+            raise ValueError("a single site requires a worker defense or original drill")
     if (sc.get("terrain", "open") != "open" or sc.get("scoring_mode", "combat") != "combat"
             or any(sc.get(k) for k in ("p1_units", "p2_units", "use_main_base", "use_p2_main_base",
                                        "p1_natural_units", "p2_natural_units", "p1_loaded_transports",
@@ -1996,6 +1998,7 @@ def parse_fights(sc):
         raise ValueError("use only local forces for simultaneous open combat")
     out = []
     for index, group in enumerate(groups):
+        legacy = bool(group.get("source", {}).get("drill_id"))
         home = group.get("source", {}).get("objective") == "protect_workers"
         delay = group.get("source", {}).get("withdraw_after")
         if delay is not None and (not home or type(delay) is not int
@@ -2009,9 +2012,13 @@ def parse_fights(sc):
             if not entries and home and side == "p1_units":
                 sides.append([])
                 continue
-            if not entries or any(
-                UNIT_IDS[name] not in COMBAT_IDS - STRUCTURE_IDS - PURE_UNARMED_IDS - WORKER_IDS
-                or n < 1 or not math.hypot(dx, dy) <= 6 for name, n, dx, dy in entries
+            allowed = COMBAT_IDS - STRUCTURE_IDS - WORKER_IDS - STATIC_TRAP_IDS
+            if not legacy:
+                allowed -= PURE_UNARMED_IDS
+            if not any(UNIT_IDS[name] not in PURE_UNARMED_IDS for name, *_ in entries) or any(
+                UNIT_IDS[name] not in allowed or n < 1
+                or not math.hypot(dx, dy) <= (9 if legacy else 6)
+                for name, n, dx, dy in entries
             ):
                 raise ValueError("each fight needs nearby combat units on both sides")
             sides.append(entries)
@@ -2023,15 +2030,17 @@ def parse_fights(sc):
     return out
 
 
-def fight_sites(terrain, count, home=None):
+def fight_sites(terrain, count, home=None, *, formations=()):
     """Greedily spread fights across separate walkable areas, away from the starts."""
     candidates = []
+    # Keep the original clear patch and check additional ground spawn cells.
+    offsets = [(dx, dy) for dx in range(-7, 8) for dy in range(-4, 5)]
     for x in range(20, terrain.w - 19, 4):
         for y in range(18, terrain.h - 17, 4):
             if terrain.near_start(x, y, min_dist=26):
                 continue
             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
-                   for dx in range(-7, 8) for dy in range(-4, 5)):
+                   for dx, dy in offsets):
                 candidates.append((x, y))
     selected = [(home.cx, home.cy)] if home else []
     mid = (terrain.w / 2, terrain.h / 2)
@@ -2040,7 +2049,18 @@ def fight_sites(terrain, count, home=None):
             if not selected:
                 return -math.dist(point, mid)
             return min(math.dist(point, other) for other in selected)
-        best = max(candidates, key=clearance, default=None)
+        # Keep the first site independent of any additional fights in the trial.
+        available = candidates
+        if formations:
+            src, own, enemy = formations[len(selected)]
+            if src.get("drill_id"):
+                extra = {(round(dx), round(dy)) for name, _, dx, dy in own + enemy
+                         if UNIT_IDS[name] not in AIR_UNIT_IDS
+                         and (abs(dx) > 7 or abs(dy) > 4)}
+                available = [(x, y) for x, y in candidates
+                             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
+                                    for dx, dy in extra)]
+        best = max(available, key=clearance, default=None)
         if best is None or (selected and clearance(best) < 36):
             raise ValueError("map lacks separate walkable sites for all fights")
         selected.append(best)
@@ -2103,6 +2123,8 @@ class ConcurrentFights:
                    "local_orders": 0, "first_local_order": None, "shared_orders": 0,
                    "distant_moves": 0, "distant_attack_moves": 0,
                    "result": "unresolved", "positions": []}
+            if source.get("expected_abilities"):
+                row["accepted_abilities"] = {}
             for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
                 local = [u for u in units if self.nearest(u) == i]
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in plan for _ in range(n))
@@ -2172,6 +2194,12 @@ class ConcurrentFights:
         shared = sum(not team.isdisjoint(issued) for team, _ in self.teams) > 1
         for (own, enemy), row in zip(self.teams, self.rows):
             if row["result"] == "unresolved" and not own.isdisjoint(issued):
+                # The proxy passes only accepted orders. Attribute them by actor,
+                # even when several sites share one command.
+                if cmd.ability_id in row["source"].get("expected_abilities", ()):
+                    counts = row["accepted_abilities"]
+                    key = str(cmd.ability_id)
+                    counts[key] = counts.get(key, 0) + len(issued & own)
                 row["shared_orders"] += int(shared)
                 target = cmd.WhichOneof("target")
                 point = cmd.target_world_space_pos if target == "target_world_space_pos" else None
@@ -2252,10 +2280,13 @@ class ConcurrentFights:
                         if u.tag not in self.fired:
                             self.fired.add(u.tag)
                             row[side + "_shooters"] += 1
-                row[side + "_alive"] = len(units)
+                # Support contributes to value traded but cannot hold a fight alone.
+                fighters = [u for u in units if u.unit_type not in PURE_UNARMED_IDS]
+                row[side + "_alive"] = len(fighters)
+                row[side + "_support"] = len(units) - len(fighters)
                 row[side + "_lost"] = row[side + "_start"] - units_total_value(units)
                 row[side + "_on_site"] = sum(
-                    math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12 for u in units
+                    math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12 for u in fighters
                 )
             if self.raid and i == 0:
                 # Evacuation is allowed. Track original workers even after the raiders die.
@@ -8662,7 +8693,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 home = dstate["p1_main_mineral_site"]
                                                 if not home:
                                                     raise ValueError("no home mineral line for defense")
-                                            sites = fight_sites(an, len(scen.fights), home)
+                                            sites = fight_sites(an, len(scen.fights), home, formations=scen.fights)
                                             dstate["concurrent"] = ConcurrentFights(scen, sites)
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)

@@ -25,6 +25,7 @@ from mine_fights import (
     stack_recovery,
     swap_field,
 )
+from mix_drills import compose, isolated_drill
 
 spec = importlib.util.spec_from_file_location(
     "simultaneous", Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
@@ -727,6 +728,149 @@ class ConcurrentTests(unittest.TestCase):
         self.assertIsNone(row["pro_enemy_hall_distance"])
         self.assertEqual(json.loads(row["pro_our_excess_deaths"]), {"Marine": 1})
         self.assertEqual(json.loads(row["pro_enemy_excess_deaths"]), {"Roach": 1})
+
+    def original(self, name, **kwargs):
+        return dict(
+            self.fights[0],
+            id=name,
+            category="combat",
+            our_race="Terran",
+            enemy_race="Zerg",
+            max_loops=kwargs.pop("max_loops", 560),
+            **kwargs,
+        )
+
+    def test_mix_preserves_originals_and_avoids_repeated_games(self):
+        drills = [self.original("a"), self.original("b")]
+        groups = {("TvZ", "pro"): self.fights}
+        rows, blocked = compose(arena, drills, groups, 3, 1, True)
+        self.assertFalse(blocked)
+        self.assertEqual(rows, compose(arena, drills, groups, 3, 1, True)[0])
+        (row,) = rows
+        self.assertTrue(row["home_workers"])
+        self.assertEqual(
+            [f["source"].get("drill_id") for f in row["fights"]], ["a", "b", None]
+        )
+        solo = isolated_drill(row)
+        self.assertEqual(arena.parse_fights(solo), arena.parse_fights(row)[:1])
+        self.assertTrue(solo["allow_macro"])
+        self.assertFalse(compose(arena, drills, groups, 4, 1)[0])
+        (pair,) = compose(arena, drills, {}, 2, 1, picks=["b"])[0]
+        self.assertEqual(pair["fights"][0]["source"]["drill_id"], "b")
+
+    def test_incompatible_drills_remain_separate(self):
+        for changes in (
+            {"p1_upgrades": ["Stim"]},
+            {"p2_upgrades": ["Burrow"]},
+            {"max_loops": 800},
+            {"terrain": "ramp"},
+            {"p1_energy": 150},
+            {"scoring_mode": "escape"},
+            {"p1_units": [["medivac", 1, 1, 0]]},
+            {"p2_units": [["zergling", 1, 1, 0], ["creep-tumor-burrowed", 1, 1, 2]]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                compose(
+                    arena,
+                    [self.original("a"), self.original("b", **changes)],
+                    {},
+                    2,
+                    1,
+                    picks=["a", "b"],
+                )
+
+    def test_shared_upgrades_are_explicit_and_preserved_in_control(self):
+        drills = [
+            self.original("a", p1_upgrades=["Stim"]),
+            self.original("b", p2_upgrades=["Burrow"]),
+        ]
+        (row,) = compose(
+            arena, drills, {}, 2, 1, picks=["a", "b"], share_upgrades=True
+        )[0]
+        self.assertEqual(row["p1_upgrades"], ["Stim"])
+        self.assertEqual(row["p2_upgrades"], ["Burrow"])
+        self.assertEqual(row["fights"][0]["source"]["extra_p2_upgrades"], ["Burrow"])
+        self.assertEqual(row["fights"][1]["source"]["extra_p1_upgrades"], ["Stim"])
+        self.assertEqual(isolated_drill(row)["p2_upgrades"], ["Burrow"])
+        self.assertNotIn("p2_upgrades", drills[0])
+
+    def test_mixed_control_tracks_local_abilities_and_support(self):
+        units = self.fights[0]["p1_units"] + [["medivac", 1, 0, 1]]
+        drills = [
+            self.original("a", p1_units=units, expected_abilities=[3675]),
+            self.original("b", expected_abilities=[3675], min_expected_casts=2),
+        ]
+        (row,) = compose(arena, drills, {}, 2, 1)[0]
+
+        def run(spec):
+            fs = arena.parse_fights(spec)
+            trial = arena.ConcurrentFights(
+                NS(fights=fs, home_workers=False, allow_macro=False),
+                [arena.ArenaSite("open", x, 20) for x in (41, 91)[: len(fs)]],
+            )
+            ours = self.ours[: len(fs)] + [unit(9, "medivac", 41)]
+            enemy = self.enemy[: len(fs)]
+            trial.start(ours, enemy, 100)
+            trial.observe(ours, enemy, NS(game_loop=100))
+            cmd = NS(unit_tags=[1, 2], ability_id=3675, WhichOneof=lambda _: None)
+            trial.command(cmd, 104)
+            trial.observe(ours[1:], enemy, NS(game_loop=108))
+            trial.command(
+                NS(unit_tags=[1], ability_id=3675, WhichOneof=lambda _: None), 112
+            )
+            return {
+                "id": spec["id"],
+                "concurrent": trial.report(),
+                "revision": "a",
+                "engine": "SC2",
+                "effective_map": "m",
+                "duel_seed": 10,
+                "p1_start_xy": [1, 2],
+                "start_loop": 100,
+                "race": "Terran",
+                "enemy_race": "Zerg",
+                "applied_p1_upgrade_ids": [],
+                "applied_p2_upgrade_ids": [],
+                "end_reason": "max_loops",
+                "allow_macro": False,
+                "opponent_mode": "dummy",
+                "p1_upgrades": [],
+                "p2_upgrades": [],
+            }
+
+        full = run(row)
+        first, second = summarize([row], [full])
+        self.assertEqual(source_counts([first, second]), (0, 0))
+        self.assertEqual(first["our_support"], 1)
+        self.assertEqual(first["result"], "loss")
+        self.assertTrue(first["met_cast_count"])
+        self.assertFalse(second["met_cast_count"])
+        self.assertEqual(json.loads(first["accepted_abilities"]), {"3675": 1})
+        control = run(isolated_drill(row))
+        (matched,) = compare([row], [control], [full], alone=True)
+        self.assertFalse(matched["excluded"])
+        with self.assertRaises(ValueError):
+            list(summarize([row], [dict(full, p1_upgrades=["Stim"])]))
+
+        macro = dict(row, allow_macro=True)
+        played = dict(
+            full,
+            allow_macro=True,
+            start_loop=100,
+            end_loop=660,
+            end_reason="economy_window_complete",
+        )
+        played["concurrent"]["macro"] = {
+            "workers_start": 8,
+            "workers_end": 8,
+            "mining_end": 7,
+            "mined": 185,
+        }
+        first, second = summarize([macro], [played])
+        self.assertEqual(first["mined"], 185)
+        self.assertIsNone(second["mined"])
+        with self.assertRaises(ValueError):
+            list(summarize([macro], [dict(played, end_loop=656)]))
 
     def test_map_capacity(self):
         terrain = NS(

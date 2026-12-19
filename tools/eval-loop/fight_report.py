@@ -60,6 +60,14 @@ def summarize(catalog, games):
             or game["opponent_mode"] != "dummy"
         ):
             raise ValueError(f"{sid} changed macro or opponent settings")
+        if spec.get("source") == "mixed-drills":
+            for side in ("p1", "p2"):
+                planned = sorted(spec[side + "_upgrades"])
+                applied = game.get(f"applied_{side}_upgrade_ids", [])
+                if sorted(game[side + "_upgrades"]) != planned or len(
+                    set(applied)
+                ) != len(planned):
+                    raise ValueError(f"{sid} changed upgrades")
         report = game["concurrent"]
         fronts = report["fights"]
         if not report["valid"] or len(fronts) != len(spec["fights"]):
@@ -73,8 +81,23 @@ def summarize(catalog, games):
                 return ", ".join(f"{n} {name}" for name, n, *_ in planned[key])
 
             raid = src.get("objective") == "protect_workers"
-            macro = report.get("macro", {}) if raid else {}
-            duration = game["end_loop"] - game["start_loop"] if raid else None
+            # Export the shared economy once per mixed game, beside the control site.
+            economy = (
+                i == 1 and spec.get("source") == "mixed-drills" and spec["allow_macro"]
+            )
+            macro = report.get("macro", {}) if raid or economy else {}
+            duration = (
+                game["end_loop"] - game["start_loop"] if raid or economy else None
+            )
+            if economy and (
+                macro.get("workers_start") != 8
+                or duration != spec["max_loops"]
+                or game["end_reason"] != "economy_window_complete"
+                or any(
+                    macro.get(k) is None for k in ("workers_end", "mining_end", "mined")
+                )
+            ):
+                raise ValueError(f"{sid} missing full mining window")
             if raid and (
                 macro.get("mining_start") != 8
                 or not (0 < duration <= spec["max_loops"])
@@ -100,7 +123,26 @@ def summarize(catalog, games):
                         raise ValueError(f"{sid} missing withdrawal order")
                 elif not delay <= issued <= duration:
                     raise ValueError(f"{sid} withdrawal outside the scheduled window")
+            expected = src.get("expected_abilities", [])
+            casts = front.get("accepted_abilities")
+            if expected and casts is None:
+                raise ValueError(f"{sid} missing site ability evidence")
             yield {
+                "drill_id": src.get("drill_id"),
+                "drill_category": src.get("category"),
+                "expected_abilities": expected or None,
+                "accepted_abilities": json.dumps(casts, sort_keys=True)
+                if expected
+                else None,
+                "met_cast_count": sum(casts.values()) >= src["min_expected_casts"]
+                if expected
+                else None,
+                "our_support": front.get("ours_support"),
+                "enemy_support": front.get("enemy_support"),
+                "added_our_upgrades": src.get("extra_p1_upgrades"),
+                "added_enemy_upgrades": src.get("extra_p2_upgrades"),
+                "our_upgrades": game.get("p1_upgrades"),
+                "enemy_upgrades": game.get("p2_upgrades"),
                 "objective": src.get("objective", "hold"),
                 "game_end": game["end_reason"],
                 "economy_loops": duration,
@@ -134,11 +176,11 @@ def summarize(catalog, games):
                 "orders": front["orders"],
                 **{k: front.get(k) for k in WEAPON_FIELDS},
                 "end_loop": front.get("end_loop"),
-                "source_replay": src["key"],
-                "pro_side": src["side"],
-                "players": " vs ".join(src["players"]),
-                "year": src["year"],
-                "patch": src["patch"],
+                "source_replay": src.get("key"),
+                "pro_side": src.get("side"),
+                "players": " vs ".join(src.get("players", [])) or None,
+                "year": src.get("year"),
+                "patch": src.get("patch"),
                 "pro_victim": src.get("victim"),
                 "pro_killer": src.get("killer"),
                 "planned_withdrawal": src.get("withdraw_after"),
@@ -146,10 +188,10 @@ def summarize(catalog, games):
                 "pull_order": front.get("pull_order"),
                 "pro_next_loop": src.get("next_loop"),
                 "pro_hall_xy": src.get("hall_xy"),
-                "pro_map": src["map"],
-                "sample_loop": src["loop"],
-                "loss_loop": src["loss_loop"],
-                "pro_xy": src["xy"],
+                "pro_map": src.get("map"),
+                "sample_loop": src.get("loop"),
+                "loss_loop": src.get("loss_loop"),
+                "pro_xy": src.get("xy"),
                 "arena_xy": front["site"],
                 "seed": game.get("duel_seed"),
                 "start": game.get("p1_start_xy"),
@@ -169,7 +211,8 @@ def annotate_sources(rows, catalog, folder):
     groups = defaultdict(list)
     plans = {s["id"]: s["fights"] for s in catalog}
     for row in rows:
-        groups[row["source_replay"]].append(row)
+        if not row.get("drill_id"):
+            groups[row["source_replay"]].append(row)
     for key, group in groups.items():
         game = load(folder, key)
         halls = list(hall_sites(game))
@@ -190,6 +233,7 @@ def source_counts(rows):
     contacts = Counter(
         (r["source_replay"], r["pro_side"], r["sample_loop"], tuple(r["pro_xy"]))
         for r in rows
+        if not r.get("drill_id")
     )
     return len(contacts), max(contacts.values(), default=0)
 
@@ -299,10 +343,14 @@ def compare(catalog, baseline, candidate, *, alone=False):
             raise ValueError("each arm requires one identified revision")
     if alone:
         from mine_fights import isolated_raid
+        from mix_drills import isolated_drill
 
         if baseline[0]["revision"] != candidate[0]["revision"]:
-            raise ValueError("isolated raids require the same bot revision")
-        plan = [isolated_raid(s) for s in catalog]
+            raise ValueError("isolated controls require the same bot revision")
+        plan = [
+            isolated_drill(s) if s.get("source") == "mixed-drills" else isolated_raid(s)
+            for s in catalog
+        ]
         names = {single["id"]: full["id"] for single, full in zip(plan, catalog)}
     else:
         plan = catalog
@@ -314,7 +362,7 @@ def compare(catalog, baseline, candidate, *, alone=False):
     rejected = {}
     for sid, game in trials.items():
         if alone:
-            # The intervention is the extra battle. Only the home start must match.
+            # The intervention is the extra battle. Compare the first site in both arms.
             report = game["concurrent"]
             game = {**game, "concurrent": {**report, "fights": report["fights"][:1]}}
         rejected[sid] = mismatch(controls[sid], game)
@@ -336,6 +384,8 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "prior_home_destroyed": prior["home_destroyed"],
             "prior_home_loss_observed": prior["home_loss_observed"],
             "prior_economy_loops": prior["economy_loops"],
+            "prior_accepted_abilities": prior["accepted_abilities"],
+            "prior_met_cast_count": prior["met_cast_count"],
             "prior_result": prior["result"],
             "prior_reason": prior["reason"],
             "prior_our_value_lost": prior["our_value_lost"],
@@ -369,6 +419,8 @@ def with_repeat(catalog, baseline, candidate, repeat):
                     *RECOVERY_FIELDS,
                     *WEAPON_FIELDS,
                     "pull_order",
+                    "accepted_abilities",
+                    "met_cast_count",
                     "game_end",
                     "economy_loops",
                     "result",
@@ -391,7 +443,7 @@ if __name__ == "__main__":
         "--alone",
         nargs="+",
         type=Path,
-        help="isolated worker raid reports for the same revision",
+        help="isolated first drill or worker raid reports for the same revision",
     )
     choice.add_argument(
         "--baseline",
@@ -461,6 +513,18 @@ if __name__ == "__main__":
                 Counter(r["excluded"] for r in rows if r["site"] == 1 and r["excluded"])
             ),
         )
+        abilities = [r for r in rows if not r["excluded"] and r["expected_abilities"]]
+        if abilities:
+            print("Expected ability counts, matched drills", len(abilities), "checked")
+            for r in abilities:
+                if r["prior_met_cast_count"] != r["met_cast_count"]:
+                    print(
+                        r["drill_id"],
+                        r["exercise"],
+                        r["prior_accepted_abilities"],
+                        "to",
+                        r["accepted_abilities"],
+                    )
         raids = [
             r for r in rows if r["objective"] == "protect_workers" and not r["excluded"]
         ]
@@ -507,7 +571,9 @@ if __name__ == "__main__":
     if args.play:
         annotate_sources(rows, catalog, args.play)
     with args.output.open("w", newline="") as dst:
-        writer = csv.DictWriter(dst, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(
+            dst, fieldnames=list(dict.fromkeys(k for row in rows for k in row))
+        )
         writer.writeheader()
         writer.writerows(rows)
     if args.alone:
@@ -532,12 +598,22 @@ if __name__ == "__main__":
                         len(scored),
                         "groups without a local order showed weapon activity",
                     )
+                legacy = [r for r in group if r["drill_id"]]
+                if legacy:
+                    print(
+                        n,
+                        "sites,",
+                        len(legacy),
+                        "existing drill attempts,",
+                        len({r["drill_id"] for r in legacy}),
+                        "distinct drills",
+                    )
                 unique, peak_uses = source_counts(group)
                 print(
                     n,
                     "sites,",
                     objective,
-                    len(group),
+                    len(group) - len(legacy),
                     "attempts from",
                     unique,
                     "distinct pro contacts, most uses of one contact",
