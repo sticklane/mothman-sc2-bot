@@ -6,6 +6,16 @@ import json
 from collections import Counter
 from pathlib import Path
 
+RAID_FIELDS = (
+    "mining_start",
+    "original_workers_end",
+    "original_mining_end",
+    "first_worker_missing",
+    "workers_end",
+    "mining_end",
+    "mined",
+)
+
 
 def summarize(catalog, games):
     plan = {row["id"]: row for row in catalog}
@@ -40,14 +50,31 @@ def summarize(catalog, games):
             def army(key, planned=planned):
                 return ", ".join(f"{n} {name}" for name, n, *_ in planned[key])
 
+            raid = src.get("objective") == "protect_workers"
+            macro = report.get("macro", {}) if raid else {}
+            if raid and (
+                macro.get("mining_start") != 8
+                or game["end_loop"] - game["start_loop"] != spec["max_loops"]
+                or game["end_reason"] != "economy_window_complete"
+                or any(
+                    macro.get(k) is None
+                    for k in RAID_FIELDS
+                    if k != "first_worker_missing"
+                )
+            ):
+                raise ValueError(f"{sid} missing worker defense measurements")
             yield {
+                "objective": src.get("objective", "hold"),
+                **{k: macro.get(k) for k in RAID_FIELDS},
                 "exercise": sid,
                 "site": i,
                 "simultaneous_damage": report["peak_damage_fronts_22_loops"],
                 "total_sites": len(fronts),
                 "result": front["result"],
                 "reason": front.get("reason", "unresolved"),
-                "ours": army("p1_units"),
+                "ours": ", ".join(
+                    filter(None, ["8 workers" if raid else "", army("p1_units")])
+                ),
                 "opponent": army("p2_units"),
                 "our_value_lost": front["ours_lost"],
                 "enemy_value_lost": front["enemy_lost"],
@@ -63,7 +90,11 @@ def summarize(catalog, games):
                 "source_replay": src["key"],
                 "pro_side": src["side"],
                 "players": " vs ".join(src["players"]),
+                "year": src["year"],
                 "patch": src["patch"],
+                "pro_victim": src.get("victim"),
+                "pro_killer": src.get("killer"),
+                "pro_hall_xy": src.get("hall_xy"),
                 "pro_map": src["map"],
                 "sample_loop": src["loop"],
                 "loss_loop": src["loss_loop"],
@@ -121,24 +152,44 @@ def mismatch(left, right):
     return ""
 
 
-def compare(catalog, baseline, candidate):
+def compare(catalog, baseline, candidate, *, alone=False):
     for arm in (baseline, candidate):
         revisions = {s.get("revision") for s in arm}
         if len(revisions) != 1 or not all(revisions):
             raise ValueError("each arm requires one identified revision")
-    old = {(r["exercise"], r["site"]): r for r in summarize(catalog, baseline)}
+    if alone:
+        from mine_fights import isolated_raid
+
+        if baseline[0]["revision"] != candidate[0]["revision"]:
+            raise ValueError("isolated raids require the same bot revision")
+        plan = [isolated_raid(s) for s in catalog]
+        names = {single["id"]: full["id"] for single, full in zip(plan, catalog)}
+    else:
+        plan = catalog
+        names = {s["id"]: s["id"] for s in catalog}
+    old = {(names[r["exercise"]], r["site"]): r for r in summarize(plan, baseline)}
     rows = list(summarize(catalog, candidate))
-    controls = {g["id"]: g for g in baseline}
+    controls = {names[g["id"]]: g for g in baseline}
     trials = {g["id"]: g for g in candidate}
-    rejected = {sid: mismatch(controls[sid], game) for sid, game in trials.items()}
+    rejected = {}
+    for sid, game in trials.items():
+        if alone:
+            # The intervention is the extra battle. Only the home start must match.
+            report = game["concurrent"]
+            game = {**game, "concurrent": {**report, "fights": report["fights"][:1]}}
+        rejected[sid] = mismatch(controls[sid], game)
     for row in rows:
         sid = row["exercise"]
+        if alone and row["site"] != 1:
+            continue
         prior = old[sid, row["site"]]
         yield {
             **row,
+            "comparison": "alone vs concurrent" if alone else "baseline vs candidate",
             "baseline": controls[sid]["revision"],
             "candidate": trials[sid]["revision"],
             "excluded": rejected[sid],
+            **{f"prior_{k}": prior[k] for k in RAID_FIELDS},
             "prior_result": prior["result"],
             "prior_reason": prior["reason"],
             "prior_our_value_lost": prior["our_value_lost"],
@@ -156,7 +207,14 @@ if __name__ == "__main__":
     parser.add_argument("catalog", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("reports", nargs="+", type=Path)
-    parser.add_argument(
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--alone",
+        nargs="+",
+        type=Path,
+        help="isolated worker raid reports for the same revision",
+    )
+    choice.add_argument(
         "--baseline",
         nargs="+",
         type=Path,
@@ -165,8 +223,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     games = load_games(args.reports)
     catalog = json.loads(args.catalog.read_text())["scenarios"]
-    if args.baseline:
-        rows = list(compare(catalog, load_games(args.baseline), games))
+    if not catalog:
+        parser.error("no exercises in catalog")
+    if args.baseline or args.alone:
+        rows = list(
+            compare(
+                catalog,
+                load_games(args.baseline or args.alone),
+                games,
+                alone=bool(args.alone),
+            )
+        )
         print(
             "Matched site win changes",
             dict(Counter(r["win_delta"] for r in rows if not r["excluded"])),
@@ -177,6 +244,17 @@ if __name__ == "__main__":
                 Counter(r["excluded"] for r in rows if r["site"] == 1 and r["excluded"])
             ),
         )
+        raids = [
+            r for r in rows if r["objective"] == "protect_workers" and not r["excluded"]
+        ]
+        if raids:
+            print(len(raids), "matched mineral lines, prior and current totals")
+            for key in ("original_workers_end", "original_mining_end", "mined"):
+                print(
+                    key,
+                    sum(r["prior_" + key] for r in raids),
+                    sum(r[key] for r in raids),
+                )
         print("All candidate exercises including unmatched starts")
     else:
         rows = list(summarize(catalog, games))
@@ -184,6 +262,8 @@ if __name__ == "__main__":
         writer = csv.DictWriter(dst, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    if args.alone:
+        rows = list(summarize(catalog, games))
     for n in sorted({r["total_sites"] for r in rows}):
         local = [r for r in rows if r["total_sites"] == n]
         peak = sum(r["site"] == 1 and r["simultaneous_damage"] == n for r in local)

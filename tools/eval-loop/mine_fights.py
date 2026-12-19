@@ -6,8 +6,10 @@ import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from clips import WORKERS
 from play_review import exclusion
 from replay_archive import OUTPUT, load
+from situations import hall_sites
 
 # Only mobile units that can fight each other on the ground without setup.
 ROSTER = {
@@ -33,13 +35,18 @@ ROSTER = {
 RACES = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
 
 
-def contacts(g, key):
-    """Anchor each site to a casualty, never fill in unobserved units."""
-    races = [g["bases"][str(side)][0] for side in (1, 2)]
+def position_samples(g):
     samples = defaultdict(dict)
     for loop, side, name, x, y, tag in g["positions"]:
         if side in (1, 2):
             samples[loop][tag] = (side, name, x, y)
+    return samples
+
+
+def contacts(g, key):
+    """Anchor each site to a casualty, never fill in unobserved units."""
+    races = [g["bases"][str(side)][0] for side in (1, 2)]
+    samples = position_samples(g)
     losses = defaultdict(list)
     for loop, side, name, x, y, killer, building in g["kills"]:
         if (
@@ -97,18 +104,103 @@ def contacts(g, key):
                 )
 
 
-def mine(folder):
+def raids(g, key, groups):
+    """Pair a worker kill at a completed live base with a distant fight at the same sample."""
+    halls = list(hall_sites(g))
+    samples = position_samples(g)
+    seen = set()
+    for when, side, victim, x, y, killer, _ in g["kills"]:
+        if side not in (1, 2) or victim not in WORKERS:
+            continue
+        tick = round(when / 240) * 240
+        if (tick, side) in seen:
+            continue
+        match = "v".join(g["bases"][str(i)][0] for i in (side, 3 - side))
+        distant = [
+            f
+            for f in groups.get((match, key, tick, side), ())
+            if math.dist(f["source"]["xy"], (x, y)) >= 32
+        ]
+        if not distant or killer not in ROSTER[match[-1]]:
+            continue
+        base = next(
+            (
+                b
+                for first, last, b in halls
+                if b[1] == side
+                and b[5] is not None
+                and max(first, b[5]) <= min(tick, when)
+                and max(tick, when) < last
+                and (b[6] is None or b[6] > max(tick, when))
+                and math.dist((x, y), b[3:5]) <= 12
+            ),
+            None,
+        )
+        if not base:
+            continue
+        local = [u for u in samples[tick].values() if math.dist((x, y), u[2:]) <= 11]
+        guards = Counter(u[1] for u in local if u[0] == side and u[1] not in WORKERS)
+        attackers = Counter(u[1] for u in local if u[0] != side)
+        if not attackers[killer] or any(
+            sum(c.values()) > 9 or len(c) > 3 or not c.keys() <= ROSTER[r].keys()
+            for c, r in ((guards, match[0]), (attackers, match[-1]))
+        ):
+            continue
+        source = dict(
+            distant[0]["source"],
+            objective="protect_workers",
+            loss_loop=when,
+            xy=[x, y],
+            hall_xy=base[3:5],
+            victim=victim,
+            killer=killer,
+        )
+        home = {
+            "source": source,
+            "p1_units": [
+                [ROSTER[match[0]][u], n, -3, 2 * j - 2]
+                for j, (u, n) in enumerate(sorted(guards.items()))
+            ],
+            "p2_units": [
+                [ROSTER[match[-1]][u], n, 1, 5 - j]
+                for j, (u, n) in enumerate(sorted(attackers.items()))
+            ],
+        }
+        row = scenario(match, [home, *distant[:4]], "raid", macro=True)
+        row["id"] += f"-{key[3:15]}-{tick}-{side}"
+        row["description"] = "Protect the mineral line while holding distant positions."
+        seen.add((tick, side))
+        yield row
+
+
+def isolated_raid(row):
+    if (
+        len(row["fights"]) < 2
+        or row["fights"][0]["source"].get("objective") != "protect_workers"
+    ):
+        raise ValueError("expected a raid during combat")
+    return {
+        **row,
+        "id": row["id"] + "-alone",
+        "fights": row["fights"][:1],
+        "description": "Protect the same mineral line without distant combat.",
+    }
+
+
+def mine(folder, *, raid_rows=None, since=2024):
     by_game = defaultdict(list)
     games = sorted(
         {r["key"] for r in json.loads((folder / "players.json").read_text())["rows"]}
     )
     for key in games:
         g = load(folder, key)
-        if exclusion(g):
+        if exclusion(g) or g["year"] < since:
             continue
         for matchup, fight in contacts(g, key):
             s = fight["source"]
             by_game[(matchup, key, s["loop"], s["side"])].append(fight)
+        if raid_rows is not None:
+            raid_rows.extend(raids(g, key, by_game))
     return by_game
 
 
@@ -128,7 +220,7 @@ def scenario(match, fronts, mode, macro=False):
         "source": "pro-tracker",
         "category": "regression",
         "allow_macro": macro,
-        "home_workers": mode == "economy",
+        "home_workers": mode in ("economy", "raid"),
         "max_loops": 560,
         "fights": fronts,
     }
@@ -184,10 +276,23 @@ if __name__ == "__main__":
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--play", type=Path, default=OUTPUT)
     parser.add_argument("--since", type=int, choices=[2024, 2025, 2026], default=2025)
+    parser.add_argument(
+        "--raids", action="store_true", help="worker defense during distant combat"
+    )
+    parser.add_argument(
+        "--alone", action="store_true", help="omit distant fights from raid controls"
+    )
     args = parser.parse_args()
-    groups = mine(args.play)
-    groups = {k: v for k, v in groups.items() if v[0]["source"]["year"] >= args.since}
-    scenarios = exercises(groups)
+    if args.alone and not args.raids:
+        parser.error("--alone requires --raids")
+    scenarios = []
+    groups = mine(
+        args.play, raid_rows=scenarios if args.raids else None, since=args.since
+    )
+    if not args.raids:
+        scenarios = exercises(groups)
+    if args.alone:
+        scenarios = [isolated_raid(s) for s in scenarios]
     args.catalog.write_text(
         json.dumps({"schema_version": 3, "scenarios": scenarios}, indent=2) + "\n"
     )
@@ -197,5 +302,5 @@ if __name__ == "__main__":
         sum(len(v) > 1 for v in groups.values()) // 2,
         "with multiple locations,",
         len(scenarios),
-        "exercises across both perspectives",
+        "raid exercises" if args.raids else "exercises across both perspectives",
     )

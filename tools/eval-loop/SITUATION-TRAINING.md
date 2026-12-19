@@ -1195,3 +1195,41 @@ python3 -B tools/eval-loop/fight_report.py "$out/catalog.json" "$out/paired.csv"
 The arena waits for the same setup boundary before spawning the groups. The comparison checks the actual combat start loop, spawn, both armies' positions at every site, upgrades, races, engine, map and seed. A single mismatched location excludes the whole exercise because each site competes for the same attention. Excluded rows retain the reason and have an empty win delta. Compare actual outcomes as well as wins. For example, an unresolved fight and a lost fight both score zero wins.
 
 Report observed pairs separately from composites. Count repeated local forces once when measuring novelty. The larger drills reuse their smaller subsets. Both perspectives, macro controls and repeats on another spawn also share source material. Keep those dependencies in mind when judging how well a change might transfer to ladder games.
+
+### How much does a second fight cost at home?
+
+Use the same compiled snapshot and arena directory as above. A worker death must occur within 12 map units of a completed, live town hall. The tracker must show the killer's unit type nearby and a separate engagement at least 32 units away at the same sample. The two casualty times can differ by up to 240 loops. Count actual overlap in the drill using `simultaneous_damage`. Save the source replay, patch and game time with each result.
+
+The arena starts eight workers gathering at the main. It spawns the recorded raiders and any recorded guards in standard positions. The real base could have had more workers or unseen defenders. The scripted raiders prioritize visible original workers nearby. Evacuation is allowed. The control removes the distant fight and keeps the bot, home forces and starting positions fixed.
+
+```bash
+raid_dir=$(mktemp -d "$arena/eval-loop/runtime/checks/raids.XXXXXX")
+python3 -B tools/eval-loop/mine_fights.py --raids "$raid_dir/both.json"
+python3 -B tools/eval-loop/mine_fights.py --raids --alone "$raid_dir/alone.json"
+run_raid_drills() {
+  local arm=$1
+  shift
+  python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+    --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+    --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 3377 --workers 3 \
+    --scenarios "$raid_dir/$arm.json" --out "$raid_dir/$arm-results.json" \
+    --stream-jsonl "$raid_dir/$arm.jsonl" --save-replays-dir "$raid_dir/$arm-replays" "$@"
+}
+run_raid_drills both
+python3 -B - "$raid_dir" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+games = json.loads((d / "both-results.json").read_text())["scenarios"]
+(d / "starts.json").write_text(json.dumps({s["id"] + "-alone": s["p1_start_xy"] for s in games}))
+PY
+run_raid_drills alone --start-file "$raid_dir/starts.json"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/pressure.csv" \
+  "$raid_dir/both-results.json" --alone "$raid_dir/alone-results.json"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/sites.csv" \
+  "$raid_dir/both-results.json"
+```
+
+Read one home row per matched pair in `pressure.csv`. Columns starting with `prior_` refer to defense alone. Compare the original workers still present, how many of those have mining orders and total minerals collected over 560 loops. Workers trained later can mask losses. A missing worker tag can also mean a morph. Check replay kills before attributing a death. A home win requires eliminating the raiders while retaining an original worker. If both sides remain, use the worker and mining measurements even when the result is unresolved. Join to the distant result in `sites.csv` by exercise ID.
+
+Use `--baseline` with two simultaneous runs to compare revisions. Keep that separate from `--alone`, which tests the effect of distant combat within one revision. Count source games separately from repeated situations. The default starts in 2025. For older validation add `--since 2024` to both mining commands and separate years by the source metadata in the catalog.

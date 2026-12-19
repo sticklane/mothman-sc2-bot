@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 from fight_report import compare, summarize
-from mine_fights import contacts, exercises, scenario
+from mine_fights import contacts, exercises, isolated_raid, raids, scenario
 
 spec = importlib.util.spec_from_file_location(
     "simultaneous", Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
@@ -61,6 +61,77 @@ class ConcurrentTests(unittest.TestCase):
         )
         self.trial.start(self.ours, self.enemy, 100)
         self.trial.observe(self.ours, self.enemy, NS(game_loop=100))
+
+    def test_live_base_and_sampled_raider_required(self):
+        g = game()
+        g["buildings"] = [[0, 1, "CommandCenter", 90, 20, 0, None, 17]]
+        g["kills"] += [[254, 1, "SCV", 90, 20, "Zergling", False]] * 2
+        key = self.fights[0]["source"]["key"]
+        groups = {("TvZ", key, 240, 1): self.fights}
+        (row,) = raids(g, key, groups)
+        home, field = row["fights"]
+        self.assertEqual(home["source"]["victim"], "SCV")
+        self.assertEqual(field["source"]["xy"], [40, 20])
+        self.assertTrue(row["allow_macro"])
+        self.assertEqual(isolated_raid(row)["fights"], [home])
+        for change in (
+            {"hall_moves": [[242, 1, 17, None, None]]},
+            {"buildings": [[0, 1, "CommandCenter", 90, 20, 245, None, 17]]},
+            {"buildings": [[0, 1, "CommandCenter", 90, 20, 0, 252, 17]]},
+            {"positions": g["positions"][:-1]},
+        ):
+            self.assertFalse(list(raids({**g, **change}, key, groups)))
+
+    def test_worker_raid_tracks_the_same_workers_after_evacuation(self):
+        from copy import deepcopy
+
+        row = deepcopy(self.row)
+        row["allow_macro"] = True
+        home = row["fights"][0]
+        home["source"]["objective"] = "protect_workers"
+        home["p1_units"] = []
+        single = isolated_raid(row)
+        spec = NS(
+            fights=arena.parse_fights(single), home_workers=True, allow_macro=True
+        )
+
+        def worker(tag, x=41):
+            w = unit(tag, "scv", x)
+            w.alliance = 1
+            w.orders = [NS(ability_id=3666)]
+            return w
+
+        workers = [worker(i) for i in range(10, 18)]
+
+        def begin():
+            trial = arena.ConcurrentFights(spec, [arena.ArenaSite("open", 41, 20)])
+            trial.start([], self.enemy[:1], 100, workers)
+            return trial
+
+        trial = begin()
+        self.assertTrue(trial.report()["valid"])
+        self.assertEqual(next(trial.attacks(self.enemy, workers[:1]))[1], 10)
+        workers[0].orders = []
+        self.assertFalse(begin().report()["valid"])
+        obs = NS(
+            game_loop=100,
+            raw_data=NS(units=workers),
+            score=NS(score_details=NS(collected_minerals=0)),
+        )
+        trial.observe([], self.enemy[:1], obs)
+        obs.raw_data.units = [worker(i, 88) for i in range(11, 19)]
+        obs.game_loop = 116
+        trial.observe([], self.enemy[:1], obs)
+        self.assertEqual(trial.rows[0]["result"], "unresolved")
+        self.assertEqual(trial.macro["original_workers_end"], 7)
+        self.assertEqual(trial.macro["workers_end"], 8)
+        self.assertEqual(trial.macro["first_worker_missing"], 16)
+        trial.observe([], [], obs)
+        self.assertTrue(trial.report()["all_won"])
+        with self.assertRaises(ValueError):
+            arena.parse_fights(dict(single, allow_macro=False))
+        with self.assertRaises(ValueError):
+            arena.parse_fights(dict(row, fights=row["fights"][::-1]))
 
     def test_mine_both_perspectives_without_duplicate_sites(self):
         rows = list(contacts(game(), "pro1"))
@@ -204,6 +275,62 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(deltas(new), [None, None])
         with self.assertRaises(ValueError):
             deltas({**new, "revision": None})
+
+    def test_only_compare_the_same_raid_with_and_without_distant_combat(self):
+        from copy import deepcopy
+
+        plan = deepcopy(self.row)
+        plan["allow_macro"] = True
+        plan["fights"][0]["source"]["objective"] = "protect_workers"
+        report = deepcopy(self.trial.report())
+        report["fights"][0]["source"] = plan["fights"][0]["source"]
+        report["macro"] = {
+            "mining_start": 8,
+            "original_workers_end": 4,
+            "original_mining_end": 3,
+            "mined": 100,
+            "workers_end": 5,
+            "mining_end": 4,
+        }
+        both = {
+            "id": plan["id"],
+            "revision": "one",
+            "concurrent": report,
+            "engine": "SC2",
+            "effective_map": "m",
+            "duel_seed": 42,
+            "p1_start_xy": [1, 2],
+            "race": "Terran",
+            "enemy_race": "Zerg",
+            "applied_p1_upgrade_ids": [],
+            "applied_p2_upgrade_ids": [],
+            "allow_macro": True,
+            "start_loop": 40,
+            "end_loop": 600,
+            "end_reason": "economy_window_complete",
+            "opponent_mode": "dummy",
+        }
+        single = deepcopy(both)
+        single["id"] = isolated_raid(plan)["id"]
+        single["concurrent"]["fights"].pop()
+        single["concurrent"]["macro"]["original_workers_end"] = 5
+
+        def pair():
+            (row,) = compare([plan], [single], [both], alone=True)
+            return row
+
+        row = pair()
+        self.assertEqual(row["excluded"], "")
+        self.assertEqual(row["prior_original_workers_end"], 5)
+        self.assertEqual(row["original_workers_end"], 4)
+        for field, value in (("end_loop", 596), ("revision", "two")):
+            old = single[field]
+            single[field] = value
+            with self.assertRaises(ValueError):
+                pair()
+            single[field] = old
+        single["concurrent"]["fights"][0]["positions"] = []
+        self.assertEqual(pair()["excluded"], "combat positions")
 
     def test_map_capacity(self):
         terrain = NS(

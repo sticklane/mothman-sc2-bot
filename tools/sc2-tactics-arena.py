@@ -1959,6 +1959,11 @@ def sample_feint_defenders(state, ours):
                 stats["zealot_peak"] = max(stats["zealot_peak"] or 0, distance)
 
 
+def worker_raid(scenario):
+    fights = getattr(scenario, "fights", ())
+    return bool(fights and fights[0][0].get("objective") == "protect_workers")
+
+
 def mining_spawn_loop(scenario, ready_loop):
     # At step size four, fresh two-base lobbies were ready at loops 8 to 16.
     # Wait before spawning workers so each side mines for the same interval.
@@ -1970,7 +1975,7 @@ def mining_spawn_loop(scenario, ready_loop):
 def mining_warmup_loops(scenario):
     # Paired raids need active Gather orders before the first cargo return
     # can redistribute workers. Keep the original single-line bank timing.
-    if scenario.p1_natural_units:
+    if scenario.p1_natural_units or worker_raid(scenario):
         return 8
     return 40 if scenario.p1_minerals > 0 else 48
 
@@ -1980,18 +1985,26 @@ def parse_fights(sc):
     if "fights" not in sc:
         return []
     groups = sc["fights"]
-    if not isinstance(groups, list) or not 2 <= len(groups) <= 5:
-        raise ValueError("expected two to five simultaneous fights")
+    if not isinstance(groups, list) or not 1 <= len(groups) <= 5:
+        raise ValueError("expected one to five fights")
+    if len(groups) == 1 and groups[0].get("source", {}).get("objective") != "protect_workers":
+        raise ValueError("only a worker defense control may omit the other fights")
     if (sc.get("terrain", "open") != "open" or sc.get("scoring_mode", "combat") != "combat"
             or any(sc.get(k) for k in ("p1_units", "p2_units", "use_main_base", "use_p2_main_base",
                                        "p1_natural_units", "p2_natural_units", "p1_loaded_transports",
                                        "p2_loaded_transports", "focus_check", "p1_starter_buildings"))):
         raise ValueError("use only local forces for simultaneous open combat")
     out = []
-    for group in groups:
+    for index, group in enumerate(groups):
+        home = group.get("source", {}).get("objective") == "protect_workers"
+        if home and (index != 0 or not sc.get("allow_macro")):
+            raise ValueError("worker defense needs the first site and an active economy")
         sides = []
         for side in ("p1_units", "p2_units"):
             entries = _parse_unit_entries(group.get(side, []), sc["id"], side)
+            if not entries and home and side == "p1_units":
+                sides.append([])
+                continue
             if not entries or any(
                 UNIT_IDS[name] not in COMBAT_IDS - STRUCTURE_IDS - PURE_UNARMED_IDS - WORKER_IDS
                 or n < 1 or not math.hypot(dx, dy) <= 6 for name, n, dx, dy in entries
@@ -2002,7 +2015,7 @@ def parse_fights(sc):
     return out
 
 
-def fight_sites(terrain, count):
+def fight_sites(terrain, count, home=None):
     """Greedily spread fights across separate walkable areas, away from the starts."""
     candidates = []
     for x in range(20, terrain.w - 19, 4):
@@ -2012,9 +2025,9 @@ def fight_sites(terrain, count):
             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
                    for dx in range(-7, 8) for dy in range(-4, 5)):
                 candidates.append((x, y))
-    selected = []
+    selected = [(home.cx, home.cy)] if home else []
     mid = (terrain.w / 2, terrain.h / 2)
-    for _ in range(count):
+    for _ in range(count - len(selected)):
         def clearance(point):
             if not selected:
                 return -math.dist(point, mid)
@@ -2023,7 +2036,10 @@ def fight_sites(terrain, count):
         if best is None or (selected and clearance(best) < 36):
             raise ValueError("map lacks separate walkable sites for all fights")
         selected.append(best)
-    return [ArenaSite("open", *xy) for xy in selected]
+    sites = [ArenaSite("open", *xy) for xy in selected]
+    if home:
+        sites[0] = home
+    return sites
 
 
 class ConcurrentFights:
@@ -2038,14 +2054,30 @@ class ConcurrentFights:
         self.errors = set()
         self.peak = 0
         self.macro = {"accepted": []} if spec.home_workers else {}
+        self.raid = worker_raid(spec)
+        self.workers = set()
         self.start_loop = None
 
     def nearest(self, u):
         p = (u.pos.x, u.pos.y)
         return min(range(len(self.centers)), key=lambda i: math.dist(p, self.centers[i]))
 
-    def start(self, ours, theirs, loop):
+    def start(self, ours, theirs, loop, raw=()):
         self.start_loop = loop
+        workers = []
+        if self.raid:
+            workers = [u for u in raw if u.alliance == 1 and u.unit_type in WORKER_IDS]
+            self.workers = {u.tag for u in workers}
+            self.macro["mining_start"] = sum(
+                bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS for w in workers
+            )
+            if self.macro["mining_start"] != 8:
+                self.errors.add("workers must be gathering before the raid")
+            if len(self.workers) != 8 or any(
+                math.dist((w.pos.x, w.pos.y), self.centers[0]) > 11 for w in workers
+            ):
+                self.errors.add("missing worker cohort at raid site")
+            ours = [u for u in ours if u.tag not in self.workers]
         for i, (source, own, enemy) in enumerate(self.spec.fights):
             teams = []
             row = {"site": self.centers[i], "source": source, "orders": 0,
@@ -2059,6 +2091,8 @@ class ConcurrentFights:
                     math.dist((u.pos.x, u.pos.y), self.centers[i]) > 11 for u in local
                 ):
                     self.errors.add(f"fight {i+1} {side} spawn mismatch")
+                if i == 0 and side == "ours":
+                    local.extend(workers)
                 teams.append({u.tag for u in local})
                 row["positions"].append(sorted((u.unit_type, u.pos.x, u.pos.y) for u in local))
                 row[side + "_start"] = units_total_value(local)
@@ -2072,6 +2106,8 @@ class ConcurrentFights:
                 continue
             targets = [u for u in visible if u.tag in own
                        and math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12]
+            if self.raid and i == 0:
+                targets = [u for u in targets if u.tag in self.workers] or targets
             target = min(targets, key=lambda u: u.health + u.shield, default=None)
             yield group, target.tag if target else None, self.centers[i]
 
@@ -2100,6 +2136,16 @@ class ConcurrentFights:
     def observe(self, ours, theirs, obs):
         elapsed = obs.game_loop - self.start_loop
         live = {u.tag: u for u in ours + theirs}
+        if self.raid:
+            starters = [u for u in obs.raw_data.units if u.alliance == 1
+                        and u.tag in self.workers and u.unit_type in WORKER_IDS]
+            live.update((u.tag, u) for u in starters)
+            self.macro["original_workers_end"] = len(starters)
+            self.macro["original_mining_end"] = sum(
+                bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS for w in starters
+            )
+            if len(starters) < len(self.workers):
+                self.macro.setdefault("first_worker_missing", elapsed)
         hp = {tag: u.health + u.shield for tag, u in live.items()}
         for i, ((own, enemy), row) in enumerate(zip(self.teams, self.rows)):
             if row["result"] != "unresolved":
@@ -2115,6 +2161,12 @@ class ConcurrentFights:
                 row[side + "_on_site"] = sum(
                     math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12 for u in units
                 )
+            if self.raid and i == 0:
+                # Evacuation is allowed. Track original workers even after the raiders die.
+                if not self.macro["original_workers_end"] or not row["enemy_alive"]:
+                    row.update(end_loop=elapsed, reason="raid ended",
+                               result="win" if self.macro["original_workers_end"] else "loss")
+                continue
             if not row["ours_alive"] or not row["enemy_alive"]:
                 row["end_loop"] = elapsed
                 row["result"] = "win" if row["ours_alive"] else "loss" if row["enemy_alive"] else "draw"
@@ -2862,6 +2914,9 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
         if fights:
             p1_u = [entry for _, own, _ in fights for entry in own]
             p2_u = [entry for _, _, enemy in fights for entry in enemy]
+            if fights[0][0].get("objective") == "protect_workers":
+                worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[our_race]
+                p1_u.append((worker, 8, -4, 0))
         p1_lt = _parse_loaded_transports(sc.get("p1_loaded_transports"), sid, "p1_loaded_transports")
         p2_lt = _parse_loaded_transports(sc.get("p2_loaded_transports"), sid, "p2_loaded_transports")
         p1_sb = _parse_starter_buildings(sc.get("p1_starter_buildings"), sid)
@@ -6393,6 +6448,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 scripted_move = False
                                 if scen_p2.fights:
                                     trial = dstate["concurrent"]
+                                    if trial.raid:
+                                        en_u.extend(u for u in obs.raw_data.units if u.alliance == 4
+                                                    and u.display_type == 1 and u.tag in trial.workers)
                                     for group, tag, xy in trial.attacks(my_u, en_u):
                                         target = ({"target_unit_tag": tag} if tag else
                                                   {"target_world_space_pos": common_pb2.Point2D(x=xy[0], y=xy[1])})
@@ -7415,7 +7473,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         p1_has_w = sc_w.use_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p1_units)
                                         p2_has_w = sc_w.use_p2_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p2_units)
                                         has_tumor = any(u == "creep-tumor-burrowed" for u, _, _, _ in (sc_w.p1_units + sc_w.p2_units))
-                                        return bool(p1_has_w or p2_has_w or has_tumor)
+                                        return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w))
 
                                     def _advance_pipeline(after_stage: str, sc_n: SkirmishSpec, cur_gl: int, obs_n: Any) -> None:
                                         """Uniform phase router: clearing -> upgrade -> pre_setup -> pre_bank -> mine_warmup -> preload -> spawning."""
@@ -8270,7 +8328,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             an, obs, dstate["p1_orig_th_pos"], dstate["p1_main_mineral_positions"]
                                         ) if scen.p1_natural_units else None)
                                         dbg_wu: list[Any] = []
-                                        if scen.use_main_base and dstate["p1_orig_th_pos"] is not None:
+                                        if (scen.use_main_base or worker_raid(scen)) and dstate["p1_orig_th_pos"] is not None:
                                             for uname, cnt, _dx, _dy in scen.p1_units:
                                                 if UNIT_IDS[uname] in WORKER_IDS:
                                                     w_pts = compute_per_patch_worker_positions(
@@ -8495,7 +8553,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             _spawn_side_entries(scen.p1_natural_units, 1, natural)
                                             _spawn_side_entries(scen.p2_natural_units, 2, natural)
                                         if scen.fights:
-                                            sites = fight_sites(an, len(scen.fights))
+                                            home = None
+                                            if worker_raid(scen):
+                                                home = dstate["p1_main_mineral_site"]
+                                                if not home:
+                                                    raise ValueError("no home mineral line for defense")
+                                            sites = fight_sites(an, len(scen.fights), home)
                                             dstate["concurrent"] = ConcurrentFights(scen, sites)
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)
@@ -8675,6 +8738,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         exp_p2 = sum(cnt for _, cnt, _, _ in scen.p2_units + scen.p2_natural_units) + sum(
                                             1 + sum(cc for _, cc in lt["cargo"]) for lt in scen.p2_loaded_transports
                                         )
+                                        if worker_raid(scen):
+                                            # Count the economy even in an isolated raid with no armed guard.
+                                            p1u = [u for u in p1u if u.unit_type not in WORKER_IDS]
+                                            p1u.extend(u for u in obs.raw_data.units
+                                                       if u.alliance == 1 and u.unit_type in WORKER_IDS)
                                         p1_tot_c = units_total_count(p1u)
                                         p2_tot_c = units_total_count(p2u)
                                         if dstate["p1_start_cnt"] == 0 and (
@@ -8682,7 +8750,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             or (gl >= dstate["phase_start_loop"] + 16 and p1u and (exp_p2 == 0 or p2u))
                                         ):
                                             if scen.fights:
-                                                dstate["concurrent"].start(p1u, p2u, gl)
+                                                dstate["concurrent"].start(p1u, p2u, gl, obs.raw_data.units)
                                             dstate["fight_start_loop"] = gl
                                             dstate["last_combat_event_loop"] = gl
                                             dstate["p1_fight_start_minerals"] = int(getattr(obs.player_common, "minerals", 0))
