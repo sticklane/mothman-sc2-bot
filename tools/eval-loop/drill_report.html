@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mothman · Tactical practice</title>
+<style>
+*{box-sizing:border-box}body{max-width:1140px;margin:auto;font:16px/1.55 system-ui,sans-serif;color:#162e35;background:#f5f6f3;padding:3vw}
+h1,h2,h3,p{margin:0 0 .55em}h1{font-size:clamp(1.9rem,4vw,3.2rem);line-height:1.14;letter-spacing:-.04em}
+h2{margin-top:1.6em;font-size:1.4rem}header{border-top:5px solid #08786c;padding-top:1em}p{max-width:84ch}
+small,.meta{color:#51666c}b{font-weight:650}strong{color:#08786c}em{color:#ab410d;font-style:normal;font-weight:620}
+.panel{background:white;border:1px solid #dce3e2;border-radius:10px;margin:12px 0;padding:16px}summary{cursor:pointer;overflow-wrap:anywhere}
+#cards,.tools{display:flex;gap:12px;flex-wrap:wrap}.tools{align-items:center;margin:16px 0}
+#cards div{flex:1;min-width:137px}#cards b{display:block;font-size:1.65em}
+input,select{font:inherit;padding:9px;border:1px solid #c1cecc;border-radius:5px;max-width:100%;background:white}
+input{flex:1;min-width:180px}.scroll{overflow:auto}
+table{width:100%;font-size:.93rem;border-collapse:collapse;background:white;text-align:left}
+td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{white-space:nowrap;color:#385256}td:first-child{min-width:150px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin-top:12px}section{min-width:0;overflow-wrap:anywhere}
+#rows details{padding:13px 0;border-bottom:1px solid #dce3e2}#rows summary small{float:right}
+#rows summary{font-size:.96rem}code{overflow-wrap:anywhere;font-size:.84em}
+@media(max-width:680px){.grid{display:block}section{margin-top:12px}#rows summary small{float:none;display:block}.panel{padding:10px}}
+</style>
+<header><p class="meta">MOTHMAN &nbsp; / &nbsp; TACTICAL PRACTICE</p>
+<h1>Which fights do our drills cover?</h1>
+<p>Compare the units at one fight with both sides of a drill. Open a drill below for the closest available replay, missing units, research and local results.</p></header>
+<div id="cards"></div>
+<div id="trials"></div>
+<h2>Coverage by tactic</h2>
+<div class="grid"><section id="bars"></section><section>
+<p id="context"></p><p id="live"></p><h3>Spells near recent fights</h3><div id="spells"></div>
+<details class="panel"><summary>How to read these comparisons</summary>
+<p>Each site is centered on a casualty with both sides sampled within 11 tiles. We separate centers by at least 32 tiles at a given tracker update. A second site at that update indicates concurrent pressure. The samples omit units that did not report positions.</p>
+<p>A match needs the same races and role, every requested combat type on each side, and at least two thirds count overlap per side. Overlap is twice the sum of shared counts divided by the combined count. Workers count separately through observed presence or loss. The research check asks whether the pro had the listed upgrades by that sample. A drill with none passes that check automatically.</p>
+<p>Similar rosters can face different terrain, objectives and spell opportunities. Local history uses the last scored candidate per unchanged scenario across versions. A verified command can be one of several alternatives. The missing support filter finds drills where every comparable snapshot lacked at least one unit type involved in a subsequent kill or death. A pro effect shows a product appeared nearby, with no claim about damage or intent. Neutral Force Fields have no assigned player.</p>
+</details></section></div>
+<h2>Find a drill</h2>
+<div class="tools"><input id="query" aria-label="Search drills" placeholder="Unit, player, tactic or drill">
+<select id="period" aria-label="Pro sample"><option value="recent">2025 and 2026</option><option value="2024">2024</option></select>
+<select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
+<div id="total"></div><div id="rows" class="panel"></div>
+<script>
+const [data,probes]=/*data*/;
+const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
+const n=fn=>all.filter(([,r])=>fn(r)).length;
+const table=(heads,lines)=>'<div class="scroll"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+lines.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+const eligible=n(r=>r.recent.status!=='non-combat');
+el('cards').innerHTML=[[recent.games||0,'recent pro games'],[n(r=>r.recent.close_sites)+' / '+eligible,'drills with a match'],[n(r=>r.recent.upgrades_supported),'also meet research needs'],[n(r=>r.recent.parallel_sites),'include concurrent pressure']].map(([v,t])=>'<div class="panel"><b>'+v+'</b>'+t+'</div>').join('');
+function support(groups) {
+ const missing=groups?.flat()||[];
+ return missing.length?'<br><em>Absent from snapshot · '+missing.map(esc).join(', ')+'</em>':'';
+}
+function losses(groups){
+ return groups.map(o=>Object.keys(o).length?roster(o):'0').join(' / ');
+}
+if(probes.length){
+ el('trials').innerHTML='<h2>Spells in live SC2 drills</h2>'+
+ '<p>Compare the first spell effect after the pro snapshot and local spawn, in game loops. “None” means no matching effect appeared. Losses show the caster’s team first, then its opponent.</p>'+
+ table(['Pro player','Ability and armies','Pro / bot effect','Early losses','Drill outcome'],probes.map(({local:l,pro:p})=>[
+  esc(p.players[p.side-1])+' vs '+esc(p.players[2-p.side])+'<br><small>'+esc(p.map)+' · loop '+p.loop+' · patch '+esc(p.patch)+'</small>',
+  '<b>'+esc(l.effect)+'</b><br>'+roster(p.our)+' vs '+roster(p.enemy)+support(l.missing_actors),
+  '+'+l.pro_offset+' / '+(l.local_offsets.length?'<strong>+'+l.local_offsets[0]+'</strong>':'<em>None</em>')+
+   (l.duration<l.pro_offset?'<br><em>Drill ended earlier</em>':''),
+  'Pro · '+losses(l.pro_losses)+'<br>Bot · '+losses(l.local_losses)+'<br><small>First '+l.span+' loops</small>',
+  esc(l.result)+'<br><small>'+esc(l.end.replaceAll('_',' '))+' · '+l.duration+' loops · build '+esc(l.local_build)+'</small>'
+ ]))+'<small>One run per drill against a scripted opponent with standardized health, energy and terrain. The fights can start at different stages. Losses count credited kills within 11 tiles of the pro site and anywhere in the isolated drill, up to 120 loops or the end of the drill. Orange warnings flag unit types seen in credited kills or deaths over 120 pro loops but missing from the snapshot.</small>';
+}
+const categories=[...new Set(all.map(([,r])=>r.category))].sort();
+el('bars').innerHTML=table(['Tactic','Drills','2025 and 2026','2024'],categories.filter(c=>c!=='non-combat').map(c=>{
+ const rows=all.map(([,r])=>r).filter(r=>r.category===c&&r.recent.status!=='non-combat');
+ return [esc(c),rows.length,...['recent','2024'].map(k=>rows.filter(r=>r[k].close_sites).length)];
+}));
+const absent=[...new Set(all.map(([,r])=>r.matchup))].filter(m=>!data.cohorts.recent.matchups[m]);
+el('context').textContent=(recent.covered_sites||0)+' of '+(recent.sites||0)+' recent pro sites have a comparable drill. '+
+ (recent.outside_miner_roster||0)+' sites contain units outside the current ground combat miner. At '+(recent.incomplete_sites||0)+
+ ' sites, a kill or death in the next 120 loops involved a unit type missing from the snapshot. This can include reinforcements or changes of form.'+
+ (absent.length?' No recent sites for '+absent.join(', ')+'.':'');
+el('live').textContent=n(r=>r.local?.verified===true)+' drills passed their ability check. '+n(r=>r.local?.verified===false)+' missed it, including '+n(r=>r.local?.verified===false&&r.local.result==='win')+' wins. Use those wins to find tests where the bot can succeed without practicing the intended move.';
+const fx=data.cohorts.recent.local_effect_sites;
+el('spells').innerHTML=table(['Effect','Pro sites','Drills requesting it','With pro use'],
+ Object.entries(fx).sort((a,b)=>b[1]-a[1]).map(([name,count])=>[
+ esc(name),count,n(r=>r.expected_effects.includes(name)),n(r=>r.recent.effects?.[name]?.observed)
+ ]))+'<small>Pro use requires a comparable site with an effect credited to our side. The tracker cannot show every spell. For example, Blink and Psi Storm are unverified here.</small>';
+function render(){
+ const period=el('period').value, term=el('query').value.toLowerCase().replaceAll('-',''),filter=el('filter').value;
+ const list=all.filter(([id,r])=>{
+ const v=r[period],miss=r.local?.verified===false;
+ return (!term||JSON.stringify([id,r.matchup,r.category,r.our,r.enemy,v.best?.players,v.effects]).toLowerCase().replaceAll('-','').includes(term))&&
+ (!filter||({'Comparable':v.close_sites,Parallel:v.parallel_sites,'Missing support':v.close_sites&&!v.without_missing_actors,'Missing units':v.missing_our?.length||v.missing_enemy?.length,'Ability missed':miss,'Win with missed ability':miss&&r.local.result==='win'})[filter])});
+ el('total').textContent=list.length+' drills';
+ el('rows').innerHTML=list.map(([id,r])=>{
+ const v=r[period],b=v.best,l=r.local;
+ const title=v.close_sites?'<strong>'+v.close_sites+' sites in '+v.close_games+' games</strong>':esc(v.status);
+ const results=l?esc(l.result)+' · '+(l.verified===false?'<em>ability missed</em>':l.verified?'ability verified':'no ability verdict')+'<br><small>'+esc(l.revision)+'</small>':'No scored run';
+ const pro=b?esc(b.players[b.side-1])+' vs '+esc(b.players[2-b.side])+' · '+esc(b.map)+' · loop '+b.loop+' · patch '+esc(b.patch)+'<p>'+roster(b.armies[b.side-1])+' vs '+roster(b.armies[2-b.side])+'</p><p>'+b.parallel+' sites · '+b.worker_losses.reduce((a,b)=>a+b,0)+' worker losses · '+(b.effects?.map(x=>esc(x[1])).join(', ')||'no indexed effect')+'</p><small>'+esc(b.key)+'</small>'+support(b.after.absent):'No local example';
+ const gaps=b?[...v.missing_our,...v.missing_enemy,...v.missing_upgrades,...(v.workers_present?[]:['worker evidence'])]:[];
+ return '<details><summary><small>'+title+'</small> <b>'+esc(r.matchup)+'</b> &nbsp;'+esc(id)+'</summary><div class="grid"><section><b>Drill · '+esc(r.role)+'</b><p>'+roster(r.our)+' vs '+roster(r.enemy)+'</p><p>'+results+'</p>'+(r.expected.length?'<small>Requested ability IDs and accepted commands</small><p>'+r.expected.map(a=>a+' × '+(l?.accepted?l.accepted[a]||0:'?')).join(', ')+'</p>':'')+'</section><section><b>'+(v.close_sites?'Matching sample':'Closest partial sample')+'</b><p>'+pro+'</p>'+(gaps.length?'<em>Missing evidence for '+esc(gaps.join(', '))+'</em>':'')+'</section></div></details>'
+ }).join('')||'No drills match these filters.';
+}
+for(const id of ['query','period','filter'])el(id).addEventListener('input',render);
+render();
+</script></html>

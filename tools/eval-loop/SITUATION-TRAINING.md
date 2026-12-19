@@ -1460,3 +1460,43 @@ In the Dec 19 player observations from `flight-1448/newC` (Reapers, bottom start
 Use the relocation command above with seed 6543 for both attacks and repeat the Reaper attack with seed 3357. Pair by attack, seed, spawn, start loop and full `two_base_setup`, including worker positions and orders. Keep early eliminations in the results. Check income in the live stream. The score field in these player captures stayed at zero even when the live stream recorded income.
 
 In `income-1504` four of six pairs had identical setups. In those four the original and revised builds respectively gathered 1,435 and 1,690 minerals and lost 38 and 30 workers. The other two pairs differed in starting miners. One revised run there lost all 16 workers, 11 by the time the natural landed. Across all six runs per build, both passed the two Marine drills despite losing the natural, and both failed all four Reaper drills. Review the retreat and return to mining under continuing fire before interpreting the income change as better defense.
+
+### Compare the drill catalog with local fights in pro replays
+
+From the repo root on the arena host, use the reviewed player index and its raw replays. Keep 2024 separate. The effect index is keyed by replay hash and can be reused in the same directory when new games arrive. Use a fresh directory for each set of live trials.
+
+```bash
+arena=$HOME/sc2-local-arena
+export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs"
+out=$(mktemp -d "$arena/eval-loop/runtime/checks/drill-comparison.XXXXXX")
+python3 -B tools/eval-loop/drill_comparison.py "$out" --play "$arena/eval-loop/runtime/play" --runs "$arena/eval-loop/runtime/runs"
+python3 -B tools/eval-loop/drill_report.py "$out"
+google-chrome "file://$out/drills.html"
+```
+
+A match requires the same races and nearby role (raid, defense or field), all requested combat types on each side and at least two thirds overlap on each side. Overlap is twice the sum of shared counts divided by the combined count. A drill that calls for workers needs workers observed or lost on that side. The report checks requested upgrades separately at the sample loop. Inspect the closest replay before inferring a tactic. Several contacts can belong to one game. A kill or death involving an absent type in the following 120 loops can indicate reinforcements, a change of form or missing support. Use this flag to review coverage. Keep future events out of the bot's inputs.
+
+For optional spell trials set `snapshot` to an existing frozen, compiled candidate. Each drill gets one isolated replay. The generator uses the sampled positions preceding a named spell product, requires its caster and rejects situations that would drop sampled units. It preserves supported upgrades. Health, energy, terrain and the scripted opponent can differ from the pro game.
+
+```bash
+python3 -B tools/eval-loop/spell_drills.py "$out"
+python3 -c 'import json,sys
+for s in json.load(open(sys.argv[1]))["scenarios"]:
+    print(s["id"])' "$out/spell-drills.json" > "$out/ids"
+while read -r sid; do
+  folder="$out/spell-drills/$sid"
+  mkdir -p "$folder/replays"
+  python3 -B tools/sc2-tactics-arena.py --repo-dir "${snapshot:?set a frozen candidate}" \
+    --arena-dir "$arena" --maps-dir "$arena/maps" --mode duel --opponent dummy \
+    --suite all --race all --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 6543 \
+    --workers 1 --scenarios "$out/spell-drills.json" --scenario-ids "$sid" \
+    --stream-jsonl "$folder/stream.jsonl" --save-replays-dir "$folder/replays" \
+    --out "$folder/arena.json" || break
+done < "$out/ids"
+python3 -B tools/eval-loop/spell_drills.py "$out" --results "$out/spell-drills"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+The results check both armies at spawn and look for the bot's named tracker product. An effect alone cannot establish targeting or damage. Neutral Force Fields lack an owner. Blink, Corrosive Bile and Psi Storm remain unverified by this method. The archived ability check in the catalog uses the latest scored run per unchanged drill across builds and may accept several alternative commands.
+
+In the Dec 19 audit in `return-1521`, 36 of 303 combat drills matched a 2025 or 2026 site. Six had missing unit types in follow-up kills at every matching site. All seven optional trials on local build 75689 had the requested starting armies. The two Raven trials illustrate why a missing effect needs review. One drill ended in 40 loops before the pro Auto-Turret appeared at offset 110. In the other, a Siege Tank killed a Stalker 36 loops after the sample, but the sample contained no tank. Treat these as diagnostic cases and keep them out of release scoring.
