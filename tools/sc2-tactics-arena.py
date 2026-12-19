@@ -7525,10 +7525,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 )
                                             ))
                                         # Both controllers clear their starts asynchronously.
-                                        # Give withdrawal trials the same warmup boundary.
+                                        # Keep the measured setup jitter (8 to 16 loops) out
+                                        # of withdrawal and concurrent combat comparisons.
                                         elif (dstate["p2_clear_ok"]
                                               and gl >= dstate["phase_start_loop"] + 4
-                                              and (not next_sc or not next_sc.p2_natural_withdraw or gl >= 20)):
+                                              and (not next_sc or not (next_sc.p2_natural_withdraw or next_sc.fights)
+                                                   or gl >= 20)):
                                             scen = scenarios[dstate["scen_idx"]]
                                             need_p2_mtags = bool(scen.use_p2_main_base or scen.p2_worker_micro != "brawl")
                                             if need_p2_mtags and not dstate["p2_main_mineral_tags"] and gl < dstate["phase_start_loop"] + 28:

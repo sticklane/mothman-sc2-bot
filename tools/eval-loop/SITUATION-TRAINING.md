@@ -1169,3 +1169,29 @@ Each exercise puts one bot in one SC2 game. The scripted opponent has an indepen
 
 Use `sites.csv` to check which groups received a unit target or a point order within their own site. An order can include multiple groups and still have a local target for one group. A weapon can fire automatically without any order. The peak counts how many groups took damage or lost a unit within the same 22-loop window, on either side. A low peak can reflect early withdrawal. Keep these trials in the results. The CSV export rejects missing exercises, duplicate results, changed provenance and invalid setups.
 
+
+### Compare two bot snapshots at each location
+
+Use one saved catalog, arena script, map, step size and seed. Save the first run above as the control. Set `challenger` to a second compiled snapshot. Ask the challenger to use the same starting locations.
+
+```bash
+python3 -B - "$out" <<'PY'
+import json, sys
+from pathlib import Path
+folder = Path(sys.argv[1])
+games = json.loads((folder / "arena.json").read_text())["scenarios"]
+(folder / "starts.json").write_text(json.dumps({s["id"]: s["p1_start_xy"] for s in games}))
+PY
+test -f "$challenger/lib/compiled/bot-runtime_rkt.zo"
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$challenger" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+  --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 1953 --workers 3 \
+  --start-file "$out/starts.json" --scenarios "$out/catalog.json" --out "$out/new.json" \
+  --stream-jsonl "$out/new.jsonl" --save-replays-dir "$out/new-replays"
+python3 -B tools/eval-loop/fight_report.py "$out/catalog.json" "$out/paired.csv" \
+  "$out/new.json" --baseline "$out/arena.json"
+```
+
+The arena waits for the same setup boundary before spawning the groups. The comparison checks the actual combat start loop, spawn, both armies' positions at every site, upgrades, races, engine, map and seed. A single mismatched location excludes the whole exercise because each site competes for the same attention. Excluded rows retain the reason and have an empty win delta. Compare actual outcomes as well as wins. For example, an unresolved fight and a lost fight both score zero wins.
+
+Report observed pairs separately from composites. Count repeated local forces once when measuring novelty. The larger drills reuse their smaller subsets. Both perspectives, macro controls and repeats on another spawn also share source material. Keep those dependencies in mind when judging how well a change might transfer to ladder games.

@@ -4565,6 +4565,7 @@
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
+                               #:ally-upgrades [ally-upgrades '()]
                                #:choke-door-tag [choke-door-tag #f]
                                #:ability-st [ability-st #f]
                                #:nat-x [nat-x SC2-DEFAULT-HOME-BASE-X]
@@ -5117,6 +5118,33 @@
                    (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
               (escort qx qy)
               (cons qx qy)))
+        ;; Keep the support counted by a local forecast with its shooters.
+        ;; A move already in progress cannot be stopped just by omitting a click.
+        (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
+        (define plans (and fields (hash-ref fields sid #f)))
+        (define click-tags
+          (cond
+            [(and plans click)
+             (define local (force plans))
+             (define participating (make-hasheqv))
+             (define holding (make-hasheq))
+             (unless (zero? (hash-count local))
+               (for ([t (in-list eff-tags)])
+                 (define plan (hash-ref local t #f))
+                 (define u (and plan (fp-ally-unit-by-tag fp t)))
+                 (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack
+                   (define-values (x y) (uh-xy u -999.0 -999.0))
+                   (when (fl> (dist2d x y (car click) (cdr click)) SIM-ENGAGE-HORIZON-TILES)
+                     (hash-set! participating t plan)
+                     (when (and (not (hash-has-key? holding plan))
+                                (standoff-shot? fp u #f ally-upgrades)
+                                (force plan))
+                       (hash-set! holding plan #t))))))
+             (if (zero? (hash-count holding)) eff-tags
+                 (for/list ([t (in-list eff-tags)]
+                            #:unless (hash-ref holding (hash-ref participating t #f) #f))
+                   t))]
+            [else eff-tags]))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -5127,8 +5155,8 @@
                                      (quantize-minimap (fp-entry-x (car intercept)))
                                      (quantize-minimap (fp-entry-y (car intercept))) #f)]
             [else
-             (and click (pair? eff-tags)
-                  (tactical-command-batch sid 'control-group #f kind ab-sym eff-tags 0 (car click) (cdr click) #f))]))
+             (and click (pair? click-tags)
+                  (tactical-command-batch sid 'control-group #f kind ab-sym click-tags 0 (car click) (cdr click) #f))]))
         (cond
           [(or (not batch)
                (straggler-batch-suppressed? fp sid (tactical-command-batch-kind batch)
@@ -6190,7 +6218,7 @@
           (frame-perception-enemy-all-grid fp) x y
           (fl+ (fl+ r (flmax reach-g reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
-            (and (set-member? contacts ee)
+            (and (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
@@ -11930,6 +11958,7 @@
           (define planned
             (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
                                    fp budget oledger rem-off total-combat-cnt
+                                   #:ally-upgrades ally-upgrades
                                    #:choke-door-tag choke-door-tag
                                    #:ability-st ability-st
                                    #:nat-x eff-nat-x

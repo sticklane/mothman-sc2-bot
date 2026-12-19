@@ -14,6 +14,7 @@
 ;; =============================================================================
 
 (require (for-syntax racket/base)
+         racket/promise
          racket/flonum
          racket/list
          racket/math
@@ -31,7 +32,7 @@
          "../plan/opening-muster.rkt"
          (only-in "retreat-route.rkt" withdrawal-step)
          "combat-sim.rkt"
-         (only-in "detector-cover.rkt" exposing-detector?)
+         (only-in "detector-cover.rkt" exposing-detector? live-weapon-contact?)
          (only-in "transport-drop-micro.rkt"
                   COUNTER-DROP-DEFENSE-POWER-MULT
                   COUNTER-DROP-MAX-ARMY-PULL-FRACTION)
@@ -3836,6 +3837,49 @@
          (and (fl< 9.0 d) ; physics: match the recon pad vision radius
               (fl<= d 60.0) ; physics: within a 25s trip at base Observer speed
               (cons tx ty)))))
+
+;; One selection can contain multiple fights. A forecast at the vanguard
+;; cannot tell us whether a distant wing should break off its own exchange.
+;; Defer local rollouts until a minimap order could interrupt a shot.
+(define (field-exchanges fp entries forecast)
+  (define local (make-hasheqv))
+  (when (and (pair? entries) (pair? (cdr entries)))
+    (define first (car entries))
+    (define (far? a b)
+      (fl> (dist2d (fp-entry-x a) (fp-entry-y a) (fp-entry-x b) (fp-entry-y b))
+           SIM-ENGAGE-HORIZON-TILES))
+    (when (ormap (lambda (e) (far? first e)) (cdr entries))
+      (define pending
+        (for/hasheqv ([e (in-list entries)]) (values (fp-entry-tag e) e)))
+      (define sites '())
+      (for ([e (in-list (sort entries < #:key fp-entry-tag))]
+            #:when (hash-has-key? pending (fp-entry-tag e)))
+        (define x (fp-entry-x e))
+        (define y (fp-entry-y e))
+        (define tags '())
+        (fp-grid-for-each-within
+         (frame-perception-ally-all-grid fp) x y OFFBASE-DRIP-FEED-LOCAL-RADIUS
+         (lambda (ae _)
+           (define t (fp-entry-tag ae))
+           (when (hash-has-key? pending t)
+             (set! pending (hash-remove pending t))
+             (set! tags (cons t tags)))))
+        (when (and (pair? tags)
+                   (fp-grid-ormap-within
+                    (frame-perception-enemy-all-grid fp) x y OFFBASE-DRIP-FEED-LOCAL-RADIUS
+                    (lambda (ee _) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))))
+          (set! sites (cons (cons e tags) sites))))
+      (for ([site (in-list sites)])
+        (define anchor (car site))
+        (when (for/or ([other (in-list sites)]) (far? anchor (car other)))
+          (define keep?
+            (delay
+              (define v (forecast (cdr site) (fp-entry-x anchor) (fp-entry-y anchor)))
+              (and (eq? (sim-verdict-recommended-action v) 'commit)
+                   (not (sim-verdict-blocked-by-stealth? v))
+                   (fl> (sim-verdict-commit-net-delta v) (sim-verdict-retreat-net-delta v)))))
+          (for ([tag (in-list (cdr site))]) (hash-set! local tag keep?))))))
+  local)
 
 (define (step-squad-registry! reg fp owm intent
                               #:ally-upgrades [ally-upgrades '()]
@@ -8934,6 +8978,15 @@
   (define new-cg9-dispatch?
     (and (pair? cur-cg9-tags)
          (for/or ([t (in-list cur-cg9-tags)]) (not (hash-has-key? prev-cg9-set t)))))
+  (define (local-forecast tags x y)
+    (evaluate-perception-engagement fp tags x y
+                                    #:recent-contacts (contacts-near x y)
+                                    #:ally-upgrades ally-upgrades #:enemy-upgrades enemy-upgs
+                                    #:chokes chokes #:owm owm #:enemy-race erace))
+  (define field-fights
+    (and (not core-main-th-breached-10t?)
+         (for/hasheq ([sid '(main-army reinforce-staging)])
+           (values sid (delay (field-exchanges fp (hash-ref final-ents-by-sid sid '()) local-forecast))))))
   (define disp-vec (bump-squad-dispatch-telemetry! reg new-cg2-dispatch? new-cg9-dispatch?))
   (let ([tm0 (hash-ref (squad-registry-tether-map reg) 0 #f)])
     (when (hash? tm0)
@@ -8946,6 +8999,7 @@
                             'outer-base-observer-patrols outer-obs-patrol-alist
                             'proportional-home-peel? proportional-home-peel-active?
                             'home-breach-cluster-count (length breach-clusters)
+                            'field-fights field-fights
                             'breached-mineral-lines
                             (for/list ([cl (in-list breach-clusters)]
                                        #:when (and (home-breach-cluster-base-xy cl)

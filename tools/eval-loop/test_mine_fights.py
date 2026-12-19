@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from fight_report import summarize
+from fight_report import compare, summarize
 from mine_fights import contacts, exercises, scenario
 
 spec = importlib.util.spec_from_file_location(
@@ -163,6 +163,47 @@ class ConcurrentTests(unittest.TestCase):
         game_row["concurrent"]["valid"] = False
         with self.assertRaises(ValueError):
             list(summarize([self.row], [game_row]))
+
+    def test_change_one_start_and_exclude_all_sites(self):
+        from copy import deepcopy
+
+        old = {
+            "id": self.row["id"],
+            "concurrent": self.trial.report(),
+            "engine": "SC2",
+            "revision": "a",
+            "effective_map": "m",
+            "duel_seed": 10,
+            "p1_start_xy": [1, 2],
+            "start_loop": 28,
+            "race": "Terran",
+            "enemy_race": "Zerg",
+            "applied_p1_upgrade_ids": [],
+            "applied_p2_upgrade_ids": [],
+            "end_reason": "max_loops",
+            "allow_macro": False,
+            "opponent_mode": "dummy",
+        }
+        new = deepcopy(old)
+        new["revision"] = "b"
+        new["concurrent"]["fights"][1]["result"] = "win"
+
+        def deltas(game):
+            return [r["win_delta"] for r in compare([self.row], [old], [game])]
+
+        self.assertEqual(deltas(new), [0, 1])
+        for field in (
+            "duel_seed",
+            "effective_map",
+            "start_loop",
+            "p1_start_xy",
+            "engine",
+        ):
+            self.assertEqual(deltas({**new, field: None}), [None, None])
+        new["concurrent"]["fights"][0]["positions"][0][0] = (1, 2, 3)
+        self.assertEqual(deltas(new), [None, None])
+        with self.assertRaises(ValueError):
+            deltas({**new, "revision": None})
 
     def test_map_capacity(self):
         terrain = NS(
