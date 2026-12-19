@@ -189,3 +189,40 @@
   (for ([move moves])
     (check-true (< (car move) 27.0))
     (check-equal? (caddr move) 16)))
+
+(test-case "Trapped miners release the camera until a safe escape opens"
+  ;; A ring of Reapers covers every route. Then the same attackers
+  ;; bunch up west of the mineral line, leaving the east side open.
+  (define trapped
+    (for/list ([p '((45.0 33.0) (51.0 33.0) (48.0 36.0) (48.0 30.0) (46.0 31.0) (50.0 35.0))]
+               [id (in-naturals 300)])
+      (unit id 'reaper (car p) (cadr p) 60)))
+  (define open
+    (for/list ([i (in-range 6)]) (unit (+ 300 i) 'reaper 45.0 (+ 32.0 (* i 0.4)) 60)))
+  (define obs
+    (hash 'race 'Terran 'enemy-race 'Terran 'base-x 42.5 'base-y 33.5
+          'natural-x 85.5 'natural-y 33.5 'enemy-x 130.0 'enemy-y 138.5
+          'map-width 176 'map-height 176 'minerals 4 'gas 2 'supply-used 10 'supply-cap 30
+          'ally-units (for/list ([i (in-range 10)])
+                        (unit (+ 100 i) 'scv 48.0 (+ 32.5 (* i 0.1)) 45))
+          'mineral-patches (for/list ([i (in-range 8)])
+                             (hash 'id (+ 8000 i) 'type 'mineral-field 'x 49.0 'y (+ 29.5 i)
+                                   'minerals 1500 'mineral-contents 1500))
+          'ally-buildings (list (unit 200 'command-center 42.5 33.5 1500)
+                                (unit 201 'command-center 85.5 33.5 1500))))
+  (for ([cam-x '(48.0 85.5)])
+    (define rt (make-live-bot-runtime #:race 'Terran))
+    (define (step f enemies)
+      (hash-ref (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units enemies)
+                                        #:skip-sexp-roundtrip? #t) 'fairplay-step-result))
+    (define (escape? r)
+      (for/or ([cmd (fairplay-step-result-wire-unit-commands r)])
+        (and (= 16 (fairplay-unit-cmd-ability-id cmd))
+             (ormap (lambda (id) (<= 100 id 109)) (fairplay-unit-cmd-unit-tags cmd)))))
+    (step 13448 '())
+    (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x cam-x #:initial-cam-y 33.0)
+    (for ([f (in-range 13452 13552 4)])
+      (define r (step f trapped))
+      (check-false (escape? r))
+      (check-not-equal? (attention-feedback-focused-region-id (fairplay-step-result-feedback r)) 'raid-evac))
+    (check-true (for/or ([f (in-range 13552 13652 4)]) (escape? (step f open))))))

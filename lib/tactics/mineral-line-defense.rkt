@@ -2968,18 +2968,22 @@
                                (<= (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
                                    (SC2-SECONDS->FRAMES 2.14)))
                              on-vp-ws))))
+           ;; A blocked group can keep reserving the camera after every
+           ;; escape was vetoed. Check the same routes before requesting a
+           ;; visit. A worker still needs a fresh check after the camera moves.
+           (define (plans ws)
+             (or (and (pair? (cdr ws))
+                      (base-under-mine-quarantine? tid)
+                      (mine-escape-groups ws wcx wcy thx thy))
+                 (escape-groups ws dst-xy)))
+           (define groups (and on-vp-imminent? (plans on-vp-ws)))
            (cond
-             [on-vp-imminent?
+             [(pair? groups)
               (define cam-tx (if (>= (length off-vp-ws) 4) wcx eff-cam-x))
               (define cam-ty (if (>= (length off-vp-ws) 4) wcy eff-cam-y))
               (set! out-cam-bids
                     (cons (mld-camera-spec 'raid-evac cam-tx cam-ty 1.24 #t (if (>= (length off-vp-ws) 4) 16 8))
                           out-cam-bids))
-              (define groups
-                (or (and (pair? (cdr on-vp-ws))
-                         (base-under-mine-quarantine? tid)
-                         (mine-escape-groups on-vp-ws wcx wcy thx thy))
-                    (escape-groups on-vp-ws dst-xy)))
               (for ([group (in-list groups)] [index (in-naturals)])
                 (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) (car group)))
                 (define tx (cadr group))
@@ -2997,9 +3001,14 @@
                              #:target-x tx #:target-y ty)
                             out-intents)))]
              [else
-              (set! out-cam-bids
-                    (cons (mld-camera-spec 'raid-evac wcx wcy 1.24 #t 16)
-                          out-cam-bids))]))
+              (define pending (if on-vp-imminent? off-vp-ws due-ws))
+              (when (pair? pending)
+                (define ready (append-map car (plans pending)))
+                (when (pair? ready)
+                  (define-values (cx cy) (worker-group-origin home-grid ready))
+                  (set! out-cam-bids
+                        (cons (mld-camera-spec 'raid-evac cx cy 1.24 #t 16)
+                              out-cam-bids))))]))
          (when (pair? due-ws) (dispatch-escape! due-ws dst-xy ""))
          (when (pair? sheltered)
            (define target
