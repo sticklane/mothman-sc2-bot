@@ -12,6 +12,8 @@ At the first 48 valid external pairs, compare both versions once. Count an impro
 
 Each completed trial batch and each release check refreshes runtime/release/decision.json. The dashboard also compares scheduled gas structures with observed starts and collection in regular games, including wins. All 12 entries need at least ten verified external games started after their respective uploads. The latest listing must be complete and at most 30 minutes old. A timestamp establishes activity only. An upload change, insufficient evidence or a broken read holds promotion.
 
+A listed timeout can have a valid replay and an official winner. Check both player names, races, result slots and a positive replay length for `PLAYER1TIMEOUT` and `PLAYER2TIMEOUT`. Report a verified timeout separately. It contributes neither a game toward the ten required starts nor a result to the recent performance sample. An unreadable replay, mismatched winner, unknown result type or inconsistent listing still blocks promotion.
+
 ## Checking step latency
 
 The release worker sets PLT_CS_COMPILE_LIMIT=1000000 before compilation. Racket CS can otherwise interpret parts of the largest modules. To reproduce the check, use a fresh bytecode directory so an older build cannot supply the modules.

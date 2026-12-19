@@ -47,7 +47,9 @@ def _checked_games(snapshot):
     data = performance.recent(snapshot)
     if data is None:
         raise ValueError("Missing or invalid ladder replay results")
-    if any(key != "Self-play perspectives" for key in data["excluded"]):
+    # Neither self-play nor a replay-confirmed timeout earns exposure.
+    allowed = {"Self-play perspectives", performance.CONFIRMED_TIMEOUT}
+    if any(key not in allowed for key in data["excluded"]):
         raise ValueError("Invalid or conflicting ladder result records")
     rows = performance.event_headers(events, stat.st_mtime_ns, stat.st_size)
     observed = {(row.get("id"), row.get("name")) for row in rows}

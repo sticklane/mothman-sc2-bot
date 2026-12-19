@@ -186,6 +186,47 @@ def event_headers(path, stamp, size):
     ]
 
 
+CONFIRMED_TIMEOUT = "Replay-confirmed timeout"
+
+
+def _timeout_players(path):
+    from clips import _streams
+
+    with _streams(path) as (archive, header, protocol):
+        if header["m_elapsedGameLoops"] <= 0:
+            return []
+        details = protocol.decode_replay_details(archive.read_file("replay.details"))
+        return [
+            (p["m_name"].decode(), p["m_race"].decode()[0], p["m_result"])
+            for p in details["m_playerList"]
+        ]
+
+
+def _confirmed_timeout(folder, row):
+    """Require a played replay with both players and the listed winner."""
+    path = folder / f"{row['id']}.SC2Replay"
+    try:
+        before = path.stat()
+        players = _timeout_players(path)
+        after = path.stat()
+    except Exception as exc:
+        # Corrupt MPQ and protocol parsers raise different decoder errors.
+        raise ValueError(f"Cannot verify timeout in {path.name}") from exc
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    ):
+        return False
+    ours = (row["name"], row["race"])
+    theirs = (row["enemy"], row["matchup"][2])
+    winner, loser = (ours, theirs) if row["outcome"] == "WIN" else (theirs, ours)
+    expected = [(*winner, 1), (*loser, 2)]
+    if row["reason"] == "PLAYER1TIMEOUT":
+        expected.reverse()
+    return players == expected
+
+
 def recent(snapshot):
     """Return only recorded outcomes. The listing lacks opponent pregame Elo."""
     from scorecard import ENTRIES, utc_time
@@ -237,11 +278,22 @@ def recent(snapshot):
             or (bot[8] != "X" and mu[0] != bot[8])
             or type(r["delta"]) is not int
             or r["outcome"] not in ("WIN", "TIE", "LOSS")
-            or (
-                r["reason"] != "TIE"
-                if r["outcome"] == "TIE"
-                else r["reason"] not in ("PLAYER1WIN", "PLAYER2WIN")
-            )
+        ):
+            rejected["Invalid or unverified result"] += 1
+            continue
+        if r["reason"] in ("PLAYER1TIMEOUT", "PLAYER2TIMEOUT"):
+            try:
+                confirmed = r["outcome"] != "TIE" and _confirmed_timeout(path.parent, r)
+            except ValueError:
+                confirmed = False
+            rejected[
+                CONFIRMED_TIMEOUT if confirmed else "Invalid or unverified result"
+            ] += 1
+            continue
+        if (
+            r["reason"] != "TIE"
+            if r["outcome"] == "TIE"
+            else r["reason"] not in ("PLAYER1WIN", "PLAYER2WIN")
         ):
             rejected["Invalid or unverified result"] += 1
             continue
@@ -285,7 +337,7 @@ def link_reviews(root, index, games):
         if not game or game["bot"] != row.get("name"):
             continue
         key = row.get("key")
-        if key not in (f'{game["id"]}-1', f'{game["id"]}-2'):
+        if key not in (f"{game['id']}-1", f"{game['id']}-2"):
             continue
         link = Path(index).with_name(key + ".html")
         if (root / link).is_file():

@@ -154,6 +154,42 @@ class ExposureTest(unittest.TestCase):
         self.save()
         self.assertFalse(self.check()["eligible"])
 
+    def test_timeout_requires_replay_and_never_counts_as_exposure(self):
+        game = self.games[0]
+        ours = (game["name"], game["race"])
+        visitor = ("visitor", "T")
+        record = game | {"id": 888, "reason": "PLAYER1TIMEOUT", "outcome": "WIN"}
+        self.games.append(record)
+        self.save()
+        self.assertFalse(self.check()["eligible"])
+        replay = self.folder / "888.SC2Replay"
+        replay.write_bytes(b"invalid")
+        self.assertFalse(self.check()["eligible"])
+        with patch("performance._timeout_players") as players:
+            players.return_value = [(*visitor, 2), (*ours, 1)]
+            self.assertTrue(self.check()["eligible"])
+            self.assertEqual(self.check()["counts"][game["name"]], 1)
+            for alternative in (
+                {"reason": "PLAYER2TIMEOUT"},
+                {"outcome": "LOSS"},
+                {"outcome": "TIE"},
+                {"enemy": "different"},
+                {"time": "bad"},
+                {"version": "unknown"},
+                {"reason": "CRASH"},
+            ):
+                with self.subTest(alternative=alternative):
+                    self.games[-1] = record | alternative
+                    self.save()
+                    self.assertFalse(self.check()["eligible"])
+            players.return_value = [(*visitor, 1), (*ours, 2)]
+            self.games[-1] = record | {"reason": "PLAYER2TIMEOUT", "outcome": "LOSS"}
+            self.save()
+            self.assertTrue(self.check()["eligible"])
+            self.games.remove(game)
+            self.save()
+            self.assertFalse(self.check()["eligible"])
+
     def test_refresh_during_check(self):
         recent = ladder_exposure.performance.recent
 
