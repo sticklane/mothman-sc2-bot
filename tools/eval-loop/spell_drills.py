@@ -37,6 +37,44 @@ CASTERS = {
 }
 
 
+def field_units(game, scene, positions, names, upgrades):
+    """Recreate both armies without dropping units or adding later research."""
+    side = scene["side"]
+    x, y = scene["xy"]
+    result = {}
+    players = (side, 3 - side)
+    groups = [
+        sorted(
+            [unit(n), 1, px - x, py - y]
+            for p, n, px, py in positions.values()
+            if p == player and math.dist((x, y), (px, py)) <= RADIUS
+        )
+        for player in players
+    ]
+    # Reject the entire sample if a unit or defensive building
+    # would be removed. Map geometry and health remain standardized.
+    if any(name not in names for group in groups for name, *_ in group):
+        return None
+    if any(
+        sorted(n for n, *_ in group) != sorted(army.elements())
+        for group, army in zip(groups, (scene["our"], scene["enemy"]))
+    ):
+        return None
+    for i, player in enumerate(players):
+        prefix = f"p{i + 1}"
+        race = RACES[game["bases"][str(player)][0]]
+        result["our_race" if i == 0 else "enemy_race"] = race
+        result[prefix + "_units"] = [
+            [names[n], count, dx, dy] for n, count, dx, dy in groups[i]
+        ]
+        result[prefix + "_upgrades"] = sorted(
+            u
+            for u, spec in upgrades.items()
+            if spec[0] == race and UPGRADES.get(u, u) in scene["upgrades"][player - 1]
+        )
+    return result
+
+
 def probes(game, key, index, names, upgrades):
     by_tick = position_samples(game)
     for site in contacts(key, game, index):
@@ -63,23 +101,8 @@ def probes(game, key, index, names, upgrades):
             ]
             if not events:
                 continue
-            players = (side, 3 - side)
-            groups = [
-                sorted(
-                    [unit(n), 1, px - x, py - y]
-                    for p, n, px, py in by_tick[tick].values()
-                    if p == player and math.dist((x, y), (px, py)) <= RADIUS
-                )
-                for player in players
-            ]
-            # Reject the entire sample if a unit or defensive building
-            # would be removed. Map geometry and health remain standardized.
-            if any(name not in names for group in groups for name, *_ in group):
-                continue
-            if any(
-                sorted(n for n, *_ in group) != sorted(army.elements())
-                for group, army in zip(groups, (scene["our"], scene["enemy"]))
-            ):
+            armies = field_units(game, scene, by_tick[tick], names, upgrades)
+            if not armies:
                 continue
             sid = f"sc2-effect-{key[3:15]}-{tick}-{side}-{x}-{y}-{ability.lower()}"
             result = {
@@ -93,20 +116,7 @@ def probes(game, key, index, names, upgrades):
                 "fast_core": False,
                 "reference": dict(scene, product=events[0]),
             }
-            for i, player in enumerate(players):
-                prefix = f"p{i + 1}"
-                race = RACES[game["bases"][str(player)][0]]
-                result["our_race" if i == 0 else "enemy_race"] = race
-                result[prefix + "_units"] = [
-                    [names[n], count, dx, dy] for n, count, dx, dy in groups[i]
-                ]
-                result[prefix + "_upgrades"] = sorted(
-                    u
-                    for u, spec in upgrades.items()
-                    if spec[0] == race
-                    and UPGRADES.get(u, u) in site["upgrades"][player - 1]
-                )
-            yield result
+            yield {**result, **armies}
 
 
 def check_spawn(row, births):
@@ -180,6 +190,7 @@ def observations(row, folder, play=OUTPUT):
     matched = pro_trades(span)
     return {
         "span": span,
+        "contact": rec.get("player_contact"),
         "pro_losses": [matched["losses"][i] for i in order],
         "local_losses": local["losses"],
         "missing_actors": [full["absent"][i] for i in order],

@@ -1500,3 +1500,31 @@ python3 -B tools/eval-loop/drill_report.py "$out"
 The results check both armies at spawn and look for the bot's named tracker product. An effect alone cannot establish targeting or damage. Neutral Force Fields lack an owner. Blink, Corrosive Bile and Psi Storm remain unverified by this method. The archived ability check in the catalog uses the latest scored run per unchanged drill across builds and may accept several alternative commands.
 
 In the Dec 19 audit in `return-1521`, 36 of 303 combat drills matched a 2025 or 2026 site. Six had missing unit types in follow-up kills at every matching site. All seven optional trials on local build 75689 had the requested starting armies. The two Raven trials illustrate why a missing effect needs review. One drill ended in 40 loops before the pro Auto-Turret appeared at offset 110. In the other, a Siege Tank killed a Stalker 36 loops after the sample, but the sample contained no tank. Treat these as diagnostic cases and keep them out of release scoring.
+
+### Compare mixed siege lines under player vision
+
+Use the arena, output directory and compiled snapshot from the drill comparison above. Generate mixed Lurker and Siege Tank lines directly from 2025 and 2026 positions. Each line includes at least one mobile and one deployed unit of the same type. The miner keeps holds, even when the pro made no mode change. Each arm needs its own results directory. The following runs the candidate once per situation.
+
+```bash
+python3 -B tools/eval-loop/siege_drills.py "$out/lines.json"
+python3 -c 'import json,sys
+for s in json.load(open(sys.argv[1]))["scenarios"]:
+    print(s["id"])' "$out/lines.json" > "$out/line-ids"
+while read -r sid; do
+  folder="$out/lines/$sid"
+  mkdir -p "$folder/replays"
+  python3 -B tools/sc2-tactics-arena.py --repo-dir "${snapshot:?set a frozen candidate}" \
+    --arena-dir "$arena" --maps-dir "$arena/maps" --mode duel --opponent dummy \
+    --suite all --race all --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 3357 \
+    --workers 1 --scenarios "$out/lines.json" --scenario-ids "$sid" \
+    --stream-jsonl "$folder/stream.jsonl" --save-replays-dir "$folder/replays" \
+    --out "$folder/arena.json" || break
+done < "$out/line-ids"
+python3 -B tools/eval-loop/siege_drills.py "$out/lines.json" --results "$out/lines"
+cp "$out/lines/line-results.json" "$out/line-results.json"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+The arena records the enemy types visible in the first playable observation delivered to the bot, the first contact loop and the largest simultaneous count of visible enemies of those types. These counts come from player vision. The replay check separately confirms the spawn and follows type changes for the original group through the shorter of 120 loops and the local drill. Mobilizing describes a change to mobile form. It does not prove displacement. Compare the first change only when the full opponent composition was visible at the start. Pro vision, health, terrain, reinforcements and objectives may differ.
+
+In the Dec 19 check under `line-1545`, both builds matched the first change in two of the three full-contact starts on seed 3357. Both deployed against six Zealots where Serral first unburrowed and both won. Against seven Zealots at loop 28560 of the same game, one build saw the opponent late and the other never saw one. Keep both outcomes in the record. That pair cannot measure the effect of the planner change. Check the regression in `tests/siege-leapfrog-test.rkt` for a controlled example where a mobile front unit must deploy before the last covering Lurker can leave.

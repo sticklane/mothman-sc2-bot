@@ -10,13 +10,18 @@ def render(folder):
         return json.loads((folder / name).read_text())
 
     data = read("comparison.json")
-    probes = []
-    if (folder / "spell-results.json").is_file():
-        catalog = {s["id"]: s for s in read("spell-drills.json")["scenarios"]}
-        for result in read("spell-results.json"):
-            row = catalog[result["id"]]
-            probes.append({"local": result, "pro": row["reference"]})
-    payload = json.dumps([data, probes], separators=(",", ":")).replace("<", r"\u003c")
+
+    def trials(catalog_name, results_name):
+        if not (folder / results_name).is_file():
+            return []
+        refs = {s["id"]: s["reference"] for s in read(catalog_name)["scenarios"]}
+        return [{"local": r, "pro": refs[r["id"]]} for r in read(results_name)]
+
+    probes = trials("spell-drills.json", "spell-results.json")
+    lines = trials("lines.json", "line-results.json")
+    payload = json.dumps([data, probes, lines], separators=(",", ":")).replace(
+        "<", r"\u003c"
+    )
     html = Path(__file__).with_name("drill_report.html").read_text()
     (folder / "drills.html").write_text(html.replace("/*data*/", payload))
 

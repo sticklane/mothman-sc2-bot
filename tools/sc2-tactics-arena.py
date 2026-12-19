@@ -410,6 +410,23 @@ def compute_macro_leak_metrics(ability_accepted: dict[str, int]) -> dict[str, An
     }
 
 
+def observe_drill_contact(state, observation):
+    """Record enemy types in the delivered player view, without granting vision."""
+    if state["phase"] != "fighting" or not state["p1_start_cnt"]:
+        return
+    elapsed = int(observation.game_loop) - state["fight_start_loop"]
+    if elapsed < 0:
+        return
+    allowed = state["contact_types"]
+    seen = Counter(allowed[u.unit_type] for u in observation.raw_data.units
+                   if u.alliance == 4 and u.display_type == 1 and u.unit_type in allowed
+                   and not u.is_blip and u.cloak != 1)
+    info = state.setdefault("player_contact", {"opening": dict(seen), "first": None, "peak": 0})
+    if seen and info["first"] is None:
+        info["first"] = elapsed
+    info["peak"] = max(info["peak"], sum(seen.values()))
+
+
 def set_squad_playable(marker: Path, state: dict[str, Any]) -> None:
     """Publish this observation's action gate before sending it to this bot.
 
@@ -3706,6 +3723,8 @@ def format_stream_jsonl_record(
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):
             payload[key] = rec.get(key)
+    if "player_contact" in rec:
+        payload["player_contact"] = rec["player_contact"]
     if "cloak_setup" in rec:
         payload["cloak_setup"] = rec["cloak_setup"]
         payload["detector_attack_orders"] = rec["detector_attack_orders"]
@@ -7458,6 +7477,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_hp_override_tags": dstate["p1_hp_override_tags"],
                             "p2_start_cnt": dstate["p2_start_cnt"],
                             "p1_start_types": dstate["p1_start_types"],
+                            **({"player_contact": dstate["player_contact"]} if "player_contact" in dstate else {}),
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
                             **({"concurrent": report} if scen.fights else {}),
@@ -8853,6 +8873,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_ability_counts"] = {}
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
+                                        dstate.pop("contact_types", None)
+                                        dstate.pop("player_contact", None)
                                         dstate["p1_hp_override_tags"] = []
                                         dstate["last_forces"] = ([], [])
                                         dstate.pop("fight_snapshots", None)
@@ -9009,6 +9031,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["p1_start_cnt"] = p1_tot_c
                                             dstate["p2_start_cnt"] = p2_tot_c
                                             dstate["p1_start_types"] = units_type_counts(p1u)
+                                            if scen.source == "pro-tracker":
+                                                dstate["contact_types"] = {UNIT_IDS[n]: n for n, *_ in scen.p2_units}
                                             dstate["cover_observation"] = observed_turret_cover(
                                                 scen, p1u, p2u, dstate["p1_main_mineral_positions"]
                                             )
@@ -9533,6 +9557,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         enemy_orig_th_pos=dstate["p2_orig_th_pos"],
                                     )
                                     set_squad_playable(playable1, dstate)
+                                    if "contact_types" in dstate:
+                                        observe_drill_contact(dstate, resp.observation.observation)
 
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":

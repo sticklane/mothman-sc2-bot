@@ -22,6 +22,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <h1>Which fights do our drills cover?</h1>
 <p>Compare the units at one fight with both sides of a drill. Open a drill below for the closest available replay, missing units, research and local results.</p></header>
 <div id="cards"></div>
+<div id="lines"></div>
 <div id="trials"></div>
 <h2>Coverage by tactic</h2>
 <div class="grid"><section id="bars"></section><section>
@@ -37,7 +38,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes]=/*data*/;
+const [data,probes,lines]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -49,6 +50,27 @@ function support(groups) {
  const missing=groups?.flat()||[];
  return missing.length?'<br><em>Absent from snapshot · '+missing.map(esc).join(', ')+'</em>':'';
 }
+function vision(l){
+ const c=l.contact;
+ if(!c)return '<br><small>Player view unavailable</small>';
+ if(c.first===null)return '<br><em>No visible opponent from the roster</em>';
+ if(!Object.keys(c.opening).length)return '<br><em>First sight at +'+c.first+'</em>';
+ return '<br><small>Visible at start · '+roster(c.opening)+'</small>';
+}
+function changes(events){
+ return events.map(([time,,mode])=>esc(mode)+' +'+time).join(', ')||'No change';
+}
+if(lines.length){
+ el('lines').innerHTML='<h2>Who moved first in mixed siege lines?</h2>'+
+ '<p>Each side starts with the units recorded near a pro fight. Check what our bot could see when play began. A different first change can still win the fight.</p>'+
+ table(['Player and fight','Pro actions','Bot actions','First change','Result'],lines.map(({pro:p,local:l})=>[
+  '<b>'+esc(p.players[p.side-1])+' vs '+esc(p.players[2-p.side])+'</b><br>'+roster(p.our)+' vs '+roster(p.enemy)+
+   '<br><small>'+esc(p.map)+' · loop '+p.loop+'</small>'+vision(l)+support(l.missing_actors),
+  changes(l.pro),changes(l.local),
+  esc(l.first_change)+'<br><small>First '+l.span+' loops</small>',
+  esc(l.result)+'<br><small>'+esc(l.end.replaceAll('_',' '))+'</small>'
+ ]))+'<small>Deploy means burrow or siege. Mobilize means unburrow or unsiege. Times are game loops after each start. We compare the first changes only if the bot saw the full opposing roster at the start. Pro vision, terrain and intent remain unknown. Warnings flag unit types missing from the pro snapshot.</small>';
+}
 function losses(groups){
  return groups.map(o=>Object.keys(o).length?roster(o):'0').join(' / ');
 }
@@ -57,7 +79,7 @@ if(probes.length){
  '<p>Compare the first spell effect after the pro snapshot and local spawn, in game loops. “None” means no matching effect appeared. Losses show the caster’s team first, then its opponent.</p>'+
  table(['Pro player','Ability and armies','Pro / bot effect','Early losses','Drill outcome'],probes.map(({local:l,pro:p})=>[
   esc(p.players[p.side-1])+' vs '+esc(p.players[2-p.side])+'<br><small>'+esc(p.map)+' · loop '+p.loop+' · patch '+esc(p.patch)+'</small>',
-  '<b>'+esc(l.effect)+'</b><br>'+roster(p.our)+' vs '+roster(p.enemy)+support(l.missing_actors),
+  '<b>'+esc(l.effect)+'</b><br>'+roster(p.our)+' vs '+roster(p.enemy)+vision(l)+support(l.missing_actors),
   '+'+l.pro_offset+' / '+(l.local_offsets.length?'<strong>+'+l.local_offsets[0]+'</strong>':'<em>None</em>')+
    (l.duration<l.pro_offset?'<br><em>Drill ended earlier</em>':''),
   'Pro · '+losses(l.pro_losses)+'<br>Bot · '+losses(l.local_losses)+'<br><small>First '+l.span+' loops</small>',

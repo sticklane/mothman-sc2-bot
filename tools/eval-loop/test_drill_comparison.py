@@ -1,7 +1,10 @@
 import unittest
 from collections import Counter
+from types import SimpleNamespace as Obj
 
 from drill_comparison import compare, contacts, perspective, roster
+from mix_drills import arena_module
+from siege_drills import first_change, lines, transitions
 from spell_drills import check_spawn, probes
 
 
@@ -132,6 +135,105 @@ class DrillComparisonTests(unittest.TestCase):
         self.assertEqual(scene["after"]["losses"], [{}, {"Zergling": 2, "Roach": 1}])
         self.assertEqual(
             compare(self.row, self.scenes(), set())["without_missing_actors"], 1
+        )
+
+    def test_mixed_siege_line_preserves_holds_and_only_local_changes(self):
+        self.game["positions"][0][2] = "SiegeTankSieged"
+        self.game["positions"].append([240, 1, "SiegeTank", 45, 41, 91])
+        self.game["born"] = [[243, 1, "SiegeTank", None, None, 12]]
+        names = {
+            "siegetank": "siege-tank",
+            "siegetanksieged": "siege-tank-sieged",
+            "zergling": "zergling",
+        }
+
+        def example():
+            (row,) = lines(self.game, "pro01234", names, {})
+            return row
+
+        hold = example()
+        self.assertEqual(hold["reference"]["changes"], [])
+        self.assertNotIn("expected_abilities", hold)
+        self.game["born"].append([254, 1, "SiegeTankSieged", None, None, 91])
+        self.assertEqual(example()["reference"]["changes"], [[14, 91, "deploy"]])
+        self.assertEqual(example()["p1_units"], hold["p1_units"])
+        self.game["positions"].append([240, 1, "Raven", 44, 40, 92])
+        self.assertFalse(list(lines(self.game, "pro01234", names, {})))
+
+    def test_siege_events_exclude_recycled_indices_and_late_changes(self):
+        events = [
+            [241, 1, "LurkerMPBurrowed", None, None, 1],
+            [245, 1, "LurkerMP", 42, 40, 1],
+            [246, 1, "LurkerMPBurrowed", None, None, 1],
+            [247, 2, "LurkerMP", None, None, 2],
+            [248, 1, "LurkerMP", None, None, 2],
+            [250, 1, "LurkerMP", None, None, 3],
+        ]
+        initial = {1: "LurkerMP", 2: "LurkerMPBurrowed", 3: "LurkerMPBurrowed"}
+        self.assertEqual(
+            transitions({"born": events}, 240, 1, initial, "LurkerMP", 10),
+            [[1, 1, "deploy"]],
+        )
+
+    def test_player_contact_ignores_setup_fog_and_unrelated_targets(self):
+        observe = arena_module().observe_drill_contact
+        state = {
+            "phase": "setup",
+            "p1_start_cnt": 2,
+            "fight_start_loop": 100,
+            "contact_types": {73: "zealot"},
+        }
+
+        def step(tick, *units):
+            observe(state, Obj(game_loop=tick, raw_data=Obj(units=units)))
+
+        def enemy(**kw):
+            return Obj(
+                **(
+                    {
+                        "unit_type": 73,
+                        "display_type": 1,
+                        "alliance": 4,
+                        "is_blip": False,
+                        "cloak": 3,
+                    }
+                    | kw
+                )
+            )
+
+        step(96, enemy())
+        self.assertNotIn("player_contact", state)
+        state["phase"] = "fighting"
+        step(
+            100,
+            enemy(display_type=2),
+            enemy(is_blip=True),
+            enemy(cloak=1),
+            enemy(alliance=1),
+            enemy(unit_type=59),
+        )
+        seen = state["player_contact"]
+        self.assertEqual(first_change([], [], seen, {"zealot": 1}), "no contact")
+        step(104, enemy(), enemy())
+        step(108, enemy())
+        self.assertEqual(seen, {"opening": {}, "first": 4, "peak": 2})
+        self.assertEqual(first_change([], [], seen, {"zealot": 1}), "delayed contact")
+        del state["player_contact"]
+        step(100, enemy())
+        a, b = [[3, 42, "deploy"]], [[8, 61, "deploy"]]
+        self.assertEqual(first_change(a, b, None, {"zealot": 1}), "unknown vision")
+        self.assertEqual(
+            first_change(a, b, state["player_contact"], {"zealot": 1}), "same"
+        )
+        self.assertEqual(
+            first_change(a, b, state["player_contact"], {"zealot": 2}),
+            "partial contact",
+        )
+        self.assertEqual(
+            first_change(
+                a, b + [[8, 62, "mobilize"]], state["player_contact"], {"zealot": 1}
+            ),
+            "different",
         )
 
     def test_spawn_validation(self):

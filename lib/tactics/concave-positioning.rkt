@@ -2355,9 +2355,9 @@
         (define mover-cnt (max 1 (- ln anchor-cnt)))
         (define movers (take sorted-rear-first mover-cnt))
         (define anchors (drop sorted-rear-first mover-cnt))
-        (define sieged-total
-          (for/sum ([u (in-list local-units)])
-            (if (sieged-pred u) 1 0)))
+        ;; Only deployed front units can cover this movement. Counting
+        ;; the movers lets the last deployed gun cover its own departure.
+        (define front-ready? (andmap sieged-pred anchors))
         (define front-anchor-proj
           (for/fold ([mp -9999.0]) ([a (in-list anchors)])
             (flmax mp (u-proj a))))
@@ -2393,11 +2393,9 @@
                 (>= (oor-frames-fn m) min-oor-frames)))
           (cond
             [(sieged-pred m)
-             ;; Only unsiege rear out-of-range movers once >= anchor-cnt cover units remain sieged,
-             ;; the rear unit has had 0 targets in range for >= min-oor-frames, and cadence permits!
              (if (and (not m-in-range?)
                       m-oor-ok?
-                      (>= sieged-total anchor-cnt)
+                      front-ready?
                       unsiege-ready?)
                  (begin
                    (when (and (hash? state-ht) (not stamped-unsiege?))
@@ -2406,8 +2404,7 @@
                    (hash-set! out mid 'unsiege))
                  (hash-set! out mid 'hold-sieged))]
             [else
-             ;; Mobile mover advances to (lx, ly) ONLY when >= anchor-cnt front cover units are already sieged!
-             (if (and (>= sieged-total anchor-cnt)
+             (if (and front-ready?
                       (or (not m-in-range?)
                           (fl< mproj (fl- front-anchor-proj 1.2))))
                  (hash-set! out mid (cons 'step-forward (cons lx ly)))
