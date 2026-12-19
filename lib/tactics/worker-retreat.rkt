@@ -74,8 +74,21 @@
     (define selected (filter (lambda (tag) (set-member? ready tag)) group))
     (define (clear? tag mp)
       (define w (worker tag))
-      (not (exposed? (hash-ref w 'x) (hash-ref w 'y)
-                     (hash-ref mp 'x) (hash-ref mp 'y))))
+      (define x (hash-ref mp 'x))
+      (define y (hash-ref mp 'y))
+      ;; Gather automatically turns the miner back toward the hall. A
+      ;; safe walk out can still lead into a lethal shot on the way in.
+      (define dx (- x (car hall)))
+      (define dy (- y (cdr hall)))
+      (define span (max (abs dx) (abs dy)))
+      (define edge 2.5) ; physics: half the five-tile town hall footprint
+      (and (not (exposed? (hash-ref w 'x) (hash-ref w 'y) x y))
+           ;; A miner without a move can still use Gather as its escape.
+           (or (not (eqv? (hash-ref w 'order-ability-id #f) 16)) ; physics: MOVE
+               (<= span edge)
+               (not (exposed? x y (+ (car hall) (* dx (/ edge span)))
+                                  (+ (cdr hall) (* dy (/ edge span)))
+                              #:threat? (make-worker-volley-check w))))))
     (define (request-view! tag)
       (define w (worker tag))
       (define wx (hash-ref w 'x))

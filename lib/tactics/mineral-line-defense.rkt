@@ -52,7 +52,7 @@
          mineral-patch-in-hostile-effect-zone?
          make-worker-charge-check
          harass-defender-count builder-contact?
-         rotating-defender?
+         rotating-defender? make-worker-volley-check
          worker-defense-targets
          worker-rush-contact worker-rush-melee
          step-cohesive-worker-rush-surround!
@@ -203,6 +203,26 @@
 (define (recent-damage? w frame hits)
   (define last-hit (hash-ref hits (hash-ref w 'id 0) #f))
   (and last-hit (<= 0 (- frame last-hit) (SC2-SECONDS->FRAMES 2.14)))) ; physics: 48 loops of damage history
+
+(define (worker-volley-damage e sym w)
+  (compute-exact-hit-damage-vs-target
+   sym (canon-unit-sym w)
+   #:attacker-upgrades (hash-ref e 'attack-upgrade-level 0)
+   #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
+   #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
+   #:target-shields (hash-ref w 'shield 0)))
+
+(define (make-worker-volley-check w)
+  ;; One shot per attacker on a single cargo trip. A bend in the route
+  ;; can bring the same shooter into range on several segments.
+  (define seen (make-hasheqv))
+  (define remaining (rec-total-hp-sh w))
+  (lambda (entry)
+    (define tag (fp-entry-tag entry))
+    (unless (hash-has-key? seen tag)
+      (hash-set! seen tag #t)
+      (set! remaining (- remaining (worker-volley-damage (fp-entry-unit entry) (fp-entry-sym entry) w))))
+    (<= remaining 0.0)))
 
 (define (wounded? w)
   (< (rec-total-hp-sh w) (* 0.78 (rec-max-hp-sh w)))) ; pro-data: existing mineral-line rotation threshold
@@ -1392,14 +1412,6 @@
               (and (eq? sym 'oracle) (zero? (safe-fl (hash-ref e 'energy #f) 1.0)))) 0]
          [else (add1 (inexact->exact (floor (/ remaining (sc2-weapon-spec-period spec)))))]))
 
-     (define (volley-damage e sym w)
-       (compute-exact-hit-damage-vs-target
-        sym (canon-unit-sym w)
-        #:attacker-upgrades (hash-ref e 'attack-upgrade-level 0)
-        #:target-armor-upg (hash-ref w 'armor-upgrade-level 0)
-        #:target-shield-upg (hash-ref w 'shield-upgrade-level 0)
-        #:target-shields (hash-ref w 'shield 0)))
-
      ;; A single shooter slower than a miner can be handled by the local
      ;; rotation if it cannot kill a healthy worker over two retries.
      ;; Assume its first shot is ready even when it just fired.
@@ -1418,7 +1430,7 @@
                    [speed (hash-ref (sc2-unit-combat-stats (canon-unit-sym w)) 'speed)]
                    [shots (add1 (floor (/ group-retry-sec (sc2-weapon-spec-period weapon))))])
               (and (< 0.0 (raider-speed e sym stats) speed)
-                   (< 0.0 (* shots (volley-damage e sym w)) (rec-max-hp-sh w))))))
+                   (< 0.0 (* shots (worker-volley-damage e sym w)) (rec-max-hp-sh w))))))
 
      (define (damage-before-retry e sym stats w)
        (define shots (shots-before-retry e sym stats))
@@ -1435,7 +1447,7 @@
                                           #:cover-worker w
                                           #:detected-at? point-covered-by-ally-detection?)))
           0.0]
-         [else (* shots (volley-damage e sym w))]))
+         [else (* shots (worker-volley-damage e sym w))]))
 
      ;; In 53c79d54 the next Probe often died before a wounded worker
      ;; could leave. Require losses on separate observations in the same

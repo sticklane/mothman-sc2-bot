@@ -1419,3 +1419,17 @@ Site one keeps the archived worker count, guards, raiders, time limit and upgrad
 In the mixed exercise, clearing the raiders while retaining a worker can count as a win. Check the town hall, minerals, remaining original workers and how many of them are mining. Add `--follow` to both report commands to trace casualties through the end of the game. Compare only rows with matching starts and equal observation windows. A Drone can leave the workforce to build. Count `original_worker_deaths` from replay deaths in worker form and keep other disappearances separate.
 
 `our_friendly_fire_deaths` counts deaths credited to a different friendly starter. They remain part of `our_deaths_unattributed` because no enemy starting group gets credit. The victim's row lists `friendly_fire_events` with the loop since combat began, the killer's original site and both starting unit types. Check the replay for the actual ability and damage to survivors.
+
+### Choose the kind of distant fight
+
+Use `--pro-value-ratio 1.5` with `mix_drills.py` to sample contacts where the more expensive visible force costs at most 50 percent more than the other. This filters only the additional pro fights. Keep the archived drill unchanged. Check the resulting armies and their actual weapon activity. Equal spending can still give one side an advantage through range or splash. Omit the flag to include large mismatches for retreat practice.
+
+For example, combine `--home-defense --pick sc2-def-rd38-zvp-queen-stalker-defense --since 2025 --open-field --pro-value-ratio 1.5 --sites 5 --seed 123` with the command above in place of its exercise options. Keep three of the same field contacts when scaling down to four sites. Compare the same bot twice at each size before judging a change. Record early game defeats even when they shorten the mining window. Compare worker deaths, minerals and surviving miners only over equal windows.
+
+### Check the return trip after a worker escapes
+
+In the archived Queen defense against three Stalkers, a Drone moved out of range, received a Gather order at 1.7 health and died after turning back. The patch was reachable. The automatic return trip toward the Hatchery passed through Stalker range. Check the selected worker and its health on the frame before the click. Damage can arrive between that observation and the first frame with the new order.
+
+When releasing a moving defender, the tactical layer checks the approach from the patch to the near edge of the hall. It estimates one volley from each visible attacker covering the route. A lethal total rules out that patch for this worker. The estimate assumes the attackers can focus the miner. It does not predict actual target choices or projectiles already in flight. Workers without a move can still use a mineral walk to escape. Run `tests/defender-return-test.rkt` for the mixed selection, alternative patch, overlapping weapons and repeated shooter cases.
+
+Recheck lost workers and time spent mining together. Six equal-window pairs on the original Stalker defense recorded 29 worker deaths on the baseline and 22 with the check. Minerals fell from 2,860 to 2,795. In 11 equal-window pairs from pro raids, deaths went from 54 to 49 and minerals from 335 to 360. A twelfth pro attack with seven Stalkers ended in an early defeat only on the candidate. Neither rerun reproduced the defeat. Keep that matchup in the regression set. Most of these pro contacts came from 2024. Use them to test geometry and local decisions, with separate checks for current balance.

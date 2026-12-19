@@ -4,11 +4,12 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from mine_fights import OUTPUT, mine, scenario
+from mine_fights import OUTPUT, comparable_value, mine, scenario
 
 TOOLS = Path(__file__).resolve().parents[1]
 FIELDS = {
@@ -114,6 +115,7 @@ def compose(
     *,
     share_upgrades=False,
     home_defense=False,
+    pro_value_ratio=None,
 ):
     """Take compatible fixtures first. Fill unused sites from different replay contacts."""
     pools = defaultdict(list)
@@ -161,9 +163,17 @@ def compose(
         and (picks[0] not in homes or any(n in homes for n in picks[1:]))
     ):
         raise ValueError("pick one mineral defense first, then field drills")
+    if pro_value_ratio is not None and (
+        not math.isfinite(pro_value_ratio) or pro_value_ratio < 1
+    ):
+        raise ValueError("pro value ratio must be finite and at least one")
     contacts = defaultdict(list)
     for key, fs in sorted(groups.items()):
-        contacts[key[0]].extend(fs)
+        contacts[key[0]].extend(
+            f
+            for f in fs
+            if pro_value_ratio is None or comparable_value(f, pro_value_ratio)
+        )
     rows = []
     used = set()
     visits = Counter()
@@ -266,6 +276,11 @@ def main():
     )
     p.add_argument("--open-field", action="store_true")
     p.add_argument(
+        "--pro-value-ratio",
+        type=float,
+        help="limit the larger pro force's unit value relative to the smaller one",
+    )
+    p.add_argument(
         "--legacy-only", action="store_true", help="use only existing drills"
     )
     p.add_argument(
@@ -293,6 +308,7 @@ def main():
             args.pick,
             share_upgrades=args.share_upgrades,
             home_defense=args.home_defense,
+            pro_value_ratio=args.pro_value_ratio,
         )
     except ValueError as e:
         p.error(str(e))

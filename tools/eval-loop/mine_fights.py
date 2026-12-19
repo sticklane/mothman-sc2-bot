@@ -330,16 +330,27 @@ def scenario(match, fronts, mode, macro=False):
     }
 
 
+CONTACT_VALUE = {
+    alias: UNIT_NAME_VALUE[name]
+    for roster in ROSTER.values()
+    for name, alias in roster.items()
+}
+
+
+def comparable_value(fight, ratio):
+    """Compare the two observed local rosters before the arena adds upgrades."""
+    left, right = (
+        sum(CONTACT_VALUE[unit] * n for unit, n, *_ in fight[k])
+        for k in ("p1_units", "p2_units")
+    )
+    return min(left, right) > 0 and max(left, right) <= ratio * min(left, right)
+
+
 def stack_recovery(rows, groups, sites):
     """Add independent fights to solo raids. Never label a composite as observed."""
     if sites not in (2, 3, 4, 5):
         raise ValueError("expected two to five sites")
     races = {v: k for k, v in RACES.items()}
-    costs = {
-        alias: UNIT_NAME_VALUE[name]
-        for roster in ROSTER.values()
-        for name, alias in roster.items()
-    }
     for row in rows:
         if len(row["fights"]) != 1:
             continue
@@ -355,11 +366,7 @@ def stack_recovery(rows, groups, sites):
                 if (src["year"], src["patch"]) != (source["year"], source["patch"]):
                     continue
                 sizes = [sum(u[1] for u in fight[k]) for k in ("p1_units", "p2_units")]
-                values = [
-                    sum(costs[unit] * n for unit, n, *_ in fight[k])
-                    for k in ("p1_units", "p2_units")
-                ]
-                if max(sizes) <= 3 * min(sizes) and max(values) <= 1.5 * min(values):
+                if max(sizes) <= 3 * min(sizes) and comparable_value(fight, 1.5):
                     options.append(fight)
         # Keep added armies small. Use the same prefix for each larger drill.
         options.sort(

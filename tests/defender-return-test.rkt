@@ -174,3 +174,39 @@
       (check-true (<= 800 (fairplay-unit-cmd-target-unit-tag c) 807))
       (hash-set! recalled tag #t)))
   (check-equal? (sort (hash-keys recalled) <) returning))
+
+(test-case "Only return a hurt miner to a patch with a survivable deposit trip"
+  (define (orders enemies patches [health 2])
+    (define fp
+      (build-frame-perception
+       3721 (list (hash-set* (at 100 'drone 43.0 40.0 40) 'hp health 'order-ability-id 16)
+                  (hash-set (at 101 'drone 43.0 40.5 40) 'order-ability-id 16))
+       (list (at 1 'hatchery 40.0 40.0 1500)) enemies '() #:race 'Zerg))
+    (define-values (cmds focus)
+      (released-worker-orders fp '(100 101) '(100 101) '((40.0 . 40.0))
+                              patches (lambda (x y) 'base-1) 44.0 42.0 in-fairplay-viewport?))
+    (for*/hash ([c (in-list cmds)] [tag (in-list (mld-intent-spec-unit-tags c))])
+      (values tag (mld-intent-spec-target-unit-tag c))))
+  (define near (at 800 'mineral-field 47.0 40.0 1500))
+  (define far (at 801 'mineral-field 43.0 46.0 1500))
+  (define guard (list (at 99 'stalker 37.0 36.0 160)))
+  (check-equal? (orders guard (list near)) (hash 101 800))
+  (define pair (cons (at 98 'stalker 36.0 39.0 160) guard))
+  (check-equal? (orders guard (list near) 15) (hash 101 800 100 800))
+  (check-equal? (orders pair (list near) 15) (hash 101 800))
+  (check-equal? (orders guard (list near far)) (hash 101 800 100 801))
+  (check-equal? (orders '() (list near)) (hash 100 800 101 800)))
+
+(test-case "Seeing a shooter again at a route corner does not add a second volley"
+  (define miner (at 100 'drone 43.0 40.0 15))
+  (define fp
+    (build-frame-perception 3721 (list miner) '()
+                            (list (at 98 'stalker 36.0 39.0 160)
+                                  (at 99 'stalker 37.0 36.0 160))
+                            '() #:race 'Zerg))
+  (define (shooter x y)
+    (fp-grid-nearest (frame-perception-enemy-ground-grid fp) x y 1.0))
+  (define lethal? (make-worker-volley-check miner))
+  (check-false (lethal? (shooter 36.0 39.0)))
+  (check-false (lethal? (shooter 36.0 39.0)))
+  (check-true (lethal? (shooter 37.0 36.0))))

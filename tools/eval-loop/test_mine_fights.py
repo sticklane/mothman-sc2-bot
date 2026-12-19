@@ -758,6 +758,24 @@ class ConcurrentTests(unittest.TestCase):
         (pair,) = compose(arena, drills, {}, 2, 1, picks=["b"])[0]
         self.assertEqual(pair["fights"][0]["source"]["drill_id"], "b")
 
+    def test_pro_value_filter_keeps_archived_drill_and_requires_enough_sources(self):
+        anchor = self.original("field")
+        costly = dict(self.fights[0], p2_units=[["roach", 6, 2, 0]])
+        close = dict(self.fights[1], p2_units=[["zergling", 3, 2, 0]])
+        groups = {("TvZ", "pro"): [costly, close]}
+
+        def pick(ratio):
+            return compose(arena, [anchor], groups, 2, 1, pro_value_ratio=ratio)[0]
+
+        self.assertFalse(pick(1.49))
+        (row,) = pick(1.5)
+        self.assertEqual(row["fights"][1], close)
+        self.assertEqual(row["fights"][0]["p2_units"], anchor["p2_units"])
+        self.assertFalse(compose(arena, [anchor], groups, 3, 1, pro_value_ratio=1.5)[0])
+        for invalid in (0.9, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "value ratio"):
+                pick(invalid)
+
     def test_mineral_defense_with_legacy_and_pro_fights(self):
         miners = ["scv", 16, -3.2, 0.0]
         raid = self.original(
