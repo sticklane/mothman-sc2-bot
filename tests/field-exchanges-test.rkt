@@ -47,3 +47,40 @@
     (define all '((batch-move 1 2 3 4 5 10 11 12 13 14)))
     (check-equal? (orders 14 #:left 70.0) '((batch-attack-pos 1 2 3 4 5 10 11 12 13 14)))
     (check-equal? (orders 14 #:order 16) all)))
+
+(define (separate-orders main-foes wing-foes [wing-x 133.5] #:detached? [detached? #f])
+  (define (fighters n start sym x y hp shield)
+    (for/list ([u (in-list (units n start x sym hp))] [i (in-naturals)])
+      (hash-set* u 'y (+ y (* 0.4 i)) 'shield shield 'max-shield shield)))
+  (define fp
+    (build-frame-perception
+     28
+     (append (fighters 7 1 'zealot 78.5 89.0 100.0 50.0)
+             (fighters 3 10 'stalker 130.5 145.0 80.0 80.0)
+             (fighters 1 13 'stalker 130.5 (if detached? 109.0 146.2) 80.0 80.0))
+     (fighters 1 90 'nexus 142.5 33.5 1000.0 1000.0)
+     (append (fighters main-foes 100 'hydralisk 81.5 89.0 90.0 0.0)
+             (fighters wing-foes 200 'hydralisk wing-x 145.0 90.0 0.0))
+     '() #:race 'Protoss #:supply-used 22 #:supply-cap 15))
+  (define intent (make-default-macro-tactical-intent
+                  #:primary-objective-xy '(33.5 . 138.5)
+                  #:defend-bases-xy '((142.5 . 33.5)) #:harass-enabled? #f))
+  (define result
+    (step-tactics-engine!
+     (make-tactics-engine-state) fp (make-opponent-world-model 'Zerg) intent
+     (make-default-fairplay-tactical-budget
+      #:frame 28 #:cam-x 80.0 #:cam-y 90.0 #:max-offscreen-batches 2)))
+  (for/list ([b (in-list (tactics-step-result-command-batches result))])
+    (cons (tactical-command-batch-kind b)
+          (sort (tactical-command-batch-unit-tags b) <))))
+
+(module+ test
+  (test-case "A separate reinforcement squad keeps a favorable volley while the main army fights"
+    (define main '((batch-attack-unit 1 2 3 4 5 6 7)))
+    (define recall '(batch-move 10 11 12 13))
+    (check-equal? (separate-orders 2 1) main)
+    (check-equal? (separate-orders 2 1 #:detached? #t) (append main (list recall)))
+    (check-equal? (separate-orders 2 0) (append main (list recall)))
+    (check-equal? (separate-orders 2 1 141.0) (append main (list recall)))
+    (check-not-false (member recall (separate-orders 2 14)))
+    (check-not-false (member '(batch-attack-pos 10 11 12 13) (separate-orders 0 1)))))

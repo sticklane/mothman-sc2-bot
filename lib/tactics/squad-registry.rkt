@@ -3841,14 +3841,29 @@
 ;; One selection can contain multiple fights. A forecast at the vanguard
 ;; cannot tell us whether a distant wing should break off its own exchange.
 ;; Defer local rollouts until a minimap order could interrupt a shot.
-(define (field-exchanges fp entries forecast)
+(define (field-exchanges fp entries forecast main)
   (define local (make-hasheqv))
+  (define (contact? e)
+    (fp-grid-ormap-within
+     (frame-perception-enemy-all-grid fp) (fp-entry-x e) (fp-entry-y e) OFFBASE-DRIP-FEED-LOCAL-RADIUS
+     (lambda (ee _) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))))
   (when (and (pair? entries) (pair? (cdr entries)))
     (define first (car entries))
     (define (far? a b)
       (fl> (dist2d (fp-entry-x a) (fp-entry-y a) (fp-entry-x b) (fp-entry-y b))
            SIM-ENGAGE-HORIZON-TILES))
-    (when (ormap (lambda (e) (far? first e)) (cdr entries))
+    ;; For a separate reinforcement squad, require the whole wave to be at
+    ;; one fight. Leave dispersed waves to the existing per-site checks.
+    (define separate?
+      (and (pair? main)
+           (andmap (lambda (e)
+                     (fl<= (dist2d (fp-entry-x first) (fp-entry-y first)
+                                   (fp-entry-x e) (fp-entry-y e))
+                           OFFBASE-DRIP-FEED-LOCAL-RADIUS))
+                   (cdr entries))
+           (contact? first)
+           (for/or ([other (in-list main)]) (and (far? first other) (contact? other)))))
+    (when (or separate? (ormap (lambda (e) (far? first e)) (cdr entries)))
       (define pending
         (for/hasheqv ([e (in-list entries)]) (values (fp-entry-tag e) e)))
       (define sites '())
@@ -3864,18 +3879,17 @@
            (when (hash-has-key? pending t)
              (set! pending (hash-remove pending t))
              (set! tags (cons t tags)))))
-        (when (and (pair? tags)
-                   (fp-grid-ormap-within
-                    (frame-perception-enemy-all-grid fp) x y OFFBASE-DRIP-FEED-LOCAL-RADIUS
-                    (lambda (ee _) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))))
+        (when (and (pair? tags) (contact? e))
           (set! sites (cons (cons e tags) sites))))
       (for ([site (in-list sites)])
         (define anchor (car site))
-        (when (for/or ([other (in-list sites)]) (far? anchor (car other)))
+        (when (or (and separate? (= (length (cdr site)) (length entries)))
+                  (for/or ([other (in-list sites)]) (far? anchor (car other))))
           (define keep?
             (delay
               (define v (forecast (cdr site) (fp-entry-x anchor) (fp-entry-y anchor)))
               (and (eq? (sim-verdict-recommended-action v) 'commit)
+                   (or (not separate?) (fl> (sim-verdict-commit-net-delta v) 0.0))
                    (not (sim-verdict-blocked-by-stealth? v))
                    (fl> (sim-verdict-commit-net-delta v) (sim-verdict-retreat-net-delta v)))))
           (for ([tag (in-list (cdr site))]) (hash-set! local tag keep?))))))
@@ -8986,7 +9000,9 @@
   (define field-fights
     (and (not core-main-th-breached-10t?)
          (for/hasheq ([sid '(main-army reinforce-staging)])
-           (values sid (delay (field-exchanges fp (hash-ref final-ents-by-sid sid '()) local-forecast))))))
+           (define main
+             (if (eq? sid 'reinforce-staging) (hash-ref final-ents-by-sid 'main-army '()) '()))
+           (values sid (delay (field-exchanges fp (hash-ref final-ents-by-sid sid '()) local-forecast main))))))
   (define disp-vec (bump-squad-dispatch-telemetry! reg new-cg2-dispatch? new-cg9-dispatch?))
   (let ([tm0 (hash-ref (squad-registry-tether-map reg) 0 #f)])
     (when (hash? tm0)
