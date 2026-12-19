@@ -19,6 +19,7 @@ from mine_fights import (
     contacts,
     exercises,
     isolated_raid,
+    pursuits,
     raids,
     scenario,
     stack_recovery,
@@ -285,6 +286,80 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(len(list(contacts(g, "pro2"))), 2)
         g["positions"][0][2] = "Unknown"
         self.assertFalse(list(contacts(g, "pro2")))
+
+    def test_pursuit_uses_each_matching_contact_once(self):
+        cases = [
+            dict(
+                self.fights[0],
+                source=dict(self.fights[0]["source"], loop=t),
+                p1_units=[["marine", 1, -1, 0], ["marauder", 1, -1, 1]],
+                p2_units=[["roach", 2, 1, 0]],
+            )
+            for t in range(14)
+        ]
+
+        def mine(fs):
+            return pursuits(
+                {("TvZ", "test", 1, 1): fs}, "TvZ", "marine,marauder", "roach"
+            )
+
+        rows = mine(cases + self.fights)
+        self.assertEqual([len(s["fights"]) for s in rows], [3, 3, 4, 4])
+        self.assertEqual(len({s["id"] for s in rows}), 4)
+        self.assertEqual(
+            [src["loop"] for s in rows for src, *_ in arena.parse_fights(s)],
+            list(range(14)),
+        )
+        self.assertNotIn("pull_wounded", cases[0]["source"])
+        self.assertEqual(mine(cases[:1]), [])
+        with self.assertRaises(ValueError):
+            pursuits({}, "TvZ", "roach", "marine")
+
+    def test_pursuit_pulls_only_one_wounded_opponent_per_site(self):
+        sites = [
+            dict(f, p1_units=[["marine", 2, -1, 0]], p2_units=[["roach", 2, 1, 0]])
+            for f in self.fights
+        ]
+        row = pursuits({("TvZ", "test", 1, 1): sites}, "TvZ", "marine", "roach")[0]
+        trial = arena.ConcurrentFights(
+            NS(fights=arena.parse_fights(row), home_workers=False, allow_macro=False),
+            [arena.ArenaSite("open", x, 20) for x in (41, 91)],
+        )
+        ours = self.ours + [unit(5, "marine", 40), unit(6, "marine", 90)]
+        enemy = [unit(i, "roach", x) for i, x in enumerate((42, 42, 92, 92), 7)]
+        for e in enemy:
+            e.health_max = e.health
+        trial.start(ours, enemy, 100)
+        trial.observe(ours, enemy, NS(game_loop=100))
+        self.assertEqual([o[0] for o in trial.orders(enemy, ours, 100, None)], [23, 23])
+        enemy[0].health -= 1
+        self.assertEqual(
+            list(trial.orders(enemy, ours, 104, None)),
+            [
+                (16, [7], None, (51, 20)),
+                (23, [8], 1, (41, 20)),
+                (23, [9, 10], 2, (91, 20)),
+            ],
+        )
+        enemy[1].health -= 2
+        self.assertEqual(
+            [o[0] for o in trial.orders(enemy[1:], ours, 108, None)], [23, 23]
+        )
+        self.assertEqual(trial.rows[0]["pull_order"], 4)
+        self.assertNotIn("pull_order", trial.rows[1])
+        report = {
+            "id": row["id"],
+            "concurrent": trial.report(),
+            "allow_macro": False,
+            "opponent_mode": "dummy",
+            "end_reason": "max_loops",
+        }
+        self.assertEqual(
+            [r["pull_order"] for r in summarize([row], [report])], [4, None]
+        )
+        row["fights"][0]["p2_units"][0][1] = 1
+        with self.assertRaises(ValueError):
+            arena.parse_fights(row)
 
     def test_separate_teams_and_concession(self):
         self.assertEqual(

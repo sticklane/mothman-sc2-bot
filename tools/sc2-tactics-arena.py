@@ -2015,6 +2015,10 @@ def parse_fights(sc):
             ):
                 raise ValueError("each fight needs nearby combat units on both sides")
             sides.append(entries)
+        pull = group.get("source", {}).get("pull_wounded")
+        if pull is not None and (sc.get("home_workers") or
+                                 sum(n for name, n, *_ in sides[1] if name == pull) < 2):
+            raise ValueError("pursuit needs two matching enemies in an open fight")
         out.append((group.get("source", {}), *sides))
     return out
 
@@ -2123,6 +2127,22 @@ class ConcurrentFights:
         retreat = (self.withdraw_after is not None and self.start_loop is not None
                    and loop - self.start_loop >= self.withdraw_after)
         for group, tag, xy in self.attacks(army, visible):
+            row = self.rows[self.centers.index(xy)]
+            target = row["source"].get("pull_wounded")
+            if target:
+                if "pull_tag" not in row:
+                    live = [u for u in army if u.tag in group and u.unit_type == UNIT_IDS[target]]
+                    if len(live) >= 2:
+                        hurt = min(live, key=lambda u: u.health + u.shield)
+                        if hurt.health + hurt.shield < hurt.health_max:
+                            row["pull_tag"] = hurt.tag
+                            row["pull_order"] = loop - self.start_loop
+                if row.get("pull_tag") in group:
+                    # P2 spawns to the right. Stay inside the site scoring radius.
+                    group.remove(row["pull_tag"])
+                    yield 16, [row["pull_tag"]], None, (xy[0] + 10, xy[1])
+                    if not group:
+                        continue
             if retreat and group[0] in self.teams[0][1]:
                 if home is None:
                     self.errors.add("missing raider retreat destination")

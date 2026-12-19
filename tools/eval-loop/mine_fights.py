@@ -420,6 +420,48 @@ def swap_field(row):
     }
 
 
+def pursuits(groups, match, shooters, target):
+    """Use each qualifying contact once. The wounded withdrawal is scripted."""
+    if match not in {a + "v" + b for a in RACES for b in RACES}:
+        raise ValueError("expected a matchup such as ZvP")
+    ours = set(shooters.split(","))
+    if (
+        not ours <= set(ROSTER[match[0]].values())
+        or target not in ROSTER[match[2]].values()
+    ):
+        raise ValueError("unknown unit for pursuit matchup")
+    sites = []
+    for key, fights in sorted(groups.items()):
+        if key[0] != match:
+            continue
+        for f in fights:
+            if (
+                sum(n for u, n, *_ in f["p1_units"] if u in ours) >= 2
+                and sum(n for u, n, *_ in f["p2_units"] if u == target) >= 2
+            ):
+                sites.append(dict(f, source=dict(f["source"], pull_wounded=target)))
+    if len(sites) < 2:
+        return []
+    # Split evenly, without duplicating a site to fill the last lobby.
+    batches = math.ceil(len(sites) / 4)
+    size, extra = divmod(len(sites), batches)
+    rows = []
+    start = 0
+    for i in range(batches):
+        stop = start + size + int(i >= batches - extra)
+        row = scenario(match, sites[start:stop], "pursuit")
+        row["description"] += (
+            f" One wounded {target} per site can withdraw under scripted control."
+        )
+        digest = hashlib.sha256(
+            json.dumps(row["fights"], sort_keys=True).encode()
+        ).hexdigest()
+        row["id"] += "-" + digest[:12]
+        rows.append(row)
+        start = stop
+    return rows
+
+
 def exercises(groups):
     """Keep true concurrent samples separate from deliberately stacked challenges."""
     rows = []
@@ -497,11 +539,19 @@ if __name__ == "__main__":
         choices=("original", "swapped"),
         help="only stacked mirror matchups, optionally exchanging distant armies",
     )
+    parser.add_argument(
+        "--pursuit",
+        nargs=3,
+        metavar=("MATCH", "UNITS", "TARGET"),
+        help="script a wounded withdrawal, e.g. ZvP roach,hydralisk stalker",
+    )
     args = parser.parse_args()
+    if args.pursuit and (args.raids or args.recovery):
+        parser.error("--pursuit cannot be combined with worker raids")
     if args.field_side and (not args.stack or args.alone):
         parser.error("--field-side requires --stack and cannot use --alone")
-    if args.open_field and not args.stack:
-        parser.error("--open-field requires --stack")
+    if args.open_field and not (args.stack or args.pursuit):
+        parser.error("--open-field requires --stack or --pursuit")
     if args.stack and not args.recovery:
         parser.error("--stack requires --recovery")
     if args.recovery and (args.raids or (args.alone and not args.stack)):
@@ -516,7 +566,12 @@ if __name__ == "__main__":
         recovery=args.recovery,
         open_only=args.open_field,
     )
-    if not (args.raids or args.recovery):
+    if args.pursuit:
+        try:
+            scenarios = pursuits(groups, *args.pursuit)
+        except ValueError as e:
+            parser.error(str(e))
+    elif not (args.raids or args.recovery):
         scenarios = exercises(groups)
     if args.stack:
         scenarios = list(stack_recovery(scenarios, groups, args.stack))
@@ -539,5 +594,7 @@ if __name__ == "__main__":
         len(scenarios),
         "raid exercises"
         if args.raids or args.recovery
+        else "pursuit exercises"
+        if args.pursuit
         else "exercises across both perspectives",
     )

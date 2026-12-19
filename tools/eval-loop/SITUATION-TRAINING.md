@@ -1320,3 +1320,22 @@ python3 -B tools/eval-loop/fight_report.py "$raid_dir/original.json" "$raid_dir/
 ```
 
 Exclude the entire pair for a changed home setup, site or incorrect roster. The swap check allows SC2 to separate overlapping units within each validated spawn. Ordinary revision comparisons still require exact starting positions. Keep unchanged armies as repeat controls, including one-on-one fights. For uneven groups, review losses on both sides first. Before diagnosing a bad retreat, compare value traded with the cost of giving up the site. Check the original pro contact and nearby support before labeling a training example.
+
+### Does the firing line chase a wounded enemy?
+
+Start with the units involved in a missed volley. The first argument selects the matchup from our perspective. The second lists our unit types, counted together. The third selects the enemy type. Each site needs at least two units on each side matching those filters. The miner uses each qualifying contact once and distributes them over simultaneous fights. Add `--open-field` to exclude contacts near bases and those with unrepresented deaths. Check how many remain before scheduling.
+
+Use the compiled snapshot and `run_raid_drills` function above. Give the output a fresh directory for each comparison.
+
+```bash
+raid_dir=$(mktemp -d "$arena/eval-loop/runtime/checks/pursuit.XXXXXX")
+python3 -B tools/eval-loop/mine_fights.py "$raid_dir/pursuit.json" \
+  --since 2025 --pursuit ZvP roach,hydralisk stalker
+run_raid_drills pursuit
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/pursuit.json" "$raid_dir/pursuit.csv" \
+  "$raid_dir/pursuit-results.json" --play "$arena/eval-loop/runtime/play"
+```
+
+The pro replay supplies local rosters. The arena standardizes geometry and starting health. The scripted opponent pulls one unit toward the edge of the site once its combined health and shields drop below its maximum hull health while another of the same type survives. The rest keep attacking. A blank `pull_order` means the script never issued that move. A recorded loop measures the first order. Verify movement and actual chasing from player vision before attributing a loss to targeting.
+
+Repeat the unchanged bot and the candidate at matched starts using the same catalog. Pass the original and repeat reports to `fight_report.py` with `--baseline` and `--repeat`. Compare `baseline_pull_order`, `repeat_pull_order` and `pull_order`. Keep all starts in the outcome comparison, including fights that ended before a pull. Report trigger counts separately. A change in damage output can itself affect whether a pull happens.
