@@ -3,10 +3,42 @@ from unittest.mock import patch
 
 from opening_pairs import changes, opening
 from test_opening_pairs import game
-from trial_openings import inspect, summary
+from trial_openings import compare_starts, early_starts, inspect, summary
 
 
 class TrialOpeningTests(unittest.TestCase):
+    def test_unnamed_terran_opening_retains_order_location_and_delays(self):
+        a = game(
+            (240, "Refinery", 7, 8), (480, "Refinery", 13, 8), (1329, "Barracks", 9, 12)
+        )
+        a["bases"]["2"][0] = "T"
+        self.assertIsNone(opening(a))
+        b = game(
+            (240, "Refinery", 7, 8),
+            (481, "Refinery", 13, 8),
+            (1330, "Barracks", 9, 12),
+            (2700, "Factory", 10, 12),
+        )
+        b["buildings"].append([230, 1, "Pylon", 10, 10])
+        left, right = early_starts(a), early_starts(b)
+        self.assertEqual(
+            compare_starts(left, right),
+            {"same_order": True, "same_tiles": True, "loop_deltas": [0, 1, 1]},
+        )
+        right[-1][2] += 1
+        self.assertFalse(compare_starts(left, right)["same_tiles"])
+        self.assertFalse(compare_starts(left, right[1:])["same_order"])
+        self.assertIsNone(compare_starts([], right))
+        self.assertIsNone(early_starts(dict(a, end=1000)))
+
+    def test_same_loop_starts_do_not_depend_on_tracker_order(self):
+        rows = [(2600, "Pylon", 72, 5), (2600, "PhotonCannon", 71, 5)]
+        a = early_starts(game(*rows))
+        b = early_starts(game(*reversed(rows)))
+        self.assertTrue(compare_starts(a, b)["same_tiles"])
+        b[-1][0] += 1
+        self.assertFalse(compare_starts(a, b)["same_order"])
+
     def test_forward_hall_without_production(self):
         for race, hall in (("T", "CommandCenter"), ("P", "Nexus"), ("Z", "Hatchery")):
             with self.subTest(race=race):
