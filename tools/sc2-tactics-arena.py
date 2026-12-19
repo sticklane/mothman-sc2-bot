@@ -637,6 +637,8 @@ class OrderEvidence:
                 if code != 1:
                     state["ability_reject_codes"].setdefault(ability, code)
 
+            if code == 1 and state.get("concurrent") and self.observation is not None:
+                state["concurrent"].command(cmd, self.observation.game_loop)
             key = (ability, code)
             kind = cmd.WhichOneof("target")
             blink = cmd.ability_id in (1442, 3687) and kind == "target_world_space_pos"
@@ -1728,7 +1730,9 @@ class SkirmishSpec:
     map: str = ""                        # optional per-scenario SC2Map filename override (empty -> CLI --map)
     non_combat_objective: str = ""       # required when scoring_mode == "non-combat"
     non_combat_params: dict[str, Any] = field(default_factory=dict)  # rubric thresholds / wave timings / goal offsets
-    allow_macro: bool = False            # True ONLY for explicit building/walling/lifecycle scenarios (omits --no-macro)
+    allow_macro: bool = False            # Explicit economy exercises only
+    fights: list[tuple] = field(default_factory=list)
+    home_workers: bool = False  # Same workers for the macro-off control
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
     focus_check: dict[str, Any] | None = None
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
@@ -1969,6 +1973,178 @@ def mining_warmup_loops(scenario):
     if scenario.p1_natural_units:
         return 8
     return 40 if scenario.p1_minerals > 0 else 48
+
+
+def parse_fights(sc):
+    """A concurrent drill owns the whole lobby. Each group has local offsets."""
+    if "fights" not in sc:
+        return []
+    groups = sc["fights"]
+    if not isinstance(groups, list) or not 2 <= len(groups) <= 5:
+        raise ValueError("expected two to five simultaneous fights")
+    if (sc.get("terrain", "open") != "open" or sc.get("scoring_mode", "combat") != "combat"
+            or any(sc.get(k) for k in ("p1_units", "p2_units", "use_main_base", "use_p2_main_base",
+                                       "p1_natural_units", "p2_natural_units", "p1_loaded_transports",
+                                       "p2_loaded_transports", "focus_check", "p1_starter_buildings"))):
+        raise ValueError("use only local forces for simultaneous open combat")
+    out = []
+    for group in groups:
+        sides = []
+        for side in ("p1_units", "p2_units"):
+            entries = _parse_unit_entries(group.get(side, []), sc["id"], side)
+            if not entries or any(
+                UNIT_IDS[name] not in COMBAT_IDS - STRUCTURE_IDS - PURE_UNARMED_IDS - WORKER_IDS
+                or n < 1 or not math.hypot(dx, dy) <= 6 for name, n, dx, dy in entries
+            ):
+                raise ValueError("each fight needs nearby combat units on both sides")
+            sides.append(entries)
+        out.append((group.get("source", {}), *sides))
+    return out
+
+
+def fight_sites(terrain, count):
+    """Greedily spread fights across separate walkable areas, away from the starts."""
+    candidates = []
+    for x in range(20, terrain.w - 19, 4):
+        for y in range(18, terrain.h - 17, 4):
+            if terrain.near_start(x, y, min_dist=26):
+                continue
+            if all(terrain.is_pathable(x + dx, y + dy, margin=10)
+                   for dx in range(-7, 8) for dy in range(-4, 5)):
+                candidates.append((x, y))
+    selected = []
+    mid = (terrain.w / 2, terrain.h / 2)
+    for _ in range(count):
+        def clearance(point):
+            if not selected:
+                return -math.dist(point, mid)
+            return min(math.dist(point, other) for other in selected)
+        best = max(candidates, key=clearance, default=None)
+        if best is None or (selected and clearance(best) < 36):
+            raise ValueError("map lacks separate walkable sites for all fights")
+        selected.append(best)
+    return [ArenaSite("open", *xy) for xy in selected]
+
+
+class ConcurrentFights:
+    """Score fixed starting groups using both players' own observations."""
+
+    def __init__(self, spec, sites):
+        self.spec = spec
+        self.centers = [(s.cx, s.cy) for s in sites]
+        self.teams = []
+        self.rows = []
+        self.previous = {}
+        self.errors = set()
+        self.peak = 0
+        self.macro = {"accepted": []} if spec.home_workers else {}
+        self.start_loop = None
+
+    def nearest(self, u):
+        p = (u.pos.x, u.pos.y)
+        return min(range(len(self.centers)), key=lambda i: math.dist(p, self.centers[i]))
+
+    def start(self, ours, theirs, loop):
+        self.start_loop = loop
+        for i, (source, own, enemy) in enumerate(self.spec.fights):
+            teams = []
+            row = {"site": self.centers[i], "source": source, "orders": 0,
+                   "first_order": None, "first_damage": None, "last_damage": None,
+                   "local_orders": 0, "first_local_order": None, "shared_orders": 0,
+                   "result": "unresolved", "positions": []}
+            for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
+                local = [u for u in units if self.nearest(u) == i]
+                expected = Counter(UNIT_IDS[name] for name, n, *_ in plan for _ in range(n))
+                if Counter(u.unit_type for u in local) != expected or any(
+                    math.dist((u.pos.x, u.pos.y), self.centers[i]) > 11 for u in local
+                ):
+                    self.errors.add(f"fight {i+1} {side} spawn mismatch")
+                teams.append({u.tag for u in local})
+                row["positions"].append(sorted((u.unit_type, u.pos.x, u.pos.y) for u in local))
+                row[side + "_start"] = units_total_value(local)
+            self.teams.append(teams)
+            self.rows.append(row)
+
+    def attacks(self, army, visible):
+        for i, (own, enemy) in enumerate(self.teams):
+            group = [u.tag for u in army if u.tag in enemy]
+            if not group or self.rows[i]["result"] != "unresolved":
+                continue
+            targets = [u for u in visible if u.tag in own
+                       and math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12]
+            target = min(targets, key=lambda u: u.health + u.shield, default=None)
+            yield group, target.tag if target else None, self.centers[i]
+
+    def command(self, cmd, loop):
+        if self.start_loop is None:
+            return
+        elapsed = loop - self.start_loop
+        issued = set(cmd.unit_tags)
+        shared = sum(not team.isdisjoint(issued) for team, _ in self.teams) > 1
+        for (own, enemy), row in zip(self.teams, self.rows):
+            if row["result"] == "unresolved" and not own.isdisjoint(issued):
+                row["shared_orders"] += int(shared)
+                target = cmd.WhichOneof("target")
+                point = cmd.target_world_space_pos if target == "target_world_space_pos" else None
+                if ((point is not None and math.dist((point.x, point.y), row["site"]) <= 12)
+                        or (target == "target_unit_tag" and cmd.target_unit_tag in enemy)):
+                    row["local_orders"] += 1
+                    if row["first_local_order"] is None:
+                        row["first_local_order"] = elapsed
+                row["orders"] += 1
+                if row["first_order"] is None:
+                    row["first_order"] = elapsed
+        if self.spec.allow_macro and cmd.ability_id in MACRO_ALL_ABILITY_IDS:
+            self.macro["accepted"].append([elapsed, cmd.ability_id])
+
+    def observe(self, ours, theirs, obs):
+        elapsed = obs.game_loop - self.start_loop
+        live = {u.tag: u for u in ours + theirs}
+        hp = {tag: u.health + u.shield for tag, u in live.items()}
+        for i, ((own, enemy), row) in enumerate(zip(self.teams, self.rows)):
+            if row["result"] != "unresolved":
+                continue
+            if any(hp.get(t, 0) < self.previous.get(t, 0) for t in own | enemy):
+                if row["first_damage"] is None:
+                    row["first_damage"] = elapsed
+                row["last_damage"] = elapsed
+            for side, tags in (("ours", own), ("enemy", enemy)):
+                units = [live[t] for t in tags if t in live]
+                row[side + "_alive"] = len(units)
+                row[side + "_lost"] = row[side + "_start"] - units_total_value(units)
+                row[side + "_on_site"] = sum(
+                    math.dist((u.pos.x, u.pos.y), self.centers[i]) <= 12 for u in units
+                )
+            if not row["ours_alive"] or not row["enemy_alive"]:
+                row["end_loop"] = elapsed
+                row["result"] = "win" if row["ours_alive"] else "loss" if row["enemy_alive"] else "draw"
+                row["reason"] = "elimination"
+            elif not row["ours_on_site"] and row["enemy_on_site"]:
+                row.update(end_loop=elapsed, result="loss", reason="position conceded")
+        self.previous = hp
+        # One 22-loop window of observed damage. Spawns alone do not count.
+        active = sum(r["last_damage"] is not None and elapsed - r["last_damage"] <= 22 for r in self.rows)
+        self.peak = max(self.peak, active)
+        if self.spec.home_workers:
+            workers = [u for u in obs.raw_data.units if u.alliance == 1 and u.unit_type in WORKER_IDS]
+            if self.macro.setdefault("workers_start", len(workers)) != 8:
+                self.errors.add("missing home workers")
+            self.macro["workers_end"] = len(workers)
+            self.macro["mining_end"] = sum(bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS
+                                           for w in workers)
+            mined = obs.score.score_details.collected_minerals
+            self.macro["mined"] = mined - self.macro.setdefault("minerals_start", mined)
+            if all(r["result"] != "unresolved" for r in self.rows):
+                self.macro.setdefault("combat_end", elapsed)
+                self.macro.setdefault("mined_by_combat_end", self.macro["mined"])
+                self.macro.setdefault("workers_at_combat_end", len(workers))
+
+    def report(self):
+        if not self.rows:
+            self.errors.add("no starting observations")
+        return {"valid": not self.errors, "errors": sorted(self.errors), "fights": self.rows,
+                "peak_damage_fronts_22_loops": self.peak, "macro": self.macro,
+                "all_won": not self.errors and all(r["result"] == "win" for r in self.rows)}
 
 
 class TwoBaseDefense:
@@ -2682,6 +2858,10 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
         pre_s = bool(sc.get("pre_sieged", False))
         p1_u = _parse_unit_entries(sc.get("p1_units") or [], sid, "p1_units", p1_pre_b, pre_s)
         p2_u = _parse_unit_entries(sc.get("p2_units") or [], sid, "p2_units", p2_pre_b, pre_s)
+        fights = parse_fights(sc)
+        if fights:
+            p1_u = [entry for _, own, _ in fights for entry in own]
+            p2_u = [entry for _, _, enemy in fights for entry in enemy]
         p1_lt = _parse_loaded_transports(sc.get("p1_loaded_transports"), sid, "p1_loaded_transports")
         p2_lt = _parse_loaded_transports(sc.get("p2_loaded_transports"), sid, "p2_loaded_transports")
         p1_sb = _parse_starter_buildings(sc.get("p1_starter_buildings"), sid)
@@ -2746,6 +2926,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_pre_burrowed=p2_pre_b,
             turret_cover=str(sc.get("turret_cover", "")),
             focus_check=sc.get("focus_check"),
+            fights=fights,
+            home_workers=bool(fights and (sc.get("home_workers") or sc.get("allow_macro"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
@@ -3247,6 +3429,8 @@ def format_stream_jsonl_record(
     if "focus_check" in rec:
         for key in ("focus_check", "focus_setup", "focus_valid", "focus"):
             payload[key] = rec.get(key)
+    if "concurrent" in rec:
+        payload["concurrent"] = rec["concurrent"]
     if "two_base_valid" in rec:
         for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors"):
             payload[key] = rec.get(key)
@@ -3315,6 +3499,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_vespene > 0
         or s.p1_starter_buildings
         or s.p2_worker_micro != "brawl"
+        or s.fights
         or s.focus_check is not None
         or s.p1_natural_units
         or s.p2_feint_loops is not None
@@ -3949,6 +4134,8 @@ def run_host_driver(args: argparse.Namespace) -> int:
         if not matched_specs:
             raise ValueError(f"No scenarios matched --scenario-ids={args.scenario_ids!r}")
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
+    if any(s.fights for s in matched_specs) and (args.mode != "duel" or opp_mode != "dummy"):
+        raise ValueError("simultaneous combat requires --mode duel --opponent dummy")
 
     if getattr(args, "stream_jsonl", ""):
         stream_p = Path(args.stream_jsonl).resolve()
@@ -5540,6 +5727,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
             return 0
 
     opp_mode = getattr(args, "opponent", "dummy")
+    if any(s.fights for s in scenarios) and (args.mode != "duel" or opp_mode != "dummy" or len(scenarios) != 1):
+        raise ValueError("simultaneous combat needs a dedicated dummy lobby")
 
     try:
         async with aiohttp.ClientSession() as session:
@@ -6202,6 +6391,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         en_targets = en_workers
                                 acts_p2: list[Any] = []
                                 scripted_move = False
+                                if scen_p2.fights:
+                                    trial = dstate["concurrent"]
+                                    for group, tag, xy in trial.attacks(my_u, en_u):
+                                        target = ({"target_unit_tag": tag} if tag else
+                                                  {"target_world_space_pos": common_pb2.Point2D(x=xy[0], y=xy[1])})
+                                        acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                            unit_command=raw_pb2.ActionRawUnitCommand(ability_id=23, unit_tags=group, **target)
+                                        )))
+                                    if acts_p2:
+                                        await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
+                                    await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                                    continue
                                 if scen_p2.p1_natural_units:
                                     # Keep the groups independent even when only one line is visible.
                                     dual = dstate.get("dual")
@@ -6899,6 +7100,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             spell_ctx = f" | Spell=PATCH_5014_GATED({exp_acc_map})"
                         else:
                             spell_ctx = f" | Spell={'OK' if spell_ver else 'MISS'}({exp_acc_map})"
+                        if scen.fights:
+                            report = dstate["concurrent"].report()
+                            lost = any(row["result"] == "loss" for row in report["fights"])
+                            winner = p1_tag if report["all_won"] else p2_tag if lost and report["valid"] else "Draw"
+                            win_type = "all_fronts" if report["valid"] else "invalid_setup"
                         macro_metrics = compute_macro_leak_metrics(acc_ab_breakdown)
                         pos_agg = aggregate_positioning_metrics(dstate.get("pos_samples") or [])
                         pos_ctx = (
@@ -6957,6 +7163,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_start_types": dstate["p1_start_types"],
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
+                            **({"concurrent": report} if scen.fights else {}),
                             **(dstate["dual"].report(dstate["econ_cur_worker_tags"]) if dstate.get("dual")
                                else {"two_base_valid": False, "two_base_errors": ["missing second mineral line"]}
                                if scen.p1_natural_units else {}),
@@ -8285,8 +8492,20 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             placed_structs.append((natural.cx, natural.cy, 3.2))
                                             _spawn_side_entries(scen.p1_natural_units, 1, natural)
                                             _spawn_side_entries(scen.p2_natural_units, 2, natural)
-                                        _spawn_side_entries(scen.p1_units, 1, site_ov)
-                                        _spawn_side_entries(scen.p2_units, 2, site_ov)
+                                        if scen.fights:
+                                            sites = fight_sites(an, len(scen.fights))
+                                            dstate["concurrent"] = ConcurrentFights(scen, sites)
+                                            for front, (_, own, enemy) in zip(sites, scen.fights):
+                                                _spawn_side_entries(own, 1, front)
+                                                _spawn_side_entries(enemy, 2, front)
+                                            if scen.home_workers:
+                                                if not dstate["p1_main_mineral_site"]:
+                                                    raise ValueError("no home mineral line for macro exercise")
+                                                worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[scen.our_race]
+                                                _spawn_side_entries([(worker, 8, -4, 0)], 1, dstate["p1_main_mineral_site"])
+                                        else:
+                                            _spawn_side_entries(scen.p1_units, 1, site_ov)
+                                            _spawn_side_entries(scen.p2_units, 2, site_ov)
                                         if scen.p1_vespene > 0 and int(getattr(obs.player_common, "vespene", 0)) < int(scen.p1_vespene):
                                             if scen.p1_minerals > 0 and not scen.use_main_base:
                                                 dbg.append(debug_pb2.DebugCommand(game_state=debug_pb2.all_resources))
@@ -8421,7 +8640,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        dual_start = bool(dstate.get("dual") and not dstate["p1_start_cnt"])
+                                        dual_start = bool(scen.fights or (dstate.get("dual") and not dstate["p1_start_cnt"]))
                                         if args.opening_trial or dual_start:
                                             deadline = time.monotonic() + (0.5 if dual_start else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
@@ -8460,6 +8679,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             (p1_tot_c >= exp_p1 and (exp_p2 == 0 or p2_tot_c >= exp_p2))
                                             or (gl >= dstate["phase_start_loop"] + 16 and p1u and (exp_p2 == 0 or p2u))
                                         ):
+                                            if scen.fights:
+                                                dstate["concurrent"].start(p1u, p2u, gl)
                                             dstate["fight_start_loop"] = gl
                                             dstate["last_combat_event_loop"] = gl
                                             dstate["p1_fight_start_minerals"] = int(getattr(obs.player_common, "minerals", 0))
@@ -8707,6 +8928,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["p2_pre_cloak_pending"] = True
                                         if dstate["p1_start_cnt"] > 0:
                                             p2_is_dummy = (opp_mode != "self")
+                                            if scen.fights:
+                                                if p2_obs_fresh:
+                                                    dstate["concurrent"].observe(p1u, p2u, obs)
+                                                else:
+                                                    dstate["concurrent"].errors.add("missing synchronized opponent sample")
                                             dstate["last_forces"] = (p1u, p2u)
                                             if "fight_snapshots" in dstate:
                                                 dstate["fight_snapshots"].observe(gl, p1u, p2u, p2_sample_loop)
@@ -8927,6 +9153,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     end_reason = "non_combat_objective_complete"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "non_combat_complete"
+                                            elif scen.fights:
+                                                if scen.home_workers:
+                                                    # Keep a fixed economy window across short and long fights.
+                                                    if fight_elapsed >= scen.max_loops:
+                                                        end_reason = "economy_window_complete"
+                                                elif all(r["result"] != "unresolved" for r in dstate["concurrent"].rows):
+                                                    end_reason = "all_fights_resolved"
                                             else:
                                                 end_reason, ko_side = combat_stop(
                                                     p1u, p2u, p2_is_dummy, fight_elapsed, spell_wait_hold
@@ -8934,7 +9167,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                             if end_reason is None and scen.scoring_mode not in ("mineral-defense", "worker-runby", "non-combat"):
                                                 has_live_locust_wave = any(u.unit_type in (489, 693) for u in p2u)
-                                                if fight_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and no_dmg_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and not has_live_locust_wave:
+                                                if not scen.home_workers and fight_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and no_dmg_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and not has_live_locust_wave:
                                                     end_reason = "no_damage_stalemate"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "max_loops"

@@ -1,0 +1,184 @@
+import importlib.util
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+from fight_report import summarize
+from mine_fights import contacts, exercises, scenario
+
+spec = importlib.util.spec_from_file_location(
+    "simultaneous", Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
+)
+arena = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = arena
+spec.loader.exec_module(arena)
+
+
+def game():
+    return {
+        "bases": {"1": ["T"], "2": ["Z"]},
+        "names": ["A", "B"],
+        "map": "Test",
+        "patch": "5.0.14",
+        "year": 2025,
+        "positions": [
+            [240, side, name, x + side, 20, x + side]
+            for x in (40, 90)
+            for side, name in ((1, "Marine"), (2, "Zergling"))
+        ],
+        "kills": [
+            [when, 1, "Marine", x, 20, "Zergling", False]
+            for when, x in ((241, 40), (245, 42), (299, 90))
+        ],
+    }
+
+
+def unit(tag, name, x):
+    return NS(
+        tag=tag, unit_type=arena.UNIT_IDS[name], pos=NS(x=x, y=20), health=35, shield=0
+    )
+
+
+class ConcurrentTests(unittest.TestCase):
+    def setUp(self):
+        self.fights = [
+            f for match, f in contacts(game(), "pro" + "1" * 64) if match == "TvZ"
+        ]
+        self.row = scenario("TvZ", self.fights, "observed")
+        self.ours = [unit(1, "marine", 40), unit(2, "marine", 90)]
+        self.enemy = [unit(3, "zergling", 42), unit(4, "zergling", 92)]
+        self.trial = arena.ConcurrentFights(
+            NS(
+                fights=arena.parse_fights(self.row),
+                home_workers=False,
+                allow_macro=False,
+            ),
+            [arena.ArenaSite("open", x, 20) for x in (41, 91)],
+        )
+        self.trial.start(self.ours, self.enemy, 100)
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=100))
+
+    def test_mine_both_perspectives_without_duplicate_sites(self):
+        rows = list(contacts(game(), "pro1"))
+        self.assertEqual([m for m, _ in rows], ["TvZ", "ZvT"] * 2)
+        self.assertEqual(rows[1][1]["p1_units"][0][:2], ["zergling", 1])
+        self.assertEqual([r["source"]["loop"] for r in self.fights], [240, 240])
+        g = game()
+        g["positions"][-1][0] = 480
+        self.assertEqual(len(list(contacts(g, "pro2"))), 2)
+        g["positions"][0][2] = "Unknown"
+        self.assertFalse(list(contacts(g, "pro2")))
+
+    def test_separate_teams_and_concession(self):
+        self.assertEqual(
+            list(self.trial.attacks(self.enemy, self.ours[:1])),
+            [([3], 1, (41, 20)), ([4], None, (91, 20))],
+        )
+        self.ours[1].pos.x = 48
+        self.trial.observe(self.ours, self.enemy[1:], NS(game_loop=116))
+        report = self.trial.report()
+        self.assertTrue(report["valid"])
+        self.assertFalse(report["all_won"])
+        self.assertEqual(report["peak_damage_fronts_22_loops"], 1)
+        self.assertEqual([r["result"] for r in report["fights"]], ["win", "loss"])
+        self.assertEqual(report["fights"][1]["reason"], "position conceded")
+        self.trial.observe(self.ours, [], NS(game_loop=125))
+        self.assertEqual(report["fights"][1]["result"], "loss")
+
+    def test_partial_spawn_and_nonoverlapping_damage(self):
+        self.ours[0].health -= 1
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=104))
+        self.ours[1].health -= 1
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=128))
+        self.assertEqual(self.trial.peak, 1)
+        self.trial.observe(self.ours, [], NS(game_loop=132))
+        self.assertEqual(self.trial.peak, 2)
+        self.assertTrue(self.trial.report()["all_won"])
+        broken = arena.ConcurrentFights(
+            self.trial.spec, [arena.ArenaSite("open", x, 20) for x in (41, 91)]
+        )
+        broken.start(self.ours, [], 100)
+        self.assertFalse(broken.report()["valid"])
+
+    def test_shared_commands_are_not_local_targets(self):
+        self.trial.command(
+            NS(
+                unit_tags=[1, 2],
+                WhichOneof=lambda _: "target_world_space_pos",
+                target_world_space_pos=NS(x=41, y=20),
+            ),
+            108,
+        )
+        self.assertEqual([r["shared_orders"] for r in self.trial.rows], [1, 1])
+        self.assertEqual([r["first_local_order"] for r in self.trial.rows], [8, None])
+
+    def test_mixed_sizes_and_macro_control(self):
+        groups = {}
+        for i in range(1, 6):
+            f = dict(
+                self.fights[0],
+                p1_units=[["marine", 2, -1, 0]],
+                p2_units=[["zergling", i, 1, 0]],
+            )
+            groups["TvZ", "k", 240 * i, 1] = [f]
+        rows = exercises(groups)
+        self.assertEqual(sorted(len(row["fights"]) for row in rows), [3, 3, 3, 4, 5])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.json"
+            path.write_text(json.dumps(rows))
+            drills = arena.load_scenarios(path)
+        self.assertEqual(arena.validate_scenarios(drills), [])
+        self.assertTrue(all(map(arena._needs_isolated_batch, drills)))
+        off, on = [d for d in drills if d.home_workers]
+        self.assertEqual(off.fights, on.fights)
+        self.assertFalse(off.allow_macro)
+        self.assertTrue(on.allow_macro)
+        for changes in (
+            {"fights": self.fights * 3},
+            {"p1_units": [1]},
+            {"fights": [{}, {}]},
+        ):
+            with self.assertRaises(ValueError):
+                arena.parse_fights(dict(self.row, **changes))
+
+    def test_report_requires_complete_verified_exercises(self):
+        game_row = {
+            "id": self.row["id"],
+            "concurrent": self.trial.report(),
+            "end_reason": "max_loops",
+            "allow_macro": False,
+            "opponent_mode": "dummy",
+        }
+        result = list(summarize([self.row], [game_row]))
+        self.assertEqual([s["source_replay"] for s in result], ["pro" + "1" * 64] * 2)
+        for errors in ([], [game_row, game_row]):
+            with self.assertRaises(ValueError):
+                list(summarize([self.row], errors))
+        with self.assertRaises(ValueError):
+            list(summarize([self.row], [{**game_row, "end_reason": "timeout"}]))
+        game_row["concurrent"]["valid"] = False
+        with self.assertRaises(ValueError):
+            list(summarize([self.row], [game_row]))
+
+    def test_map_capacity(self):
+        terrain = NS(
+            w=160,
+            h=160,
+            near_start=lambda *a, **k: False,
+            is_pathable=lambda *a, **k: True,
+        )
+        sites = arena.fight_sites(terrain, 5)
+        self.assertTrue(
+            all(
+                math.hypot(a.cx - b.cx, a.cy - b.cy) >= 36
+                for i, a in enumerate(sites)
+                for b in sites[i + 1 :]
+            )
+        )
+        terrain.w = terrain.h = 50
+        with self.assertRaises(ValueError):
+            arena.fight_sites(terrain, 2)

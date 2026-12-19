@@ -4,6 +4,8 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
+For simultaneous combat and production, see [the pro replay drill workflow](#fight-at-several-locations-while-running-one-bot).
+
 For targeted exposure, start with [choosing practice across games](#choose-practice-that-helps-more-than-one-game) and [the mixed Protoss attacks](#mixed-protoss-attacks). See [the range correction and stricter starting conditions](#check-the-weapon-before-pulling-a-guard-back) for the follow-up.
 
 For worker recovery, start with [when miners can safely return](#when-can-miners-safely-return) and [two bases under attack](#two-bases-under-attack). The preceding experiment [checks a defense order against its cost](#check-a-defense-order-against-its-cost). For the earlier production investigation, [reproduce a blocked Drone order](#reproduce-a-blocked-drone-order). See [Check production at each Hatchery](#check-production-at-each-hatchery) for the earlier replay study. [From exposure to a production decision](#from-exposure-to-a-production-decision) explains why we picked it. For the earlier tactical experiment see [Why we rejected the longer escape](#why-we-rejected-the-longer-escape).
@@ -1129,3 +1131,41 @@ Of 70 matched games, 56 had a group redirect. In 26 pairs, both games had a grou
 For every experiment record the bot, matchup, build, source game and sequence IDs, intended decision, chosen layer, snapshot pair, seeds, game count, observed commands, worker losses, mining uptime and trade. Compare versions on several starts and separate control drift. Multiple encounters from one replay share a game outcome. Report distinct games and opponents. Never count clips as independent ladder wins.
 
 Use the next uncovered situation to test a single behavioral change against a frozen control. Keep diagnostic cases outside promotion evidence. Continue the normal release gates in [ROLLOUT.md](ROLLOUT.md). A positive result on one seed cannot authorize a weight change or ladder release.
+
+## Fight at several locations while running one bot
+
+Run these drills on the arena host. The miner reads the current reviewed pro index. The default uses 2025 and 2026. Use `--since 2024` to expand coverage. The same patch and starting-condition exclusions as the review apply. Use a compiled, frozen evaluation snapshot and a separate output directory. Keep these exploratory scores out of promotion and training labels.
+
+```bash
+set -e
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+out=$(mktemp -d "$arena/eval-loop/runtime/checks/fronts-XXXXXX")
+snapshot=$(python3 -B - "$arena" <<'PY'
+import json, sys
+from pathlib import Path
+arena = Path(sys.argv[1])
+state = json.loads((arena / "eval-loop/runtime/status.json").read_text())
+print(arena / "snapshots/eval-loop" / state["candidate"])
+PY
+)
+test -f "$snapshot/lib/compiled/bot-runtime_rkt.zo"
+python3 -B tools/eval-loop/mine_fights.py "$out/catalog.json"
+python3 -B tools/sc2-tactics-arena.py --validate --scenarios "$out/catalog.json"
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+  --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 1953 --workers 3 \
+  --scenarios "$out/catalog.json" --out "$out/arena.json" \
+  --stream-jsonl "$out/stream.jsonl" --save-replays-dir "$out/replays"
+python3 -B tools/eval-loop/fight_report.py "$out/catalog.json" "$out/sites.csv" "$out/arena.json"
+echo "$out"
+```
+
+Each exercise puts one bot in one SC2 game. The scripted opponent has an independent group at each position and targets only visible local enemies. The sites are at least 36 map units apart. All groups spawn together. A site is won by eliminating the opposition. Leaving the 12-unit radius with an enemy still inside concedes that position. This tests an explicit hold order. A withdrawal can be sensible in an actual game. The outcome freezes when a site resolves. Winning the whole exercise requires winning every fight.
+
+- **Observed** exercises start from separated locations in one tracker sample of a pro game, played from each side. A casualty within 120 game loops anchors the search at each site. The miner counts distinct observed tags within 11 map units and requires compatible ground forces on both sides. Tracker coverage is sparse. Unrecorded units, upgrades, health and exact formations are unknown. Spawn geometry is standardized.
+- **Composite** exercises combine observed forces from separate contacts in the same matchup. Three, four and five fights build on the same initial groups. These are synthetic combinations. Several sites may come from one replay. Keep all samples from that replay together in any future training split.
+- **Economy** exercises keep eight starting SCVs and three fights constant while switching macro off and on. Compare actual worker counts and mineral collection over 560 loops in `concurrent.macro`. Check `combat_end` and accepted command times before attributing production to the fighting period. Match the map, seed, start position, start loop and initial combat positions across runs. A common seed alone does not fix the spawn.
+
+Use `sites.csv` to check which groups received a unit target or a point order within their own site. An order can include multiple groups and still have a local target for one group. A weapon can fire automatically without any order. The peak counts how many groups took damage or lost a unit within the same 22-loop window, on either side. A low peak can reflect early withdrawal. Keep these trials in the results. The CSV export rejects missing exercises, duplicate results, changed provenance and invalid setups.
+
