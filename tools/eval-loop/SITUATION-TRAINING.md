@@ -1378,3 +1378,21 @@ python3 -B tools/eval-loop/mix_drills.py "$raid_dir/both.json" \
 The default requires identical upgrades for each player across original drills. SC2 applies them everywhere, including any pro sites. With `--share-upgrades`, each player receives the union of that player's upgrades. Check `added_our_upgrades` and `added_enemy_upgrades` before grouping these variants. The generator always matches the two races and time limit. The catalog lists exclusions. Keep running special terrain, static traps, transports with passengers, preconfigured forces and custom objectives in their native suites.
 
 Use `sites.csv` for all fights and `pressure.csv` for site one. Exclude rows with a nonempty `excluded` field. Check how many sites actually took damage within 22 loops. Compare local orders, weapon activity, value lost, accepted ability commands and minerals mined over the full window. Mining appears once per game. Ability counts track accepted commands per issuing unit before the site resolves. Verify hits and targets in the replay. Support units count toward losses but cannot hold a position alone. A retreat can concede ground and still save the right units. Compare the native drill objective and replay before treating it as a mistake. Repeat the unchanged bot to check variation before changing policy.
+
+### Follow the same units after a position falls
+
+A unit can retreat, fight again, or die to a group that started elsewhere. Keep the original score for holding ground. Add `--follow` to the report command to count deaths through the end of the exercise. This works with the replay dependencies on `PYTHONPATH` and the saved replays from the run above.
+
+```bash
+PYTHONPATH="$arena/pylibs" python3 -B tools/eval-loop/fight_report.py \
+  "$raid_dir/both.json" "$raid_dir/after.csv" "$raid_dir/both-results.json" \
+  --alone "$raid_dir/alone-results.json" --follow
+```
+
+For paired totals use only rows with `matched_tracking` true. This requires matching starts and equal observation time across the arms. For the whole game omit `--alone` to include every site. Check `tracking_loops` and `loops_after_result` before comparing runs. Zero follow-up time gives no evidence about the retreat. An unresolved site has no late window.
+
+- `our_deaths` counts original units that died anywhere by the end of the exercise. `our_late_deaths` is the subset lost after the local result. The enemy columns use the same rule.
+- `our_losses_by_enemy_site` groups those deaths by the killer's original site. `our_kills_by_enemy_site` groups kills credited to our original units by the victims' starting sites. These are group identities. Check the replay for the actual location. Unattributed deaths include missing killer tags and killers outside the starting forces. Never add kill credits to victim deaths.
+- The host records a replay checksum with each new saved concurrent game. Older isolated reports can use a single sibling replay in `replays/` and aligned opening snapshots. Their recorded digest identifies the file used for this analysis. `checksum_verified` is false without an original checksum. Keep incomplete or ambiguous captures out of training.
+
+A lower death count can come from avoiding a necessary fight. Check what the group protected, damage dealt, and mining during the same interval. Count repeated runs of the same situation separately from unique exposures.

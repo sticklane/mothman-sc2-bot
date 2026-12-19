@@ -6,6 +6,9 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from fight_outcomes import FIELDS as OUTCOME_FIELDS
+from fight_outcomes import follow
+
 WEAPON_FIELDS = (
     "distant_moves",
     "distant_attack_moves",
@@ -128,6 +131,7 @@ def summarize(catalog, games):
             if expected and casts is None:
                 raise ValueError(f"{sid} missing site ability evidence")
             yield {
+                **front.get("outcomes", {}),
                 "drill_id": src.get("drill_id"),
                 "drill_category": src.get("category"),
                 "expected_abilities": expected or None,
@@ -238,7 +242,7 @@ def source_counts(rows):
     return len(contacts), max(contacts.values(), default=0)
 
 
-def load_games(paths):
+def load_games(paths, *, track=False):
     games = []
     for path in paths:
         doc = json.loads(path.read_text())
@@ -251,6 +255,8 @@ def load_games(paths):
                     "effective_map": s.get("effective_map") or doc.get("map"),
                 }
             )
+            if track:
+                follow(games[-1], path.parent)
     return games
 
 
@@ -329,6 +335,7 @@ def swap_pairs(catalog, games, swapped):
                     "shared_orders",
                     "game_end",
                     "home_destroyed",
+                    *(k for k in OUTCOME_FIELDS if k in other),
                     *RAID_FIELDS,
                     *WEAPON_FIELDS,
                 )
@@ -386,6 +393,7 @@ def compare(catalog, baseline, candidate, *, alone=False):
             "prior_economy_loops": prior["economy_loops"],
             "prior_accepted_abilities": prior["accepted_abilities"],
             "prior_met_cast_count": prior["met_cast_count"],
+            **{f"prior_{k}": prior[k] for k in OUTCOME_FIELDS if k in prior},
             "prior_result": prior["result"],
             "prior_reason": prior["reason"],
             "prior_our_value_lost": prior["our_value_lost"],
@@ -415,6 +423,7 @@ def with_repeat(catalog, baseline, candidate, repeat):
             **{
                 "repeat_" + k: again[k]
                 for k in (
+                    *(k for k in OUTCOME_FIELDS if k in again),
                     *RAID_FIELDS,
                     *RECOVERY_FIELDS,
                     *WEAPON_FIELDS,
@@ -462,6 +471,11 @@ if __name__ == "__main__":
         type=Path,
         help="audit pro base distances and nearby deaths in the tracker archive",
     )
+    parser.add_argument(
+        "--follow",
+        action="store_true",
+        help="count starting units lost and credited kills through the end of each saved replay",
+    )
     args = parser.parse_args()
     if args.repeat and not args.baseline:
         parser.error("--repeat requires --baseline")
@@ -469,12 +483,14 @@ if __name__ == "__main__":
         p.resolve() for p in args.baseline + args.reports
     }:
         parser.error("repeat needs its own run")
-    games = load_games(args.reports)
+    games = load_games(args.reports, track=args.follow)
     catalog = json.loads(args.catalog.read_text())["scenarios"]
     if not catalog:
         parser.error("no exercises in catalog")
     if args.swapped:
-        rows = list(swap_pairs(catalog, games, load_games(args.swapped)))
+        rows = list(
+            swap_pairs(catalog, games, load_games(args.swapped, track=args.follow))
+        )
         print(
             "Excluded swaps",
             dict(
@@ -492,10 +508,14 @@ if __name__ == "__main__":
             ),
         )
     elif args.baseline or args.alone:
-        baseline = load_games(args.baseline or args.alone)
+        baseline = load_games(args.baseline or args.alone, track=args.follow)
         prefixes = ("prior_", "")
         if args.repeat:
-            rows = list(with_repeat(catalog, baseline, games, load_games(args.repeat)))
+            rows = list(
+                with_repeat(
+                    catalog, baseline, games, load_games(args.repeat, track=args.follow)
+                )
+            )
             prefixes = ("prior_", "repeat_", "")
             print(
                 "Unchanged baseline site win changes",
@@ -570,12 +590,40 @@ if __name__ == "__main__":
         rows = list(summarize(catalog, games))
     if args.play:
         annotate_sources(rows, catalog, args.play)
+    if args.follow:
+        for row in rows:
+            # A pair can support an opening comparison even when the games ran
+            # for different durations. Never compare totals over unequal windows.
+            other_windows = [
+                row[p + "tracking_loops"]
+                for p in ("prior_", "repeat_", "swap_")
+                if p + "tracking_loops" in row
+            ]
+            if other_windows:
+                row["matched_tracking"] = not row.get("excluded") and all(
+                    w == row["tracking_loops"] for w in other_windows
+                )
     with args.output.open("w", newline="") as dst:
         writer = csv.DictWriter(
             dst, fieldnames=list(dict.fromkeys(k for row in rows for k in row))
         )
         writer.writeheader()
         writer.writerows(rows)
+    if args.follow:
+        tracked = [r for r in rows if not r.get("excluded")]
+        for window in sorted({r["tracking_loops"] for r in tracked}):
+            sites = [r for r in tracked if r["tracking_loops"] == window]
+            print(
+                window,
+                "loops,",
+                len(sites),
+                "sites, deaths after local resolution / all deaths",
+                sum(r["our_late_deaths"] for r in sites),
+                "/",
+                sum(r["our_deaths"] for r in sites),
+                "losses to other groups",
+                sum(r["our_losses_to_other_sites"] for r in sites),
+            )
     if args.alone:
         rows = list(summarize(catalog, games))
     for n in sorted({r["total_sites"] for r in rows}):

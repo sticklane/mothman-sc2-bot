@@ -36,6 +36,7 @@ import argparse
 import asyncio
 import concurrent.futures
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -2122,7 +2123,7 @@ class ConcurrentFights:
                    "first_order": None, "first_damage": None, "last_damage": None,
                    "local_orders": 0, "first_local_order": None, "shared_orders": 0,
                    "distant_moves": 0, "distant_attack_moves": 0,
-                   "result": "unresolved", "positions": []}
+                   "result": "unresolved", "positions": [], "starting_tags": []}
             if source.get("expected_abilities"):
                 row["accepted_abilities"] = {}
             for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
@@ -2140,7 +2141,9 @@ class ConcurrentFights:
                 row[side + "_shooters"] = 0
                 row[side + "_first_reset"] = None
                 teams.append({u.tag for u in local})
-                row["positions"].append(sorted((u.unit_type, u.pos.x, u.pos.y) for u in local))
+                starters = sorted((u.unit_type, u.pos.x, u.pos.y, u.tag) for u in local)
+                row["positions"].append([u[:3] for u in starters])
+                row["starting_tags"].append([u[3] for u in starters])
                 row[side + "_start"] = units_total_value(local)
             self.teams.append(teams)
             self.rows.append(row)
@@ -3916,6 +3919,10 @@ def run_single_container(
         out = launch_paired_duel(cmd, expected, launch)
     if replay_host_path is not None:
         out["replay_path"] = str(replay_host_path)
+        for game in out.get("scenarios", []):
+            if game.get("concurrent"):
+                game["fight_replay"] = str(replay_host_path.resolve())
+                game["fight_replay_sha256"] = hashlib.sha256(replay_host_path.read_bytes()).hexdigest()
     return out
 
 

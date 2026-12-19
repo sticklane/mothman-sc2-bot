@@ -69,6 +69,7 @@ class Replay:
     deaths: dict = field(default_factory=dict)
     changes: list = field(default_factory=list)
     transfers: list = field(default_factory=list)
+    killers: dict = field(default_factory=dict)
 
 
 def read_replay(path):
@@ -95,6 +96,13 @@ def read_replay(path):
                     game.births[tag] = (t, player, name, x, y)
             elif kind == "SUnitDiedEvent":
                 game.deaths[tag] = t
+                if (
+                    e.get("m_killerUnitTagIndex") is not None
+                    and e.get("m_killerUnitTagRecycle") is not None
+                ):
+                    game.killers[tag] = protocol.unit_tag(
+                        e["m_killerUnitTagIndex"], e["m_killerUnitTagRecycle"]
+                    )
             elif kind == "SUnitTypeChangeEvent":
                 game.changes.append((t, tag, canonical(e["m_unitTypeName"].decode())))
             elif kind == "SUnitOwnerChangeEvent":
