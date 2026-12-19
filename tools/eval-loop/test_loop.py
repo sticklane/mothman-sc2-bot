@@ -203,6 +203,43 @@ class LoopTests(unittest.TestCase):
                 )
                 self.assertEqual(resolved[name], variants[name])
 
+    def test_selfplay_rotation_and_capacity(self):
+        from pair import add_selfplay
+
+        policy = read(HOME / "policy.json")
+        held = policy["confirmation_maps"][0]
+        levels = ["first", "second", held]
+        regular = [{"profile": n} for n in range(3)] + [{"retry": "fixed"}]
+
+        def batch(n, workers=6):
+            doc = {"matches": regular.copy()}
+            add_selfplay(doc, policy, levels, n, workers)
+            self.assertEqual(doc["matches"][:4], regular)
+            return doc["matches"][4:]
+
+        self.assertFalse(batch(0, 3))
+        self.assertEqual(len(batch(0, 5)), 1)
+        self.assertEqual(batch(3), batch(3))
+        rows = [item for n in range(18) for item in batch(n)]
+        self.assertEqual(len(rows), 36)
+        self.assertEqual(
+            {(x["bot"][8:], x["opponent"][8]) for x in rows},
+            {(slot, race) for slot in policy["slots"] for race in "PTZ"},
+        )
+        for item in rows:
+            self.assertNotEqual(item["bot"], item["opponent"])
+            self.assertNotEqual(item["map"], held)
+            self.assertEqual(item["cohort"], "selfplay")
+            self.assertEqual(item["p2_mode"], "zip")
+            self.assertEqual(bool(item["cheese_profile"]), item["bot"].endswith("C"))
+        later = [item for n in range(18, 36) for item in batch(n)]
+        self.assertEqual(len({x["random_seed"] for x in rows + later}), 72)
+        self.assertTrue(all(0 < x["random_seed"] < 2**32 for x in rows + later))
+        self.assertNotEqual(batch(0)[0]["map"], batch(18)[1]["map"])
+        single = [batch(n, 5)[0] for n in range(36)]
+        self.assertEqual({(x["bot"], x["opponent"]) for x in single},
+                         {(x["bot"], x["opponent"]) for x in rows})
+
     def test_compare(self):
         def arm(seed=3, **kwargs):
             m = {
@@ -227,6 +264,30 @@ class LoopTests(unittest.TestCase):
                 "concurrency": 1,
                 "matches": [{**m, **kwargs}],
             }
+
+        def practice(pin, **changes):
+            doc = arm(bot2="Mothman-P", cohort="selfplay", **changes)
+            doc["mothman_mode"] = "source"
+            doc["ladder_worker"] = {"baseline_zip_pins": {"Mothman-P": {"sha256": pin}}}
+            return doc
+
+        expected = {"matches": [{
+            "bot": "A", "opponent": "Mothman-P", "map": "M", "random_seed": 3,
+            "cohort": "selfplay", "p1_mode": "source", "p2_mode": "zip",
+        }]}
+        left = practice("same")
+        self.assertEqual(compare(left, left)["valid"], 0)
+        self.assertEqual(compare(left, left, expected)["valid"], 1)
+        for wrong in (practice("other"), practice("same", timed_out=True),
+                      practice("same", p1_start_xy=[3, 4]),
+                      practice("same", command_issue="No opponent commands")):
+            self.assertEqual(compare(left, wrong, expected)["valid"], 0)
+        self.assertEqual(compare(practice(""), practice(""), expected)["valid"], 0)
+        changed = practice("same")
+        changed["matches"][0]["cohort"] = "core"
+        self.assertEqual(compare(left, changed, expected)["valid"], 0)
+        expected["matches"][0]["p2_mode"] = "source"
+        self.assertEqual(compare(left, left, expected)["valid"], 0)
 
         self.assertEqual(compare(arm(), arm(raw_result="Player2Win"))["delta"], -1)
         for b in [

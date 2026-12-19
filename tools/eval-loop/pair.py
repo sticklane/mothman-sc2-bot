@@ -416,7 +416,43 @@ def defense_recheck(pool, scheduled, number, candidate):
     return None
 
 
-def ladder_manifest(lane, plan, n, candidate):
+def add_selfplay(manifest, policy, maps, batch, workers):
+    """Use spare defense slots for source vs fixed standard ZIP opponents."""
+    rows = manifest["matches"]
+    slots = list(dict.fromkeys(policy["slots"]))
+    available = sorted(set(maps) - set(policy["confirmation_maps"]))
+    if not available or not slots:
+        return
+    # Two opposite points of the cycle cover all 36 combinations in
+    # 18 batches. A single spare slot still traverses the whole cycle.
+    cycle = len(slots) * 3
+    for offset in range(min(2, workers - len(rows))):
+        index = (batch + offset * (cycle // 2)) % cycle
+        wave, position = divmod(index, len(slots))
+        slot = slots[position]
+        rival = "PTZ"[(position + wave) % 3]
+        # Separate names keep the source bot and ZIP distinct in mirror games.
+        if slot == rival:
+            rival += "2"
+        name = "Mothman-" + rival
+        if name in policy["confirmation_opponents"]:
+            continue
+        level = available[(index + (2 * batch // cycle)) % len(available)]
+        seed = digest([policy["epoch"], "selfplay", batch, slot, name, level])
+        rows.append({
+            "bot": "Mothman-" + slot,
+            "opponent": name,
+            "map": level,
+            "random_seed": int(seed[:7], 16) or 1,
+            "p1_mode": "source",
+            "p2_mode": "zip",
+            "cheese_profile": "auto" if slot.endswith("C") else "",
+            "p2_cheese_profile": "",
+            "cohort": "selfplay",
+        })
+
+
+def ladder_manifest(lane, plan, n, candidate, *, workers=0):
     """Resolve map compatibility once, before either arm plays a game."""
     doc = read(plan / (lane + ".json"))
     rows = doc["matches"]
@@ -428,8 +464,9 @@ def ladder_manifest(lane, plan, n, candidate):
         if retry:
             rows.append(retry["match"])
             manifest["recheck"] = retry["run"]
-        return manifest
-    if lane not in ("screen", "attack", "external"):
+        if workers <= len(rows):
+            return manifest
+    if lane not in ("screen", "attack", "external", "defense"):
         return manifest
 
     # A queued job can outlive the installed policy. Only use rules whose
@@ -439,6 +476,9 @@ def ladder_manifest(lane, plan, n, candidate):
     if digest(policy) != details["policy"]:
         policy = read(candidate / "tools/eval-loop/policy.json")
         require(digest(policy) == details["policy"], "cannot recover planned policy")
+    if lane == "defense":
+        add_selfplay(manifest, policy, details["maps"], n, workers)
+        return manifest
     rotation = doc.get("rotation", {})
     if lane in ("attack", "external") and n == rotation.get("next_batch"):
         slots = ("recheck", "shared_loss", "defense_recheck") if lane == "external" else ("recheck",)
@@ -639,6 +679,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
                 (s / ".ready").touch()
             elif index(s, s == base) != read(s / "identity.json"):
                 raise RuntimeError("snapshot input drift")
+    workers = arena_workers(drill)
     paired = False
     retest = None
     if drill:
@@ -673,14 +714,14 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     else:
         fixtures = trial_fixtures
         if fixtures is None:
-            fixtures = ladder_manifest(lane, plan, n, cand)
+            fixtures = ladder_manifest(lane, plan, n, cand, workers=workers)
             # Pin both limits before either arm starts, including for old runners.
             fixtures["game_minutes"] = 45 if lane == "confirm" else 30
         save(out / "fixtures.json", fixtures)
         args = [out / "fixtures.json", "--baseline", base]
         if dry:
             args += ["--dry-run"]
-    args += ["--workers", arena_workers(drill)]
+    args += ["--workers", workers]
     for name, snap in snaps:
         reference = (
             [

@@ -250,11 +250,35 @@ def compare(a, b, expected=None):
     def key(r):
         return (r["bot1"], r["bot2"], r["map"], r["random_seed"])
 
+    # Incidental self-play remains excluded. A planned defense practice
+    # game compares both arms to the same frozen opponent archive.
+    practice = {}
+    for row in (expected or {}).get("matches", []):
+        if row.get("cohort") != "selfplay":
+            continue
+        opponent = row["opponent"]
+        fixture = (row["bot"], opponent, row["map"], row["random_seed"])
+        practice[fixture] = False
+        if (
+            row.get("p1_mode") != "source"
+            or row.get("p2_mode") != "zip"
+            or not re.fullmatch(r"Mothman-[PTZ]2?", opponent)
+        ):
+            continue
+        pins = [
+            doc.get("ladder_worker", {}).get("baseline_zip_pins", {}).get(opponent, {})
+            for doc in (a, b)
+        ]
+        if pins[0].get("sha256") and pins[0] == pins[1]:
+            practice[fixture] = True
+
     def index(doc):
         out = collections.defaultdict(list)
         for r in doc["matches"]:
-            if r.get("cohort") != "selfplay":
-                out[key(r)].append(r)
+            fixture = key(r)
+            if r.get("cohort") == "selfplay" and fixture not in practice:
+                continue
+            out[fixture].append(r)
         return out
 
     x, y = index(a), index(b)
@@ -278,6 +302,11 @@ def compare(a, b, expected=None):
                     or r.get("timed_out")
                 ):
                     faults.append([k, arm, r.get("raw_result")])
+        if k in practice and (
+            not practice[k] or any(r.get("cohort") != "selfplay" for r in x[k] + y[k])
+        ):
+            bad.append([k, "unverified self-play opponent"])
+            continue
         if len(x[k]) != 1 or len(y[k]) != 1:
             bad.append([k, "missing or duplicate"])
             continue

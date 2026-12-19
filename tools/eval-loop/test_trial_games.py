@@ -40,7 +40,7 @@ class TrialGames(unittest.TestCase):
             ("arena_workers", lambda drill: 3),
             (
                 "ladder_manifest",
-                lambda lane, plan, n, cand: {
+                lambda lane, plan, n, cand, *, workers: {
                     "matches": [
                         {
                             "bot": "Mothman-X",

@@ -4,6 +4,14 @@ The scheduler runs paired local matches, tactical drills, and headless simulatio
 
 For replay selection, practice coverage and paired two-base drills, see [How to choose and test a situation](SITUATION-TRAINING.md). Run these tools from the checkout.
 
+## Local self-play
+
+Each defense batch keeps the three scheduled cheese defenses and any repeat of a previous regression. Up to two spare match slots go to practice against standard Protoss, Terran and Zerg opponents from the frozen control ZIPs. The local source version plays first in each game. Mirror games use a different entry name for the opponent. Both arms face the same ZIP, map and seed.
+
+With two slots, the rotation schedules all 12 entries against all three races in 18 batches. With one it takes 36. The next pass changes maps and seeds. Confirmation maps stay reserved. The extra games may lengthen a batch even when they run in parallel.
+
+Check `runtime/runs/*-defense/fixtures.json` for the `selfplay` cohort. Match the fixture to `comparison.json` to see whether both games were comparable. Check `ladder_worker.baseline_zip_pins` in the two summaries if the opponent failed verification. Never count these practice games toward a release or a ladder rating.
+
 ## Prerequisites
 
 - Linux with Python 3.10 or newer, Bash, Racket and `raco`, Git and `tar`. The host service also uses systemd user services and `flock`.
