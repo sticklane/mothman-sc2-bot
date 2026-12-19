@@ -47,8 +47,12 @@ def _checked_games(snapshot):
     data = performance.recent(snapshot)
     if data is None:
         raise ValueError("Missing or invalid ladder replay results")
-    # Neither self-play nor a replay-confirmed timeout earns exposure.
-    allowed = {"Self-play perspectives", performance.CONFIRMED_TIMEOUT}
+    # Self-play and verified interruptions never earn exposure.
+    allowed = {
+        "Self-play perspectives",
+        performance.CONFIRMED_TIMEOUT,
+        performance.OPPONENT_CRASH,
+    }
     if any(key not in allowed for key in data["excluded"]):
         raise ValueError("Invalid or conflicting ladder result records")
     rows = performance.event_headers(events, stat.st_mtime_ns, stat.st_size)
@@ -61,7 +65,13 @@ def _checked_games(snapshot):
         or doc.get("matches", len(multiplicity)) != len(multiplicity)
     ):
         raise ValueError("Ladder replay results do not match the complete listing")
-    if any(multiplicity[g["id"]] != 1 for g in data["games"]):
+    # Include excluded interruptions here. A second listing cannot turn
+    # an external match into a self-play match.
+    if any(
+        multiplicity[row["id"]] != 1
+        and not row["enemy"].strip().lower().startswith("mothman-")
+        for row in rows
+    ):
         raise ValueError("An external match has multiple ladder perspectives")
     # Refresh writes events before coverage. A change to either invalidates
     # this evaluation even when the set of match IDs stayed the same.

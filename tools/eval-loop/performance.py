@@ -187,9 +187,10 @@ def event_headers(path, stamp, size):
 
 
 CONFIRMED_TIMEOUT = "Replay-confirmed timeout"
+OPPONENT_CRASH = "Listed opponent crash with replay-confirmed winner"
 
 
-def _timeout_players(path):
+def _replay_players(path):
     from clips import _streams
 
     with _streams(path) as (archive, header, protocol):
@@ -202,16 +203,16 @@ def _timeout_players(path):
         ]
 
 
-def _confirmed_timeout(folder, row):
+def _confirmed_interruption(folder, row):
     """Require a played replay with both players and the listed winner."""
     path = folder / f"{row['id']}.SC2Replay"
     try:
         before = path.stat()
-        players = _timeout_players(path)
+        players = _replay_players(path)
         after = path.stat()
     except Exception as exc:
         # Corrupt MPQ and protocol parsers raise different decoder errors.
-        raise ValueError(f"Cannot verify timeout in {path.name}") from exc
+        raise ValueError(f"Cannot verify interrupted game in {path.name}") from exc
     if (before.st_ino, before.st_size, before.st_mtime_ns) != (
         after.st_ino,
         after.st_size,
@@ -222,7 +223,7 @@ def _confirmed_timeout(folder, row):
     theirs = (row["enemy"], row["matchup"][2])
     winner, loser = (ours, theirs) if row["outcome"] == "WIN" else (theirs, ours)
     expected = [(*winner, 1), (*loser, 2)]
-    if row["reason"] == "PLAYER1TIMEOUT":
+    if row["reason"] in ("PLAYER1TIMEOUT", "PLAYER1CRASH"):
         expected.reverse()
     return players == expected
 
@@ -281,14 +282,23 @@ def recent(snapshot):
         ):
             rejected["Invalid or unverified result"] += 1
             continue
-        if r["reason"] in ("PLAYER1TIMEOUT", "PLAYER2TIMEOUT"):
+        # The listing supplies the cause. The replay must independently
+        # confirm both slots, races and the outcome. Our own crashes and
+        # ambiguous crash reports still block promotion.
+        timeout = r["reason"] in ("PLAYER1TIMEOUT", "PLAYER2TIMEOUT")
+        opponent_crash = r["outcome"] == "WIN" and r["reason"] in (
+            "PLAYER1CRASH",
+            "PLAYER2CRASH",
+        )
+        if timeout or opponent_crash:
+            cause = CONFIRMED_TIMEOUT if timeout else OPPONENT_CRASH
             try:
-                confirmed = r["outcome"] != "TIE" and _confirmed_timeout(path.parent, r)
+                confirmed = r["outcome"] != "TIE" and _confirmed_interruption(
+                    path.parent, r
+                )
             except ValueError:
                 confirmed = False
-            rejected[
-                CONFIRMED_TIMEOUT if confirmed else "Invalid or unverified result"
-            ] += 1
+            rejected[cause if confirmed else "Invalid or unverified result"] += 1
             continue
         if (
             r["reason"] != "TIE"

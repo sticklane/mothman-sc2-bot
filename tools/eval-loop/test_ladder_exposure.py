@@ -165,7 +165,7 @@ class ExposureTest(unittest.TestCase):
         replay = self.folder / "888.SC2Replay"
         replay.write_bytes(b"invalid")
         self.assertFalse(self.check()["eligible"])
-        with patch("performance._timeout_players") as players:
+        with patch("performance._replay_players") as players:
             players.return_value = [(*visitor, 2), (*ours, 1)]
             self.assertTrue(self.check()["eligible"])
             self.assertEqual(self.check()["counts"][game["name"]], 1)
@@ -188,6 +188,78 @@ class ExposureTest(unittest.TestCase):
             self.assertTrue(self.check()["eligible"])
             self.games.remove(game)
             self.save()
+            self.assertFalse(self.check()["eligible"])
+
+    def test_opponent_crash_requires_matching_replay_and_never_counts(self):
+        game = self.games[0]
+        winner = (game["name"], game["race"], 1)
+        loser = ("visitor", "T", 2)
+        record = game | {
+            "id": 889,
+            "outcome": "WIN",
+            "reason": "PLAYER1CRASH",
+            "delta": 4,
+        }
+        self.games.append(record)
+        self.save()
+        self.assertFalse(self.check()["eligible"])
+        replay = self.folder / "889.SC2Replay"
+        replay.write_bytes(b"invalid")
+        self.assertFalse(self.check()["eligible"])
+        with patch("performance._replay_players") as players:
+            for reason, order in (
+                ("PLAYER1CRASH", [loser, winner]),
+                ("PLAYER2CRASH", [winner, loser]),
+            ):
+                self.games[-1] = record | {"reason": reason}
+                self.save()
+                players.return_value = order
+                result = self.check()
+                self.assertTrue(result["eligible"], result["reasons"])
+                self.assertEqual(result["counts"][game["name"]], 1)
+                for wrong in (order[::-1], [], [winner, winner]):
+                    players.return_value = wrong
+                    self.assertFalse(self.check()["eligible"])
+            players.return_value = [loser, winner]
+            for change in (
+                {"outcome": "TIE"},
+                {"reason": "CRASH"},
+                {"enemy": "other"},
+                {"matchup": game["race"] + "vZ"},
+            ):
+                self.games[-1] = record | change
+                self.save()
+                self.assertFalse(self.check()["eligible"])
+            self.games[-1] = record
+            self.games.remove(game)
+            self.save()
+            self.assertFalse(self.check()["eligible"])
+
+    def test_interruption_cannot_share_id_with_self_play(self):
+        game = self.games[0]
+        self.games.extend(
+            [
+                game | {"id": 889, "outcome": "WIN", "reason": "PLAYER1CRASH"},
+                self.games[1] | {"id": 889, "enemy": game["name"]},
+            ]
+        )
+        self.save()
+        (self.folder / "889.SC2Replay").write_bytes(b"test")
+        with patch(
+            "performance._replay_players",
+            return_value=[("visitor", "T", 2), (game["name"], game["race"], 1)],
+        ):
+            self.assertFalse(self.check()["eligible"])
+
+    def test_our_crash_still_blocks_with_matching_replay(self):
+        game = self.games[0]
+        self.games.append(game | {"id": 890, "reason": "PLAYER1CRASH"})
+        self.save()
+        (self.folder / "890.SC2Replay").write_bytes(b"test")
+        with patch(
+            "performance._replay_players",
+            return_value=[(game["name"], game["race"], 2), ("visitor", "T", 1)],
+        ):
             self.assertFalse(self.check()["eligible"])
 
     def test_refresh_during_check(self):

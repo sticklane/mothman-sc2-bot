@@ -14,6 +14,8 @@ Each completed trial batch and each release check refreshes runtime/release/deci
 
 A listed timeout can have a valid replay and an official winner. Check both player names, races, result slots and a positive replay length for `PLAYER1TIMEOUT` and `PLAYER2TIMEOUT`. Report a verified timeout separately. It contributes neither a game toward the ten required starts nor a result to the recent performance sample. An unreadable replay, mismatched winner, unknown result type or inconsistent listing still blocks promotion.
 
+For a listed `PLAYER1CRASH` or `PLAYER2CRASH`, also check that the failed slot belongs to the opponent and that the replay shows our entry winning. Exclude the game from both recent results and exposure. The listing supplies the crash reason. The replay verifies the players and outcome. A crash by our bot, a generic crash without a player slot or a contradictory record still holds promotion.
+
 ## Checking step latency
 
 The release worker sets PLT_CS_COMPILE_LIMIT=1000000 before compilation. Racket CS can otherwise interpret parts of the largest modules. To reproduce the check, use a fresh bytecode directory so an older build cannot supply the modules.
