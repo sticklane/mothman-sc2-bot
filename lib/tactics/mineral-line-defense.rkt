@@ -51,7 +51,7 @@
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          make-worker-charge-check
-         harass-defender-count builder-contact?
+         harass-defender-count builder-contact? worker-defense-count!
          rotating-defender? make-worker-volley-check
          worker-defense-targets
          worker-rush-contact worker-rush-melee
@@ -319,6 +319,7 @@
 (define (reset-mineral-line-defense-scratch! l2s)
   (when (hash? l2s)
     (hash-remove! l2s 'air-rotation)
+    (hash-remove! l2s 'mine-approaches)
     (hash-remove! l2s 'v2-raid-evac-state-ht)
     (hash-remove! l2s 'v2-raid-evac-worker-ht)
     (hash-remove! l2s 'v2-raid-evac-last-frame)
@@ -510,6 +511,58 @@
                                                 (max shot (/ exposed speed)))))
                (<= remaining 0.0))))
       #:include-bldgs? #f)]))
+(struct mine-approach (worker start last) #:transparent)
+
+;; Enemy cooldown can read zero after a shot. Keep the group back until
+;; a single attacking worker stays inside each mine's trigger range for
+;; a full targeting delay. A replacement must survive its own approach.
+(define (worker-defense-count! fp scratch enemies available retained attackers)
+  (define normal (min available (max retained (+ attackers 2)))) ; governor-param: match rushers plus two
+  (cond
+    [(or (null? enemies)
+         (not (andmap (lambda (e) (eq? (canon-unit-sym e) 'widow-mine)) enemies)))
+     (hash-remove! scratch 'mine-approaches)
+     normal]
+    [else
+     (define frame (frame-perception-frame fp))
+     (define stats (sc2-unit-combat-stats 'widow-mine-burrowed))
+     (define delay (SC2-SECONDS->FRAMES (hash-ref stats 'damage-point)))
+     (define targets (for/seteqv ([e (in-list enemies)]) (hash-ref e 'id)))
+     (define prev (hash-ref scratch 'mine-approaches #hasheqv()))
+     (define now (make-hasheqv))
+     (define (attacking? w)
+       (and (memv (hash-ref w 'order-ability-id 0) '(23 24 25 3674)) ; sc2-constant: attack
+            (set-member? targets (hash-ref w 'order-target-id #f))))
+     (define reach (hash-ref stats 'ground-range))
+     (for ([mine (in-list enemies)]
+           #:when (or (eq? (rec-type-sym mine) 'widow-mine-burrowed)
+                      (hash-ref mine 'is-burrowed #f)))
+       (define id (hash-ref mine 'id))
+       (define x (hash-ref mine 'x))
+       (define y (hash-ref mine 'y))
+       (define prior (hash-ref prev id #f))
+       (define lead (and prior (fp-ally-unit-by-tag fp (mine-approach-worker prior))))
+       (cond
+         ;; Reinforcements can move closer. Keep the original worker's
+         ;; observation window while it remains in the threatened area.
+         [(and lead (<= 0 (- frame (mine-approach-last prior)) delay)
+               (attacking? lead)
+               (<= (dist2d x y (hash-ref lead 'x) (hash-ref lead 'y)) reach))
+          (hash-set! now id (struct-copy mine-approach prior [last frame]))]
+         [else
+          (define guard
+            (fp-grid-nearest (frame-perception-ally-ground-grid fp) x y reach
+                             #:include-bldgs? #f
+                             #:pred (lambda (e)
+                                      (and (fp-entry-true-worker? e) (attacking? (fp-entry-unit e))))))
+          (when guard
+            (hash-set! now id (mine-approach (fp-entry-tag guard) frame frame)))]))
+     (hash-set! scratch 'mine-approaches now)
+     (if (and (= (hash-count now) (length enemies))
+              (for/and ([a (in-hash-values now)]) (>= (- frame (mine-approach-start a)) delay)))
+         normal
+         (min available 1))])) ; physics: one isolated splash target
+
 ;; Both new and retained attack leases remove a miner from damage rotation.
 ;; Only a worker already in contact can skip its own approach check.
 (define (make-worker-charge-check fp enemies bases worker-emergency?)

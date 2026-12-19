@@ -1551,3 +1551,52 @@ python3 -B tools/eval-loop/drill_report.py "$out"
 Match the two exact tags under the victim player's fog of war at four-loop intervals for the preceding 224 loops. Preserve frames where the victim's order is visible and the attacker disappears. Hidden attackers and radar blips get no position. The player may see a threat through another unit. A sampled order can have been issued earlier. Group victims by game, killer and death loop to spot clustered losses.
 
 In `detector-1556` the 66 recent pro games gave 231 of 303 combat drills a related action and 38 a comparable roster, up from 36 on casualty samples alone. The 603 games from 2024 stayed separate. In three selected ladder losses, 61 worker deaths shared 29 game, killer and loop combinations. In game 5212975 at loop 19219, ten Probes died to a different mine from their attack target. Test the worker response with two mines, a gap in detection and a control with one mine. Compare worker losses, time away from mining and cleanup of the threat across identical starts. Use the future killer only for review. The playing bot gets the information available at each decision.
+
+### Test worker defense against overlapping mines
+
+In AI Arena game 5212975 a line of Probes pursued one mine through another mine's range. The first mine stopped about 5.5 tiles from the last Nexus. The exercises rotate the approach away from the mineral patches and replace the full battle with one mine, two mines or a mine with three Marines. Each race gets 16 workers and a detector. The mines start burrowed. The tests isolate the response after arrival and leave out the approach and the rest of the siege.
+
+Set `baseline` and `candidate` to frozen compiled snapshots. Use the `arena`, `out` and `PYTHONPATH` from the drill comparison. Run the short set first. The longer set changes both the seed and the second mine's flank, so compare builds within each set.
+
+```bash
+set -e
+for batch in short long; do
+  study="$out/mine-trials/$batch"
+  mkdir -p "$study"
+  seed=6543
+  options=()
+  if [ "$batch" = long ]; then seed=3357; options=(--long); fi
+  score=(python3 -B tools/eval-loop/mine_defense.py "$study" "${options[@]}")
+  "${score[@]}" > "$study/ids"
+  paired=()
+  for arm in baseline candidate; do
+    trials="$study/$arm"
+    while read -r sid; do
+      folder="$trials/$sid"
+      mkdir -p "$folder/replays"
+      python3 -B tools/sc2-tactics-arena.py --repo-dir "${!arm}" \
+        --arena-dir "$arena" --maps-dir "$arena/maps" --mode duel --opponent dummy \
+        --suite all --race all --map AcropolisAIE.SC2Map --step-size 4 --duel-seed "$seed" \
+        --workers 1 --scenarios "$study/mines.json" --scenario-ids "$sid" "${paired[@]}" \
+        --stream-jsonl "$folder/stream.jsonl" --save-replays-dir "$folder/replays" \
+        --out "$folder/arena.json"
+    done < "$study/ids"
+    "${score[@]}" --stage "$trials"
+    podman run --rm --network none -v "$trials/in:/input:ro" -v "$arena/maps:/maps:ro" \
+      -v "$trials/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+      -B /input/observe_workers.py /input /maps /out
+    if [ "$arm" = baseline ]; then
+      "${score[@]}" --baseline "$trials"
+      paired=(--start-file "$study/starts.json")
+    fi
+  done
+  "${score[@]}" --baseline "$study/baseline" --candidate "$study/candidate"
+done
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+Review the two mine cases separately from supported attacks. A group can change direction when another miner gets closer. Track the original worker by tag while it remains in range and is still attacking a mine. A visible enemy cooldown of zero persisted after observed mine kills on build 75689. The worker's time in range is a risk estimate. A mine can still fire. Check behavior when the lead worker dies, the target disappears, the guard force changes or another mine appears.
+
+In `mines-1618` 11 of 18 final pairs matched map, build, starting base, spawn loops and whole tile positions. Count deaths over the first 672 or 1120 loops after the enemy spawn. The optional order capture ends at absolute loop 672 or 1120, before the death window ends. Orders indicate assignments and cannot establish delivered income. Check net score only with matching start and duration. The net score includes enemy value destroyed and a penalty per lost worker.
+
+The five matched two-mine pairs lost 22 workers on baseline and 10 on candidate. Both cleared all ten mines. The four matched Marine-supported pairs lost 20 and 18 workers respectively. Restricting the latter to the three with equal scoring durations gives 10 and 13. Both Terran controls lost more SCVs with the candidate. In those runs five of the six additional deaths occurred before the first sampled frame with a mine visible without Marines. Compare the first Marine volley and SCV targets in these runs before attributing the difference to the isolated mine response. Keep the remaining seven pairs available to review setup differences.

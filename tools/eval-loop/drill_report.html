@@ -24,6 +24,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <div id="cards"></div>
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
 <section id="visibility"></section>
+<section id="mines"></section>
 <div id="lines"></div>
 <div id="trials"></div>
 <h2>Roster matches by tactic</h2>
@@ -40,7 +41,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded]=/*data*/;
+const [data,probes,lines,sight,excluded,mines]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -77,6 +78,31 @@ if(sight.length){
    dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
  }
  el('death').onchange=trace;trace();
+}
+if(mines.length){
+ const tests=mines.flatMap(([batch,results])=>Object.entries(results).map(([id,r])=>{
+  const [race,kind]=id.split('-').slice(-2);
+  return {...r,batch,race:({p:'Protoss',t:'Terran',z:'Zerg'})[race],kind};
+ }));
+ const kinds={two:'Two mines',one:'One mine',guard:'Mine with Marines'};
+ const matched=r=>Object.keys(r.differences).every(key=>key==='duration');
+ const pair=(r,field)=>esc(r.baseline[field])+' → '+esc(r.candidate[field]);
+ const totals=(rows,field)=>['baseline','candidate'].map(arm=>rows.reduce((n,r)=>n+r[arm][field],0)).join(' → ');
+ const jobs=a=>a.orders?a.orders.mining_orders+' / '+a.orders.workers:'?';
+ const top=Object.entries(kinds).map(([kind,label])=>{
+  const rows=tests.filter(r=>r.kind===kind&&matched(r));
+  return [label,rows.length,totals(rows,'lost'),totals(rows,'cleared'),totals(rows,'hall_lost')];
+ });
+ el('mines').innerHTML='<h2>Can workers clear mines without bunching up?</h2>'+
+ '<p>The candidate sends one worker ahead against isolated mines. It watches each mine separately before sending help. Marines can force a different response.</p>'+
+ table(['Threat','Matched pairs','Worker deaths','Mines cleared','Bases lost'],top)+
+ '<small>Baseline → candidate. Both runs have the same map, game build, starting base and spawn loops and tiles. Deaths use equal windows after the mine appears. Worker movement can already differ by then.</small>'+
+ '<details class="panel"><summary>Review all '+tests.length+' pairs, including different starts</summary>'+
+ table(['Run','Race','Threat','Differences','Deaths','Mines cleared','Mining / alive','Net score'],tests.map(r=>[
+  esc(r.batch),esc(r.race),esc(kinds[r.kind]),esc(Object.keys(r.differences).join(', ')||'None'),
+  pair(r,'lost'),pair(r,'cleared'),jobs(r.baseline)+' → '+jobs(r.candidate),
+  Object.keys(r.differences).length?'':pair(r,'net')]))+
+ '<small>Mining counts workers with gather or return orders at the sampling cutoff. Net score includes minerals, enemy losses and worker losses. It is shown only for matching starts and durations.</small></details>';
 }
 function support(groups) {
  const missing=groups?.flat()||[];

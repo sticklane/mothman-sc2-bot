@@ -804,6 +804,60 @@
               (set-add! recalled id))])))
      (check-false (set-empty? committed))
      (check-false (set-empty? recalled)))
+   (test-case "A fresh mine keeps the mining line out of the first splash"
+     (define front (hash 'id 300 'type 'widow-mine-burrowed 'hp 90 'x 45.0 'y 40.0))
+     (define rear (hash-set* front 'id 301 'x 48.0))
+     (define miner (hash 'id 100 'type 'probe 'hp 20 'shield 20 'x 44.0 'y 40.0
+                         'order-ability-id 23 'order-target-id 300 'weapon-cooldown 0.5))
+     (define scratch (make-hasheq))
+     (define (pull f worker units [available 10])
+       (worker-defense-count!
+        (build-frame-perception f (list worker) '() units '() #:race 'Protoss)
+        scratch units available 0 (length units)))
+     (check-equal? (pull 6500 miner (list front)) 1)
+     (check-equal? (pull 6512 miner (list front)) 1)
+     (check-equal? (pull 6528 miner (list front)) 3)
+     (check-equal? (pull 6532 miner (list front rear)) 1)
+     (check-equal? (pull 6544 miner (list rear front)) 1)
+     (check-equal? (pull 6560 miner (list front rear)) 4)
+     (define relief (hash-set* miner 'x 45.5 'id 101))
+     (check-equal?
+      (worker-defense-count!
+       (build-frame-perception 6562 (list relief miner) '() (list front rear) '() #:race 'Protoss)
+       scratch (list front rear) 10 0 2) 4)
+     (check-equal? (pull 6564 (hash-set miner 'id 101) (list front rear)) 1)
+     (check-equal? (pull 6568 (hash-set miner 'order-target-id 302) (list front)) 1)
+     (check-equal? (pull 6572 (hash-set miner 'x 35.0) (list front)) 1)
+     (check-equal? (pull 6580 miner (list front rear) 0) 0)
+     (check-equal? (pull 6584 miner (list front (hash-set rear 'type 'marine))) 4)
+     (check-equal? (pull 6800 miner (list front)) 1)
+     (reset-mineral-line-defense-scratch! scratch)
+     (check-false (hash-has-key? scratch 'mine-approaches))
+     (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #f))
+     (define sent (mutable-seteqv))
+     (for ([f (in-range 6500 6600 4)])
+       (define miners
+         (for/list ([i (in-range 16)])
+           (define id (+ 100 i))
+           (hash-set* miner 'id id 'x 35.0 'y (+ 37.0 (* 0.35 i)) 'max-hp 20 'max-shield 20
+                      'weapon-cooldown 0.0 'order-ability-id (if (set-member? sent id) 23 298))))
+       (define obs
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+               'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+               'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
+               'supply-used 16 'supply-cap 30 'ally-units miners
+               'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
+               'mineral-patches (for/list ([i (in-range 8)])
+                                  (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
+                                        'minerals 1500 'mineral-contents 1500))
+               'enemy-units (list front rear)))
+       (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+       (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+              #:when (= (fairplay-unit-cmd-ability-id cmd) 23)
+              [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
+              #:when (<= 100 id 115))
+         (set-add! sent id)))
+     (check-equal? (set-count sent) 1))
    (test-case "Do not chase a faster ranged group or one with a lethal approach"
      (define workers (list (hash 'id 100 'type 'scv 'x 35.0 'y 40.0 'hp 45)))
      (define reaper (hash 'id 300 'type 'reaper 'x 40.0 'y 40.0 'hp 60))

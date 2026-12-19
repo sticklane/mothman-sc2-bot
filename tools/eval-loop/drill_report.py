@@ -25,8 +25,12 @@ def render(folder):
         if (folder / "spell-exclusions.json").is_file()
         else []
     )
+    mines = [
+        (path.parent.name, json.loads(path.read_text()))
+        for path in sorted((folder / "mine-trials").glob("*/mine-results.json"))
+    ]
     payload = json.dumps(
-        [data, probes, lines, sight, excluded], separators=(",", ":")
+        [data, probes, lines, sight, excluded, mines], separators=(",", ":")
     ).replace("<", r"\u003c")
     html = Path(__file__).with_name("drill_report.html").read_text()
     (folder / "drills.html").write_text(html.replace("/*data*/", payload))

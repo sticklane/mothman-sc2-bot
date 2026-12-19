@@ -13450,9 +13450,8 @@
             (min max-pull-avail
                  (max 8 healthy-prev-cnt (+ n-rushers 2)))] ; pro-data: cohesive >=8-Drone surround batch
            [else
-            (min max-pull-avail
-                 (max healthy-prev-cnt
-                      (min max-pull-avail (+ n-rushers 2))))])) ; governor-param: match rushers +2 without arbitrary cap
+            (mld:worker-defense-count! step-fp prepool-l2s eff-in-base-enemies max-pull-avail
+                                      healthy-prev-cnt n-rushers)]))
        (define pull-n
          (if zerg-prepool-kite-preserve?
              (if zerg-prepool-all-evac?
