@@ -71,6 +71,31 @@ class TacticsTests(unittest.TestCase):
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
 
+    def test_air_attack_checks_each_phase_without_requiring_visible_workers(self):
+        row = dual_defense()
+        row["elapsed_frames"] = 1124
+        for key, line in row["two_base_setup"].items():
+            line.update(setup_loop=20, hall_focus_loops=560, fight_loops=1120)
+            row["two_base"][key].update(
+                attack_orders=2,
+                accepted_targets={"hall": 1, "search": 1},
+                hall=[{"state": "grounded"}],
+            )
+        [pair] = self.pair(report(row), report(row))
+        self.assertEqual(pair["delta"], 0)
+        self.assertIn("1 searching for workers", pair["diagnostic"])
+        line = row["two_base"]["natural"]
+        for targets in ({"hall": 2}, {"worker": 2}, {"hall": 1, "worker": True},
+                        {"hall": 1, "approach": 1}, {"hall": 1, "worker": 2}):
+            line["accepted_targets"] = targets
+            [pair] = self.pair(report(row), report(row))
+            self.assertIsNone(pair["delta"])
+            self.assertIn("natural attack targets", pair["diagnostic"])
+        line["accepted_targets"] = {"hall": 1, "worker": 1}
+        row["two_base_setup"]["natural"]["hall_focus_loops"] = 0
+        [pair] = self.pair(report(row), report(row))
+        self.assertIn("natural attack schedule", pair["diagnostic"])
+
     def test_two_base_start_must_match_but_losses_can_move_between_sites(self):
         base, new = dual_defense(), dual_defense()
         new["two_base"]["main"].update(workers_lost=0, mining_uptime_pct=100)

@@ -314,6 +314,57 @@ class TwoBaseTest(unittest.TestCase):
         self.theirs[0].pos.x = 20
         self.assertEqual(next(self.drill.attacks(self.theirs, self.workers))[1], [40])
 
+    def test_air_drills_vary_only_the_attack_schedule_per_race(self):
+        cases = [s for s in arena.load_scenarios(str(TOOLS / "parallel-guards.json"))
+                 if s.id.startswith("sc2-def-dual-air-")]
+        self.assertEqual(len(cases), 9)
+        self.assertEqual(arena.validate_scenarios(cases), [])
+        for race in ("Protoss", "Terran", "Zerg"):
+            group = [s for s in cases if s.our_race == race]
+            self.assertEqual(sorted(s.p2_hall_focus_loops for s in group), [0, 560, 1120])
+            for case in group:
+                self.assertEqual(case.two_base_setup_loop, 2700)
+                self.assertEqual(replace(case, id=group[0].id, description=group[0].description,
+                                         p2_hall_focus_loops=group[0].p2_hall_focus_loops), group[0])
+        for change in ({"p2_hall_focus_loops": -1}, {"p2_hall_focus_loops": 1121},
+                       {"p2_hall_focus_loops": True}, {"two_base_setup_loop": 4.5},
+                       {"two_base_setup_loop": -1}, {"p2_natural_withdraw": [40, 80]}):
+            self.assertTrue(arena.validate_scenarios([replace(cases[0], **change)]))
+
+    def test_hall_attack_switches_to_visible_workers_and_validates_both_lines(self):
+        for hall in self.halls:
+            hall.health = 1000
+            hall.is_flying = False
+        self.spec = replace(self.spec, p2_hall_focus_loops=56)
+        self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
+        self.drill.observe(self.workers, 0)
+        # Only the main hall is visible to the attackers. The second group
+        # receives a point order without using the defender's hall tag.
+        early = list(self.drill.attacks(self.theirs, self.workers + self.halls[:1], 52))
+        self.assertEqual(early[0][2], 50)
+        self.assertEqual(early[1][2:], (None, (25, 0)))
+        late = list(self.drill.attacks(self.theirs, self.workers[1:] + self.halls, 56))
+        for key, _, tag, _ in early:
+            self.drill.accepted_attack(key, tag, 52)
+        for key, _, tag, _ in late:
+            self.assertIn(tag, self.drill.cohorts[key])
+            self.drill.accepted_attack(key, tag, 56)
+        result = self.drill.report(set(range(32)))
+        self.assertEqual(result["two_base_errors"], ["natural no accepted hall targets"])
+        self.assertEqual(result["two_base"]["natural"]["accepted_targets"], {"approach": 1, "worker": 1})
+        self.drill.accepted_attack("natural", 51, 48)
+        self.assertTrue(self.drill.report(set(range(32)))["two_base_valid"])
+        self.assertFalse(self.drill.focus_hall(56))
+        self.assertTrue(self.drill.focus_hall(55))
+        self.drill.target_counts["main"].pop("worker")
+        self.assertIn("main no accepted worker pursuit", self.drill.report(set(range(32)))["two_base_errors"])
+        self.drill.accepted_attack("main", None, 60)
+        hidden = self.drill.report(set(range(32)))
+        self.assertTrue(hidden["two_base_valid"])
+        self.assertEqual(hidden["two_base"]["main"]["accepted_targets"], {"hall": 1, "search": 1})
+        self.drill.hall_focus = self.drill.limit
+        self.assertTrue(self.drill.focus_hall(self.drill.limit + 4))
+
     def test_evacuated_workers_stay_with_original_line(self):
         self.start()
         self.drill.observe(self.workers, 0)

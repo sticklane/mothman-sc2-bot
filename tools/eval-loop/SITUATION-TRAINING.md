@@ -418,7 +418,26 @@ python3 -B tools/eval-loop/parallel_practice.py "$arena" \
   --guard sc2-def-dual-tvz-5
 ```
 
-Choose a scenario from `tools/parallel-guards.json`. Each base has 12 workers. The four-Ling and five-Ling variants also change where the units start. Compare within a single variant. Require both attacks, matched spawn, matching setup and identical start loops. Keep unmatched games as diagnostics. The regular comparison excludes mismatched starts.
+Choose a scenario from `tools/parallel-guards.json`. The ground guard drills have 12 workers at each base. The four-Ling and five-Ling variants also change where the units start. Compare within a single variant. Require both attacks, matched spawn, matching setup and identical start loops. Keep unmatched games as diagnostics. The regular comparison excludes mismatched starts.
+
+### Can workers resume mining while both halls take fire?
+
+The nine synthetic air drills use one Mutalisk per base, 16 workers at the main and eight at the natural. Each race also has one flying support unit at the main. Set `arena` as above and `baseline` to the snapshot you want to compare against this checkout. Run each attack schedule separately.
+
+```bash
+for target in halls switch workers
+do
+  python3 -B tools/eval-loop/parallel_practice.py "$arena" \
+    --baseline "$baseline" --seed 8282 --start 33.5 138.5 \
+    --guard "sc2-def-dual-air-p-$target" --run
+done
+```
+
+Replace `p` with `t` or `z` for Terran or Zerg. The setup waits until at least game loop 2,700 to exercise the bot after its opening. The clock advances in an isolated lobby without a played build order. All fights last 1,120 loops. The attackers focus the halls throughout `halls`, switch to worker pursuit at loop 560 of `switch`, and pursue workers throughout `workers`.
+
+Check both sites in `two_base`. The `accepted_targets` counters separate direct orders on a hall or worker from an approach to a hall or a search for unseen workers. Count accepted orders separately from damage. A hidden worker can survive while gathering nothing. Compare minerals gathered, actual worker losses, mining uptime and pauses after moving. Exclude pairs with different starting worker positions, mining orders, target patches, setup times or spawns even if the seed agrees. A gain against hall attacks alone is insufficient to promote a change.
+
+### Inspect guard orders
 
 Read `comparison.json` first. After a run, set `pair` to the directory printed by the planner. The following command accepts one or more arm directories and prints one JSON object per replay.
 

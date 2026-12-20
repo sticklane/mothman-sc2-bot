@@ -168,6 +168,10 @@ def _two_base_problem(row):
         return "missing or unverified two-base defense"
     total = 0
     shelter = row.get("id", "").startswith("sc2-def-shelter-")
+    timed = row.get("id", "").startswith("sc2-def-dual-air-") or any(
+        isinstance(site, dict) and "hall_focus_loops" in site for site in setup.values()
+    )
+    schedule = None
     for site in sites:
         start, end = setup[site], metrics[site]
         if not isinstance(start, dict) or not isinstance(end, dict):
@@ -189,6 +193,25 @@ def _two_base_problem(row):
             return "unexpected attackers at shelter"
         if type(end.get("attack_orders")) is not int or end["attack_orders"] < int(not safe):
             return f"missing {site} attack orders"
+        if timed:
+            timing = tuple(start.get(k) for k in ("setup_loop", "hall_focus_loops", "fight_loops"))
+            ready, focus, limit = timing
+            elapsed = row.get("elapsed_frames")
+            if (any(type(n) is not int for n in timing)
+                    or not 0 <= ready <= row["start_loop"] or not 0 <= focus <= limit or limit <= 0
+                    or type(elapsed) is not int or elapsed < limit
+                    or (schedule is not None and timing != schedule)):
+                return f"invalid {site} attack schedule"
+            schedule = timing
+            targets = end.get("accepted_targets")
+            if (not isinstance(targets, dict)
+                    or set(targets) - {"hall", "approach", "worker", "search"}
+                    or any(type(n) is not int or n <= 0 for n in targets.values())
+                    or sum(targets.values()) != end["attack_orders"]
+                    or ("hall" in targets) != (focus > 0)
+                    or ("approach" in targets and focus == 0)
+                    or ("worker" in targets or "search" in targets) != (focus < limit)):
+                return f"invalid {site} attack targets"
         uptime = end.get("mining_uptime_pct")
         if type(uptime) not in (int, float) or not 0 <= uptime <= 100:
             return f"invalid {site} mining uptime"
@@ -203,7 +226,7 @@ def _two_base_problem(row):
         if type(extra) is not int or extra < 0:
             return "invalid worker losses outside the starting cohorts"
         total += extra
-    if shelter or "scout_depot" in setup["natural"]:
+    if timed or shelter or "scout_depot" in setup["natural"]:
         for site in sites:
             history = metrics[site].get("hall")
             if (
@@ -300,6 +323,13 @@ def _verdict(report, row):
                 f", {site} lost {stats['workers_lost']}/{row['two_base_setup'][site]['workers']} workers"
                 f" with {stats['mining_uptime_pct']:g}% mining uptime"
             )
+            if "accepted_targets" in stats:
+                targets = stats["accepted_targets"]
+                details += (
+                    f", {targets.get('hall', 0)} orders targeting the hall"
+                    f", {targets.get('worker', 0)} targeting workers"
+                    f", {targets.get('search', 0)} searching for workers"
+                )
             if "scout_depot" in row["two_base_setup"]["natural"]:
                 states = [e["state"] for e in stats["hall"]]
                 outcome = (

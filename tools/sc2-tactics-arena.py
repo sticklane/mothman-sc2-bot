@@ -1759,6 +1759,8 @@ class SkirmishSpec:
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
+    two_base_setup_loop: int = 0
+    p2_hall_focus_loops: int | None = None
 
 
 @dataclass
@@ -2458,6 +2460,8 @@ class TwoBaseDefense:
         self.first_reset = {}
         self.assignment = {}
         self.withdraw = None
+        self.hall_focus = None
+        self.target_counts = {key: Counter() for key in self.centers}
         self.intervals = []
         self.accepted = Counter()
         self.orders = Counter()
@@ -2537,6 +2541,9 @@ class TwoBaseDefense:
 
     def start(self, scen, ours, theirs, raw, dummy, loop=None, seed=None, map_name=None):
         self.errors = [] if dummy else ["missing current attacker observation"]
+        self.hall_focus = scen.p2_hall_focus_loops
+        if scen.two_base_setup_loop and (loop is None or loop < scen.two_base_setup_loop):
+            self.errors.append("two-base setup started early")
         if scen.scout_depot:
             depots = [u for u in ours if u.unit_type == UNIT_IDS["supply-depot"]]
             if (not self.scout_xy or len(depots) != 1 or
@@ -2571,9 +2578,12 @@ class TwoBaseDefense:
                          and math.dist(center, (u.pos.x, u.pos.y)) < 1), None)
             if hall is None:
                 self.errors.append(f"{key} town hall missing")
-            elif scen.scout_depot or scen.id.startswith("sc2-def-shelter-"):
+            elif scen.scout_depot or scen.id.startswith("sc2-def-shelter-") or self.hall_focus is not None:
                 if scen.scout_depot:
                     self.setup[key]["scout_depot"] = self.scout_xy
+                elif self.hall_focus is not None:
+                    self.setup[key].update(hall_focus_loops=self.hall_focus, setup_loop=scen.two_base_setup_loop,
+                                           fight_loops=scen.max_loops)
                 elif key == "natural":
                     self.setup[key]["shelter"] = True
                 self.hall_tags[hall.tag] = key
@@ -2651,11 +2661,20 @@ class TwoBaseDefense:
             "minerals": minerals,
         })
 
-    def attacks(self, army, visible):
-        """Use the dummy's visible workers only. Advance to that line if unseen."""
+    def focus_hall(self, elapsed):
+        # A last observation can arrive one step beyond the fight clock.
+        return self.hall_focus is not None and (self.hall_focus == self.limit or elapsed < self.hall_focus)
+
+    def attacks(self, army, visible, elapsed=0):
+        """Choose targets only from the attacking player's current view."""
         for key, center in self.centers.items():
             group = [u for u in army if self.assignment.get(u.tag) == key]
             if not group:
+                continue
+            if self.focus_hall(elapsed):
+                hall = next((u.tag for u in visible if u.unit_type in TOWNHALL_IDS
+                             and math.dist(center, (u.pos.x, u.pos.y)) < 1), None)
+                yield key, [u.tag for u in group], hall, center
                 continue
             workers = [u for u in visible if u.unit_type in WORKER_IDS
                        and self.nearest(u) == key
@@ -2664,6 +2683,23 @@ class TwoBaseDefense:
                 math.hypot(w.pos.x - u.pos.x, w.pos.y - u.pos.y) for u in group
             ), default=None)
             yield key, [u.tag for u in group], target.tag if target else None, self.patches[key][0]
+
+    def accepted_attack(self, key, tag, elapsed):
+        phase = self.phase(key, elapsed)
+        if key == "natural":
+            self.accepted[phase] += 1
+        if phase == "withdraw":
+            return
+        self.orders[key] += 1
+        self.setup[key].setdefault("first_attack_loop", elapsed)
+        if self.hall_focus is not None:
+            # After the switch a successful evacuation can leave no worker
+            # visible. Keep those runs and distinguish the search orders.
+            if self.focus_hall(elapsed):
+                target = "hall" if tag else "approach"
+            else:
+                target = "worker" if tag else "search"
+            self.target_counts[key][target] += 1
 
     def observe_worker_pause(self, key, tag, worker, elapsed):
         """Track consecutive no-order samples immediately following Move."""
@@ -2761,6 +2797,13 @@ class TwoBaseDefense:
                     errors.append("unexpected attack orders at shelter")
             elif not self.orders[key]:
                 errors.append(f"{key} no accepted attacks")
+            if self.hall_focus is not None:
+                accepted = self.target_counts[key]
+                stats[key]["accepted_targets"] = dict(accepted)
+                if self.hall_focus and not accepted["hall"]:
+                    errors.append(f"{key} no accepted hall targets")
+                if self.hall_focus < self.limit and not (accepted["worker"] or accepted["search"]):
+                    errors.append(f"{key} no accepted worker pursuit")
         if self.withdraw:
             for phase in ("attack", "withdraw", "return"):
                 if phase == "return" and self.withdraw[1] == self.limit:
@@ -3298,6 +3341,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             paired_mining=sc.get("paired_mining", False),
             scout_depot=sc.get("scout_depot", False),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
+            two_base_setup_loop=sc.get("two_base_setup_loop", 0),
+            p2_hall_focus_loops=sc.get("p2_hall_focus_loops"),
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
@@ -3376,6 +3421,14 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                 or s.p2_natural_withdraw is not None)):
             errs.append(f"{s.id}: scout_depot requires a Terran two-base macro defense")
         shelter = s.id.startswith("sc2-def-shelter-")
+        if type(s.two_base_setup_loop) is not int or s.two_base_setup_loop < 0:
+            errs.append(f"{s.id}: expected a nonnegative two-base setup loop")
+        if (s.two_base_setup_loop or s.p2_hall_focus_loops is not None) and (
+                not (s.p1_natural_units and s.p2_natural_units) or s.p2_natural_withdraw or s.scout_depot):
+            errs.append(f"{s.id}: timed attacks require two isolated contested lines")
+        if s.p2_hall_focus_loops is not None and (
+                type(s.p2_hall_focus_loops) is not int or not 0 <= s.p2_hall_focus_loops <= s.max_loops):
+            errs.append(f"{s.id}: expected a hall focus duration within the fight")
         if shelter and (s.p2_natural_units or s.p2_natural_withdraw is not None or s.scout_depot):
             errs.append(f"{s.id}: shelter requires an unopposed natural without a scout depot")
         if s.p1_natural_units or s.p2_natural_units or s.id.startswith("sc2-def-dual-") or shelter:
@@ -6813,8 +6866,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     # Both clients must finish the setup tick before attacking.
                                     if dual and dual.assignment and obs.game_loop > dstate["fight_start_loop"]:
                                         targets = [u for u in obs.raw_data.units if u.display_type == 1 and u.alliance == 4]
-                                        attacks = list(dual.attacks(my_u, targets))
                                         elapsed = int(obs.game_loop) - dstate["fight_start_loop"]
+                                        attacks = list(dual.attacks(my_u, targets, elapsed))
                                         for key, group, tag, point in attacks:
                                             leaving = dual.phase(key, elapsed) == "withdraw"
                                             if leaving:
@@ -6826,17 +6879,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             )))
                                         if acts_p2:
                                             response = await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
-                                            for (key, *_), code in zip(attacks, response.action.result):
+                                            for (key, _, tag, _), code in zip(attacks, response.action.result):
                                                 if code == 1:  # ActionResult.Success
-                                                    phase = dual.phase(key, elapsed)
-                                                    if key == "natural":
-                                                        dual.accepted[phase] += 1
-                                                    if phase == "withdraw":
-                                                        continue
-                                                    dual.orders[key] += 1
-                                                    dual.setup[key].setdefault(
-                                                        "first_attack_loop", int(obs.game_loop) - dstate["fight_start_loop"]
-                                                    )
+                                                    dual.accepted_attack(key, tag, elapsed)
                                     await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
                                     continue
                                 if scen_p2.p2_feint_loops is not None:
@@ -7938,6 +7983,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # Keep the measured setup jitter (8 to 16 loops) out
                                         # of withdrawal and concurrent combat comparisons.
                                         elif (dstate["p2_clear_ok"]
+                                              and (not next_sc or gl >= next_sc.two_base_setup_loop)
                                               and gl >= dstate["phase_start_loop"] + 4
                                               and (not next_sc or not (next_sc.p2_natural_withdraw or next_sc.fights)
                                                    or gl >= 20)):
