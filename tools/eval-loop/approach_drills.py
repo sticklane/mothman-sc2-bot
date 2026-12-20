@@ -485,8 +485,78 @@ def metrics(row, case, start):
         "guard_lost": evidence.get("guard_lost"),
         "mined": economy["mined"],
         "workers": economy["workers_end"],
+        **{
+            key: economy[key]
+            for key in ("mining_end", "mined_at_8s", "mined_at_20s")
+            if key in economy
+        },
         **extra,
     }
+
+
+def start_conditions(directory, row):
+    """The requested seed does not identify a multiplayer lobby."""
+    state = {"loop": row["start_loop"], "requested_seed": row["duel_seed"]}
+    evidence = row["raid_orders"]
+    contact = evidence.get("contact")
+    if contact is not None:
+        for side in ("defenders", "attackers"):
+            roster = contact[side]
+            state[side] = {
+                "facing": [u[5] for u in roster],
+                "cooldown": [u[4] for u in roster],
+                "orders": [u[6:] for u in roster],
+                "hp": [u[3] for u in roster],
+            }
+        routes = evidence.get("grid_routes")
+        if routes is not None:
+            if (
+                not routes
+                or len(routes) != len(contact["attackers"])
+                or any(type(r) is not bool for r in routes)
+            ):
+                raise ValueError("invalid ground route counts")
+            state["reachable"] = sum(routes)
+            state["initial_attackers"] = len(routes)
+    if row.get("breach_replay"):
+        from clips import _streams
+
+        name = row["breach_replay"]
+        replay = directory / "replays" / name
+        if (
+            name != Path(name).name
+            or hashlib.sha256(replay.read_bytes()).hexdigest()
+            != row["breach_replay_sha256"]
+        ):
+            raise ValueError("wrong breach replay")
+        with _streams(replay) as (archive, _, protocol):
+            lobby = protocol.decode_replay_initdata(
+                archive.read_file("replay.initData")
+            )
+            state["lobby_seed"] = lobby["m_syncLobbyState"]["m_lobbyState"][
+                "m_randomSeed"
+            ]
+    return state
+
+
+def start_differences(scores):
+    """Report missing observations separately from matching observations."""
+    starts = [s["start"] for s in scores]
+    keys = ["loop", "lobby_seed", "reachable"]
+    keys += [
+        f"{side}.{field}"
+        for side in ("defenders", "attackers")
+        for field in ("facing", "cooldown", "orders", "hp")
+    ]
+    result = {"different": [], "unobserved": []}
+    for key in keys:
+        side, _, field = key.partition(".")
+        values = [s.get(side, {}).get(field) if field else s.get(side) for s in starts]
+        if None in values:
+            result["unobserved"].append(key)
+        if len({json.dumps(v) for v in values if v is not None}) > 1:
+            result["different"].append(key)
+    return result
 
 
 def review(directory, *, setups=None):
@@ -514,6 +584,9 @@ def review(directory, *, setups=None):
     ):
         raise ValueError("missing or duplicate results")
     scores = {s["id"]: metrics(rows[s["id"]], s, starts[s["id"]]) for s in specs}
+    for key, score in scores.items():
+        if "reached_main" in score:
+            score["start"] = start_conditions(directory, rows[key])
     if setups is not None:
         for spec in specs:
             k = spec["id"]
@@ -567,6 +640,13 @@ def compare(before, after, repeats=()):
         scores = [r["cases"][k] for r in references]
         result = trial["cases"][k]
         pair = {"before": scores[0], "after": result}
+        if "start" in result:
+            group = [*scores, result]
+            if any(s["start"].get("reachable") == 0 for s in group):
+                raise ValueError(
+                    f"{k} has no grid route to the first wave, review as a layout control"
+                )
+            pair["start_check"] = start_differences(group)
         if "initial_defense" in result:
             pair["same_initial_defense"] = all(
                 s["initial_defense"] == result["initial_defense"] for s in scores

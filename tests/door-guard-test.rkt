@@ -508,3 +508,39 @@
   (check-equal? (orders 118.94 118.5) '())
   (check-equal? (orders 118.55 118.5) '(batch-hold))
   (check-equal? (orders 118.94 120.0) '(batch-hold)))
+
+(test-case "Maintain the occupied cliff gap when support arrives, then release for transit"
+  (define engine (make-tactics-engine-state))
+  (define buildings
+    (list (unit 30 'nexus 10.5 11.5) (unit 31 'nexus 40.5 34.5)
+          (unit 33 'warp-gate 31.5 32.5) (unit 34 'warp-gate 28.5 34.5)))
+  (define pack (list (unit 42 'zergling 27.5 30.5) (unit 43 'zergling 28.5 30.5)))
+  (define (run frame x enemies [support-x 34.0])
+    (define fp
+      (build-frame-perception frame
+                              (list (unit 10 'probe 41.0 36.0) (unit 1 'zealot x 30.5)
+                                    (unit 2 'stalker support-x 30.5))
+                              buildings enemies '() #:race 'Protoss
+                              #:map-grids (hash 'pathing-ref (lambda (x y) (if (and (= x 30) (= y 29)) 0 1)))))
+    (define budget
+      (make-default-fairplay-tactical-budget
+       #:frame frame #:cam-x 30.5 #:cam-y 30.5 #:camera-fixated? #t
+       #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+    (map tactical-command-batch-kind
+         (commands-for 1 (tactics-step-result-command-batches
+                          (step-tactics-engine! engine fp #f #f budget #f)))))
+  (check-equal? (run 4028 30.5 pack) '(batch-hold))
+  (check-equal? (guard engine) 1)
+  (check-equal? (run 4040 29.5 pack) '(batch-move))
+  (run 4052 30.5 '())
+  (check-false (guard engine))
+  (run 4064 33.5 pack)
+  (check-false (guard engine))
+  (run 4076 30.5 (cons (unit 44 'roach 25.5 31.5) pack))
+  (check-false (guard engine))
+  (run 4088 30.5 (cons (unit 44 'zergling 35.5 31.5) pack))
+  (check-false (guard engine))
+  (run 4100 29.5 pack 31.3)
+  (check-false (guard engine))
+  (run 4112 29.5 pack 32.0)
+  (check-equal? (guard engine) 1))

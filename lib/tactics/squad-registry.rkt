@@ -1003,20 +1003,45 @@
                             (pass? (+ x dy) (+ y dx))
                             (pass? (- x dy) (- y dx))))
       (cons x y)))
-  (and walk (= (length halls) 1) (= (fp-ally-count fp 'zealot) 1)
-       (= (length (frame-perception-ally-combat-units fp)) 1)
-       (let* ([unit (car (frame-perception-ally-combat-units fp))]
-              [tag (hash-ref (rec-hash unit) 'id #f)]
-              [hx (rec-x (car halls))] [hy (rec-y (car halls))]
-              [options (posts unit)])
-         (and tag (eq? (rec-sym unit) 'zealot) (pair? options) (null? (cdr options))
-              (let* ([x (caar options)] [y (cdar options)] [line (dist2d x y hx hy)])
-                (and (<= line 16.0) ; physics: home perimeter
-                     (for/and ([e (in-list (frame-perception-enemy-combat-units fp))])
-                       (or (> (dist2d (rec-x e) (rec-y e) x y) SIM-ENGAGE-HORIZON-TILES)
-                           (and (memq (rec-sym e) '(zergling zealot))
-                                (>= (dist2d (rec-x e) (rec-y e) hx hy) (- line 1.0)))))
-                     (cons tag (car options))))))))
+  (define army (frame-perception-ally-combat-units fp))
+  (define opening? (and (= (length halls) 1) (= (length army) 1)))
+  (define (available? tag x y)
+    ;; Two fighters cannot occupy the same tile. Preserve the existing
+    ;; formation if another ally overlaps a centered Zealot's footprint.
+    (not (fp-grid-ormap-within (frame-perception-ally-ground-grid fp) x y 2.0 ; physics: local collision search
+                               (lambda (other d2)
+                                 (and (not (equal? tag (fp-entry-tag other)))
+                                      (fp-entry-combat? other)
+                                      (let ([r (+ 0.5 (sim-unit-profile-radius ; physics: Zealot radius
+                                                       (lookup-sim-unit-profile (fp-entry-sym other))))])
+                                        (< d2 (* r r)))))
+                               #:include-bldgs? #f)))
+  ;; Once support arrives keep a Zealot already blocking the gap against
+  ;; melee pressure. Do not send it across the formation to retake a post.
+  (and walk (pair? halls) (= (fp-ally-count fp 'zealot) 1)
+       (or opening? (positive? (fp-enemy-count fp 'zergling)) (positive? (fp-enemy-count fp 'zealot)))
+       (for/or ([unit (in-list army)] #:when (eq? (rec-sym unit) 'zealot))
+         (define tag (hash-ref (rec-hash unit) 'id #f))
+         (define options (posts unit))
+         (and tag (not (hash-ref (rec-hash unit) 'is-hallucination #f))
+              (pair? options) (null? (cdr options))
+              (let* ([x (caar options)] [y (cdar options)]
+                     [hall (fp-grid-nearest grid x y 16.0 ; physics: home perimeter
+                                            #:pred (lambda (e) (eq? (fp-entry-sym e) 'nexus)))])
+                (and hall
+                     (or opening?
+                         (and (<= (dist2d (rec-x unit) (rec-y unit) x y) 1.5) ; physics: door or adjacent tile
+                              (available? tag x y)))
+                     (let* ([hx (rec-x hall)] [hy (rec-y hall)] [line (dist2d x y hx hy)]
+                            [near (filter fp-entry-combat?
+                                          (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                                x y SIM-ENGAGE-HORIZON-TILES
+                                                                #:include-bldgs? #f))])
+                       (and (or opening? (pair? near))
+                            (for/and ([e (in-list near)])
+                              (and (memq (rec-sym e) '(zergling zealot))
+                                   (>= (dist2d (rec-x e) (rec-y e) hx hy) (- line 1.0))))
+                            (cons tag (car options))))))))))
 
 ;; The production line may have a defender between two finished buildings
 ;; even without a planned natural. Preserve only an occupied position.

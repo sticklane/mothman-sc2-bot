@@ -8,6 +8,8 @@ from approach_drills import (
     matches,
     metrics,
     mixed_contact,
+    start_conditions,
+    start_differences,
     tracker,
 )
 
@@ -199,6 +201,38 @@ class TestApproach(unittest.TestCase):
             mixed_contact(frames, 200, [44, 78], 200)
         self.assertFalse(matches([[0, 1, 2], [48, 1, 2]], [[0, 1, 2], [52, 1, 2]]))
         self.assertFalse(matches([[74, 1, 2], [73, 1, 2]], [[74, 1, 2], [74, 1, 2]]))
+
+    def test_combat_start_comparison_distinguishes_clock_and_facing(self):
+        contact = {
+            "defenders": [[73, 1, 2, 150, 4, 0.5, 18, []]],
+            "attackers": [[105, -3, 2, 35, 0, 0.2, 0, []]],
+        }
+        row = {
+            "start_loop": 28,
+            "duel_seed": 1953,
+            "raid_orders": {"contact": contact, "grid_routes": [True]},
+        }
+        first = start_conditions(None, row)
+        self.assertEqual(first["reachable"], 1)
+        contact["defenders"][0][5] = 1.5
+        other = start_conditions(None, {**row, "start_loop": 24})
+        check = start_differences([{"start": first}, {"start": other}])
+        self.assertEqual(check["different"], ["loop", "defenders.facing"])
+        self.assertEqual(check["unobserved"], ["lobby_seed"])
+        row["raid_orders"]["grid_routes"] = []
+        with self.assertRaisesRegex(ValueError, "ground route"):
+            start_conditions(None, row)
+
+    def test_closed_wall_cannot_score_a_bot_change(self):
+        def review(name, *, setups):
+            setups["run"] = ({},)
+            return {"build": name, "cases": {"run": {"start": {"reachable": 0}}}}
+
+        with (
+            patch("approach_drills.review", review),
+            self.assertRaisesRegex(ValueError, "layout control"),
+        ):
+            compare("base", "trial")
 
     def test_repeat_reports_noise_and_checks_the_reference(self):
         def review(name, *, setups):

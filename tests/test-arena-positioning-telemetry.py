@@ -518,6 +518,27 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         case.p1_units.append(("cybernetics-core", 1, 5, 0))
         self.assertTrue(a.validate_scenarios([case]))
 
+    def test_breach_contact_tracks_facing_orders_and_walkable_exits(self):
+        a = self.arena
+
+        def unit(kind, tag, x, y):
+            return types.SimpleNamespace(
+                unit_type=a.UNIT_IDS[kind], tag=tag, health=30, shield=5,
+                pos=types.SimpleNamespace(x=x, y=y), weapon_cooldown=4, facing=0.75, orders=[],
+            )
+
+        guard = unit("zealot", 21, 1.5, 2.5)
+        enemy = unit("zergling", 23, 4.5, 2.5)
+        guard.orders = [types.SimpleNamespace(ability_id=23, target_unit_tag=23, HasField=lambda _: False)]
+        battery = unit("shield-battery", 26, 3, 2)
+        contact = a.breach_contact([guard, battery], [enemy], 1, 1)
+        self.assertEqual(contact["defenders"], [[73, 0.5, 1.5, 35, 4, 0.75, 23, [3.5, 1.5]]])
+        # A single row of traversable tiles. The guard is mobile, a battery is not.
+        terrain = types.SimpleNamespace(is_pathable=lambda x, y, margin: y == 2 and 0 <= x <= 5)
+        args = (contact, ["run", 0.5, 1.5], 1, 1)
+        self.assertEqual(a.breach_routes(terrain, [guard], *args), [True])
+        self.assertEqual(a.breach_routes(terrain, [guard, battery], *args), [False])
+
     def test_breach_reinforcements_need_original_map_and_valid_time(self):
         a = self.arena
         spec = a.SkirmishSpec(

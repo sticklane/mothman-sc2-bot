@@ -2862,6 +2862,59 @@ def breach_order(path, visible, cx, cy):
     return (23 if mode == "attack" else 16), (cx + dx, cy + dy)
 
 
+def breach_contact(own, enemy, cx, cy):
+    """Record what both sides can do on the first tick, independent of unit tags."""
+    positions = {u.tag: (u.pos.x - cx, u.pos.y - cy) for u in (*own, *enemy)}
+
+    def roster(units):
+        result = []
+        for u in units:
+            if u.unit_type in STRUCTURE_IDS or u.unit_type in WORKER_IDS:
+                continue
+            order = u.orders[0] if u.orders else None
+            target = []
+            if order and order.HasField("target_world_space_pos"):
+                point = order.target_world_space_pos
+                target = [point.x - cx, point.y - cy]
+            elif order and order.target_unit_tag:
+                target = list(positions.get(order.target_unit_tag, ()))
+            result.append([u.unit_type, *positions[u.tag], u.health + u.shield,
+                           u.weapon_cooldown, u.facing, order.ability_id if order else 0, target])
+        return sorted(result)
+
+    return {"defenders": roster(own), "attackers": roster(enemy)}
+
+
+def breach_routes(terrain, own, contact, path, cx, cy):
+    """Check grid connectivity without relying on units to block the wall."""
+    blocked = set()
+    for unit in own:
+        if unit.unit_type not in STRUCTURE_IDS:
+            continue
+        width = STRUCTURE_FOOTPRINTS.get(unit.unit_type)
+        if width is None:
+            return None
+        left = round(unit.pos.x - width / 2)
+        bottom = round(unit.pos.y - width / 2)
+        blocked.update((left + i, bottom + j) for i in range(width) for j in range(width))
+    # Search from the dummy destination near the main to each original
+    # attacker. A diagonal between two occupied corners is not a free tile.
+    _, dx, dy = path
+    home = (math.floor(cx + dx), math.floor(cy + dy))
+    targets = [(math.floor(cx + x), math.floor(cy + y)) for _, x, y, *_ in contact["attackers"]]
+    pending = set(targets)
+    queue = deque([home])
+    reached = set()
+    while queue and pending:
+        x, y = point = queue.popleft()
+        if point in reached or point in blocked or not terrain.is_pathable(x, y, margin=0):
+            continue
+        reached.add(point)
+        pending.discard(point)
+        queue.extend(((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+    return [point in reached for point in targets]
+
+
 def observe_breach(path, own, enemy, evidence, elapsed, cx, cy, home=None):
     """Count each attacker once, even if it doubles back or dies inside."""
     _, dx, dy = path
@@ -4537,6 +4590,9 @@ def run_single_container(
     if replay_host_path is not None:
         out["replay_path"] = str(replay_host_path)
         for game in out.get("scenarios", []):
+            if (game.get("raid_orders") or {}).get("contact") and replay_host_path.is_file():
+                game["breach_replay"] = replay_host_path.name
+                game["breach_replay_sha256"] = hashlib.sha256(replay_host_path.read_bytes()).hexdigest()
             if game.get("concurrent"):
                 game["fight_replay"] = str(replay_host_path.resolve())
                 game["fight_replay_sha256"] = hashlib.sha256(replay_host_path.read_bytes()).hexdigest()
@@ -8419,11 +8475,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             ))
                                         # Both controllers clear their starts asynchronously.
                                         # Keep the measured setup jitter (8 to 16 loops) out
-                                        # of withdrawal and concurrent combat comparisons.
+                                        # of withdrawal, runby and concurrent combat comparisons.
                                         elif (dstate["p2_clear_ok"]
                                               and (not next_sc or gl >= next_sc.two_base_setup_loop)
                                               and gl >= dstate["phase_start_loop"] + 4
-                                              and (not next_sc or not (next_sc.p2_natural_withdraw or next_sc.fights)
+                                              and (not next_sc or not (next_sc.p2_natural_withdraw or next_sc.fights or next_sc.p2_breach)
                                                    or gl >= 20)):
                                             scen = scenarios[dstate["scen_idx"]]
                                             need_p2_mtags = bool(scen.use_p2_main_base or scen.p2_worker_micro != "brawl")
@@ -9885,6 +9941,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 observe_split_raid(obs, evidence, elapsed)
                                                 if scen.p2_breach:
                                                     if p2_obs_fresh:
+                                                        if elapsed == 0 and scen.breach_anchor:
+                                                            evidence["contact"] = breach_contact(
+                                                                p1u, p2u, dstate["arena_cx"], dstate["arena_cy"])
+                                                            evidence["grid_routes"] = breach_routes(
+                                                                dstate["analyzer"], p1u, evidence["contact"], scen.p2_breach,
+                                                                dstate["arena_cx"], dstate["arena_cy"])
                                                         observe_breach(scen.p2_breach, p1u, p2u, evidence, elapsed,
                                                                        dstate["arena_cx"], dstate["arena_cy"],
                                                                        dstate["p1_orig_th_pos"] if scen.breach_anchor else None)

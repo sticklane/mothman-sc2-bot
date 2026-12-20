@@ -894,7 +894,13 @@
               (emit! (list 'move pid step-x step-y))]
              [else
               (acquire-unit-lease! eff-leases pid 'door-guard frame step-aside-ttl #:x door-x #:y door-y)
-              (if (<= (dist2d px py door-x door-y) 1.2)
+              ;; With support firing behind the Zealot, return from the
+              ;; adjacent tile before holding or runners can go around it.
+              (define reach
+                (if (and (positive? assigned) (pair? ally-units) (pair? (cdr ally-units))
+                         (eq? (dyn-symbol (dyn-hash-ref best-plug 'type 'unknown) 'unknown) 'zealot))
+                    0.5 1.2)) ; physics: door tile radius and ordinary doorway reach
+              (if (<= (dist2d px py door-x door-y) reach)
                   (emit! (list 'hold-position pid))
                   (emit! (list 'move pid door-x door-y)))]))))
 
