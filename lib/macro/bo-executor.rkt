@@ -3044,6 +3044,35 @@
          (< (fp-inner-home-ally-combat-count fp anchors-bo) 2))) ; governor-param: one guard for the wall and one for the builder
   (when (or hold-exposed-natural? needs-defense-gateway?)
     (ledger-add-step-refusal! ledger 'nexus))
+  ;; Classic vs Elazer and NightMare vs Scarlett started a second Gateway
+  ;; and fielded two Zealots before the first Adept. Spend the open slot
+  ;; before a Probe can take the supply. Leave the second Gate for the Core.
+  (when (and defending-early-lings?
+             (frame-perception? fp)
+             (positive? (fp-enemy-count fp 'zergling))
+             (positive? (crossed-enemy-unit-count owm fp 'zergling))
+             (= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway) 1)
+             (let ([total (bo-eval-world-total-buildings world)])
+               (and (> (count-equivalent-structures total 'gateway) 1)
+                    (> (count-equivalent-structures total 'pylon) 1)
+                    (positive? (count-equivalent-structures total 'cybernetics-core))))
+             (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core)))
+    (define node (lookup-sc2-tech-node 'zealot))
+    (define guards (count-equivalent-units (bo-eval-world-live-units world) 'zealot))
+    (define cost (sc2-tech-node-supply-cost node))
+    (define free-in (hash-ref (or (macro-step-input-slot-next-free-sec input) (hasheq)) 'gateway +inf.0))
+    (define power-in (hash-ref (or (macro-step-input-in-progress-etas-sec input) (hasheq)) 'pylon 0.0))
+    ;; A Probe can take the last supply just before the first guard exits.
+    ;; Recheck every step and release as soon as power will come first.
+    (when (and (<= guards 1) (= (resource-ledger-avail-supply ledger) cost)
+               (< free-in power-in))
+      (ledger-add-step-refusal! ledger 'probe))
+    (when (and (= guards 1) (positive? (ledger-open-slot-count ledger 'gateway)))
+      (ledger-try-commit!
+       ledger
+       (ledger-request 'zealot 'bo 'T0-survival (tech-node-action-kind node)
+                       (sc2-tech-node-min-cost node) (sc2-tech-node-gas-cost node) cost
+                       'gateway (tech-node-slot-duration-sec node) 1 #f 'early-pool-reinforcement))))
   ;; In 14 pro PvT openings against gas and forward Barracks, 13 started
   ;; the natural before Core completion. All fielded a Stalker or Adept
   ;; before a second Zealot. Reserve one slot after expanding.

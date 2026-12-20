@@ -3115,6 +3115,68 @@
   (check-equal? (placement (opening 250 #:core? #t) 'pylon) 'natural-wall)
   (check-equal? (placement (opening 250 #:core? #t #:home? #t #:expanding? #t) 'pylon) 'natural-wall))
 
+(test-case "An approaching Ling wave needs the last two supply for the second Zealot"
+  (define (scenario #:cash [cash 115] #:free [free 2] #:busy? [busy? #f]
+                  #:before? [before? #f] #:pylon-in [power 10.0]
+                  #:lings [lings 4] #:ready? [ready? #f] #:incoming? [incoming? #t])
+    (define used (- 23 free))
+    (define probes (- used 2))
+    (define buildings
+      (list (mk-fp-unit 1 'nexus 124.5 48.5)
+            (mk-fp-unit 2 'pylon 100.0 63.0)
+            (mk-fp-unit 3 'gateway 99.5 67.5)
+            (mk-fp-unit 4 'assimilator 131.5 51.5)
+            (mk-fp-unit 5 'cybernetics-core 95.5 62.5 #:bp (if ready? 1.0 0.2))
+            (mk-fp-unit 6 'gateway 105.5 62.5 #:bp 0.4)
+            (mk-fp-unit 7 'pylon 104.0 67.0 #:bp 0.4)))
+    (define fp
+      (build-frame-perception
+       2360 (append (if before? '() (list (mk-fp-unit 8 'zealot 100.0 65.0)))
+                    (for/list ([i (in-range probes)]) (mk-fp-unit (+ 10 i) 'probe 124.0 44.0)))
+       buildings (for/list ([i (in-range lings)])
+                   (mk-fp-unit (+ 100 i) 'zergling (if incoming? 84.0 124.0) (if incoming? 75.0 155.0)))
+       (list (mk-fp-unit 200 'hatchery 124.0 159.0) (mk-fp-unit 201 'spawning-pool 123.0 165.0))
+       #:race 'Protoss #:minerals cash #:vespene 84 #:supply-used used #:supply-cap 23))
+    (define ready (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1 'cybernetics-core (if ready? 1 0)))
+    (define input
+      (mk-bo-step-input
+       #:frame 2360 #:enemy-race 'Zerg #:minerals cash #:gas 84 #:supply-used used #:pending-supply 8
+       #:mineral-harvesters (- probes 3) #:gas-harvesters 3 #:ready-bldgs ready
+       #:total-bldgs (hash-set* ready 'gateway 2 'pylon 2 'cybernetics-core 1)
+       #:open-slots (hasheq 'townhall 1 'townhall-any 1 'worker 16 'gateway (if (or busy? before?) 0 1))
+       #:units (hasheq 'probe probes 'zealot (if before? 0 1)) #:perception fp
+       #:override-playbook (lookup-playbook-by-id 'PvZ-ANTI-EARLY-POOL)
+       #:anchors-xy (hasheq 'main (cons 124.5 48.5) 'natural (cons 95.5 51.5)
+                            'wall (cons 100.0 65.0) 'enemy (cons 124.5 159.5))))
+    (struct-copy macro-step-input input
+                 [slot-next-free-sec (hasheq 'gateway (if (or before? busy?) 1.0 0.0))]
+                 [in-progress-etas-sec (hasheq 'pylon power 'cybernetics-core 30.0)]))
+  ;; Isolate the build order from the economy governor's own worker cap.
+  (define (probe-held? input)
+    (define state (make-macro-engine-state))
+    (define ledger (make-resource-ledger input))
+    (define-values (world scouts) (build-bo-eval-world-and-scouts state input))
+    (run-bo-executor! state ledger input world scouts)
+    (refusal-active? (resource-ledger-physical-refusals ledger) 'probe (macro-step-input-frame input)))
+  (check-true (probe-held? (scenario #:before? #t)))
+  (check-false (probe-held? (scenario #:before? #t #:pylon-in 0.5)))
+  (check-false (probe-held? (scenario #:before? #t #:free 3)))
+  (check-false (probe-held? (scenario #:before? #t #:incoming? #f)))
+  (define (run inputs)
+    (for/list ([input (in-list inputs)])
+      (macro-step-output-orders (step-macro-engine! (make-macro-engine-state) input))))
+  (define (reinforced? out)
+    (for/or ([order (in-list out)])
+      (eq? (macro-order-reason order) 'early-pool-reinforcement)))
+  (for ([out (run (list (scenario #:incoming? #f) (scenario #:lings 2) (scenario #:ready? #t)))])
+    (check-false (reinforced? out)))
+  (for ([out (run (list (scenario) (scenario #:cash 155)))])
+    (check-true (reinforced? out))
+    (check-true (orders-have-sym? out 'zealot))
+    (check-false (orders-have-sym? out 'probe)))
+  (for ([out (run (list (scenario #:free 1) (scenario #:busy? #t) (scenario #:cash 95)))])
+    (check-false (orders-have-sym? out 'zealot))))
+
 (test-case "Home Cannons cover the Nexus and each other with or without terrain data"
   (define flat (hash 'width 200 'height 200 'pathing-ref (lambda (x y) 1)
                      'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125)))
