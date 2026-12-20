@@ -85,13 +85,11 @@ def choose(pool, state, now):
             return False
         if k == "confirm":
             return state.get("confirm") == revision and j.get("confirmed") != revision
-        if k in ("screen", "target") and j.get("revision") == revision:
-            return False
-        return not (
-            pool == "cpu"
-            and j.get("revision") == revision
-            and now - j.get("finished", 0) < 3600
-        )
+        # Fixed CPU suites replay identical inputs. Only a completed
+        # comparison records the revision, so failed attempts still retry.
+        if pool == "cpu" or k in ("screen", "target"):
+            return j.get("revision") != revision
+        return True
 
     return min(
         (k for k in LANES[pool] if due(k)),

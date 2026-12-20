@@ -286,9 +286,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.choose("cpu", state, 100), "histogram")
         state["jobs"]["histogram"] = {"started": 4, "finished": 5, "revision": "r"}
         self.assertIsNone(s.choose("cpu", state, 100))
-        self.assertEqual(s.choose("cpu", state, 3604), "macro")
+        self.assertIsNone(s.choose("cpu", state, 86400))
         state["revision"] = "new"
-        self.assertEqual(s.choose("cpu", state, 100), "macro")
+        self.assertEqual(s.choose("cpu", state, 86401), "macro")
+        state["jobs"]["macro"].update(target="new", retry=86500)
+        self.assertEqual(s.choose("cpu", state, 86402), "histogram")
+        state["jobs"]["histogram"].update(revision="new")
+        self.assertIsNone(s.choose("cpu", state, 86499))
+        self.assertEqual(s.choose("cpu", state, 86500), "macro")
 
     def test_sweep(self):
         for total, size in [(184, 4), (276, 4), (18, 3), (24, 4), (36, 4)]:
