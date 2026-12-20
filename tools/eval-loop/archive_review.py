@@ -38,6 +38,10 @@ def reference_keys(work):
         ).fetchall()
 
 
+def review_revision(keys):
+    return hashlib.sha256(json.dumps([4, keys]).encode()).hexdigest()
+
+
 def references(work, keys):
     groups = defaultdict(lambda: defaultdict(list))
     for key, label in keys:
@@ -201,7 +205,7 @@ if __name__ == "__main__":
     revision = None
     while True:
         keys = reference_keys(args.work)
-        current = hashlib.sha256(json.dumps([4, keys]).encode()).hexdigest()
+        current = review_revision(keys)
         if current != revision:
             indexes = references(args.work, keys)
             revision = current

@@ -1,8 +1,10 @@
-"""Build field drills from pro pairs retrieved by observed ladder attacks."""
+"""Build field drills from pro pairs retrieved by local replay interactions."""
 
 import argparse
 import json
+import math
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from drill_comparison import perspective, unit
@@ -31,27 +33,43 @@ def candidates(games):
 
 
 def build(work, play):
+    games = json.loads((work / "audit.json").read_text())["games"]
+    return write_drills(work, play, candidates(games))
+
+
+def write_drills(work, play, matches, *, parallel=False):
     arena = arena_module()
     names = {unit(n): n for n in arena.UNIT_IDS}
-    games = json.loads((work / "audit.json").read_text())["games"]
     result = {}
-    archive = {}
-    # Pick at most one view of a pro frame per side, before reading any local scores.
-    for s, local in sorted(candidates(games), key=lambda z: -z[0]["overlap"]):
+    centers = defaultdict(list)
+
+    @lru_cache(maxsize=1 if parallel else None)
+    def replay(key):
+        game = load(play, key)
+        return game, position_samples(game)
+
+    # Preserve the original study order. Group the larger archive by replay.
+    ordered = sorted(matches, key=lambda z: -z[0]["overlap"])
+    if parallel:
+        ordered.sort(key=lambda z: z[0]["key"])
+    for s, local in ordered:
         key, tick, p = s["key"], s["loop"], s["side"]
         sid = f"sc2-pair-{key[3:15]}-{tick}-{p}"
-        if sid in result:
+        points = centers[sid]
+        if points and (
+            not parallel or any(math.dist(s["xy"], xy) < 32 for xy in points)
+        ):
             continue
-        if key not in archive:
-            g = load(play, key)
-            archive[key] = g, position_samples(g)
-        game, samples = archive[key]
+        game, samples = replay(key)
         scene = perspective(
             dict(s, armies=list(map(Counter, s["armies"])), bases=[]), p
         )
         armies = field_units(game, scene, samples[tick], names, arena.UPGRADE_SPECS)
         if not armies:
             continue
+        if parallel:
+            sid += "-" + "-".join(map(str, s["tags"]))
+        points.append(s["xy"])
         result[sid] = {
             "id": sid,
             "category": "regression",
@@ -60,7 +78,7 @@ def build(work, play):
             "source": "pro-tracker",
             "max_loops": 560,
             "fast_core": False,
-            "reference": {"ladder": local, "pro": s},
+            "reference": {"local" if parallel else "ladder": local, "pro": s},
             **armies,
         }
     if not result:
@@ -74,6 +92,7 @@ def build(work, play):
     if errors:
         raise ValueError(errors)
     print(len(result), "drills", out)
+    return list(result.values())
 
 
 def trial(folder, row):

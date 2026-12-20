@@ -11,7 +11,7 @@ from unittest.mock import patch
 from archive_pairs import compare, direct_coverage, matcher, recover, scan
 from archive_review import review
 from archive_scenarios import command_evidence, inputs
-from archive_vision import capture_job, perspectives, study_queue
+from archive_vision import capture_job, perspectives, source_copy, study_queue
 from interactions import windows
 from observe_workers import BUILD
 from pair_audit import add_reference
@@ -50,6 +50,16 @@ def example():
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_staging_falls_back_after_a_trial_is_removed_or_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, changed, gone = (Path(tmp) / n for n in ("saved", "changed", "gone"))
+            saved.write_bytes(b"one")
+            changed.write_bytes(b"two")
+            key = digest(saved)
+            self.assertEqual(source_copy(key, [saved, changed, gone]), saved)
+            with self.assertRaises(FileNotFoundError):
+                source_copy(key, [changed, gone])
+
     def test_legacy_orders_require_matching_header_and_explicit_empty_result(self):
         header = {"m_version": {"m_baseBuild": 1}, "m_elapsedGameLoops": 69}
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,7 +5,7 @@ import json
 import shutil
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +44,19 @@ def perspectives(names):
     ] or [1, 2]
 
 
+def source_copy(key, paths):
+    """The inventory retains old paths even after a trial has been rotated."""
+    from replay_archive import digest
+
+    for path in reversed(paths):
+        try:
+            if digest(path) == key:
+                return path
+        except OSError:
+            continue
+    raise FileNotFoundError("no readable copy with the indexed digest")
+
+
 def stage(work, maps):
     from play_review import save
     from replay_archive import digest
@@ -57,7 +70,9 @@ def stage(work, maps):
         if not (dest / script).exists() or (dest / script).read_text() != source:
             save(dest / script, source)
     with sqlite3.connect(f"file:{work}/archive.sqlite?mode=ro", uri=True) as db:
-        paths = dict(db.execute("select sha,path from files"))
+        paths = defaultdict(list)
+        for key, path in db.execute("select sha,path from files"):
+            paths[key].append(path)
     queue = dest / "queue.json"
     existing = json.loads(queue.read_text()) if queue.exists() else []
     seen = {g["sha"] for g in existing}
@@ -78,11 +93,11 @@ def stage(work, maps):
             ),
         )
 
-    for key, name in paths.items():
+    for key, copies in paths.items():
         if key in seen:
             continue
-        path = Path(name)
         try:
+            path = source_copy(key, [Path(p) for p in copies])
             names, end = inspect_game(path, maps)
             jobs = []
             for side in perspectives(names):

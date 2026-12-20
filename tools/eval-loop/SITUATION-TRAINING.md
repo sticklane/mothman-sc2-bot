@@ -2080,6 +2080,19 @@ Read `vision/staged.json` for eligibility and `vision/progress.json` for reviewe
 
 The observer streams frames to a compressed file and publishes it only after the last frame. For a failed capture, inspect the error and worker logs first. After correcting the problem, run the same container command for the affected shard with a new container name and append `--retry-failed` after `--workers 4`. Keep the shard count and output mount unchanged. The retry exits after one pass, skips completed files and clears the error on success.
 
+### Build field drills from the entire archive
+
+Run this after a completed archive scan. Repeat when new games or player observations arrive. Use a fresh output directory for each snapshot. The 24-game opening study above remains useful for reproducing that experiment.
+
+```bash
+out="$arena/eval-loop/runtime/checks/field-archive-$(date +%s)"
+python3 -B tools/eval-loop/archive_drills.py "$work" "$out"
+```
+
+Read `coverage.json` before using `pair-drills.json`. The tracker section includes both sides of indexed two-player games outside the pro reference set. It counts local pairs with a prior setup and a later unit target or credited kill. The vision section counts each directed attack pair once per reviewed perspective. It also compares tracker positions, same-tick visibility and any prior visibility for the same credited kills. Those perspectives can include both sides of a replay. Never add the two streams or the two reference years to estimate distinct fights.
+
+Drills require a direct pro match in the field. The generator checks the pro replay, side, prior loop, full tags, event and patch. It ranks by roster overlap, preferring a visible local order on ties. Separate sites at least 32 map units apart can yield different drills at the same loop. The output keeps the original pro positions relative to the center and supported upgrades. The local example can come from self play, a drill or another player. Check the source replay and patch before using it in training. Scenario validation checks structure. Test both builds for matching spawns, visibility and contact before comparing their scores.
+
 ### Which attack orders actually overlap?
 
 Run this alongside the archive review. It reads every available player view in the queue and checks every sample again, including pairs already seen fighting. It requires no prior kill, tracker setup or pro match. It can find an overlap that begins after both pairs first received orders.
