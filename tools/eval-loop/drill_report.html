@@ -124,8 +124,10 @@ if(paths.length){
 if(approaches?.length){
  const comparable=r=>!Object.keys(r.differences).length;
  const rows=approaches.filter(comparable);
- const names={roach:'5 Roaches',reinforced:'5 Roaches with defenders at natural',front:'5 Roaches at front',opposite:'5 Roaches on other flank',stalker:'4 Stalkers',marine:'8 Marines',hydralisk:'5 Hydralisks',marauder:'5 Marauders'};
- const label=r=>esc(r.batch)+' · '+esc(r.race)+' · '+esc(names[r.case]||r.case);
+ const names={roach:'5 Roaches',reinforced:'5 Roaches vs 4 supply at natural',six:'5 Roaches vs 6 supply at natural',ten:'5 Roaches vs 10 supply at natural',front:'5 Roaches at front',opposite:'5 Roaches on other flank',stalker:'4 Stalkers',marine:'8 Marines',hydralisk:'5 Hydralisks',marauder:'5 Marauders'};
+ const duration=r=>r.baseline.window===2016?'90s':'50s';
+ const site=r=>esc(r.baseline.map)+' ('+r.baseline.base.map(esc).join(', ')+')';
+ const label=r=>esc(r.batch)+' · '+esc(r.race)+' · '+esc(names[r.case]||r.case)+' · '+duration(r)+' · '+site(r);
  const first=(a,field)=>{
   const ticks=Object.values(a.recovery.routes).filter(w=>w.origin==='main'&&w[field]!=null).map(w=>w[field]);
   return ticks.length?Math.min(...ticks)-a.shelter_setup[0]:'—';
@@ -138,16 +140,56 @@ if(approaches?.length){
   return [[name,raids.length,totals(a=>a.lost),totals(a=>a.recovery.delivered),totals(a=>a.minerals),totals(a=>Number(a.hall_lost)),totals(a=>a.attackers_lost),moves]];
  };
  const breakdown=(name,groups)=>table([name,'Pairs','Workers lost','Mining again','Minerals','Hall lost','Attackers killed','Move orders'],groups);
- const byCase=Object.keys(names).flatMap(k=>summary(names[k],rows.filter(r=>r.case===k)));
+ const windowLabel=r=>duration(r)+' · '+site(r);
+ const windows=[...new Set(rows.map(windowLabel))];
+ const byWindow=(name,items)=>windows.flatMap(w=>summary(name+' · '+w,items.filter(r=>windowLabel(r)===w)));
+ const byCase=Object.keys(names).flatMap(k=>byWindow(names[k],rows.filter(r=>r.case===k)));
  const byRace=['Protoss','Terran','Zerg'].flatMap(race=>
-  summary(race,rows.filter(r=>r.race===race&&['roach','reinforced','front','opposite'].includes(r.case))));
+  byWindow(race,rows.filter(r=>r.race===race&&['roach','reinforced','six','ten','front','opposite'].includes(r.case))));
+ const excludedRaids=approaches.filter(r=>!comparable(r));
+ const lane=(a,k)=>{
+  const x=a.crossing?.[k];
+  return x?.tested?x.reachable+'/'+x.tested:'—';
+ };
+ const issues=excludedRaids.length?'<details id="raidExcluded"><summary>Excluded raids · '+excludedRaids.length+' pairs</summary>'+
+  table(['Raid','Reasons','Workers with a route','Backup with a route'],excludedRaids.map(r=>[
+   label(r),Object.keys(r.differences).map(k=>esc(k.replaceAll('_',' '))).join(', '),
+   delta(r,a=>lane(a,'escape')),delta(r,a=>lane(a,'backup'))]))+
+  '<small>SC2 checks whether each worker or ground defender can reach at least one miner position at the other base at setup. A blocked route excludes the pair even if both sides are blocked.</small></details>':'';
+ const pairedTargets=rows.filter(r=>r.baseline.pressure?.targets&&r.candidate.pressure?.targets);
+ const extended=pairedTargets.filter(r=>duration(r)==='90s');
+ const groups=new Map();
+ for(const r of extended){
+  const guards=r.baseline.reinforcements;
+  const key=site(r)+' · '+esc(r.race)+' · '+esc(names[r.case]||r.case)+(guards?' · '+guards.count+' '+esc(guards.unit):'');
+  if(!groups.has(key))groups.set(key,[]);
+  groups.get(key).push(r);
+ }
+ const checkpoints=groups.size?'<h3>Did the main survive the raid?</h3>'+
+  table(['90s raid','Pairs','Lost by 50s','Lost by 90s','Still targeted','All raiders killed','Workers lost','Defenders lost','Minerals'],
+   [...groups].map(([key,raids])=>{
+    const sum=f=>['baseline','candidate'].map(arm=>raids.reduce((n,r)=>n+Number(f(r[arm])),0)).join(' → ');
+    return [key,raids.length,sum(a=>a.pressure.lost_loop!=null&&a.pressure.lost_loop<=1120),
+     sum(a=>a.pressure.lost_loop!=null),sum(a=>a.pressure.lost_loop==null&&a.pressure.targets.on_main_at_end>0),
+     sum(a=>a.attackers_lost===a.shelter_setup[1].main.attackers),sum(a=>a.lost),
+     raids[0].baseline.reinforcements?sum(a=>a.reinforcements.lost):'—',sum(a=>a.minerals)];
+   }))+'<small>Both checkpoints use the same games. Still targeted counts surviving main halls with an active attack order against them at the last replay sample. A surviving hall can still be in danger.</small>':'';
+ const seconds=loop=>loop==null?'—':(loop/22.4).toFixed(1)+'s';
+ const targets=pairedTargets.length?'<details id="raidTargets"><summary>What did the attackers target? · '+pairedTargets.length+' pairs</summary>'+
+  table(['Raid','First main target','Workers to main','On workers','On main','Last damage to main','Main fell','HP left','On main at end'],
+   pairedTargets.map(r=>[label(r),delta(r,a=>seconds(a.pressure.targets.first_main)),
+    delta(r,a=>a.pressure.targets.worker_to_main),delta(r,a=>a.pressure.targets.samples.worker||0),
+    delta(r,a=>a.pressure.targets.samples.main||0),delta(r,a=>seconds(a.pressure.last_damage)),
+    delta(r,a=>seconds(a.pressure.lost_loop)),delta(r,a=>Math.ceil(a.pressure.final_hp)),delta(r,a=>a.pressure.targets.on_main_at_end)]))+
+   '<small>On workers and On main count current attack orders sampled per attacker every four loops. A sustained order counts at each sample. Workers to main counts distinct raiders switching directly between consecutive samples. Orders do not prove hits. Damage comes from observed health and shields. Times start at setup. The attacker view is for review only.</small></details>':'';
  const histories=rows.flatMap(r=>['baseline','candidate'].flatMap(arm=>
    Object.entries(r[arm].recovery.routes).filter(([,w])=>w.origin==='main').map(([tag,w])=>{
     const death=r[arm].contacts.find(c=>c.side===2&&String(c.tags[1])===tag);
     return {r,arm,tag,w,death};
    })));
  el('approaches').innerHTML='<h2>Do miners escape early enough to mine again?</h2>'+
-  '<p>'+rows.length+' of '+approaches.length+' paired raids matched at setup and duration. Each cell runs from baseline to candidate. A different outcome can occur even with identical starts.</p>'+
+  '<p>'+rows.length+' of '+approaches.length+' paired raids passed comparison checks. Each cell runs from baseline to candidate. A different outcome can occur even with identical starts.</p>'+
+  issues+checkpoints+targets+
   (byRace.length?'<h3>Roach attacks by defending race</h3>'+breakdown('Race',byRace):'')+
   (byCase.length?'<h3>Results by attack</h3>'+breakdown('Attack',byCase)+
     '<small>Hall lost counts drills where at least one hall fell. Each decoded worker Move counts once regardless of group size. The arena economy score omits hall losses.</small>':'')+

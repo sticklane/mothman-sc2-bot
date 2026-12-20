@@ -24,7 +24,7 @@ from mine_defense import (
 class MineDefenseTests(unittest.TestCase):
     def test_approaches(self):
         rows = [r for case in APPROACHES for r in approaches(case)]
-        self.assertEqual(len({r["id"] for r in rows}), 24)
+        self.assertEqual(len({r["id"] for r in rows}), 30)
         for row in rows:
             self.assertEqual(row["p1_natural_units"][0][1], 8)
             self.assertEqual(row["max_loops"], 1120)
@@ -41,6 +41,20 @@ class MineDefenseTests(unittest.TestCase):
             )
         for row in approaches("reinforced"):
             self.assertEqual(len(row["p1_natural_units"]), 2)
+
+    def test_extended_raid(self):
+        for case, count in (("reinforced", 2), ("six", 3), ("ten", 5)):
+            (row,) = approaches(case, extended=True, race="Protoss")
+            self.assertEqual(row["max_loops"], 2016)
+            self.assertTrue(row["id"].endswith("-90s"))
+            self.assertEqual(row["p1_natural_units"][1][:2], ["stalker", count])
+
+    def test_rejected_lobby_leaves_no_capture(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "completed replay"):
+                stage(folder, approaches("roach"), attackers=True)
+            self.assertFalse((folder / "attacker").exists())
 
     def test_variants(self):
         short = list(scenarios())
@@ -64,6 +78,36 @@ class MineDefenseTests(unittest.TestCase):
         self.assertEqual(set(compare(row, dict(row, duration=680))), {"duration"})
         self.assertIn("spawns", compare(row, dict(row, spawns=[])))
 
+    def test_blocked_pairs_are_invalid_even_with_identical_starts(self):
+        row = {
+            "map": "m",
+            "build": 1,
+            "base": [1, 2],
+            "spawns": [],
+            "duration": 2020,
+            "window": 2016,
+        }
+        self.assertIn("missing_crossing", compare(row, row))
+        good = dict(
+            row,
+            crossing={
+                "backup": {"tested": 0, "reachable": 0},
+                "escape": {"tested": 16, "reachable": 16},
+            },
+        )
+        self.assertEqual(compare(good, good), {})
+        blocked = dict(
+            row,
+            crossing={
+                "backup": {"tested": 3, "reachable": 0},
+                "escape": {"tested": 16, "reachable": 2},
+            },
+        )
+        self.assertEqual(
+            set(compare(blocked, blocked)), {"blocked_backup", "blocked_escape"}
+        )
+        self.assertIn("missing_crossing", compare(good, row))
+
     def test_player_orders_only_from_matching_replay(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -86,6 +130,8 @@ class MineDefenseTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 player_frames(folder, replay, 1, 1120)
+            with self.assertRaises(ValueError):
+                player_frames(folder, replay, 1, 672, side=2)
             replay.write_bytes(b"different game")
             with self.assertRaises(ValueError):
                 worker_orders(folder, replay, 1, 672)

@@ -15,6 +15,7 @@ from mix_drills import arena_module
 from pair_events import extract, tag
 from pair_vision import LOOKBACK, STEP, leadup, visible
 from play_review import parse, save
+from raid_targets import main_pressure
 from replay_archive import OUTPUT
 from tactics import _verdict
 from worker_redirects import drill_moves
@@ -35,8 +36,10 @@ SUPPORT = {"Protoss": ("stalker", 2), "Terran": ("marine", 1), "Zerg": ("roach",
 def scenarios(
     long=False, paired_mining=False, guards=False, marines=3, shelter=False, support=0
 ):
-    if support and (not shelter or support not in (2, 4, 6)):
-        raise ValueError("reinforcements require a shelter drill with 2, 4 or 6 supply")
+    if support and (not shelter or support not in (2, 4, 6, 10)):
+        raise ValueError(
+            "reinforcements require a shelter drill with 2, 4, 6 or 10 supply"
+        )
     if shelter and paired_mining:
         raise ValueError("paired mining needs a single base")
     # The first mine in 5212975 stopped 5.5 tiles from the last Nexus.
@@ -90,6 +93,8 @@ APPROACHES = {
     "stalker": ("b", "stalker", 4, 1, 11.5, 0),
     "marine": ("c", "marine", 8, 1, 11.5, 0),
     "reinforced": ("d", "roach", 5, 1, 11.5, 4),
+    "six": ("s", "roach", 5, 1, 11.5, 6),
+    "ten": ("t", "roach", 5, 1, 11.5, 10),
     "front": ("e", "roach", 5, 10, 4, 0),
     "opposite": ("f", "roach", 5, 1, -11.5, 0),
     "hydralisk": ("h", "hydralisk", 5, 1, 11.5, 0),
@@ -97,9 +102,9 @@ APPROACHES = {
 }
 
 
-def approaches(case):
+def approaches(case, *, extended=False, race=None):
     letter, unit, count, x, y, support = APPROACHES[case]
-    race = {
+    enemy = {
         "roach": "Zerg",
         "stalker": "Protoss",
         "marine": "Terran",
@@ -107,24 +112,38 @@ def approaches(case):
         "marauder": "Terran",
     }[unit]
     for spec in scenarios(long=True, shelter=True, support=support):
+        if race and race != spec["our_race"]:
+            continue
         yield dict(
             spec,
-            id=spec["id"].replace("guard", letter + unit),
-            enemy_race=race,
+            id=spec["id"].replace("guard", letter + unit)
+            + ("-90s" if extended else ""),
+            max_loops=2016 if extended else spec["max_loops"],
+            enemy_race=enemy,
             p2_units=[[unit, count, x, y]],
             description="A ranged group approaches the main while a second base is mining.",
         )
 
 
-def stage(folder, rows):
+def stage(folder, rows, *, attackers=False):
     """Use the same player view as pair_vision with one replay per exercise."""
-    dest = folder / "in"
+    # A rejected spawn produces no replay. Leave the stage reusable for the
+    # played lobby, even when a later scenario in the batch is missing.
+    sources = []
+    for spec in sorted(rows, key=lambda s: s["id"]):
+        paths = list((folder / spec["id"] / "replays").glob("*.SC2Replay"))
+        if len(paths) != 1:
+            raise ValueError(f"need one completed replay for {spec['id']} in {folder}")
+        sources.append((spec, paths[0]))
+    capture = folder / "attacker" if attackers else folder
+    if attackers:
+        capture.mkdir()
+    dest = capture / "in"
     dest.mkdir()
-    (folder / "out").mkdir()
+    (capture / "out").mkdir()
     shutil.copy(Path(__file__).with_name("observe_workers.py"), dest)
     games = []
-    for mid, spec in enumerate(sorted(rows, key=lambda s: s["id"])):
-        (replay,) = (folder / spec["id"] / "replays").glob("*.SC2Replay")
+    for mid, (spec, replay) in enumerate(sources):
         data = replay.read_bytes()
         (dest / f"{mid}.SC2Replay").write_bytes(data)
         stop = spec["max_loops"]
@@ -135,33 +154,50 @@ def stage(folder, rows):
             {
                 "mid": mid,
                 "sha": hashlib.sha256(data).hexdigest(),
-                "side": 1,
+                "side": 2 if attackers else 1,
                 "capture_forces": True,
                 "capture_pairs": True,
                 **({"capture_cargo": True} if shelter else {}),
                 "sample_ticks": list(range(0, stop + 1, 4)),
             }
         )
+        if shelter and not attackers and spec["p2_units"][0][0] != MINE:
+            row = json.loads((folder / spec["id"] / "stream.jsonl").read_text())
+            games[-1].update(
+                crossing_tick=row["start_loop"],
+                sites={k: v["xy"] for k, v in row["two_base_setup"].items()},
+            )
     save(dest / "contacts.json", json.dumps({"games": games}))
 
 
-def player_frames(folder, replay, build, stop):
+def player_capture(folder, replay, build, stop, *, side=1):
     path = folder / "in/contacts.json"
     if not path.exists():
-        return None
+        return None, None
     sha = hashlib.sha256(replay.read_bytes()).hexdigest()
     (game,) = [g for g in json.loads(path.read_text())["games"] if g["sha"] == sha]
     with gzip.open(folder / "out" / f"{game['mid']}.json.gz") as stream:
         doc = json.load(stream)
     frames = doc["frames"]
     if (
-        game["side"] != 1
+        game["side"] != side
+        or not game.get("capture_pairs")
         or game != doc["game"]
         or doc["build"] != build
         or [f["tick"] for f in frames] != list(range(0, stop + 1, 4))
     ):
         raise ValueError(f"incomplete or mismatched player capture for {replay}")
-    return {f["tick"]: f["units"] for f in frames}
+    crossings = [(f["tick"], f["crossing"]) for f in frames if "crossing" in f]
+    crossing = None
+    if "crossing_tick" in game:
+        if len(crossings) != 1 or crossings[0][0] != game["crossing_tick"]:
+            raise ValueError("missing crossing check at setup")
+        crossing = crossings[0][1]
+    return {f["tick"]: f["units"] for f in frames}, crossing
+
+
+def player_frames(folder, replay, build, stop, *, side=1):
+    return player_capture(folder, replay, build, stop, side=side)[0]
 
 
 def worker_orders(folder, replay, build, stop):
@@ -299,7 +335,7 @@ def trial(folder, spec):
         raise ValueError(f"wrong mining setup mode at {path}")
     full = spec.get("paired_mining") or shelter
     cutoff = game["end"] - 1 if full else spec["max_loops"]
-    frames = player_frames(folder, replay, game["build"], cutoff)
+    frames, crossing = player_capture(folder, replay, game["build"], cutoff)
     extra = {}
     if shelter:
         tick = row["start_loop"]
@@ -321,6 +357,33 @@ def trial(folder, spec):
         }
         if attacker != MINE.replace("-", ""):
             extra["moves"] = drill_moves(replay, tick, cutoff)
+            other = folder / "attacker"
+            attacks = (
+                player_frames(other, replay, game["build"], cutoff, side=2)
+                if other.exists()
+                else None
+            )
+            if other.exists() and attacks is None:
+                raise ValueError("missing attacker capture")
+            extra["pressure"] = main_pressure(
+                frames,
+                tick,
+                sites["main"]["xy"],
+                row["two_base"]["main"]["hall"],
+                attacks,
+                attacker,
+            )
+            extra["window"] = spec["max_loops"]
+            extra["crossing"] = crossing
+            if crossing is not None:
+                guards = sum(u[1] for u in spec["p1_natural_units"][1:])
+                for lane, n in [
+                    ("escape", sites["main"]["workers"]),
+                    ("backup", guards),
+                ]:
+                    check = crossing[lane]
+                    if check["tested"] != n or not 0 <= check["reachable"] <= n:
+                        raise ValueError(f"incomplete {lane} check at {path}")
     index = extract(tracker, [])
     events = [
         e
@@ -417,6 +480,19 @@ def compare(a, b):
         if a[k] != b[k]
     }
 
+    for arm in (a, b):
+        crossing = arm.get("crossing")
+        if crossing is None:
+            # Historical 50s reports predate path queries. Never pool them
+            # with a newly checked arm or admit unchecked 90s trials.
+            if arm.get("window") == 2016 or a.get("crossing") or b.get("crossing"):
+                diff["missing_crossing"] = True
+        else:
+            for key in ("escape", "backup"):
+                if crossing[key]["tested"] != crossing[key]["reachable"]:
+                    diff["blocked_" + key] = True
+    if a.get("window") != b.get("window"):
+        diff["window"] = [a.get("window"), b.get("window")]
     if a.get("early_wipe") or b.get("early_wipe"):
         diff["early_wipe"] = [a["early_wipe"], b["early_wipe"]]
     if a.get("shelter_setup") != b.get("shelter_setup"):
@@ -457,6 +533,12 @@ def main():
     parser.add_argument(
         "--approach", choices=APPROACHES, help="two-base ranged raid with no mines"
     )
+    parser.add_argument(
+        "--extended", action="store_true", help="follow a ranged raid for 90 seconds"
+    )
+    parser.add_argument(
+        "--race", choices=DEFENDERS, help="limit a ranged raid to one defending race"
+    )
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--paired-mining", action="store_true")
     parser.add_argument(
@@ -479,6 +561,11 @@ def main():
     )
     parser.add_argument(
         "--stage", type=Path, help="prepare player captures for a trial folder"
+    )
+    parser.add_argument(
+        "--stage-attacker",
+        type=Path,
+        help="prepare a second replay pass from the attacking side",
     )
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--candidate", type=Path)
@@ -508,12 +595,14 @@ def main():
         parser.error("--marines must be positive")
     if args.support and not args.shelter:
         parser.error("--support requires --shelter")
+    if (args.extended or args.race) and not args.approach:
+        parser.error("--extended and --race require --approach")
     if args.approach and (
         args.paired_mining or args.guards or args.support or args.marines != 3
     ):
         parser.error("--approach defines its own armies and mining setup")
     rows = list(
-        approaches(args.approach)
+        approaches(args.approach, extended=args.extended, race=args.race)
         if args.approach
         else scenarios(
             args.long,
@@ -524,6 +613,11 @@ def main():
             args.support,
         )
     )
+    if args.stage_attacker:
+        if not args.approach or args.stage:
+            parser.error("use --stage-attacker with --approach and without --stage")
+        stage(args.stage_attacker, rows, attackers=True)
+        return
     if args.stage:
         stage(args.stage, rows)
         return

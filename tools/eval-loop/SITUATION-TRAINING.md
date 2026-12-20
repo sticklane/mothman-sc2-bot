@@ -1787,3 +1787,43 @@ On Dec 19 we compared the same 42 west-side Acropolis starts on seeds 8181, 8183
 | Earlier trigger and redirect | 159 | 25,675 | 482 | 25 | 16 |
 
 Keep the earlier trigger experimental. The redirect alone saved workers in 20 pairs, tied in eight and lost more in 14. Protoss lost a hall in seven raids versus four, Zerg in five versus eight and Terran in six on both versions. In 3f Zerg the redirect alone lost 11 Drones versus six. Across the 18 held-out pairs it lost 77 workers versus 90 but gathered 10,425 minerals versus 10,530. Check defender positioning and whether attackers switch to the hall after the workers leave. Repeat on other spawns and in full games before deployment.
+
+### Did attackers switch from miners to the hall?
+
+Use a separate batch per map, spawn, seed and defending force. The ranged raid procedure above accepts `--extended` for 90 seconds and `--race Protoss` for a single defending race. Against five Roaches, `--approach roach` has no combat backup. The `reinforced`, `six` and `ten` variants put four, six and ten supply at the natural. Protoss gets two, three or five Stalkers respectively. Generate one catalog for both builds. After the arena writes both replays, collect both perspectives in fresh directories.
+
+```bash
+arena="$HOME/sc2-local-arena"
+study="$out/approaches/$seed-six"
+score=(python3 -B tools/eval-loop/mine_defense.py "$study" --race Protoss --approach six --extended)
+mkdir -p "$study"
+"${score[@]}" > "$study/ids"
+# Run both arms with approaches.json as in the mining procedure.
+for arm in baseline candidate; do
+  trial="$study/$arm"
+  "${score[@]}" --stage "$trial"
+  "${score[@]}" --stage-attacker "$trial"
+  for capture in "$trial" "$trial/attacker"; do
+    podman run --rm --network none -v "$capture/in:/input:ro" -v "$arena/maps:/maps:ro" \
+      -v "$capture/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+      -B /input/observe_workers.py /input /maps /out
+  done
+done
+"${score[@]}" --baseline "$study/baseline" --candidate "$study/candidate"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+At setup SC2 checks routes from each main miner to natural miners and from each ground reinforcement to main miners. Any unit with no route to any sampled destination excludes the pair. The query measures connectivity at setup. Congestion, safety and later blockages can still change the outcome. Older 50-second captures without route checks remain readable. Keep them separate from extended trials.
+
+Use the attacker's view only for retrospective review. Count the first active attack order per raider every four loops. One sustained order contributes multiple observations. Count a worker to main switch only when the same raider has resolved targets in consecutive samples. Keep missing targets and point orders unresolved. Check damage separately in the defender's replay. Compare the 50 and 90 second checkpoints on the same games. A surviving Nexus under sustained attack is an unresolved defense.
+
+On Dec 19 the study in `nexus-1854` used 42 games. All six Torches games had disconnected mining lines and different natural worker starts between arms. None of the 96 main Probes or 18 Stalkers had a crossing at setup. All 36 west Acropolis games passed. The following results compare the original bot to the redirect alone. The nine unreinforced pairs cover three attack directions. The other rows each use the same single direction on three seeds.
+
+| Stalkers | Pairs | Probes lost | Minerals | Nexuses lost by 50s | Nexuses lost by 90s | Stalkers lost | Roaches killed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 9 | 36 to 31 | 11,925 to 12,215 | 3 to 4 | 8 to 8 | 0 to 0 | 0 to 0 |
+| 2 | 3 | 8 to 8 | 4,155 to 3,925 | 0 to 0 | 1 to 1 | 6 to 6 | 8 to 8 |
+| 3 | 3 | 29 to 12 | 2,990 to 3,830 | 0 to 0 | 0 to 0 | 0 to 3 | 15 to 15 |
+| 5 | 3 | 9 to 11 | 4,335 to 4,070 | 0 to 0 | 0 to 0 | 1 to 1 | 15 to 15 |
+
+With zero or two defenders, all surviving Nexuses still had active attack orders against them at the last sample. With three Stalkers, worker target observations fell from 1,545 to 709 and three Stalkers died across two of the candidate games. With five, worker target observations rose from 502 to 848. Investigate who draws the next volley and how quickly the Stalkers can disengage. Validate with fresh connected spawns before using this as evidence for promotion.

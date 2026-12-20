@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -181,6 +182,53 @@ def force_frame(obs, side, types, *, pairs=False, cargo=False):
     return {"tick": obs.game_loop, "units": units}
 
 
+def crossing_queries(units, sites):
+    """Test the actual occupied lanes, avoiding the unpathable centers of halls."""
+    miners = {"main": [], "natural": []}
+    guards = []
+    for u in units:
+        if u[1] or u[5] or u[6]:
+            continue
+        line = min(miners, key=lambda k: math.dist(sites[k], u[3:5]))
+        if u[2] in {"SCV", "Drone", "Probe"}:
+            miners[line].append(u)
+        elif line == "natural":
+            guards.append(u)
+    if not all(miners.values()):
+        raise ValueError("missing miners at crossing check")
+    return [
+        (role, u[0], v[3:5])
+        for role, sources, dest in (
+            ("escape", miners["main"], miners["natural"]),
+            ("backup", guards, miners["main"]),
+        )
+        for u in sources
+        for v in dest
+    ]
+
+
+def crossing(rpc, units, sites):
+    from s2clientprotocol import common_pb2, query_pb2
+
+    requests = crossing_queries(units, sites)
+    paths = [
+        query_pb2.RequestQueryPathing(
+            unit_tag=tag, end_pos=common_pb2.Point2D(x=x, y=y)
+        )
+        for _, tag, (x, y) in requests
+    ]
+    reply = rpc(query=query_pb2.RequestQuery(pathing=paths))
+    if reply.error or len(reply.query.pathing) != len(paths):
+        raise ValueError("incomplete path query")
+    lanes = {"escape": {}, "backup": {}}
+    for (role, tag, _), path in zip(requests, reply.query.pathing):
+        lane = lanes[role]
+        lane[tag] = lane.get(tag, False) or path.distance > 0
+    return {
+        k: {"tested": len(v), "reachable": sum(v.values())} for k, v in lanes.items()
+    }
+
+
 def observe(
     rpc, path, level, game, *, sample_ticks=None, exact=False, wire=None, wire_ticks=()
 ):
@@ -232,13 +280,16 @@ def observe(
         if wire is not None and tick in wire_ticks:
             (wire / f"{tick}.pb").write_bytes(response.SerializeToString())
         if types is not None:
-            yield force_frame(
+            sample = force_frame(
                 data.observation,
                 side,
                 types,
                 pairs=game.get("capture_pairs", False),
                 cargo=game.get("capture_cargo", False),
             )
+            if tick == game.get("crossing_tick"):
+                sample["crossing"] = crossing(rpc, sample["units"], game["sites"])
+            yield sample
         else:
             yield frame(data.observation, side, exact=exact)
 
