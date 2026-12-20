@@ -7,12 +7,78 @@ from pathlib import Path
 from unittest.mock import patch
 
 from line_support import WINDOW, recovery
-from mining_restart import checks, probe, schedule, score, slots, stage, summarize
+from mining_restart import (
+    checks,
+    next_orders,
+    probe,
+    schedule,
+    score,
+    slots,
+    stage,
+    summarize,
+)
 from observe_workers import BUILD, return_routes
 from test_line_support import force
 
 
 class RestartTests(unittest.TestCase):
+    def test_follow_individual_workers_without_calling_missing_samples_idle(self):
+        probe_row = {
+            "tick": 0,
+            "options": [{"worker": w, "spare": w != 4} for w in range(5)],
+        }
+        orders = {t: {w: 0 for w in range(5)} for t in range(8, 113, 8)}
+        del orders[8][1]
+        orders[16][2] = 16
+        orders[112][3] = 295
+        self.assertEqual(
+            next_orders(probe_row, orders),
+            {"remained_idle": 1, "incomplete": 1, "other_order": 1, "resumed": 1},
+        )
+
+    def test_air_staging_requires_uninterrupted_evidence_for_each_mover(self):
+        job = {"sha": "abc", "side": 2, "name": "Mothman", "mid": "abc-2", "end": 1800}
+        event = {
+            "tick": 640,
+            "hall": 2**32 + 9,
+            "kind": "move",
+            "pairs": [["Tempest", 4, 3, 12]],
+            "miners": [2**32 + 3, 2**32 + 5],
+            "outcome": {"hall_lost": False, "workers": {"idle": 1, "other": 1}},
+        }
+        events = [
+            event,
+            dict(event, kind="arrival"),
+            dict(event, outcome=None),
+            dict(event, outcome={"hall_lost": True, "workers": {"idle": 2}}),
+            *[
+                dict(
+                    event,
+                    outcome={"hall_lost": False, "workers": {"idle": 1, state: 1}},
+                )
+                for state in ("mining_elsewhere", "missing", "lost")
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "in").mkdir()
+            (root / "in/queue.json").write_text(json.dumps([job]))
+            (root / "in/abc-2.SC2Replay").write_bytes(b"x")
+            path = root / "events.jsonl"
+            row = {"job": job, "result": 1, "stop": 1800, "events": events}
+            path.write_text(json.dumps(row))
+            self.assertEqual(stage(root, root / "check", path), 1)
+            (game,) = json.loads((root / "check/in/visits.json").read_text())
+            (contact,) = game["contacts"]
+            self.assertEqual(game["outcome"], "WIN")
+            self.assertEqual(contact["workers"], [3, 5])
+            self.assertEqual(contact["attack"], {"Tempest": 1})
+            self.assertEqual(contact["hall"], 9)
+            row["job"]["side"] = 1
+            path.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "vision queue"):
+                stage(root, root / "wrong", path)
+
     def test_original_miners_only_and_censored_follow_up(self):
         before = force(10, 0)
         before[11][14] = [[298, 501]]

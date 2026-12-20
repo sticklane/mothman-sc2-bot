@@ -2105,6 +2105,29 @@ Read `restart.json`. The diagnostic selects visits with every original worker st
 
 Each idle worker counts once per visit at each delay. `clear` covers the approach, and `cycle` additionally requires a screened deposit trip. `spare` counts workers with at least one candidate patch and a vacancy at its closest completed hall. `slots` maximizes assignments within the visit. It limits each patch to two workers, subtracts observed mineral targets and caps total assignments at the hall's reported vacancies. It ignores simultaneous demands outside the visit. `options` shows one example per worker and need not be the maximizing allocation. Fields starting with `prior_` repeat the calculation for workers mining before contact. Compare held evacuation orders, camera access and actual commands before attributing a stall to the planner. Keep this retrospective selection out of live policy inputs.
 
+### Do miners get back to work during an air raid?
+
+Run this alongside the capture queue. Each pass scores new player views and retries failed reads. Use a fresh output directory if the capture format or scoring rules change.
+
+```bash
+air="$work/air"
+python3 -B tools/eval-loop/air_contacts.py "$work" "$air" --workers 3 --watch 180
+```
+
+An arrival requires a visible aircraft capable of ground attacks within 15 tiles of a worker who had a mining order one sample earlier. The radius screens for proximity. It cannot establish weapon range or intent. Each worker belongs to the closest completed grounded hall within 15 tiles. Count a new arrival after 20 quiet seconds. A separate event records two or more prior miners switching to Move in one sample during contact. These events can occur much later than arrival. Suppress overlapping move windows at the same hall.
+
+Read `progress.json` for counts and `events.jsonl` for the original player, loop, aircraft and worker tags. The move group includes only miners that switched orders. At 20 seconds the report separates local mining orders, mining orders near another base, mining orders away from any base, other orders, idle, missing and credited losses. Mining orders cannot establish deposited resources. Each idle sample covers one worker observed with no order at a 16-loop sampling interval. Short windows contribute no outcome. The same worker can appear again. Count games separately when estimating uncertainty.
+
+`completed_moves.external` excludes Mothman mirrors, MicroDummy and views without a Mothman player. The result and aircraft breakdowns overlap. Aircraft labels describe the visible types near the miners at the move. Check for other threats and town hall losses before concluding workers should have stayed.
+
+For the return route check above, replace its staging command with the following. Use a fresh probe directory and the same capture and scoring commands. This selects groups whose workers were all observed but had no mining orders 20 seconds after the move, without a credited worker or hall loss.
+
+```bash
+python3 -B tools/eval-loop/mining_restart.py "$probe" --stage "$work/vision" --air "$air/events.jsonl"
+```
+
+For each idle worker with an individually reachable spare patch at 20 seconds, `next_orders` checks the next five seconds of recorded orders every eight loops. A mining order at any sample counts as resumed, even if interrupted later. Otherwise a missing sample is incomplete, any other command is reported separately and only a complete run without orders counts as remaining idle. Multiple workers can have the same option. Use `slots` for the number that could mine simultaneously under the route and occupancy checks.
+
 ### Does the bot abandon a winnable fight when another one starts?
 
 Start with a completed tracker pass and a staged vision queue as above. Use a fresh study directory for each inventory. This example asks for three simultaneous locations, each with its own 2025 or 2026 pro reference. Choose two through five with `--locations`. Run `--include-2024` in a separate directory to measure additional coverage. Each option records its reference cohort.

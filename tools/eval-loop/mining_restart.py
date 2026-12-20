@@ -76,13 +76,47 @@ def candidates(source):
             yield g, index[g["mid"]]
 
 
-def stage(source, work):
+def air_candidates(source, events):
+    """Follow intact groups that switched to Move and still have no mining orders."""
+    queue = {g["mid"]: g for g in json.loads((source / "in/queue.json").read_text())}
+    for line in events.read_text().splitlines():
+        row = json.loads(line)
+        rec = row["job"]
+        if queue.get(rec["mid"]) != rec:
+            raise ValueError("air study does not match vision queue")
+        contacts = []
+        for e in row.get("events", []):
+            outcome = e["outcome"]
+            if e["kind"] != "move" or not outcome or outcome["hall_lost"]:
+                continue
+            if set(outcome["workers"]) - {"idle", "other"}:
+                continue
+            workers = [tag & MASK for tag in e["miners"]]
+            contacts.append(
+                {
+                    "tick": e["tick"],
+                    "workers": workers,
+                    "observed_workers": workers,
+                    "hall": e["hall"] & MASK,
+                    "attack": Counter(p[0] for p in e["pairs"]),
+                    "mining": [],
+                    "lost": [],
+                    "hall_lost": False,
+                }
+            )
+        if contacts:
+            result = {1: "WIN", 2: "LOSS", 3: "TIE"}.get(row["result"], "UNKNOWN")
+            yield dict(rec, stop=row["stop"], contacts=contacts, outcome=result), rec
+
+
+def stage(source, work, air=None):
     dest = work / "in"
     dest.mkdir(parents=True)
     (work / "out").mkdir(exist_ok=True)
     games = []
     planned = []
-    for g, rec in candidates(source):
+    selected = air_candidates(source, air) if air else candidates(source)
+    for g, rec in selected:
         mid = g["mid"]
         games.append(g)
         if any(rec[k] != g[k] for k in ("sha", "side")):
@@ -259,6 +293,29 @@ def probe(f, tags, blocked):
     return {"tick": t, "counts": dict(counts), "options": examples, "halls": halls}
 
 
+def next_orders(probe_row, orders):
+    """Observe five more seconds for each idle miner with an individual option."""
+    start = probe_row["tick"]
+    counts = Counter()
+    for option in probe_row["options"]:
+        if not option["spare"]:
+            continue
+        tag = option["worker"]
+        seen = [
+            orders.get(t, {}).get(tag)
+            for t in range(start + 8, start + WINDOW // 4 + 1, 8)
+        ]
+        if any(a in MINING for a in seen):
+            counts["resumed"] += 1
+        elif None in seen:
+            counts["incomplete"] += 1
+        elif any(seen):
+            counts["other_order"] += 1
+        else:
+            counts["remained_idle"] += 1
+    return dict(counts)
+
+
 def score(game, data, folder, snapshot):
     _, plan = schedule(game)
     rec = data["game"]
@@ -272,11 +329,14 @@ def score(game, data, folder, snapshot):
     before = {c["tick"] - STEP for c in visits(game)}
     miners = {}
     known = {}
+    orders = {}
     for f in data["frames"]:
         t = f["tick"]
-        for w, *_ in f["economy"]["workers"]:
+        orders[t] = {}
+        for w, _, _, order, *_ in f["economy"]["workers"]:
             if known.setdefault(w & MASK, w) != w:
                 raise ValueError("ambiguous worker tag")
+            orders[t][w] = order
         if t in before:
             miners[t] = {
                 w & MASK for w, _, _, a, *_ in f["economy"]["workers"] if a in MINING
@@ -299,6 +359,8 @@ def score(game, data, folder, snapshot):
             if t >= game["stop"]:
                 continue
             row = probe(samples[t], set(c["workers"]), blocked)
+            if dt == WINDOW:
+                row["next_orders"] = next_orders(row, orders)
             if dt == WINDOW and (
                 row["counts"].get("observed", 0) != len(c["workers"])
                 or row["counts"].get("mining")
@@ -331,6 +393,12 @@ def summarize(rows):
                 continue
             c = r["probes"][dt]["counts"]
             totals.update(c)
+            totals.update(
+                {
+                    "next_" + k: v
+                    for k, v in r["probes"][dt].get("next_orders", {}).items()
+                }
+            )
             previous = r["probes"][dt].get("prior_miners")
             if previous is not None:
                 totals.update({"prior_" + k: v for k, v in previous.items()})
@@ -354,9 +422,14 @@ def main():
     mode.add_argument("--stage", type=Path, metavar="SOURCE")
     mode.add_argument("--snapshot", type=Path)
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument(
+        "--air", type=Path, help="stage moves from air_contacts events.jsonl"
+    )
     args = parser.parse_args()
+    if args.air and not args.stage:
+        parser.error("--air requires --stage")
     if args.stage:
-        print(stage(args.stage, args.work), "games staged")
+        print(stage(args.stage, args.work, args.air), "games staged")
         return
     games = json.loads((args.work / "in/visits.json").read_text())
 
