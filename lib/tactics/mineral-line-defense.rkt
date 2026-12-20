@@ -2844,6 +2844,12 @@
          (define clear-halls
            (delay (for/list ([th (in-list (safer-adj-ths-for tid thx thy))])
                     (cons (hash-ref th 'x) (hash-ref th 'y)))))
+         ;; A short local escape can expose a crossing for less than a
+         ;; group retry. Only redirect a confirmed move to a temporary
+         ;; point. Keep ongoing transfers to another hall intact.
+         (define transfer-open?
+           (delay (and (member dst-xy (force clear-halls))
+                       (hash-has-key? patches-by-hall dst-xy))))
          (define due-ws '())
          (define stopped-ws '())
          (define sheltered '())
@@ -2881,7 +2887,12 @@
                                        #:escaping? #t)))
                 (define retry?
                   (and (not clearing?)
-                       (or cut-off? (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
+                       (or cut-off?
+                           (and active in-danger-zone?
+                                (not (hash-has-key? patches-by-hall active))
+                                (force transfer-open?)
+                                (not (move-exposed? wx wy dx-tgt dy-tgt)))
+                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec))
                                 (not (= w-ab 16))
                                 ;; After a confirmed group escape, a stopped

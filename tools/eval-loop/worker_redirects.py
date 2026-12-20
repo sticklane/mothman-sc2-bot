@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 from clips import RENDERER_BUILD, WORKERS, _streams
@@ -53,15 +54,8 @@ def counts(visits, deaths):
     }
 
 
-def measure(orders, facts, contacts, end):
-    if not contacts or any(not 0 <= c["tick"] <= end for c in contacts):
-        raise ValueError("missing contact or contact outside replay")
-    stop = max(c["tick"] for c in contacts) + WINDOW
-    last = {}
-    moves = []
-    groups = []
-    redirects = []
-    deaths = {tag: t for t, tag in facts.deaths}
+def worker_moves(orders, facts, stop):
+    """Decoded worker selections, including individual clicks and repeated targets."""
     for tick, selected, event in orders:
         if tick > stop:
             break
@@ -80,6 +74,19 @@ def measure(orders, facts, contacts, end):
         if not tags:
             continue
         xy = (point["x"] / 4096, point["y"] / 4096)
+        yield tick, tags, xy
+
+
+def measure(orders, facts, contacts, end):
+    if not contacts or any(not 0 <= c["tick"] <= end for c in contacts):
+        raise ValueError("missing contact or contact outside replay")
+    stop = max(c["tick"] for c in contacts) + WINDOW
+    last = {}
+    moves = []
+    groups = []
+    redirects = []
+    deaths = {tag: t for t, tag in facts.deaths}
+    for tick, tags, xy in worker_moves(orders, facts, stop):
         group = len(tags) >= WORKER_GROUP_SIZE
         # The preceding group can be before the contact window. A later
         # single-worker Move replaces that history even if it is not reported.
@@ -133,7 +140,8 @@ def measure(orders, facts, contacts, end):
     }
 
 
-def analyze(path, game):
+@contextmanager
+def replay_orders(path, side):
     with _streams(path) as (archive, header, protocol):
         build = header["m_version"]["m_baseBuild"]
         if build != RENDERER_BUILD:
@@ -145,13 +153,26 @@ def analyze(path, game):
             raise ValueError("missing tracker or command stream")
         user, facts = read_tracker(
             protocol.decode_replay_tracker_events(tracker),
-            game["side"],
+            side,
             protocol.unit_tag,
         )
         events = protocol.decode_replay_game_events(commands)
-        result = measure(
-            selected_orders(events, user, []), facts, game["contacts"], end
-        )
+        yield selected_orders(events, user, []), facts, end, build
+
+
+def drill_moves(path, start, stop):
+    """Use the player-one worker tags also used in the player vision capture."""
+    with replay_orders(path, 1) as (orders, facts, end, _):
+        return [
+            {"tick": tick, "tags": sorted(tags), "xy": xy}
+            for tick, tags, xy in worker_moves(orders, facts, min(end, stop))
+            if tick >= start
+        ]
+
+
+def analyze(path, game):
+    with replay_orders(path, game["side"]) as (orders, facts, end, build):
+        result = measure(orders, facts, game["contacts"], end)
     return {"replay": str(path), "base_build": build, "end": end, **result}
 
 

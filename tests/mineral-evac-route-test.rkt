@@ -535,6 +535,41 @@
      (define pts (escape-orders 30.0 #:third? #t #:observe observe #:pack pack))
      (check-true (near? (car pts) 90.0 40.0))
      (check-true (and turned (< first-order turned (+ first-order 48)))))
+   (test-case "Leave a temporary escape when the crossing opens before the group retry"
+     (for ([mining? '(#t #f)])
+       (define sent #f)
+       (define redirected #f)
+       (define cannon
+         (hash 'id 450 'type 'photon-cannon 'build-progress 1.0 'x 61.0 'y 40.0))
+       (define (observe rt f obs)
+         (define table (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht #hasheqv()))
+         (define prior (hash-ref table 100 #f))
+         (when (and prior (>= (vector-ref prior 1) 0))
+           (unless sent (set! sent (vector-ref prior 1)))
+           (when (and (not redirected) (= (vector-ref prior 2) 90.0))
+             (set! redirected (vector-ref prior 1))))
+         ;; Keep the corridor guarded for the first two observations after
+         ;; the temporary move. Echo only orders confirmed on the wire.
+         (hash-set* obs
+                    'enemy-buildings (if (and sent (>= f (+ sent 12))) '() (list cannon))
+                    'mineral-patches
+                    (if mining?
+                        (cons (hash 'id 9000 'type 'mineral-field 'x 96.0 'y 40.0
+                                    'minerals 1500 'mineral-contents 1500)
+                              (hash-ref obs 'mineral-patches))
+                        (hash-ref obs 'mineral-patches))
+                    'ally-units
+                    (for/list ([w (in-list (hash-ref obs 'ally-units))])
+                      (define cmd (hash-ref table (hash-ref w 'id) #f))
+                      (if (and cmd (>= (vector-ref cmd 1) 0))
+                          (hash-set* w 'order-ability-id 16 'order-target-x (vector-ref cmd 2)
+                                     'order-target-y (vector-ref cmd 3))
+                          w))))
+       (define pts (escape-orders 30.0 #:observe observe))
+       (check-false (near? (car pts) 90.0 40.0))
+       (check-not-false (ormap (lambda (p) (near? p 90.0 40.0)) (cdr pts)))
+       (check-true (and sent redirected (<= (+ sent 12) redirected)))
+       (check-equal? (< redirected (+ sent 48)) mining?)))
    (test-case "A newly open shortcut must not turn back a group already escaping safely"
      (define (exercise interrupted-ids hazard expect-early?)
        (define sent #f)

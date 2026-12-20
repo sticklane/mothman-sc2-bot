@@ -17,6 +17,7 @@ from pair_vision import LOOKBACK, STEP, leadup, visible
 from play_review import parse, save
 from replay_archive import OUTPUT
 from tactics import _verdict
+from worker_redirects import drill_moves
 from worker_routes import recovery, reinforcement_timing
 
 DEFENDERS = {
@@ -91,12 +92,20 @@ APPROACHES = {
     "reinforced": ("d", "roach", 5, 1, 11.5, 4),
     "front": ("e", "roach", 5, 10, 4, 0),
     "opposite": ("f", "roach", 5, 1, -11.5, 0),
+    "hydralisk": ("h", "hydralisk", 5, 1, 11.5, 0),
+    "marauder": ("m", "marauder", 5, 1, -11.5, 0),
 }
 
 
 def approaches(case):
     letter, unit, count, x, y, support = APPROACHES[case]
-    race = {"roach": "Zerg", "stalker": "Protoss", "marine": "Terran"}[unit]
+    race = {
+        "roach": "Zerg",
+        "stalker": "Protoss",
+        "marine": "Terran",
+        "hydralisk": "Zerg",
+        "marauder": "Terran",
+    }[unit]
     for spec in scenarios(long=True, shelter=True, support=support):
         yield dict(
             spec,
@@ -310,6 +319,8 @@ def trial(folder, spec):
             "lines": row["two_base"],
             "recovery": recovery(frames, tick, cutoff, sites, row["two_base"]),
         }
+        if attacker != MINE.replace("-", ""):
+            extra["moves"] = drill_moves(replay, tick, cutoff)
     index = extract(tracker, [])
     events = [
         e

@@ -1771,3 +1771,19 @@ In the Dec 19 study under `approach-1817`, the experimental bot counted visible 
 The 84 SC2 drills covered 42 pairs. All 12 east pairs on seed 8182 differed in mining setup. Exclude those even when the result looks favorable. Six Marine and Stalker controls had unchanged first Move timing. For the 24 west Roach pairs on seeds 8181 and 8183, the first observed main worker Move was earlier in all 24. Worker losses fell in 14, tied in four and increased in six. Total losses fell from 146 to 111, mineral income rose from 13,090 to 13,450 and Roaches killed fell from 15 to seven. Protoss lost 47 versus 23 miners, Terran 45 versus 33 and Zerg 54 versus 55. These are paired drill observations with variation even in controls.
 
 Open the approaches section and inspect batch 3f, Zerg. The candidate had all 16 Drones on Move by loop 64. The nearest of those Drones to the natural went from 23.2 tiles at loop 60 to 35.2 at loop 200. None reached it. Ten baseline Drones reached the natural and delivered. Test whether the first safe step still leaves a connected path to a mining base before trying earlier evacuation again. Preserve the unfavorable pair and its original fog of war.
+
+### Follow the escape order through the next decision
+
+For each worker in the approaches view, compare the first visible threat, damage and movement with the replay's Move targets. Match by full worker tag. The group size counts selected workers. A target near the natural shows intent. Check arrival and a mineral delivery separately. Use the procedure above with `--approach hydralisk` or `--approach marauder` to add five Hydralisks or five Marauders from opposite sides of the mineral line.
+
+In 3f Zerg the earlier trigger sent 16 Drones away at loop 61. The next Move came at 117. When the crossing opened in the combined experiment, 11 were redirected at 65. Layer 4 now lets an endangered worker on a confirmed temporary Move retry as soon as its route to a safer mining base clears. The rule keeps existing mining transfers intact. Test the same crossing with no minerals at the destination to catch false redirects.
+
+On Dec 19 we compared the same 42 west-side Acropolis starts on seeds 8181, 8183 and 8185. Count a raid once if a town hall fell. The arena economic score adds gathered minerals and enemy value killed and subtracts 50 per worker lost. It omits our lost town halls.
+
+| Change | Workers lost | Minerals | Workers delivering at natural | Raids losing a hall | Attackers killed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 236 | 23,620 | 421 | 18 | 22 |
+| Redirect only | 205 | 24,260 | 433 | 18 | 14 |
+| Earlier trigger and redirect | 159 | 25,675 | 482 | 25 | 16 |
+
+Keep the earlier trigger experimental. The redirect alone saved workers in 20 pairs, tied in eight and lost more in 14. Protoss lost a hall in seven raids versus four, Zerg in five versus eight and Terran in six on both versions. In 3f Zerg the redirect alone lost 11 Drones versus six. Across the 18 held-out pairs it lost 77 workers versus 90 but gathered 10,425 minerals versus 10,530. Check defender positioning and whether attackers switch to the hall after the workers leave. Repeat on other spawns and in full games before deployment.

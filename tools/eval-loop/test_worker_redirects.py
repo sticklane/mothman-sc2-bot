@@ -2,7 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,6 +27,23 @@ class RedirectTests(unittest.TestCase):
 
     def measure(self, *orders, end=2200):
         return wr.measure(orders, self.facts, self.contacts, end)
+
+    def test_drill_includes_small_orders_and_stops_at_capture_end(self):
+        orders = [
+            (t, {1}, point(t, x)) for t, x in [(1, 0), (61, 31), (65, 33), (80, 12)]
+        ]
+        with patch.object(
+            wr,
+            "replay_orders",
+            return_value=nullcontext((orders, self.facts, 100, wr.RENDERER_BUILD)),
+        ):
+            self.assertEqual(
+                wr.drill_moves("game", 36, 65),
+                [
+                    {"tick": 61, "tags": [1], "xy": (31, 0)},
+                    {"tick": 65, "tags": [1], "xy": (33, 0)},
+                ],
+            )
 
     def test_overlap_and_repeated_redirects(self):
         self.facts.deaths = [(1200, 1), (821, 2)]
