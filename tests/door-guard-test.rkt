@@ -543,4 +543,10 @@
   (run 4100 29.5 pack 31.3)
   (check-false (guard engine))
   (run 4112 29.5 pack 32.0)
-  (check-equal? (guard engine) 1))
+  (check-equal? (guard engine) 1)
+  ;; A supporting Stalker obstructs a move to the center. The Zealot is
+  ;; already in the gap and can hold where it stands without displacing it.
+  (check-equal? (run 4124 30.2 pack 31.4) '(batch-hold))
+  (check-equal? (guard engine) 1)
+  (run 4136 29.9 pack 31.4)
+  (check-false (guard engine)))

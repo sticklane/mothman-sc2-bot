@@ -268,7 +268,9 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
             defenders.append(["zealot", 1, x - ax, flip * (y - ay)])
         elif kind == "Zergling":
             attackers.append(["zergling", 1, x - ax, flip * (y - ay)])
-    if len(attackers) < 2:
+    # The leading Zergling can be visible before the rest of the wave.
+    # Preserve first sighting, without spawning the later units early.
+    if not attackers or (len(attackers) == 1 and not geometry.get("breach_arrivals")):
         raise ValueError("no pack near wall")
     if not any(k == "pylon" and x == y == 0 for k, _, x, y in defenders):
         raise ValueError("reference Pylon already gone")

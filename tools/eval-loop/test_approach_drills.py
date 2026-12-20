@@ -201,6 +201,13 @@ class TestApproach(unittest.TestCase):
         self.assertEqual(run["breach_arrivals"], sample["arrivals"])
         self.assertIn(["nexus", 1, 56.5, -53.5], run["p1_units"])
         self.assertEqual(len(run["p2_units"]), 2)
+        lead = {**sample, "units": sample["units"][:-1]}
+        opening, _ = next(cases("lead", lead, map_home=sample["home"]))
+        self.assertEqual(len(opening["p2_units"]), 1)
+        self.assertEqual(opening["breach_arrivals"], [[48, -14, -5]])
+        for invalid in ({**lead, "arrivals": []}, {**lead, "units": lead["units"][:1]}):
+            with self.assertRaisesRegex(ValueError, "no pack"):
+                next(cases("alone", invalid, map_home=sample["home"]))
         with self.assertRaises(ValueError):
             mixed_contact(frames, 200, [42, 78], 204)
         with self.assertRaises(ValueError):

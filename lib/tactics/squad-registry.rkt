@@ -971,7 +971,7 @@
          (and tag post (cons tag post)))))
 
 ;; Find a single tile between a production building and terrain. Both
-;; approaches must be open. Only take an unoccupied post at a built wall.
+;; approaches must be open. Only move into an unoccupied post.
 (define (cliff-guard fp)
   (define walk (frame-perception-pathing-ref fp))
   (define halls (frame-perception-ally-ths fp))
@@ -1030,8 +1030,12 @@
                                             #:pred (lambda (e) (eq? (fp-entry-sym e) 'nexus)))])
                 (and hall
                      (or opening?
-                         (and (<= (dist2d (rec-x unit) (rec-y unit) x y) 1.5) ; physics: door or adjacent tile
-                              (available? tag x y)))
+                         ;; Hold in place if the Zealot already covers the
+                         ;; center. Only a move needs clearance from support.
+                         (let ([distance (dist2d (rec-x unit) (rec-y unit) x y)])
+                           (or (< distance (sim-unit-profile-radius (lookup-sim-unit-profile 'zealot)))
+                               (and (<= distance 1.5) ; physics: door or adjacent tile
+                                    (available? tag x y)))))
                      (let* ([hx (rec-x hall)] [hy (rec-y hall)] [line (dist2d x y hx hy)]
                             [near (filter fp-entry-combat?
                                           (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
