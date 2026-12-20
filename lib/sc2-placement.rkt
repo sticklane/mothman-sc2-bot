@@ -7561,6 +7561,36 @@
   (define main-h-pylon-ring-p (delay (build-filtered-pylon-ring (if (= (length main-h-pylons) (length ready-pylons)) ready-power-sources main-h-power-sources) main-h #t)))
   (define all-pylon-ring-p (delay (build-filtered-pylon-ring ready-power-sources #f grids-ok?)))
   (define eff-power-pred (and requires-power? point-powered?))
+  (define has-nat-nexus?
+    (for/or ([nx-b (in-list (filter-ally-structures-by-syms ally-bldgs '(nexus)))])
+      (<= (dist2d nx-f ny-f
+                  (exact->inexact (hash-ref nx-b 'x -9999.0)) ; physics: off-map sentinel
+                  (exact->inexact (hash-ref nx-b 'y -9999.0))) ; physics: off-map sentinel
+          10.0))) ; physics: 10.0t Natural Nexus match radius
+  ;; Keep the opening power source, production slots and Battery on the
+  ;; same choke. Only switch to a sealed ramp before taking the natural.
+  (define (sealed-ramp? wall)
+    (and (eq? (hash-ref wall 'locus #f) 'main-ramp)
+         (hash-ref wall 'grid-solved? #f) (hash-ref wall 'sealed? #f)))
+  (define opening-wall
+    (delay
+      (define (solve force-natural?)
+        (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
+                                    #:map-grids map-grids #:enemy-x ex-f #:enemy-y ey-f
+                                    #:force-natural-choke? force-natural?))
+      (define try-ramp? (and grids-ok? (memq enemy-race '(Zerg zerg)) (not has-nat-nexus?)))
+      (define wall (solve (not try-ramp?)))
+      (define site (hash-ref wall 'pylon #f))
+      (cond
+        [(or (not try-ramp?) (eq? (hash-ref wall 'locus #f) 'natural-choke)) wall]
+        [(and (sealed-ramp? wall) (pair? site)
+              (or (null? pylons)
+                  (for/or ([p (in-list pylons)])
+                    (and (= (hash-ref p 'x) (car site)) (= (hash-ref p 'y) (cdr site))))))
+         wall]
+        ;; A Pylon already committed elsewhere cannot anchor this ramp.
+        [else (solve #t)])))
+  (define (ramp-opening?) (sealed-ramp? (force opening-wall)))
   (define (first-valid cands [tgt-h main-h] [req-terr? #t]
                        #:min-gap [min-gap 2.0]
                        #:egress [egress proto-egress-corridors]
@@ -7656,6 +7686,12 @@
                   [lat (in-list '(0.0 3.5 -3.5 4.0 -4.0 7.0 -7.0))])
         (cons (+ cx (* back ox) (* lat px)) (+ cy (* back oy) (* lat py)))))
     (values (append anchor-wedged choke-wedged) exp-h nat-def-cnt is-3rd?))
+  (define (first-opening-site pts)
+    ;; Only the verified slots can cross the normal clearance corridor.
+    (if (ramp-opening?)
+        (first-valid pts main-h #:min-gap 0.0 #:egress '()) ; physics: exact ramp slot
+        (or (first-valid pts nat-h #:min-gap 0.0 #:egress (list main-egress-corridor)) ; physics: exact natural slot
+            (first-valid pts #f grids-ok? #:min-gap 0.0 #:egress (list main-egress-corridor))))) ; physics: terrain-checked natural slot
   ;; These slots intentionally touch and may cross the enemy mining lane.
   ;; Recheck current power, creep, occupied footprints and reservations.
   (define (wall-slot-clear? sym pt [power #f])
@@ -7770,12 +7806,6 @@
                  (set! best-sc sc)
                  (set! best-pt k)))))
          best-pt)
-       (define has-nat-nexus?
-         (for/or ([nx-b (in-list (filter-ally-structures-by-syms ally-bldgs '(nexus)))])
-           (<= (dist2d nx-f ny-f
-                       (exact->inexact (hash-ref nx-b 'x -9999.0)) ; physics: off-map sentinel
-                       (exact->inexact (hash-ref nx-b 'y -9999.0))) ; physics: off-map sentinel
-               10.0))) ; physics: 10.0t Natural Nexus match radius
        (define any-main-pylon?
          (for/or ([pp (in-list existing-pylon-pts)])
            (<= (dist2d bx-f by-f (car pp) (cdr pp)) 18.0))) ; physics: <=18.0t Pylon #1 already placed in Main
@@ -7812,10 +7842,7 @@
                 (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
                 (or (eq? placement-dir 'natural-wall)
                     (and (memq enemy-race '(Zerg zerg)) (<= nat-pylon-cnt 1))) ; pro-data: PvZ opening natural wall Pylons #1-#2
-                (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
-                                            #:map-grids map-grids
-                                            #:enemy-x ex-f #:enemy-y ey-f
-                                            #:force-natural-choke? #t)))
+                (force opening-wall)))
          (define wall-pyl-pts
            (filter pair?
                    (list (and (hash? pwall-nat) (hash-ref pwall-nat 'pylon #f))
@@ -7851,9 +7878,8 @@
        ;; Pylon before the Core starts. Include a Gateway still warping in.
        ;; Keep ordinary supply placement if no legal site can cover both.
        (define (protect-wall-production)
-         (and protect-gateways? (eq? placement-dir 'main)
+         (and (eq? placement-dir 'main)
               (= (length pylons) 1) (pair? ready-pylons)
-              (= nat-pylon-cnt 1)
               (let* ([p (car ready-pylons)]
                      [gates (filter
                              (lambda (b)
@@ -7864,9 +7890,24 @@
                   (for/and ([g (in-list gates)])
                     (<= (dist2d x y (hash-ref g 'x) (hash-ref g 'y)) 6.40))) ; physics: Pylon power with margin
                 (and (>= (length gates) 2) ; pro-data: two Gateway wall against an early Pool
-                     (let ([sites (backup-sites (hash-ref p 'x) (hash-ref p 'y))])
-                       (best-scored-pylon sites nat-h 1.25 proto-egress-corridors grids-ok? ; physics: unit clearance
-                                          #:want-nat? #t #:artosis-3plus? #t #:extra-pred covers?))))))
+                     (cond
+                       ;; A main-base supply order can cover an occupied ramp
+                       ;; without redirecting the builder to the natural.
+                       [(and allow-choke-wall? (memq enemy-race '(Zerg zerg)) (ramp-opening?))
+                        (define wall (force opening-wall))
+                        (define backup (hash-ref wall 'backup-pylon #f))
+                        (and (pair? backup) (covers? (car backup) (cdr backup))
+                             (for/and ([slot '(slot-1 slot-2)])
+                               (define pt (hash-ref wall slot #f))
+                               (and pt (for/or ([g (in-list gates)])
+                                         (and (= (hash-ref g 'x) (car pt))
+                                              (= (hash-ref g 'y) (cdr pt))))))
+                             (first-opening-site (list backup)))]
+                       [(and protect-gateways? (= nat-pylon-cnt 1))
+                        (define sites (backup-sites (hash-ref p 'x) (hash-ref p 'y)))
+                        (best-scored-pylon sites nat-h 1.25 proto-egress-corridors grids-ok? ; physics: unit clearance
+                                          #:want-nat? #t #:artosis-3plus? #t #:extra-pred covers?)]
+                       [else #f])))))
        (cond
          ;; (a) Exemption 1: Re-power an unpowered structure immediately
          [unpowered-b
@@ -7923,17 +7964,13 @@
             (if (or (eq? placement-dir 'natural-wall)
                     (and (memq enemy-race '(Zerg zerg)) (= nat-pylon-cnt 0))) ; physics: 1st PvZ natural choke wall Pylon
                 (let ([pw-nw (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
-                                  (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
-                                                              #:map-grids map-grids
-                                                              #:enemy-x ex-f #:enemy-y ey-f
-                                                              #:force-natural-choke? #t))])
+                                  (force opening-wall))])
                   (filter (lambda (pt) (and (pair? pt) (non-clumped-6t? (snap-fn (car pt)) (snap-fn (cdr pt)))))
                           (list (and (hash? pw-nw) (hash-ref pw-nw 'pylon #f))
                                 (and (hash? pw-nw) (hash-ref pw-nw 'backup-pylon #f)))))
                 '()))
           (or (and (pair? exact-nat-wall-pyls)
-                   (or (first-valid exact-nat-wall-pyls nat-h #:min-gap 0.0 #:egress (list main-egress-corridor)) ; physics: exact natural wall Pylon
-                       (first-valid exact-nat-wall-pyls #f grids-ok? #:min-gap 0.0 #:egress (list main-egress-corridor)))) ; physics: terrain-verified wall Pylon
+                   (first-opening-site exact-nat-wall-pyls))
               (best-scored-pylon nat-cands nat-h 2.0 (list main-egress-corridor) grids-ok? ; physics: 2.0t gap on nat-h
                                  #:want-nat? #t #:extra-pred non-clumped-6t?)
               (best-scored-pylon nat-cands nat-h 1.25 (list main-egress-corridor) grids-ok? ; physics: 1.25t gap on nat-h
@@ -8046,13 +8083,11 @@
               (not is-3rd-def?)
               (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
               (not (memq placement-dir '(main in-main-safe proxy)))
-              (solve-protoss-matchup-wall
-               bx-f by-f nx-f ny-f
-               (if (or (eq? placement-dir 'natural-wall) (memq enemy-race '(Zerg zerg))) 'Zerg enemy-race)
-               #:map-grids map-grids
-               #:enemy-x ex-f #:enemy-y ey-f
-               #:force-natural-choke? (or (eq? placement-dir 'natural-wall)
-                                          (memq enemy-race '(Zerg zerg))))))
+              (if (or (eq? placement-dir 'natural-wall) (memq enemy-race '(Zerg zerg)))
+                  (force opening-wall)
+                  (solve-protoss-matchup-wall bx-f by-f nx-f ny-f enemy-race
+                                              #:map-grids map-grids
+                                              #:enemy-x ex-f #:enemy-y ey-f))))
        (define wall-sb-cands
          (filter pair? (list (and battery-wall (hash-ref battery-wall 'shield-battery #f)))))
        (define choke-cands (append wall-sb-cands raw-choke-cands))
@@ -8195,6 +8230,9 @@
        (define (planned-site)
          (cond
            [(main-battery-order? canon placement-dir) (pick-main-battery)]
+           [(and battery-wall choke-needs-this? (memq enemy-race '(Zerg zerg))
+                 (sealed-ramp? battery-wall)
+                 (first-opening-site wall-sb-cands)) => values]
            [front-battery-no-main-fallback?
              (or (first-def-valid powered-choke-cands exp-h)
                  (first-def-valid (force front-powered-choke-ring-p) exp-h)
@@ -8259,11 +8297,16 @@
                   (memq (sc2-canonical-structure-sym (unit-type-sym b))
                         '(gateway warp-gate cybernetics-core forge)))
                 ramp-wall-bldgs))
-       (define want-nat-wall?
+       (define want-opening-wall?
          (and allow-choke-wall?
               (memq canon '(gateway warp-gate cybernetics-core forge))
               (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
-              (not (memq placement-dir '(main in-main-safe proxy)))
+              (not (memq placement-dir '(in-main-safe proxy)))
+              ;; During a rush the second Gateway is requested in the main.
+              ;; It can finish a ramp wall powered by the opening Pylon.
+              (or (not (eq? placement-dir 'main))
+                  (and (eq? canon 'gateway) (memq enemy-race '(Zerg zerg))
+                       (pair? ready-pylons) (< ramp-3x3-cnt 2) (ramp-opening?))) ; pro-data: two production slots
               (or (eq? placement-dir 'natural-wall)
                   (and (not (eq? canon 'forge))
                        (memq enemy-race '(Zerg zerg)) (< nat-wall-3x3-cnt 2))))) ; pro-data: 2-building PvZ natural choke wall
@@ -8273,12 +8316,9 @@
               (memq enemy-race '(Protoss protoss))
               (not (memq placement-dir '(in-main-safe natural natural-wall proxy)))
               (< ramp-3x3-cnt 2))) ; pro-data: 2-building PvP main-ramp wall (80% pro rate)
-       (define nat-wall-powered
-         (if want-nat-wall?
-             (let ([pw-n (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
-                                                     #:map-grids map-grids
-                                                     #:enemy-x ex-f #:enemy-y ey-f
-                                                     #:force-natural-choke? #t)])
+       (define opening-wall-powered
+         (if want-opening-wall?
+             (let ([pw-n (force opening-wall)])
                ;; Retain the terrain solution used by placement. A door can
                ;; sit between a building and a cliff, far from any midpoint.
                (when (and wall-state (hash-ref pw-n 'grid-solved? #f)
@@ -8303,15 +8343,14 @@
              '()))
        (define want-flank?
          (and allow-flank?
-              (or want-nat-wall? (eq? canon 'forge) (and (>= main-prod-cnt 2) (< nat-def-cnt 2)) is-3rd?))) ; governor-param: natural/3rd flank wedge
+              (or want-opening-wall? (eq? canon 'forge) (and (>= main-prod-cnt 2) (< nat-def-cnt 2)) is-3rd?))) ; governor-param: natural/3rd flank wedge
        (define flank-powered
          (if allow-flank?
              (filter (lambda (pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))) flank-cands)
              '()))
        (define robo-cliff-min (if (eq? canon 'robotics-facility) 2.5 0.0)) ; physics: 2.5t Immortal/Colossus cliff spawn clearance
-       (or (and want-nat-wall?
-                (or (first-valid nat-wall-powered nat-h #:min-gap 0.0 #:egress (list main-egress-corridor)) ; physics: exact natural wall slot
-                    (first-valid nat-wall-powered #f grids-ok? #:min-gap 0.0 #:egress (list main-egress-corridor)))) ; physics: terrain-verified wall slot
+       (or (and want-opening-wall?
+                (first-opening-site opening-wall-powered))
            (and want-pvp-ramp-wall?
                 (or (first-valid ramp-wall-powered main-h #:min-gap 0.0 #:egress '() #:excl-pts '()) ; physics: exact PvP main-ramp wall slot
                     (first-valid ramp-wall-powered #f grids-ok? #:min-gap 0.0 #:egress '() #:excl-pts '()))) ; physics: terrain-verified ramp wall slot

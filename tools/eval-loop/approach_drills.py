@@ -157,10 +157,10 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
         offset = [start[0] - hx, start[1] - hy]
         if (
             any(not math.isfinite(d) or int(d) != d for d in offset)
-            or not 9 <= math.dist(source_anchor, (hx, hy)) <= 64
+            or not 8 <= math.dist(source_anchor, (hx, hy)) <= 64
         ):
             raise ValueError(
-                "expected an integral crop offset and a wall 9 to 64 tiles from home"
+                "expected an integral crop offset and a wall 8 to 64 tiles from home"
             )
         geometry["breach_anchor"] = [ax + offset[0], ay + offset[1]]
         if hold:

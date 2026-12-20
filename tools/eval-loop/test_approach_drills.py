@@ -63,6 +63,16 @@ class TestApproach(unittest.TestCase):
                     )
                 )
 
+    def test_close_ramp_keeps_the_target_four_tiles_from_home(self):
+        sample = tracker(self.game)
+        sample["home"] = [38.5, 72.5]
+        case, _ = next(cases("ramp", sample, map_home=sample["home"]))
+        _, dx, dy = case["p2_breach"]
+        self.assertAlmostEqual((8.5 - dx) ** 2 + (2.5 - dy) ** 2, 16)
+        with self.assertRaises(ValueError):
+            sample["home"] = [37.5, 72.5]
+            next(cases("near", sample, map_home=sample["home"]))
+
     def test_fixed_post_requires_observed_hold_and_recomputes_arrivals(self):
         home = [60.5, 95.5]
         case, start = next(cases("test", tracker(self.game), map_home=home, hold=True))

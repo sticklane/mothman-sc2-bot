@@ -3716,7 +3716,7 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             path = s.p2_breach
             if (not isinstance(path, list) or len(path) != 3 or path[0] not in ("run", "fight")
                     or not all(type(v) in (int, float) and math.isfinite(v) for v in path[1:])
-                    or not 5 <= math.hypot(*path[1:]) <= (60 if s.breach_anchor else 15)
+                    or not (4 if s.breach_anchor else 5) <= math.hypot(*path[1:]) <= (60 if s.breach_anchor else 15)
                     or s.p2_raid_target or s.p2_raid_secondary or s.fights or s.p2_feint_loops is not None
                     or s.use_main_base or s.use_p2_main_base or not s.allow_macro or not s.home_workers
                     or s.terrain != "open" or s.scoring_mode != "combat" or s.focus_check

@@ -167,6 +167,49 @@
   (define ny (+ 60.5 (* sy 18.0)))
   (values (make-bytes-grids w h pbs bbs hbs) bx by nx ny))
 
+;; A wide natural leaves the main exposed. Place the wall in build order,
+;; including the switch to main-base production under rush pressure.
+(for ([sx '(1 -1)] [sy '(-1 1)])
+  (define-values (mg bx by nx ny) (make-diag-ramp-map sx sy))
+  (define ex (+ 60.5 (* sx 21)))
+  (define ey (+ 60.5 (* sy 21)))
+  (define wall (solve-protoss-matchup-wall bx by nx ny 'Zerg
+                                           #:map-grids mg #:enemy-x ex #:enemy-y ey))
+  (define (structure type pt [progress 1.0])
+    (hash 'type type 'x (car pt) 'y (cdr pt) 'build-progress progress))
+  (define home (list (structure 'nexus (cons bx by))))
+  (define (place type dir buildings)
+    (define-values (x y)
+      (solve-pro-simcity-layout-placement
+       type 'Protoss bx by nx ny #:ally-bldgs buildings #:map-grids mg
+       #:enemy-x ex #:enemy-y ey #:enemy-race 'Zerg #:placement-dir dir))
+    (cons x y))
+  (check-equal "pvz-ramp-selected" (hash-ref wall 'locus) 'main-ramp)
+  (check-true "pvz-ramp-sealed" (hash-ref wall 'sealed? #f))
+  (define pylon (place 'pylon 'natural-wall home))
+  (check-equal "pvz-ramp-power" pylon (hash-ref wall 'pylon))
+  (define powered (cons (structure 'pylon pylon) home))
+  (define first (place 'gateway 'natural-wall powered))
+  (check-equal "pvz-ramp-gate" first (hash-ref wall 'slot-1))
+  (define start (cons (structure 'gateway first) powered))
+  (define second (place 'gateway 'main start))
+  (check-equal "pvz-ramp-rush-gate" second (hash-ref wall 'slot-2))
+  (define gates (cons (structure 'gateway second 0.1) start))
+  (define backup (place 'pylon 'main gates))
+  (check-equal "pvz-ramp-backup" backup (hash-ref wall 'backup-pylon))
+  (define battery (place 'shield-battery 'natural-wall (cons (structure 'pylon backup) gates)))
+  (check-equal "pvz-ramp-battery" battery (hash-ref wall 'shield-battery))
+  (define rects
+    (for/list ([pt (list first second pylon backup battery)] [r '(1.5 1.5 1 1 1)])
+      (list (car pt) (cdr pt) r r)))
+  (check-true "pvz-ramp-friendly-exit" (grid-4conn-reachable? mg bx by nx ny rects))
+  (define door (hash-ref wall 'door))
+  (check-true "pvz-ramp-guard-closes-exit"
+              (not (grid-4conn-reachable? mg bx by nx ny
+                                          (cons (list (car door) (cdr door) 0.5 0.5) rects))))
+  (check-true "pvz-ramp-safe-recovery"
+              (not (equal? second (place 'gateway 'in-main-safe start)))))
+
 (for ([cfg (in-list (list (list "SE-facing-NW-spawn"  1 -1 #t)
                           (list "NE-facing-SW-spawn"  1  1 #t)
                           (list "NW-facing-SE-spawn" -1  1 #f)
