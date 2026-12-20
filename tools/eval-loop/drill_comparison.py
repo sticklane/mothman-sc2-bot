@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from clips import WORKERS
-from interactions import Evidence, indexed_windows, sample_tick
+from interactions import STRIDE, Evidence, indexed_windows, sample_tick, signature
 from mine_fights import ROSTER, position_samples
 from play_review import clean, exclusion, parse, save
 from replay_archive import OUTPUT, load
@@ -163,6 +163,134 @@ def trades(events, armies):
     return {"losses": losses, "absent": [sorted(group) for group in absent]}
 
 
+def local_context(game, positions, defenses, halls, tick, xy):
+    local = {
+        tag: (side, name)
+        for tag, (side, name, ux, uy) in positions.items()
+        if math.dist(xy, (ux, uy)) <= RADIUS
+    }
+    for b in defenses:
+        if (
+            b[5] is not None
+            and b[5] <= tick
+            and (b[6] is None or tick < b[6])
+            and math.dist(xy, b[3:5]) <= RADIUS
+        ):
+            local.setdefault(b[7] if len(b) > 7 else tuple(b[:5]), (b[1], b[2]))
+    armies = [
+        Counter(unit(n) for side, n in local.values() if side == p) for p in (1, 2)
+    ]
+    bases = {
+        b[1]
+        for start, stop, b in halls
+        if start <= tick < stop
+        and (b[6] is None or tick < b[6])
+        and math.dist(xy, b[3:5]) <= 12
+    }
+    upgrades = [
+        sorted(
+            {
+                n
+                for t, player, n in game.get("upgrades", [])
+                if player == p
+                and 0 < t <= tick
+                and "→" not in n
+                and not n.startswith("Spray")
+            }
+        )
+        for p in (1, 2)
+    ]
+    return armies, sorted(bases), upgrades
+
+
+def prior_pairs(key, game, pairs, counts):
+    """Recover a local setup before an order, a kill or a change in separation."""
+    samples = position_samples(game)
+    defenses = [b for b in game["buildings"] if b[2] in STATIC]
+    halls = list(hall_sites(game))
+    seen = set()
+    for e in pairs:
+        movement = e["kind"] == "near"
+        if movement:
+            if not e["range"] or e["range"][1] == e["range"][2]:
+                continue
+        elif e["kind"] not in ("target", "kill"):
+            continue
+        prefix = "movement_" if movement else ""
+        counts[prefix + "events"] += 1
+        # The archive stores slot numbers. Only join after both full tags
+        # supplied coordinates for exactly this loop in the pair index.
+        paths = [{t: (x, y) for t, x, y in path} for path in e["before"]]
+        tick = max(paths[0].keys() & paths[1].keys(), default=None)
+        if tick is None or not 0 < e["loop"] - tick <= STRIDE:
+            continue
+        counts[prefix + "synchronized"] += 1
+        a, b = [path[tick] for path in paths]
+        if math.dist(a, b) > 2 * RADIUS:
+            continue
+        counts[prefix + "local"] += 1
+        positions = samples.get(tick, {})
+        p = e["side"]
+        first, second = e["tags"]
+        if positions.get(first >> 18) != (p, e["source"], *a) or positions.get(
+            second >> 18
+        ) != (3 - p, e["target"], *b):
+            continue
+        counts[prefix + "confirmed"] += 1
+        identity = movement, tick, first, second
+        if identity in seen:
+            continue
+        seen.add(identity)
+        counts[prefix + "pair_samples"] += 1
+        xy = tuple((i + j) / 2 for i, j in zip(a, b))
+        armies, bases, upgrades = local_context(
+            game, positions, defenses, halls, tick, xy
+        )
+        yield {
+            "key": key,
+            "players": game["names"],
+            "map": game["map"],
+            "patch": game["patch"],
+            "loop": tick,
+            "xy": xy,
+            "armies": armies,
+            "bases": bases,
+            "upgrades": upgrades,
+            "interaction": e,
+        }
+
+
+def prior_match(row, setups):
+    """Keep this diagnostic independent of casualty sites and promotion scores."""
+    own, enemy = (roster(row, prefix) for prefix in ("p1", "p2"))
+    candidates = [
+        scene
+        for a in sorted(own)
+        for b in sorted(enemy)
+        for scene in setups.get((a, b), ())
+    ]
+    ours, theirs = combat(own), combat(enemy)
+    matched = [
+        s
+        for score, _, _, s in match_drill(row, candidates)
+        if score >= 2 / 3
+        and ours.keys() <= s["our"].keys()
+        and theirs.keys() <= s["enemy"].keys()
+        and workers_present(row, s)
+    ]
+    if not matched:
+        return None
+    ready = [s for s in matched if not missing_upgrades(row, s)]
+    best = (ready or matched)[0]
+    return {
+        "pairs": len(matched),
+        "games": len({s["key"] for s in matched}),
+        "frames": len({(s["key"], s["loop"]) for s in matched}),
+        "example": best,
+        "missing_upgrades": missing_upgrades(row, best),
+    }
+
+
 def contacts(key, game, effects, pairs=()):
     """Keep the old loss sites, then add disjoint interaction sites. Never invent a position from a kill."""
     if effects and game["build"] != effects["build"]:
@@ -206,32 +334,11 @@ def contacts(key, game, effects, pairs=()):
                 for s in sites
             ):
                 continue
-            local = {
-                tag: (side, name)
-                for tag, (side, name, ux, uy) in positions.items()
-                if math.dist(xy, (ux, uy)) <= RADIUS
-            }
-            for b in defenses:
-                if (
-                    b[5] is not None
-                    and b[5] <= tick
-                    and (b[6] is None or tick < b[6])
-                    and math.dist(xy, b[3:5]) <= RADIUS
-                ):
-                    local.setdefault(b[7] if len(b) > 7 else tuple(b[:5]), (b[1], b[2]))
-            armies = [
-                Counter(unit(n) for side, n in local.values() if side == p)
-                for p in (1, 2)
-            ]
+            armies, bases, upgrades = local_context(
+                game, positions, defenses, halls, tick, xy
+            )
             if not all(armies):
                 continue
-            bases = {
-                b[1]
-                for start, stop, b in halls
-                if start <= tick < stop
-                and (b[6] is None or tick < b[6])
-                and math.dist(xy, b[3:5]) <= 12
-            }
             dead = [
                 (who, n, k)
                 for _, who, n, px, py, k in losses[tick]
@@ -253,19 +360,6 @@ def contacts(key, game, effects, pairs=()):
                 for p, a, px, py in events[tick]
                 if math.dist(xy, (px, py)) <= RADIUS
             ]
-            upgrades = [
-                sorted(
-                    {
-                        n
-                        for t, player, n in game.get("upgrades", [])
-                        if player == p
-                        and 0 < t <= tick
-                        and "→" not in n
-                        and not n.startswith("Spray")
-                    }
-                )
-                for p in (1, 2)
-            ]
             sites.append(
                 {
                     "key": key,
@@ -277,7 +371,7 @@ def contacts(key, game, effects, pairs=()):
                     "loss_loop": when,
                     "xy": xy,
                     "armies": armies,
-                    "bases": sorted(bases),
+                    "bases": bases,
                     "upgrades": upgrades,
                     "worker_losses": workers,
                     "origin": origin,
@@ -298,7 +392,7 @@ def perspective(site, side):
     a, b = side - 1, 2 - side
     bases = site["bases"]
     # A recorded worker casualty also identifies a raid away from a hall.
-    defended = bases or [p for p in (1, 2) if site["worker_losses"][p - 1]]
+    defended = bases or [p for p in (1, 2) if site.get("worker_losses", (0, 0))[p - 1]]
     place = (
         "contested"
         if len(defended) > 1
@@ -400,6 +494,8 @@ def recent_runs(folder, catalog):
 def cohort(play, keys, index, pair_dir=None, *, trace_pairs=False):
     paths = []
     evidence = Evidence()
+    setups = defaultdict(lambda: defaultdict(list))
+    setup_counts = Counter()
     counts = Counter()
     stats = Counter()
     coverage = Counter()
@@ -434,6 +530,23 @@ def cohort(play, keys, index, pair_dir=None, *, trace_pairs=False):
                 for e in pairs
                 if len(e.get("separation", [])) == 2
             )
+        for setup in prior_pairs(key, game, pairs, setup_counts):
+            for side in (1, 2):
+                sig = signature(setup["interaction"], side, unit)
+                if not sig:
+                    continue
+                kind, a, b = sig
+                scene = perspective(setup, side)
+                if scene["role"] == "defend" and a not in WORKER_NAMES:
+                    continue
+                if scene["role"] == "raid" and b not in WORKER_NAMES:
+                    continue
+                if scene["role"] == "field" and (
+                    a in WORKER_NAMES or b in WORKER_NAMES
+                ):
+                    continue
+                matchup = races[side - 1] + "v" + races[2 - side]
+                setups[matchup, kind == "distance"][a, b].append(scene)
         sites = list(contacts(key, game, raw, pairs))
         evidence.record(key, game, pairs, sites, unit, counts, RADIUS)
         for scene in sites:
@@ -455,7 +568,9 @@ def cohort(play, keys, index, pair_dir=None, *, trace_pairs=False):
     return (
         samples,
         evidence,
+        setups,
         {
+            "prior_pairs": setup_counts,
             "interactions": counts,
             "paths": paths,
             "counts": stats,
@@ -483,7 +598,7 @@ def workers_present(row, scene):
     for prefix, side in [("p1", scene["side"]), ("p2", 3 - scene["side"])]:
         if (
             roster(row, prefix).keys() & WORKER_NAMES
-            and not scene["worker_losses"][side - 1]
+            and not scene.get("worker_losses", (0, 0))[side - 1]
             and not scene["armies"][side - 1].keys() & WORKER_NAMES
         ):
             return False
@@ -577,7 +692,7 @@ def audit(catalog, play, index, runs, pair_dir=None):
             "enemy_upgrades": row.get("p2_upgrades", []),
         }
     for label, years in (("recent", (2025, 2026)), ("2024", (2024,))):
-        group, evidence, stats = cohort(
+        group, evidence, setups, stats = cohort(
             play,
             sorted(k for k, y in keys.items() if y in years),
             index,
@@ -592,6 +707,10 @@ def audit(catalog, play, index, runs, pair_dir=None):
             item[label] = compare(row, group.get(item["matchup"], []), covered)
             if item[label]["status"] != "non-combat":
                 item[label].update(evidence.lookup(item, WORKER_NAMES, HALLS))
+                item[label]["setup"] = prior_match(row, setups[item["matchup"], False])
+                item[label]["movement_setup"] = prior_match(
+                    row, setups[item["matchup"], True]
+                )
         stats["counts"]["covered_sites"] = len(covered)
         unsampled = Counter()
         examples = {}
@@ -610,6 +729,10 @@ def audit(catalog, play, index, runs, pair_dir=None):
                         examples[name] = site
         stats["uncovered_effect_sites"] = unsampled
         stats["examples"] = examples
+    if pair_dir:
+        from pair_followup import add_followups
+
+        add_followups(result, pair_dir, play)
     return result
 
 

@@ -2,7 +2,14 @@ import unittest
 from collections import Counter
 from types import SimpleNamespace as Obj
 
-from drill_comparison import compare, contacts, perspective, roster
+from drill_comparison import (
+    compare,
+    contacts,
+    perspective,
+    prior_match,
+    prior_pairs,
+    roster,
+)
 from mix_drills import arena_module
 from siege_drills import first_change, lines, transitions
 from spell_drills import check_spawn, probes
@@ -44,6 +51,50 @@ class DrillComparisonTests(unittest.TestCase):
 
     def scenes(self, side=1):
         return [perspective(s, side) for s in contacts("pro1", self.game, self.index)]
+
+    def test_recover_setup_before_a_loss_rounding_to_the_next_sample(self):
+        event = {
+            "kind": "target",
+            "side": 1,
+            "source": "Reaper",
+            "target": "Zergling",
+            "loop": 462,
+            "tags": [(10 << 18) | 1, (11 << 18) | 2],
+            "before": [[[240, 42, 40]], [[240, 45, 42]]],
+        }
+        counts = Counter()
+        pairs = [event, dict(event, loop=464), dict(event, loop=470, kind="kill")]
+        (setup,) = prior_pairs("g", self.game, pairs, counts)
+        self.assertEqual(counts["confirmed"], 3)
+        change = dict(event, kind="near", loop=480, range=[240, 3.61, 2])
+        unchanged = dict(change, range=[240, 3.61, 3.61])
+        self.assertEqual(
+            len(
+                list(prior_pairs("g", self.game, [event, change, unchanged], Counter()))
+            ),
+            2,
+        )
+        self.assertEqual(setup["loop"], 240)
+        self.assertEqual(setup["armies"], [{"reaper": 1}, {"zergling": 1}])
+        self.assertEqual(setup["upgrades"], [["Stimpack"], []])
+        self.assertNotIn("worker_losses", setup)
+        candidate = {("reaper", "zergling"): [perspective(setup, 1)]}
+        result = prior_match(self.row, candidate)
+        self.assertEqual(result["missing_upgrades"], ["p2 MetabolicBoost"])
+        self.assertEqual(result["frames"], 1)
+        self.assertIsNone(prior_match(dict(self.row, use_main_base=True), candidate))
+        for invalid in (
+            dict(event, loop=240),
+            dict(event, loop=481),
+            dict(event, source="Marine"),
+            dict(event, kind="product"),
+            dict(event, before=[[[239, 42, 40]], [[240, 45, 42]]]),
+            dict(event, before=[[[240, 41, 40]], [[240, 45, 42]]]),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(
+                    list(prior_pairs("g", self.game, [invalid], Counter()))
+                )
 
     def test_parallel_and_research(self):
         scenes = self.scenes()
