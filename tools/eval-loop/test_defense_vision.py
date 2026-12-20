@@ -6,10 +6,42 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import defense_vision as vision
-from observe_workers import BUILD, force_frame
+from observe_workers import BUILD, force_frame, save_frames
 
 
 class CaptureTests(unittest.TestCase):
+    def test_frames_are_written_before_requesting_the_next_observation(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "replay.json.gz"
+            metadata = {"game": {"side": 1}, "build": BUILD, "map_sha256": "map"}
+
+            def observations():
+                sample = {"tick": 0, "units": []}
+                yield sample
+                self.assertFalse(output.exists())
+                sample["tick"] = 16
+                yield sample
+
+            self.assertEqual(save_frames(output, metadata, observations()), (2, 0, 16))
+            with self.assertRaises(FileExistsError):
+                save_frames(output, {}, iter([{"tick": 32}]))
+            with gzip.open(output) as stream:
+                frames = [{"tick": 0, "units": []}, {"tick": 16, "units": []}]
+                self.assertEqual(json.load(stream), dict(metadata, frames=frames))
+
+    def test_broken_stream_never_publishes_a_prefix(self):
+        def broken():
+            yield {"tick": 0}
+            raise ConnectionError("interrupted")
+
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "replay.json.gz"
+            with self.assertRaises(ConnectionError):
+                save_frames(output, {}, broken())
+            with self.assertRaisesRegex(ValueError, "no observations"):
+                save_frames(output, {}, iter(()))
+            self.assertEqual(list(Path(root).iterdir()), [])
+
     def test_use_only_visible_units_and_our_observer(self):
         def unit(tag, alliance=4, display=1, fake=False):
             return NS(

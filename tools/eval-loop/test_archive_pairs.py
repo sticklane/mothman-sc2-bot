@@ -3,10 +3,12 @@ import tempfile
 import unittest
 from collections import Counter, defaultdict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from archive_pairs import compare, matcher, recover, scan
 from archive_review import review
-from archive_vision import perspectives
+from archive_vision import capture_job, perspectives
 from interactions import windows
 from observe_workers import BUILD
 from pair_audit import add_reference
@@ -121,6 +123,29 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(result["attacks"][0]["loss"], "short")
         with self.assertRaisesRegex(ValueError, "mismatch"):
             review(job, capture, dict(game, sha="changed"), data, {})
+
+    def test_retry_only_revisits_failed_observations(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("archive_vision.capture") as capture,
+        ):
+            args = SimpleNamespace(out=Path(root))
+            job = {"mid": "abc-1", "end": 40}
+            error = args.out / "abc-1.error"
+            capture_job(args, job, retry_failed=True)
+            capture.assert_not_called()
+            capture.side_effect = ConnectionError("worker stopped")
+            capture_job(args, job)
+            self.assertIn("worker stopped", error.read_text())
+            capture_job(args, job)
+            capture.assert_called_once()
+            capture.side_effect = None
+            capture_job(args, job, retry_failed=True)
+            self.assertFalse(error.exists())
+            self.assertEqual(capture.call_args.args[1]["sample_ticks"], [0, 16, 32])
+            (args.out / "abc-1.json.gz").touch()
+            capture_job(args, job)
+            self.assertEqual(capture.call_count, 2)
 
     def test_both_sides_of_self_play(self):
         self.assertEqual(perspectives(["Mothman-X", "Mothman-Z"]), [1, 2])

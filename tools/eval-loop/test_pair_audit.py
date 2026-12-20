@@ -1,7 +1,26 @@
+import base64
+import gzip
 import unittest
 
-from pair_audit import attack_pairs, compare_kills, indexed_frames, outcome, peers
+from pair_audit import (
+    attack_pairs,
+    compare_kills,
+    indexed_frames,
+    opening_stop,
+    outcome,
+    peers,
+    report_html,
+)
 from pair_drills import assessment, candidates
+
+
+class ReportTests(unittest.TestCase):
+    def test_compressed_report_round_trip(self):
+        payload = '{"name":"</script>星"}'
+        html = report_html(payload)
+        self.assertNotIn(payload, html)
+        encoded = html.split("atob('", 1)[1].split("')", 1)[0]
+        self.assertEqual(gzip.decompress(base64.b64decode(encoded)), payload.encode())
 
 
 def actor(tag, x, enemy=False, target=0, blip=False):
@@ -25,6 +44,15 @@ def actor(tag, x, enemy=False, target=0, blip=False):
 
 
 class PairAuditTests(unittest.TestCase):
+    def test_terminal_observation_is_never_imputed(self):
+        self.assertEqual(opening_stop({0: {}, 16: {}}, 33), 32)
+        self.assertEqual(opening_stop({0: {}, 16: {}}, 29), 29)
+        for end in (48, 50000):
+            with self.assertRaisesRegex(ValueError, "missing opening"):
+                opening_stop({0: {}, 16: {}}, end)
+        with self.assertRaisesRegex(ValueError, "missing opening"):
+            opening_stop({}, 1)
+
     def test_unseen_targets_are_kept_separate_from_fights(self):
         a = {"seed": 5, "map": "A", "opening": {}, "spawn": [1], "first_contact": 36}
         b = dict(a, first_contact=None)

@@ -326,32 +326,49 @@ def capture(args, game):
             wire = args.out / str(mid)
             wire.mkdir()
             samples = sorted(wire_ticks.union(samples))
-        frames = list(
-            observe(
-                rpc,
-                path,
-                level,
-                game,
-                sample_ticks=samples,
-                exact=samples is not None,
-                wire=wire,
-                wire_ticks=wire_ticks,
-            )
+        frames = observe(
+            rpc,
+            path,
+            level,
+            game,
+            sample_ticks=samples,
+            exact=samples is not None,
+            wire=wire,
+            wire_ticks=wire_ticks,
         )
-    if not frames:
-        raise ValueError("no observations")
-    dest = args.out / f"{mid}.json.gz"
-    with gzip.open(dest, "xt") as stream:
-        json.dump(
-            {
-                "game": game,
-                "frames": frames,
-                "build": BUILD,
-                "map_sha256": hashlib.sha256(level).hexdigest(),
-            },
-            stream,
-        )
-    print(mid, len(frames), frames[0]["tick"], frames[-1]["tick"], flush=True)
+        metadata = {
+            "game": game,
+            "build": BUILD,
+            "map_sha256": hashlib.sha256(level).hexdigest(),
+        }
+        stats = save_frames(args.out / f"{mid}.json.gz", metadata, frames)
+    print(mid, *stats, flush=True)
+
+
+def save_frames(dest, metadata, frames):
+    """Keep only the current frame in memory and publish a complete gzip once."""
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        pending = Path(folder) / "capture.gz"
+        with gzip.open(pending, "xt", compresslevel=2) as stream:
+            stream.write('{"frames":[')
+            first = last = None
+            count = 0
+            for sample in frames:
+                if count:
+                    stream.write(",")
+                else:
+                    first = sample["tick"]
+                stream.write(json.dumps(sample, separators=(",", ":")))
+                last = sample["tick"]
+                count += 1
+            if not count:
+                raise ValueError("no observations")
+            stream.write("]")
+            for key, value in metadata.items():
+                stream.write("," + json.dumps(key) + ":" + json.dumps(value))
+            stream.write("}")
+        os.link(pending, dest)
+    return count, first, last
 
 
 def order_ticks(game):

@@ -1,0 +1,55 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mining line defense | Mothman</title>
+<style>
+*{box-sizing:border-box}body{background:#101a24;color:#edf3ff;margin:auto;padding:32px 22px 70px;max-width:1150px;font:16px/1.5 system-ui}
+h1{font-size:clamp(26px,4vw,42px);line-height:1.15;margin:12px 0}p{max-width:85ch;color:#c4d1df}
+small,label{color:#a9bed2}header small,b{color:#7ce2c5}section,form,summary{display:grid;gap:14px;grid-template-columns:repeat(3,minmax(0,1fr))}
+section{margin:26px 0}article,details{background:#182836;border:1px solid #304555;border-radius:9px;padding:16px}article b{display:block;font-size:26px}article span{display:block;height:6px;margin:12px 0;background:#304555;border-radius:4px}i{display:block;background:#f2ad78;height:100%;border-radius:4px}
+select,input{display:block;width:100%;border:1px solid #587086;color:#edf3ff;background:#142230;font:inherit;padding:9px;border-radius:6px}
+details{margin:8px 0;overflow-wrap:anywhere}summary{cursor:pointer;grid-template-columns:1.1fr 1.4fr 1.1fr .65fr}summary:hover{color:#7ce2c5}summary strong{color:#ffc396;text-align:right}footer{margin-top:32px}
+@media(max-width:710px){section,form,summary{grid-template-columns:1fr;gap:6px}body{padding:18px 14px}summary strong{text-align:left}article{padding:12px}}
+</style>
+<header><small>MOTHMAN &nbsp; / &nbsp; LADDER REVIEW</small>
+<h1>Who was near the workers when the attack arrived?</h1>
+<p id="coverage"></p></header>
+<form onsubmit="return false">
+<label>Game result<select id="result"><option value="">All results</option><option>WIN</option><option>LOSS</option><option>TIE</option></select></label>
+<label>Find a bot, opponent, unit or game<input type="search" id="query"></label>
+<label>Other pressure<select id="pressure"><option value="">All visits</option><option value="attack">Attack orders elsewhere</option><option value="parallel">Two bases under pressure</option><option value="none">No observed attack elsewhere</option></select></label>
+</form>
+<section id="cards"></section>
+<label>Show visits<select id="group"><option value="">All three groups</option><option value="away">Ground fighters elsewhere only</option><option value="local">Ground fighters nearby</option><option value="none">No tracked ground fighters</option></select></label>
+<p id="count"></p><div id="visits"></div>
+<footer><small>Each visit starts with at least three visible ground fighters within 15 tiles of a completed, grounded town hall with workers nearby. A new visit requires a gap longer than 20 seconds. The roster covers selected ground attackers. Air support, static defense and travel time can change the response. An attack elsewhere requires an active order and a visible target outside the base area. Missing orders cannot establish that a unit was idle. A credited death can occur after the worker leaves. Compare similar attackers and defenses before attributing a difference to positioning.</small></footer>
+<script>
+const games=/*data*/;
+const $=id=>document.getElementById(id);
+const esc=text=>String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const troops=army=>Object.entries(army).map(([name,n])=>n+' '+name).join(', ')||'None';
+const labels={away:'Ground fighters elsewhere only',local:'Ground fighters nearby',none:'No tracked ground fighters'};
+const rows=games.flatMap(g=>g.contacts.map(c=>({g,c,role:Object.keys(c.local).length?'local':Object.keys(c.elsewhere).length?'away':'none'})));
+$('coverage').textContent='First ten minutes of '+games.length+' games. Each card shows how often at least one nearby worker died to enemy action in the next 20 seconds. Orange bars show that share. Short observations are listed separately.';
+function render(){
+ const q=$('query').value.toLowerCase().trim().split(/\s+/);
+ const data=rows.filter(({g,c})=>{
+ const words=[g.name,g.enemy,g.mid,troops(c.attack),troops(c.local),troops(c.elsewhere)].join(' ').toLowerCase();
+ return (!$('result').value||g.outcome===$('result').value)&&q.every(w=>words.includes(w))&&(!( $('pressure').value)||({attack:c.away_attacks.length,parallel:c.parallel,none:!c.away_attacks.length})[$('pressure').value]);
+ });
+ $('cards').innerHTML=Object.entries(labels).map(([role,title])=>{
+ const set=data.filter(r=>r.role===role&&r.c.lost!==null), hit=set.filter(r=>r.c.lost.length).length;
+ const pct=set.length?100*hit/set.length:0;
+ return '<article>'+title+'<b>'+(set.length?hit+' / '+set.length:'No full observations')+'</b><span><i style="width:'+pct+'%"></i></span><small>'+ (set.length?pct.toFixed(1)+'% of visits with a worker loss':'')+'</small></article>';
+ }).join('');
+ const shown=data.filter(r=>!$('group').value||r.role===$('group').value).sort((a,b)=>(b.c.lost?.length??-1)-(a.c.lost?.length??-1));
+ $('count').textContent=shown.length+' visits across '+new Set(shown.map(r=>r.g.mid)).size+' games, including '+shown.filter(r=>r.c.lost===null).length+' short windows. Sorted by worker losses. Expand a visit for evidence.';
+ $('visits').innerHTML=shown.map(({g,c,role})=>{
+ const sec=Math.floor(c.tick/22.4);
+ return '<details><summary><span>▸ '+esc(g.name)+' · '+esc(g.outcome)+'<br><small>'+g.mid+' · '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')+'</small></span><span>'+esc(troops(c.attack))+'</span><small>'+labels[role]+'</small><strong>'+(c.lost===null?'Short window':c.lost.length+' / '+c.workers.length+' lost')+'</strong></summary>'+
+ '<p>Against '+esc(g.enemy)+' on '+esc(g.map)+'. Loop '+c.tick+' at ('+c.xy.map(x=>x.toFixed(1)).join(', ')+'). '+(c.parallel?'Another base was under pressure.':'')+'</p>'+
+ '<p>Nearby ground fighters · '+esc(troops(c.local))+'<br>Elsewhere · '+esc(troops(c.elsewhere))+'<br>Visible attack orders elsewhere · '+c.away_attacks.length+'</p>'+
+ '<small>Town hall '+c.hall+' · Worker tags lost · '+(c.lost===null?'Unknown':c.lost.join(', ')||'None credited')+'<br>Replay '+esc(g.sha)+'</small></details>';
+ }).join('');
+}
+for(const id of ['group','pressure','query','result'])$(id).oninput=render;
+render();
+</script></html>

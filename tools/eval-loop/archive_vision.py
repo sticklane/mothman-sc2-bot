@@ -51,9 +51,11 @@ def stage(work, maps):
     dest = work / "vision/in"
     dest.mkdir(parents=True, exist_ok=True)
     (work / "vision/out").mkdir(exist_ok=True)
+    # Keep staged sources current for worker launches after an upgrade.
     for script in ("observe_workers.py", "archive_vision.py"):
-        if not (dest / script).exists():
-            shutil.copy(Path(__file__).with_name(script), dest)
+        source = Path(__file__).with_name(script).read_text()
+        if not (dest / script).exists() or (dest / script).read_text() != source:
+            save(dest / script, source)
     with sqlite3.connect(f"file:{work}/archive.sqlite?mode=ro", uri=True) as db:
         paths = dict(db.execute("select sha,path from files"))
     queue = dest / "queue.json"
@@ -110,7 +112,27 @@ def stage(work, maps):
     publish()
 
 
-def run(shard, workers):
+def capture_job(args, job, *, retry_failed=False):
+    mid = job["mid"]
+    target = args.out / f"{mid}.json.gz"
+    error = args.out / f"{mid}.error"
+    if target.exists() or error.exists() != retry_failed:
+        return
+    game = dict(
+        job,
+        capture_forces=True,
+        capture_pairs=True,
+        sample_ticks=list(range(0, job["end"], STEP)),
+    )
+    try:
+        capture(args, game)
+        if retry_failed:
+            error.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - isolate engine failures
+        error.write_text(repr(exc)[:500])
+
+
+def run(shard, workers, *, retry_failed=False):
     args = SimpleNamespace(
         input=Path("/input"),
         maps=Path("/maps"),
@@ -121,26 +143,9 @@ def run(shard, workers):
     while True:
         queue = json.loads((args.input / "queue.json").read_text())
         for job in queue[shard::workers]:
-            mid = job["mid"]
-            target = args.out / f"{mid}.json.gz"
-            error = args.out / f"{mid}.error"
-            if target.exists() or error.exists():
-                continue
-            pending = args.out / f".work-{shard}"
-            pending.mkdir(exist_ok=True)
-            tmp = pending / target.name
-            tmp.unlink(missing_ok=True)
-            game = dict(
-                job,
-                capture_forces=True,
-                capture_pairs=True,
-                sample_ticks=list(range(0, job["end"], STEP)),
-            )
-            try:
-                capture(SimpleNamespace(**{**vars(args), "out": pending}), game)
-                tmp.replace(target)
-            except Exception as exc:  # noqa: BLE001 - isolate engine failures
-                error.write_text(repr(exc)[:500])
+            capture_job(args, job, retry_failed=retry_failed)
+        if retry_failed:
+            return
         time.sleep(300)
 
 
@@ -150,10 +155,17 @@ if __name__ == "__main__":
     modes.add_argument("--stage", type=Path)
     modes.add_argument("--shard", type=int)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Run one pass over failed captures only",
+    )
     parser.add_argument("--maps", type=Path)
     parser.add_argument("--watch", type=int, default=0)
     params = parser.parse_args()
     if params.stage:
+        if params.retry_failed:
+            parser.error("--retry-failed requires --shard")
         if not params.maps or not params.maps.is_dir():
             parser.error("--stage requires --maps")
         while True:
@@ -162,6 +174,6 @@ if __name__ == "__main__":
                 break
             time.sleep(params.watch)
     elif 0 <= params.shard < params.workers:
-        run(params.shard, params.workers)
+        run(params.shard, params.workers, retry_failed=params.retry_failed)
     else:
         parser.error("invalid shard")

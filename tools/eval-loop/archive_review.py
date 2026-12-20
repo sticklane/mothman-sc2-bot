@@ -12,6 +12,7 @@ from pathlib import Path
 from archive_pairs import matcher
 from drill_comparison import RADIUS
 from interactions import windows
+from line_support import contacts
 from observe_workers import BUILD
 from pair_audit import (
     STEP,
@@ -67,8 +68,11 @@ def review(job, capture, game, data, matchers):
     kills = compare_kills(windows(data, RADIUS), frames, side, stop)
     deaths = {e[4]: e[0] for e in data["events"] if e[1] == "kill"}
     attacks = list(attack_pairs(frames, side))
+    lines = list(contacts(frames, deaths, stop))
     counts = Counter(
         views=1,
+        line_visits=len(lines),
+        parallel_visits=sum(x["parallel"] for x in lines),
         truncated=int(stop < end),
         kills=len(kills),
         seen_before=sum(e["last_seen"] is not None for e in kills),
@@ -90,6 +94,7 @@ def review(job, capture, game, data, matchers):
     return {
         "job": job,
         "stop": stop,
+        "lines": lines,
         "counts": counts,
         "kills": kills,
         "attacks": attacks,
@@ -120,7 +125,7 @@ def process(work, matchers, revision):
                 continue
             capture = root / "out" / (mid + ".json.gz")
             site = work / "sites" / (key + ".json.gz")
-            if (root / "out" / (mid + ".error")).exists():
+            if not capture.exists() and (root / "out" / (mid + ".error")).exists():
                 status["capture_errors"] += 1
                 continue
             if not capture.exists():
@@ -168,7 +173,7 @@ if __name__ == "__main__":
     revision = None
     while True:
         keys = reference_keys(args.work)
-        current = hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+        current = hashlib.sha256(json.dumps([2, keys]).encode()).hexdigest()
         if current != revision:
             indexes = references(args.work, keys)
             revision = current

@@ -2029,3 +2029,18 @@ python3 -B tools/eval-loop/archive_review.py "$work" --watch 60
 ```
 
 Read `vision/staged.json` for eligibility and `vision/progress.json` for reviewed perspectives. Each full-game observation samples every 16 loops under player vision. Count the first observed active attack per ordered pair of tags. Check both tags for credited losses over the next 224 loops. A short follow-up stays separate. The absence of a credited loss cannot establish survival. Inspect `vision/reviews/` for individual orders, simultaneous centers, pro links and the observation cutoff. Check `vision/excluded.json`, `vision/out/*.error` and the `reviews` table in `vision/comparisons.sqlite` for gaps. Inspect the actual visible units before using a replay of a debug drill whose setup may have failed to reproduce.
+
+The observer streams frames to a compressed file and publishes it only after the last frame. For a failed capture, inspect the error and worker logs first. After correcting the problem, run the same container command for the affected shard with a new container name and append `--retry-failed` after `--workers 4`. Keep the shard count and output mount unchanged. The retry exits after one pass, skips completed files and clears the error on success.
+
+### Who was defending when the attackers arrived?
+
+The full-game review above writes mining line visits to `lines` in each review. For an interactive report on the opening study, set `study` to the completed `pair_audit.py --stage-all` directory with the original inputs, captures and local event index.
+
+```bash
+python3 -B tools/eval-loop/line_support.py "$study" --workers 4
+google-chrome "$study/line-support.html"
+```
+
+Start a visit when at least three visible ground fighters from the tracked roster are within 15 map units of a completed, grounded town hall with workers. Assign workers to the closest hall. Track overlapping attacks on separate bases and require a gap longer than 448 loops before recording another visit to the same hall. Record the roster before checking for enemy-credited deaths among those workers over the next 448 loops. Exclude short follow-ups from loss rates.
+
+Compare attackers, defenders and simultaneous demands before judging a response. A fighter elsewhere may already be occupied even without an attack order on a visible target. Air units, structures, terrain and time to return also matter. Inspect `line-support.json` for the nearby units and order targets. Cluster by replay when comparing outcomes.

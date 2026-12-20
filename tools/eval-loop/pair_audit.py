@@ -1,6 +1,7 @@
 """Compare tracker evidence with the bot's observations on the same replay tags."""
 
 import argparse
+import base64
 import gzip
 import hashlib
 import json
@@ -266,6 +267,16 @@ def outcome(row, deaths, stop):
     )
 
 
+def opening_stop(frames, end):
+    # SC2 can report the result at the final scheduled observation. Keep
+    # only the observed prefix and never bridge gaps earlier in the game.
+    observed = max(frames) + STEP if frames else 0
+    cutoff = min(END, end)
+    if not observed or (observed < cutoff and (end > END or end - observed >= STEP)):
+        raise ValueError("missing opening observations")
+    return min(cutoff, observed)
+
+
 def review_game(work, play, g, groups):
     mid, sha, side = g["mid"], g["sha"], g["side"]
     with gzip.open(work / "out" / f"{mid}.json.gz") as f:
@@ -284,9 +295,7 @@ def review_game(work, play, g, groups):
     ):
         raise ValueError(f"{mid} capture mismatch")
     frames = indexed_frames(capture["frames"])
-    if not frames or max(frames) + STEP < min(END, game["end"]):
-        raise ValueError(f"{mid} missing opening observations")
-    stop = min(END, game["end"])
+    stop = opening_stop(frames, game["end"])
     kills = compare_kills(windows(data, RADIUS), frames, side, stop)
     deaths = {e[4]: e[0] for e in data["events"] if e[1] == "kill"}
     mu = matchup(game, side)
@@ -305,6 +314,7 @@ def review_game(work, play, g, groups):
         "result": g["outcome"],
         "matchup": mu,
         "stop": stop,
+        "truncated": stop < min(END, game["end"]),
         "kills": kills,
         "attacks": attacks,
     }
@@ -322,11 +332,14 @@ def review(work, play, pairs):
     rows = [review_game(work, play, g, groups) for g in games]
     payload = json.dumps({"pro": stats, "games": rows}, separators=(",", ":"))
     save(work / "audit.json", payload)
+    save(work / "audit.html", report_html(payload))
+
+
+def report_html(payload):
+    # Avoid compiling the entire archive as one JavaScript object literal.
     html = Path(__file__).with_suffix(".html").read_text()
-    save(
-        work / "audit.html",
-        html.replace("/*payload*/", payload.replace("<", r"\u003c")),
-    )
+    data = gzip.compress(payload.encode(), compresslevel=3, mtime=0)
+    return html.replace("/*payload*/", base64.b64encode(data).decode())
 
 
 if __name__ == "__main__":

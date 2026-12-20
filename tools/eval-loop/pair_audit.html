@@ -12,7 +12,7 @@ select,input{font:inherit;width:100%;background:white;color:inherit;border:1px s
 summary{cursor:pointer}details{overflow-wrap:anywhere}button{padding:10px 16px;border:0;border-radius:5px;background:#08665d;color:white;margin:14px 0;font:inherit;cursor:pointer}
 </style>
 <header><small>MOTHMAN / AI ARENA</small><h1>What did the bot see before contact?</h1>
-<p id="intro"></p></header>
+<p id="intro">Loading the local replay archive…</p></header>
 <div class="grid"><label>Replay<select id="game"><option value="">All games</option></select></label>
 <label>Game result<select id="result"><option value="">Wins and losses</option><option>WIN</option><option>LOSS</option><option>TIE</option></select></label></div>
 <h2>Could we locate both units before the kill?</h2><div id="coverage" class="grid"></div>
@@ -27,7 +27,14 @@ summary{cursor:pointer}details{overflow-wrap:anywhere}button{padding:10px 16px;b
 <p>Examples share the matchup, local base context and two unit types. A direct example comes from a targeted order or a credited kill by that unit type. A change in separation alone gives a movement example. Starting rosters include units within 11 tiles of the midpoint. Worker and town hall counts are shown separately from the overlap calculation.</p>
 <p>Overlap is twice the shared combat count divided by the combined combat count, taking the lower side. The filter requires two thirds. Local visibility and pro tracker coverage differ. A high overlap does not establish equal upgrades, terrain, tactics or intent. Later losses on either tag may come from other units. Multiple pairs can share a casualty.</p></details>
 <script>
-const data=/*payload*/,el=id=>document.getElementById(id);
+const el=id=>document.getElementById(id);
+async function loadReport(){
+ const raw=atob('/*payload*/');
+ const bytes=Uint8Array.from(raw,ch=>ch.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new Response(stream).json();
+}
+function start(data){
 const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const time=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0');
 const title=g=>g.bot+' vs '+g.enemy+' · '+g.matchup+' · '+g.mid+' · '+g.result;
@@ -59,11 +66,18 @@ function render(){
  const near=rows.filter(([,a])=>close(a)),frames=new Set(near.map(([,a])=>a.peers.direct.key+':'+a.peers.direct.loop));
  el('stats').textContent=rows.length+' distinct attack pairs. '+near.length+' had similar rosters across '+frames.size+' distinct pro frames.';
  const terms=el('query').value.toLowerCase().trim().split(/\s+/),mode=el('kind').value;
- const filtered=rows.filter(([g,a])=>(!mode||({parallel:a.centers.length>1,three:a.centers.length>2,close:close(a),neither:a.loss==='neither',own:a.loss==='own',gap:!a.peers.direct})[mode])&&terms.every(t=>[title(g),...a.pair,...Object.values(a.peers).flatMap(p=>p.players)].join(' ').toLowerCase().includes(t)));
+ function matches(g,a){
+  if(!terms[0])return true;
+  a.search??=[title(g),...a.pair,...Object.values(a.peers).flatMap(p=>p.players)].join(' ').toLowerCase();
+  return terms.every(t=>a.search.includes(t));
+ }
+ const filtered=rows.filter(([g,a])=>(!mode||({parallel:a.centers.length>1,three:a.centers.length>2,close:close(a),neither:a.loss==='neither',own:a.loss==='own',gap:!a.peers.direct})[mode])&&matches(g,a));
  el('found').textContent='Showing '+Math.min(filtered.length,count)+' of '+filtered.length+' pairs';
  el('items').innerHTML=filtered.slice(0,count).map(item).join('');
  el('more').hidden=count>=filtered.length;
 }
 for(const id of ['game','query','kind','result'])el(id).oninput=()=>{count=25;render()};
 el('more').onclick=()=>{count+=50;render()};render();
+}
+loadReport().then(start).catch(e=>{el('intro').textContent='Unable to open the local report. '+e.message;});
 </script></html>
