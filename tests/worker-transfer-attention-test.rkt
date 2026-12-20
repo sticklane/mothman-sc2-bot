@@ -182,6 +182,36 @@
   (check-equal? (hash-remove joined 39) after)
   (check-equal? (hash-keys (worker-sat-state-idle-last-loop state)) '(41)))
 
+(test-case "An idle retry cannot repeatedly take the only gather click from waiting miners"
+  (define state (make-worker-sat-state))
+  (define patches '(100 101 102 103 104 105))
+  (define tags (range 41 53))
+  (define issued
+    (for/fold ([served '()]) ([age (in-range 0 164 4)])
+      ;; All workers still report idle. A click is available less often
+      ;; than a retry, and unit order changes between observations.
+      ;; Three miners with lower tags become idle after the original queue.
+      ;; None have ever been issued a gather, so last order time cannot
+      ;; distinguish them from the groups still waiting for a first click.
+      (define present (if (zero? age) tags (append '(38 39 40) tags)))
+      (define roster (if (even? (quotient age 4)) present (reverse present)))
+      (define ds
+        (evaluate-worker-saturation-policy!
+         state #:loop (+ start age) #:race 'Zerg #:minerals 200 #:gas 100 #:gas-buildings '()
+         #:closed-loop? #t
+         #:workers (for/list ([t roster]) (sat-worker-info t 'drone 66.0 153.0 0 0 #f #f #f #f))
+         #:bases (list (sat-base-info 1 'hatchery 65.5 149.5 #t #f 0 12 #f patches))
+         #:minerals-fields (for/list ([t patches])
+                             (sat-mineral-info t (+ 65.0 (- t 100)) 154.5 900 1 #t))))
+      (define admitted
+        (and (zero? (modulo age 40))
+             (for/first ([d ds] #:when (eq? (sat-directive-reason d) 'idle-worker-recovery))
+               (sat-directive-unit-tags d))))
+      (commit-worker-saturation-directives!
+       state (and admitted (for/list ([t admitted]) (cons t 3666))))
+      (if admitted (append served (list admitted)) served)))
+  (check-equal? issued '((41 42 43) (44 45 46) (47 48 49) (50 51 52) (38 39 40))))
+
 (test-case "Overflow groups sharing a patch and evacuees keep their separate requests"
   (for ([evacuate? '(#t #f)])
     (define state (make-worker-sat-state))

@@ -375,6 +375,7 @@
 (define PENDING-SAT-COMMITS-HT (make-weak-hasheq))
 (define MIN-STARVED-LATCH-HT (make-weak-hasheq))
 ;; Unsent patch choices are neither cooldowns nor mining assignments.
+(struct idle-request (base patch since))
 (define idle-proposals (make-weak-hasheq))
 
 (define (sat-sig-admitted? emitted-cmd-sigs actor-tag ability-id)
@@ -2200,13 +2201,26 @@
         (define (pending-groups dkey entries)
           (define (pending-batch entry)
             (define old (hash-ref previous-idle (sat-worker-info-tag (car entry)) #f))
-            (and old (= (car old) dkey)
+            (and old (= (idle-request-base old) dkey)
                  (for/or ([m (in-list (cdr entry))])
-                   (and (= (sat-mineral-info-tag m) (cdr old)) old))))
+                   (and (= (sat-mineral-info-tag m) (idle-request-patch old)) old))))
           (define-values (waiting fresh) (partition pending-batch entries))
           ;; Each batch shares one proposal. Two batches sent to the same
           ;; patch can be separated by other claims on the line.
-          (append (group-by pending-batch waiting eq?) (list fresh)))
+          ;; Rebuild an empty line in arrival order. Otherwise a small
+          ;; click budget repeatedly serves the lowest tags while the last
+          ;; miners never receive their first order. Keep established lines
+          ;; stable so miners already in flight retain their slots.
+          (define batches (group-by pending-batch waiting eq?))
+          (define restart?
+            (and (pair? batches) (pair? (cdr batches))
+                 (for/or ([th (in-list online-ready-townhalls)])
+                   (and (= (sat-base-info-tag th) dkey)
+                        (zero? (th-effective-assigned th))
+                        (zero? (th-workers-targeting-mins th))))))
+          (define (since group)
+            (idle-request-since (hash-ref previous-idle (sat-worker-info-tag (caar group)))))
+          (append (if restart? (sort batches < #:key since) batches) (list fresh)))
         (for* ([(dkey grp-rev) (in-hash idle-by-dst)]
                [group (in-list (pending-groups dkey (reverse grp-rev)))])
           (let slice-loop ([rem group])
@@ -2216,10 +2230,10 @@
               (define best (pick-best-slot-patch lead clear))
               (define old (hash-ref previous-idle (sat-worker-info-tag lead) #f))
               (define best-min
-                (or (and old (= (car old) dkey)
-                         (<= (hash-ref patch-worker-counts (cdr old) 0)
+                (or (and old (= (idle-request-base old) dkey)
+                         (<= (hash-ref patch-worker-counts (idle-request-patch old) 0)
                              (add1 (hash-ref patch-worker-counts (sat-mineral-info-tag best) 0)))
-                         (findf (lambda (m) (= (sat-mineral-info-tag m) (cdr old))) clear))
+                         (findf (lambda (m) (= (sat-mineral-info-tag m) (idle-request-patch old))) clear))
                     best))
               (define bmtag (sat-mineral-info-tag best-min))
               ;; End the batch at an incompatible route. The next worker
@@ -2229,7 +2243,12 @@
                           #:break (not (memq best-min (cdr entry))))
                   1))
               (define-values (chunk rest) (split-at rem k))
-              (define proposal (cons dkey bmtag))
+              ;; Split groups keep their place. A new route starts a new wait.
+              (define proposal
+                (idle-request dkey bmtag
+                              (if (and old (= (idle-request-base old) dkey)
+                                       (= (idle-request-patch old) bmtag))
+                                  (idle-request-since old) cur-loop)))
               (define wtags
                 (for/list ([entry (in-list chunk)])
                   (define wtag (sat-worker-info-tag (car entry)))
