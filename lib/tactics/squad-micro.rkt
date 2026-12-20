@@ -17,6 +17,7 @@
          racket/list
          racket/math
          "../sc2-game-constants.rkt"
+         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
          "../perception/frame-perception.rkt"
          "../perception/caster-roles.rkt"
          (only-in "../sc2-common.rkt" unit-in-stasis?)
@@ -36,6 +37,7 @@
                   MORPH-LIBERATOR-AG-ABILITY-ID
                   unit-mode-tracker-set-owm-enemy-counts!)
          (only-in "pro-spellcaster-micro.rkt"
+                  STALKER-BLINK-MAX-RANGE
                   plan-stalker-blink-micro
                   plan-mutalisk-magic-box
                   clone-spell-claims
@@ -10959,6 +10961,43 @@
     (values (flmax (fl- b-cx vp-hw0) (flmin (fl+ b-cx vp-hw0) x0))
             (flmax (fl- b-cy vp-hh0) (flmin (fl+ b-cy vp-hh0) y0))))
 
+  ;; Averaging a wing's escape points can put the shared click in a chasm.
+  ;; Check only the landing. Blink can cross unwalkable cells.
+  (define (escape-landing dirs x y)
+    (define walk (frame-perception-pathing-ref fp))
+    (cond
+      [(or (not walk)
+           (not (andmap (lambda (d) (eq? (spell-directive-pattern-name d)
+                                          'stalker-blink-downhill-escape)) dirs))
+           (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
+       (cons x y)]
+      [else
+       (define origins
+         (for/list ([d (in-list dirs)])
+           (define u (fp-ally-unit-by-tag fp (spell-directive-caster-tag d)))
+           (define-values (ux uy) (uh-xy u x y))
+           (cons ux uy)))
+       ;; Keep at least half of every planned displacement along its exit
+       ;; direction. Bound the search by half the physical Blink range.
+       (define radius
+         (fl* 0.5 (for/fold ([r STALKER-BLINK-MAX-RANGE]) ([p (in-list origins)])
+                    (flmin r (dist2d x y (car p) (cdr p))))))
+       (define (cells v)
+         (in-range (max 0 (exact-floor (- v radius))) (add1 (exact-floor (+ v radius)))))
+       (for*/fold ([best #f] [limit radius] #:result best)
+                  ([ix (cells x)] [iy (cells y)])
+         (define bx (+ ix 0.5))
+         (define by (+ iy 0.5))
+         (define offset (dist2d bx by x y))
+         (if (and (fl<= offset limit)
+                  (fl<= (flabs (fl- bx b-cx)) vp-hw0)
+                  (fl<= (flabs (fl- by b-cy)) vp-hh0)
+                  (grid-cell-positive? (walk ix iy))
+                  (for/and ([p (in-list origins)])
+                    (fl<= (dist2d bx by (car p) (cdr p)) STALKER-BLINK-MAX-RANGE)))
+             (values (cons bx by) offset)
+             (values best limit)))]))
+
   ;; Lazily extract flat unit/building lists at most once per tick (excluding creep tumors) when wall/HG/magicbox needs them
   (define cached-ally-bldgs #f)
   (define cached-enemy-units #f)
@@ -11470,10 +11509,13 @@
             (define raw-bx (fl/ (for/fold ([s 0.0]) ([d (in-list w-dirs)]) (fl+ s (to-fl (spell-directive-target-x d) b-cx))) wn))
             (define raw-by (fl/ (for/fold ([s 0.0]) ([d (in-list w-dirs)]) (fl+ s (to-fl (spell-directive-target-y d) b-cy))) wn))
             (define-values (vbx vby) (clamp-in-vp-xy raw-bx raw-by))
-            (when (fl<= (dist2d raw-bx raw-by vbx vby) 1.6) ; physics: only blink when plateau rim lies inside viewport
+            (define landing
+              (and (fl<= (dist2d raw-bx raw-by vbx vby) 1.6) ; physics: plateau rim inside viewport
+                   (escape-landing w-dirs vbx vby)))
+            (when landing
               (define wtags (map spell-directive-caster-tag w-dirs))
               (define bb (tactical-command-batch sid (if (= (length wtags) 1) 'single-caster 'viewport-box) #t
-                                                 'cast-point 'blink wtags 0 vbx vby #f))
+                                                 'cast-point 'blink wtags 0 (car landing) (cdr landing) #f))
               (for ([d (in-list w-dirs)])
                 (commit-admitted-spell-directive! claims-wf trial-wf d b-frame)
                 (hash-set! p0-haz-acted (spell-directive-caster-tag d) #t)

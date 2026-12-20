@@ -178,6 +178,51 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Retreat Blink checks the shared landing after grouping Stalkers"
+     (define army (list (mk-unit 11 'stalker 100 99 #:z 12)
+                        (mk-unit 12 'stalker 100 101 #:z 12)))
+     (define foes (list (mk-unit 31 'marine 104 100 #:z 12)))
+     (define (trial walk #:state [state (make-squad-ability-state)] #:frame [frame 14000])
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'retreat)
+       (set-squad-record-anchor-x! sq 100.0)
+       (set-squad-record-anchor-y! sq 100.0)
+       (for ([t '(11 12)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define fp
+         (build-frame-perception frame army (list (mk-bldg 9 'nexus 40 100)) foes '()
+                                 #:race 'Protoss #:map-grids (hasheq 'pathing-ref walk)))
+       (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'blink))
+               (step-squad-micro!
+                reg state fp (list (squad-view 'main-army 'retreat '(11 12) #f 100.0 100.0 12.0 #f))
+                (make-default-fairplay-tactical-budget
+                 #:frame frame #:cam-x 100.0 #:cam-y 100.0 #:camera-fixated? #t
+                 #:focused-squad-id 'main-army #:max-onscreen-batches 1 #:max-offscreen-batches 0)
+                (make-order-ledger) #:ally-upgrades '(blink))))
+     (define plain (trial #f))
+     (check-equal? (length plain) 1)
+     (check-equal? (trial (lambda (_x _y) 1)) plain)
+     (define b (car plain))
+     (define x (exact-floor (tactical-command-batch-target-x b)))
+     (define y (exact-floor (tactical-command-batch-target-y b)))
+     ;; Only one nearby cell can take both Stalkers. The intervening
+     ;; terrain is blocked, which rules out walking but permits Blink.
+     (define (ledge i j) (if (and (= i (add1 x)) (= j y)) 1 0))
+     (define adjusted (trial ledge))
+     (check-equal? (length adjusted) 1)
+     (check-equal? (sort (tactical-command-batch-unit-tags (car adjusted)) <) '(11 12))
+     (check-equal? (tactical-command-batch-target-x (car adjusted)) (+ x 1.5))
+     (check-equal? (tactical-command-batch-target-y (car adjusted)) (+ y 0.5))
+     ;; The closest tile to the click can still be beyond one caster's
+     ;; range. In that case keep both tags on a reachable tile.
+     (define edge-y (if (< y 100) 97 102))
+     (define (only-edge i j) (and (= i 92) (= j edge-y)))
+     (check-equal? (trial only-edge) '())
+     (check-equal? (trial (lambda (i j) (or (only-edge i j) (ledge i j)))) adjusted)
+     (define state (make-squad-ability-state))
+     (check-equal? (trial (lambda (_x _y) 0) #:state state) '())
+     (check-equal? (trial ledge #:state state #:frame 14004) adjusted))
+
    (test-case "A returning raider cannot take the defense group back to an enemy base"
      ;; One Hellion is near an enemy base. Four squad mates are home
      ;; with two Banshees. The registry assigned the home intercept.
