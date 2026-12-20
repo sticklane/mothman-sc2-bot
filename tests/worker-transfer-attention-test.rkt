@@ -14,13 +14,14 @@
 (define groups '((101 102 103) (104 105 106) (107 108 109)))
 (define (run-transfer #:urgent? [urgent? #t] #:order [order 0] #:protect [protect #f]
                       #:source [source '(175.0 79.0)] #:switch [switch #f]
+                      #:groups [batches groups] #:record [record void] #:busy [busy '()]
                       #:window [window 400])
   (define ctrl (make-human-attention-controller #:initial-cam-x 169.3 #:initial-cam-y 81.3))
   (define fp
     (build-frame-perception
      start
-     (for/list ([tag (append* groups)])
-       (hasheq 'id tag 'type 'scv 'x (first source) 'y (second source) 'order-ability-id order))
+     (for/list ([tag (append* batches)])
+       (hasheq 'id tag 'type 'scv 'x (first source) 'y (second source) 'order-ability-id (if (memv tag busy) 295 order)))
      (list (hasheq 'id 1 'type 'orbital-command 'x 175.0 'y 76.0 'build-progress 1.0)
            (hasheq 'id 4 'type 'orbital-command 'x 149.0 'y 74.0 'build-progress 1.0)
            (hasheq 'id 5 'type 'orbital-command 'x 119.0 'y 69.0 'build-progress 1.0)
@@ -28,7 +29,7 @@
            (hasheq 'id 2 'type 'command-center 'x 154.0 'y 104.0 'build-progress 1.0))
      '() '() #:race 'Terran))
   (define pending
-    (for/list ([tags groups] [patch (in-naturals 3004)])
+    (for/list ([tags batches] [patch (in-naturals 3004)])
       (sat-cmd->intent-cmd
        (sat-directive 'harvest-gather tags patch urgent? 'offline-base-evac)
        (+ 154.0 (- patch 3004)) 110.0 #:base-id 'base-5)))
@@ -66,6 +67,7 @@
       (define requested (findf (lambda (it) (= patch (intent-cmd-target-unit-tag it))) pending))
       (check-not-false requested)
       (check-equal? (fairplay-unit-cmd-unit-tags cmd) (intent-cmd-unit-tags requested))
+      (record age patch)
       (set! pending (remq requested pending))
       (set! sent (cons (- frame start) sent))))
   (when (equal? source '(119.0 69.0))
@@ -79,6 +81,24 @@
   (check-equal? (length sent) (length groups))
   (check-true (>= (first sent) URGENT-ECON-GLANCE-INTERVAL-LOOPS))
   (check-true (>= (- (last sent) (first sent)) URGENT-ECON-GLANCE-INTERVAL-LOOPS)))
+
+(test-case "A limited camera visit restarts the most idle workers first"
+  (define sent '())
+  (run-transfer #:groups '((101) (102 103 104) (105 106))
+                #:record (lambda (age patch) (set! sent (cons (cons age patch) sent))))
+  (check-equal? (length sent) 3)
+  (define first-visit (apply min (map car sent)))
+  (check-equal? (sort (for/list ([s sent] #:when (= (car s) first-visit)) (cdr s)) <)
+                '(3005 3006))
+  (check-equal? (cdar sent) 3004))
+
+(test-case "A large batch of busy workers cannot displace waiting idle workers"
+  (define sent '())
+  (run-transfer #:source '(154.0 108.0) #:groups '((101 102 103) (104) (105 106))
+                #:busy '(101 102 103) #:window 240
+                #:record (lambda (age patch) (set! sent (cons (cons age patch) sent))))
+  ;; Busy workers cannot earn the follow-up glance on their own.
+  (check-equal? (sort (map cdr sent) <) '(3005 3006)))
 
 (test-case "Routine saturation and workers with orders keep the regular glance budget"
   (check-equal? (run-transfer #:urgent? #f) '())

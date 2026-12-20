@@ -1461,7 +1461,7 @@
 
 ;; Coalesces same-base on-screen `'macro-sat` intents that share `(ability-id, target-kind, target-unit-tag, queue?)`
 ;; into multi-worker box-click intents before enforcing `selection-batcher-base-sat-ready?`.
-(define (coalesce-base-sat-intents sat-intents)
+(define (coalesce-base-sat-intents sat-intents waiting)
   (define buckets (make-hash))
   (define key-order-rev '())
   (for ([it (in-list sat-intents)])
@@ -1491,7 +1491,18 @@
             (struct-copy intent-cmd first-it
                          [priority best-prio]
                          [unit-tags merged-tags])))))
-  (sort coalesced < #:key intent-cmd-priority))
+  ;; When a visit cannot fit every click, prefer the click that
+  ;; restarts more idle workers within the same priority. Count only
+  ;; eligible workers left after viewport and selection checks.
+  (define (idle-count it)
+    (for/sum ([tag (in-list (intent-cmd-unit-tags it))]
+              #:when (hash-has-key? waiting tag))
+      1))
+  (define ranked
+    (if (> (length coalesced) MAX-COALESCED-SAT-BATCHES-PER-VISIT)
+        (sort coalesced > #:key idle-count #:cache-keys? #t)
+        coalesced))
+  (sort ranked < #:key intent-cmd-priority))
 
 (define (harvest-gather-intent? it)
   (and (eq? (intent-cmd-target-kind it) 'unit)
@@ -2067,7 +2078,8 @@
   (for ([grp (in-list (reverse onscreen-sat-base-order-rev))])
     (when (selection-batcher-base-sat-ready? sb grp frame)
       (define coalesced-sat
-        (coalesce-base-sat-intents (reverse (hash-ref onscreen-sat-by-base grp '()))))
+        (coalesce-base-sat-intents (reverse (hash-ref onscreen-sat-by-base grp '()))
+                                   current-workers))
       (define visit-batches
         (take coalesced-sat (min MAX-COALESCED-SAT-BATCHES-PER-VISIT (length coalesced-sat))))
       (when (pair? visit-batches)
