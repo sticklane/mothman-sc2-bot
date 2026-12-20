@@ -727,6 +727,10 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         worker.orders = [state(ability_id=3666)]
         a.observe_split_raid(obs, log, 4)
         self.assertNotIn("first_income_loop", log["economy"])
+        guard.orders.append(state(ability_id=18))
+        a.observe_split_raid(obs, log, 8)
+        a.observe_split_raid(obs, log, 12)
+        guard.orders.pop()
         score.collected_minerals = 85
         a.observe_split_raid(obs, log, 180)
         guard.orders = [state(ability_id=16, target_unit_tag=0, HasField=lambda _: True,
@@ -741,7 +745,9 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(log["final_hp_shield"], 0)
         self.assertEqual(log["lost_at"], 4)
         changes = log["defender_orders"]["12"]
-        self.assertEqual([c["elapsed"] for c in changes], [0, 4, 448])
+        self.assertEqual([c["elapsed"] for c in changes], [0, 4, 8, 180, 448])
+        self.assertEqual([c["queued"] for c in changes], [[], [], [18], [], []])
+        self.assertEqual(changes[1]["command"], changes[3]["command"])
         self.assertEqual(changes[-1]["command"], [16, 0, [8, 9]])
 
     def test_split_raid_reinforcement_needs_a_new_tag_and_accounts_for_its_value(self):

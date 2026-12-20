@@ -5,6 +5,9 @@ from approach_drills import (
     capture,
     cases,
     compare,
+    defender_trace,
+    first_differences,
+    hold_observations,
     matches,
     metrics,
     mixed_contact,
@@ -161,6 +164,50 @@ class TestApproach(unittest.TestCase):
         with self.assertRaises(ValueError):
             next(cases("test", sample, [float("nan"), 0]))
 
+    def test_hold_behind_attack_is_distinct_from_active_hold_and_unknown_queue(self):
+        track = [[t] for t in range(0, 24, 4)]
+        changes = [
+            {"elapsed": 0, "command": [23], "queued": []},
+            {"elapsed": 4, "command": [23], "queued": [18]},
+            {"elapsed": 12, "command": [18], "queued": [18]},
+            {"elapsed": 16, "command": [16], "queued": []},
+        ]
+        self.assertEqual(
+            hold_observations(track, changes),
+            {"first_loop": 4, "active": 1, "queued": 2, "samples": 6},
+        )
+        del changes[1]["queued"]
+        self.assertIsNone(hold_observations(track, changes))
+
+    def test_first_differences_match_duplicate_types_by_spawn_and_stop_at_death(self):
+        def trace(a, b, x, ability):
+            orders = [
+                {"elapsed": 0, "command": [23, 0, None]},
+                {"elapsed": 4, "command": [ability, 0, [x, 5]]},
+            ]
+            return defender_trace(
+                {
+                    "defenders": {
+                        a: [[0, 74, 0, 0, 160], [4, 74, x, 0, 150], [8, 74, x, 0, 150]],
+                        b: [[0, 74, 0, 1, 160]],
+                    },
+                    "defender_orders": {a: orders, b: orders},
+                }
+            )
+
+        base = trace("a", "b", 1, 18)
+        self.assertEqual(first_differences(base, trace("b", "a", 0.9, 18)), {})
+        other = trace("c", "d", 2, 16)
+        other[74, 0, 1].append((4, [3, 1], 16, None, 50))
+        diff = first_differences(base, other)
+        self.assertEqual(
+            diff["ability"],
+            {"unit": 74, "spawn": [0, 0], "loop": 4, "left": 18, "right": 16},
+        )
+        self.assertEqual(diff["position_one_tile"]["loop"], 4)
+        self.assertEqual(diff["target_one_tile"]["right"], [2, 5])
+        self.assertNotIn("hp_shield", diff)
+
     def test_mixed_defense_uses_local_sightings_once_and_preserves_other_bases(self):
         units = [
             [1, 0, "Nexus", 50.5, 80.5, 0, 0, True],
@@ -237,7 +284,7 @@ class TestApproach(unittest.TestCase):
             start_conditions(None, row)
 
     def test_cannot_credit_a_longer_warmup_to_the_bot(self):
-        def review(name, *, setups):
+        def review(name, *, setups, traces):
             setups["run"] = ({},)
             start = {"loop": 28 if name == "old" else 76, "reachable": 1}
             return {"build": "same", "cases": {"run": {"start": start}}}
@@ -251,7 +298,7 @@ class TestApproach(unittest.TestCase):
                 compare("new", "new", [], ["old"])
 
     def test_closed_wall_cannot_score_a_bot_change(self):
-        def review(name, *, setups):
+        def review(name, *, setups, traces):
             setups["run"] = ({},)
             return {"build": name, "cases": {"run": {"start": {"reachable": 0}}}}
 
@@ -262,7 +309,7 @@ class TestApproach(unittest.TestCase):
             compare("base", "trial")
 
     def test_partial_repeats_show_when_a_regression_reverses(self):
-        def review(name, *, setups):
+        def review(name, *, setups, traces):
             cases = {
                 "run": {
                     "reached_main": {"base": 0, "trial": 13, "base2": 14, "trial2": 0}[
@@ -286,7 +333,7 @@ class TestApproach(unittest.TestCase):
                 compare("base", "trial", [], ["base2"])
 
     def test_repeat_reports_noise_and_checks_the_reference(self):
-        def review(name, *, setups):
+        def review(name, *, setups, traces):
             setups["run"] = ({"id": "run"}, name == "shifted")
             score = {
                 "initial_defense": [

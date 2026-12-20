@@ -333,6 +333,42 @@ def matches(expected, actual):
     )
 
 
+def order_samples(track, changes):
+    """Expand order transitions only over the unit's observed lifetime."""
+    index = 0
+    for sample in track:
+        while index + 1 < len(changes) and changes[index + 1]["elapsed"] <= sample[0]:
+            index += 1
+        yield sample, changes[index]
+
+
+def hold_observations(track, changes):
+    """Count observations, not orders issued or time spent sealing a gap."""
+    active = queued = 0
+    first = None
+    if (
+        not changes
+        or changes[0]["elapsed"] != 0
+        or any("queued" not in c for c in changes)
+    ):
+        return None
+    for (tick, *_), order in order_samples(track, changes):
+        if order["command"][0] == 18:
+            active += 1
+        elif 18 in order["queued"]:
+            queued += 1
+        else:
+            continue
+        if first is None:
+            first = tick
+    return {
+        "first_loop": first,
+        "active": active,
+        "queued": queued,
+        "samples": len(track),
+    }
+
+
 def metrics(row, case, start):
     """Exclude failed spawns and interrupted obs before interpreting a defense."""
     evidence = row["raid_orders"]
@@ -477,6 +513,14 @@ def metrics(row, case, start):
             destination = actual.get(str(target), [target])[:2] if target else point
             initial.append([*track[0][1:], ability, destination])
         extra["initial_defense"] = sorted(initial)
+        extra["hold_observations"] = [
+            {
+                "unit": track[0][1],
+                "spawn": track[0][2:4],
+                "hold": hold_observations(track, orders[tag]),
+            }
+            for tag, track in sorted(tracks.items(), key=lambda item: item[1][0][1:4])
+        ]
     if tracks:
         survivors = [
             track[-1] for track in tracks.values() if track[-1][0] == case["max_loops"]
@@ -574,7 +618,56 @@ def start_differences(scores):
     return result
 
 
-def review(directory, *, setups=None):
+def defender_trace(evidence):
+    """Identify fighters by observed type and spawn, never by cross-game tag."""
+    tracks = evidence.get("defenders", {})
+    orders = evidence.get("defender_orders", {})
+    if len(tracks) < 2:
+        return {}
+    trace = {}
+    for tag, track in tracks.items():
+        key = tuple(track[0][1:4])
+        if key in trace:
+            raise ValueError("ambiguous defender spawn")
+        trace[key] = [
+            (t, [x, y], order["command"][0], order["command"][2], hp)
+            for (t, _, x, y, hp), order in order_samples(track, orders[tag])
+        ]
+    return trace
+
+
+def first_differences(left, right):
+    """Find where to start watching. A difference may also occur on the same build."""
+    found = {}
+    for key in sorted(left):
+        for (tick, xy, ability, point, hp), (_, other, action, target, health) in zip(
+            left[key], right[key]
+        ):
+            for field, a, b, changed in (
+                ("ability", ability, action, ability != action),
+                (
+                    "target_one_tile",
+                    point,
+                    target,
+                    point is not None
+                    and target is not None
+                    and math.dist(point, target) >= 1,
+                ),
+                ("position_one_tile", xy, other, math.dist(xy, other) >= 1),
+                ("hp_shield", hp, health, hp != health),
+            ):
+                if changed and (field not in found or tick < found[field]["loop"]):
+                    found[field] = {
+                        "loop": tick,
+                        "unit": key[0],
+                        "spawn": list(key[1:]),
+                        "left": a,
+                        "right": b,
+                    }
+    return found
+
+
+def review(directory, *, setups=None, traces=None):
     def read(name):
         return json.loads((directory / f"{name}.json").read_text())
 
@@ -601,6 +694,8 @@ def review(directory, *, setups=None):
     scores = {s["id"]: metrics(rows[s["id"]], s, starts[s["id"]]) for s in specs}
     for key, score in scores.items():
         score["start"] = start_conditions(directory, rows[key])
+        if traces is not None:
+            traces[key] = defender_trace(rows[key]["raid_orders"])
     if setups is not None:
         for spec in specs:
             k = spec["id"]
@@ -634,16 +729,18 @@ def review(directory, *, setups=None):
 def compare(before, after, repeats=(), candidate_repeats=()):
     """Reject different realized starting positions even if both were within setup tolerance."""
     original, current = {}, {}
-    control = review(before, setups=original)
-    trial = review(after, setups=current)
+    left, right = {}, {}
+    control = review(before, setups=original, traces=left)
+    trial = review(after, setups=current, traces=right)
 
     def collect(first, expected, directories, side):
         # Re-run only the uncertain cases. A different formation or clock is
         # a separate experiment, even when the scenario names match.
         runs = {k: [v] for k, v in first["cases"].items()}
+        traces = {k: [] for k in runs}
         for directory in directories:
-            setups = {}
-            repeat = review(directory, setups=setups)
+            setups, trace = {}, {}
+            repeat = review(directory, setups=setups, traces=trace)
             if (
                 repeat["build"] != first["build"]
                 or not setups
@@ -652,10 +749,12 @@ def compare(before, after, repeats=(), candidate_repeats=()):
                 raise ValueError(f"repeat needs the {side} build and identical starts")
             for k, score in repeat["cases"].items():
                 runs[k].append(score)
-        return runs
+                if trace.get(k):
+                    traces[k].append(trace[k])
+        return runs, traces
 
-    references = collect(control, original, repeats, "baseline")
-    candidates = collect(trial, current, candidate_repeats, "candidate")
+    references, base_traces = collect(control, original, repeats, "baseline")
+    candidates, trial_traces = collect(trial, current, candidate_repeats, "candidate")
     if original.keys() != current.keys():
         raise ValueError("different case sets")
     pairs = {}
@@ -690,6 +789,16 @@ def compare(before, after, repeats=(), candidate_repeats=()):
             pair["arrival_ranges_overlap"] = max(min(base), min(new)) <= min(
                 max(base), max(new)
             )
+        if left.get(k) and right.get(k):
+            pair["first_differences"] = {
+                "between_builds": first_differences(left[k], right[k]),
+                "baseline_repeats": [
+                    first_differences(left[k], t) for t in base_traces[k]
+                ],
+                "candidate_repeats": [
+                    first_differences(right[k], t) for t in trial_traces[k]
+                ],
+            }
         pairs[k] = pair
     return {"baseline": control["build"], "candidate": trial["build"], "cases": pairs}
 

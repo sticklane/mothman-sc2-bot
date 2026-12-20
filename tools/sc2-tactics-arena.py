@@ -3119,9 +3119,12 @@ def observe_split_raid(obs, evidence, elapsed):
         point = order.target_world_space_pos if order and order.HasField("target_world_space_pos") else None
         command = [order.ability_id if order else 0, order.target_unit_tag if order else 0,
                    [round(point.x, 2), round(point.y, 2)] if point else None]
+        # Automatic fire can put Attack ahead of Hold Position. A change
+        # behind the same attack target must also end the previous interval.
+        queued = [o.ability_id for o in unit.orders[1:]]
         changes = evidence.setdefault("defender_orders", {}).setdefault(key, [])
-        if not changes or changes[-1]["command"] != command:
-            changes.append({"elapsed": elapsed, "command": command,
+        if not changes or changes[-1]["command"] != command or changes[-1]["queued"] != queued:
+            changes.append({"elapsed": elapsed, "command": command, "queued": queued,
                             "hp_shield": unit.health + unit.shield,
                             "xy": [round(unit.pos.x, 2), round(unit.pos.y, 2)]})
     for group in (evidence, evidence.get("secondary", {})):
