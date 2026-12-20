@@ -493,6 +493,56 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         far.focus_check["target_reach"] = 4
         self.assertTrue(a.validate_scenarios([far]))
 
+    def test_structure_raid_requires_one_unambiguous_target(self):
+        a = self.arena
+        case = a.SkirmishSpec(
+            "raid", "Protoss", "Zerg", "Hold the Core",
+            [("cybernetics-core", 1, 0, 0), ("zealot", 1, 4, 4)],
+            [("zergling", 4, -5, -3)], p2_raid_target="cybernetics-core",
+        )
+        self.assertFalse(a.validate_scenarios([case]))
+        self.assertTrue(a._needs_isolated_batch(case))
+        case.p1_shields = {"zealot": 35}
+        self.assertFalse(a.validate_scenarios([case]))
+        for invalid in ({"probe": 35}, {"zealot": 0}, {"zealot": -1}, {"zealot": True}, {"zealot": float("nan")}):
+            case.p1_shields = invalid
+            self.assertTrue(a.validate_scenarios([case]))
+        case.p1_shields = {}
+        case.p2_units.append(("roach", 1, -5, -1))
+        self.assertTrue(a.validate_scenarios([case]))
+        case.p2_units.pop()
+        for invalid in ("pylon", "zealot", None):
+            case.p2_raid_target = invalid
+            self.assertTrue(a.validate_scenarios([case]))
+        case.p2_raid_target = "cybernetics-core"
+        case.p1_units.append(("cybernetics-core", 1, 5, 0))
+        self.assertTrue(a.validate_scenarios([case]))
+
+    def test_zergling_raid_uses_visible_building_then_defender_in_contact(self):
+        a = self.arena
+        core = _mk_proto_unit(a.UNIT_IDS["cybernetics-core"], 1, 3)
+        core.tag = 23
+        guard = _mk_proto_unit(a.UNIT_IDS["zealot"], 8, 0)
+        guard.is_flying, guard.radius = False, 0.5
+        ling = _mk_proto_unit(a.UNIT_IDS["zergling"], 0, 0)
+        ling.radius = 0.375
+        evidence = {}
+
+        def choose(loop, seen):
+            return a.raid_targets("cybernetics-core", [ling], seen, [], evidence, loop)
+
+        self.assertEqual(choose(0, [guard]), [])
+        self.assertEqual(choose(4, [guard, core]), [core])
+        self.assertEqual(evidence, {})
+        ling.orders = [types.SimpleNamespace(ability_id=23, target_unit_tag=23)]
+        self.assertEqual(choose(8, [guard, core]), [core])
+        guard.pos.x = 1
+        self.assertEqual(choose(12, [guard, core]), [guard])
+        guard.pos.x = 8
+        self.assertEqual(choose(16, [guard, core]), [core])
+        self.assertEqual(evidence, {"attack_loop": 8, "contact_loop": 12})
+        self.assertEqual(a.format_stream_jsonl_record({"raid_orders": evidence})["raid_orders"], evidence)
+
     def test_feint_measures_withdrawal_then_releases_units_to_attack_probes(self):
         a = self.arena
         specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)

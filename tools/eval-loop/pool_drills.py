@@ -50,10 +50,20 @@ def cases(angle, post="gap"):
             )
 
 
-def prepare(dest, angle, post="gap"):
+def prepare(dest, angle, post="gap", raid_core=False, shields=None, core_hp=None):
     starts, rows = {}, []
     for start, case in cases(angle, post):
         starts[case["id"]] = start
+        if shields is not None:
+            case["p1_shields"] = {"zealot": shields}
+        if core_hp is not None:
+            # SC2 4.10 ignored a zero shield override on a completed Core.
+            # Use one point and verify it in the first observation.
+            case.setdefault("p1_shields", {})["cybernetics-core"] = 1
+            case["p1_hp_pct"] = {"cybernetics-core": core_hp / 550}
+        if raid_core:
+            case["p2_raid_target"] = "cybernetics-core"
+            case["description"] = "Intercept Zerglings attacking the Cybernetics Core"
         rows.append(case)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "starts.json").write_text(json.dumps(starts))
@@ -62,7 +72,7 @@ def prepare(dest, angle, post="gap"):
     )
 
 
-def measure(row, start, case):
+def measure(row, start, case, shields=None, core_hp=None):
     def check(ok, reason):
         if not ok:
             raise ValueError(f"{case['id']}: {reason}")
@@ -75,15 +85,28 @@ def measure(row, start, case):
         and row["opponent_mode"] == "dummy",
         "wrong start, races or mode",
     )
+    raid = row.get("raid_orders", {})
+    if raid:
+        check(
+            raid.get("target") == "cybernetics-core"
+            and isinstance(raid.get("attack_loop"), int)
+            and abs(raid["attack_loop"] - row["start_loop"]) <= 4,
+            "no observed opening attack on the Core",
+        )
     shots = row["fight_snapshots"]
     before, after = shots["start"], shots["end"]
     # A fully visible wave can verify the start. Always require the owner's
     # observation for casualties, since missing enemies can just be in fog.
-    visible = before["p2_source"] == "visible" and shots["flags"] == ["p2_missing"]
+    flags = set(shots["flags"])
+    overridden = shields is not None or core_hp is not None
+    if overridden:
+        check("health_override" in flags, "no starting shield override")
+        flags.remove("health_override")
+    visible = before["p2_source"] == "visible" and flags == {"p2_missing"}
     check(
-        (not shots["flags"] or visible)
+        (not flags or visible)
         and after["loop"] - before["loop"] == 180
-        and 0 <= before["loop"] - row["start_loop"] <= 4
+        and 0 <= before["loop"] - row["start_loop"] <= (8 if overridden else 4)
         and all(
             s["p2_source"] == "owner" and abs(s["p2_loop"] - s["loop"]) <= 4
             for s in ([after] if visible else [before, after])
@@ -105,9 +128,23 @@ def measure(row, start, case):
             ]
             check(len(group) == count, f"wrong {kind} count or placement")
             for u in group:
+                expected_hp = u["hp_max"]
+                expected_shields = {u["shield_max"]}
+                override = shields if kind == "zealot" else None
+                if kind == "cybernetics-core" and core_hp is not None:
+                    expected_hp = core_hp
+                    override = 1
+                if override is not None:
+                    check(u["tag"] in row["p1_hp_override_tags"], "wrong override tag")
+                    # Debug setup can allow 0.25 shield regeneration per four loops.
+                    elapsed = before["loop"] - row["start_loop"]
+                    expected_shields = {
+                        override,
+                        min(u["shield_max"], override + elapsed / 16),
+                    }
                 check(
-                    u["hp"] == u["hp_max"] and u["shield"] == u["shield_max"],
-                    f"damaged {kind} at start",
+                    u["hp"] == expected_hp and u["shield"] in expected_shields,
+                    f"wrong {kind} health or shields at start",
                 )
                 units.remove(u)
         check(not units, f"unexpected {team} units")
@@ -125,6 +162,7 @@ def measure(row, start, case):
         - (vitality(allies[u["tag"]]) if u["tag"] in allies else 0)
         for u in buildings
     }
+    core = next(u for u in buildings if u["type"] == "cybernetics-core")
     orders = [
         s
         for s in row["p1_order_samples"]
@@ -141,15 +179,24 @@ def measure(row, start, case):
         None,
     )
     return {
+        "initial_core_hp_shield": vitality(core),
+        "core_hp_shield": vitality(core) - damage[core["tag"]],
+        "initial_zealot_shields": zealot["shield"],
         "wave_source": before["p2_source"],
         "first_sampled_ability": first,
         "retreat_loop": retreat,
         "zealot_hp_shield": vitality(defender) if defender else 0,
         "tiles_from_pylon": round(distance(defender), 1) if defender else None,
+        "raid_target": raid.get("target"),
+        "intercept_loop": raid["contact_loop"] - row["start_loop"]
+        if "contact_loop" in raid
+        else None,
+        "core_damage": damage[core["tag"]],
         "first_pylon_damage": damage[post["tag"]],
         "building_damage": sum(damage.values()),
         "zerglings_alive": len(after["p2"]),
         "zergling_hp": round(sum(map(vitality, after["p2"])), 1),
+        "final_core": row["p1_end_types"].get("cybernetics-core", 0),
         "final_probes": row["p1_end_types"].get("probe", 0),
         "final_zealot": row["p1_end_types"].get("zealot", 0),
         "final_lings": row["p2_end_types"].get("zergling", 0),
@@ -157,7 +204,7 @@ def measure(row, start, case):
     }
 
 
-def review(runs, angle, post="gap"):
+def review(runs, angle, post="gap", raid_core=False, shields=None, core_hp=None):
     results = {}
     expected = list(cases(angle, post))
     reference = {}
@@ -176,7 +223,12 @@ def review(runs, angle, post="gap"):
         for start, case in expected:
             key = case["id"]
             row = rows[key]
+            if bool(row.get("raid_orders")) != raid_core:
+                raise ValueError(f"{label}: {key} wrong attack objective")
+            metrics = measure(row, start, case, shields, core_hp)
             setup = (
+                metrics["initial_zealot_shields"],
+                metrics["initial_core_hp_shield"],
                 run["engine"],
                 row["duel_seed"],
                 row["arena_cx"],
@@ -188,9 +240,7 @@ def review(runs, angle, post="gap"):
             )
             if setup != reference.setdefault(key, setup):
                 raise ValueError(f"{label}: {key} changed setup")
-            results.setdefault(key, {})[label] = dict(
-                build=run["rev_id"], **measure(row, start, case)
-            )
+            results.setdefault(key, {})[label] = dict(build=run["rev_id"], **metrics)
     return results
 
 
@@ -199,7 +249,7 @@ def run_batch(args):
     arena = args.arena.resolve()
     runner = Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
     dest.mkdir(parents=True, exist_ok=False)
-    prepare(dest, args.angle, args.post)
+    prepare(dest, args.angle, args.post, args.raid_core, args.shields, args.core_hp)
     output = dest / "result.json"
     command = [
         sys.executable,
@@ -245,7 +295,14 @@ def run_batch(args):
         )
     if result.returncode:
         raise ValueError(f"arena failed, see {log}")
-    data = review({str(output): json.loads(output.read_text())}, args.angle, args.post)
+    data = review(
+        {str(output): json.loads(output.read_text())},
+        args.angle,
+        args.post,
+        args.raid_core,
+        args.shields,
+        args.core_hp,
+    )
     (dest / "review.json").write_text(json.dumps(data, indent=2))
     for key, row in data.items():
         r = row[str(output)]
@@ -253,11 +310,19 @@ def run_batch(args):
             key,
             "retreat loop",
             r["retreat_loop"],
-            "building damage",
+            "intercept loop",
+            r["intercept_loop"],
+            "Core survived",
+            bool(r["final_core"]),
+            "Core damage at 8s",
+            r["core_damage"],
+            "building damage at 8s",
             r["building_damage"],
-            "Zealot HP + shields",
+            "Zealot survived",
+            bool(r["final_zealot"]),
+            "Zealot HP + shields at 8s",
             r["zealot_hp_shield"],
-            "lings alive",
+            "lings alive at 8s",
             r["zerglings_alive"],
         )
 
@@ -266,6 +331,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--angle", choices=("front", "flank"), default="flank")
     parser.add_argument("--post", choices=("gap", "corner"), default="gap")
+    parser.add_argument(
+        "--raid-core", action="store_true", help="attack the Core until intercepted"
+    )
+    parser.add_argument("--shields", type=int, help="starting Zealot shield points")
+    parser.add_argument(
+        "--core-hp", type=int, help="Core hull points with one shield point"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare").add_argument("directory", type=Path)
     commands.add_parser("review").add_argument("outputs", nargs="+", type=Path)
@@ -274,8 +346,19 @@ def main():
     run.add_argument("directory", type=Path)
     run.add_argument("--arena", type=Path, default=Path.home() / "sc2-local-arena")
     args = parser.parse_args()
+    if args.shields is not None and not 1 <= args.shields <= 50:
+        parser.error("Zealot shields must be between 1 and 50")
+    if args.core_hp is not None and not 28 <= args.core_hp <= 550:
+        parser.error("Core hull must be 28 to 550 (arena requires more than 5% life)")
     if args.command == "prepare":
-        prepare(args.directory, args.angle, args.post)
+        prepare(
+            args.directory,
+            args.angle,
+            args.post,
+            args.raid_core,
+            args.shields,
+            args.core_hp,
+        )
         return
     try:
         if args.command == "run":
@@ -284,7 +367,19 @@ def main():
         runs = {str(p): json.loads(p.read_text()) for p in args.outputs}
         if len(runs) != len(args.outputs):
             raise ValueError("duplicate input")
-        print(json.dumps(review(runs, args.angle, args.post), indent=2))
+        print(
+            json.dumps(
+                review(
+                    runs,
+                    args.angle,
+                    args.post,
+                    args.raid_core,
+                    args.shields,
+                    args.core_hp,
+                ),
+                indent=2,
+            )
+        )
     except (KeyError, ValueError, OSError, TypeError) as error:
         parser.error(str(error))
 

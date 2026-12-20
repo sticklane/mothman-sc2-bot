@@ -1757,6 +1757,8 @@ class SkirmishSpec:
     p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     paired_mining: bool = False  # Compare the first combat observation across isolated runs.
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
+    p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
+    p2_raid_target: str = ""  # visible structure to attack until intercepted
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
     two_base_setup_loop: int = 0
@@ -2843,6 +2845,30 @@ def sample_mining(state, workers, loop):
     state["econ_worker_total_ticks"] += slots
 
 
+def raid_targets(kind, attackers, visible, fallback, evidence, loop):
+    """Commit to a visible building until a ground defender makes contact."""
+    targets = [e for e in visible if e.unit_type == UNIT_IDS[kind]]
+    if len(targets) != 1:
+        return fallback
+    target = targets[0]
+    # Record observed SC2 orders independently of what the dummy requested.
+    if any(u.orders and u.orders[0].target_unit_tag == target.tag
+           and u.orders[0].ability_id in (23, 3674) for u in attackers):
+        evidence.setdefault("attack_loop", loop)
+    defenders = [
+        e for e in visible
+        if e.unit_type not in STRUCTURE_IDS | PURE_UNARMED_IDS | WORKER_IDS
+        and not e.is_flying
+        and any(math.hypot(e.pos.x - u.pos.x, e.pos.y - u.pos.y)
+                <= e.radius + u.radius + positioning_weapon_range(u.unit_type, e.unit_type)
+                for u in attackers)
+    ]
+    if defenders:
+        evidence.setdefault("contact_loop", loop)
+        return defenders
+    return targets
+
+
 def defending_units(units, state, want_workers, mineral_defense):
     """Admit local workers, then follow evacuees even outside the starting area."""
     cx, cy = state["arena_cx"], state["arena_cy"]
@@ -3354,6 +3380,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_loaded_transports=p1_lt,
             p2_loaded_transports=p2_lt,
             p2_worker_micro=p2_wm,
+            p1_shields=sc.get("p1_shields", {}),
+            p2_raid_target=sc.get("p2_raid_target", ""),
             p1_minerals=p1_mins,
             p1_vespene=p1_gas,
             p1_starter_buildings=p1_sb,
@@ -3461,6 +3489,21 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             and all(type(t) is int for t in retreat) and 0 < retreat[0] < retreat[1] <= s.max_loops
         ):
             errs.append(f"{s.id}: p2_natural_withdraw needs two bases and ordered exit and return loops")
+        if not isinstance(s.p1_shields, dict) or any(
+            kind not in {name for name, *_ in s.p1_units}
+            or type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            for kind, value in s.p1_shields.items()
+        ):
+            errs.append(f"{s.id}: p1_shields needs positive points for starting units")
+        if s.p2_raid_target != "" and (
+            not isinstance(s.p2_raid_target, str)
+            or UNIT_IDS.get(s.p2_raid_target) not in STRUCTURE_IDS
+            or sum(n for kind, n, *_ in s.p1_units if kind == s.p2_raid_target) != 1
+            or s.enemy_race != "Zerg" or {kind for kind, *_ in s.p2_units} != {"zergling"}
+            or s.scoring_mode != "combat" or s.fights or s.p2_feint_loops is not None
+            or s.p1_natural_units or s.p2_natural_units or s.focus_check
+        ):
+            errs.append(f"{s.id}: p2_raid_target requires one named structure and a Zergling combat drill")
         if s.p2_feint_loops is not None and (
             not 0 <= s.p2_feint_loops < s.max_loops
             or not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
@@ -3892,6 +3935,8 @@ def format_stream_jsonl_record(
         for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors",
                     "start_loop", "workers_lost", "minerals_gathered"):
             payload[key] = rec.get(key)
+    if "raid_orders" in rec:
+        payload["raid_orders"] = rec["raid_orders"]
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
             payload[key] = rec.get(key)
@@ -3961,6 +4006,8 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.focus_check is not None
         or s.p1_natural_units
         or s.paired_mining
+        or s.p2_raid_target
+        or s.p1_shields
         or s.p2_feint_loops is not None
     )
 
@@ -4630,6 +4677,13 @@ def run_host_driver(args: argparse.Namespace) -> int:
         if not matched_specs:
             raise ValueError(f"No scenarios matched --scenario-ids={args.scenario_ids!r}")
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
+    raids = [s for s in matched_specs if s.p2_raid_target != "" or s.p1_shields != {}]
+    if raids:
+        if args.mode != "duel" or opp_mode != "dummy":
+            raise ValueError("structure raids and shield overrides require --mode duel --opponent dummy")
+        errors = validate_scenarios(raids)
+        if errors:
+            raise ValueError(errors[0])
     if any(s.fights for s in matched_specs) and (args.mode != "duel" or opp_mode != "dummy"):
         raise ValueError("simultaneous combat requires --mode duel --opponent dummy")
 
@@ -6892,6 +6946,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 ]
                                 en_armed = [u for u in en_u if u.unit_type not in PURE_UNARMED_IDS]
                                 en_targets = en_armed if en_armed else en_u
+                                if scen_p2.p2_raid_target:
+                                    en_targets = raid_targets(
+                                        scen_p2.p2_raid_target, my_u, en_u, en_targets,
+                                        dstate["raid_orders"], int(obs.game_loop),
+                                    )
                                 if (scen_p2.scoring_mode == "mineral-defense" or p2_wr_spec) and scen_p2.p2_worker_micro != "cooldown-weave-kite":
                                     en_workers = [u for u in en_targets if u.unit_type in WORKER_IDS]
                                     if en_workers:
@@ -7765,6 +7824,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["p2_ability_breakdown"] = dict(
                                 sorted(dstate["p2_ability_counts"].items(), key=lambda kv: -kv[1])[:10]
                             )
+                        if scen.p2_raid_target and opp_mode == "dummy":
+                            rec["raid_orders"] = {"target": scen.p2_raid_target, **dstate["raid_orders"]}
                         if "fight_snapshots" in dstate:
                             rec["fight_snapshots"] = dstate["fight_snapshots"].report()
                             if "opening_trial" in dstate:
@@ -9077,6 +9138,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p1_hp_override_tags"] = []
                                         dstate["last_forces"] = ([], [])
                                         dstate["start_hp"] = {}
+                                        dstate["raid_orders"] = {}
                                         dstate.pop("fight_snapshots", None)
                                         dstate.pop("opening_trial", None)
                                         dstate["cover_observation"] = {}
@@ -9333,6 +9395,21 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         )
                                                     )
                                                     dstate["prev_unit_hp_map"][u_h.tag] = tgt_hp + float(u_h.shield)
+                                                if scen.p1_shields:
+                                                    kind = CANONICAL_UNIT_NAMES.get(int(u_h.unit_type))
+                                                    if kind in scen.p1_shields:
+                                                        points = scen.p1_shields[kind]
+                                                        if not 0 <= points <= u_h.shield_max or not u_h.shield_max:
+                                                            raise ValueError(f"{scen.id}: invalid shield points for {kind}")
+                                                        init_val_cmds.append(debug_pb2.DebugCommand(
+                                                            unit_value=debug_pb2.DebugSetUnitValue(
+                                                                unit_value=debug_pb2.DebugSetUnitValue.Shields,
+                                                                value=points, unit_tag=u_h.tag,
+                                                            )
+                                                        ))
+                                                        if u_h.tag not in dstate["p1_hp_override_tags"]:
+                                                            dstate["p1_hp_override_tags"].append(int(u_h.tag))
+                                                        dstate["prev_unit_hp_map"][u_h.tag] += points - float(u_h.shield)
                                             if args.opening_trial and scen.scoring_mode == "combat" and not init_val_cmds:
                                                 trial = OpeningTrial(args.opening_trial, gl, args.step_size)
                                                 trial.setup(p1u, p2u, p2_sample_loop)

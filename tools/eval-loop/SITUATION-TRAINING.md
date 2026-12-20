@@ -2319,3 +2319,25 @@ python3 -B tools/eval-loop/pool_drills.py review "$OUT/before/result.json" "$OUT
 Use `--angle front` before the subcommand to attack toward the gap instead of around the Pylon. Use `--post corner` to move only the starting Zealot. Use the same options for review. Compare builds within each setup. The review checks actual spawns, building tiles and unit groups. SC2 can spread the wave slightly differently. If the attacker observation is missing at the start, the visible wave must be complete and at full health. The review requires attacker observations at the checkpoint.
 
 Check the first sampled accepted order (18 is Hold Position) and the first observed retreat in game loops from the start. Compare the original Zealot's health and shields, distance from the Pylon, net building damage and surviving wave at 180 loops, about eight seconds. The final counts and winner cover the entire drill. Verify unexpected losses against replay deaths. A starting worker can walk back to the distant main. Older runners could charge that as a loss after 35 tiles. Only advance a promising decision to a full game once it survives changes in angle and spawn.
+
+### When the attackers ignore the guard
+
+In two Torches games, Zerglings reached the exposed Cybernetics Core while a Zealot held at the Pylon. On the northern start the Core fell shortly after completion. The normal dummy prefers armed units, so it rarely reproduces that decision.
+
+Use `--raid-core` before each subcommand to make the wave attack the visible Core and turn on a nearby ground defender. Repeat with `--angle front` to check the other approach. The review requires an observed order on the Core within one step of the start. It rejects mixed objectives and mismatched spawns. Keep any unpaired game in the archive, including the final game if the lobby budget ran out.
+
+```sh
+python3 -B tools/eval-loop/pool_drills.py --raid-core run "$BASE" "$OUT/raid-before"
+python3 -B tools/eval-loop/pool_drills.py --raid-core run "$NEXT" "$OUT/raid-after"
+python3 -B tools/eval-loop/pool_drills.py --raid-core review "$OUT/raid-before/result.json" "$OUT/raid-after/result.json"
+```
+
+The intercept loop marks the first time a Zergling gets within the dummy's engagement distance of the defender. This is a proximity check. Check the actual orders, damage and deaths before attributing a hit. Evaluate Core and Pylon damage at eight seconds, then the final Zealot and Zergling counts. A drawn drill can leave a building badly damaged. The drill starts with full health and completed buildings, so verify the timing of construction and the economy separately in a replay.
+
+To test another structure, set `p2_raid_target` to the name of a single building in the scenario. This option is for standalone dummy duels against Zerglings. The dummy uses its own vision and returns to its usual targets when it loses sight of the building. Look for `raid_orders` in the result or stream. The four-case review specifically expects the Core.
+
+Use `--raid-core --shields 35` before each subcommand to start with the shield points seen on the second Zealot after it cleared the Pylon on Torches. That Zealot had 100 health and 35 shields. A rule that helped a fresh defender failed here because it required all 50 shields. Compare the actual shield readings across both arms. The arena's `p1_shields` setting changes shield points on the named unit types without changing hull health. SC2 can start regenerating immediately after debug setup. We observed 35.25 shields at the first sample four loops later. This exercise omits the preceding combat and its regeneration delay.
+
+Use `--raid-core --shields 20 --core-hp 262` to test whether the Core can survive after a fight at the Pylon. At loop 3112 of the northern transfer game, the defender had 120 combined health and shields and the completed Core had 263. In SC2 4.10, requesting zero shields left all 550 on the Core. The drill instead sets 262 hull points and one shield, and checks the observed values. Only the durability and local formation are approximated. The SC2 setup does not reproduce the earlier fight or the exact map.
+
+Read `core_hp_shield` at the eight-second checkpoint and `final_core` and `final_zealot` at the end. A lower damage total can simply mean the starting building had fewer points to lose. Compare within the same starting condition and keep both the intercept and the final outcome. A candidate that protected a fresh building in both directions still lost the northern transfer game. Verify the next order under player vision before promoting a rule.

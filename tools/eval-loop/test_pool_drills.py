@@ -129,3 +129,74 @@ class PoolDrills(unittest.TestCase):
         shots["start"]["p2"].pop()
         with self.assertRaises(ValueError):
             review({"a": run}, "flank")
+
+    def test_core_raid_needs_an_observed_order_and_reports_interception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            prepare(dest, "flank", raid_core=True)
+            rows = json.loads((dest / "cases.json").read_text())["scenarios"]
+            self.assertEqual({r["p2_raid_target"] for r in rows}, {"cybernetics-core"})
+        run = fixture()
+        for row in run["scenarios"]:
+            row["raid_orders"] = {"target": "cybernetics-core", "attack_loop": 24}
+        row = run["scenarios"][0]
+        row["raid_orders"]["contact_loop"] = 48
+        row["fight_snapshots"]["end"]["p1"][3]["hp"] = 11
+        data = review({"a": run}, "flank", raid_core=True)
+        self.assertEqual(data["pool-south-4"]["a"]["core_damage"], 24)
+        self.assertEqual(data["pool-south-4"]["a"]["intercept_loop"], 28)
+        self.assertIsNone(data["pool-north-4"]["a"]["intercept_loop"])
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank")
+        row["raid_orders"].pop("attack_loop")
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank", raid_core=True)
+
+    def test_partial_shields_must_be_observed_on_the_original_zealot(self):
+        run = fixture()
+        for row in run["scenarios"]:
+            shots = row["fight_snapshots"]
+            shots["flags"] = ["health_override"]
+            guard = shots["start"]["p1"][-2]
+            guard.update(shield=35, shield_max=50)
+            row["p1_hp_override_tags"] = [guard["tag"]]
+        data = review({"a": run}, "flank", shields=35)
+        self.assertEqual(data["pool-south-4"]["a"]["initial_zealot_shields"], 35)
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank", shields=30)
+        shots["start"].update(loop=24, p2_loop=24)
+        shots["end"].update(loop=204, p2_loop=204)
+        guard["shield"] = 35.25
+        data = review({"a": run}, "flank", shields=35)
+        self.assertEqual(data[row["id"]]["a"]["initial_zealot_shields"], 35.25)
+        other = copy.deepcopy(run)
+        other["scenarios"][-1]["fight_snapshots"]["start"]["p1"][-2]["shield"] = 35
+        with self.assertRaises(ValueError):
+            review({"a": run, "b": other}, "flank", shields=35)
+        row["p1_hp_override_tags"] = []
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank", shields=35)
+
+    def test_damaged_core_uses_actual_hull_and_reports_its_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            prepare(dest, "flank", raid_core=True, shields=20, core_hp=263)
+            case = json.loads((dest / "cases.json").read_text())["scenarios"][0]
+            self.assertEqual(case["p1_shields"], {"zealot": 20, "cybernetics-core": 1})
+            self.assertEqual(case["p1_hp_pct"], {"cybernetics-core": 263 / 550})
+        run = fixture()
+        for row in run["scenarios"]:
+            shots = row["fight_snapshots"]
+            shots["flags"] = ["health_override"]
+            core = shots["start"]["p1"][3]
+            core.update(hp=263, hp_max=550, shield=1, shield_max=550)
+            row["p1_hp_override_tags"] = [core["tag"]]
+            shots["end"]["p1"].pop(3)
+        data = review({"a": run}, "flank", core_hp=263)
+        self.assertEqual(data[row["id"]]["a"]["core_damage"], 264)
+        self.assertEqual(data[row["id"]]["a"]["core_hp_shield"], 0)
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank", core_hp=265)
+        core["shield"] = 550
+        with self.assertRaises(ValueError):
+            review({"a": run}, "flank", core_hp=263)
