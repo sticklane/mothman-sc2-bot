@@ -3757,13 +3757,14 @@
       [else #f]))
 
   ;; L86C Track A: Count stale/unscouted outer expansion pads on the opponent half of the map.
+  (define ring-stale-frames (SC2-SECONDS->FRAMES 60.0)) ; physics: one minute since the last sighting
   (define stale-ring-pads-now
     (let ([own-ref-pts (list (cons base-x base-y) (cons nat-x nat-y))])
       (for/sum ([rp (in-list cur-ring-pads)])
         (if (and (vector? rp)
                  (>= (vector-length rp) 6)
                  (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-ref-pts))
-                 (pad-is-stale? rp frame 1344))
+                 (pad-is-stale? rp frame ring-stale-frames))
             1 0))))
   (define overdue-pad-confirmed-empty?
     (and next-overdue-pad
@@ -3849,11 +3850,42 @@
          (not uncompleted-outer-th-blocks-b3?)
          (not stopped-expanding?)))
 
+  (define own-pts
+    (and (pair? cur-ring-pads)
+         (append (list (cons base-x base-y) (cons nat-x nat-y))
+                 (for/list ([ab (in-list ally-bldgs)]
+                            #:when (and (hash? ab)
+                                        (hash-has-key? TOWNHALL-SYM-SET
+                                                       (sc2-canonical-structure-sym (unit-type-sym ab)))
+                                        (real? (hash-ref ab 'x #f))
+                                        (real? (hash-ref ab 'y #f))))
+                   (cons (exact->inexact (hash-ref ab 'x))
+                         (exact->inexact (hash-ref ab 'y)))))))
+  (define (unclaimed-outer-pad? rp)
+    (and (vector? rp) (>= (vector-length rp) 6)
+         (not (vector-ref rp 3))
+         (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-pts))
+         (> (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-x enemy-y) 196.0))) ; physics: outside the 14t main footprint
+
+  ;; A count of bases does not tell us which sites are occupied. If the
+  ;; expected site is known, search the enemy ring in distance order.
+  ;; Uncertain ground vision still needs a scout at the original site.
   (define urgent-scout-pad
     (and unscouted-expansion-ambiguity?
          next-overdue-pad
-         (cons (pad-belief-entry-x next-overdue-pad)
-               (pad-belief-entry-y next-overdue-pad))))
+         (let ([px (pad-belief-entry-x next-overdue-pad)]
+               [py (pad-belief-entry-y next-overdue-pad)])
+           (if (or (eq? (pad-belief-entry-state next-overdue-pad) 'confirmed-base)
+                   (and overdue-pad-confirmed-empty?
+                        (hash-ref pad-clear-verified-ht (pad-belief-entry-label next-overdue-pad) #f)))
+               (for/first ([rp (in-list cur-ring-pads)]
+                           #:when (and (unclaimed-outer-pad? rp)
+                                       (pad-is-stale? rp frame ring-stale-frames))
+                           #:do [(define x (vector-ref rp 0)) (define y (vector-ref rp 1))]
+                           #:when (and (> (dist2 x y px py) 196.0) ; physics: 14t canonical base separation
+                                       (< (dist2 x y enemy-x enemy-y) (dist2 x y base-x base-y))))
+                 (cons x y))
+               (cons px py)))))
 
   ;; Effective base timeline for cumulative income integration:
   ;; Enforce physical causal ready-frame floor `t_clear + build_frames` on any previously
@@ -3871,25 +3903,10 @@
          (> prior-silence-sec-pre 90.0))) ; pro-data: > 90.0s map-control silence after wiping expansions caps ghost inflation
   (define causal-cand-clear-frames
     (if (pair? cur-ring-pads)
-        (let ([own-pts
-               (append (list (cons base-x base-y) (cons nat-x nat-y))
-                       (for/list ([ab (in-list ally-bldgs)]
-                                  #:when (and (hash? ab)
-                                              (hash-has-key? TOWNHALL-SYM-SET
-                                                             (sc2-canonical-structure-sym (unit-type-sym ab)))
-                                              (real? (hash-ref ab 'x #f))
-                                              (real? (hash-ref ab 'y #f))))
-                         (cons (exact->inexact (hash-ref ab 'x))
-                               (exact->inexact (hash-ref ab 'y)))))])
-          (sort
-           (for/list ([rp (in-list cur-ring-pads)]
-                      #:when (and (vector? rp)
-                                  (>= (vector-length rp) 6)
-                                  (not (vector-ref rp 3))
-                                  (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-pts))
-                                  (> (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-x enemy-y) 196.0))) ; physics: > 14.0t^2 outer pad
-             (vector-ref rp 2))
-           <))
+        (sort
+         (for/list ([rp (in-list cur-ring-pads)] #:when (unclaimed-outer-pad? rp))
+           (vector-ref rp 2))
+         <)
         (sort
          (for/list ([pd (in-list (list nat-pad third-pad fourth-pad))]
                     #:when (and pd (not (eq? (pad-belief-entry-state pd) 'confirmed-base))))
