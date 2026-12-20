@@ -1,0 +1,16 @@
+;; Load after escape-options.rktl with empty stdin from a compiled snapshot.
+(require rackunit)
+(parameterize ([current-check-handler raise])
+  (define origin '(30.0 30.0))
+  (define enemies '(((36.0 30.0) 5.0)))
+  (define (open? a b) #t)
+  (define path (options origin enemies open?))
+  (check-true (and (list? path) (list? (cadr path))))
+  (check-true (> (room enemies (cadr path)) (room enemies (car path)) (room enemies origin)))
+  (check-false (options origin enemies (lambda (a b) #f)))
+  (define pocket (options origin enemies (lambda (a b) (equal? a origin))))
+  (check-true (and (list? pocket) (not (cadr pocket))))
+  ;; Increasing the distance to a single enemy does not clear crossfire.
+  (define surrounding '(((34.0 30.0) 5.0) ((26.0 30.0) 5.0)
+                        ((30.0 34.0) 5.0) ((30.0 26.0) 5.0)))
+  (check-false (options origin surrounding open?)))

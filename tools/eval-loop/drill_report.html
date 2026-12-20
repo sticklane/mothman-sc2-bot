@@ -21,6 +21,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 #repeatPlay{background:#0b695e;color:white;font:inherit;border:0;border-radius:5px;padding:8px 18px;cursor:pointer}
 #repeatTime{min-width:80px;padding:0;accent-color:#08786c}
 #repeatEnemies{color:#9a3729}
+#routesAtContact canvas{display:block;width:100%;max-width:330px;border-radius:7px;margin:.6em 0}
 </style>
 <header><p class="meta">MOTHMAN &nbsp; / &nbsp; TACTICAL PRACTICE</p>
 <h1>Which fights do our drills cover?</h1>
@@ -97,17 +98,85 @@ if(repeats?.games.length){
  const label=g=>esc([g.arm,g.fixture[0]+' vs '+g.fixture[1],g.result,'seed '+g.fixture[3]].join(' · '));
  const timing=(t,v)=>t==null?'—':t<v.tick?'Before':'+'+(t-v.tick);
  const sighting=(e,v)=>e?esc(e.name)+' #'+esc(e.tag)+' · '+timing(e.tick,v):'—';
+ const steps=p=>!p?.sampled?null:!p.alternative?0:p.alternative[1]?2:1;
+ const narrowed=games.flatMap((g,i)=>g.visits.filter(v=>steps(v.prior_pressure)===2&&steps(v.pressure)===0).map(v=>({g,i,v})));
+ function exits(){
+  if(!repeats.route_snapshot)return '';
+  const totals=['baseline','candidate'].flatMap(arm=>{
+   const visits=games.filter(g=>g.arm===arm).flatMap(g=>g.visits);
+   return ['All','Died nearby'].map(which=>{
+    const sample=which==='All'?visits:visits.filter(near);
+    const count=f=>sample.filter(f).length;
+    return [arm,which,sample.length,count(v=>!v.pressure),count(v=>v.pressure&&!v.pressure.sampled),
+      ...[0,1,2].map(n=>count(v=>steps(v.pressure)===n))];
+   });
+  });
+  const cases=narrowed.map(({g,v},index)=>'<option value="'+index+'">'+esc(g.arm+' vs '+g.fixture[1])+' · '+v.worker+' · '+(near(v)?'died nearby':v.outcome==='lost'?'died elsewhere':v.outcome==='unknown'?'unknown':'survived')+'</option>');
+  return '<h3>Could the workers keep moving?</h3>'+
+   table(['Build','Workers','Total','No warning','Start blocked','No exit found','One step','Two steps'],totals)+
+   '<small>A warning starts when a visible mobile unit can shoot the worker or is within one worker stride of firing range. We test eight directions at that point from the repeat onward. Each step must clear terrain and the route check, and gain over one worker width in distance from weapon range. A blocked starting tile prevents testing. The search holds enemy positions fixed for the next step. It cannot predict survival.</small>'+
+   (cases.length?'<div class="tools"><label for="lostRoute">Two steps earlier, no exit later</label><select id="lostRoute"><option value="">Choose a case ('+cases.length+')</option>'+cases.join('')+'</select></div>':'');
+ }
  el('repeats').innerHTML='<h2>What happened when workers were sent back to the same area?</h2>'+
   '<p>Across '+repeats.pairs+' release pairs, '+games.length+' games contained repeat orders. Compare '+esc(repeats.baseline)+' with '+esc(repeats.candidate)+'. Each worker counts once per game, at its first qualifying repeat.</p>'+
   table(['Build','Enemy seen before','Workers','Reached area','Died nearby','All deaths','Mining order at end','Unknown'],rows)+
   '<small>Two group Move orders for the same worker within 224 loops, with targets at most five tiles apart. Other orders may intervene. An enemy seen before was within 11 tiles of the second target under player vision one loop before the order. Nearby deaths use the same radius. The final order is sampled after 671 loops. Only complete 672-loop windows through the earlier game end count.</small>'+
-  '<h3>Follow the group under player vision</h3><div class="panel"><div class="tools"><select id="repeatGame" aria-label="Select a release game">'+games.map((g,i)=>'<option value="'+i+'">'+label(g)+'</option>').join('')+
+  exits()+'<h3>Follow the group under player vision</h3><div class="panel"><div class="tools"><select id="repeatGame" aria-label="Select a release game">'+games.map((g,i)=>'<option value="'+i+'">'+label(g)+'</option>').join('')+
   '</select><select id="repeatMove" aria-label="Select a repeat order"></select></div>'+
   '<div class="grid"><canvas id="repeatMap" width="640" height="640" aria-label="Sampled positions around the destination"></canvas>'+
   '<section><b id="repeatClock"></b><div class="tools"><button id="repeatPlay">Play</button><input type="range" id="repeatTime" min="0" aria-label="Replay observation"></div>'+
   '<p id="repeatState"></p><b>Visible opponents</b><p id="repeatEnemies"></p>'+
   '<small>Gold dots track workers on their first repeat. Other workers are green, other allies blue, and enemies red triangles. The square marks the ordered destination. Rings show five and 11 tiles. Player observations are sampled every 16 loops with a final observation at +671. Terrain is omitted.</small></section></div></div>'+
-  '<details class="panel"><summary>Review all workers in this game</summary><div id="repeatRows"></div><small>Offsets are game loops after the repeat. Before means the worker or opponent was already in the area on the preceding observation. Arrival and exit use five tiles. Positions are sampled every four loops. Proximity alone cannot establish who fired.</small></details>';
+  '<div id="routesAtContact"></div><details class="panel"><summary>Review all workers in this game</summary><div id="repeatRows"></div><small>Offsets are game loops after the repeat. Before means the worker or opponent was already in the area on the preceding observation. Arrival and exit use five tiles. Positions are sampled every four loops. Proximity alone cannot establish who fired.</small></details>';
+ function viewRoutes(visits){
+  if(!repeats.route_snapshot)return;
+  const host=el('routesAtContact');
+  host.innerHTML='<h3>Compare the two orders</h3><div class="panel"><select id="routeWorker" aria-label="Worker to trace">'+
+   visits.map((v,i)=>'<option value="'+i+'">Worker '+v.worker+' · '+(near(v)?'died nearby':v.outcome==='lost'?'died elsewhere':v.outcome==='unknown'?'unknown':'survived')+'</option>').join('')+
+   '</select><div class="grid" id="routePair"></div><small>Gold marks the worker. Red marks the most immediate threat and its range. Thin circles show other nearby weapon ranges. White points toward the recorded Move target, which may be off the map shown. Dashed green shows a possible route. Dark tiles are blocked on the opening map. The panels show the first warning in each interval. Later buildings, traffic and spell effects can change the route.</small></div>';
+  function panel(title,p,tick){
+   const node=document.createElement('section');
+   node.innerHTML='<b>'+title+' · loop '+tick+'</b>';
+   el('routePair').append(node);
+   if(!p){node.insertAdjacentHTML('beforeend','<p>No ground weapon warning in this interval.</p>');return}
+   const canvas=document.createElement('canvas');canvas.width=canvas.height=660;node.append(canvas);
+   const ctx=canvas.getContext('2d'),[wx,wy]=p.worker_xy;
+   const pos=([x,y])=>[(16+x-Math.floor(wx))*20,(17+Math.floor(wy)-y)*20];
+   p.terrain.forEach((row,j)=>[...row].forEach((s,i)=>{
+    ctx.fillStyle=s==='#'?'#0a1a20':'#224650';ctx.fillRect(i*20,j*20,20,20);
+   }));
+   function dot(pt,color,r){
+    ctx.beginPath();ctx.arc(...pos(pt),r,0,2*Math.PI);ctx.fillStyle=color;ctx.fill();
+   }
+   function line(path,color,dash){
+    ctx.beginPath();ctx.moveTo(...pos(p.worker_xy));path.filter(Boolean).forEach(q=>ctx.lineTo(...pos(q)));
+    ctx.setLineDash(dash);ctx.lineWidth=5;ctx.strokeStyle=color;ctx.stroke();
+   }
+   const reach=Math.hypot(wx-p.enemy_xy[0],wy-p.enemy_xy[1])-p.margin;
+   for(const [pt,r] of p.others){
+    ctx.beginPath();ctx.arc(...pos(pt),20*r,0,2*Math.PI);ctx.lineWidth=1.5;ctx.strokeStyle='#ff99884d';ctx.stroke();
+    dot(pt,'#f6a894',6);
+   }
+   dot(p.enemy_xy,'#ed644b42',20*reach);dot(p.enemy_xy,'#ff806b',12);
+   if(p.target){line([p.target],'#fff',[]);dot(p.target,'#fff',6)}
+   if(p.alternative){line(p.alternative,'#79f5ba',[12,7]);p.alternative.filter(Boolean).forEach(q=>dot(q,'#79f5ba',7))}
+   dot(p.worker_xy,'#ffdd6f',11);
+   const verdict=steps(p)==null?'Start blocked':['No exit found','One step','Two steps'][steps(p)];
+   node.insertAdjacentHTML('beforeend','<p>Loop '+p.loop+' · '+esc(p.enemy)+' #'+p.enemy_tag+' · '+Math.abs(p.margin).toFixed(1)+' tiles '+(p.margin<0?'inside':'outside')+' range<br><b>'+verdict+'</b>'+(p.blocked?' · route warning':'')+'</p>');
+   if(p.endpoint){
+    const cover=p.cover?.length?' Visible threats in range include '+p.cover.map(([name,id])=>esc(name)+' #'+id).join(', ')+'.':'';
+    node.insertAdjacentHTML('beforeend','<small>At estimated arrival, loop '+p.endpoint.loop+', '+({outside:'the endpoint was outside this unit’s recorded range.',covered:'this unit could already cover the endpoint.',unknown:'continuous vision was unavailable.'})[p.endpoint.status]+cover+'</small>');
+   }
+  }
+  const select=el('routeWorker');
+  select.onchange=()=>{
+   const v=visits[Number(select.value)];
+   el('routePair').replaceChildren();
+   panel('First order',v.prior_pressure,v.previous);
+   panel('Repeated order',v.pressure,v.tick);
+  };
+  select.onchange();
+ }
  function reviewClip(game){
   stopPlayback();
   const choices=el('repeatMove');
@@ -117,6 +186,7 @@ if(repeats?.games.length){
    const c=game.clips[Number(choices.value)];
    const selected=new Set(c.cohort);
    const visits=game.visits.filter(v=>selected.has(v.worker));
+   viewRoutes(visits);
    const deaths=visits.filter(v=>v.death);
    const bar=el('repeatTime');
    bar.max=c.frames.length-1;
@@ -178,6 +248,18 @@ if(repeats?.games.length){
    v.death?(near(v)?'Died nearby':v.death.xy?'Died elsewhere':'Died')+' · '+timing(v.death.tick,v):({unknown:'Unknown',mining_order:'Mining order',other:'Other or idle'})[v.outcome]]));
  }
  el('repeatGame').onchange=showRepeats;showRepeats();
+ if(el('lostRoute'))el('lostRoute').onchange=()=>{
+  const pick=el('lostRoute').value;
+  if(pick==='')return;
+  const {g,i,v}=narrowed[Number(pick)];
+  el('repeatGame').value=String(i);showRepeats();
+  el('repeatMove').value=String(g.clips.findIndex(c=>c.cohort.includes(v.worker)));
+  el('repeatMove').onchange();
+  el('routeWorker').selectedIndex=g.visits.filter(w=>g.clips[Number(el('repeatMove').value)].cohort.includes(w.worker)).indexOf(v);
+  el('routeWorker').onchange();
+  el('routesAtContact').scrollIntoView({block:'start'});
+  el('lostRoute').value='';
+ };
 }
 if(sight.length){
  const group=e=>[e.mid,e.loop,e.tags[0]].join('/');

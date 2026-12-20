@@ -6,10 +6,14 @@ import hashlib
 import json
 import math
 import shutil
+import subprocess
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from clips import WORKERS
+from freeze import index
+from loop import digest
 from mine_exposure import MINING, frame_units
 from observe_workers import BUILD
 from pair_vision import visible
@@ -23,7 +27,7 @@ def ticks(tick):
     return range(tick - 1, tick + WINDOW, 4)
 
 
-def jobs(report):
+def jobs(report, *, wire=False):
     rows = report["pairs"]
     for mid, game in enumerate(repeated_destinations(rows)["games"]):
         if not game["visits"]:
@@ -32,6 +36,16 @@ def jobs(report):
         source = rows[mid // 2][arm]
         if source["base_build"] != BUILD:
             raise ValueError("unsupported replay build")
+        samples = {t for v in game["visits"] for t in ticks(v["tick"])}
+        if wire:
+            # The opening supplies terrain. Include a motion sample before
+            # each decision, even when the review windows do not overlap.
+            for v in game["visits"]:
+                if v["previous"] < 1:
+                    raise ValueError("no observation before the first order")
+                samples.update(range(v["previous"] - 1, v["tick"], 4))
+                samples.update(max(0, v[k] - 5) for k in ("previous", "tick"))
+            samples.add(0)
         yield (
             {
                 "mid": mid,
@@ -41,22 +55,21 @@ def jobs(report):
                 "side": source["side"],
                 "capture_forces": True,
                 "capture_pairs": True,
-                "sample_ticks": sorted(
-                    {t for v in game["visits"] for t in ticks(v["tick"])}
-                ),
+                "sample_ticks": sorted(samples),
+                **({"wire_ticks": sorted(samples)} if wire else {}),
             },
             Path(source["replay"]),
             game,
         )
 
 
-def stage(folder, report):
+def stage(folder, report, *, wire=False):
     dest = folder / "in"
     dest.mkdir(parents=True)
     (folder / "out").mkdir()
     shutil.copy(Path(__file__).with_name("observe_workers.py"), dest)
     games = []
-    for job, replay, _ in jobs(report):
+    for job, replay, _ in jobs(report, wire=wire):
         data = replay.read_bytes()
         if hashlib.sha256(data).hexdigest() != job["sha"]:
             raise ValueError(f"replay changed at {replay}")
@@ -218,11 +231,109 @@ def review(job, game, capture):
     }
 
 
+def route_input(folder, job, visits, frames):
+    """Keep deaths and later targets out of the two decision windows."""
+    windows = []
+    for v in visits:
+        for tick, target, end in (
+            (v["previous"], v["previous_target"], v["tick"] - 1),
+            (v["tick"], v["target"], v["tick"] + WINDOW),
+        ):
+            w = worker(frames[tick - 1], v["worker"])
+            if not w:
+                raise ValueError("selected worker absent before move")
+            windows.append(
+                {
+                    "worker": v["worker"],
+                    "tick": tick,
+                    "end": end,
+                    "target": target,
+                    "start": w[3:5],
+                }
+            )
+    return {
+        "folder": str((folder / "out" / str(job["mid"])).resolve()),
+        "side": job["side"],
+        "visits": windows,
+    }
+
+
+def check_endpoint(answer, frames, end):
+    """Can the original threat already reach the proposed end at nominal arrival?"""
+    if not answer["alternative"]:
+        return None
+    start = answer["loop"]
+    tag = answer["enemy_tag"]
+    unit = frames[start][tag]
+    at = start + answer["travel"]
+    if at >= end or answer["travel"] <= 0:
+        return {"loop": at, "status": "unknown"}
+    # Losing sight, even briefly, leaves this comparison unresolved.
+    for t in range(start + 4, at + 1, 4):
+        later = frames.get(t, {}).get(tag)
+        if not visible(later) or not later[1] or later[2] != unit[2]:
+            return {"loop": at, "status": "unknown"}
+    first, second = answer["alternative"]
+    reach = math.dist(answer["worker_xy"], answer["enemy_xy"]) - answer["margin"]
+    margin = math.dist(second or first, later[3:5]) - reach
+    return {
+        "loop": at,
+        "status": "covered" if margin <= 0 else "outside",
+        "margin": margin,
+    }
+
+
+def check_routes(folder, job, game, capture, snapshot):
+    frames = {f["tick"]: frame_units(f["units"]) for f in capture["frames"]}
+    request = route_input(folder, job, game["visits"], frames)
+    probe = Path(__file__).resolve().with_name("escape-options.rktl")
+    run = subprocess.run(
+        ["racket", "-f", str(probe)],
+        input=json.dumps(request),
+        cwd=snapshot,
+        text=True,
+        check=True,
+        stdout=subprocess.PIPE,
+    )
+    answers = json.loads(run.stdout)
+    for i, (window, answer) in enumerate(zip(request["visits"], answers, strict=True)):
+        if not answer:
+            continue
+        t = answer["loop"]
+        if t not in range(window["tick"] - 1, window["end"], 4):
+            raise ValueError("unexpected contact time")
+        w = worker(frames[t], window["worker"])
+        e = frames[t].get(answer["enemy_tag"])
+        if (
+            not w
+            or w[3:5] != answer["worker_xy"]
+            or not visible(e)
+            or not e[1]
+            or e[3:5] != answer["enemy_xy"]
+        ):
+            raise ValueError(f"contact mismatch in {job['mid']} at {t}")
+        answer["endpoint"] = check_endpoint(
+            answer, frames, game["visits"][i // 2]["tick"] + WINDOW
+        )
+    for v, early, late in zip(game["visits"], answers[::2], answers[1::2], strict=True):
+        v["prior_pressure"] = early
+        v["pressure"] = late
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--stage", action="store_true")
+    parser.add_argument(
+        "--wire",
+        action="store_true",
+        help="include raw observations for terrain and route checks",
+    )
+    parser.add_argument(
+        "--snapshot", type=Path, help="compiled bot to check both arms under --wire"
+    )
+    parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     raw = args.report.read_bytes()
     data = json.loads(raw)
@@ -233,13 +344,31 @@ def main():
     ):
         parser.error("incompatible movement sample")
     if args.stage:
-        stage(args.folder, data)
+        stage(args.folder, data, wire=args.wire)
         return
-    games = []
-    for job, _, game in jobs(data):
+    if args.wire != bool(args.snapshot):
+        parser.error("route review requires both --wire and --snapshot")
+    if args.snapshot:
+        identity = json.loads((args.snapshot / "identity.json").read_bytes())
+        if (
+            args.snapshot.name != "candidate-" + digest(identity)[:20]
+            or index(args.snapshot) != identity
+        ):
+            parser.error("route review needs an unchanged candidate snapshot")
+
+    def score(work):
+        job, _, game = work
         with gzip.open(args.folder / "out" / f"{job['mid']}.json.gz") as stream:
-            games.append(review(job, game, json.load(stream)))
+            capture = json.load(stream)
+            result = review(job, game, capture)
+        if args.wire:
+            check_routes(args.folder, job, result, capture, args.snapshot)
+        return result
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        games = list(pool.map(score, jobs(data, wire=args.wire)))
     results = {
+        **({"route_snapshot": args.snapshot.name} if args.wire else {}),
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "baseline": data["baseline"],
         "candidate": data["candidate"],

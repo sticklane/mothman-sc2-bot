@@ -208,6 +208,7 @@ def repeated_destinations(rows):
                         {
                             "worker": tag,
                             "previous": last,
+                            "previous_target": point,
                             "tick": tick,
                             "target": xy,
                             "death": death,

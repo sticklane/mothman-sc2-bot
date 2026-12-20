@@ -1,8 +1,19 @@
 """Same-area movement is selected before learning the outcome."""
 
 import unittest
+from pathlib import Path
 
-from repeat_vision import BUILD, WINDOW, clips, follow, jobs, review, ticks
+from repeat_vision import (
+    BUILD,
+    WINDOW,
+    check_endpoint,
+    clips,
+    follow,
+    jobs,
+    review,
+    route_input,
+    ticks,
+)
 from test_worker_routes import unit
 from trial_redirects import repeated_destinations
 
@@ -35,6 +46,24 @@ def pair(moves):
 
 
 class Repeats(unittest.TestCase):
+    def test_original_shooter_must_stay_visible_until_arrival(self):
+        frames = {t: {3: unit(3, "Marine", 10, enemy=True)} for t in (0, 4, 8)}
+        row = {
+            "alternative": [[2, 0], [0, 0]],
+            "loop": 0,
+            "travel": 8,
+            "worker_xy": [4, 0],
+            "enemy_xy": [10, 0],
+            "enemy_tag": 3,
+            "margin": 1,
+        }
+        self.assertEqual(check_endpoint(row, frames, 12)["margin"], 5)
+        frames[8][3][3] = 4
+        self.assertEqual(check_endpoint(row, frames, 12)["status"], "covered")
+        self.assertEqual(check_endpoint(row, frames, 8)["status"], "unknown")
+        frames[4][3][10] = 1
+        self.assertEqual(check_endpoint(row, frames, 12)["status"], "unknown")
+
     def test_same_tags_prior_group_and_equal_opportunity(self):
         rows = [
             pair(
@@ -56,6 +85,25 @@ class Repeats(unittest.TestCase):
         self.assertEqual(r["totals"]["candidate"]["workers"], 1)
         j, _, _ = next(jobs({"pairs": rows}))
         self.assertEqual(j["sample_ticks"], list(ticks(229)))
+
+    def test_probe_starts_at_previous_move_without_future_evidence(self):
+        rows = [pair([order(9, [1, 2]), order(17, [4, 5])])]
+        job, _, game = next(jobs({"pairs": rows}, wire=True))
+        self.assertEqual(job["sample_ticks"], job["wire_ticks"])
+        self.assertEqual(job["wire_ticks"][:5], [0, 4, 8, 12, 16])
+        frames = {t: {5: unit(5, "SCV", x)} for t, x in [(8, 1), (16, 2)]}
+        request = route_input(Path("."), job, game["visits"], frames)
+        a, b = request["visits"]
+        self.assertEqual(
+            a, {"worker": 5, "tick": 9, "end": 16, "target": [1, 2], "start": [1, 0]}
+        )
+        self.assertEqual(b["start"], [2, 0])
+        self.assertEqual(b["end"], 17 + WINDOW)
+        self.assertEqual(b["target"], [4, 5])
+        self.assertNotIn("death", b)
+        del frames[8][5]
+        with self.assertRaises(ValueError):
+            route_input(Path("."), job, game["visits"], frames)
 
     def test_death_location_and_destination_are_distinct(self):
         moves = [order(0, [1, 1]), order(4, [8, 1]), order(8, [8, 1], death=[8, 12])]

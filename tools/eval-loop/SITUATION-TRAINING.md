@@ -1710,3 +1710,33 @@ The 32 pairs yielded 41 games with repeat orders. The baseline lost 111 of 363 s
 Review seeds 51297135 and 150091887. Against PolyMorph, 21 of 22 nearby candidate losses had an enemy already visible at the destination. Against SmoothBrain, only two of 13 did. Both arms lost three early SCVs to Reapers. The builds faced different later economies and attacks. Test whether to leave a gathering point as danger approaches, separately from how to select the initial destination.
 
 The old release candidate 8c00f222 was withdrawn on an independent crash reproduction. The same code crashed in the Terran cheese trial on Persephone, seed 28625964. The only Command Center changed type at loop 5136. A released worker can use a clear mineral walk even without a ready hall. Verify the outward path first and evaluate a return leg only when a hall exists. The release checks include `tests/defender-return-test.rkt`.
+
+### When did workers lose room to escape?
+
+Use the repeat study above with a new capture directory. Set `snapshot` to one compiled candidate snapshot for both arms. Start with the original player observations and check the same choices against the same terrain and weapon rules. Run from the repository root.
+
+```bash
+set -e
+export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs"
+tool="$PWD/tools/eval-loop"
+study="$out/repeated"
+(cd "$snapshot" && racket -f "$tool/escape-options.rktl" -f "$tool/test-escape-options.rktl" </dev/null)
+python3 -B "$tool/repeat_vision.py" "$out/redirects.json" "$study" --wire --stage
+podman run --rm --network none -v "$study/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$study/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py --wire /input /maps /out
+python3 -B "$tool/repeat_vision.py" "$out/redirects.json" "$study" --wire --snapshot "$snapshot" --jobs 5
+python3 -B "$tool/drill_report.py" "$out"
+```
+
+Start one loop before each of the two orders. Check every four loops until the next interval begins, then through the original follow-up. Use the first warning for each worker in each interval. The warning comes from the visible mobile combat unit with the least distance left to ground weapon range, including both unit radii. Require at most one worker stride, using normal speed for 1.07 seconds. Exclude workers and buildings as triggers. The two units producing the warnings can differ. At the initial observation show the ordered point. At a later warning show the then active Move, if any.
+
+Test eight directions snapped to minimap coordinates. Require a clear direct path and over one worker diameter more clearance from the closest weapon envelope at each step. Try the same direction and both adjacent directions for a second step. Prefer a second step, then the largest first gain. A worker on a blocked map tile is unscored. A route warning uses the bot's terrain and weapon checks on the recorded Move. A clear check can still lead into a pocket. The map shows opening terrain and omits later structures, other workers blocking movement and spell effects.
+
+Only after choosing a route, estimate arrival from total segment length at normal worker speed, rounded up to a four-loop sample. Check the original attacker's observed range with continuous vision and check all visible mobile shooters at arrival. The enemy followed the recorded game. This cannot measure its reaction to an unplayed move or establish that the bot could issue both orders in time.
+
+In `pursuit-1759/early` the same 32 pairs yielded 15,967 observations from 41 games. The route checker used candidate-64f25714515915bb5f95. Of 59 candidate workers lost near the target, the later search found two steps for seven, one for 12 and none for 35. Five starts were blocked. An earlier count combined blocked starts with failed searches. Repeating the captures changed some visibility readings in three games. The 59 nearby losses and their 28 versus 31 split by visibility at the target held.
+
+The **Two steps earlier, no exit later** selector includes all outcomes. It found 13 baseline workers, eight lost, and 17 candidate workers, 12 lost. Nine candidate losses near the target came from four games. No observed mobile shooter covered the proposed endpoints at estimated arrival for these nine. Across all 103 later two-step choices on the candidate, the original attacker covered five endpoints and tracking was incomplete for 20. Another attacker covered one of the other 78.
+
+Start with Drone 88080389 at loop 21464 against PolyMorph. Check the earlier approach before trying a new destination. Keep all workers sharing an order together in validation, and split games by replay before learning. These cases were selected on a later repeat. Test the decision on fresh raids including workers who never receive a second order before changing live tactics.
