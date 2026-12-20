@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What Mothman saw before contact</title>
+<style>
+*{box-sizing:border-box}body{max-width:1090px;margin:auto;padding:24px 4%;font:16px/1.5 system-ui;color:#173546;background:#f4f7f6}
+h1,h2,p{margin:.55em 0}h1{font-size:clamp(1.7rem,4vw,2.8rem);line-height:1.15;letter-spacing:-.035em}
+h2{font-size:1.28rem;margin-top:1.6em}p{max-width:85ch}small{color:#42616e}b,strong{color:#08665d}
+header{border-top:5px solid #08665d;padding-top:12px}article,details{background:white;border:1px solid #cfdddb;border-radius:10px;padding:15px;margin-top:12px}
+.grid{display:flex;flex-wrap:wrap;gap:10px}.grid>*{flex:1 1 220px;min-width:0}
+meter{display:block;width:100%;height:18px}strong{display:block;font-size:1.65rem;font-variant-numeric:tabular-nums}
+select,input{font:inherit;width:100%;background:white;color:inherit;border:1px solid #a5bdb8;border-radius:6px;padding:8px}
+summary{cursor:pointer}details{overflow-wrap:anywhere}button{padding:10px 16px;border:0;border-radius:5px;background:#08665d;color:white;margin:14px 0;font:inherit;cursor:pointer}
+</style>
+<header><small>MOTHMAN / AI ARENA</small><h1>What did the bot see before contact?</h1>
+<p id="intro"></p></header>
+<div class="grid"><label>Replay<select id="game"><option value="">All games</option></select></label>
+<label>Game result<select id="result"><option value="">Wins and losses</option><option>WIN</option><option>LOSS</option><option>TIE</option></select></label></div>
+<h2>Could we locate both units before the kill?</h2><div id="coverage" class="grid"></div>
+<p id="extra"></p><small>Each count uses the same credited kills with identifiable participants. The first two use the last tracker tick strictly before the kill. The third checks every 16 loops in the preceding 240. A tracker position does not establish player vision.</small>
+<h2>Which attacks had a similar pro situation?</h2>
+<p id="stats"></p>
+<div class="grid"><label>Find units or players<input id="query" type="search" placeholder="Marine Stalker"></label>
+<label>Evidence<select id="kind"><option value="">All observed pairs</option><option value="parallel">Simultaneous orders</option><option value="three">Three or more sites</option><option value="close">Similar roster around a pro order or kill</option><option value="neither">Neither unit had a credited loss</option><option value="own">Only our unit had a credited loss</option><option value="gap">No direct example</option></select></label></div>
+<p id="found"></p><div id="items"></div><button id="more">Show more</button>
+<details><summary>How to interpret the matches</summary>
+<p>We count a directed pair once, at the first sample with an active attack order against a visible enemy within 22 tiles. Other attacks still in progress can establish simultaneous activity. Their midpoints must be at least 32 tiles apart. Several pairs can belong to one fight.</p>
+<p>Examples share the matchup, local base context and two unit types. A direct example comes from a targeted order or a credited kill by that unit type. A change in separation alone gives a movement example. Starting rosters include units within 11 tiles of the midpoint. Worker and town hall counts are shown separately from the overlap calculation.</p>
+<p>Overlap is twice the shared combat count divided by the combined combat count, taking the lower side. The filter requires two thirds. Local visibility and pro tracker coverage differ. A high overlap does not establish equal upgrades, terrain, tactics or intent. Later losses on either tag may come from other units. Multiple pairs can share a casualty.</p></details>
+<script>
+const data=/*payload*/,el=id=>document.getElementById(id);
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const time=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0');
+const title=g=>g.bot+' vs '+g.enemy+' · '+g.matchup+' · '+g.mid+' · '+g.result;
+const roster=o=>Object.entries(o).map(([k,n])=>n+' '+esc(k)).join(', ');
+const troops=r=>roster(r.armies[r.side-1])+' vs '+roster(r.armies[2-r.side]);
+const close=a=>a.peers.direct?.overlap>=2/3;
+const loss={own:'Our unit',enemy:'Opponent',both:'Both units',neither:'Neither unit',short:'Incomplete observation window'};
+el('intro').textContent='Opening ten minutes of '+data.games.length+' ladder games. We compared the observations with '+data.pro.games+' pro replays from 2025 and 2026.';
+for(const g of data.games)el('game').add(new Option(title(g),g.mid));
+function peer(p){
+ if(!p)return '';
+ return '<p><b>'+({near:'Movement',kill:'Credited kill',target:'Targeted order'})[p.kind]+' · '+Math.round(p.overlap*100)+'% overlap</b><br>'+
+ esc(p.players[p.side-1])+' vs '+esc(p.players[2-p.side])+' · '+esc(p.map)+' · '+esc(p.patch)+'<br>'+troops(p)+
+ '<br><small>Sample at loop '+p.loop+' · event at '+p.event+' · tags '+p.tags.join(' / ')+'<br>'+esc(p.key)+'</small></p>';
+}
+function item([g,a]){
+ return '<details><summary>'+esc(g.bot)+' · '+time(a.loop)+' · <b>'+a.pair.map(esc).join(' → ')+'</b> · '+a.centers.length+' sites · '+esc(g.result)+'</summary>'+
+ '<p>'+esc(title(g))+' · '+a.role+' · loop '+a.loop+' · tags '+a.tags.join(' / ')+'<br>'+troops(a)+'</p>'+
+ '<p>Credited losses within ten seconds · '+loss[a.loss]+'</p><small>Active locations · '+a.centers.map(c=>'('+c.map(x=>x.toFixed(1)).join(', ')+')').join(' · ')+'</small>'+
+ (peer(a.peers.direct)+peer(a.peers.movement)||'<p>No matching pair in this pro sample.</p>')+'</details>';
+}
+let count=25;
+function render(){
+ const games=data.games.filter(g=>(!el('game').value||g.mid==el('game').value)&&(!el('result').value||g.result===el('result').value));
+ const k=games.flatMap(g=>g.kills),both=k.filter(x=>x.last_seen!==null);
+ el('coverage').innerHTML=[['Tracker',k.filter(x=>x.tracker).length],['Player vision at the same tick',k.filter(x=>x.same_tick).length],['Player vision every 16 loops',both.length]].map(([s,n])=>'<article>'+s+'<strong>'+n+' / '+k.length+'</strong><meter min="0" max="'+(k.length||1)+'" value="'+n+'"></meter></article>').join('');
+ el('extra').textContent=both.filter(x=>!x.tracker).length+' pairs missing from tracker positions appeared under player vision. '+(k.length-both.length)+' pairs had no shared visible sample.';
+ const rows=games.flatMap(g=>g.attacks.map(a=>[g,a]));
+ const near=rows.filter(([,a])=>close(a)),frames=new Set(near.map(([,a])=>a.peers.direct.key+':'+a.peers.direct.loop));
+ el('stats').textContent=rows.length+' distinct attack pairs. '+near.length+' had similar rosters across '+frames.size+' distinct pro frames.';
+ const terms=el('query').value.toLowerCase().trim().split(/\s+/),mode=el('kind').value;
+ const filtered=rows.filter(([g,a])=>(!mode||({parallel:a.centers.length>1,three:a.centers.length>2,close:close(a),neither:a.loss==='neither',own:a.loss==='own',gap:!a.peers.direct})[mode])&&terms.every(t=>[title(g),...a.pair,...Object.values(a.peers).flatMap(p=>p.players)].join(' ').toLowerCase().includes(t)));
+ el('found').textContent='Showing '+Math.min(filtered.length,count)+' of '+filtered.length+' pairs';
+ el('items').innerHTML=filtered.slice(0,count).map(item).join('');
+ el('more').hidden=count>=filtered.length;
+}
+for(const id of ['game','query','kind','result'])el(id).oninput=()=>{count=25;render()};
+el('more').onclick=()=>{count+=50;render()};render();
+</script></html>

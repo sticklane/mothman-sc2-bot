@@ -4,6 +4,8 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
+For local attack orders and pro comparisons, [check tracker coverage against player vision](#check-tracker-coverage-against-player-vision).
+
 For simultaneous combat and production, see [the pro replay drill workflow](#fight-at-several-locations-while-running-one-bot).
 
 For targeted exposure, start with [choosing practice across games](#choose-practice-that-helps-more-than-one-game) and [the mixed Protoss attacks](#mixed-protoss-attacks). See [the range correction and stricter starting conditions](#check-the-weapon-before-pulling-a-guard-back) for the follow-up.
@@ -1569,6 +1571,58 @@ Start from a targeted order, a credited kill or a measured change in separation.
 The report traces the example tags from that earlier frame through 720 loops after the event or the replay end. Later events are for review only. A probable Archon merge needs the original tracker, a single Archon completion on that side at that loop and exactly two nearby Templars removed without credited killers. Both must have existed at initialization. Check for other possible causes. Missing tracker events do not prove survival, ability use or vision.
 
 In the Dec 19 run under `checks/throughput-1953/study`, 5,927 of 25,559 recent orders and kills had synchronized earlier positions within one update. Of those, 5,611 passed the distance and archive checks. The 66 recent games matched 38 drills at sites. Earlier rosters around orders and kills added seven drills and movement added one more. The separate 603 games from 2024 went from 99 to 110. In ShoWTimE versus SHIN, the High Templar in the movement example received four kill credits after the Zergling died. Its probable merge started at loop 14151 and completed at 14343. The sample also contained Lurkers, Hydralisks and Roaches. Check those threats before drawing conclusions from the simpler drill.
+
+### Check tracker coverage against player vision
+
+Use the pro comparison directory above as `out`. Set `study` to a fresh path under the arena. The default picks the most recent compatible archived external win and loss available per entry since upload. Use `--stage-all` instead of `--stage` for all compatible archived post-upload external games in the current listing, including draws. This can take substantial SC2 time. Reuse the completed captures for further analysis.
+
+```bash
+set -e
+study="$arena/eval-loop/runtime/checks/attack-pairs-$(date +%s)"
+python3 -B tools/eval-loop/pair_audit.py "$study" --stage
+podman run --rm --network none -v "$study/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$study/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 -B /input/observe_workers.py /input /maps /out
+python3 -B tools/eval-loop/pair_audit.py "$study" --pairs "$out/pairs"
+python3 -B tools/eval-loop/pair_drills.py "$study"
+```
+
+Open `audit.html`. Each game uses the first ten minutes or the available duration. Compare the same credited kills with identified units three ways. First use tracker positions on the previous 240-loop boundary. Then look for both tags under the bot's vision at that same tick. Finally use all observations taken every 16 loops in the preceding 240. These sets can differ in either direction. Preserve the original side, full index and recycle bits. Missing positions cannot establish visibility. The local engine supports build 75689. The pro samples here use tracker positions only.
+
+The second search starts from a visible attack order even when neither unit dies. It counts a directed pair once per replay. Simultaneous orders have centers at least 32 tiles apart in the same observation, including attacks already in progress. Several pairs can share one fight and one loss. Compare matchup, base context, unit types and combat count overlap on both sides. Later credited deaths in the next 224 loops stay separate from retrieval. The overlap filter can admit different supporting units. Inspect the two rosters before treating a peer as a training example.
+
+The field drill generator uses only direct pro evidence with at least two thirds overlap per side. It keeps one example per pro game, frame and side and rejects unsupported armies. It reuses the pro positions and supported upgrades. Tracker positions are rounded and the local map, health, vision and opponent policy can differ. The trials are diagnostic. Run the Marine versus Stalker subset with two frozen compiled snapshots from the active trial as follows.
+
+```bash
+run="$study/marine"
+mkdir "$run"
+python3 - "$study/pair-drills.json" "$arena/eval-loop/runtime/release/trial.json" "$run" <<'PY'
+import json, sys
+from pathlib import Path
+catalog, trial, run = map(Path, sys.argv[1:])
+pins = json.loads(trial.read_text())
+ids = [s["id"] for s in json.loads(catalog.read_text())["scenarios"]
+       if s["reference"]["ladder"]["pair"] == ["marine", "stalker"]]
+(run / "config.json").write_text(json.dumps(dict(ids=ids, baseline=pins["baseline"], candidate=pins["candidate"])))
+(run / "ids").write_text("".join(s + "\n" for s in ids))
+PY
+for arm in baseline candidate; do
+  revision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$run/config.json" "$arm")
+  snapshot="$arena/snapshots/eval-loop/$revision"
+  test -f "$snapshot/lib/compiled/bot-runtime_rkt.zo"
+  while read -r sid; do
+    folder="$run/$arm/$sid"
+    mkdir -p "$folder/replays"
+    python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+      --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+      --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 3357 --workers 1 \
+      --scenarios "$study/pair-drills.json" --scenario-ids "$sid" --rev-id "$revision" \
+      --out "$folder/arena.json" --stream-jsonl "$folder/stream.jsonl" --save-replays-dir "$folder/replays"
+  done < "$run/ids"
+done
+python3 -B tools/eval-loop/pair_drills.py "$study" --results "$run"
+```
+
+The Dec 19 sample in `checks/recover-2008` includes 24 games from all twelve entries. The three methods found 391, 998 and 1,642 of 1,667 pairs. Among 6,390 attack pairs, 1,006 matched a direct pro example with similar counts. Those matches reused 127 distinct pro frames. The 102 generated drills included twelve Marine versus Stalker cases. Both frozen builds won two and lost six with matched starts and contact. Three starts differed in visibility. In the remaining exercise, six Marines began out of sight of two Stalkers. Across six paired runs at five requested seeds, at least one build never saw the enemy in every pair. Track failures to reach contact separately from fighting strength. Recheck the approach before attributing a draw to a tactical change.
 
 ### Test worker defense against overlapping mines
 
