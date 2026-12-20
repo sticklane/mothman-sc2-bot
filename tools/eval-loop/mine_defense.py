@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
-from clips import WORKERS
+from clips import WORKERS, _streams
 from interactions import impacts, windows
 from mine_exposure import encounters
 from mix_drills import arena_module
@@ -281,6 +281,30 @@ def contacts(events, frames, start, end):
     return result
 
 
+def start_identity(replay, frames, tick, requested):
+    """Separate comparable formations from identical game instances."""
+    with _streams(replay) as (archive, _, protocol):
+        data = protocol.decode_replay_initdata(archive.read_file("replay.initData"))
+        lobby = data["m_syncLobbyState"]["m_lobbyState"]
+
+    def digest(units, tagged):
+        rows = sorted(
+            ([u[0] & 0xFFFFFFFF] if tagged else []) + u[1:]
+            for u in units
+            if not u[1] or visible(u)
+        )
+        return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+    return {
+        "requested_seed": requested,
+        "lobby_seed": lobby["m_randomSeed"],
+        "tagged_start": digest(frames[tick], True),
+        "next_state": digest(frames[tick + STEP], False)
+        if tick + STEP in frames
+        else None,
+    }
+
+
 def trial(folder, spec):
     shelter = bool(spec.get("p1_natural_units"))
     path = folder / spec["id"]
@@ -352,6 +376,7 @@ def trial(folder, spec):
                 sites,
                 sorted(u[1:] for u in frames[tick] if not u[1] or visible(u)),
             ],
+            "identity": start_identity(replay, frames, tick, row.get("duel_seed")),
             "lines": row["two_base"],
             "recovery": recovery(frames, tick, cutoff, sites, row["two_base"]),
         }
@@ -495,6 +520,11 @@ def compare(a, b):
         diff["window"] = [a.get("window"), b.get("window")]
     if a.get("early_wipe") or b.get("early_wipe"):
         diff["early_wipe"] = [a["early_wipe"], b["early_wipe"]]
+    # Different lobby seeds are possible even when the two clients requested
+    # the same seed. Keep those trials as separate samples of the same setup.
+    seeds = [arm.get("identity", {}).get("requested_seed") for arm in (a, b)]
+    if seeds[0] != seeds[1]:
+        diff["requested_seed"] = seeds
     if a.get("shelter_setup") != b.get("shelter_setup"):
         diff["shelter_setup"] = True
     x, y = a.get("mining_setup"), b.get("mining_setup")

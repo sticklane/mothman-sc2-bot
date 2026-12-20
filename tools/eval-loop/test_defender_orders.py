@@ -1,10 +1,12 @@
+import gzip
 import hashlib
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from defender_orders import compare, stage
+from defender_orders import compare, read_paths, stage, stage_paths
+from observe_workers import BUILD
 
 
 class DefenderOrderTests(unittest.TestCase):
@@ -61,3 +63,58 @@ class DefenderOrderTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 compare(first, other, keys)
+
+    def test_same_actor_path_queries_and_missing_results(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "trial/in"
+            source.mkdir(parents=True)
+            (source / "1.SC2Replay").write_bytes(b"same")
+            sha = hashlib.sha256(b"same").hexdigest()
+            games = [{"sha": sha, "mid": 1, "sample_ticks": [4], "side": 1}]
+            (source / "contacts.json").write_text(json.dumps({"games": games}))
+            study = root / "study"
+            stage(study, [source.parent], 4, 4)
+            first = {
+                "sha": sha,
+                "tick": 4,
+                "tag": 9,
+                "before": [["batch-move", 0, 2, 3]],
+                "after": [["batch-move", 0, 5, 6]],
+            }
+            second = dict(first, tag=10, after=[])
+            report = study / "orders.json"
+            report.write_text(
+                json.dumps({"replays": [sha], "changes": [first, second]})
+            )
+            paths = root / "routes"
+            stage_paths(study, paths)
+            (game,) = json.loads((paths / "in/contacts.json").read_text())["games"]
+            self.assertEqual(
+                game["moves"], {"4": [["before", 9, [2, 3]], ["after", 9, [5, 6]]]}
+            )
+
+            def write(distances):
+                with gzip.open(paths / "out/0.json.gz", "wt") as f:
+                    json.dump(
+                        {
+                            "game": game,
+                            "build": BUILD,
+                            "frames": [{"tick": 4, "distances": distances}],
+                        },
+                        f,
+                    )
+
+            for bad in ([0], [0, -1], [0, None]):
+                write(bad)
+                with self.assertRaises(ValueError):
+                    read_paths(study, paths)
+            write([0, 2.5])
+            read_paths(study, paths)
+            a, b = json.loads(report.read_text())["changes"]
+            self.assertEqual((a["before_path"], a["after_path"]), (0, 2.5))
+            self.assertNotIn("after_path", b)
+            game["moves"]["4"][0][1] = 111
+            write([0, 2.5])
+            with self.assertRaises(ValueError):
+                read_paths(study, paths)

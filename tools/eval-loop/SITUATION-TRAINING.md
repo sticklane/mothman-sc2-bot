@@ -1891,3 +1891,35 @@ On Dec 19, `orders-1924` recorded six new pairs on Acropolis with five Roaches a
 In `new8181-six` a Roach started targeting Stalker 4354998274 at loop 540. At 568 the Stalker had 50 HP including shields. Its move reached SC2 and was active at 572. Roach 4356833281 switched to Stalker 4355522562 at 580. The teammate's cooldown rose at 584.
 
 Across both builds, 26 of 80 accepted moves with zero reported path distance showed Attack four loops later, compared with 3 of 310 with positive distance. Zero can still allow partial movement. Mean displacement was 0.33 tiles for the 80 zero results and 0.60 for the 309 observable positive results. One defender was missing at the next sample. Decisions within a fight are correlated. Check alternative reachable destinations on the same frames before changing the kiting policy. The experiment stayed out of production.
+
+### Check an alternative retreat on the same terrain
+
+Run the defender comparison above with `study` set to its output directory. The driver now supplies the replay's map grids to perception. When both policies propose one point move for the same unit, ask the SC2 replay client for both path distances at the decision loop. The path query uses the defender's own unit tag and player vision. Set `paths` to a fresh absolute directory outside the repository.
+
+```bash
+probe=(python3 -B tools/eval-loop/defender_orders.py "$study")
+"${probe[@]}" --stage-paths "$paths"
+podman run --rm --network none -v "$paths/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$paths/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 -B /input/observe_workers.py /input /maps /out
+"${probe[@]}" --paths "$paths"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+The report at `drills.html#decisions` reads studies under `$out/order-checks`. Keep moves with zero distance in the denominator. A clear path says nothing about whether a unit keeps firing or protects a mining line. Exclude changes to attacks or missing moves from the paired path count. Keep those changes in the order table.
+
+On Dec 19, `kite-1938` compared two Layer 4 experiments on 2,929 observations with Stalkers present from 12 Acropolis replays. Turning a blocked step along a wall changed 380 unit destinations on 229 frames. Positive SC2 paths rose from 140 to 380 for those destinations. The other policy kept an existing attack on an in-range target when the ordinary step was blocked. It withheld 368 move proposals on 231 frames.
+
+The live drills covered two and three Stalkers against five Roaches on Acropolis. The builds shared the same 12 control games. Both experiments beat the control economy score in three of twelve comparisons. Both were withheld.
+
+| Policy | Probes lost | Roaches killed | Drills losing a hall | Minerals gathered |
+| --- | ---: | ---: | ---: | ---: |
+| Current | 41 | 47 | 0 | 15,800 |
+| Turn along wall | 52 | 43 | 2 | 15,335 |
+| Keep attacking | 48 | 41 | 3 | 15,400 |
+
+### How repeatable is a local duel?
+
+Four independent runs of the current build against the scripted opponent requested seed 8181 at the same spawn. All four had the same recorded formation and orders at loop 36 after removing the actors' own tags. All four had different replay lobby seeds and different unit assignments. Worker losses were 6, 10, 3 and 3. Four further runs with sorted cleanup commands still had distinct lobby seeds and assignments. Sorting was discarded.
+
+For two-base drills the stream now keeps the requested seed. The report also reads the lobby seed from the replay and checks the starting units with their tag indices and recycle bits. It compares the following observation without each unit's own tag. All 24 comparisons above differed by then. The replay lobby seed and the requested seed describe separate fields. These checks cannot identify the source of randomness.
+
+Compare matched setups as samples from independent games. Repeat the unchanged build to measure ordinary variation before attributing a gain to a patch. Use identical observations for proposed orders and terrain checks. Evaluate downstream damage, worker survival, mining and hall losses across fresh games and maps. Use one sample per game when estimating uncertainty. Never count individual movement decisions as independent games.

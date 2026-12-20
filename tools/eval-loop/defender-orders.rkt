@@ -75,6 +75,7 @@
     (define fp
       (build-frame-perception tick (hash-ref o 'ally-units) (hash-ref o 'ally-buildings)
                               (hash-ref o 'enemy-units) (hash-ref o 'enemy-buildings)
+                              #:map-grids (hash-ref o 'map-grids #f)
                               #:previous previous))
     (set! previous fp)
     (write-json (hasheq 'folder path 'tick tick 'units (probe o fp tick kind)))

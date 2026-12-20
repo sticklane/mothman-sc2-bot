@@ -3801,6 +3801,8 @@ def format_stream_jsonl_record(
         "shard_count": int(shard_count),
         "finished_at": str(rec.get("finished_at") or datetime.now(timezone.utc).isoformat()),
     }
+    if rec.get("duel_seed") is not None:
+        payload["duel_seed"] = rec["duel_seed"]
     if rec.get("turret_cover"):
         for key in ("turret_cover", "turret_xy", "banshee_xy", "banshee_distances",
                     "mineral_patches", "covered_patches", "turret_cover_valid"):

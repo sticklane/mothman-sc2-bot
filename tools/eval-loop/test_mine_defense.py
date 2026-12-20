@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mine_defense import (
     APPROACHES,
@@ -16,12 +16,45 @@ from mine_defense import (
     same_dispatch,
     scenarios,
     stage,
+    start_identity,
     trial,
     worker_orders,
 )
 
 
 class MineDefenseTests(unittest.TestCase):
+    def test_seed_and_recycled_tag_drift_are_distinct(self):
+        from mix_drills import arena_module
+
+        record = arena_module().format_stream_jsonl_record({"duel_seed": 19})
+        self.assertEqual(record["duel_seed"], 19)
+        with patch("mine_defense._streams") as streams:
+            protocol = Mock()
+            streams.return_value.__enter__.return_value = Mock(), None, protocol
+            protocol.decode_replay_initdata.return_value = {
+                "m_syncLobbyState": {"m_lobbyState": {"m_randomSeed": 45}}
+            }
+            first = [[1, 0, "Probe", 3, 4], [2, 0, "Probe", 5, 6]]
+            swap = [[2, 0, "Probe", 3, 4], [1, 0, "Probe", 5, 6]]
+            a = start_identity(None, {0: first, 4: first}, 0, 19)
+            b = start_identity(None, {0: swap, 4: swap}, 0, 19)
+            c = start_identity(None, {0: first[::-1]}, 0, 19)
+        self.assertEqual(a["lobby_seed"], 45)
+        self.assertNotEqual(a["tagged_start"], b["tagged_start"])
+        self.assertEqual(a["next_state"], b["next_state"])
+        self.assertEqual(a["tagged_start"], c["tagged_start"])
+        self.assertIsNone(c["next_state"])
+        row = {"map": "m", "build": 1, "base": [1, 2], "spawns": [], "duration": 20}
+        self.assertFalse(
+            compare(dict(row, identity=a), dict(row, identity=dict(b, lobby_seed=56)))
+        )
+        self.assertIn(
+            "requested_seed",
+            compare(
+                dict(row, identity=a), dict(row, identity=dict(b, requested_seed=20))
+            ),
+        )
+
     def test_approaches(self):
         rows = [r for case in APPROACHES for r in approaches(case)]
         self.assertEqual(len({r["id"] for r in rows}), 30)

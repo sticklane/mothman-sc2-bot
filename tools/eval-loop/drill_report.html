@@ -172,15 +172,23 @@ if(decisions?.length){
   if(kind==='batch-move')return 'Move to '+Number(x).toFixed(1)+', '+Number(y).toFixed(1);
   return esc(kind);
  }).join(', ')||'No order';
+ const distance=d=>d==null?'':(d===0?'<br><em>Zero path distance</em>':'<br>Path '+Number(d).toFixed(2)+' tiles');
+ const paths=d=>{
+  const rows=d.changes.filter(c=>c.before_path!=null&&c.after_path!=null);
+  if(!rows.length)return '';
+  const gained=rows.filter(c=>!c.before_path&&c.after_path).length;
+  const lost=rows.filter(c=>c.before_path&&!c.after_path).length;
+  return '<p>SC2 checked '+rows.length+' pairs of destinations on the same frames. <strong>'+gained+' gained a positive path</strong> and '+lost+' lost one. Units can move partway even when SC2 returns zero.</p>';
+ };
  el('decisions').hidden=false;
  el('decisions').innerHTML='<h2>Which defender orders changed on identical frames?</h2>'+
   '<p>Both builds see the same defender observations. Each frame starts with a fresh home defense squad, a centered camera and two orders available. This isolates the proposed action. Check the paired games for outcomes.</p>'+
   decisions.map(d=>'<h3>'+esc(d.label)+'</h3><p>'+d.changed_frames+' of '+d.with_defenders+' frames with '+esc(d.unit)+' defenders changed across '+d.replays.length+' replays. '+d.frames+' frames checked in total.</p>'+
-   '<small>'+d.builds.map(esc).join(' → ')+'</small>'+
+   paths(d)+'<small>'+d.builds.map(esc).join(' → ')+'</small>'+
    (d.changes.length?table(['Replay','Loop','Defender','HP + shields','Cooldown','Observed','Baseline','Candidate'],
      d.changes.map(c=>[esc(c.sha.slice(0,10)),c.tick,'#'+esc(c.tag),Number(c.hp).toFixed(1),
       c.cooldown===false?'—':Number(c.cooldown).toFixed(1),({0:'Idle',16:'Move',23:'Attack'})[c.observed]||esc(c.observed),
-      action(c.before),action(c.after)])):'')).join('')+
+      action(c.before)+distance(c.before_path),action(c.after)+distance(c.after_path)])):'')).join('')+
   '<small>Cooldown is in game loops. Each row shows one unit. Changing a shared destination can affect several units on the same frame.</small>';
 }
 if(approaches?.length){
@@ -249,9 +257,14 @@ if(approaches?.length){
     const death=r[arm].contacts.find(c=>c.side===2&&String(c.tags[1])===tag);
     return {r,arm,tag,w,death};
    })));
+ const checked=rows.filter(r=>r.baseline.identity&&r.candidate.identity);
+ const changed=key=>checked.filter(r=>r.baseline.identity[key]!==r.candidate.identity[key]).length;
+ const sampled=checked.filter(r=>r.baseline.identity.next_state&&r.candidate.identity.next_state);
+ const drift=sampled.filter(r=>r.baseline.identity.next_state!==r.candidate.identity.next_state).length;
+ const noise=checked.length?'<p>Among '+checked.length+' pairs checked, '+changed('lobby_seed')+' had different replay lobby seeds and '+changed('tagged_start')+' had different unit IDs or assignments at setup. At the next observation, '+drift+' of '+sampled.length+' pairs differed even after removing each unit’s own ID. Treat these as separate games. Use the identical-frame comparison for individual decisions.</p>':'';
  el('approaches').innerHTML='<h2>Do miners escape early enough to mine again?</h2>'+
   '<p>'+rows.length+' of '+approaches.length+' paired raids passed comparison checks. Each cell runs from baseline to candidate. A different outcome can occur even with identical starts.</p>'+
-  issues+checkpoints+targets+
+  noise+issues+checkpoints+targets+
   (byRace.length?'<h3>Roach attacks by defending race</h3>'+breakdown('Race',byRace):'')+
   (byCase.length?'<h3>Results by attack</h3>'+breakdown('Attack',byCase)+
     '<small>Hall lost counts drills where at least one hall fell. Each decoded worker Move counts once regardless of group size. The arena economy score omits hall losses.</small>':'')+
