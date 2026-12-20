@@ -129,10 +129,21 @@ def capture_job(args, job, *, retry_failed=False):
         if retry_failed:
             error.unlink(missing_ok=True)
     except Exception as exc:  # noqa: BLE001 - isolate engine failures
-        error.write_text(repr(exc)[:500])
+        if not target.exists():
+            error.write_text(repr(exc)[:500])
 
 
-def run(shard, workers, *, retry_failed=False):
+def study_queue(queue, games):
+    """Prioritize full observations for the exact sides in an opening study."""
+    wanted = {(g["sha"], g["side"]) for g in games}
+    jobs = [g for g in queue if (g["sha"], g["side"]) in wanted]
+    found = {(g["sha"], g["side"]) for g in jobs}
+    if wanted != found or len(jobs) != len(found):
+        raise ValueError(f"archive queue mismatch, {len(wanted - found)} missing sides")
+    return jobs
+
+
+def run(shard, workers, *, retry_failed=False, study=None):
     args = SimpleNamespace(
         input=Path("/input"),
         maps=Path("/maps"),
@@ -142,9 +153,11 @@ def run(shard, workers, *, retry_failed=False):
     )
     while True:
         queue = json.loads((args.input / "queue.json").read_text())
+        if study:
+            queue = study_queue(queue, json.loads(study.read_text())["games"])
         for job in queue[shard::workers]:
             capture_job(args, job, retry_failed=retry_failed)
-        if retry_failed:
+        if retry_failed or study:
             return
         time.sleep(300)
 
@@ -160,12 +173,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Run one pass over failed captures only",
     )
+    parser.add_argument(
+        "--study", type=Path, help="Run once for the sides in a contacts.json file"
+    )
     parser.add_argument("--maps", type=Path)
     parser.add_argument("--watch", type=int, default=0)
     params = parser.parse_args()
     if params.stage:
-        if params.retry_failed:
-            parser.error("--retry-failed requires --shard")
+        if params.retry_failed or params.study:
+            parser.error("--retry-failed and --study require --shard")
         if not params.maps or not params.maps.is_dir():
             parser.error("--stage requires --maps")
         while True:
@@ -174,6 +190,11 @@ if __name__ == "__main__":
                 break
             time.sleep(params.watch)
     elif 0 <= params.shard < params.workers:
-        run(params.shard, params.workers, retry_failed=params.retry_failed)
+        run(
+            params.shard,
+            params.workers,
+            retry_failed=params.retry_failed,
+            study=params.study,
+        )
     else:
         parser.error("invalid shard")

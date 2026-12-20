@@ -222,6 +222,31 @@ def path_distances(rpc, requests):
     return [p.distance for p in reply.query.pathing]
 
 
+def return_routes(rpc, economy, visitors):
+    """Probe a point on the hall-facing side of each visible mineral patch."""
+    requests = []
+    for tag, x, y, *_ in economy["workers"]:
+        if tag & 0xFFFFFFFF not in visitors:
+            continue
+        for hall, hx, hy, *_ in economy["halls"]:
+            for mineral, mx, my in economy["minerals"]:
+                dx, dy = hx - mx, hy - my
+                d = math.hypot(dx, dy)
+                if not 0 < d <= 11:
+                    continue
+                # Query ground beside the resource. Its center can be blocked.
+                approach = [mx + 1.5 * dx / d, my + 1.5 * dy / d]
+                requests.append(((hall, mineral), tag, approach))
+    routes = []
+    for start in range(0, len(requests), 128):
+        batch = requests[start : start + 128]
+        for ((hall, mineral), tag, point), length in zip(
+            batch, path_distances(rpc, batch)
+        ):
+            routes.append([tag, hall, mineral, point, length])
+    return routes
+
+
 def crossing(rpc, units, sites):
     requests = crossing_queries(units, sites)
     lanes = {"escape": {}, "backup": {}}
@@ -291,6 +316,12 @@ def observe(
                 pairs=game.get("capture_pairs", False),
                 cargo=game.get("capture_cargo", False),
             )
+            if "return_ticks" in game:
+                economy = frame(data.observation, side, exact=True)
+                sample["economy"] = economy
+                visitors = game["return_ticks"].get(str(tick))
+                if visitors:
+                    sample["routes"] = return_routes(rpc, economy, set(visitors))
             moves = game.get("moves", {}).get(str(tick))
             if moves:
                 own = {u[0] for u in sample["units"] if not u[1]}

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from archive_pairs import compare, matcher, recover, scan
 from archive_review import review
-from archive_vision import capture_job, perspectives
+from archive_vision import capture_job, perspectives, study_queue
 from interactions import windows
 from observe_workers import BUILD
 from pair_audit import add_reference
@@ -146,6 +146,13 @@ class ArchiveTests(unittest.TestCase):
             (args.out / "abc-1.json.gz").touch()
             capture_job(args, job)
             self.assertEqual(capture.call_count, 2)
+
+    def test_priority_capture_matches_side_and_hash_across_id_schemes(self):
+        jobs = [{"mid": f"abc-{i}", "sha": "abc", "side": i} for i in (1, 2)]
+        wanted = {"mid": 42, "sha": "abc", "side": 2}
+        self.assertEqual(study_queue(jobs, [wanted, wanted]), jobs[1:])
+        with self.assertRaisesRegex(ValueError, "missing sides"):
+            study_queue(jobs[:1], [wanted])
 
     def test_both_sides_of_self_play(self):
         self.assertEqual(perspectives(["Mothman-X", "Mothman-Z"]), [1, 2])

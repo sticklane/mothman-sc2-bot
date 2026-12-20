@@ -12,7 +12,7 @@ from pathlib import Path
 from archive_pairs import matcher
 from drill_comparison import RADIUS
 from interactions import windows
-from line_support import contacts
+from line_support import FOLLOW_UP, contacts
 from observe_workers import BUILD
 from pair_audit import (
     STEP,
@@ -81,6 +81,25 @@ def review(job, capture, game, data, matchers):
         seen_before=sum(e["last_seen"] is not None for e in kills),
         attacks=len(attacks),
     )
+    for line in lines:
+        follow = line["recovery"]
+        if follow is None:
+            counts["line_no_prior_sample"] += 1
+            continue
+        if not follow["miners"]:
+            counts["line_no_prior_miners"] += 1
+            continue
+        for delay in FOLLOW_UP:
+            prefix = f"miners_{delay}_"
+            states = follow["probes"].get(delay)
+            if states is None:
+                counts[prefix + "short_visits"] += 1
+                continue
+            counts[prefix + "visits"] += 1
+            counts[prefix + "total"] += len(states)
+            counts.update(prefix + state for state in states.values())
+            if "idle" in states.values():
+                counts[prefix + "idle_visits"] += 1
     for row in attacks:
         row["loss"] = outcome(row, deaths, stop)
         counts["loss_" + row["loss"]] += 1
@@ -176,7 +195,7 @@ if __name__ == "__main__":
     revision = None
     while True:
         keys = reference_keys(args.work)
-        current = hashlib.sha256(json.dumps([3, keys]).encode()).hexdigest()
+        current = hashlib.sha256(json.dumps([4, keys]).encode()).hexdigest()
         if current != revision:
             indexes = references(args.work, keys)
             revision = current

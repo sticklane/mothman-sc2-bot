@@ -18,9 +18,13 @@ details{margin:8px 0;overflow-wrap:anywhere}summary{cursor:pointer;grid-template
 <label>Other pressure<select id="pressure"><option value="">All visits</option><option value="attack">Attack orders elsewhere</option><option value="parallel">Two bases under pressure</option><option value="none">No observed attack elsewhere</option></select></label>
 <label>Earlier sighting<select id="prior"><option value="">Any sighting history</option><option value="early">At least 5 seconds earlier</option><option value="late">Less than 5 seconds earlier</option><option value="none">No earlier pair seen</option></select></label>
 <label>After 20 seconds<select id="economy"><option value="">All outcomes</option><option value="disrupted">All workers seen, no mining orders or credited losses</option><option value="hall">Town hall destroyed</option><option value="missing">Missing final observation</option></select></label>
+<label>Original miners<select id="idle"><option value="">Any activity</option><option value="448">Idle at 20 seconds</option><option value="672">Idle at 30 seconds</option><option value="896">Idle at 40 seconds</option></select></label>
 </form>
 <section id="cards"></section>
 <label>Show visits<select id="group"><option value="">All three groups</option><option value="away">Ground fighters elsewhere only</option><option value="local">Ground fighters nearby</option><option value="none">No tracked ground fighters</option></select></label>
+<h2>Did the miners get back to work?</h2>
+<p>Follow the same workers who had mining orders just before contact. The totals below include only visits observed through 40 seconds. A worker can appear in more than one visit.</p>
+<section id="timeline"></section>
 <p id="count"></p><div id="visits"></div>
 <footer><p>We trace the entering attackers back up to 20 seconds. An earlier sighting requires at least two of them together within 38 map units of the same town hall. They may have been fighting somewhere else. Only hindsight identifies which group reached the workers.</p>
 <p>Mining orders include gathering or returning resources anywhere on the map. These orders cannot establish how much income recovered. No credited loss means the replay recorded no enemy kill of the original workers or town hall in the follow-up.</p><small>Each visit starts with at least three visible ground fighters within 15 tiles of a completed, grounded town hall with workers nearby. A new visit requires a gap longer than 20 seconds. The roster covers selected ground attackers. Air support, static defense and travel time can change the response. An attack elsewhere requires an active order and a visible target outside the base area. Missing orders cannot establish that a unit was idle. A credited death can occur after the worker leaves. Compare similar attackers and defenses before attributing a difference to positioning.</small></footer>
@@ -32,9 +36,17 @@ const troops=army=>Object.entries(army).map(([name,n])=>n+' '+name).join(', ')||
 const labels={away:'Ground fighters elsewhere only',local:'Ground fighters nearby',none:'No tracked ground fighters'};
 const rows=games.flatMap(g=>g.contacts.map(c=>({g,c,role:Object.keys(c.local).length?'local':Object.keys(c.elsewhere).length?'away':'none'})));
 $('coverage').textContent='First ten minutes of '+games.length+' games. Each card shows how often at least one nearby worker died to enemy action in the next 20 seconds. Orange bars show that share. Short observations are listed separately.';
+const delays=[448,672,896];
+function miners(probes,dt){
+ const values=probes.flatMap(p=>Object.values(p[dt]));
+ if(!values.length)return 'No observations';
+ const n=state=>values.filter(v=>v===state).length;
+ return n('mining')+' / '+values.length+' mining<br><small>'+n('idle')+' idle · '+n('other')+' other orders · '+n('missing')+' unseen</small>';
+}
 function render(){
  const q=$('query').value.toLowerCase().trim().split(/\s+/);
  const data=rows.filter(({g,c})=>{
+ if($('idle').value&&!Object.values(c.recovery?.probes[$('idle').value]??{}).includes('idle'))return false;
  const lead=c.prior_pair?c.tick-c.prior_pair.tick:0;
  const prior=lead>=112?'early':lead?'late':'none';
  if($('prior').value&&$('prior').value!==prior)return false;
@@ -49,6 +61,8 @@ function render(){
  return '<article>'+title+'<b>'+(set.length?hit+' / '+set.length:'No full observations')+'</b><span><i style="width:'+pct+'%"></i></span><small>'+ (set.length?pct.toFixed(1)+'% of visits with a worker loss':'')+'</small></article>';
  }).join('');
  const shown=data.filter(r=>!$('group').value||r.role===$('group').value).sort((a,b)=>(b.c.lost?.length??-1)-(a.c.lost?.length??-1));
+ const full=shown.map(r=>r.c.recovery?.probes).filter(p=>p&&delays.every(dt=>Object.keys(p[dt]??{}).length));
+ $('timeline').innerHTML=delays.map(dt=>'<article><b>'+Math.round(dt/22.4)+' seconds</b>'+miners(full,dt)+'</article>').join('');
  $('count').textContent=shown.length+' visits across '+new Set(shown.map(r=>r.g.mid)).size+' games, including '+shown.filter(r=>r.c.lost===null).length+' short windows. Sorted by worker losses. Expand a visit for evidence.';
  $('visits').innerHTML=shown.map(({g,c,role})=>{
  const sec=Math.floor(c.tick/22.4);
@@ -58,9 +72,10 @@ function render(){
  '<p>Earlier sighting · '+(c.prior_pair?c.prior_pair.tags.length+' visitors visible together '+((c.tick-c.prior_pair.tick)/22.4).toFixed(1)+' seconds before entry at loop '+c.prior_pair.tick:'No earlier pair seen')+
  '<br>Town hall · '+(c.hall_lost===null?'Short window':c.hall_lost?'Credited loss':'No credited loss')+
  '<br>Original workers with mining orders after 20 seconds · '+(c.mining===null?'Unknown':c.mining.length+' of '+c.observed_workers.length+' seen, '+(c.workers.length-c.observed_workers.length)+' unseen')+'</p>'+
+ (c.recovery?.miners.length?'<p>Mining before contact · '+c.recovery.miners.length+'</p><section>'+delays.map(dt=>'<article>'+Math.round(dt/22.4)+' seconds<br>'+(c.recovery.probes[dt]?miners([c.recovery.probes],dt):'Short window')+'</article>').join('')+'</section>':'<p>'+(c.recovery?'No workers mining just before contact.':'No earlier sample.')+'</p>')+
  '<small>Town hall '+c.hall+' · Worker tags lost · '+(c.lost===null?'Unknown':c.lost.join(', ')||'None credited')+'<br>Replay '+esc(g.sha)+'</small></details>';
  }).join('');
 }
-for(const id of ['group','pressure','query','result','prior','economy'])$(id).oninput=render;
+for(const id of ['group','pressure','query','result','prior','economy','idle'])$(id).oninput=render;
 render();
 </script></html>

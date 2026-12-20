@@ -37,10 +37,39 @@ MOBILE = set().union(*ROSTER.values()) | {
 }
 WINDOW = 448
 RADIUS = 15
+FOLLOW_UP = (WINDOW, WINDOW + WINDOW // 2, 2 * WINDOW)
 
 
 def near(u, hall):
     return math.dist(u[3:5], hall[3:5]) <= RADIUS
+
+
+def worker_state(frame, i, tag):
+    w = frame.get(i)
+    if not w or w[0] != tag or w[1] or w[2] not in WORKERS:
+        return "missing"
+    if not w[14]:
+        return "idle"
+    return "mining" if w[14][0][0] in MINING else "other"
+
+
+def recovery(frames, tick, workers, stop):
+    """Follow workers mining one sample before contact, including quiet recoveries."""
+    before = frames.get(tick - STEP)
+    if before is None:
+        return None
+    miners = {
+        i: frames[tick][i][0]
+        for i in workers
+        if worker_state(before, i, frames[tick][i][0]) == "mining"
+    }
+    probes = {}
+    for dt in FOLLOW_UP:
+        t = tick + dt
+        if t > stop or t not in frames:
+            continue
+        probes[dt] = {i: worker_state(frames[t], i, tag) for i, tag in miners.items()}
+    return {"miners": list(miners), "probes": probes}
 
 
 def history(frames, tick, hall, attack, workers, deaths, stop):
@@ -83,6 +112,7 @@ def history(frames, tick, hall, attack, workers, deaths, stop):
     return {
         "observed_workers": list(observed) if after is not None else None,
         "prior_pair": sighting,
+        "recovery": recovery(frames, tick, workers, stop),
         "hall_lost": tick < deaths.get(key, -1) <= end if end <= stop else None,
         "mining": [i for i, w in observed.items() if w[14] and w[14][0][0] in MINING]
         if after is not None

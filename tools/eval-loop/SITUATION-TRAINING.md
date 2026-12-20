@@ -2050,3 +2050,42 @@ Use **Earlier sighting** to follow at least two of the arriving fighters back to
 **After 20 seconds** can isolate lines with no enemy-credited loss of a starting worker or hall, every starting worker still observed, and none gathering or returning resources. Orders count anywhere on the map and cannot measure income. Check the worker tags, competing orders, evacuation routes and remaining danger before deciding whether it was safe to resume mining. An incomplete observation is separate from an observed worker with no order.
 
 In the Dec 19 opening study, 13 visits cost at least three workers with tracked fighters only elsewhere. Eight had an earlier sighting at least five seconds before entry. Replaying the same player observations through the command controller revealed nine orders across four games that opposed a requested move when combining control paths or absorbing a mover into an attack. A corrected selection leaves that member on its previous order. Check which units actually receive the click and test defenders already moving away. These open-loop comparisons cannot establish survival or rating gains. Count actual changes to the selection in live drills before using their scores to evaluate this behavior.
+
+### Follow the original miners after contact
+
+The full-game reviewer follows workers with a gather or return order one sample before entry. It checks the same unit tags at 20, 30 and 40 seconds. In each review, see `lines[].recovery`. In `vision/progress.json`, `miners_448`, `miners_672` and `miners_896` count mining orders, other orders, idle and missing workers at those delays in loops. A missing worker could be inside a transport or building, have changed form or have died. A missing observation excludes that visit at that delay. Counts include repeat visits. Compare like builds and game modes, and cluster by replay.
+
+The opening report below `line_support.py` uses a fixed set of visits with observations at all three delays for its timeline. Use **Original miners** to inspect idle workers at one delay. Filtering on the outcome changes the sample. In 400 ladder openings on Dec 19, the fixed set contained 424 visits. Of 5,860 worker observations at each delay, 3,268 had mining orders at 20 seconds, 3,673 at 30 and 3,834 at 40. The number unseen grew from 417 to 716. Orders alone cannot measure income.
+
+To process a staged ladder study earlier in the full-game queue, set `study` to the ladder directory, `work` to the archive root and `arena` as above. The extra workers exit after one pass. They use the digest and player side, skip completed captures and share the regular review queue. The regular shards keep their original numbering. Mount the viewer scripts from a frozen copy in `$work/vision/in` that supports `--study`.
+
+```bash
+for i in 0 1
+do
+  podman run --network none --cpus=1 --memory=4g --detach \
+    -v "$work/vision/in:/input:ro" -v "$study/in/contacts.json:/study.json:ro" \
+    -v "$arena/maps:/maps:ro" -v "$work/vision/out:/out:rw" \
+    --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+    -B /input/archive_vision.py --shard "$i" --workers 2 --study /study.json
+done
+```
+
+### Could an idle worker return to minerals?
+
+Use a fresh directory for each diagnostic. Set `source` to a completed opening study with `line-support.json`, or to the full archive's `vision` directory. Staging freezes the completed reviews so a growing queue cannot change the denominator during capture. Choose a frozen bot checkout for the return route policy.
+
+```bash
+source="$work/vision"
+probe="$work/mining-return"
+snapshot="$arena/snapshots/warning-2111/compatible"
+python3 -B tools/eval-loop/mining_restart.py "$probe" --stage "$source"
+podman run --rm --network none --cpus=1.25 --memory=4g \
+  -v "$probe/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$probe/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py --wire /input /maps /out
+python3 -B tools/eval-loop/mining_restart.py "$probe" --snapshot "$snapshot" --workers 3
+```
+
+Read `restart.json`. The diagnostic selects visits with every original worker still visible 20 seconds later, no mining orders and no credited loss of those workers or the hall. It asks SC2 for paths to a point 1.5 tiles from each mineral patch toward its completed hall, within 11 tiles of the hall. A zero path length gives no positive evidence. The route checker separately screens travel to the patch under recorded player vision with 96 loops of recent samples, including worker threats and without the evacuation exception. Sparse history can miss threats. A route that passes both checks can still be unsafe.
+
+Each idle worker counts once per visit at each delay. `spare` counts workers with at least one candidate at a hall reporting a vacancy. `slots` is the maximum number of distinct assignments within that visit, allowing several workers to compete for the same job. It ignores simultaneous demands outside the visit. `options` shows one example per worker and need not be the maximizing allocation. Fields starting with `prior_` repeat the calculation for workers mining before contact. Compare held evacuation orders, camera access and actual commands before attributing a stall to the planner. Keep this retrospective selection out of live policy inputs.

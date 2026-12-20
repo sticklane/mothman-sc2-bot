@@ -32,7 +32,11 @@
 (define siege-zones (namespace-variable-value 'worker-siege-zones #t (lambda () #f)))
 (define owm (make-opponent-world-model (hash-ref opening 'enemy-race 'Unknown)))
 (define rows (hash-ref job 'rows))
-(define needed (for/seteqv ([row rows]) (sub1 (hash-ref row 'tick))))
+;; Orders use the preceding observation. A return probe uses this frame
+;; and must pass the normal route check, without the escape exception.
+(define returning? (hash-ref job 'returning #f))
+(define (sample tick) (if returning? tick (sub1 tick)))
+(define needed (for/seteqv ([row rows]) (sample (hash-ref row 'tick))))
 (define history
   (for*/seteqv ([t (in-set needed)] [dt (in-range 0 97 4)] #:when (>= t dt)) (- t dt)))
 (define frames (make-hasheqv))
@@ -58,14 +62,14 @@
 (define results
   (for/list ([row (in-list (hash-ref job 'rows))])
     (define tick (hash-ref row 'tick))
-    (define data (hash-ref frames (sub1 tick)))
+    (define data (hash-ref frames (sample tick)))
     (define target (hash-ref row 'target))
     (for/list ([w (in-list (hash-ref row 'workers))])
       (match-define (list tag x y) w)
       (define u (hash-ref (cdr data) tag))
       (unless (and (= x (hash-ref u 'x)) (= y (hash-ref u 'y)))
         (error 'scene "worker mismatch at ~a" tick))
-      (and ((car data) x y (car target) (cadr target) #:include-workers? #t #:escaping? #t)
+      (and ((car data) x y (car target) (cadr target) #:include-workers? #t #:escaping? (not returning?))
            #t))))
 (write-json (hasheq 'motion motion? 'siege (and siege-zones #t) 'zones counts 'exposed results))
 (newline)
