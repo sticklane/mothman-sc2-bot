@@ -3378,6 +3378,33 @@
   ;;       radius, effect-id) across decode-effect-bytes & runtime obs hashes
   ;; ===========================================================================
 
+  (test-case "A shared click must not reverse a fighter's Move"
+    (define (issued x n ability group)
+      (define units
+        (for/list ([tag (in-range 1 (+ 2 n))])
+          (hasheq 'id tag 'type 'stalker 'x (if (= tag 1) x 51.0)
+                  'y 50.0 'hp 80 'max-hp 80)))
+      (define fp (build-frame-perception 100 units '() '() '() #:race 'Protoss))
+      (define (order src squad tags ab tx)
+        (make-intent-cmd #:source src #:squad-or-group-id squad #:unit-tags tags
+                         #:ability-id ab #:target-kind 'point #:target-x tx #:target-y 50.0
+                         #:allow-2box-split? (eq? src 'tactical-viewport)))
+      (define cmds
+        (step-selection-batcher!
+         (make-selection-batcher) (make-pro-fairplay-profile 'Protoss) fp 100
+         (list (order 'tactical-viewport group '(1) 16 45.0)
+               (order 'tactical-squad 'home-defense (range 2 (+ 2 n)) ability 55.0))))
+      (for/list ([c cmds])
+        (list (fairplay-unit-cmd-ability-id c) (fairplay-unit-cmd-unit-tags c)
+              (fairplay-unit-cmd-target-x c))))
+    ;; One active selection box. Keep a nearby fighter on its own course.
+    (check-equal? (issued 50.0 4 16 'home-defense) '((16 (2 3 4 5) 55.0)))
+    ;; The same destinations are compatible from behind both points.
+    (check-equal? (issued 42.0 4 16 'home-defense) '((16 (1 2 3 4 5) 55.0)))
+    ;; A small group can join another squad's attack after the first merge.
+    (check-equal? (issued 50.0 4 23 'main-army) '((23 (2 3 4 5) 55.0)))
+    (check-equal? (issued 42.0 4 23 'main-army) '((23 (1 2 3 4 5) 55.0))))
+
   (test-case "Dodge clicks survive ordinary moves, narrow exits and the shared split cooldown"
     (define left '(1 2 3 4))
     (define right '(5 6 7 8))

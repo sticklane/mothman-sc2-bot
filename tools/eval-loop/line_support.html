@@ -16,11 +16,14 @@ details{margin:8px 0;overflow-wrap:anywhere}summary{cursor:pointer;grid-template
 <label>Game result<select id="result"><option value="">All results</option><option>WIN</option><option>LOSS</option><option>TIE</option></select></label>
 <label>Find a bot, opponent, unit or game<input type="search" id="query"></label>
 <label>Other pressure<select id="pressure"><option value="">All visits</option><option value="attack">Attack orders elsewhere</option><option value="parallel">Two bases under pressure</option><option value="none">No observed attack elsewhere</option></select></label>
+<label>Earlier sighting<select id="prior"><option value="">Any sighting history</option><option value="early">At least 5 seconds earlier</option><option value="late">Less than 5 seconds earlier</option><option value="none">No earlier pair seen</option></select></label>
+<label>After 20 seconds<select id="economy"><option value="">All outcomes</option><option value="disrupted">All workers seen, no mining orders or credited losses</option><option value="hall">Town hall destroyed</option><option value="missing">Missing final observation</option></select></label>
 </form>
 <section id="cards"></section>
 <label>Show visits<select id="group"><option value="">All three groups</option><option value="away">Ground fighters elsewhere only</option><option value="local">Ground fighters nearby</option><option value="none">No tracked ground fighters</option></select></label>
 <p id="count"></p><div id="visits"></div>
-<footer><small>Each visit starts with at least three visible ground fighters within 15 tiles of a completed, grounded town hall with workers nearby. A new visit requires a gap longer than 20 seconds. The roster covers selected ground attackers. Air support, static defense and travel time can change the response. An attack elsewhere requires an active order and a visible target outside the base area. Missing orders cannot establish that a unit was idle. A credited death can occur after the worker leaves. Compare similar attackers and defenses before attributing a difference to positioning.</small></footer>
+<footer><p>We trace the entering attackers back up to 20 seconds. An earlier sighting requires at least two of them together within 38 map units of the same town hall. They may have been fighting somewhere else. Only hindsight identifies which group reached the workers.</p>
+<p>Mining orders include gathering or returning resources anywhere on the map. These orders cannot establish how much income recovered. No credited loss means the replay recorded no enemy kill of the original workers or town hall in the follow-up.</p><small>Each visit starts with at least three visible ground fighters within 15 tiles of a completed, grounded town hall with workers nearby. A new visit requires a gap longer than 20 seconds. The roster covers selected ground attackers. Air support, static defense and travel time can change the response. An attack elsewhere requires an active order and a visible target outside the base area. Missing orders cannot establish that a unit was idle. A credited death can occur after the worker leaves. Compare similar attackers and defenses before attributing a difference to positioning.</small></footer>
 <script>
 const games=/*data*/;
 const $=id=>document.getElementById(id);
@@ -32,6 +35,11 @@ $('coverage').textContent='First ten minutes of '+games.length+' games. Each car
 function render(){
  const q=$('query').value.toLowerCase().trim().split(/\s+/);
  const data=rows.filter(({g,c})=>{
+ const lead=c.prior_pair?c.tick-c.prior_pair.tick:0;
+ const prior=lead>=112?'early':lead?'late':'none';
+ if($('prior').value&&$('prior').value!==prior)return false;
+ const economy={disrupted:c.lost?.length===0&&!c.hall_lost&&c.mining?.length===0&&c.observed_workers?.length===c.workers.length,hall:c.hall_lost,missing:c.mining===null};
+ if($('economy').value&&!economy[$('economy').value])return false;
  const words=[g.name,g.enemy,g.mid,troops(c.attack),troops(c.local),troops(c.elsewhere)].join(' ').toLowerCase();
  return (!$('result').value||g.outcome===$('result').value)&&q.every(w=>words.includes(w))&&(!( $('pressure').value)||({attack:c.away_attacks.length,parallel:c.parallel,none:!c.away_attacks.length})[$('pressure').value]);
  });
@@ -47,9 +55,12 @@ function render(){
  return '<details><summary><span>▸ '+esc(g.name)+' · '+esc(g.outcome)+'<br><small>'+g.mid+' · '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')+'</small></span><span>'+esc(troops(c.attack))+'</span><small>'+labels[role]+'</small><strong>'+(c.lost===null?'Short window':c.lost.length+' / '+c.workers.length+' lost')+'</strong></summary>'+
  '<p>Against '+esc(g.enemy)+' on '+esc(g.map)+'. Loop '+c.tick+' at ('+c.xy.map(x=>x.toFixed(1)).join(', ')+'). '+(c.parallel?'Another base was under pressure.':'')+'</p>'+
  '<p>Nearby ground fighters · '+esc(troops(c.local))+'<br>Elsewhere · '+esc(troops(c.elsewhere))+'<br>Visible attack orders elsewhere · '+c.away_attacks.length+'</p>'+
+ '<p>Earlier sighting · '+(c.prior_pair?c.prior_pair.tags.length+' visitors visible together '+((c.tick-c.prior_pair.tick)/22.4).toFixed(1)+' seconds before entry at loop '+c.prior_pair.tick:'No earlier pair seen')+
+ '<br>Town hall · '+(c.hall_lost===null?'Short window':c.hall_lost?'Credited loss':'No credited loss')+
+ '<br>Original workers with mining orders after 20 seconds · '+(c.mining===null?'Unknown':c.mining.length+' of '+c.observed_workers.length+' seen, '+(c.workers.length-c.observed_workers.length)+' unseen')+'</p>'+
  '<small>Town hall '+c.hall+' · Worker tags lost · '+(c.lost===null?'Unknown':c.lost.join(', ')||'None credited')+'<br>Replay '+esc(g.sha)+'</small></details>';
  }).join('');
 }
-for(const id of ['group','pressure','query','result'])$(id).oninput=render;
+for(const id of ['group','pressure','query','result','prior','economy'])$(id).oninput=render;
 render();
 </script></html>

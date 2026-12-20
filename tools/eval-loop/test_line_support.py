@@ -62,3 +62,34 @@ class LineTests(unittest.TestCase):
         self.assertFalse(site["parallel"])
         self.assertEqual(site["workers"], [11])
         self.assertEqual(site["lost"], [])
+
+    def test_sighting_requires_two_actual_visitors_together(self):
+        early = force(10, 0)
+        early[12][3], early[13][3], early[14][3] = 20, 38, 39
+        entry = force(10, 0)
+        after = force(10, 0)
+        after[11][14] = [[298, 501]]
+        frames = {0: early, 16: entry, 16 + WINDOW: after}
+        site = next(contacts(frames, {10: 16 + WINDOW}, 16 + WINDOW))
+        self.assertEqual(site["prior_pair"], {"tick": 0, "tags": [12, 13]})
+        self.assertTrue(site["hall_lost"])
+        self.assertEqual(site["mining"], [11])
+        self.assertEqual(site["observed_workers"], [11])
+        del after[11]
+        missing = next(contacts(frames, {}, 16 + WINDOW))
+        self.assertEqual(missing["observed_workers"], [])
+        self.assertEqual(missing["mining"], [])
+        early[13][11] = True
+        early[34] = actor(34, 20, True)
+        short = next(contacts(frames, {}, 16 + WINDOW - 1))
+        self.assertIsNone(short["prior_pair"])
+        self.assertIsNone(short["hall_lost"])
+        self.assertIsNone(short["mining"])
+        early[13][11] = False
+        early[10][6] = True
+        self.assertIsNone(next(contacts(frames, {}, 32))["prior_pair"])
+
+    def test_event_coverage_does_not_imply_a_final_observation(self):
+        site = next(contacts({0: force(10, 0)}, {}, WINDOW))
+        self.assertFalse(site["hall_lost"])
+        self.assertIsNone(site["mining"])

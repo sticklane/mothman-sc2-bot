@@ -9,9 +9,10 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from clips import WORKERS
+from mine_exposure import MINING
 from mine_fights import ROSTER
 from observe_workers import BUILD
-from pair_audit import active, indexed_frames, opening_stop
+from pair_audit import STEP, active, indexed_frames, opening_stop
 from pair_vision import visible
 from play_review import FLYING_HALLS, HALLS, save
 
@@ -40,6 +41,53 @@ RADIUS = 15
 
 def near(u, hall):
     return math.dist(u[3:5], hall[3:5]) <= RADIUS
+
+
+def history(frames, tick, hall, attack, workers, deaths, stop):
+    """Trace the visitors backwards under vision. Keep outcomes separate."""
+    key = hall[0] & 0xFFFFFFFF
+    tags = {u[0] & 0xFFFFFFFF for u in attack}
+    sighting = None
+    for t in range(max(0, tick - WINDOW), tick, STEP):
+        frame = frames.get(t, {})
+        base = frame.get(key)
+        if not (
+            base
+            and base[0] == hall[0]
+            and base[7]
+            and not base[6]
+            and base[3:5] == hall[3:5]
+        ):
+            continue
+        # Match the 38-tile home perimeter already used by perception.
+        seen = sorted(
+            i
+            for i in tags
+            if (u := frame.get(i))
+            and u[1]
+            and visible(u)
+            and u[2] in MOBILE
+            and u[7]
+            and math.dist(u[3:5], hall[3:5]) <= 38
+        )
+        if len(seen) >= 2:
+            sighting = {"tick": t, "tags": seen}
+            break
+    end = tick + WINDOW
+    after = frames.get(end) if end <= stop else None
+    observed = {
+        i: w
+        for i in workers
+        if after is not None and (w := after.get(i)) and not w[1] and w[2] in WORKERS
+    }
+    return {
+        "observed_workers": list(observed) if after is not None else None,
+        "prior_pair": sighting,
+        "hall_lost": tick < deaths.get(key, -1) <= end if end <= stop else None,
+        "mining": [i for i, w in observed.items() if w[14] and w[14][0][0] in MINING]
+        if after is not None
+        else None,
+    }
 
 
 def contacts(frames, deaths, stop):
@@ -100,6 +148,7 @@ def contacts(frames, deaths, stop):
             )
             yield {
                 "tick": tick,
+                **history(frames, tick, h, attack, workers, deaths, stop),
                 "hall": tag & 0xFFFFFFFF,
                 "halls": len(halls),
                 "parallel": parallel,

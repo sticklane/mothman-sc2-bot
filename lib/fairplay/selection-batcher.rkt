@@ -1090,7 +1090,7 @@
 ;;   - One command per unit-tag per step (highest-priority intent wins tag ownership).
 ;;   - Archon morph (1766) exact 2-tag Templar pair chunking.
 ;;   - Squad-wide unioning for unit-targeted, no-target, and point move/attack commands.
-(define (coalesce-intents-into-batches sb intents frame live-combat-cnt fp)
+(define (coalesce-intents-into-batches sb intents frame live-combat-cnt fp move-by-tag)
   ;; Sort by priority ascending (P0 first) so each unit tag is claimed once per tick
   (define sorted-intents
     (sort intents < #:key intent-cmd-priority))
@@ -1225,6 +1225,11 @@
                          queued-pt-buckets-rev)))]
         [(and (eq? (intent-cmd-target-kind it*) 'point)
               (memv ab-id '(1 16 17 23 211 3673 3674 3794 3795)))
+         ;; Remember only the winning request after per-tag arbitration.
+         (when (and (memv ab-id '(1 16)) ; physics: point Smart and Move
+                    (not (intent-cmd-queue? it*))
+                    (memq (intent-cmd-source it*) '(tactical-viewport tactical-squad)))
+           (for ([tag (in-list fresh-tags)]) (hash-set! move-by-tag tag it*)))
          ;; A camera move and a minimap move can have opposite safe exits.
          ;; Share a click only when those destinations already agree.
          (define individual-point
@@ -1794,7 +1799,9 @@
   ;; 2. Coalesce into squad/box batches (including Archon 1766 exact 2-tag pairs)
   ;;    & enforce post-coalesce FP-4b across all attack abilities (23, 24, 25, 3674 & enemy SMART=1):
   ;;    trim workers with (- frame last-g) <= 20 in any >= 3-worker attack batch to at most 2 (2 < 3)!
-  (define raw-batches (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt fp))
+  (define move-by-tag (make-hasheqv))
+  (define raw-batches
+    (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt fp move-by-tag))
   (define batches
     (for/fold ([acc '()]) ([prio+cmd (in-list raw-batches)])
       (define cmd (cdr prio+cmd))
@@ -1933,9 +1940,47 @@
     (if (set-empty? support-tags)
         (values '() (reverse non-redundant-batches0))
         (partition (lambda (p) (support-order? (cdr p))) (reverse non-redundant-batches0))))
+  ;; Keep ordinary formation moves and dodge wings together. When a
+  ;; different control path or an attack absorbs a move, check that the
+  ;; new click still makes progress. Price only the resulting selection.
+  (define (formation-move? cmd tags)
+    (and (memv (fairplay-unit-cmd-ability-id cmd) '(1 16)) ; physics: point Smart and Move
+         (pair? tags)
+         (let ([first (hash-ref move-by-tag (car tags) #f)])
+           (and first
+                (for/and ([tag (in-list (cdr tags))])
+                  (define it (hash-ref move-by-tag tag #f))
+                  (and it (eq? (intent-cmd-source first) (intent-cmd-source it))))))))
+  (define (respect-moves entry)
+    (define cmd (cdr entry))
+    (define tags (fairplay-unit-cmd-unit-tags cmd))
+    (cond
+      [(or (hash-empty? move-by-tag)
+           (fairplay-unit-cmd-queue? cmd)
+           (not (eq? (fairplay-unit-cmd-target-kind cmd) 'point))
+           (not (combat-move-or-attack-ability? (fairplay-unit-cmd-ability-id cmd)))
+           (formation-move? cmd tags))
+       entry]
+      [else
+       (define tx (fairplay-unit-cmd-target-x cmd))
+       (define ty (fairplay-unit-cmd-target-y cmd))
+       (define (reversed? tag)
+         (define it (hash-ref move-by-tag tag #f))
+         (and it
+              (let ([mx (intent-cmd-target-x it)] [my (intent-cmd-target-y it)])
+                (and (> (fairplay-dist2d tx ty mx my) PT-EUCLID-DEDUP-DIST-TILES)
+                     (let-values ([(x y found?) (lookup-unit-xy-in-fp fp tag)])
+                       (and found?
+                            (< (+ (* (- mx x) (- tx x)) (* (- my y) (- ty y))) 0)))))))
+       (define kept (remf* reversed? tags))
+       (cond [(null? kept) #f]
+             [(eq? kept tags) entry]
+             [else (cons (car entry) (struct-copy fairplay-unit-cmd cmd [unit-tags kept]))])]))
   (define non-redundant-batches
-    (append support (coalesce-same-step-stragglers sb fp regular
-                                                   tag->group-ht live-combat-cnt frame)))
+    (append support
+            (filter-map respect-moves
+                        (coalesce-same-step-stragglers sb fp regular
+                                                       tag->group-ht live-combat-cnt frame))))
 
   (define (standalone-straggler-cmd? cmd)
     (define tags (fairplay-unit-cmd-unit-tags cmd))

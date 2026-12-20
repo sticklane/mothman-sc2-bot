@@ -72,6 +72,9 @@ def review(job, capture, game, data, matchers):
     counts = Counter(
         views=1,
         line_visits=len(lines),
+        line_prior_pairs=sum(x["prior_pair"] is not None for x in lines),
+        line_full=sum(x["lost"] is not None for x in lines),
+        line_hall_losses=sum(x["hall_lost"] is True for x in lines),
         parallel_visits=sum(x["parallel"] for x in lines),
         truncated=int(stop < end),
         kills=len(kills),
@@ -173,7 +176,7 @@ if __name__ == "__main__":
     revision = None
     while True:
         keys = reference_keys(args.work)
-        current = hashlib.sha256(json.dumps([2, keys]).encode()).hexdigest()
+        current = hashlib.sha256(json.dumps([3, keys]).encode()).hexdigest()
         if current != revision:
             indexes = references(args.work, keys)
             revision = current
