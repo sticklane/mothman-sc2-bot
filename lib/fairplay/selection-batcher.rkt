@@ -1737,12 +1737,16 @@
   (define tag->group-ht (make-hasheqv))
   (define support-tags (mutable-seteqv))
   (define tag->prio-ht (make-hasheqv))
+  (define escape-tags (mutable-seteqv))
   (define legal-intents
     (for/fold ([acc '()]) ([it (in-list locality-admitted-intents)])
       (define ab-id (intent-cmd-ability-id it))
       (define grp-id (intent-cmd-squad-or-group-id it))
       (define prio (intent-cmd-priority it))
+      ;; Preserve escape clicks after coalescing without exempting unrelated squads.
+      (define escape? (memq (intent-cmd-source it) '(urgent-retreat disengage-retreat tactical-dodge)))
       (for ([t (in-list (intent-cmd-unit-tags it))])
+        (when escape? (set-add! escape-tags t))
         (define prev-p (hash-ref tag->prio-ht t #f))
         (when (or (not prev-p)
                   (< prio prev-p)
@@ -1886,6 +1890,38 @@
                              '(worker-scout recon-scout watchtower-scout)))
                      tags))))
 
+  ;; A packed group cannot stand on one point. After arrival SC2 clears
+  ;; individual orders, so the active-order check alone keeps clicking it.
+  ;; Only extend dedup for an exact repeat inside the current burst window.
+  (define (settled-squad? tags ab-id tx ty prev-f priority)
+    (and (positive? priority)
+         (frame-perception? fp)
+         (hash? (frame-perception-ally-by-tag fp))
+         (pair? (cdr tags))
+         (memv ab-id '(16 23)) ; physics: Move or attack-move
+         (<= 0 (- frame prev-f) FAIRPLAY-LOOPS-PER-5S)
+         (for/and ([t (in-list tags)])
+           (define prev (hash-ref unit-pt-ht t #f))
+           (define u (rec-unit-hash (hash-ref (frame-perception-ally-by-tag fp) t #f)))
+           (and prev u (not (set-member? escape-tags t))
+                ;; Home defense gets P1 even for a routine rally to an empty base.
+                (or (> priority 1) (eq? (hash-ref tag->group-ht t #f) 'home-defense))
+                (= (vector-ref prev 0) prev-f)
+                (= (vector-ref prev 1) ab-id)
+                (= (vector-ref prev 2) tx) (= (vector-ref prev 3) ty)
+                (let ([sym (normalize-unit-sym (rec-sym u))])
+                  (and (hash-has-key? TRUE-COMBAT-ARMY-SYMS-HT sym)
+                       ;; A deployed tank cannot follow the infantry to the point.
+                       (or (eq? sym 'siege-tank-sieged)
+                           (let-values ([(x y ok?) (rec-xy u)])
+                             (and ok? (<= (fairplay-dist2d x y tx ty) FAIRPLAY-MINIMAP-GRID-TILES))))))
+                (or (and (zero? (hash-ref u 'order-ability-id 0)) (null? (hash-ref u 'orders '())))
+                    (batch-already-executing-in-fp? fp (list t) ab-id 'point tx ty 0
+                                                   COMBAT-PT-JITTER-DEDUP-DIST-TILES))))
+         ;; Let the player reassert movement or attack in contact.
+         (not (fp-grid-nearest (frame-perception-enemy-all-grid fp)
+                               tx ty (/ FAIRPLAY-VIEWPORT-WIDTH 2)))))
+
   (define non-redundant-batches0
     (for/fold ([acc '()]) ([prio+cmd (in-list batches)])
       (define cmd (cdr prio+cmd))
@@ -1921,6 +1957,8 @@
                        (not (build-placement-ability? ab-id))
                        (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?
                                                          q? combat-pt?))
+                  (and combat-pt?
+                       (settled-squad? tags ab-id tx ty prev-f (car prio+cmd)))
                   (and (not q?)
                        (batch-already-executing-in-fp?
                         fp
