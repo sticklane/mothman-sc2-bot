@@ -84,3 +84,56 @@
     (check-equal? (separate-orders 2 1 141.0) (append main (list recall)))
     (check-not-false (member recall (separate-orders 2 14)))
     (check-not-false (member '(batch-attack-pos 10 11 12 13) (separate-orders 0 1)))))
+
+;; Two wings face a Queen and a larger pack. The third fight varies.
+(define (melee-orders gap #:order [order 0] #:foes [foes 1]
+                      #:target [target 'zergling] #:cooldown [cooldown 0.0] #:camera [camera #f]
+                      #:visit [visit #f])
+  (define ready
+    (for/list ([u (in-list (units 4 1 80.0 'zergling 35.0 order))])
+      (hash-set u 'weapon-cooldown-frames cooldown)))
+  (define army (append ready
+                       (units 8 10 132.0 'zergling 35.0)
+                       (units 1 20 32.0 'zergling 35.0)))
+  (define enemies (append (units foes 100 (+ 80.0 gap) target 35.0)
+                          (units 14 110 133.5 'zergling 35.0)
+                          (units 1 150 34.5 'queen 175.0)))
+  (define home (hash-set (car (units 1 90 142.5 'hatchery 1500.0)) 'y 33.5))
+  (define state (make-tactics-engine-state))
+  (define owm (make-opponent-world-model 'Zerg))
+  (define intent (make-default-macro-tactical-intent
+                  #:primary-objective-xy '(33.5 . 138.5)
+                  #:defend-bases-xy '((142.5 . 33.5)) #:harass-enabled? #f))
+  (define (run frame cam)
+    (define fp (build-frame-perception frame army (list home) enemies '()
+                                       #:race 'Zerg #:supply-used 7 #:supply-cap 14))
+    (step-tactics-engine!
+     state fp owm intent
+     (make-default-fairplay-tactical-budget
+      #:frame frame #:cam-x (or cam 142.5) #:cam-y (if cam 80.0 33.5)
+      #:focused-squad-id 'reinforce-staging #:max-offscreen-batches 1)))
+  (when visit (run 136 #f))
+  (define result (run (or visit 136) camera))
+  (for/list ([b (in-list (tactics-step-result-command-batches result))])
+    (cons (tactical-command-batch-kind b)
+          (sort (tactical-command-batch-unit-tags b) <))))
+
+(module+ test
+  (test-case "A local melee group about to engage keeps its favorable fight"
+    (define retreat '(batch-move 10 11 12 13 14 15 16 17 20))
+    (define all '(batch-move 1 2 3 4 10 11 12 13 14 15 16 17 20))
+    (for ([camera '(32.0 80.0 132.0)])
+      (check-equal? (melee-orders 1.3 #:camera camera) (list retreat))
+      (check-equal? (melee-orders 4.0 #:camera camera) (list all)))
+    ;; A camera visit while the previous minimap order is cooling down
+    ;; can produce a short step. Later the full group is available again.
+    (check-equal? (melee-orders 1.3 #:camera 80.0 #:visit 140) '())
+    (check-equal? (melee-orders 4.0 #:camera 80.0 #:visit 140) '((batch-move 1 2 3 4)))
+    (check-equal? (melee-orders 1.3 #:camera 132.0 #:visit 156) (list retreat))
+    (check-equal? (melee-orders 4.0 #:camera 132.0 #:visit 156) (list all))
+    (check-equal? (melee-orders 1.3) (list retreat))
+    (check-equal? (melee-orders 1.3 #:cooldown 10.0) (list all))
+    (check-equal? (melee-orders 1.3 #:target 'marine) (list all))
+    (check-equal? (melee-orders 4.0) (list all))
+    (check-equal? (melee-orders 1.3 #:order 16) (list all))
+    (check-equal? (melee-orders 1.3 #:foes 9) (list all))))

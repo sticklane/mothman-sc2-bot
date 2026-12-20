@@ -4564,6 +4564,34 @@
        (not (eq? (sim-verdict-recommended-action verdict) 'commit))
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 
+(define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
+  ;; Keep the support counted by a local forecast with its shooters.
+  ;; A move already in progress cannot be stopped just by omitting a click.
+  (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
+  (define plans (and fields (hash-ref fields sid #f)))
+  (cond
+    [(and plans click)
+     (define local (force plans))
+     (define participating (make-hasheqv))
+     (define holding (make-hasheq))
+     (unless (zero? (hash-count local))
+       (for ([t (in-list eff-tags)])
+         (define plan (hash-ref local t #f))
+         (define u (and plan (fp-ally-unit-by-tag fp t)))
+         (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack
+           (define-values (x y) (uh-xy u -999.0 -999.0))
+           (when (fl> (dist2d x y (car click) (cdr click)) SIM-ENGAGE-HORIZON-TILES)
+             (hash-set! participating t plan)
+             (when (and (not (hash-has-key? holding plan))
+                        (standoff-shot? fp u #f ally-upgrades #:closing-melee? #t)
+                        (force plan))
+               (hash-set! holding plan #t))))))
+     (if (zero? (hash-count holding)) eff-tags
+         (for/list ([t (in-list eff-tags)]
+                    #:unless (hash-ref holding (hash-ref participating t #f) #f))
+           t))]
+    [else eff-tags]))
+
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
                                #:ally-upgrades [ally-upgrades '()]
                                #:choke-door-tag [choke-door-tag #f]
@@ -5118,33 +5146,7 @@
                    (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
               (escort qx qy)
               (cons qx qy)))
-        ;; Keep the support counted by a local forecast with its shooters.
-        ;; A move already in progress cannot be stopped just by omitting a click.
-        (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
-        (define plans (and fields (hash-ref fields sid #f)))
-        (define click-tags
-          (cond
-            [(and plans click)
-             (define local (force plans))
-             (define participating (make-hasheqv))
-             (define holding (make-hasheq))
-             (unless (zero? (hash-count local))
-               (for ([t (in-list eff-tags)])
-                 (define plan (hash-ref local t #f))
-                 (define u (and plan (fp-ally-unit-by-tag fp t)))
-                 (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack
-                   (define-values (x y) (uh-xy u -999.0 -999.0))
-                   (when (fl> (dist2d x y (car click) (cdr click)) SIM-ENGAGE-HORIZON-TILES)
-                     (hash-set! participating t plan)
-                     (when (and (not (hash-has-key? holding plan))
-                                (standoff-shot? fp u #f ally-upgrades)
-                                (force plan))
-                       (hash-set! holding plan #t))))))
-             (if (zero? (hash-count holding)) eff-tags
-                 (for/list ([t (in-list eff-tags)]
-                            #:unless (hash-ref holding (hash-ref participating t #f) #f))
-                   t))]
-            [else eff-tags]))
+        (define click-tags (field-click-tags fp nav-meta sid eff-tags click ally-upgrades))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -6207,22 +6209,32 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
-(define (standoff-shot? fp u contacts ally-upgrades)
+(define (standoff-shot? fp u contacts ally-upgrades #:closing-melee? [closing? #f])
   (and (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
        (let-values ([(x y) (uh-xy u -999.0 -999.0)])
          (define p (lookup-sim-unit-profile (uh-mode-sym u)))
          (define reach-g (effective-weapon-range p #f ally-upgrades))
          (define reach-a (effective-weapon-range p #t ally-upgrades))
          (define r (sim-unit-profile-radius p))
+         ;; When deciding whether to interrupt a separate melee fight,
+         ;; allow one micro beat to close on a visible melee opponent.
+         ;; Actual shots and windups still require current weapon reach.
+         (define approach
+           (if (and closing? (not (uh-flying? u)) (fl> reach-g 0.0) (fl<= reach-g 1.5))
+               (fl* (sim-unit-profile-speed p) (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS))
+               0.0))
          (fp-grid-ormap-within
           (frame-perception-enemy-all-grid fp) x y
-          (fl+ (fl+ r (flmax reach-g reach-a)) 3.0) ; physics: include large target radii
+          (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
             (and (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
-                 (weapon-in-reach? p (fp-entry-sym ee) (fp-entry-air? ee) d2 reach-g reach-a)))))))
+                 (weapon-in-reach? p (fp-entry-sym ee) (fp-entry-air? ee) d2
+                                   (if (and (fl> approach 0.0) (melee-enemy-entry? ee))
+                                       (fl+ reach-g approach) reach-g)
+                                   reach-a)))))))
 
 (define (ground-spotted? ally-grid enemies)
   (for/or ([ee (in-list enemies)])
@@ -6510,9 +6522,15 @@
                                                     (fl> (dist2d ux uy qx qy) 13.0)))))))) ; physics: >13.0t rooted no-op strip
                         (squad-view-unit-tags sv))
                 tags))
+          ;; A camera visit to one fight can expand its minimap order to
+          ;; the whole control group. Check the other fights here as well.
+          (define selected (if (pair? cg-tags) cg-tags tags))
+          (define click-tags
+            (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))
           (define b (tactical-command-batch sid 'control-group #f kind ab-sym
-                                            (if (pair? cg-tags) cg-tags tags) 0 qx qy #f))
-          (when (and (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
+                                            click-tags 0 qx qy #f))
+          (when (and (pair? click-tags)
+                     (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
                      (not (batch-redundant-in-ledger? oledger fp b frame)))
             (set-squad-record-last-offscreen-frame! sq frame)
             (set-squad-record-last-offscreen-x! sq qx)
@@ -6555,12 +6573,16 @@
               (if (eq? kind 'batch-move)
                   (clamp-colossus-artillery-safe-move-xy fp tags wx wy scx scy)
                   (values wx wy)))
+            ;; During minimap cooldown the short viewport step still
+            ;; serves the distant objective. Check the full destination.
+            (define moving-tags
+              (field-click-tags fp nav-meta sid tags (cons tx ty) ally-upgrades))
             (define step-tags
               (if (eq? kind 'batch-attack-pos)
                   (filter (lambda (t)
                             (needs-attack-step? (and fp (fp-ally-unit-by-tag fp t)) wx wy tx ty qx0 qy0))
-                          tags)
-                  tags))
+                          moving-tags)
+                  moving-tags))
             (when (and (pair? step-tags)
                        (or (not (eq? kind 'batch-move))
                            (and (fl= cwx wx) (fl= cwy wy)
