@@ -2320,6 +2320,22 @@ Use `--angle front` before the subcommand to attack toward the gap instead of ar
 
 Check the first sampled accepted order (18 is Hold Position) and the first observed retreat in game loops from the start. Compare the original Zealot's health and shields, distance from the Pylon, net building damage and surviving wave at 180 loops, about eight seconds. The final counts and winner cover the entire drill. Verify unexpected losses against replay deaths. A starting worker can walk back to the distant main. Older runners could charge that as a loss after 35 tiles. Only advance a promising decision to a full game once it survives changes in angle and spawn.
 
+### Can the first Zealot stop a runby?
+
+Use the first observed group near a Pylon before the second Zealot appears. Pass PvZ training games decoded with `replay_archive.load` and saved as individual JSON files. A separate optional player capture supplies one matching local situation. Pick the capture tick from the player's view before contact. Use a fresh directory for each immutable build.
+
+```bash
+python3 -B tools/eval-loop/approach_drills.py "$OUT/before" "$PRO_GAME" --capture "$FRAMES" --loop "$TICK" --snapshot "$BASE"
+python3 -B tools/eval-loop/approach_drills.py "$OUT/after" "$PRO_GAME" --capture "$FRAMES" --loop "$TICK" --snapshot "$NEXT"
+python3 -B tools/eval-loop/approach_drills.py "$OUT/after" --review
+```
+
+Omit `--snapshot` to prepare only. Add `--guard-at -1.5 -1.5` to test an extra starting post that far from the Pylon in drill coordinates. The output includes source samples, arena cases and expected starts. The tracker may report only moving units. Use only the positions sampled together and treat the pack size as a lower bound. Inspect `samples.json` for unfinished buildings, which spawn complete in the drill. The open Acropolis site preserves the local building offsets with a vertical reflection when needed. The real ramp, fog history, exact travel distance to home, construction and later waves are absent. Eight workers start at the separate main. The trial stops at the last four-loop step before or at the second observed Zealot birth.
+
+One pack moves eight tiles past the reference Pylon toward the source Nexus. The other attacks the guard whenever visible. Both are scripted alternatives. A crossing is the first time a Zergling reaches a line three tiles behind the Pylon, perpendicular to the route. It can cross that line while chasing a defender. Check the crossing count and time, guard health, enemies still alive and minerals mined separately. Units can fight after reaching the waypoint. A kill there cannot undo an earlier crossing.
+
+Compare matched starts and check the defender orders in `result.json`. The review rejects misplaced structures, units displaced by more than one tile, missing synchronized observations, wrong starts and incomplete trials. Save rejected results and repeat only the invalid setup. Count paired variants as one source situation. Check any improvement against the longer split raid before scheduling a full match.
+
 ### When the attackers ignore the guard
 
 In two Torches games, Zerglings reached the exposed Cybernetics Core while a Zealot held at the Pylon. On the northern start the Core fell shortly after completion. The normal dummy prefers armed units, so it rarely reproduces that decision.

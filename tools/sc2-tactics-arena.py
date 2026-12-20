@@ -1760,6 +1760,7 @@ class SkirmishSpec:
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
     p1_reinforce_loop: int | None = None  # add a second defender at the original spawn
     p2_raid_pairs: list[list] = field(default_factory=list)  # [loop, dx, dy] after the initial split
+    p2_breach: list | None = None  # [run or fight, homeward dx, dy] from the wall
     p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
     p2_feint_loops: int | None = None  # zero runs the direct attack control
@@ -2849,6 +2850,43 @@ def sample_mining(state, workers, loop):
     state["econ_worker_total_ticks"] += slots
 
 
+def breach_order(path, visible, cx, cy):
+    """The second player knows the route and only targets a visible defender."""
+    mode, dx, dy = path
+    guard = next((u for u in visible if u.unit_type == UNIT_IDS["zealot"]), None)
+    if mode == "fight" and guard:
+        return 23, guard.tag
+    return 16, (cx + dx, cy + dy)
+
+
+def observe_breach(path, own, enemy, evidence, elapsed, cx, cy):
+    """Count each attacker once, even if it doubles back or dies inside."""
+    _, dx, dy = path
+    scale = math.hypot(dx, dy)
+    guard = next((u for u in own if u.unit_type == UNIT_IDS["zealot"]
+                  and str(u.tag) in evidence["spawn"]), None)
+    evidence["guard_hp"] = guard.health + guard.shield if guard else 0
+    if guard is None:
+        evidence.setdefault("guard_lost", elapsed)
+    if elapsed == 0:
+        evidence["structures"] = sorted([u.unit_type, u.pos.x - cx, u.pos.y - cy]
+                                        for u in own if u.unit_type in STRUCTURE_IDS)
+    initial = evidence.setdefault("attackers", {})
+    crossings = evidence.setdefault("crossings", {})
+    alive = 0
+    for unit in enemy:
+        if unit.unit_type != UNIT_IDS["zergling"]:
+            continue
+        alive += 1
+        key = str(unit.tag)
+        x, y = unit.pos.x - cx, unit.pos.y - cy
+        depth = (x * dx + y * dy) / scale
+        initial.setdefault(key, [x, y, elapsed, depth])
+        if depth >= 3:
+            crossings.setdefault(key, elapsed)
+    evidence["remaining"] = alive
+
+
 def raid_targets(kind, attackers, visible, fallback, evidence, loop):
     """Commit to a visible building until a ground defender makes contact."""
     targets = [e for e in visible if e.unit_type == UNIT_IDS[kind]]
@@ -3503,7 +3541,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             focus_check=sc.get("focus_check"),
             fights=fights,
             home_workers=bool((fights and (sc.get("home_workers") or sc.get("allow_macro")))
-                              or (sc.get("p2_raid_secondary") and sc.get("home_workers"))),
+                              or ((sc.get("p2_raid_secondary") or sc.get("p2_breach")) and sc.get("home_workers"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
             start_like=sc.get("start_like", ""),
@@ -3522,6 +3560,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_shields=sc.get("p1_shields", {}),
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
             p1_reinforce_loop=sc.get("p1_reinforce_loop"),
+            p2_breach=sc.get("p2_breach"),
             p2_raid_secondary=sc.get("p2_raid_secondary", ""),
             p2_raid_target=sc.get("p2_raid_target", ""),
             p1_minerals=p1_mins,
@@ -3657,6 +3696,21 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     or not 192 <= s.p1_reinforce_loop < s.max_loops or s.p1_reinforce_loop % 4):
                 errs.append(f"{s.id}: p1_reinforce_loop needs a split raid with one Zealot, home workers "
                             "and a multiple of four after the first checkpoint and before the end")
+        if s.p2_breach is not None:
+            path = s.p2_breach
+            if (not isinstance(path, list) or len(path) != 3 or path[0] not in ("run", "fight")
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in path[1:])
+                    or not 5 <= math.hypot(*path[1:]) <= 15
+                    or s.p2_raid_target or s.p2_raid_secondary or s.fights or s.p2_feint_loops is not None
+                    or s.use_main_base or s.use_p2_main_base or not s.allow_macro or not s.home_workers
+                    or s.terrain != "open" or s.scoring_mode != "combat" or s.focus_check
+                    or s.p1_natural_units or s.p2_natural_units or s.enemy_race != "Zerg"
+                    or s.our_race != "Protoss" or s.p1_loaded_transports or s.p2_loaded_transports
+                    or s.p1_starter_buildings or not any(k == "pylon" and x == y == 0 for k, _, x, y in s.p1_units)
+                    or {kind for kind, *_ in s.p2_units} != {"zergling"}
+                    or [(k, n) for k, n, *_ in s.p1_units if UNIT_IDS.get(k) not in STRUCTURE_IDS] != [("zealot", 1)]):
+                errs.append(f"{s.id}: p2_breach needs an open one-Zealot macro drill, Zerglings "
+                            "and [run or fight, dx, dy] five to fifteen tiles behind the wall")
         if s.p2_raid_secondary != "" and (
             not s.p2_raid_target or not isinstance(s.p2_raid_secondary, str)
             or s.p2_raid_secondary == s.p2_raid_target or len(s.p2_units) != 2
@@ -4179,6 +4233,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_natural_units
         or s.paired_mining
         or s.p2_raid_target
+        or s.p2_breach is not None
         or s.p1_shields
         or s.p2_feint_loops is not None
     )
@@ -4851,7 +4906,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
     raids = [
         s for s in matched_specs
-        if s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
+        if s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
     ]
     if raids:
         if args.mode != "duel" or opp_mode != "dummy":
@@ -7123,6 +7178,20 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 ]
                                 en_armed = [u for u in en_u if u.unit_type not in PURE_UNARMED_IDS]
                                 en_targets = en_armed if en_armed else en_u
+                                if scen_p2.p2_breach:
+                                    ability, target = breach_order(scen_p2.p2_breach, en_u, cx_a, cy_a)
+                                    route = dstate["raid_orders"].setdefault("route", [])
+                                    if my_u and (not route or route[-1][1:] != [ability, target]
+                                                 or any(not u.orders for u in my_u)):
+                                        route.append([int(obs.game_loop) - dstate["fight_start_loop"], ability, target])
+                                        destination = ({"target_world_space_pos": common_pb2.Point2D(x=target[0], y=target[1])}
+                                                       if isinstance(target, tuple) else {"target_unit_tag": target})
+                                        command = raw_pb2.ActionRawUnitCommand(
+                                            ability_id=ability, unit_tags=[u.tag for u in my_u], **destination)
+                                        action = sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=command))
+                                        await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=[action])))
+                                    await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                                    continue
                                 if scen_p2.p2_raid_secondary:
                                     if scen_p2.p2_raid_pairs:
                                         observe_raid_pair(my_u, dstate["raid_orders"], int(obs.game_loop) - dstate["fight_start_loop"])
@@ -8019,7 +8088,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["p2_ability_breakdown"] = dict(
                                 sorted(dstate["p2_ability_counts"].items(), key=lambda kv: -kv[1])[:10]
                             )
-                        if scen.p2_raid_target and opp_mode == "dummy":
+                        if (scen.p2_raid_target or scen.p2_breach) and opp_mode == "dummy":
                             rec["raid_orders"] = {"target": scen.p2_raid_target, **dstate["raid_orders"]}
                         if "fight_snapshots" in dstate:
                             rec["fight_snapshots"] = dstate["fight_snapshots"].report()
@@ -9235,8 +9304,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                                 for _k in range(cnt):
                                                     sx, sy = (
+                                                        # Preserve adjacent replay footprints. The review checks actual positions.
                                                         an.snap_buildable_footprint(sx0, sy0, fp, avoid=placed_structs, accepts=accepts)
-                                                        if an is not None else (sx0, sy0)
+                                                        if an is not None and not scen.p2_breach else (sx0, sy0)
                                                     )
                                                     placed_structs.append((sx, sy, 3.8 if fp >= 5 else 2.4))
                                                     dbg.append(debug_pb2.DebugCommand(
@@ -9248,7 +9318,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for uname, cnt, dx, dy in mobile_items:
                                                 uid = UNIT_IDS[uname]
                                                 sx, sy = an.resolve_spawn_point(scen, uname, dx, dy, site_override=site_ov) if an is not None else (site.cx + dx, site.cy + dy)
-                                                if uid not in AIR_UNIT_IDS and placed_structs:
+                                                if uid not in AIR_UNIT_IDS and placed_structs and not scen.p2_breach:
                                                     for stx, sty, st_rad in placed_structs:
                                                         min_clr = st_rad - 0.5
                                                         d_st = math.hypot(sx - stx, sy - sty)
@@ -9430,7 +9500,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        dual_start = bool(scen.fights or ((dstate.get("dual") or scen.paired_mining) and not dstate["p1_start_cnt"]))
+                                        dual_start = bool(scen.fights or scen.p2_breach or ((dstate.get("dual") or scen.paired_mining) and not dstate["p1_start_cnt"]))
                                         if args.opening_trial or dual_start:
                                             deadline = time.monotonic() + (0.5 if dual_start else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
@@ -9750,10 +9820,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["concurrent"].observe(p1u, p2u, obs)
                                                 else:
                                                     dstate["concurrent"].errors.add("missing synchronized opponent sample")
-                                            if scen.p2_raid_secondary and scen.home_workers:
+                                            if (scen.p2_raid_secondary or scen.p2_breach) and scen.home_workers:
                                                 elapsed = gl - dstate["fight_start_loop"]
                                                 evidence = dstate["raid_orders"]
                                                 observe_split_raid(obs, evidence, elapsed)
+                                                if scen.p2_breach:
+                                                    if p2_obs_fresh:
+                                                        observe_breach(scen.p2_breach, p1u, p2u, evidence, elapsed,
+                                                                       dstate["arena_cx"], dstate["arena_cy"])
+                                                    else:
+                                                        evidence.setdefault("missing", []).append(elapsed)
                                                 reinforcements = []
                                                 for arrival, dx, dy in scen.p2_raid_pairs:
                                                     if elapsed == arrival - 4:

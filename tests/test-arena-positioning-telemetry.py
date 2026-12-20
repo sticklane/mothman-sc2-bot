@@ -518,6 +518,37 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         case.p1_units.append(("cybernetics-core", 1, 5, 0))
         self.assertTrue(a.validate_scenarios([case]))
 
+    def test_breach_path_uses_only_visible_targets_and_counts_unique_crossings(self):
+        a = self.arena
+        spec = a.SkirmishSpec(
+            "approach", "Protoss", "Zerg", "Approach",
+            [("pylon", 1, 0, 0), ("zealot", 1, 0, 2)], [("zergling", 1, -6, 0)],
+            p2_breach=["fight", -8, 0], allow_macro=True, home_workers=True,
+        )
+        self.assertFalse(a.validate_scenarios([spec]))
+        guard = _mk_proto_unit(a.UNIT_IDS["zealot"], 10, 22)
+        guard.tag, guard.health, guard.shield = 10, 80, 20
+        ling = _mk_proto_unit(a.UNIT_IDS["zergling"], 15, 20)
+        ling.tag = 11
+        route = spec.p2_breach
+        self.assertEqual(a.breach_order(route, [], 10, 20), (16, (2, 20)))
+        self.assertEqual(a.breach_order(route, [guard], 10, 20), (23, 10))
+        self.assertEqual(a.breach_order(["run", -8, 0], [guard], 10, 20), (16, (2, 20)))
+        evidence = {"spawn": {"10": {}}}
+        for loop, x in enumerate((15, 8, 7, 8, 6)):
+            ling.pos.x = x
+            a.observe_breach(route, [guard], [ling], evidence, loop * 4, 10, 20)
+        self.assertEqual(evidence["guard_hp"], 100)
+        a.observe_breach(route, [], [], evidence, 20, 10, 20)
+        self.assertEqual(evidence["guard_lost"], 20)
+        self.assertEqual(evidence["crossings"], {"11": 8})
+        self.assertEqual(evidence["remaining"], 0)
+        for bad in ([], ["run", 0, 0], ["unknown", 8, 0], ["fight", 9, True], ["run", float("nan"), 6]):
+            spec.p2_breach = bad
+            self.assertTrue(a.validate_scenarios([spec]))
+        spec.p2_breach, spec.p2_raid_target = route, "pylon"
+        self.assertTrue(a.validate_scenarios([spec]))
+
     def test_reinforcement_requires_one_guard_and_an_observable_arrival(self):
         a = self.arena
         spec = a.SkirmishSpec(

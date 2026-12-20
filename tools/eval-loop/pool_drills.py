@@ -532,23 +532,11 @@ def review(
     return results
 
 
-def run_batch(args):
+def launch_duels(args):
+    """Run prepared Acropolis drills on the same map, step, starts and seed."""
     dest = args.directory.resolve()
     arena = args.arena.resolve()
     runner = Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
-    dest.mkdir(parents=True, exist_ok=False)
-    prepare(
-        dest,
-        args.angle,
-        args.post,
-        args.raid_core,
-        args.shields,
-        args.core_hp,
-        args.split,
-        args.reinforce_at,
-        args.follow_up,
-        args.core_gap,
-    )
     output = dest / "result.json"
     command = [
         sys.executable,
@@ -594,6 +582,25 @@ def run_batch(args):
         )
     if result.returncode:
         raise ValueError(f"arena failed, see {log}")
+    return output
+
+
+def run_batch(args):
+    dest = args.directory.resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    prepare(
+        dest,
+        args.angle,
+        args.post,
+        args.raid_core,
+        args.shields,
+        args.core_hp,
+        args.split,
+        args.reinforce_at,
+        args.follow_up,
+        args.core_gap,
+    )
+    output = launch_duels(args)
     data = review(
         {str(output): json.loads(output.read_text())},
         args.angle,
