@@ -1444,6 +1444,15 @@
   ;; 2063 Blinding Cloud, 2067 Abduct, 2338 Bile, 2346 Nova, 2542 Parasitic Bomb, 2700 Shadow Stride, 3747 Matrix, 3753 AAM
   '(74 140 1036 1442 1526 1628 1664 2063 2067 2338 2346 2542 2700 3687 3747 3753))
 
+;; Let an exact move finish before Hold Position cancels the last step.
+;; Rounded minimap orders still need correction when the camera arrives.
+(define (finishing-door-move? u door)
+  (and door (equal? (hash-ref u 'order-ability-id 0) 16)
+       (equal? (hash-ref u 'order-target-x #f) (car door))
+       (equal? (hash-ref u 'order-target-y #f) (cdr door))
+       (let-values ([(x y) (uh-xy u (car door) (cdr door))])
+         (> (dist2d x y (car door) (cdr door)) 0.25)))) ; physics: quarter-tile centering tolerance
+
 (define (unit-order-ability-ids-micro u)
   (if (not (hash? u))
       '()
@@ -9319,7 +9328,8 @@
                (define dy0 (cdr choke-door-xy))
                (define-values (ux0 uy0) (uh-xy du dx0 dy0))
                (if (fl<= (dist2d ux0 uy0 dx0 dy0) 0.90) ; physics: <=0.90t standing inside narrow wall gap
-                   (unless (memv 18 (unit-order-ability-ids-micro du)) ; physics: SC2 18 HOLD_POSITION
+                   (unless (or (finishing-door-move? du choke-door-xy)
+                               (memv 18 (unit-order-ability-ids-micro du))) ; physics: SC2 18 HOLD_POSITION
                      (try-emit!
                       (tactical-command-batch 'home-defense 'single-caster #t
                                               'batch-hold 'hold-position
@@ -11196,7 +11206,8 @@
          (define osid (and pu (squad-registry? reg) (squad-registry-owner-of reg pid)))
          (when (and pu osid (not (hash-has-key? global-acted-tags pid)))
            (hash-set! global-acted-tags pid #t)
-           (unless (memv 18 (unit-order-ability-ids-micro pu)) ; physics: SC2 18 HOLD_POSITION
+           (unless (or (finishing-door-move? pu eff-door-xy)
+                       (memv 18 (unit-order-ability-ids-micro pu))) ; physics: SC2 18 HOLD_POSITION
              (define-values (pux puy) (uh-xy pu b-cx b-cy))
              (when (and (> rem-on 0)
                         (fairplay-tactical-budget-camera-fixated? budget)

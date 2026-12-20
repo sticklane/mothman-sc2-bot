@@ -1760,6 +1760,8 @@ class SkirmishSpec:
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
     p1_reinforce_loop: int | None = None  # add a second defender at the original spawn
     p2_raid_pairs: list[list] = field(default_factory=list)  # [loop, dx, dy] after the initial split
+    breach_hold: bool = False  # isolate wall geometry from bot movement
+    breach_anchor: list | None = None  # absolute map position of the reference Pylon
     p2_breach: list | None = None  # [run or fight, homeward dx, dy] from the wall
     p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
@@ -2859,13 +2861,15 @@ def breach_order(path, visible, cx, cy):
     return 16, (cx + dx, cy + dy)
 
 
-def observe_breach(path, own, enemy, evidence, elapsed, cx, cy):
+def observe_breach(path, own, enemy, evidence, elapsed, cx, cy, home=None):
     """Count each attacker once, even if it doubles back or dies inside."""
     _, dx, dy = path
     scale = math.hypot(dx, dy)
     guard = next((u for u in own if u.unit_type == UNIT_IDS["zealot"]
                   and str(u.tag) in evidence["spawn"]), None)
     evidence["guard_hp"] = guard.health + guard.shield if guard else 0
+    if guard and home:
+        evidence.setdefault("guard_track", []).append([elapsed, guard.pos.x - cx, guard.pos.y - cy])
     if guard is None:
         evidence.setdefault("guard_lost", elapsed)
     if elapsed == 0:
@@ -2882,6 +2886,10 @@ def observe_breach(path, own, enemy, evidence, elapsed, cx, cy):
         x, y = unit.pos.x - cx, unit.pos.y - cy
         depth = (x * dx + y * dy) / scale
         initial.setdefault(key, [x, y, elapsed, depth])
+        if home:
+            evidence.setdefault("tracks", {}).setdefault(key, []).append([elapsed, x, y])
+            if math.hypot(unit.pos.x - home[0], unit.pos.y - home[1]) <= 6:
+                evidence.setdefault("main_arrivals", {}).setdefault(key, elapsed)
         if depth >= 3:
             crossings.setdefault(key, elapsed)
     evidence["remaining"] = alive
@@ -3560,6 +3568,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_shields=sc.get("p1_shields", {}),
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
             p1_reinforce_loop=sc.get("p1_reinforce_loop"),
+            breach_hold=sc.get("breach_hold", False),
+            breach_anchor=sc.get("breach_anchor"),
             p2_breach=sc.get("p2_breach"),
             p2_raid_secondary=sc.get("p2_raid_secondary", ""),
             p2_raid_target=sc.get("p2_raid_target", ""),
@@ -3696,11 +3706,17 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     or not 192 <= s.p1_reinforce_loop < s.max_loops or s.p1_reinforce_loop % 4):
                 errs.append(f"{s.id}: p1_reinforce_loop needs a split raid with one Zealot, home workers "
                             "and a multiple of four after the first checkpoint and before the end")
+        if type(s.breach_hold) is not bool or (s.breach_hold and not s.breach_anchor):
+            errs.append(f"{s.id}: breach_hold needs a fixed breach_anchor and a boolean flag")
+        if s.breach_anchor is not None and (
+                s.p2_breach is None or not isinstance(s.breach_anchor, list) or len(s.breach_anchor) != 2
+                or not all(type(n) in (int, float) and 0 < n < 512 and int(n) == n for n in s.breach_anchor)):
+            errs.append(f"{s.id}: breach_anchor needs a Pylon tile and a breach drill")
         if s.p2_breach is not None:
             path = s.p2_breach
             if (not isinstance(path, list) or len(path) != 3 or path[0] not in ("run", "fight")
                     or not all(type(v) in (int, float) and math.isfinite(v) for v in path[1:])
-                    or not 5 <= math.hypot(*path[1:]) <= 15
+                    or not 5 <= math.hypot(*path[1:]) <= (60 if s.breach_anchor else 15)
                     or s.p2_raid_target or s.p2_raid_secondary or s.fights or s.p2_feint_loops is not None
                     or s.use_main_base or s.use_p2_main_base or not s.allow_macro or not s.home_workers
                     or s.terrain != "open" or s.scoring_mode != "combat" or s.focus_check
@@ -3710,7 +3726,7 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     or {kind for kind, *_ in s.p2_units} != {"zergling"}
                     or [(k, n) for k, n, *_ in s.p1_units if UNIT_IDS.get(k) not in STRUCTURE_IDS] != [("zealot", 1)]):
                 errs.append(f"{s.id}: p2_breach needs an open one-Zealot macro drill, Zerglings "
-                            "and [run or fight, dx, dy] five to fifteen tiles behind the wall")
+                            "and [run or fight, dx, dy] behind the wall")
         if s.p2_raid_secondary != "" and (
             not s.p2_raid_target or not isinstance(s.p2_raid_secondary, str)
             or s.p2_raid_secondary == s.p2_raid_target or len(s.p2_units) != 2
@@ -4906,7 +4922,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
     raids = [
         s for s in matched_specs
-        if s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
+        if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
     ]
     if raids:
         if args.mode != "duel" or opp_mode != "dummy":
@@ -6734,6 +6750,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         return sc2api_pb2.Request(join_game=jg)
 
                     def _site_for_scen(scen: SkirmishSpec) -> ArenaSite:
+                        if scen.breach_anchor:
+                            return ArenaSite("open", *scen.breach_anchor)
                         if scen.use_p2_main_base and dstate["p2_main_mineral_site"] is not None:
                             return dstate["p2_main_mineral_site"]
                         if scen.use_main_base and dstate["p1_main_mineral_site"] is not None:
@@ -8175,6 +8193,20 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     await bot_ws.send_bytes(resp.SerializeToString())
                                     continue
 
+                                # In the explicit placement control only, make Hold the
+                                # last order before advancing physics. Keep worker orders.
+                                if (req.HasField("step") and dstate["phase"] == "fighting"
+                                        and scenarios[dstate["scen_idx"]].breach_hold):
+                                    raid = dstate["raid_orders"]
+                                    if raid.get("guard_hp") and len(raid["spawn"]) == 1:
+                                        tag = int(next(iter(raid["spawn"])))
+                                        hold = raw_pb2.ActionRawUnitCommand(ability_id=18, unit_tags=[tag])
+                                        action = sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=hold))
+                                        receipt = await rpc(sc2_ws, sc2api_pb2.Request(
+                                            action=sc2api_pb2.RequestAction(actions=[action])))
+                                        if list(receipt.action.result) != [1]:
+                                            raise ValueError("guard hold rejected")
+                                        raid["hold_steps"] = raid.get("hold_steps", 0) + 1
                                 resp = await rpc(sc2_ws, req)
                                 if req.HasField("data") and resp.HasField("data") and req.data.upgrade_id:
                                     dstate["research_catalog"] = research_catalog(resp.data)
@@ -8671,7 +8703,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         an = dstate["analyzer"]
                                         site = _site_for_scen(scen)
                                         dstate["arena_cx"], dstate["arena_cy"] = site.cx, site.cy
-                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base) else None
+                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base or scen.breach_anchor) else None
                                         dbg_pl: list[Any] = []
                                         pl_structs: list[tuple[float, float, float]] = (
                                             [(site.cx, site.cy, 3.2)]
@@ -9102,7 +9134,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         an = dstate["analyzer"]
                                         site = _site_for_scen(scen)
                                         dstate["arena_cx"], dstate["arena_cy"] = site.cx, site.cy
-                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base) else None
+                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base or scen.breach_anchor) else None
                                         dstate["dual"] = (TwoBaseDefense.locate(
                                             an, obs, dstate["p1_orig_th_pos"], dstate["p1_main_mineral_positions"]
                                         ) if scen.p1_natural_units else None)
@@ -9251,7 +9283,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for u_sb in obs.raw_data.units:
                                                 if u_sb.alliance == 1 and u_sb.tag not in dstate["orig_th_tags"] and u_sb.unit_type in STARTER_BUILDING_UIDS:
                                                     dstate["p1_starter_bldg_tags"].add(u_sb.tag)
-                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base) else None
+                                        site_ov = site if (scen.use_main_base or scen.use_p2_main_base or scen.breach_anchor) else None
                                         dbg = []
                                         placed_structs: list[tuple[float, float, float]] = (
                                             [(site.cx, site.cy, 3.2)]
@@ -9827,7 +9859,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 if scen.p2_breach:
                                                     if p2_obs_fresh:
                                                         observe_breach(scen.p2_breach, p1u, p2u, evidence, elapsed,
-                                                                       dstate["arena_cx"], dstate["arena_cy"])
+                                                                       dstate["arena_cx"], dstate["arena_cy"],
+                                                                       dstate["p1_orig_th_pos"] if scen.breach_anchor else None)
                                                     else:
                                                         evidence.setdefault("missing", []).append(elapsed)
                                                 reinforcements = []

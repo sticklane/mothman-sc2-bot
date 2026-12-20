@@ -970,6 +970,54 @@
          (define post (and g (gateway-screen-point fp p g (car halls) u rush? adjacent?)))
          (and tag post (cons tag post)))))
 
+;; Find a single tile between a production building and terrain. Both
+;; approaches must be open. Only take an unoccupied post at a built wall.
+(define (cliff-guard fp)
+  (define walk (frame-perception-pathing-ref fp))
+  (define halls (frame-perception-ally-ths fp))
+  (define grid (frame-perception-ally-all-grid fp))
+  (define (pass? x y)
+    (and (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))
+         (open-wall-point? grid (cons x y))))
+  (define (side? e)
+    (and (fp-entry-bldg? e)
+         (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
+         (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 1.0)))
+  (define (posts unit)
+    (define ux (rec-x unit))
+    (define uy (rec-y unit))
+    (define buildings
+      (filter side? (fp-grid-query-radius grid ux uy 6.5 #:include-bldgs? #t))) ; physics: power radius
+    (for*/list ([b (in-list buildings)]
+                [axis (in-list '((1 . 0) (-1 . 0) (0 . 1) (0 . -1)))]
+                [shift (in-range -1 2)] ; physics: each tile on a 3x3 side
+                #:do [(define dx (car axis))
+                      (define dy (cdr axis))
+                      (define x (+ (rec-x b) (* 2 dx) (* shift dy)))
+                      (define y (+ (rec-y b) (* 2 dy) (* shift dx)))
+                      (define distance (dist2d x y ux uy))]
+                #:when (and (<= distance 3.5) ; physics: a Gateway width and half a tile
+                            (or (< distance 0.5) (pair? (cdr buildings)))
+                            (not (grid-cell-positive? (walk (exact-floor (+ x dx)) (exact-floor (+ y dy)))))
+                            (pass? x y)
+                            (pass? (+ x dy) (+ y dx))
+                            (pass? (- x dy) (- y dx))))
+      (cons x y)))
+  (and walk (= (length halls) 1) (= (fp-ally-count fp 'zealot) 1)
+       (= (length (frame-perception-ally-combat-units fp)) 1)
+       (let* ([unit (car (frame-perception-ally-combat-units fp))]
+              [tag (hash-ref (rec-hash unit) 'id #f)]
+              [hx (rec-x (car halls))] [hy (rec-y (car halls))]
+              [options (posts unit)])
+         (and tag (eq? (rec-sym unit) 'zealot) (pair? options) (null? (cdr options))
+              (let* ([x (caar options)] [y (cdar options)] [line (dist2d x y hx hy)])
+                (and (<= line 16.0) ; physics: home perimeter
+                     (for/and ([e (in-list (frame-perception-enemy-combat-units fp))])
+                       (or (> (dist2d (rec-x e) (rec-y e) x y) SIM-ENGAGE-HORIZON-TILES)
+                           (and (memq (rec-sym e) '(zergling zealot))
+                                (>= (dist2d (rec-x e) (rec-y e) hx hy) (- line 1.0)))))
+                     (cons tag (car options))))))))
+
 ;; The production line may have a defender between two finished buildings
 ;; even without a planned natural. Preserve only an occupied position.
 (define (occupied-wall-guard fp [rush? #f])
@@ -1025,14 +1073,15 @@
   (and (eq? (frame-perception-race fp) 'Protoss)
        (pair? (frame-perception-ally-workers fp))
        (or (positive? (fp-ally-count fp 'adept)) (positive? (fp-ally-count fp 'zealot)))
-       (or (positive? (fp-enemy-count fp 'zergling)) (positive? (fp-enemy-count fp 'zealot)))
-       (or (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
-                    #:when (memq (rec-sym u) '(adept zealot)))
-             (define x (rec-x u))
-             (define y (rec-y u))
-             (define tag (hash-ref (rec-hash u) 'id #f))
-             (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))
-           (gateway-guard fp rush?))))
+       (or (cliff-guard fp)
+           (and (or (positive? (fp-enemy-count fp 'zergling)) (positive? (fp-enemy-count fp 'zealot)))
+                (or (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
+                             #:when (memq (rec-sym u) '(adept zealot)))
+                      (define x (rec-x u))
+                      (define y (rec-y u))
+                      (define tag (hash-ref (rec-hash u) 'id #f))
+                      (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))
+                    (gateway-guard fp rush?))))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))

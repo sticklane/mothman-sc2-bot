@@ -546,6 +546,15 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         for bad in ([], ["run", 0, 0], ["unknown", 8, 0], ["fight", 9, True], ["run", float("nan"), 6]):
             spec.p2_breach = bad
             self.assertTrue(a.validate_scenarios([spec]))
+        spec.p2_breach = ["run", 25, 10]
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.breach_anchor = [90, 115]
+        spec.breach_hold = True
+        self.assertFalse(a.validate_scenarios([spec]))
+        for bad in (None, [], [1.5, 3], [1, -3], [True, 2], [1, float("inf")]):
+            spec.breach_anchor = bad
+            self.assertTrue(a.validate_scenarios([spec]), bad)
+        spec.breach_anchor, spec.breach_hold = None, False
         spec.p2_breach, spec.p2_raid_target = route, "pylon"
         self.assertTrue(a.validate_scenarios([spec]))
 

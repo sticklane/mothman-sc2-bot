@@ -474,3 +474,37 @@
   (check-equal? (post (hash-set core 'build-progress 0.02) (list ling)) quiet)
   (check-not-equal? (post core (list ling (unit 8 'zergling 84.5 30.0)))
                     (cons 81.5 28.6)))
+
+(test-case "A lone first Zealot keeps the tile between a Gateway and a cliff"
+  (define buildings (list (unit 30 'nexus 40.5 34.5) (unit 31 'gateway 31.5 32.5)))
+  (define guard (unit 1 'zealot 30.5 30.5))
+  (define (check-post enemies #:cliff? [cliff? #t])
+    (define (walk x y) (if (and cliff? (= x 30) (= y 29)) 0 1))
+    (occupied-wall-guard
+     (build-frame-perception 2500 (list guard (unit 2 'probe 40.0 32.0)) buildings enemies '()
+                             #:race 'Protoss #:map-grids (hash 'pathing-ref walk))))
+  (check-equal? (check-post '()) (cons 1 (cons 30.5 30.5)))
+  (check-equal? (check-post (list (unit 5 'zergling 29.5 30.5))) (check-post '()))
+  (check-false (check-post '() #:cliff? #f))
+  (check-false (check-post (list (unit 5 'zergling 35.5 30.5))))
+  (check-false (check-post (list (unit 5 'roach 27.5 30.5)))))
+
+(test-case "Reach an opening from a nearby spawn only with a second wall building"
+  (define (post other)
+    (occupied-wall-guard
+     (build-frame-perception 2500 (list (unit 1 'zealot 33.5 30.5) (unit 2 'probe 40.0 32.0))
+                             (append other (list (unit 30 'nexus 40.5 34.5) (unit 31 'gateway 31.5 32.5)))
+                             '() '() #:race 'Protoss
+                             #:map-grids (hash 'pathing-ref (lambda (x y) (if (and (= x 30) (= y 29)) 0 1))))))
+  (check-false (post '()))
+  (check-equal? (post (list (unit 32 'gateway 28.5 32.5))) (cons 1 (cons 30.5 30.5))))
+
+(test-case "Finish the move onto the door before holding"
+  (define (orders x target)
+    (define u (hash-set* (unit 1 'zealot x 58.5)
+                         'order-ability-id 16 'order-target-x target 'order-target-y 58.5))
+    (define out (step (make-tactics-engine-state) 7112 (list u) buildings '() #t plan))
+    (map tactical-command-batch-kind (commands-for 1 out)))
+  (check-equal? (orders 118.94 118.5) '())
+  (check-equal? (orders 118.55 118.5) '(batch-hold))
+  (check-equal? (orders 118.94 120.0) '(batch-hold)))

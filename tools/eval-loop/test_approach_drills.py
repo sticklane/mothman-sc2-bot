@@ -22,6 +22,91 @@ class TestApproach(unittest.TestCase):
             ],
         }
 
+    def test_crop_translation_and_wall_preserve_attackers_and_target(self):
+        sample = tracker(self.game)
+        wall = {
+            "anchor": [37, 74],
+            "guard": [39.5, 73.5],
+            "buildings": [["Pylon", 37, 74], ["Gateway", 40.5, 75.5]],
+        }
+        home = [60.5, 95.5]
+        control, _ = next(cases("test", sample, map_home=home))
+        alternate, _ = next(cases("test", sample, map_home=home, wall=wall, hold=True))
+        self.assertEqual(control["breach_anchor"], [40, 85])
+        self.assertEqual(alternate["breach_anchor"], [47, 89])
+        self.assertTrue(alternate["breach_hold"])
+        self.assertEqual(alternate["p1_units"][-1][2:], [2.5, -0.5])
+
+        def absolute(case):
+            x, y = case["breach_anchor"]
+            return [
+                (x + dx, y + dy)
+                for dx, dy in [
+                    case["p2_breach"][1:],
+                    *[u[2:] for u in case["p2_units"]],
+                ]
+            ]
+
+        self.assertEqual(absolute(control), absolute(alternate))
+        self.assertEqual(absolute(control)[1], (34, 84))
+        with self.assertRaises(ValueError):
+            next(cases("test", sample, wall=wall))
+        for wrong in (
+            [],
+            [["Pylon", 37, 74], ["Gateway", 37.5, 74.5]],
+            [["Pylon", 37, 74], ["Gateway", 40, 75]],
+        ):
+            with self.assertRaises(ValueError):
+                next(
+                    cases(
+                        "test", sample, map_home=home, wall={**wall, "buildings": wrong}
+                    )
+                )
+
+    def test_fixed_post_requires_observed_hold_and_recomputes_arrivals(self):
+        home = [60.5, 95.5]
+        case, start = next(cases("test", tracker(self.game), map_home=home, hold=True))
+        case["max_loops"] = 8
+        evidence = {
+            "economy": {"workers_start": 8, "workers_end": 8, "elapsed": 8, "mined": 0},
+            "structures": [[60, 0, 0], [62, 3.5, 0.5]],
+            "spawn": {"42": {"x": 41, "y": 87}},
+            "attackers": {"100": [-6, -1, 0, -6], "101": [-5.4, -1, 0, -5]},
+            "route": [[4, 16, [40 + case["p2_breach"][1], 85 + case["p2_breach"][2]]]],
+            "guard_hp": 150,
+            "crossings": {"100": 4},
+            "remaining": 1,
+            "tracks": {
+                "100": [[0, -6, -1], [4, 17, 10], [8, 18, 10]],
+                "101": [[0, -5.4, -1]],
+            },
+            "main_arrivals": {"100": 4},
+            "hold_steps": 2,
+            "guard_track": [[0, 1, 2], [4, 1, 2], [8, 1, 2]],
+        }
+        row = {
+            "raid_orders": evidence,
+            "p1_start_xy": start,
+            "duel_seed": 1953,
+            "arena_cx": 40,
+            "arena_cy": 85,
+            "end_reason": "economy_window_complete",
+        }
+        result = metrics(row, case, start)
+        self.assertEqual(
+            (result["guard_control"], result["first_main"]), ("forced hold", 4)
+        )
+        for key, value in (
+            ("hold_steps", 1),
+            ("main_arrivals", {}),
+            ("tracks", {}),
+            ("guard_track", [[0, 1, 2], [4, 1, 1], [8, 1, 2]]),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                metrics({**row, "raid_orders": {**evidence, key: value}}, case, start)
+        with self.assertRaises(ValueError):
+            metrics(row, {**case, "breach_hold": False}, start)
+
     def test_one_tick_and_mirrored_orientation(self):
         sample = tracker(self.game)
         self.assertEqual(

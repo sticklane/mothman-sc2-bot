@@ -532,8 +532,8 @@ def review(
     return results
 
 
-def launch_duels(args):
-    """Run prepared Acropolis drills on the same map, step, starts and seed."""
+def launch_duels(args, map_file="AcropolisAIE.SC2Map"):
+    """Run prepared drills on the same map, step, starts and seed."""
     dest = args.directory.resolve()
     arena = args.arena.resolve()
     runner = Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
@@ -557,7 +557,7 @@ def launch_duels(args):
         "--race",
         "all",
         "--map",
-        "AcropolisAIE.SC2Map",
+        map_file,
         "--step-size",
         "4",
         "--duel-seed",

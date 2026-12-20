@@ -2336,6 +2336,26 @@ One pack moves eight tiles past the reference Pylon toward the source Nexus. The
 
 Compare matched starts and check the defender orders in `result.json`. The review rejects misplaced structures, units displaced by more than one tile, missing synchronized observations, wrong starts and incomplete trials. Save rejected results and repeat only the invalid setup. Count paired variants as one source situation. Check any improvement against the longer split raid before scheduling a full match.
 
+### Does the wall stop a runby on the source map?
+
+Start with a player capture. Give the map filename and the source player's uncropped Nexus coordinates from the replay tracker. The script translates every position by the same crop offset. Check the original game and map version before comparing runs.
+
+```bash
+python3 -B tools/eval-loop/approach_drills.py "$OUT/observed" --capture "$FRAMES" --loop "$TICK" --map-file "$MAP" --map-home "$X" "$Y" --snapshot "$BASE"
+python3 -B tools/eval-loop/approach_drills.py "$OUT/control" --capture "$FRAMES" --loop "$TICK" --map-file "$MAP" --map-home "$X" "$Y" --wall "$LAYOUT" --hold --snapshot "$BASE"
+python3 -B tools/eval-loop/approach_drills.py "$OUT/trial" --capture "$FRAMES" --loop "$TICK" --map-file "$MAP" --map-home "$X" "$Y" --wall "$LAYOUT" --snapshot "$NEXT"
+```
+
+Use `--wall` to change the building positions while keeping the same roster, attackers, deadline and destination. Give the reference Pylon, guard and all building centers in the capture's coordinates. These example coordinates came from a Torches replay. Check each footprint against the map placement grid. The arena creates finished structures, so a drill cannot establish when the build is affordable or whether the opening actually places that wall.
+
+```json
+{"anchor":[102,125],"guard":[98.5,119.5],"buildings":[["Pylon",102,125],["Pylon",102,122],["Gateway",99.5,121.5],["Gateway",96.5,123.5],["CyberneticsCore",102.5,128.5]]}
+```
+
+When comparing bot builds, repeat the trial with identical flags and a fresh output directory. Use `--review --against "$OUT/trial"` on the new directory to check paired starts and actual unit positions. The comparison excludes forced holds.
+
+The destination is four tiles from the Nexus along the original approach. Compare `reached_main` and `first_main` within six tiles of the Nexus. Crossing lines move when the anchor changes. Review the owner traces in `raid_orders.tracks`, measured from that anchor. Compare `--hold` only as a placement control. It overrides the bot's guard order every step and the review checks that the guard stayed on the requested point. Repeat without it to measure bot decisions. Use `--guard-at` to vary where the guard starts relative to the new Pylon.
+
 ### When the attackers ignore the guard
 
 In two Torches games, Zerglings reached the exposed Cybernetics Core while a Zealot held at the Pylon. On the northern start the Core fell shortly after completion. The normal dummy prefers armed units, so it rarely reproduces that decision.
