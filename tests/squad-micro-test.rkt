@@ -178,6 +178,68 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "A returning raider cannot take the defense group back to an enemy base"
+     ;; One Hellion is near an enemy base. Four squad mates are home
+     ;; with two Banshees. The registry assigned the home intercept.
+     (define (trial kind cam-x cam-y #:clusters [clusters 1])
+       (define frame 6644)
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (define own (list (mk-unit 1 'hellion 84 61)
+                         (mk-unit 2 'marine 110 157)
+                         (mk-unit 3 'marine 97 151)
+                         (mk-unit 4 'siege-tank 111 152)
+                         (mk-unit 5 'viking-fighter 97 151)))
+       (define tags (map (lambda (u) (hash-ref u 'tag)) own))
+       (for ([tag tags]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'base-x 124.0 'base-y 159.0 'nat-x 96.0 'nat-y 158.0
+                          'home-breach-cluster-count clusters))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 6200)
+       (set-squad-record-objective-x! sq 127.0)
+       (set-squad-record-objective-y! sq 159.0)
+       (set-squad-record-anchor-x! sq 124.0)
+       (set-squad-record-anchor-y! sq 159.0)
+       (define old (mk-bldg 307 'command-center 96 50))
+       (define fp (build-frame-perception frame own
+                    (list (mk-bldg 101 'orbital-command 124 159) (mk-bldg 102 'orbital-command 96 158))
+                    (list (mk-unit 301 'banshee 124 166) (mk-unit 302 'banshee 129 152))
+                    (case kind
+                      [(absent) '()]
+                      [(close) (list (mk-bldg 307 'command-center 89 61))]
+                      [(threat) (list (mk-bldg 307 'planetary-fortress 89 61))]
+                      [(remembered) (list (hash-set* (mk-bldg 307 'planetary-fortress 89 61) 'display-type 2 'snapshot? #t))]
+                      [(hidden) (list (hash-set* old 'display-type 2 'snapshot? #t))]
+                      [else (list old)])
+                    #:race 'Terran))
+       (step-squad-micro!
+        reg (make-squad-ability-state) fp
+        (list (squad-view 'home-defense 'commit tags #f 99.8 134.4 9.0 #f))
+        (make-default-fairplay-tactical-budget
+         #:frame frame #:cam-x cam-x #:cam-y cam-y #:camera-fixated? #t
+         #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+        (make-order-ledger)))
+
+     (for* ([kind '(absent hidden remembered visible)]
+            [cam '((86.0 59.0) (97.0 151.0) (45.0 59.0))])
+       (define orders (apply trial kind cam))
+       (check-equal? (length orders) 1)
+       (define b (car orders))
+       (check-eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+       (check-equal? (tactical-command-batch-unit-tags b) '(1 2 3 4 5))
+       (check-equal? (tactical-command-batch-target-x b) 126.0)
+       (check-equal? (tactical-command-batch-target-y b) 159.0))
+
+     ;; In range, the Hellion can fight alone, even if the click falls
+     ;; beyond the viewport and must travel through the minimap.
+     (for* ([kind '(close threat)] [x '(75.0 86.0)])
+       (define orders (trial kind x 60.0))
+       (check-equal? (length orders) 1)
+       (check-equal? (tactical-command-batch-unit-tags (car orders)) '(1)))
+     (define cleared (trial 'visible 86.0 59.0 #:clusters 0))
+     (check-equal? (tactical-command-batch-target-y (car cleared)) 51.0))
+
    (test-case "Focus uses the current weapon before and after deployment"
      (define (focus sym target #:burrowed? [burrowed? #f])
        (define unit (hash-set (mk-unit 1 sym 80 80) 'is-burrowed burrowed?))

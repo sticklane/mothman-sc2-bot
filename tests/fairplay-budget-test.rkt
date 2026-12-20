@@ -59,6 +59,33 @@
   (test-suite
    "Wave 41 Fair-Play FP2 Decel Guard, 320f Nuke Keep-Out, CG 9 Detector Bind & Post-Proxy Suite"
 
+   (test-case "Individual air escapes keep their destinations beside a ground withdrawal"
+     (for ([type '(oracle raven viper)] [race '(Protoss Terran Zerg)])
+       (define units
+         (for/list ([tag '(1 2 3 4 5)])
+           (define air? (<= tag 2))
+           (define sym (if air? type 'marine))
+           (hasheq 'tag tag 'id tag 'type sym 'unit-type sym 'flying? air?
+                   'x (+ 64.0 tag) 'y 56.0 'hp 40.0 'max-hp 40.0 'build-progress 1.0)))
+       (define fp (build-frame-perception 200 units '() '() '() #:race race))
+       (define (issue second-x)
+         (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile race)
+                                                      #:initial-cam-x 66.0 #:initial-cam-y 56.0))
+         (define (move mode tags x)
+           (tactical-batch->intent-cmd
+            (tactical-command-batch 'home-defense mode #t 'batch-move 'move tags 0 x 56.0 #f)))
+         (define intents (list (move 'single-caster '(1) 75.0)
+                               (move 'single-caster '(2) second-x)
+                               (move 'viewport-box '(3 4 5) 62.0)))
+         (fairplay-step-result-wire-unit-commands
+          (step-human-attention-controller! ctrl fp 200 intents)))
+       (define (points x)
+         (sort (for/list ([c (in-list (issue x))])
+                 (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-unit-tags c)))
+               < #:key car))
+       (check-equal? (points 57.0) '((57.0 2) (62.0 3 4 5) (75.0 1)))
+       (check-equal? (points 75.0) '((62.0 3 4 5) (75.0 1 2)))))
+
    ;; --------------------------------------------------------------------------
    ;; 1. Bulletproof FP2 Decel-Skip Guard on Unit-Targeted AbilityId.SMART (1)
    ;; --------------------------------------------------------------------------

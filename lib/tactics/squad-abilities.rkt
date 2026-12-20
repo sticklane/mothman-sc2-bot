@@ -16,6 +16,7 @@
          racket/set
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         (only-in "../perception/caster-roles.rkt" fragile-flyer-type?)
          "../perception/worker-route.rkt"
          (only-in "../sc2-pathing.rkt" grid-cell-positive?)
          "tactics-types.rkt"
@@ -990,7 +991,7 @@
                                           #:escort-budget [escort-budget #f])
   (cond
     [(not (and (frame-perception? fp) (hash? u))) #f]
-    [(not (memq (uh-sym u) '(observer overseer raven oracle viper))) #f]
+    [(not (fragile-flyer-type? (uh-sym u))) #f]
     [else
      (define usym (uh-sym u))
      (define-values (ux uy) (uh-xy u map-nat-x map-nat-y))
@@ -6965,7 +6966,7 @@
          (for ([u (in-list onscreen-units)])
            (define uid (uh-tag u))
            (define usym (uh-sym u))
-           (when (and (> uid 0) (memq usym '(observer overseer raven oracle viper)))
+           (when (and (> uid 0) (fragile-flyer-type? usym))
              (define eff-pview
                (if (eq? (squad-view-id squad-view) 'detectors-support)
                    (or main-squad-view squad-view)

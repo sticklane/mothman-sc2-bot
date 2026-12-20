@@ -6427,6 +6427,16 @@
          (set! batches-rev (cons eff-b batches-rev))
          (set! rem (- rem 1))))
 
+     ;; A returning raider may be the only member on camera. Its local
+     ;; fight must not send the entire defense group across the map.
+     (define defending-breach?
+       (and (eq? sid 'home-defense) (eq? st 'commit) (hash? nav-meta)
+            (positive? (hash-ref nav-meta 'home-breach-cluster-count 0))))
+     (define (outside-intercept? x y)
+       (and defending-breach?
+            (fl> (dist2d x y (squad-record-objective-x sq) (squad-record-objective-y sq))
+                 SIM-ENGAGE-HORIZON-TILES)))
+
      ;; Inner 20x14 safe viewport box prevents same-tick local camera pans from clipping edge clicks
      (define (point-in-safe-viewport? x y)
        (define vcx (fairplay-tactical-budget-cam-x budget))
@@ -6502,7 +6512,8 @@
           (define qy (quantize-minimap eff-ty))
           ;; Full control-group minimap click issues to all unacted mobile members of the squad
           (define cg-tags
-            (if (= (length raw-tags) (length vis-units))
+            (if (and (= (length raw-tags) (length vis-units))
+                     (not (and (eq? kind 'batch-attack-pos) (outside-intercept? qx qy))))
                 (filter (lambda (t)
                           (define u0 (and fp (fp-ally-unit-by-tag fp t)))
                           (and (not (hash-has-key? acted-tags t))
@@ -6638,8 +6649,8 @@
             (let ([r (fl+ range 2.0)]) ; physics: weapon clearance
               (fl<= d2 (fl* r r)))))
      (define (intercept-contact? ee)
-       (or (not secondary-raiders)
-           (not (hash-ref secondary-raiders (fp-entry-tag ee) #f))
+       (or (and (not (outside-intercept? (fp-entry-x ee) (fp-entry-y ee)))
+                (not (and secondary-raiders (hash-ref secondary-raiders (fp-entry-tag ee) #f))))
            (fp-grid-ormap-within
             (frame-perception-ally-all-grid fp) (fp-entry-x ee) (fp-entry-y ee)
             16.0 ; physics: Tempest anti-air range plus weapon clearance
@@ -6658,8 +6669,8 @@
                             (eq? (hash-ref uh 'alliance #f) 'neutral)
                             (eq? (hash-ref uh 'destructible? #f) #t))))
                  (and (not neutral-rock?)
-                      ;; Movement and focus fire must see the same live aircraft.
-                      (or (not (fp-entry-air? ee)) (live-weapon-contact? ee))
+                      ;; A remembered structure cannot displace a live intercept.
+                      (or (not (or defending-breach? (fp-entry-air? ee))) (live-weapon-contact? ee))
                       (intercept-contact? ee)
                       (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
                       (not (eqv? (and (hash? uh) (hash-ref uh 'cloak 0)) 1))

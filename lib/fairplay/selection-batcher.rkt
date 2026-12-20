@@ -1240,7 +1240,7 @@
                          (not (intent-cmd-allow-2box-split? it*))
                          (or (single-transport-record fp fresh-tags)
                              (and (pair? fresh-tags) (null? (cdr fresh-tags))
-                                  (flyer-scout-tag-in-fp? fp (car fresh-tags))))))
+                                  (independent-flight? fp (car fresh-tags))))))
                 (cons (intent-cmd-target-x it*) (intent-cmd-target-y it*))))
          (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*) individual-point))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]
@@ -1351,6 +1351,12 @@
      (list 'u tag-sig ab-id (fairplay-unit-cmd-target-unit-tag cmd) q?)]
     [else
      (list 'n tag-sig ab-id q?)]))
+
+(define (independent-flight? fp t)
+  (and (frame-perception? fp)
+       (let ([u (fp-ally-unit-by-tag fp t)])
+         (and u (or (fragile-flyer-type? (normalize-unit-sym (rec-sym u)))
+                    (flyer-scout-tag-in-fp? fp t))))))
 
 (define (flyer-scout-tag-in-fp? fp t)
   (and (frame-perception? fp)

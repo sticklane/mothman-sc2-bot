@@ -112,3 +112,8 @@
   (define orders (defense 'aa #:flood? #t #:clear? #t))
   (check-true (for/or ([cmd (in-list orders)])
                 (and (>= (car cmd) 5544) (= (cadr cmd) 2375)))))
+
+;; The script lane uses the process exit status to detect failures.
+(module+ main
+  (require rackunit/log)
+  (void (test-log #:display? #t #:exit? #t)))
