@@ -157,6 +157,55 @@
   (check-equal? (hash-ref (worker-sat-state-worker-patch-assignment state) 41) 101)
   (check-false (request (+ start 172) '(100))))
 
+(test-case "A partial return and a new arrival leave other pending gather targets intact"
+  (define state (make-worker-sat-state))
+  (define patches '(100 101 102 103 104))
+  (define (requests age tags)
+    (define ds
+      (evaluate-worker-saturation-policy!
+       state #:loop (+ start age) #:race 'Zerg #:minerals 200 #:gas 100 #:gas-buildings '()
+       #:closed-loop? #t
+       #:workers (for/list ([tag tags]) (sat-worker-info tag 'drone 66.0 153.0 0 0 #f #f #f #f))
+       #:bases (list (sat-base-info 1 'hatchery 65.5 149.5 #t #f 0 10 #f patches))
+       #:minerals-fields (for/list ([tag patches])
+                           (sat-mineral-info tag (+ 65.0 (- tag 100)) 154.5 900 1 #t))))
+    (for*/hasheqv ([d ds] #:when (eq? (sat-directive-reason d) 'idle-worker-recovery)
+                  [tag (sat-directive-unit-tags d)])
+      (values tag (sat-directive-target-tag d))))
+  (define initial (requests 0 (range 41 50)))
+  (check-equal? (hash-count initial) 9)
+  (commit-worker-saturation-directives! state (list (cons 41 3666)))
+  (define after (requests 4 (range 41 50)))
+  (check-equal? after (hash-remove initial 41))
+  (define joined (requests 8 (cons 39 (range 42 50))))
+  (check-equal? (hash-count joined) 9)
+  (check-equal? (hash-remove joined 39) after)
+  (check-equal? (hash-keys (worker-sat-state-idle-last-loop state)) '(41)))
+
+(test-case "Overflow groups sharing a patch and evacuees keep their separate requests"
+  (for ([evacuate? '(#t #f)])
+    (define state (make-worker-sat-state))
+    (define tags (range 101 113))
+    (define (requests age workers)
+      (define ds
+        (evaluate-worker-saturation-policy!
+         state #:loop (+ start age) #:race 'Terran #:minerals 200 #:gas 100 #:gas-buildings '()
+         #:closed-loop? #t
+         #:workers (for/list ([tag workers])
+                     (sat-worker-info tag 'scv (if evacuate? 32.0 64.0) 31.0 0 0 #f #f #f #f))
+         #:bases (list (sat-base-info 1 'command-center 32.0 30.0 #t #f 0 0 #f '())
+                       (sat-base-info 2 'command-center 64.0 30.0 #t #f 0 6 #f '(201 202 203)))
+         #:minerals-fields (for/list ([tag '(201 202 203)])
+                             (sat-mineral-info tag 64.0 (+ 34.0 (- tag 201)) 900 2 #t))))
+      (for*/hasheqv ([d ds] #:when (eq? (sat-directive-reason d)
+                                       (if evacuate? 'offline-base-evac 'idle-worker-recovery))
+                    [tag (sat-directive-unit-tags d)])
+        (values tag (sat-directive-target-tag d))))
+    (define initial (requests 0 tags))
+    (check-equal? (hash-count initial) 12)
+    (check-equal? (requests 4 (reverse tags)) initial)
+    (check-equal? (requests 8 (append (cdr tags) (list (car tags)))) initial)))
+
 (test-case "Forty idle arrivals keep their destinations through observation churn and combat bids"
   (define halls '((1 175.5 76.5 12) (2 149.5 74.5 16) (3 154.0 104.0 16) (4 119.0 69.0 16)))
   (define bases
@@ -207,3 +256,24 @@
   (when sent
     (commit-worker-saturation-directives! st (for/list ([tag sent]) (cons tag 3666)))
     (check-equal? (sort (hash-keys (worker-sat-state-idle-last-loop st)) <) (sort sent <))))
+
+(test-case "A blocked evacuee cannot strand a clear worker at a full receiving line"
+  (define (recover blocked-tag)
+    (define fp
+      (build-frame-perception
+       start '() '() (list (hasheq 'id 888 'type 'marine 'x 43.0 'y 26.0 'hp 45)) '()
+       #:race 'Terran))
+    (define dirs
+      (evaluate-worker-saturation-policy!
+       (make-worker-sat-state) #:loop start #:race 'Terran #:minerals 200 #:gas 100
+       #:perception fp #:closed-loop? #t #:gas-buildings '()
+       #:workers (for/list ([tag '(101 102 103)])
+                   (sat-worker-info tag 'scv 32.0 (if (= tag blocked-tag) 22.0 38.0) 0 0 #f #f #f #f))
+       #:bases (list (sat-base-info 1 'command-center 32.0 30.0 #t #f 0 0 #f '())
+                     (sat-base-info 2 'command-center 64.0 30.0 #t #f 2 2 #f '(201)))
+       #:minerals-fields (list (sat-mineral-info 201 64.0 35.0 900 2 #t))))
+    (append* (for/list ([d dirs] #:when (eq? (sat-directive-reason d) 'offline-base-evac))
+               (sat-directive-unit-tags d))))
+  (check-equal? (recover 101) '(102 103))
+  (check-equal? (recover 102) '(101 103))
+  (check-equal? (recover 103) '(101 102)))

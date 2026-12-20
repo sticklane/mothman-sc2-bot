@@ -2029,10 +2029,15 @@
           (when (and (pair? min-evac-ws)
                      (or (pair? evac-cand-mins) (pair? safe-map-minerals)))
             (define use-ldm? (null? evac-cand-mins))
-            (define fallback-pool
+            (define (fallback-for w)
               (if use-ldm?
-                  (reachable-patches (first min-evac-ws) safe-map-minerals)
-                  (reachable-patches (first min-evac-ws) evac-cand-mins owned-base-minerals)))
+                  (reachable-patches w safe-map-minerals)
+                  (reachable-patches w evac-cand-mins owned-base-minerals)))
+            ;; A stable order keeps pending transfers together when SC2
+            ;; reorders the same workers. Skip a blocked leader without
+            ;; denying the other workers their own route checks.
+            (define ordered-evac (sort min-evac-ws < #:key sat-worker-info-tag))
+            (define fallback-pool (fallback-for (first ordered-evac)))
             (define per-patch-cap
               (cond
                 [(and (not closed-loop?) (<= (length fallback-pool) 1))
@@ -2041,7 +2046,7 @@
                  (length min-evac-ws)]
                 [else
                  3])) ; physics: <=3 workers per mineral patch batch prevents 6+-on-1 clumping
-            (let split-evac ([rem-ws min-evac-ws])
+            (let split-evac ([rem-ws ordered-evac])
               ;; Prefer safe lines with space in the existing safety order.
               ;; Evacuate even when every reachable line is already full.
               (define destination
@@ -2049,18 +2054,27 @@
                      (for/or ([th (in-list under-townhalls)] #:when (vacant? th))
                        (define pool (reachable-patches (first rem-ws) (minerals-near-th th)))
                        (and (pair? pool) (cons (sat-base-info-tag th) pool)))))
-              (define cand-pool (if destination (cdr destination) fallback-pool))
-              (when (and (pair? cand-pool) (pair? rem-ws))
-                (define-values (batch-ws rest-ws)
-                  (split-at rem-ws (min per-patch-cap (length rem-ws)
-                                        (if destination (hash-ref vacancies (car destination)) per-patch-cap))))
+              (define cand-pool
+                (cond [destination (cdr destination)]
+                      [(null? rem-ws) '()]
+                      [(eq? rem-ws ordered-evac) fallback-pool]
+                      [else (fallback-for (first rem-ws))]))
+              (when (and (pair? rem-ws) (null? cand-pool))
+                (split-evac (cdr rem-ws)))
+              (when (pair? cand-pool)
                 (define best-min
                   (if use-ldm?
-                      (pick-nearest-safe-map-mineral (first batch-ws) cand-pool)
-                      (pick-best-slot-patch (first batch-ws) cand-pool)))
+                      (pick-nearest-safe-map-mineral (first rem-ws) cand-pool)
+                      (pick-best-slot-patch (first rem-ws) cand-pool)))
+                (define cap (if destination (min per-patch-cap (hash-ref vacancies (car destination))) per-patch-cap))
+                (define k
+                  (for/sum ([w (in-list rem-ws)] [i (in-range cap)]
+                            #:break (and (positive? i) (not (can-reach-patch? w best-min))))
+                    1))
+                (define-values (batch-ws rest-ws) (split-at rem-ws k))
                 (define bmtag (sat-mineral-info-tag best-min))
                 (define evac-wtags
-                  (for/list ([w (in-list batch-ws)] #:when (can-reach-patch? w best-min))
+                  (for/list ([w (in-list batch-ws)])
                     (define wtag (sat-worker-info-tag w))
                     (set-add! commanded-this-frame wtag)
                     (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -2180,8 +2194,22 @@
                (define key (sat-base-info-tag th))
                (and (assign! key (minerals-near-th th))
                     (begin (when open? (hash-update! vacancies key sub1)) #t)))]))
-        (for ([(dkey grp-rev) (in-hash idle-by-dst)])
-          (let slice-loop ([rem (reverse grp-rev)])
+        ;; Keep workers waiting for the same patch together. Recutting the
+        ;; whole line into triples after one departure changes other workers'
+        ;; targets and restarts their camera waits. Recheck occupancy below.
+        (define (pending-groups dkey entries)
+          (define (pending-batch entry)
+            (define old (hash-ref previous-idle (sat-worker-info-tag (car entry)) #f))
+            (and old (= (car old) dkey)
+                 (for/or ([m (in-list (cdr entry))])
+                   (and (= (sat-mineral-info-tag m) (cdr old)) old))))
+          (define-values (waiting fresh) (partition pending-batch entries))
+          ;; Each batch shares one proposal. Two batches sent to the same
+          ;; patch can be separated by other claims on the line.
+          (append (group-by pending-batch waiting eq?) (list fresh)))
+        (for* ([(dkey grp-rev) (in-hash idle-by-dst)]
+               [group (in-list (pending-groups dkey (reverse grp-rev)))])
+          (let slice-loop ([rem group])
             (when (pair? rem)
               (define lead (caar rem))
               (define clear (cdar rem))
@@ -2201,10 +2229,11 @@
                           #:break (not (memq best-min (cdr entry))))
                   1))
               (define-values (chunk rest) (split-at rem k))
+              (define proposal (cons dkey bmtag))
               (define wtags
                 (for/list ([entry (in-list chunk)])
                   (define wtag (sat-worker-info-tag (car entry)))
-                  (when closed-loop? (hash-set! proposals wtag (cons dkey bmtag)))
+                  (when closed-loop? (hash-set! proposals wtag proposal))
                   (set-add! commanded-this-frame wtag)
                   wtag))
               (hash-update! patch-worker-counts bmtag (lambda (n) (+ n k)) 0)
