@@ -70,7 +70,7 @@ def player_view(review, best, counts):
         collect(row, local, best, counts)
 
 
-def pro_fields(work, references, best):
+def pro_fields(work, references, best, *, defender=False):
     """Rejoin compact peer links on the original side, loop and both full tags."""
     for key, cohort in references:
         game = read(work / "sites" / (key + ".json.gz"))
@@ -78,16 +78,21 @@ def pro_fields(work, references, best):
             e = row["interaction"]
             if e["kind"] not in ("target", "kill") or row["bases"]:
                 continue
-            identity = "pro" + key, row["loop"], e["side"], tuple(e["tags"])
+            side = 3 - e["side"] if defender else e["side"]
+            tags = e["tags"][::-1] if defender else e["tags"]
+            identity = "pro" + key, row["loop"], side, tuple(tags)
             if identity not in best:
                 continue
             _, expected, peer, local = best.pop(identity)
+            pair = [unit(e["source"]), unit(e["target"])]
+            if defender:
+                pair.reverse()
             if (cohort, e["loop"], e["kind"], row["patch"]) != (
                 expected,
                 peer["event"],
                 peer["kind"],
                 peer["patch"],
-            ) or local["pair"] != [unit(e["source"]), unit(e["target"])]:
+            ) or local["pair"] != pair:
                 raise ValueError(f"pro interaction changed {identity}")
             fields = {k: row[k] for k in ("map", "players", "xy", "armies", "upgrades")}
             yield dict(peer, **fields, cohort=cohort, year=game["year"]), local

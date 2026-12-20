@@ -2093,6 +2093,37 @@ Read `coverage.json` before using `pair-drills.json`. The tracker section includ
 
 Drills require a direct pro match in the field. The generator checks the pro replay, side, prior loop, full tags, event and patch. It ranks by roster overlap, preferring a visible local order on ties. Separate sites at least 32 map units apart can yield different drills at the same loop. The output keeps the original pro positions relative to the center and supported upgrades. The local example can come from self play, a drill or another player. Check the source replay and patch before using it in training. Scenario validation checks structure. Test both builds for matching spawns, visibility and contact before comparing their scores.
 
+### What did the defender see before an incoming order or kill?
+
+Run this after the field catalog above. It uses the same player captures. Repeat in the same dedicated output directory as the queue fills. The per-view files under `views/` are reused for unchanged inputs. Save a separate copy of the reports before rerunning if you need to compare snapshots.
+
+```bash
+python3 -B tools/eval-loop/incoming_drills.py "$work" "$out/incoming" \
+    --catalog "$out/pair-drills.json" --jobs 4
+python3 -B tools/eval-loop/incoming_practice.py "$out/incoming" --per-matchup 2
+```
+
+The search takes the first shared observation within 240 game loops before each enemy unit target or credited kill. Both units must be visible and within two local radii of one another. The local roster and location come from that observation. Targeted orders can include spells. A kill selects an example where a unit died, so never use the kill sample to estimate the chance of survival.
+
+Read `incoming/coverage.json` for counts by game result, self play, MicroDummy and other players. Repeated orders for the same pair, event kind and first observation count once. `incoming/incoming.jsonl.gz` keeps matches with pro examples. The defender comes first in the tags and unit types. A null `return_order` means no sampled attack order from that defender against that source between the observation and the event. Automatic fire, protective spells and orders from allies can still matter. The `loss` label tracks credited deaths in the following 224 loops and marks short observations separately.
+
+Use `incoming/pair-drills.json` for additional field positions. Player one controls the pro defender with that player's units and supported upgrades. The pro matchup, role, directed unit types and event kind must agree, with at least two thirds combat roster overlap on both sides. The catalog filter skips positions within 32 tiles on the same pro side and loop. Omitting it produces the full incoming catalog. Keep outcomes and later orders out of policy inputs. Verify the spawn, terrain and available energy in SC2 before drawing a tactical conclusion.
+
+The practice command ranks the new positions by distinct external games with the same pro match. It keeps at most one position per pro replay per matchup. `practice-recent.json` contains scenarios and `practice-recent-support.json` lists the counts of supporting games by outcome. Self play, scripted drills and unknown results do not vote. Use `--cohort 2024` for a separate older set. A frequent match identifies a situation worth testing. It cannot tell us which response is better.
+
+### How did the situation develop around the drill?
+
+```bash
+python3 -B tools/eval-loop/drill_context.py "$work" "$out/context" \
+    "$out/pair-drills.json" "$out/incoming/pair-drills.json"
+```
+
+Join `context.jsonl.gz` by scenario ID. The focal pro player is always first in the tag pair. Each record retains both players' reports around the encounter, local credited casualties within 11 tiles and witnessed tracker positions at the setup and the following tracker sample. A newly recorded unit can have been present earlier. Never treat the sparse sample as a complete force or as player vision.
+
+The search spans 224 loops on each side of the interaction. The whole-game comparison takes the last shared player report at or before that window and the first shared one at or after it. Read the actual report loops. Gaps are the focal player minus the opponent. A positive change in supply lead can coincide with a worse worker or army position. A missing endpoint leaves the comparison unknown. For orders, check the selected tags, the target and the point separately. A target can be known when the issuing group is unknown. Ability links are build-specific. A command gives evidence about an attempt, never certainty of execution. Missing command protocols leave tracker evidence only.
+
+Keep these retrospective labels separate from the inputs used to choose an action. For paired SC2 tests, use `--start-file` on the second run with each scenario ID mapped to the first run's `p1_start_xy`. Check both starting bases in the replays as well as army spawns and opening visibility. A reversed home base can reverse a retreat with identical unit coordinates.
+
 ### Did the same caster produce a spell effect?
 
 The same archive command writes `casts.jsonl.gz` for all indexed non-reference duels, including contacts at bases. Inspect `casts` in `coverage.json` first. Pick a spell, a game result, an evidence type and a pro cohort. The report separates matches against other players by win, loss, tie or unknown result. Self play, MicroDummy and other players have their own groups.

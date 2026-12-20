@@ -126,6 +126,9 @@ def trial(folder, row):
         "margin": rec["win_margin"],
         "seed": rec["duel_seed"],
         "map": game["map"],
+        # The same seed and army coordinates can still put the player's
+        # starting town hall on the opposite side, reversing a retreat.
+        "bases": game["bases"],
         "opening": rec["player_contact"]["opening"],
         "first_contact": rec["player_contact"]["first"],
         "spawn": sorted(locations[tick]),
@@ -134,7 +137,11 @@ def trial(folder, row):
 
 
 def assessment(a, b):
-    differences = [k for k in ("seed", "map", "opening", "spawn") if a[k] != b[k]]
+    if any(set(r.get("bases") or {}) != {"1", "2"} for r in (a, b)):
+        return "missing starts", ["bases"]
+    differences = [
+        k for k in ("seed", "map", "bases", "opening", "spawn") if a[k] != b[k]
+    ]
     if differences:
         return "different starts", differences
     if a["first_contact"] is None or b["first_contact"] is None:

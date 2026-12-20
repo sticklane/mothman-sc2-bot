@@ -79,14 +79,17 @@ def measure(frames, side, mu, matchers, deaths, stop):
 
 
 def category(job, game):
-    if not job["name"].lower().startswith("mothman"):
+    side = job["side"]
+    return player_group(job["name"], game["players"][2 - side], game["result"][side - 1])
+
+
+def player_group(name, opponent, result):
+    if not name.lower().startswith("mothman"):
         return "other"
-    opponent = game["players"][2 - job["side"]]
     if opponent.lower().startswith("mothman"):
         return "self"
     if opponent == "MicroDummy":
         return "dummy"
-    result = game["result"][job["side"] - 1]
     return {1: "win", 2: "loss", 3: "tie"}.get(result, "unknown")
 
 

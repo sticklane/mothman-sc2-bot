@@ -54,12 +54,28 @@ class PairAuditTests(unittest.TestCase):
             opening_stop({}, 1)
 
     def test_unseen_targets_are_kept_separate_from_fights(self):
-        a = {"seed": 5, "map": "A", "opening": {}, "spawn": [1], "first_contact": 36}
+        bases = {"1": ["T", 33, 138], "2": ["P", 142, 33]}
+        a = {
+            "seed": 5,
+            "map": "A",
+            "opening": {},
+            "spawn": [1],
+            "first_contact": 36,
+            "bases": bases,
+        }
         b = dict(a, first_contact=None)
         self.assertEqual(assessment(a, b), ("missing contact", []))
         self.assertEqual(assessment(a, a), ("combat", []))
         self.assertEqual(
             assessment(a, dict(a, spawn=[2])), ("different starts", ["spawn"])
+        )
+        swapped = {"1": ["T", 142, 33], "2": ["P", 33, 138]}
+        self.assertEqual(
+            assessment(a, dict(a, bases=swapped)), ("different starts", ["bases"])
+        )
+        self.assertEqual(
+            assessment(a, dict(a, bases={"1": bases["1"]})),
+            ("missing starts", ["bases"]),
         )
 
     def test_joint_vision_is_strictly_prior_and_owner_checked(self):
