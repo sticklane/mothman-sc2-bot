@@ -1996,12 +1996,26 @@ The opening study answers how much the sparse tracker misses. Use the archive jo
 arena="$HOME/sc2-local-arena"
 work="$arena/eval-loop/runtime/checks/archive-2028"
 export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs:$PWD/tools"
+python3 -B -m pip install --no-deps --only-binary=:all: --target "$work/legacy" sc2reader==1.9.0
+export PYTHONPATH="$work/legacy:$PYTHONPATH"
 python3 -B tools/eval-loop/archive_pairs.py "$work" --workers 12 --watch 1800
 ```
 
 The default scan walks local replay files under the home directory. Repeat `--root` to select specific trees, including the pro packs. Paths with the same SHA-256 count once. The scanner reads the reviewed player list from the replay browser. It stores the original full tags, unit forms, positions and events under `pairs/`. Each file under `sites/` links a local setup to an event strictly after it. A spell product identifies its creator when available. It cannot establish who took damage. The tracker can miss units, vision and whole contacts between samples.
 
 Read `progress.json` for processed games, failures, games with recoverable setups and games with simultaneous activity. The SQLite table `results` records errors by replay. Failed replays are retried on the next scan. A roster match requires the same matchup, location role and ordered unit types, with at least two thirds Dice overlap on each side's combat roster. Direct evidence includes orders and credited kills. Movement evidence requires a change of separation. Check each separately. The 2024 and recent cohorts can both match the same setup. Compare patches and upgrades before turning a match into a drill. Never use these retrospective observations as live policy inputs.
+
+Install the legacy reader once per environment with the existing arena Python dependencies. The scan only loads it for command streams without a usable protocol schema.
+
+Check the evidence for each cohort in `progress.json` before counting situations. The archive stores three additional cohorts under `scenarios/<sha>.json.gz`. The duel matcher, pro reference index and promotion scores exclude all three.
+
+| Cohort | What the file can establish |
+|---|---|
+| `solo` | A single listed player can face several scripted armies. The index preserves their full tags and positions. |
+| `custom` | Other player counts or missing roster details. A controller ID identifies the controller of a unit. Different controllers may be allies. |
+| `inputs` | No tracker. Orders retain the decoder's original user or player slot and target fields. A target update continues an order. A replay with only recorded departures and no commands contributes to `no_orders`. |
+
+For solo and custom games, inspect `interactions` for credited kills, spell products and changes in separation. The `kills_with_prior_positions` count requires a shared earlier position sample for both full tags. It does not establish that either player had vision. For inputs alone, never infer the source unit, a hit, a win or a tactical outcome. The two decoders use different ability and target formats. Check `decoder` and `build` before interpreting them.
 
 For each earlier loop, count separated sites by choosing the first coordinate in sorted order and keeping each subsequent point at least 32 map units from all retained centers. The count is conservative. `ticks_5` means five or more. An ongoing fight can appear at multiple loops. Measure uncertainty by game.
 

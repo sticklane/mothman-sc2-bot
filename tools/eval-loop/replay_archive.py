@@ -34,11 +34,16 @@ def digest(p):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def cache_game(path, key, out):
+    game = parse(path)
+    save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
+    return game
+
+
 def unpack(task):
     path, key, out = task
     try:
-        game = parse(path)
-        save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
+        game = cache_game(path, key, out)
         return key, "ready" if len(game["bases"]) == 2 else "scenario", ""
     except Exception as exc:  # noqa: BLE001 - keep a record for every unreadable replay
         return key, "error", f"{type(exc).__name__} {str(exc)[:130]}"

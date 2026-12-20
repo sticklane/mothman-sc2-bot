@@ -65,7 +65,8 @@ def targeted(events, users):
             )
 
 
-def extract(tracker, commands):
+def extract(tracker, commands, *, scenario=False):
+    """Scenario trackers may contain scripted armies with no player slot."""
     users = {}
     units = {}
     active = {}
@@ -103,7 +104,8 @@ def extract(tracker, commands):
                         ability,
                     )
                 )
-            if pid not in (1, 2) or (kind == "SUnitBornEvent" and hallucinated(e)):
+            controlled = pid and pid > 0 if scenario else pid in (1, 2)
+            if not controlled or (kind == "SUnitBornEvent" and hallucinated(e)):
                 continue
             active[e["m_unitTagIndex"]] = i
             units[i] = [pid, tick, name, e["m_x"], e["m_y"], None, []]
@@ -119,12 +121,18 @@ def extract(tracker, commands):
             if kind == "SUnitTypeChangeEvent":
                 u[6].append((tick, clean(e["m_unitTypeName"])))
                 continue
-            if kind == "SUnitDiedEvent" and e.get("m_killerPlayerId") == 3 - u[0]:
+            killer = e.get("m_killerPlayerId")
+            credited = (
+                killer and killer > 0 and killer != u[0]
+                if scenario
+                else killer == 3 - u[0]
+            )
+            if kind == "SUnitDiedEvent" and credited:
                 direct.append(
                     (
                         tick,
                         "kill",
-                        3 - u[0],
+                        killer,
                         tag(e, "m_killerUnit"),
                         i,
                         e["m_x"],
@@ -135,7 +143,8 @@ def extract(tracker, commands):
             # End attribution on ownership change as well as death.
             u[5] = tick
             del active[e["m_unitTagIndex"]]
-    for event in targeted(commands, users):
+    # Two-player selection and opponent rules cannot identify teams or scripts.
+    for event in () if scenario else targeted(commands, users):
         t, _, pid, source, target, *_ = event
         if all(
             i in units

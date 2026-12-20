@@ -4,6 +4,7 @@ import json
 import math
 from bisect import bisect_left
 from collections import defaultdict
+from itertools import combinations
 
 from clips import WORKERS
 from play_review import OMIT
@@ -57,7 +58,21 @@ def indexed_windows(folder, key, game, radius):
     return list(windows(data, radius)), data["orders"]
 
 
-def windows(data, radius):
+def controller_pairs(pos, radius):
+    """Find near units across controllers without assuming who is allied."""
+    groups = defaultdict(dict)
+    for tag, (owner, name, x, y) in pos.items():
+        groups[owner][tag] = (name, x, y)
+    for left, right in combinations(sorted(groups), 2):
+        projected = {
+            tag: (side, *unit)
+            for side, owner in enumerate((left, right), 1)
+            for tag, unit in groups[owner].items()
+        }
+        yield from proximity(projected, radius)
+
+
+def windows(data, radius, *, scenario=False):
     units = {int(k): v for k, v in data["units"].items()}
     samples = defaultdict(dict)
     tracks = defaultdict(list)
@@ -66,9 +81,10 @@ def windows(data, radius):
         samples[tick][i] = (u[0], form(u, tick), x, y)
         tracks[i].append([tick, x, y])
     events = list(data["events"])
+    nearby = controller_pairs if scenario else proximity
     for tick, pos in samples.items():
-        for _, a, b, x, y in proximity(pos, radius):
-            events.append((tick, "near", 1, a, b, x, y, None))
+        for _, a, b, x, y in nearby(pos, radius):
+            events.append((tick, "near", pos[a][0], a, b, x, y, None))
     previous = {}
     for t, kind, p, a, b, x, y, ability in sorted(events, key=lambda e: e[0]):
         actor = units.get(a)
@@ -82,7 +98,9 @@ def windows(data, radius):
             p = actor[0]
             target = ability
         else:
-            if not other or other[0] != 3 - p or other[1] > t or actor[0] != p:
+            if not other or other[1] > t or actor[0] != p:
+                continue
+            if other[0] == p or (not scenario and other[0] != 3 - p):
                 continue
             target = form(other, t)
             if target in OMIT:

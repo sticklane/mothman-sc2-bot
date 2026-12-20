@@ -12,12 +12,13 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
+from archive_scenarios import recover_partial, write_compressed
 from drill_comparison import RADIUS, perspective, prior_pairs, unit
 from interactions import indexed_windows
 from pair_audit import add_reference, matchup, peers, simultaneous
 from pair_events import write_index
-from play_review import exclusion, save
-from replay_archive import HOME, OUTPUT, connect, digest, inventory, load, unpack
+from play_review import MissingReplayStream, NonDuel, exclusion, save
+from replay_archive import HOME, OUTPUT, cache_game, connect, digest, inventory, load
 
 
 def prepare(work, play, key, path):
@@ -27,13 +28,10 @@ def prepare(work, play, key, path):
     need_pairs = not (cache / (key + ".json")).exists()
     if (missing or need_pairs) and digest(path) != key:
         raise OSError("replay changed during scan")
-    if missing:
-        _, status, reason = unpack((path, key, folder))
-        if status == "error":
-            raise ValueError(reason)
+    game = cache_game(path, key, folder) if missing else load(folder, key)
     if need_pairs:
         write_index((key, path, cache))
-    return load(folder, key)
+    return game
 
 
 def recover(key, game, pairs):
@@ -195,14 +193,7 @@ def analyze(work, play, key, path, matchers, year=None):
         "sites": sites,
         "products": [e for e in pairs if e["kind"] == "product"],
     }
-    dest = work / "sites" / (key + ".json.gz")
-    tmp = dest.with_suffix(".part")
-    tmp.write_bytes(
-        gzip.compress(
-            json.dumps(payload, separators=(",", ":")).encode(), compresslevel=2
-        )
-    )
-    tmp.replace(dest)
+    write_compressed(work / "sites" / (key + ".json.gz"), payload)
     return game, sites, counts
 
 
@@ -217,11 +208,15 @@ def worker(task):
                 raise ValueError("cached replay identity mismatch")
             counts = game["counts"]
             counts.update(direct_coverage(game["sites"]))
-            return key, counts, ""
-        _, _, counts = analyze(WORK, PLAY, key, path, MATCHERS)
-        return key, counts, ""
+            return key, "other", counts, ""
+        try:
+            _, _, counts = analyze(WORK, PLAY, key, path, MATCHERS)
+        except (NonDuel, MissingReplayStream) as info:
+            label, counts = recover_partial(WORK, key, path, info)
+            return key, label, counts, ""
+        return key, "other", counts, ""
     except Exception as exc:  # noqa: BLE001 - record each unreadable replay and continue
-        return key, {}, f"{type(exc).__name__} {str(exc)[:160]}"
+        return key, "other", {}, f"{type(exc).__name__} {str(exc)[:160]}"
 
 
 def scan(work, play, roots, workers):
@@ -229,7 +224,7 @@ def scan(work, play, roots, workers):
 
     global WORK, PLAY, MATCHERS
     WORK, PLAY, MATCHERS = work, play, {}
-    for sub in ("games", "pairs", "sites"):
+    for sub in ("games", "pairs", "sites", "scenarios"):
         (work / sub).mkdir(exist_ok=True, parents=True)
     db = connect(work)
     db.execute("""create table if not exists results(
@@ -301,6 +296,16 @@ def scan(work, play, roots, workers):
     revision = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()
     done = set()
     backfill = set()
+    for key, label, raw in db.execute(
+        "select sha,cohort,counts from results where error='' and cohort in ('solo','custom','inputs')"
+    ):
+        if (
+            key in paths
+            and key not in years
+            and (work / "scenarios" / (key + ".json.gz")).is_file()
+        ):
+            done.add(key)
+            count(label, json.loads(raw), "")
     for key, raw in db.execute(
         "select sha,counts from results where reference=? and error='' and cohort='other'",
         (revision,),
@@ -328,8 +333,8 @@ def scan(work, play, roots, workers):
     with ProcessPoolExecutor(
         workers, mp_context=multiprocessing.get_context("fork")
     ) as pool:
-        for key, counters, error in pool.map(worker, todo):
-            record(key, "other", counters, error)
+        for key, label, counters, error in pool.map(worker, todo):
+            record(key, label, counters, error)
     publish()
     db.close()
 

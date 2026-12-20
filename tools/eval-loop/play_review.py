@@ -218,6 +218,17 @@ def peer_limit(ranked, build):
     return (exact if len(exact) >= 3 else ranked)[:8]
 
 
+class MissingReplayStream(ValueError):
+    """The replay may still have orders or partial tracker evidence."""
+
+
+class NonDuel(ValueError):
+    def __init__(self, players, title):
+        super().__init__("Expected two players")
+        self.players = players
+        self.title = title
+
+
 def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     tools = _replay_tools()
     archive = tools.StdlibMPQArchive(str(path))
@@ -227,11 +238,11 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     )
     details_data = archive.read_file("replay.details")
     if details_data is None:
-        raise ValueError("missing replay details")
+        raise MissingReplayStream("missing replay details")
     details = protocol.decode_replay_details(details_data)
     players = [p for p in details["m_playerList"] if p["m_observe"] == 0]
     if len(players) != 2:
-        raise ValueError("Expected two players")
+        raise NonDuel(len(players), clean(details["m_title"]))
     names = [clean(p["m_name"]).split("<sp/>")[-1] for p in players]
     raw_details, _ = tools.decode_versioned(details_data, 0)
     version = header["m_version"]
@@ -265,7 +276,7 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     illusions = {}
     tracker = archive.read_file("replay.tracker.events")
     if tracker is None:
-        raise ValueError("missing replay tracker stream")
+        raise MissingReplayStream("missing replay tracker stream")
     for event in protocol.decode_replay_tracker_events(tracker):
         if on_tracker_event is not None:
             on_tracker_event(event)
