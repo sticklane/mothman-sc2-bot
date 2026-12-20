@@ -2047,6 +2047,22 @@ Read `vision/staged.json` for eligibility and `vision/progress.json` for reviewe
 
 The observer streams frames to a compressed file and publishes it only after the last frame. For a failed capture, inspect the error and worker logs first. After correcting the problem, run the same container command for the affected shard with a new container name and append `--retry-failed` after `--workers 4`. Keep the shard count and output mount unchanged. The retry exits after one pass, skips completed files and clears the error on success.
 
+### Which attack orders actually overlap?
+
+Run this alongside the archive review. It reads every available player view in the queue and checks every sample again, including pairs already seen fighting. It requires no prior kill, tracker setup or pro match. It can find an overlap that begins after both pairs first received orders.
+
+```bash
+python3 -B tools/eval-loop/parallel_orders.py "$work" "$work/parallel" --workers 3 --watch 180
+```
+
+Read `parallel/progress.json`. Use `games` for distinct replay hashes, `views` for player perspectives by outcome and `frames` for observed time samples. A long fight contributes many frames. Self play, MicroDummy drills and other players have their own groups. The queue order favors some types of games, so partial results cannot estimate a ladder rate.
+
+Each selected pair has a visible attacker with an active unit attack order and a visible enemy target. Pair centers must be at least 32 map units apart in the same sample. At each threshold from two through five, search for a qualifying subset again after matching the visible armies. For example, `all_3` counts at least three simultaneous locations, `recent_3` requires a direct 2025 or 2026 pro comparison at each one and `either_3` also allows 2024. Separate locations can match different pro games. These orders can include attacks on buildings. A spell, a move or an attack on a point alone cannot qualify.
+
+Use `parallel/views/<hash>-<side>.json` to inspect the first sample at the largest observed count for each comparison. Each example includes the two tags, location, local armies, pro links when available and credited losses over the next 224 loops. Check the patch and commands before using an example for practice. Counts of attacks do not establish how well the player responded.
+
+The watcher retries scoring errors and reuses successful results until the capture, tracker file or reference pool changes. See `pending` for missing captures, `capture_errors` for failed captures, `unscored` for available views awaiting this pass and `errors` for individual scoring failures.
+
 ### Who was defending when the attackers arrived?
 
 The full-game review above writes mining line visits to `lines` in each review. For an interactive report on the opening study, set `study` to the completed `pair_audit.py --stage-all` directory with the original inputs, captures and local event index.
