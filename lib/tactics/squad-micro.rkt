@@ -789,6 +789,27 @@
 (define (registry-door? nav)
   (and (hash? nav) (hash-has-key? nav 'choke-door-tag)))
 
+;; A worker scout can draw a response without tying up the camera. Keep
+;; combat priority for actual attacks, multiple workers and proxy sites.
+(define (lone-worker-scout? fp local-enemies)
+  (define contacts
+    (filter (lambda (e) (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym e) #f)))
+            local-enemies))
+  (and (pair? contacts) (null? (cdr contacts))
+       (pair? (frame-perception-ally-ths fp))
+       (let* ([e (car contacts)] [u (fp-entry-unit e)])
+         (and (memq (fp-entry-sym e) '(scv probe drone))
+              (not (memv (hash-ref u 'order-ability-id 0) '(23 3674)))
+              (not (fp-grid-ormap-within
+                    (frame-perception-ally-all-grid fp) (fp-entry-x e) (fp-entry-y e)
+                    18.0 ; physics: existing defensive perimeter around a town hall
+                    (lambda (ally d2)
+                      (or (memq (fp-entry-sym ally) '(nexus hatchery lair hive command-center
+                                                       orbital-command planetary-fortress))
+                          (and (fl<= d2 36.0) ; physics: six-tile worker melee approach
+                               (or (fp-entry-bldg? ally)
+                                   (memq (fp-entry-sym ally) '(scv probe drone))))))))))))
+
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
                                        #:defense-recall-state [recall-st ability-st]
                                        #:cam-xy [cam-xy #f] #:nav-meta [nav-meta #f])
@@ -1045,6 +1066,10 @@
            (cond
              [exposed-transport
               (values (car exposed-transport) (cdr exposed-transport) 1.08 #t 20)] ; governor-param: live combat priority and dwell
+             [(and (memq sid '(home-defense reinforce-staging))
+                   (null? hazards) (not loaded-drop-near-enemy?)
+                   (lone-worker-scout? fp local-e-cands))
+              (values cx cy 0.87 #f 12)] ; governor-param: same short glance as a small local intercept
              [(and (eq? sid 'home-defense) home-under-breach?)
               (cond
                 [(and (fl> edist 28.0) (null? hazards)) ; physics: >28.0t away marching home across empty map -- never lock 1.08 crisis camera on empty transit
@@ -8166,6 +8191,17 @@
        (define cooling-non-casters '())
        (define dive-inward-non-casters '())
        (define dive-target-entries '())
+       ;; Every unit scores the same enemy formation. Keep the original
+       ;; order for ties and evaluate the weapon matchup per attacker.
+       (define siege-targets
+         (for/list ([ee (in-list enemy-entries)]
+                    #:when (memq (fp-entry-sym ee)
+                                 '(tempest brood-lord carrier battlecruiser liberator-ag
+                                   siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed)))
+           ee))
+       (define cannon-present?
+         (or (positive? (fp-enemy-count fp 'photon-cannon))
+             (for/or ([ee (in-list enemy-entries)]) (eq? (fp-entry-sym ee) 'photon-cannon))))
        (for ([u (in-list pool)])
          (define sym (uh-sym u))
          (define u-fly? (uh-flying? u))
@@ -8247,13 +8283,16 @@
             (set! cooling-non-casters (cons u cooling-non-casters))]
            [else
             ;; NEVER push long-range backline artillery/flyers (Colossus/Tempest/Carrier/BroodLord/Tank/Lurker/Immortal/Sentry/Liberator) into inward cooldown dives!
+            ;; A Viking's standoff point is independent of which siege
+            ;; target is under consideration.
+            (define cannon-standoff
+              (and cannon-present? (eq? mode 'viking)
+                   (viking-cannon-phoenix-standoff-pt fp ux uy enemy-entries cd home-x home-y)))
             (define outranged-siege-cap-ee
-              (and (not (memq sym BACKLINE-NO-DIVE-SYMS))
+              (and (not cannon-standoff)
+                   (not (memq sym BACKLINE-NO-DIVE-SYMS))
                    (for/fold ([best-ee #f] [best-d 999.0] #:result best-ee)
-                             ([ee (in-list enemy-entries)]
-                              #:when (memq (fp-entry-sym ee)
-                                           '(tempest brood-lord carrier battlecruiser liberator-ag
-                                             siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed)))
+                             ([ee (in-list siege-targets)])
                      (define esym (fp-entry-sym ee))
                      (define ep (lookup-sim-unit-profile esym))
                      (define e-rng-vs-u
@@ -8277,8 +8316,6 @@
                                         (memq esym '(tempest battlecruiser carrier))
                                         (viking-tempest-cannon-standoff-pt fp ux uy ee st
                                                                            #:unit-sym (if (eq? sym 'corruptor) 'corruptor 'viking))))
-                              (not (and (eq? (uh-mode-sym u) 'viking)
-                                        (viking-cannon-phoenix-standoff-pt fp ux uy enemy-entries cd home-x home-y)))
                               (or (fl> e-rng-vs-u (fl+ rng 0.5)) ; physics: enemy siege/capital outranges unit
                                   (and (can-unit-attack-entry? u ee ux uy)
                                        (fl> e-max-rng (fl+ rng 0.5))))) ; physics: anti-artillery unit diving long-range siege/capital
@@ -8322,12 +8359,10 @@
                                        (fl< (dist2d ux uy (fp-entry-x te) (fp-entry-y te)) 8.4) ; physics: <8.4t inside 9.0t edge band
                                        (for/or ([ce (in-list (vector-ref vk-st 3))])
                                          (fl<= (dist2d ux uy (fp-entry-x ce) (fp-entry-y ce)) 7.3))))))) ; physics: <=7.3t Cannon AA buffer
-                     (and (eq? (uh-mode-sym u) 'viking)
-                          (let ([vk-cp (viking-cannon-phoenix-standoff-pt fp ux uy enemy-entries cd home-x home-y)])
-                            (and vk-cp
-                                 (begin
-                                   (hash-set! viking-cannon-standoff-ht (uh-tag u) vk-cp)
-                                   #t))))))
+                     (and cannon-standoff
+                          (begin
+                            (hash-set! viking-cannon-standoff-ht (uh-tag u) cannon-standoff)
+                            #t))))
                (define vk-air-kite-pullback?
                  (and (not vk-cannon-pullback?)
                       (eq? (uh-mode-sym u) 'viking)

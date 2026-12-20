@@ -1335,6 +1335,29 @@
    ;; --------------------------------------------------------------------------
    ;; 5. W69-P0-1: Viewport Salience Balance (0.87 < 1.08) & Batched Drop Intercept
    ;; --------------------------------------------------------------------------
+   (test-case "A lone scouting worker outside the base does not lock the combat camera"
+     (define (urgent? frame sid enemies [workers '()] [structures '()])
+       (define fp
+         (build-frame-perception frame (cons (mk-unit 1 'zergling 54.0 96.0) workers)
+                                 (list (mk-bldg 2 'hatchery 40.0 117.0))
+                                 enemies structures #:race 'Zerg))
+       (define squad (squad-view sid 'commit '(1) #f 54.0 96.0 0.5 #f))
+       (define req
+         (findf (lambda (r) (eq? sid (camera-salience-request-squad-id r)))
+                (compute-squad-camera-requests fp (list squad) #t)))
+       (check-not-false req)
+       (camera-salience-request-urgent-crisis? req))
+     (define scout (mk-unit 3 'drone 55.0 96.0))
+     (define spotter (mk-unit 4 'overlord 52.0 103.0 #:flying? #t))
+     (check-false (urgent? 3540 'home-defense (list scout spotter)))
+     (check-false (urgent? 3544 'reinforce-staging (list spotter scout)))
+     (check-true (urgent? 3548 'home-defense (list (mk-unit 3 'probe 42.0 115.0))))
+     (check-true (urgent? 3552 'home-defense (list scout (mk-unit 5 'drone 54.0 97.0))))
+     (check-true (urgent? 3556 'home-defense (list scout (mk-unit 6 'zergling 54.0 98.0))))
+     (check-true (urgent? 3560 'home-defense (list (hash-set scout 'order-ability-id 23))))
+     (check-true (urgent? 3564 'home-defense (list scout) (list (mk-unit 7 'drone 55.0 97.0))))
+     (check-true (urgent? 3568 'home-defense (list scout) '() (list (mk-bldg 8 'spine-crawler 55.0 98.0)))))
+
    (test-case "W69-P0-1: Local 'home-defense drop intercept yields 0.87 (<1.08 active mid-map battle lock) and emits crisp off-screen batched attack-move (>=4 FP8 batch)"
      (define ally-ths-69
        (list (mk-bldg 69001 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)

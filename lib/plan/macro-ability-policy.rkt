@@ -2953,15 +2953,15 @@
            28.0  ; physics: <= 28.0t maxout reservoir macro-hatchery assist reach
            24.0)) ; physics: <= 24.0t cross-base idle-assist Queen inject reach
 
-     ;; Pinned Inject Queens cast `inject-larva` before any surplus creep; dedicated creepers also
-     ;; assist on uninjected hatches within reach (and unconditionally during >=175-supply reservoir build).
+     ;; Give uncovered Hatcheries first claim on their pinned Queens.
+     ;; Reserving the first tumor can defer a stacked inject, but must not
+     ;; leave a fresh Queen idle beside a base with no inject running.
      (let loop-inj ()
        (define-values (best-q best-h _best-sc)
          (for*/fold ([bq #f] [bh #f] [bsc +inf.0])
                     ([q (in-list q-infos)]
                      #:when (let ([qid (macro-queen-info-tag q)])
                               (and (not (set-member? used-qids qid))
-                                   (not (equal? qid bootstrap-creep-qid))
                                    (not (macro-queen-info-close-combat? q))
                                    (not (set-member? transfuse-hold-set qid))
                                    (>= (macro-queen-info-energy q)

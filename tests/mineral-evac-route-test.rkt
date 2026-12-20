@@ -319,6 +319,17 @@
                    (make-list 16 502)))
    (test-case "Transfer to another line when the preferred patch is cut off"
      (check-equal? (gather-targets stalker #:third? #t) (make-list 16 503)))
+   (test-case "An empty worker approach only clears nearby patches on this frame"
+     (define (check-routes enemy)
+       (make-worker-route-check
+        (build-frame-perception 11000 '() '() (list enemy) '() #:race 'Zerg) #f))
+     (define risk? (check-routes stalker))
+     (check-false (risk? 20.0 40.0 25.0 40.0))
+     (check-false (risk? 20.0 40.0 30.0 40.0))
+     (check-true (risk? 20.0 40.0 64.0 40.0))
+     (check-true (risk? 56.0 40.0 64.0 40.0))
+     (check-false (risk? 56.0 40.0 53.0 40.0))
+     (check-true ((check-routes (hash-set stalker 'x 28.0)) 20.0 40.0 25.0 40.0)))
    (test-case "A mobile Widow Mine can deploy before a distant crossing"
      (define mine (hash-set* stalker 'type 'widow-mine 'x 64.0 'y 40.0))
      (check-equal? (gather-targets mine) '())

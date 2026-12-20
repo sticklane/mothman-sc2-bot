@@ -173,6 +173,8 @@
 
 ;; Re-evaluate live threats on every segment, even when both endpoints
 ;; are away from the starting base. Carry deployment time across turns.
+(define weapon-envelope 17.0) ; physics: long-range raid envelope including unit radii
+
 (define (make-worker-route-check fp home #:circles [circles null] #:weapons? [weapons? #t]
                                  #:siege-zones [zones null])
   (define (hall? x y)
@@ -186,6 +188,26 @@
   (define (siege-risk? x y tx ty)
     (and (pair? zones) weapons?
          (worker-route-hazard zones x y tx ty #:approach-only? #t) #t))
+  ;; A miner tests several nearby patches from the same position. A
+  ;; segment no longer than the weapon envelope can only encounter
+  ;; enemies within twice that radius of its start. Cache that empty
+  ;; search for this frame only. Still check every bend and hazard.
+  (define last-x #f)
+  (define last-y #f)
+  (define clear? #f)
+  (define (weapon-risk? x y tx ty traveled corner? threat? workers? escaping?)
+    (define dx (- tx x))
+    (define dy (- ty y))
+    (define short? (<= (+ (* dx dx) (* dy dy)) (* weapon-envelope weapon-envelope)))
+    (when (and short? (not (and (eqv? x last-x) (eqv? y last-y))))
+      (set! last-x x)
+      (set! last-y y)
+      (set! clear?
+            (not (fp-grid-ormap-within (frame-perception-enemy-all-grid fp)
+                                       x y (+ weapon-envelope weapon-envelope)
+                                       (lambda (_e _d2) #t)))))
+    (and (not (and short? clear?))
+         (segment-exposed? fp x y tx ty traveled corner? threat? workers? escaping?)))
   (define corners (and fp (make-ground-detour home hall?)))
   (lambda (sx sy tx ty #:include-workers? [include-workers? #f] #:escaping? [escaping? #f]
                        #:gas-end [gas-end #f] #:threat? [threat? #f])
@@ -199,12 +221,12 @@
          (define dy (- (cdr p) y))
          (or (siege-risk? x y (car p) (cdr p))
              (and (pair? circles) (worker-route-hazard circles x y (car p) (cdr p)))
-             (and weapons? (segment-exposed? fp x y (car p) (cdr p) traveled #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
+             (and weapons? (weapon-risk? x y (car p) (cdr p) traveled #t threat? include-workers? (and escaping? (= x sx) (= y sy))))
              (loop (car p) (cdr p) (cdr pts)
                    (+ traveled (sqrt (+ (* dx dx) (* dy dy))))))]
         [else (or (siege-risk? x y tx ty)
                   (and (pair? circles) (worker-route-hazard circles x y tx ty))
-                  (and weapons? (segment-exposed? fp x y tx ty traveled #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
+                  (and weapons? (weapon-risk? x y tx ty traveled #f threat? include-workers? (and escaping? (= x sx) (= y sy)))))]))))
 
 ;; A tank can still be repaired from the clear side of a melee fight.
 ;; Stop the approach at contact instead of projecting through the target.
@@ -239,7 +261,7 @@
        (fp-grid-ormap-within
         (frame-perception-enemy-all-grid fp)
         (* 0.5 (+ sx tx)) (* 0.5 (+ sy ty))
-        (+ (* 0.5 len) 17.0) ; physics: long-range raid envelope including unit radii
+        (+ (* 0.5 len) weapon-envelope)
         (lambda (entry _d2)
           (define ex (- (fp-entry-x entry) sx))
           (define ey (- (fp-entry-y entry) sy))
@@ -254,7 +276,7 @@
           (define separation2 (+ (* rx rx) (* ry ry)))
           ;; A worker already under fire must be allowed to move away.
           (and (> dot 0.0)
-               (<= separation2 (* 17.0 17.0)) ; physics: same long-range envelope as grid query
+               (<= separation2 (* weapon-envelope weapon-envelope))
                (not (fp-entry-hallucination? entry))
                (cond
                  [deploying?

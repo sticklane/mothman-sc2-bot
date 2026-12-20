@@ -1397,6 +1397,26 @@
   (check-equal? (zerg-queen-ability-decision-inject-pairs q-dec) '((302 . 202))
                 "econ-11: Queen skips already-injected Hatchery 201 and injects 202"))
 
+(test-case "The first creep tumor cannot take the only Queen ready to inject the natural"
+  (define main (macro-hatchery-info 201 14.5 115.5 #t #f))
+  (define natural (macro-hatchery-info 202 40.5 117.5 #t #t))
+  (define spent (macro-queen-info 301 14.0 112.0 6.0 #f #f))
+  (define fresh (macro-queen-info 302 40.0 114.0 25.0 #f #f))
+  (define (plan queens hatches)
+    (plan-zerg-queen-macro-abilities
+     #:queens queens #:hatcheries hatches #:loop 3696
+     #:active-tumor-count 0 #:supply-used 31 #:total-larva-count 2))
+  (for ([queens (list (list spent fresh) (list fresh spent))])
+    (define d (plan queens (list main natural)))
+    (check-equal? (zerg-queen-ability-decision-inject-pairs d) '((302 . 202)))
+    (check-equal? (zerg-queen-ability-decision-creep-queen-tags d) '()))
+  (define free (struct-copy macro-queen-info spent [energy 25.0]))
+  (define covered (plan (list fresh free) (list main natural)))
+  (check-equal? (zerg-queen-ability-decision-inject-pairs covered) '((302 . 202)))
+  (check-equal? (zerg-queen-ability-decision-creep-queen-tags covered) '(301))
+  (define fighting (struct-copy macro-queen-info fresh [close-combat? #t]))
+  (check-equal? (zerg-queen-ability-decision-inject-pairs (plan (list spent fighting) (list main natural))) '()))
+
 ;; 12. econ-12: Zerg 55e Queen near critically wounded Ultralisk holds 50e for Transfuse (`novel-80`)
 (let ()
   (define q-dec
