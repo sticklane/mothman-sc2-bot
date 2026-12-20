@@ -7,9 +7,9 @@ from pathlib import Path
 from pool_drills import cases, prepare, review
 
 
-def fixture():
+def fixture(split=False):
     rows = []
-    for start, case in cases("flank"):
+    for start, case in cases("flank", split=split):
 
         def units(team, case=case):
             return [
@@ -151,6 +151,84 @@ class PoolDrills(unittest.TestCase):
         row["raid_orders"].pop("attack_loop")
         with self.assertRaises(ValueError):
             review({"a": run}, "flank", raid_core=True)
+
+    def test_split_verifies_assignments_and_fixed_economy_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            prepare(dest, "flank", split=True)
+            cases_data = json.loads((dest / "cases.json").read_text())["scenarios"]
+            self.assertTrue(
+                all(
+                    c["home_workers"]
+                    and c["p2_raid_target"] == "cybernetics-core"
+                    and c["p2_raid_secondary"] == "pylon"
+                    for c in cases_data
+                )
+            )
+        run = fixture(split=True)
+        for row in run["scenarios"]:
+            before = row["fight_snapshots"]["start"]
+            zealot = before["p1"][-1]
+            row["end_loop"] = 468
+            row["raid_orders"] = {
+                "target": "cybernetics-core",
+                "target_tag": 40,
+                "tags": [u["tag"] for u in before["p2"][:-2]],
+                "attack_loop": 24,
+                "group_attack_loop": 24,
+                "final_hp_shield": 0,
+                "spawn": {"60": dict(zealot)},
+                "defender_orders": {
+                    "60": [
+                        {"elapsed": 4, "command": [16, 0, [81, 88]]},
+                        {"elapsed": 28, "command": [23, 21, None]},
+                        {"elapsed": 32, "command": [16, 0, [85, 84]], "hp_shield": 31},
+                    ]
+                },
+                "secondary": {
+                    "target": "pylon",
+                    "target_tag": 10,
+                    "tags": [20, 21],
+                    "group_attack_loop": 24,
+                    "contact_loop": 36,
+                    "final_hp_shield": 10,
+                },
+                "economy": {
+                    "workers_start": 8,
+                    "workers_end": 9,
+                    "mining_end": 8,
+                    "elapsed": 448,
+                    "mined_at_8s": 15,
+                    "mined": 110,
+                },
+            }
+            zealot["x"] += 0.55
+        result = review({"a": run}, "flank", split=True)["pool-south-4-split"]["a"]
+        self.assertEqual(result["pylon_intercept_loop"], 16)
+        self.assertEqual(result["first_attack_loop"], 28)
+        self.assertEqual(result["first_pylon_attacker_target_loop"], 28)
+        self.assertIsNone(result["first_core_attacker_target_loop"])
+        self.assertEqual(result["move_after_attack_loop"], 32)
+        self.assertEqual(result["move_after_attack_hp_shield"], 31)
+        self.assertEqual(result["final_probes"], 9)
+        self.assertEqual(result["pylon_attackers_at_8s"], 1)
+        self.assertEqual(result["core_attackers_at_8s"], 2)
+        self.assertEqual(result["mined_at_20s"], 110)
+        self.assertEqual(result["final_first_pylon_hp_shield"], 10)
+        for field, key, value in (
+            ("secondary", "target_tag", 50),
+            ("secondary", "group_attack_loop", 40),
+            ("secondary", "tags", [10, 21]),
+            ("economy", "elapsed", 300),
+            ("economy", "workers_start", 7),
+            ("economy", "mined", 10),
+            ("spawn", "60", None),
+        ):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(run)
+                bad["scenarios"][0]["raid_orders"][field][key] = value
+                with self.assertRaises(ValueError):
+                    review({"a": bad}, "flank", split=True)
 
     def test_partial_shields_must_be_observed_on_the_original_zealot(self):
         run = fixture()

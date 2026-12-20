@@ -1758,6 +1758,7 @@ class SkirmishSpec:
     paired_mining: bool = False  # Compare the first combat observation across isolated runs.
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
+    p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
@@ -1991,7 +1992,8 @@ def worker_raid(scenario):
 
 def home_worker_spawn(fights, race):
     worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}[race]
-    return tuple(fights[0][0].get("worker_spawn", (worker, 8, -4, 0)))
+    options = fights[0][0] if fights else {}
+    return tuple(options.get("worker_spawn", (worker, 8, -4, 0)))
 
 
 def mining_spawn_loop(scenario, ready_loop):
@@ -2869,6 +2871,76 @@ def raid_targets(kind, attackers, visible, fallback, evidence, loop):
     return targets
 
 
+def split_raid_orders(spec, attackers, visible, fallback, evidence, loop):
+    """Keep attackers with their initial group even as losses and vision change."""
+    def distance(u, e):
+        return math.hypot(e.pos.x - u.pos.x, e.pos.y - u.pos.y)
+
+    secondary = evidence.setdefault("secondary", {"target": spec.p2_raid_secondary})
+    if "tags" not in secondary:
+        buildings = [e for e in visible if e.unit_type == UNIT_IDS[spec.p2_raid_secondary]]
+        if not buildings or len(attackers) != sum(n for _, n, *_ in spec.p2_units):
+            return
+        target = min(buildings, key=lambda e: min(distance(u, e) for u in attackers))
+        group = sorted(attackers, key=lambda u: distance(u, target))[:spec.p2_units[1][1]]
+        secondary.update(tags=[u.tag for u in group], target_tag=target.tag)
+    for second, kind, log in ((False, spec.p2_raid_target, evidence),
+                              (True, spec.p2_raid_secondary, secondary)):
+        group = [u for u in attackers if (u.tag in secondary["tags"]) == second]
+        if not group:
+            continue
+        targets = [e for e in visible if e.unit_type == UNIT_IDS[kind]
+                   and (not second or e.tag == secondary["target_tag"])]
+        if len(targets) == 1:
+            log.setdefault("target_tag", targets[0].tag)
+            log.setdefault("tags", [u.tag for u in group])
+            if all(u.orders and u.orders[0].target_unit_tag == log["target_tag"]
+                   and u.orders[0].ability_id in (23, 3674) for u in group):
+                log.setdefault("group_attack_loop", loop)
+        seen = [e for e in visible if e.unit_type != UNIT_IDS[kind]] + targets
+        choices = raid_targets(kind, group, seen, fallback, log, loop)
+        if choices:
+            target = min(choices, key=lambda e: sum(distance(u, e) for u in group))
+            yield [u.tag for u in group], target.tag
+
+
+def observe_split_raid(obs, evidence, elapsed):
+    own = {u.tag: u for u in obs.raw_data.units if u.alliance == 1}
+    if elapsed == 0:
+        evidence["spawn"] = {str(u.tag): {"x": u.pos.x, "y": u.pos.y} for u in own.values()
+                             if u.unit_type in COMBAT_IDS and u.unit_type not in STRUCTURE_IDS}
+    # Keep order transitions for the original defenders. A sample of the
+    # first accepted move alone misses the withdrawal after a hold.
+    for key in evidence.get("spawn", {}):
+        unit = own.get(int(key))
+        if unit is None:
+            continue
+        order = unit.orders[0] if unit.orders else None
+        point = order.target_world_space_pos if order and order.HasField("target_world_space_pos") else None
+        command = [order.ability_id if order else 0, order.target_unit_tag if order else 0,
+                   [round(point.x, 2), round(point.y, 2)] if point else None]
+        changes = evidence.setdefault("defender_orders", {}).setdefault(key, [])
+        if not changes or changes[-1]["command"] != command:
+            changes.append({"elapsed": elapsed, "command": command,
+                            "hp_shield": unit.health + unit.shield,
+                            "xy": [round(unit.pos.x, 2), round(unit.pos.y, 2)]})
+    for group in (evidence, evidence.get("secondary", {})):
+        if "target_tag" in group:
+            target = own.get(group["target_tag"])
+            group["final_hp_shield"] = target.health + target.shield if target else 0
+    workers = [u for u in own.values() if u.unit_type in WORKER_IDS]
+    economy = evidence.setdefault("economy", {})
+    economy.setdefault("workers_start", len(workers))
+    economy["workers_end"] = len(workers)
+    economy["mining_end"] = sum(bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS
+                                for w in workers)
+    collected = obs.score.score_details.collected_minerals
+    economy["mined"] = collected - economy.setdefault("initial", collected)
+    economy["elapsed"] = elapsed
+    if elapsed >= FightSnapshots.horizon_loops:
+        economy.setdefault("mined_at_8s", economy["mined"])
+
+
 def defending_units(units, state, want_workers, mineral_defense):
     """Admit local workers, then follow evacuees even outside the starting area."""
     cx, cy = state["arena_cx"], state["arena_cy"]
@@ -3364,7 +3436,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             turret_cover=str(sc.get("turret_cover", "")),
             focus_check=sc.get("focus_check"),
             fights=fights,
-            home_workers=bool(fights and (sc.get("home_workers") or sc.get("allow_macro"))),
+            home_workers=bool((fights and (sc.get("home_workers") or sc.get("allow_macro")))
+                              or (sc.get("p2_raid_secondary") and sc.get("home_workers"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
             start_like=sc.get("start_like", ""),
@@ -3381,6 +3454,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_loaded_transports=p2_lt,
             p2_worker_micro=p2_wm,
             p1_shields=sc.get("p1_shields", {}),
+            p2_raid_secondary=sc.get("p2_raid_secondary", ""),
             p2_raid_target=sc.get("p2_raid_target", ""),
             p1_minerals=p1_mins,
             p1_vespene=p1_gas,
@@ -3495,6 +3569,16 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             for kind, value in s.p1_shields.items()
         ):
             errs.append(f"{s.id}: p1_shields needs positive points for starting units")
+        if s.p2_raid_secondary != "" and (
+            not s.p2_raid_target or not isinstance(s.p2_raid_secondary, str)
+            or s.p2_raid_secondary == s.p2_raid_target or len(s.p2_units) != 2
+            or UNIT_IDS.get(s.p2_raid_secondary) not in STRUCTURE_IDS
+            or not any(kind == s.p2_raid_secondary for kind, *_ in s.p1_units)
+            or (s.home_workers and (not s.allow_macro or s.use_main_base or s.use_p2_main_base
+                                    or any(UNIT_IDS.get(kind) in WORKER_IDS for kind, *_ in s.p1_units)))
+        ):
+            errs.append(f"{s.id}: p2_raid_secondary requires two packs and a different building. "
+                        "Optional home workers need macro and a separate battlefield without workers.")
         if s.p2_raid_target != "" and (
             not isinstance(s.p2_raid_target, str)
             or UNIT_IDS.get(s.p2_raid_target) not in STRUCTURE_IDS
@@ -6946,6 +7030,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 ]
                                 en_armed = [u for u in en_u if u.unit_type not in PURE_UNARMED_IDS]
                                 en_targets = en_armed if en_armed else en_u
+                                if scen_p2.p2_raid_secondary:
+                                    actions = [
+                                        sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                            unit_command=raw_pb2.ActionRawUnitCommand(
+                                                ability_id=23, unit_tags=tags, target_unit_tag=tag)))
+                                        for tags, tag in split_raid_orders(
+                                            scen_p2, my_u, en_u, en_targets, dstate["raid_orders"], int(obs.game_loop))
+                                    ]
+                                    if actions:
+                                        await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=actions)))
+                                    await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                                    continue
                                 if scen_p2.p2_raid_target:
                                     en_targets = raid_targets(
                                         scen_p2.p2_raid_target, my_u, en_u, en_targets,
@@ -9089,14 +9185,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)
                                                 _spawn_side_entries(enemy, 2, front)
-                                            if scen.home_workers:
-                                                if not dstate["p1_main_mineral_site"]:
-                                                    raise ValueError("no home mineral line for macro exercise")
-                                                miners = home_worker_spawn(scen.fights, scen.our_race)
-                                                _spawn_side_entries([miners], 1, dstate["p1_main_mineral_site"])
                                         else:
                                             _spawn_side_entries(scen.p1_units, 1, site_ov)
                                             _spawn_side_entries(scen.p2_units, 2, site_ov)
+                                        if scen.home_workers:
+                                            if not dstate["p1_main_mineral_site"]:
+                                                raise ValueError("no home mineral line for macro exercise")
+                                            miners = home_worker_spawn(scen.fights, scen.our_race)
+                                            _spawn_side_entries([miners], 1, dstate["p1_main_mineral_site"])
                                         if scen.p1_vespene > 0 and int(getattr(obs.player_common, "vespene", 0)) < int(scen.p1_vespene):
                                             if scen.p1_minerals > 0 and not scen.use_main_base:
                                                 dbg.append(debug_pb2.DebugCommand(game_state=debug_pb2.all_resources))
@@ -9555,6 +9651,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["concurrent"].observe(p1u, p2u, obs)
                                                 else:
                                                     dstate["concurrent"].errors.add("missing synchronized opponent sample")
+                                            if scen.p2_raid_secondary and scen.home_workers:
+                                                observe_split_raid(obs, dstate["raid_orders"], gl - dstate["fight_start_loop"])
                                             dstate["last_forces"] = (p1u, p2u)
                                             if "fight_snapshots" in dstate:
                                                 dstate["fight_snapshots"].observe(gl, p1u, p2u, p2_sample_loop)
@@ -9777,12 +9875,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     end_reason = "non_combat_objective_complete"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "non_combat_complete"
+                                            elif scen.home_workers:
+                                                # Keep a fixed economy window across short and long fights.
+                                                if fight_elapsed >= scen.max_loops:
+                                                    end_reason = "economy_window_complete"
                                             elif scen.fights:
-                                                if scen.home_workers:
-                                                    # Keep a fixed economy window across short and long fights.
-                                                    if fight_elapsed >= scen.max_loops:
-                                                        end_reason = "economy_window_complete"
-                                                elif all(r["result"] != "unresolved" for r in dstate["concurrent"].rows):
+                                                if all(r["result"] != "unresolved" for r in dstate["concurrent"].rows):
                                                     end_reason = "all_fights_resolved"
                                             else:
                                                 end_reason, ko_side = combat_stop(

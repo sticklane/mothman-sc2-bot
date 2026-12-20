@@ -823,7 +823,7 @@
               (open-wall-point? ag door)
               door))))
 
-(define (gateway-screen-point fp power gate home)
+(define (gateway-screen-point fp power gate home guard rush?)
   (define px (rec-x power))
   (define py (rec-y power))
   (define dx (- (rec-x gate) px))
@@ -860,15 +860,42 @@
                 (define y (+ py (if across? side step)))
                 (define inside (- (dist2d x y bx by) 1.0)) ; physics: a runner one tile past the post
                 (define walk (frame-perception-pathing-ref fp))
-                (and (for/and ([e (in-list wave)])
-                       (> (dist2d (rec-x e) (rec-y e) bx by) inside))
+                ;; A melee attacker rounding the Pylon can be nearer to home
+                ;; than the guard without having broken through the wall.
+                (define (visible? e)
+                  (and (not (entry-is-fog-snapshot? e))
+                       (not (entry-is-hallucination? e))))
+                (define (at-pylon? e)
+                  (define profile (lookup-sim-unit-profile (fp-entry-sym e)))
+                  (and (visible? e)
+                       (<= (dist2d 0.0 0.0
+                                   (max 0.0 (- (abs (- (rec-x e) px)) edge))
+                                   (max 0.0 (- (abs (- (rec-y e) py)) edge)))
+                           (+ (sim-unit-profile-radius profile) (sim-unit-profile-gnd-range profile)))))
+                (define fighter (lookup-sim-unit-profile 'zealot))
+                (define reach (+ (sim-unit-profile-radius fighter) (sim-unit-profile-gnd-range fighter)))
+                (define (at-guard? e queued?)
+                  (define radius (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym e))))
+                  ;; Count one extra body behind a confirmed melee contact.
+                  (and (visible? e)
+                       (<= (dist2d (rec-x guard) (rec-y guard) (rec-x e) (rec-y e))
+                           (+ reach radius (if queued? (* 2.0 radius) 0.0))))) ; physics: unit diameter
+                (define in-combat? (for/or ([e (in-list wave)]) (at-guard? e #f)))
+                (and (or rush? in-combat? (ormap at-pylon? wave))
+                     (for/and ([e (in-list wave)])
+                       (or (> (dist2d (rec-x e) (rec-y e) bx by) inside)
+                           (at-pylon? e)
+                           (and in-combat? (at-guard? e #t))))
                      (or (not walk) (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
                      (open-wall-point? (frame-perception-ally-all-grid fp) (cons x y))
-                     (cons x y)))))))
+                     ;; Do not interrupt a melee swing to change corners.
+                     (if in-combat?
+                         (cons (rec-x guard) (rec-y guard))
+                         (cons x y))))))))
 
 ;; A newly trained Zealot can use its producer and Pylon as cover
 ;; before a complete wall exists. Never assume the entrance is sealed.
-(define (gateway-guard fp)
+(define (gateway-guard fp rush?)
   (define grid (frame-perception-ally-all-grid fp))
   (define (ready-nearby sym x y radius)
     (fp-grid-nearest grid x y radius
@@ -882,7 +909,7 @@
          (define tag (hash-ref (rec-hash u) 'id #f))
          (define p (ready-nearby 'pylon (rec-x u) (rec-y u) 3.0)) ; physics: adjacent to the power source
          (define g (and p (ready-nearby 'gateway (rec-x p) (rec-y p) 5.0))) ; physics: facing 2x2 and 3x3 sides
-         (define post (and g (gateway-screen-point fp p g (car halls))))
+         (define post (and g (gateway-screen-point fp p g (car halls) u rush?)))
          (and tag post (cons tag post)))))
 
 ;; The production line may have a defender between two finished buildings
@@ -947,7 +974,7 @@
              (define y (rec-y u))
              (define tag (hash-ref (rec-hash u) 'id #f))
              (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))
-           (and rush? (gateway-guard fp)))))
+           (gateway-guard fp rush?))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 
-def cases(angle, post="gap"):
+def cases(angle, post="gap", split=False):
     """Hold the wall constant and vary only the wave size and approach."""
     for side, sign, start in (
         ("south", 1, [142.5, 33.5]),
@@ -21,19 +21,20 @@ def cases(angle, post="gap"):
             ("cybernetics-core", -4.5, -0.5),
             ("pylon", 4, 4),
             ("zealot", 1, 2) if post == "gap" else ("zealot", 1.5, -1),
-            ("probe", 8, 4),
         ]
+        if not split:
+            wall.append(("probe", 8, 4))
         for count in (4, 6):
             yield (
                 start,
                 {
-                    "id": f"pool-{side}-{count}",
+                    "id": f"pool-{side}-{count}" + ("-split" if split else ""),
                     "our_race": "Protoss",
                     "enemy_race": "Zerg",
                     "category": "early-rush-defense",
                     "tier": "canonical",
                     "description": "Hold the first Pylon against a flank",
-                    "max_loops": 352,
+                    "max_loops": 448 if split else 352,
                     "terrain": "open",
                     "use_main_base": False,
                     "allow_macro": True,
@@ -41,18 +42,26 @@ def cases(angle, post="gap"):
                     "p2_units": [
                         [
                             "zergling",
-                            count,
+                            count - 2 if split else count,
                             -8 * sign,
                             (-3 if angle == "flank" else 3) * sign,
                         ]
-                    ],
+                    ]
+                    + ([["zergling", 2, 1.5 * sign, -3 * sign]] if split else []),
+                    **(
+                        {"p2_raid_secondary": "pylon", "home_workers": True}
+                        if split
+                        else {}
+                    ),
                 },
             )
 
 
-def prepare(dest, angle, post="gap", raid_core=False, shields=None, core_hp=None):
+def prepare(
+    dest, angle, post="gap", raid_core=False, shields=None, core_hp=None, split=False
+):
     starts, rows = {}, []
-    for start, case in cases(angle, post):
+    for start, case in cases(angle, post, split):
         starts[case["id"]] = start
         if shields is not None:
             case["p1_shields"] = {"zealot": shields}
@@ -61,15 +70,86 @@ def prepare(dest, angle, post="gap", raid_core=False, shields=None, core_hp=None
             # Use one point and verify it in the first observation.
             case.setdefault("p1_shields", {})["cybernetics-core"] = 1
             case["p1_hp_pct"] = {"cybernetics-core": core_hp / 550}
-        if raid_core:
+        if raid_core or split:
             case["p2_raid_target"] = "cybernetics-core"
             case["description"] = "Intercept Zerglings attacking the Cybernetics Core"
+        if split:
+            case["description"] = "Protect the Core and Pylon while mining at home"
         rows.append(case)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "starts.json").write_text(json.dumps(starts))
     (dest / "cases.json").write_text(
         json.dumps({"schema_version": 3, "scenarios": rows})
     )
+
+
+def split_metrics(row, case, packs, core, post, zealot, after, check):
+    """Attribute each attack to its original pack, even if the groups merge."""
+    raid = row["raid_orders"]
+    second = raid.get("secondary", {})
+    check(second.get("target") == "pylon", "missing Pylon raid")
+    for pack, log, building in zip(packs, (raid, second), (core, post), strict=True):
+        check(
+            set(log.get("tags", [])) == pack
+            and log.get("target_tag") == building["tag"]
+            and isinstance(log.get("group_attack_loop"), int)
+            and abs(log["group_attack_loop"] - row["start_loop"]) <= 4,
+            "wrong pack, target or opening orders",
+        )
+        check(
+            isinstance(log.get("final_hp_shield"), (int, float))
+            and 0
+            <= log["final_hp_shield"]
+            <= building["hp_max"] + building["shield_max"],
+            "missing or invalid final building health",
+        )
+    econ = raid.get("economy", {})
+    check(
+        econ.get("workers_start") == 8
+        and econ.get("elapsed") == case["max_loops"]
+        and row["end_loop"] - row["start_loop"] == case["max_loops"]
+        and 0 <= econ["mined_at_8s"] <= econ["mined"]
+        and 0 <= econ["mining_end"] <= econ["workers_end"],
+        "wrong starting economy, income or trial duration",
+    )
+    remaining = {u["tag"] for u in after["p2"]}
+    check(remaining <= packs[0] | packs[1], "unknown attacker at checkpoint")
+    extra = {
+        "core_attackers_at_8s": len(packs[0] & remaining),
+        "pylon_attackers_at_8s": len(packs[1] & remaining),
+        "pylon_intercept_loop": second["contact_loop"] - row["start_loop"]
+        if "contact_loop" in second
+        else None,
+        "final_core_hp_shield": raid["final_hp_shield"],
+        "final_first_pylon_hp_shield": second["final_hp_shield"],
+        "mined_at_8s": econ["mined_at_8s"],
+        "mined_at_20s": econ["mined"],
+        "mining_end": econ["mining_end"],
+    }
+    changes = raid.get("defender_orders", {}).get(str(zealot["tag"]), [])
+    if changes:
+        attacks = [
+            c
+            for c in changes
+            if c["command"][0] in (23, 3674) and c["command"][1] in packs[0] | packs[1]
+        ]
+        attack = attacks[0] if attacks else None
+        for kind, pack in zip(("core", "pylon"), packs, strict=True):
+            extra[f"first_{kind}_attacker_target_loop"] = next(
+                (c["elapsed"] for c in attacks if c["command"][1] in pack), None
+            )
+        move = next(
+            (
+                c
+                for c in changes
+                if attack and c["elapsed"] > attack["elapsed"] and c["command"][0] == 16
+            ),
+            None,
+        )
+        extra["first_attack_loop"] = attack["elapsed"] if attack else None
+        extra["move_after_attack_loop"] = move["elapsed"] if move else None
+        extra["move_after_attack_hp_shield"] = move["hp_shield"] if move else None
+    return extra
 
 
 def measure(row, start, case, shields=None, core_hp=None):
@@ -119,14 +199,25 @@ def measure(row, start, case, shields=None, core_hp=None):
         return math.hypot(unit["x"] - center[0] - x, unit["y"] - center[1] - y)
 
     # SC2 spreads a pack around its spawn. Buildings must be on the exact tiles.
+    packs = []
     for team in ("p1", "p2"):
         units = list(before[team])
         for kind, count, x, y in case[team + "_units"]:
             tolerance = {"zealot": 0.5, "probe": 0.5, "zergling": 2}.get(kind, 0)
-            group = [
-                u for u in units if u["type"] == kind and distance(u, x, y) <= tolerance
-            ]
+            group = []
+            for u in units:
+                if u["type"] != kind:
+                    continue
+                position = u
+                if kind == "zealot" and case.get("p2_raid_secondary"):
+                    # Debug health changes take effect after movement starts.
+                    position = raid.get("spawn", {}).get(str(u["tag"]))
+                    check(position is not None, "missing original defender spawn")
+                if distance(position, x, y) <= tolerance:
+                    group.append(u)
             check(len(group) == count, f"wrong {kind} count or placement")
+            if team == "p2":
+                packs.append({u["tag"] for u in group})
             for u in group:
                 expected_hp = u["hp_max"]
                 expected_shields = {u["shield_max"]}
@@ -163,6 +254,11 @@ def measure(row, start, case, shields=None, core_hp=None):
         for u in buildings
     }
     core = next(u for u in buildings if u["type"] == "cybernetics-core")
+    extra = {}
+    final_probes = row["p1_end_types"].get("probe", 0)
+    if case.get("p2_raid_secondary"):
+        extra = split_metrics(row, case, packs, core, post, zealot, after, check)
+        final_probes = raid["economy"]["workers_end"]
     orders = [
         s
         for s in row["p1_order_samples"]
@@ -179,6 +275,7 @@ def measure(row, start, case, shields=None, core_hp=None):
         None,
     )
     return {
+        **extra,
         "initial_core_hp_shield": vitality(core),
         "core_hp_shield": vitality(core) - damage[core["tag"]],
         "initial_zealot_shields": zealot["shield"],
@@ -197,16 +294,18 @@ def measure(row, start, case, shields=None, core_hp=None):
         "zerglings_alive": len(after["p2"]),
         "zergling_hp": round(sum(map(vitality, after["p2"])), 1),
         "final_core": row["p1_end_types"].get("cybernetics-core", 0),
-        "final_probes": row["p1_end_types"].get("probe", 0),
+        "final_probes": final_probes,
         "final_zealot": row["p1_end_types"].get("zealot", 0),
         "final_lings": row["p2_end_types"].get("zergling", 0),
         "winner": row["winner"],
     }
 
 
-def review(runs, angle, post="gap", raid_core=False, shields=None, core_hp=None):
+def review(
+    runs, angle, post="gap", raid_core=False, shields=None, core_hp=None, split=False
+):
     results = {}
-    expected = list(cases(angle, post))
+    expected = list(cases(angle, post, split))
     reference = {}
     for label, run in runs.items():
         if (run["map"], run["mode"], run["opponent_mode"]) != (
@@ -223,7 +322,7 @@ def review(runs, angle, post="gap", raid_core=False, shields=None, core_hp=None)
         for start, case in expected:
             key = case["id"]
             row = rows[key]
-            if bool(row.get("raid_orders")) != raid_core:
+            if bool(row.get("raid_orders")) != (raid_core or split):
                 raise ValueError(f"{label}: {key} wrong attack objective")
             metrics = measure(row, start, case, shields, core_hp)
             setup = (
@@ -249,7 +348,15 @@ def run_batch(args):
     arena = args.arena.resolve()
     runner = Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
     dest.mkdir(parents=True, exist_ok=False)
-    prepare(dest, args.angle, args.post, args.raid_core, args.shields, args.core_hp)
+    prepare(
+        dest,
+        args.angle,
+        args.post,
+        args.raid_core,
+        args.shields,
+        args.core_hp,
+        args.split,
+    )
     output = dest / "result.json"
     command = [
         sys.executable,
@@ -302,10 +409,29 @@ def run_batch(args):
         args.raid_core,
         args.shields,
         args.core_hp,
+        args.split,
     )
     (dest / "review.json").write_text(json.dumps(data, indent=2))
     for key, row in data.items():
         r = row[str(output)]
+        if args.split:
+            print(
+                key,
+                "Pylon attackers at 8s",
+                r["pylon_attackers_at_8s"],
+                "Core attackers at 8s",
+                r["core_attackers_at_8s"],
+                "Pylon contact loop",
+                r["pylon_intercept_loop"],
+                "final Core",
+                r["final_core_hp_shield"],
+                "final Pylon",
+                r["final_first_pylon_hp_shield"],
+                "mined by 20s",
+                r["mined_at_20s"],
+                "workers mining at end",
+                r["mining_end"],
+            )
         print(
             key,
             "retreat loop",
@@ -334,6 +460,11 @@ def main():
     parser.add_argument(
         "--raid-core", action="store_true", help="attack the Core until intercepted"
     )
+    parser.add_argument(
+        "--split",
+        action="store_true",
+        help="split the wave between the Core and Pylon with miners at home",
+    )
     parser.add_argument("--shields", type=int, help="starting Zealot shield points")
     parser.add_argument(
         "--core-hp", type=int, help="Core hull points with one shield point"
@@ -358,6 +489,7 @@ def main():
             args.raid_core,
             args.shields,
             args.core_hp,
+            args.split,
         )
         return
     try:
@@ -376,6 +508,7 @@ def main():
                     args.raid_core,
                     args.shields,
                     args.core_hp,
+                    args.split,
                 ),
                 indent=2,
             )

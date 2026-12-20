@@ -2341,3 +2341,19 @@ Use `--raid-core --shields 35` before each subcommand to start with the shield p
 Use `--raid-core --shields 20 --core-hp 262` to test whether the Core can survive after a fight at the Pylon. At loop 3112 of the northern transfer game, the defender had 120 combined health and shields and the completed Core had 263. In SC2 4.10, requesting zero shields left all 550 on the Core. The drill instead sets 262 hull points and one shield, and checks the observed values. Only the durability and local formation are approximated. The SC2 setup does not reproduce the earlier fight or the exact map.
 
 Read `core_hp_shield` at the eight-second checkpoint and `final_core` and `final_zealot` at the end. A lower damage total can simply mean the starting building had fewer points to lose. Compare within the same starting condition and keep both the intercept and the final outcome. A candidate that protected a fresh building in both directions still lost the northern transfer game. Verify the next order under player vision before promoting a rule.
+
+### Can the Zealot leave the Pylon in time to save the Core?
+
+At loop 2904 in the northern Torches loss, four Zerglings were at the Core and two were at the Pylon. The Core had about 540 combined points. The split drill starts with a fresh Zealot and that much Core durability. Two Zerglings attack the first Pylon, while another two or four attack the Core. Each group switches to a defender independently on contact. Eight Probes start at the main mineral line. The fight is on open terrain away from the Nexus. This tests continued mining during combat. It does not recreate a runby into the workers, construction progress, the original Pylon damage or reinforcement timing.
+
+```sh
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 539 run "$BASE" "$OUT/split-before"
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 539 run "$NEXT" "$OUT/split-after"
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 539 review "$OUT/split-before/result.json" "$OUT/split-after/result.json"
+```
+
+Repeat with `--angle front` before each subcommand and new output directories. Reuse a matching control. Check the ordinary single wave as well, since holding the first position can cost a Zealot against a larger pack.
+
+1. Verify both groups received their intended attack orders. The comparison checks the original attacker tags and exact target buildings. The guard position comes from the spawn observation before debug health changes.
+2. Check each group's surviving attackers at eight seconds and the remaining points on each original building at twenty seconds. Contact loops measure proximity. Read `raid_orders.defender_orders` in the full result to see actions observed on the original defender. Each command gives the ability, target tag and map point when present. Elapsed loops are relative to the start.
+3. Compare minerals collected at eight and twenty seconds and workers with mining orders at the end. Run the full twenty seconds even when a group is eliminated. Check later losses and income in a real replay before drawing conclusions about ladder play.

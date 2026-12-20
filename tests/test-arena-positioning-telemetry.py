@@ -518,6 +518,73 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         case.p1_units.append(("cybernetics-core", 1, 5, 0))
         self.assertTrue(a.validate_scenarios([case]))
 
+    def test_split_raid_keeps_groups_separate_through_contact_and_losses(self):
+        a = self.arena
+        spec = a.SkirmishSpec(
+            "raid", "Protoss", "Zerg", "Two groups",
+            [("cybernetics-core", 1, -5, 0), ("pylon", 1, 0, 0), ("pylon", 1, 5, 0)],
+            [("zergling", 2, -6, 0), ("zergling", 1, 1, 0)],
+            p2_raid_target="cybernetics-core", p2_raid_secondary="pylon",
+        )
+        self.assertFalse(a.validate_scenarios([spec]))
+        spec.home_workers = True
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.allow_macro = True
+        self.assertFalse(a.validate_scenarios([spec]))
+        spec.p2_raid_secondary = "cybernetics-core"
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.p2_raid_secondary = "pylon"
+
+        def unit(kind, tag, x):
+            u = _mk_proto_unit(a.UNIT_IDS[kind], x, 0)
+            u.tag, u.radius, u.is_flying = tag, 0.5, False
+            return u
+
+        first, other = unit("pylon", 5, 0), unit("pylon", 6, 5)
+        core, guard = unit("cybernetics-core", 7, -5), unit("zealot", 8, 2)
+        pack = [unit("zergling", 1, -6), unit("zergling", 2, -7), unit("zergling", 3, 1)]
+        log = {}
+        def orders(pack, visible, tick):
+            return list(a.split_raid_orders(spec, pack, visible, [], log, tick))
+
+        self.assertEqual(orders(pack, [other, core, first], 0), [([1, 2], 7), ([3], 5)])
+        self.assertNotIn("attack_loop", log)
+        for u in pack:
+            u.orders = [types.SimpleNamespace(ability_id=23, target_unit_tag=5 if u.tag == 3 else 7)]
+        self.assertEqual(orders(pack, [first, guard, core], 4), [([1, 2], 7), ([3], 8)])
+        self.assertEqual(log["group_attack_loop"], 4)
+        self.assertEqual(log["secondary"]["contact_loop"], 4)
+        self.assertNotIn("contact_loop", log)
+        pack[1].pos.x = 1
+        self.assertEqual(orders(pack[1:], [other, core], 8), [([2], 7)])
+
+    def test_split_raid_tracks_order_changes_and_income_without_counting_the_bank(self):
+        a = self.arena
+        guard = _mk_proto_unit(a.UNIT_IDS["zealot"], 1, 3)
+        guard.tag, guard.alliance = 12, 1
+        guard.health, guard.shield = 100, 50
+        worker = _mk_proto_unit(a.UNIT_IDS["probe"], 1, 5)
+        worker.tag, worker.alliance = 13, 1
+        state = types.SimpleNamespace
+        score = state(collected_minerals=75)
+        obs = state(raw_data=state(units=[guard, worker]), score=state(score_details=score))
+        log = {"target_tag": 10}
+        a.observe_split_raid(obs, log, 0)
+        guard.orders = [state(ability_id=23, target_unit_tag=24, HasField=lambda _: False)]
+        a.observe_split_raid(obs, log, 4)
+        score.collected_minerals = 85
+        a.observe_split_raid(obs, log, 180)
+        guard.orders = [state(ability_id=16, target_unit_tag=0, HasField=lambda _: True,
+                              target_world_space_pos=state(x=8, y=9))]
+        score.collected_minerals = 160
+        a.observe_split_raid(obs, log, 448)
+        self.assertEqual(log["economy"]["mined_at_8s"], 10)
+        self.assertEqual(log["economy"]["mined"], 85)
+        self.assertEqual(log["final_hp_shield"], 0)
+        changes = log["defender_orders"]["12"]
+        self.assertEqual([c["elapsed"] for c in changes], [0, 4, 448])
+        self.assertEqual(changes[-1]["command"], [16, 0, [8, 9]])
+
     def test_zergling_raid_uses_visible_building_then_defender_in_contact(self):
         a = self.arena
         core = _mk_proto_unit(a.UNIT_IDS["cybernetics-core"], 1, 3)
