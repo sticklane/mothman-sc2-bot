@@ -165,7 +165,12 @@ def write_index(task):
                 ),
             )
             data["orders"] = True
-    except ReplayCueError:
+    except Exception as exc:  # Older decoders raise several unrelated errors.
+        if (
+            not isinstance(exc, (ReplayCueError, TypeError))
+            and type(exc).__module__ != "s2protocol.decoders"
+        ):
+            raise
         # Tracker messages are self-describing. Never guess the bit-packed
         # command schema on a build with no installed protocol.
         from pro import _replay_tools
@@ -183,6 +188,7 @@ def write_index(task):
             (),
         )
         data["orders"] = False
+        data["order_error"] = f"{type(exc).__name__} {str(exc)[:120]}"
     data["build"] = header["m_version"]["m_baseBuild"]
     save(folder / (key + ".json"), json.dumps(data, separators=(",", ":")))
     return key

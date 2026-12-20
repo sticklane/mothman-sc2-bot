@@ -1,0 +1,167 @@
+"""Stage compatible replays privately and observe each bot through the final loop."""
+
+import argparse
+import json
+import shutil
+import sqlite3
+import time
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+from observe_workers import BUILD, capture
+
+STEP = 16
+
+
+def inspect_game(path, maps):
+    from clips import _streams
+    from play_review import clean
+
+    with _streams(path) as (archive, header, protocol):
+        if header["m_version"]["m_baseBuild"] != BUILD:
+            raise ValueError("unsupported engine build")
+        meta = json.loads(archive.read_file("replay.gamemetadata.json"))
+        if meta["BaseBuild"] != f"Base{BUILD}":
+            raise ValueError("metadata build mismatch")
+        if not (maps / Path(meta["MapName"]).name).is_file():
+            raise ValueError("map unavailable")
+        details = protocol.decode_replay_details(archive.read_file("replay.details"))
+        names = [
+            clean(p["m_name"]).split("<sp/>")[-1]
+            for p in details["m_playerList"]
+            if not p["m_observe"]
+        ]
+        end = header["m_elapsedGameLoops"]
+        if len(names) != 2 or not end:
+            raise ValueError("expected two players and a positive duration")
+        return names, end
+
+
+def perspectives(names):
+    return [
+        i for i, name in enumerate(names, 1) if name.lower().startswith("mothman")
+    ] or [1, 2]
+
+
+def stage(work, maps):
+    from play_review import save
+    from replay_archive import digest
+
+    dest = work / "vision/in"
+    dest.mkdir(parents=True, exist_ok=True)
+    (work / "vision/out").mkdir(exist_ok=True)
+    for script in ("observe_workers.py", "archive_vision.py"):
+        if not (dest / script).exists():
+            shutil.copy(Path(__file__).with_name(script), dest)
+    with sqlite3.connect(f"file:{work}/archive.sqlite?mode=ro", uri=True) as db:
+        paths = dict(db.execute("select sha,path from files"))
+    queue = dest / "queue.json"
+    existing = json.loads(queue.read_text()) if queue.exists() else []
+    seen = {g["sha"] for g in existing}
+    errors = {}
+
+    def publish():
+        save(queue, json.dumps(existing, separators=(",", ":")))
+        save(work / "vision/excluded.json", json.dumps(errors))
+        save(
+            work / "vision/staged.json",
+            json.dumps(
+                {
+                    "games": len(seen),
+                    "sides": len(existing),
+                    "excluded": Counter(errors.values()),
+                },
+                indent=2,
+            ),
+        )
+
+    for key, name in paths.items():
+        if key in seen:
+            continue
+        path = Path(name)
+        try:
+            names, end = inspect_game(path, maps)
+            jobs = []
+            for side in perspectives(names):
+                mid = f"{key}-{side}"
+                destfile = dest / (mid + ".SC2Replay")
+                if not destfile.exists():
+                    tmp = destfile.with_suffix(".part")
+                    shutil.copyfile(path, tmp)
+                    if digest(tmp) != key:
+                        raise ValueError("file changed")
+                    tmp.replace(destfile)
+                jobs.append(
+                    {
+                        "mid": mid,
+                        "sha": key,
+                        "side": side,
+                        "name": names[side - 1],
+                        "end": end,
+                    }
+                )
+            existing.extend(jobs)
+            seen.add(key)
+        except Exception as exc:  # noqa: BLE001 - retain each exclusion
+            errors[key] = str(exc)[:100]
+        if (len(seen) + len(errors)) % 1000 == 0:
+            publish()
+    publish()
+
+
+def run(shard, workers):
+    args = SimpleNamespace(
+        input=Path("/input"),
+        maps=Path("/maps"),
+        out=Path("/out"),
+        home=Path("/root/StarCraftII"),
+        wire=False,
+    )
+    while True:
+        queue = json.loads((args.input / "queue.json").read_text())
+        for job in queue[shard::workers]:
+            mid = job["mid"]
+            target = args.out / f"{mid}.json.gz"
+            error = args.out / f"{mid}.error"
+            if target.exists() or error.exists():
+                continue
+            pending = args.out / f".work-{shard}"
+            pending.mkdir(exist_ok=True)
+            tmp = pending / target.name
+            tmp.unlink(missing_ok=True)
+            game = dict(
+                job,
+                capture_forces=True,
+                capture_pairs=True,
+                sample_ticks=list(range(0, job["end"], STEP)),
+            )
+            try:
+                capture(SimpleNamespace(**{**vars(args), "out": pending}), game)
+                tmp.replace(target)
+            except Exception as exc:  # noqa: BLE001 - isolate engine failures
+                error.write_text(repr(exc)[:500])
+        time.sleep(300)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--stage", type=Path)
+    modes.add_argument("--shard", type=int)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--maps", type=Path)
+    parser.add_argument("--watch", type=int, default=0)
+    params = parser.parse_args()
+    if params.stage:
+        if not params.maps or not params.maps.is_dir():
+            parser.error("--stage requires --maps")
+        while True:
+            stage(params.stage, params.maps)
+            if not params.watch:
+                break
+            time.sleep(params.watch)
+    elif 0 <= params.shard < params.workers:
+        run(params.shard, params.workers)
+    else:
+        parser.error("invalid shard")

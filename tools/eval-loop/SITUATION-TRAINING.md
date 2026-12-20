@@ -1987,3 +1987,45 @@ Four independent runs of the current build against the scripted opponent request
 For two-base drills the stream now keeps the requested seed. The report also reads the lobby seed from the replay and checks the starting units with their tag indices and recycle bits. It compares the following observation without each unit's own tag. All 24 comparisons above differed by then. The replay lobby seed and the requested seed describe separate fields. These checks cannot identify the source of randomness.
 
 Compare matched setups as samples from independent games. Repeat the unchanged build to measure ordinary variation before attributing a gain to a patch. Use identical observations for proposed orders and terrain checks. Evaluate downstream damage, worker survival, mining and hall losses across fresh games and maps. Use one sample per game when estimating uncertainty. Never count individual movement decisions as independent games.
+
+## Analyze the whole replay archive
+
+The opening study answers how much the sparse tracker misses. Use the archive jobs below for coverage across entire games. They include wins, losses, ties, self play and drills. Keep the work directory outside the checkout and separate from the live replay browser. Use one writer per job. Run each watcher as its own long-lived process. After a pass, the watcher sleeps for the requested number of seconds. Omit `--watch` for a single pass.
+
+```bash
+arena="$HOME/sc2-local-arena"
+work="$arena/eval-loop/runtime/checks/archive-2028"
+export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs:$PWD/tools"
+python3 -B tools/eval-loop/archive_pairs.py "$work" --workers 12 --watch 1800
+```
+
+The default scan walks local replay files under the home directory. Repeat `--root` to select specific trees, including the pro packs. Paths with the same SHA-256 count once. The scanner reads the reviewed player list from the replay browser. It stores the original full tags, unit forms, positions and events under `pairs/`. Each file under `sites/` links a local setup to an event strictly after it. A spell product identifies its creator when available. It cannot establish who took damage. The tracker can miss units, vision and whole contacts between samples.
+
+Read `progress.json` for processed games, failures, games with recoverable setups and games with simultaneous activity. The SQLite table `results` records errors by replay. Failed replays are retried on the next scan. A roster match requires the same matchup, location role and ordered unit types, with at least two thirds Dice overlap on each side's combat roster. Direct evidence includes orders and credited kills. Movement evidence requires a change of separation. Check each separately. The 2024 and recent cohorts can both match the same setup. Compare patches and upgrades before turning a match into a drill. Never use these retrospective observations as live policy inputs.
+
+For each earlier loop, count separated sites by choosing the first coordinate in sorted order and keeping each subsequent point at least 32 map units from all retained centers. The count is conservative. `ticks_5` means five or more. An ongoing fight can appear at multiple loops. Measure uncertainty by game.
+
+### Verify player vision
+
+After inventory, stage matching builds and maps. The queue includes every Mothman side in self play and both sides when neither player has a Mothman name. Staging copies only those replays and the two worker scripts into the container input directory.
+
+```bash
+python3 -B tools/eval-loop/archive_vision.py --stage "$work" --maps "$arena/maps" --watch 2400
+```
+
+After staging has created `vision/in/queue.json`, start the capture workers once. Leave the shard count unchanged while workers are running. Use the same output folder on restart to reuse finished captures. The last command scores captures when their tracker records and pro references are available.
+
+```bash
+for i in 0 1 2 3
+do
+  podman run --network none --cpus=1.25 --memory=4g --detach \
+    --name "mothman-archive-vision-$i" \
+    -v "$work/vision/in:/input:ro" -v "$arena/maps:/maps:ro" \
+    -v "$work/vision/out:/out:rw" --entrypoint python3 \
+    docker.io/aiarena/arenaclient-combined:v0.8.0 \
+    -B /input/archive_vision.py --shard "$i" --workers 4
+done
+python3 -B tools/eval-loop/archive_review.py "$work" --watch 60
+```
+
+Read `vision/staged.json` for eligibility and `vision/progress.json` for reviewed perspectives. Each full-game observation samples every 16 loops under player vision. Count the first observed active attack per ordered pair of tags. Check both tags for credited losses over the next 224 loops. A short follow-up stays separate. The absence of a credited loss cannot establish survival. Inspect `vision/reviews/` for individual orders, simultaneous centers, pro links and the observation cutoff. Check `vision/excluded.json`, `vision/out/*.error` and the `reviews` table in `vision/comparisons.sqlite` for gaps. Inspect the actual visible units before using a replay of a debug drill whose setup may have failed to reproduce.

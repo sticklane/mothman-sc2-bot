@@ -1,0 +1,292 @@
+"""Recover prior local situations from every distinct replay, including drills."""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+from pathlib import Path
+
+from drill_comparison import RADIUS, perspective, prior_pairs, unit
+from interactions import indexed_windows
+from pair_audit import add_reference, matchup, peers, simultaneous
+from pair_events import write_index
+from play_review import exclusion, save
+from replay_archive import HOME, OUTPUT, connect, digest, inventory, load, unpack
+
+
+def prepare(work, play, key, path):
+    cache = work / "pairs"
+    folder = play if (play / (key + ".js")).exists() else work / "games"
+    missing = not (folder / (key + ".js")).exists()
+    need_pairs = not (cache / (key + ".json")).exists()
+    if (missing or need_pairs) and digest(path) != key:
+        raise OSError("replay changed during scan")
+    if missing:
+        _, status, reason = unpack((path, key, folder))
+        if status == "error":
+            raise ValueError(reason)
+    if need_pairs:
+        write_index((key, path, cache))
+    return load(folder, key)
+
+
+def recover(key, game, pairs):
+    counts = Counter(e["kind"] for e in pairs)
+    sites = list(prior_pairs(key, game, pairs, counts))
+    centers = defaultdict(set)
+    for s in sites:
+        centers[s["loop"]].add(s["xy"])
+    for points in centers.values():
+        n = len(simultaneous(min(points), points))
+        counts["sites"] += n
+        counts[f"ticks_{min(n, 5)}"] += 1
+    return sites, counts
+
+
+def matcher(groups):
+    # Keep the first example on identical scores, as in pair_audit.peers.
+    for bucket, rows in groups.items():
+        distinct = {}
+        for row in rows:
+            signature = (
+                row["interaction"]["kind"] == "near",
+                frozenset(row["our"].items()),
+                frozenset(row["enemy"].items()),
+            )
+            distinct.setdefault(signature, row)
+        groups[bucket] = list(distinct.values())
+
+    # Many different unit tags share an identical local roster. Rank it once.
+    @lru_cache(maxsize=32768)
+    def find(mu, role, pair, ours, enemy):
+        row = {
+            "role": role,
+            "pair": pair,
+            "our": Counter(dict(ours)),
+            "enemy": Counter(dict(enemy)),
+        }
+        return {
+            kind: {
+                k: v[k]
+                for k in (
+                    "key",
+                    "side",
+                    "loop",
+                    "tags",
+                    "event",
+                    "kind",
+                    "patch",
+                    "overlap",
+                )
+            }
+            for kind, v in peers(row, mu, groups).items()
+            if v["overlap"] >= 2 / 3
+        }
+
+    def match(mu, site):
+        if "interaction" in site:
+            e = site["interaction"]
+            row = perspective(site, e["side"])
+            pair = (unit(e["source"]), unit(e["target"]))
+        else:
+            row = site
+            pair = tuple(site["pair"])
+        return find(
+            mu,
+            row["role"],
+            pair,
+            tuple(sorted(row["our"].items())),
+            tuple(sorted(row["enemy"].items())),
+        )
+
+    return match
+
+
+def compare(game, sites, counts, matchers):
+    if set(game["bases"]) != {"1", "2"}:
+        counts["unknown_matchup"] += 1
+        return
+    for s in sites:
+        e = s["interaction"]
+        mu = matchup(game, e["side"])
+        s["peers"] = {}
+        for cohort, find in matchers.items():
+            hits = find(mu, s)
+            if hits:
+                s["peers"][cohort] = hits
+                for evidence in hits:
+                    counts[f"{cohort}_{e['kind']}_{evidence}"] += 1
+
+
+def analyze(work, play, key, path, matchers, year=None):
+    game = prepare(work, play, key, path)
+    if year:
+        game = load(play, "pro" + key)
+        if exclusion(game) or game["year"] != year:
+            raise ValueError("reference eligibility changed")
+    pairs, orders = indexed_windows(work / "pairs", key, game, RADIUS)
+    if orders is None:
+        raise FileNotFoundError(key)
+    sites, counts = recover(key, game, pairs)
+    counts["orders_decoded" if orders else "tracker_only"] += 1
+    if not year:
+        compare(game, sites, counts, matchers)
+    payload = {
+        "sha": key,
+        "players": game["names"],
+        "map": game["map"],
+        "build": game["build"],
+        "end": game["end"],
+        "result": game["result"],
+        "bases": game["bases"],
+        "year": year,
+        "counts": counts,
+        "sites": sites,
+        "products": [e for e in pairs if e["kind"] == "product"],
+    }
+    dest = work / "sites" / (key + ".json.gz")
+    tmp = dest.with_suffix(".part")
+    tmp.write_bytes(
+        gzip.compress(
+            json.dumps(payload, separators=(",", ":")).encode(), compresslevel=2
+        )
+    )
+    tmp.replace(dest)
+    return game, sites, counts
+
+
+def worker(task):
+    key, path = task
+    try:
+        _, _, counts = analyze(WORK, PLAY, key, path, MATCHERS)
+        return key, counts, ""
+    except Exception as exc:  # noqa: BLE001 - record each unreadable replay and continue
+        return key, {}, f"{type(exc).__name__} {str(exc)[:160]}"
+
+
+def scan(work, play, roots, workers):
+    import multiprocessing
+
+    global WORK, PLAY, MATCHERS
+    WORK, PLAY, MATCHERS = work, play, {}
+    for sub in ("games", "pairs", "sites"):
+        (work / sub).mkdir(exist_ok=True, parents=True)
+    db = connect(work)
+    db.execute("""create table if not exists results(
+        sha text primary key, reference text, cohort text, counts text, error text)""")
+    paths = inventory(db, roots)
+    players = json.loads((play / "players.json").read_text())["rows"]
+    years = {
+        r["key"].removeprefix("pro"): r["year"]
+        for r in players
+        if r["year"] in (2024, 2025, 2026)
+    }
+    groups = defaultdict(lambda: defaultdict(list))
+    totals = defaultdict(Counter)
+    reasons = Counter()
+    stats = Counter(requested=len(paths), processed=0, failed=0)
+
+    def publish():
+        db.commit()
+        save(
+            work / "progress.json",
+            json.dumps(
+                dict(stats, counts=totals, errors=reasons, updated=time.time()),
+                indent=2,
+            ),
+        )
+        print(dict(stats), flush=True)
+
+    def count(label, counters, error):
+        stats["processed"] += 1
+        if error:
+            stats["failed"] += 1
+            reasons[error.split(" /")[0][:70]] += 1
+            return
+        totals[label].update(counters)
+        totals[label]["games"] += 1
+        for metric, fields in (
+            ("with_pairs", ("near", "target", "kill", "product")),
+            ("with_setup", ("sites",)),
+            ("with_parallel", ("ticks_2", "ticks_3", "ticks_4", "ticks_5")),
+        ):
+            if any(counters.get(k) for k in fields):
+                totals[label][metric] += 1
+
+    def record(key, label, counters, error):
+        db.execute(
+            "insert or replace into results values(?,?,?,?,?)",
+            (key, revision, label, json.dumps(counters), error),
+        )
+        count(label, counters, error)
+        if label == "other" and stats["processed"] % 100 == 0:
+            publish()
+
+    refs = {}
+    revision = ""
+    for key in sorted(years.keys() & paths.keys()):
+        year = years[key]
+        label = "2024" if year == 2024 else "recent"
+        try:
+            game, sites, counts = analyze(work, play, key, paths[key], {}, year)
+            for s in sites:
+                s["key"] = "pro" + key
+                add_reference(groups[label], game, s)
+        except Exception as exc:  # noqa: BLE001 - record each unreadable replay and continue
+            record(key, label, {}, f"{type(exc).__name__} {str(exc)[:160]}")
+            continue
+        refs[key] = year
+        record(key, label, counts, "")
+    MATCHERS = {label: matcher(group) for label, group in groups.items()}
+    revision = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()
+    done = set()
+    for key, raw in db.execute(
+        "select sha,counts from results where reference=? and error='' and cohort='other'",
+        (revision,),
+    ):
+        if key in paths and (work / "sites" / (key + ".json.gz")).is_file():
+            done.add(key)
+            count("other", json.loads(raw), "")
+    publish()
+    todo = [(k, p) for k, p in paths.items() if k not in years and k not in done]
+    todo.sort(
+        key=lambda item: (
+            not (work / "pairs" / (item[0] + ".json")).exists(),
+            "/eval-loop/runtime/runs/" not in str(item[1]),
+        )
+    )
+    # Fork shares the reference data. Workers write only per-game files.
+    with ProcessPoolExecutor(
+        workers, mp_context=multiprocessing.get_context("fork")
+    ) as pool:
+        for key, counters, error in pool.map(worker, todo):
+            record(key, "other", counters, error)
+    publish()
+    db.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--play", type=Path, default=OUTPUT)
+    parser.add_argument("--root", action="append", type=Path)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--watch", type=int, default=0, metavar="SECONDS")
+    args = parser.parse_args()
+    if args.work.resolve() == args.play.resolve():
+        parser.error("choose a separate work directory")
+    os.nice(5)
+    while True:
+        scan(args.work, args.play, args.root or [HOME], args.workers)
+        if not args.watch:
+            break
+        time.sleep(args.watch)
+
+
+if __name__ == "__main__":
+    main()

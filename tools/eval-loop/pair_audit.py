@@ -210,15 +210,19 @@ def pro_index(play, pair_dir):
             raise ValueError(f"missing pair index for {key}")
         counts["games"] += 1
         for s in prior_pairs(key, g, pairs, counts):
-            e = s["interaction"]
-            p = e["side"]
-            for side in (1, 2) if e["kind"] == "near" else (p,):
-                pair = (unit(e["source"]), unit(e["target"]))
-                if side != p:
-                    pair = pair[::-1]
-                site = perspective(s, side)
-                groups[matchup(g, side), site["role"], pair].append(site)
+            add_reference(groups, g, s)
     return groups, counts
+
+
+def add_reference(groups, g, s):
+    e = s["interaction"]
+    p = e["side"]
+    for side in (1, 2) if e["kind"] == "near" else (p,):
+        pair = (unit(e["source"]), unit(e["target"]))
+        if side != p:
+            pair = pair[::-1]
+        site = perspective(s, side)
+        groups[matchup(g, side), site["role"], pair].append(site)
 
 
 def matchup(g, side):

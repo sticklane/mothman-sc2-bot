@@ -225,12 +225,15 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     header = protocol.decode_replay_header(
         archive.header["user_data_header"]["content"]
     )
-    details = protocol.decode_replay_details(archive.read_file("replay.details"))
+    details_data = archive.read_file("replay.details")
+    if details_data is None:
+        raise ValueError("missing replay details")
+    details = protocol.decode_replay_details(details_data)
     players = [p for p in details["m_playerList"] if p["m_observe"] == 0]
     if len(players) != 2:
         raise ValueError("Expected two players")
     names = [clean(p["m_name"]).split("<sp/>")[-1] for p in players]
-    raw_details, _ = tools.decode_versioned(archive.read_file("replay.details"), 0)
+    raw_details, _ = tools.decode_versioned(details_data, 0)
     version = header["m_version"]
     parts = [version.get(k) for k in ("m_major", "m_minor", "m_revision")]
     game = {
@@ -260,9 +263,10 @@ def parse(path, *, include_uncredited_halls=False, on_tracker_event=None):
     buildings = {}
     shades = {}
     illusions = {}
-    for event in protocol.decode_replay_tracker_events(
-        archive.read_file("replay.tracker.events")
-    ):
+    tracker = archive.read_file("replay.tracker.events")
+    if tracker is None:
+        raise ValueError("missing replay tracker stream")
+    for event in protocol.decode_replay_tracker_events(tracker):
         if on_tracker_event is not None:
             on_tracker_event(event)
         kind = event["_event"].split(".")[-1]
