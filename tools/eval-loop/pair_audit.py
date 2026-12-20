@@ -157,6 +157,21 @@ def simultaneous(xy, centers):
     return points
 
 
+def visible_context(frame, side, xy):
+    bases = set()
+    armies = [Counter(), Counter()]
+    for u in frame.values():
+        if not visible(u) or u[2] in OMIT:
+            continue
+        p = 3 - side if u[1] else side
+        d = math.dist(xy, u[3:5])
+        if d <= 12 and u[2] in HALLS - FLYING_HALLS:
+            bases.add(p)
+        if d <= RADIUS:
+            armies[p - 1][unit(u[2])] += 1
+    return armies, sorted(bases)
+
+
 def attack_pairs(frames, side):
     """First observed active attack for each directed tag pair, independent of kills."""
     seen = set()
@@ -167,17 +182,7 @@ def attack_pairs(frames, side):
                 continue
             a, b = frame[i], frame[j]
             seen.add((i, j))
-            bases = set()
-            armies = [Counter(), Counter()]
-            for u in frame.values():
-                if not visible(u) or u[2] in OMIT:
-                    continue
-                p = 3 - side if u[1] else side
-                d = math.dist(xy, u[3:5])
-                if d <= 12 and u[2] in HALLS - FLYING_HALLS:
-                    bases.add(p)
-                if d <= RADIUS:
-                    armies[p - 1][unit(u[2])] += 1
+            armies, bases = visible_context(frame, side, xy)
             yield perspective(
                 {
                     "loop": t,
@@ -186,7 +191,7 @@ def attack_pairs(frames, side):
                     "tags": [i, j],
                     "pair": [unit(a[2]), unit(b[2])],
                     "armies": armies,
-                    "bases": sorted(bases),
+                    "bases": bases,
                 },
                 side,
             )

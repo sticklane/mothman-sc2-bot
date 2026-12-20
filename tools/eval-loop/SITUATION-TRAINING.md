@@ -2089,3 +2089,47 @@ python3 -B tools/eval-loop/mining_restart.py "$probe" --snapshot "$snapshot" --w
 Read `restart.json`. The diagnostic selects visits with every original worker still visible 20 seconds later, no mining orders and no credited loss of those workers or the hall. It asks SC2 for paths to a point 1.5 tiles from each mineral patch toward its completed hall, within 11 tiles of the hall. A zero path length gives no positive evidence. The route checker separately screens travel to the patch under recorded player vision with 96 loops of recent samples, including worker threats and without the evacuation exception. The checker also tests both directions between the approach point and the near edge of the hall's five by five footprint. This approximates a deposit trip. The actual path and future enemy movement can differ. Sparse history can miss threats.
 
 Each idle worker counts once per visit at each delay. `clear` covers the approach, and `cycle` additionally requires a screened deposit trip. `spare` counts workers with at least one candidate patch and a vacancy at its closest completed hall. `slots` maximizes assignments within the visit. It limits each patch to two workers, subtracts observed mineral targets and caps total assignments at the hall's reported vacancies. It ignores simultaneous demands outside the visit. `options` shows one example per worker and need not be the maximizing allocation. Fields starting with `prior_` repeat the calculation for workers mining before contact. Compare held evacuation orders, camera access and actual commands before attributing a stall to the planner. Keep this retrospective selection out of live policy inputs.
+
+### Does the bot abandon a winnable fight when another one starts?
+
+Start with a completed tracker pass and a staged vision queue as above. Use a fresh study directory for each inventory. This example asks for three simultaneous locations, each with its own 2025 or 2026 pro reference. Choose two through five with `--locations`. Run `--include-2024` in a separate directory to measure additional coverage. Each option records its reference cohort.
+
+```bash
+study=$(mktemp -d "$arena/eval-loop/runtime/checks/parallel.XXXXXX")
+python3 -B tools/eval-loop/parallel_setups.py mine "$work" "$study" --locations 3
+python3 -B tools/eval-loop/parallel_setups.py score "$work" "$study"
+```
+
+The search keeps unit targets and kills with at least two thirds overlap on each side's local combat roster, the same unit pair, local role and matchup. It searches for separated subsets at one tracker loop, keeping alternatives for the visibility check. Centers must be at least 32 map units apart. Each pro example can come from a different game. A tracker event selects the example with hindsight. Keep its result, timestamps, hidden units and pro reference out of policy inputs.
+
+Read `contacts.json` for excluded games and compatible player perspectives. A repeated perspective at another loop counts as another setup. Self play can contribute two views. For priority capture of pending views use the existing queue, worker script and output directory. The following worker exits after the study. It reuses completed captures.
+
+```bash
+podman run --rm --network none --cpus=1 --memory=4g \
+  -v "$work/vision/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$work/vision/out:/out:rw" -v "$study:/study:ro" --entrypoint python3 \
+  docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/archive_vision.py --shard 0 --workers 1 --study /study/contacts.json
+python3 -B tools/eval-loop/parallel_setups.py score "$work" "$study"
+python3 -B tools/eval-loop/parallel_drills.py "$work" "$study"
+```
+
+In `scores.json`, visible requires the correct owners, tags and types at separated sites in one observation before their respective events. Matched also requires that the combat rosters and role still fit the pro references. Workers and halls are recorded separately from combat overlap. Check the actual unit counts. Tracker sampling can miss nearby units. A visible active attack can be automatic. Loss tracks credited deaths of the selected pair over the next 224 loops. A missing kill leaves survival unresolved. Partial views stay out of the totals for complete observations.
+
+The generator uses only matches at the original loop. It translates whole visible field groups to the arena, keeps supported research and rotates every site into the lead position for an isolated control. It standardizes health, energy, objectives and terrain. Check `skipped.json` for bases, unsupported units and spread-out groups. Do not turn a worker evacuation into a hold order. When there are playable scenarios, set `snapshot` to the same frozen compiled bot for both arms.
+
+```bash
+for arm in alone drills
+do
+  mkdir -p "$study/$arm/replays"
+  python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+    --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+    --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 1953 --workers 3 \
+    --scenarios "$study/$arm.json" --out "$study/$arm/arena.json" \
+    --stream-jsonl "$study/$arm/stream.jsonl" --save-replays-dir "$study/$arm/replays"
+done
+python3 -B tools/eval-loop/fight_report.py "$study/drills.json" "$study/comparison.csv" \
+  "$study/drills/arena.json" --alone "$study/alone/arena.json" --follow
+```
+
+Compare only matched starts. Inspect shared move orders, weapon cooldown resets and deaths after leaving the area. A group that withdraws from a losing fight can be making the right decision. Count rotations and repeated seeds as measurements of the same situation.

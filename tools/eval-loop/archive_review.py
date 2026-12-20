@@ -48,7 +48,7 @@ def references(work, keys):
     return {label: matcher(group) for label, group in groups.items()}
 
 
-def review(job, capture, game, data, matchers):
+def validated_frames(job, capture, game, data):
     recorded = capture["game"]
     side, end = job["side"], job["end"]
     if (
@@ -65,6 +65,12 @@ def review(job, capture, game, data, matchers):
         raise ValueError("invalid observation timeline")
     # A terminal SC2 result can arrive before the recorded replay end.
     stop = min(end, max(frames) + STEP)
+    return frames, stop
+
+
+def review(job, capture, game, data, matchers):
+    frames, stop = validated_frames(job, capture, game, data)
+    side = job["side"]
     kills = compare_kills(windows(data, RADIUS), frames, side, stop)
     deaths = {e[4]: e[0] for e in data["events"] if e[1] == "kill"}
     attacks = list(attack_pairs(frames, side))
@@ -76,7 +82,7 @@ def review(job, capture, game, data, matchers):
         line_full=sum(x["lost"] is not None for x in lines),
         line_hall_losses=sum(x["hall_lost"] is True for x in lines),
         parallel_visits=sum(x["parallel"] for x in lines),
-        truncated=int(stop < end),
+        truncated=int(stop < job["end"]),
         kills=len(kills),
         seen_before=sum(e["last_seen"] is not None for e in kills),
         attacks=len(attacks),
