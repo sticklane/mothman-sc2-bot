@@ -83,6 +83,30 @@ def scenarios(
             }
 
 
+# Fixed synthetic probes. Keep the historical case letter in the replay ID.
+APPROACHES = {
+    "roach": ("a", "roach", 5, 1, 11.5, 0),
+    "stalker": ("b", "stalker", 4, 1, 11.5, 0),
+    "marine": ("c", "marine", 8, 1, 11.5, 0),
+    "reinforced": ("d", "roach", 5, 1, 11.5, 4),
+    "front": ("e", "roach", 5, 10, 4, 0),
+    "opposite": ("f", "roach", 5, 1, -11.5, 0),
+}
+
+
+def approaches(case):
+    letter, unit, count, x, y, support = APPROACHES[case]
+    race = {"roach": "Zerg", "stalker": "Protoss", "marine": "Terran"}[unit]
+    for spec in scenarios(long=True, shelter=True, support=support):
+        yield dict(
+            spec,
+            id=spec["id"].replace("guard", letter + unit),
+            enemy_race=race,
+            p2_units=[[unit, count, x, y]],
+            description="A ranged group approaches the main while a second base is mining.",
+        )
+
+
 def stage(folder, rows):
     """Use the same player view as pair_vision with one replay per exercise."""
     dest = folder / "in"
@@ -228,8 +252,9 @@ def trial(folder, spec):
         or game["bases"]["1"][0] != spec["our_race"][0]
     ):
         raise ValueError(f"wrong sides at {path}")
+    attacker = spec["p2_units"][0][0].replace("-", "")
     (start,) = {
-        t for t, p, n, *_ in game["born"] if p == 2 and n == "WidowMineBurrowed" and t
+        t for t, p, n, *_ in game["born"] if p == 2 and n.lower() == attacker and t
     }
     spawns = sorted(
         (t, side, n, x, y)
@@ -271,6 +296,8 @@ def trial(folder, spec):
         tick = row["start_loop"]
         if not frames or tick not in frames or not start <= tick <= start + STEP:
             raise ValueError("need a complete shelter replay at the observed start")
+        if attacker != MINE.replace("-", "") and not row.get("two_base_valid"):
+            raise ValueError(f"invalid two-base setup at {path}")
         sites = row["two_base_setup"]
         extra = {
             # Compare the observed forces and orders independently of the
@@ -319,6 +346,7 @@ def trial(folder, spec):
         "spawns": spawns,
         "lost": workers,
         "lost_224": early_losses,
+        "attackers_lost": sum(p == 2 for p, _ in deaths),
         "marines": expected[2, "marine"],
         "orders": mining_at(frames, max(frames) if shelter else spec["max_loops"]),
         "mining_setup": setup,
@@ -415,6 +443,9 @@ def main():
         help="summarize earlier contacts around pro mine kills",
     )
     parser.add_argument("--players", type=Path, default=OUTPUT / "players.json")
+    parser.add_argument(
+        "--approach", choices=APPROACHES, help="two-base ranged raid with no mines"
+    )
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--paired-mining", action="store_true")
     parser.add_argument(
@@ -466,8 +497,14 @@ def main():
         parser.error("--marines must be positive")
     if args.support and not args.shelter:
         parser.error("--support requires --shelter")
+    if args.approach and (
+        args.paired_mining or args.guards or args.support or args.marines != 3
+    ):
+        parser.error("--approach defines its own armies and mining setup")
     rows = list(
-        scenarios(
+        approaches(args.approach)
+        if args.approach
+        else scenarios(
             args.long,
             args.paired_mining,
             args.guards,
@@ -480,7 +517,7 @@ def main():
         stage(args.stage, rows)
         return
     if not args.baseline:
-        out = args.folder / "mines.json"
+        out = args.folder / ("approaches.json" if args.approach else "mines.json")
         save(out, json.dumps({"schema_version": 3, "scenarios": rows}, indent=2))
         arena = arena_module()
         errors = arena.validate_scenarios(arena.load_scenarios(str(out)))
@@ -507,21 +544,24 @@ def main():
             "differences": diff,
             "same_dispatch": same_dispatch(a, b),
         }
+        if args.approach:
+            results[sid].update(case=args.approach, race=spec["our_race"])
         print(
             sid,
             "worker losses",
             a["lost"],
             b["lost"],
-            "mines cleared",
-            a["cleared"],
-            b["cleared"],
+            "attackers lost" if args.approach else "mines cleared",
+            a["attackers_lost" if args.approach else "cleared"],
+            b["attackers_lost" if args.approach else "cleared"],
             "net",
             a["net"],
             b["net"],
             "differences",
             ",".join(diff) or "none",
         )
-    save(args.folder / "mine-results.json", json.dumps(results, indent=2))
+    filename = "approach-results.json" if args.approach else "mine-results.json"
+    save(args.folder / filename, json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

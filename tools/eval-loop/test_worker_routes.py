@@ -46,6 +46,14 @@ class RouteTests(unittest.TestCase):
     def score(self):
         return recovery(self.frames, 4, 24, self.setup, self.stats)
 
+    def test_first_move_is_observed_per_worker(self):
+        self.frames[4][0][14].append([16, 0])  # queued behind Gather
+        self.frames[8][0][14] = [[16, 0]]
+        self.frames[12][0][14] = [[16, 0]]
+        routes = self.score()["routes"]
+        self.assertEqual(routes[1]["first_move"], 8)
+        self.assertIsNone(routes[2]["first_move"])
+
     def test_departure_and_two_returns_follow_the_same_tag(self):
         result = self.score()
         self.assertEqual(result["arrived"], 1)

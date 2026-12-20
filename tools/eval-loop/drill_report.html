@@ -28,6 +28,8 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <p>Start with two units. Trace what they did before a kill, an order or a spell. Then check whether a drill recreates the surrounding fight.</p></header>
 <div id="cards"></div>
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
+<section id="paths"></section>
+<section id="approaches"></section>
 <section id="repeats"></section>
 <section id="visibility"></section>
 <section id="exposure"></section>
@@ -50,7 +52,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>Movement only</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats,approaches]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -65,7 +67,8 @@ const absentTypes=n(r=>r.recent.available_games===0&&r.recent.status!=='no match
 el('cards').innerHTML=[[recent.games||0,'recent pro games'],[n(r=>acts(r.recent))+' / '+eligible,'drills sharing an action'],[strict,'comparable rosters'],[n(r=>r.recent.parallel_sites),'also under parallel pressure']].map(([v,t])=>'<div class="panel"><b>'+v+'</b>'+t+'</div>').join('');
 el('pairs').innerHTML='<h3>What the old search missed</h3>'+table(['Interaction','Indexed','Outside old sites'],
  [['kill','Credited kill'],['target','Target order'],['product','Spell product'],['near','Nearby pair']].map(([key,title])=>[title,signals[key]||0,signals['outside_'+key]||0]))+
- '<small>Counts are observations. One fight can contain many. Outside means farther than 11 tiles from every old site at the nearest tracker update. Single-unit orders decoded in '+(signals.with_commands||0)+' games.</small>';
+ (signals.tracked_kill?'<p>We have earlier positions for both units at the same loop for '+signals.tracked_kill+' kills and '+(signals.tracked_target||0)+' orders. Two such samples exist for '+(signals.twice_kill||0)+' kills and '+(signals.twice_target||0)+' orders.</p>':'')+
+ '<small>Nearby pairs use the nearest opponent of each type. Counts are observations. One fight can contain many. Outside means farther than 11 tiles from every old site at the nearest tracker update. Single-unit orders decoded in '+(signals.with_commands||0)+' games.</small>';
 el('gaps').innerHTML='<h3>Why a roster can miss</h3>'+table(['Recent pro evidence','Drills'],[
  ['Matchup absent',missing],['Types never recorded together in one game',absentTypes],
  ['Types in one game, no local match',eligible-missing-absentTypes-strict],['Comparable local roster',strict]])+
@@ -82,6 +85,89 @@ function pairHistory(points){
   const order=([ab,dest,tag,name])=>esc(({16:'Move',23:'Attack',166:'Gather',167:'Return cargo',295:'Gather',296:'Return cargo',298:'Gather',299:'Return cargo',1183:'Gather',1184:'Return cargo',3666:'Gather',3667:'Return cargo'})[ab]||ab)+(tag?' · '+esc(name||dest)+' #'+tag:'');
   return '<div style="max-height:320px;overflow:auto">'+table(['Loops before','Orders','Distance','Opponent','Worker'],points.slice().reverse().map(([dt,type,x,y,u,v,orders])=>[
    dt,orders.map(order).join(', ')||'Idle',type?Math.hypot(x-u,y-v).toFixed(1):'',type?esc(type)+' ('+x+', '+y+')':'Out of view','('+u+', '+v+')']))+'</div>';
+}
+const paths=data.cohorts.recent.paths||[];
+if(paths.length){
+ const title=e=>e.source+' '+(e.kind==='kill'?'killed':'targeted')+' '+e.target+' · '+e.players[e.side-1]+' vs '+e.players[2-e.side]+' · '+e.map+' · loop '+e.loop;
+ el('paths').innerHTML='<h2>Which unit closed the distance?</h2><div class="panel">'+
+  '<div class="tools"><input type="search" id="pathSearch" placeholder="Unit, player or tag" aria-label="Find a pro interaction"><span id="pathCount"></span></div>'+
+  '<select id="pathChoice" aria-label="Pro interaction"></select><div id="pathDetails"></div>'+
+  '<small>Only recent orders and kills with two earlier position reports for both units. The tracker samples world positions at whole tiles. Lines connect observations. They cannot establish the route, who had vision or why a player moved.</small></div>';
+ function showPath(){
+  const e=paths[el('pathChoice').value];
+  if(!e){el('pathDetails').textContent='No matching pair';return;}
+  const points=e.before.flat(),xs=points.map(p=>p[1]),ys=points.map(p=>p[2]);
+  const scale=188/Math.max(1,Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys));
+  const X=p=>150+scale*(p[1]-(Math.min(...xs)+Math.max(...xs))/2);
+  const Y=p=>114-scale*(p[2]-(Math.min(...ys)+Math.max(...ys))/2);
+  const names=[e.source,e.target],colors=['#08786c','#ab410d'];
+  const plot=e.before.map(([a,b],i)=>'<g stroke="'+colors[i]+'" stroke-width="2"><line x1="'+X(a)+'" y1="'+Y(a)+'" x2="'+X(b)+'" y2="'+Y(b)+'"/>'+
+    [a,b].map((p,k)=>'<circle cx="'+X(p)+'" cy="'+Y(p)+'" r="5" fill="'+(k?colors[i]:'white')+'"/>').join('')+'</g>').join('');
+  const rows=e.before.map(([a,b],i)=>['<b style="color:'+colors[i]+'">'+esc(names[i])+' #'+e.tags[i]+'</b>',a.slice(1).join(', '),b.slice(1).join(', '),Math.hypot(b[1]-a[1],b[2]-a[2]).toFixed(1)]);
+  const [a,b]=e.separation;
+  el('pathDetails').innerHTML='<p>'+esc(title(e))+' · Patch '+esc(e.patch)+'</p><div class="grid"><div>'+
+    '<svg viewBox="0 0 300 228" width="100%" style="max-width:340px" role="img" aria-label="Earlier and later positions">'+plot+'</svg><br><small>Open circles show earlier positions. Filled circles show later positions.</small></div><div>'+
+    '<p>Separation changed from '+a[1]+' to '+b[1]+' tiles. The last sample was '+(e.loop-b[0])+' loops before the event.</p>'+
+    table(['Unit','Loop '+a[0],'Loop '+b[0],'Net tiles'],rows)+'<small style="overflow-wrap:anywhere">'+esc(e.key)+'</small></div></div>';
+ }
+ function findPaths(){
+  const terms=el('pathSearch').value.toLowerCase().trim().split(/\s+/);
+  const options=paths.map((e,i)=>{
+   const text=(title(e)+' '+e.tags.join(' ')+' '+e.key).toLowerCase();
+   return terms.every(t=>text.includes(t))?'<option value="'+i+'">'+esc(title(e))+'</option>':'';
+  }).filter(Boolean);
+  el('pathCount').textContent=options.length+' of '+paths.length;
+  el('pathChoice').innerHTML=options.join('');showPath();
+ }
+ el('pathSearch').oninput=findPaths;el('pathChoice').onchange=showPath;findPaths();
+}
+if(approaches?.length){
+ const comparable=r=>!Object.keys(r.differences).length;
+ const rows=approaches.filter(comparable);
+ const names={roach:'5 Roaches',reinforced:'5 Roaches with defenders at natural',front:'5 Roaches at front',opposite:'5 Roaches on other flank',stalker:'4 Stalkers',marine:'8 Marines'};
+ const label=r=>esc(r.batch)+' · '+esc(r.race)+' · '+esc(names[r.case]||r.case);
+ const first=(a,field)=>{
+  const ticks=Object.values(a.recovery.routes).filter(w=>w.origin==='main'&&w[field]!=null).map(w=>w[field]);
+  return ticks.length?Math.min(...ticks)-a.shelter_setup[0]:'—';
+ };
+ const delta=(r,f)=>[r.baseline,r.candidate].map(f).join(' → ');
+ const byRace=['Protoss','Terran','Zerg'].flatMap(race=>{
+  const raids=rows.filter(r=>r.race===race&&['roach','reinforced','front','opposite'].includes(r.case));
+  if(!raids.length)return [];
+  const totals=f=>['baseline','candidate'].map(arm=>raids.reduce((sum,r)=>sum+f(r[arm]),0)).join(' → ');
+  return [[race,raids.length,totals(a=>a.lost),totals(a=>a.recovery.delivered),totals(a=>a.minerals),totals(a=>a.attackers_lost)]];
+ });
+ const histories=rows.flatMap(r=>['baseline','candidate'].flatMap(arm=>
+   Object.entries(r[arm].recovery.routes).filter(([,w])=>w.origin==='main').map(([tag,w])=>{
+    const death=r[arm].contacts.find(c=>c.side===2&&String(c.tags[1])===tag);
+    return {r,arm,tag,w,death};
+   })));
+ el('approaches').innerHTML='<h2>Do miners escape early enough to mine again?</h2>'+
+  '<p>'+rows.length+' of '+approaches.length+' paired raids matched at setup and duration. Each cell runs from baseline to candidate. A different outcome can occur even with identical starts.</p>'+
+  (byRace.length?'<h3>Roach attacks by defending race</h3>'+table(['Race','Pairs','Workers lost','Mining again','Minerals','Roaches killed'],byRace):'')+
+  '<h3>Individual raids and controls</h3>'+
+  table(['Run and defenders','First Move','First damage','Workers lost','Mining again','Hall lost','Minerals'],rows.map(r=>[
+   label(r),delta(r,a=>first(a,'first_move')),delta(r,a=>first(a,'first_damage')),delta(r,a=>a.lost),
+   delta(r,a=>a.recovery.delivered),delta(r,a=>a.hall_lost?'Yes':'No'),delta(r,a=>a.minerals)]))+
+  '<small>Times are loops since setup for the first observed Move order and health or shield loss among original main workers. These can involve different workers. Mining again counts surviving main workers who delivered minerals at the natural. Total losses and minerals cover both bases.</small>';
+ if(histories.length){
+  el('approaches').insertAdjacentHTML('beforeend','<div class="panel"><select id="approachWorker" aria-label="Worker to trace">'+histories.map(({r,arm,tag,w},i)=>
+   '<option value="'+i+'">'+label(r)+' · '+arm+' #'+esc(tag)+' · '+(w.alive?'Survived':'Lost')+'</option>').join('')+'</select><div id="approachHistory"></div></div>');
+  function trace(){
+   const {w,death}=histories[Number(el('approachWorker').value)];
+   const e=w.encounter;
+   el('approachHistory').innerHTML='<p>First observed Move at loop '+(w.first_move??'—')+' · First damage '+(w.first_damage??'—')+' · Deliveries '+w.deliveries.length+'</p>'+
+    (death?'<p>Credited killer · '+esc(death.source)+' #'+death.tags[0]+' at loop '+death.loop+'</p>'+pairHistory(death.leadup):
+     e?'<p>Observed opponent · '+esc(e.type)+' #'+e.enemy+' at loop '+e.tick+' ('+esc(e.evidence)+'). Proximity alone cannot identify a shooter.</p>'+pairHistory(e.leadup):'No observed contact');
+  }
+  const largest=rows.reduce((r,s)=>s.candidate.lost-s.baseline.lost>r.candidate.lost-r.baseline.lost?s:r);
+  const lost=histories.findIndex(h=>h.r===largest&&h.arm==='candidate'&&h.death);
+  if(lost>=0&&largest.candidate.lost>largest.baseline.lost){
+   el('approachWorker').value=String(lost);
+   el('approachWorker').insertAdjacentHTML('beforebegin','<p>Largest increase in losses · '+label(largest)+' · '+delta(largest,a=>a.lost)+' workers</p>');
+  }
+  el('approachWorker').onchange=trace;trace();
+ }
 }
 if(repeats?.games.length){
  const games=[...repeats.games].sort((a,b)=>b.visits.filter(v=>v.death_near_target).length-a.visits.filter(v=>v.death_near_target).length);
@@ -486,10 +572,11 @@ function interactions(v){
   const [a,b]=e.before;
   const prior=e.prior?'Earlier '+esc(e.prior[1])+' at loop '+e.prior[0]+'. ':'';
   const range=e.range?'Distance changed from '+e.range[1]+' to '+e.range[2]+' tiles since loop '+e.range[0]+'. ':'';
+  const gap=e.separation?.length?'Earlier separation by loop · '+e.separation.map(([t,d])=>t+' ('+d+' tiles)').join(' → ')+'. ':'';
   const trail=(name,pts)=>pts.length?esc(name)+' · '+pts.map(([t,x,y])=>'loop '+t+' ('+x+', '+y+')').join(' → '):'';
   return '<p>Example · <b>'+esc(e.source)+' '+({product:'created',kill:'killed',target:'targeted',near:'near'})[e.kind]+' '+esc(e.target)+'</b> · '+events+' observations across all compatible pairs in '+games+' games<br>'+
    esc(e.players[e.side-1])+' vs '+esc(e.players[2-e.side])+' · '+esc(e.map)+' · loop '+e.loop+' · patch '+esc(e.patch)+'<br>'+
-   '<small>'+prior+range+[trail(e.source,a),trail(e.target,b)].filter(Boolean).join('<br>')+'<br>'+esc(e.key)+'</small></p>';
+   '<small>'+prior+range+gap+[trail(e.source+' #'+e.tags[0],a),trail(e.target+' #'+e.tags[1],b)].filter(Boolean).join('<br>')+'<br>'+esc(e.key)+'</small></p>';
  }).join('');
 }
 function render(){

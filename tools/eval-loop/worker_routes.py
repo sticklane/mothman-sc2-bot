@@ -51,6 +51,7 @@ def recovery(frames, start, stop, setup, stats):
                 "encounter": None,
                 "arrival": None,
                 "first_damage": None,
+                "first_move": None,
                 "deliveries": [],
             }
     if Counter(r["origin"] for r in routes.values()) != {
@@ -77,6 +78,8 @@ def recovery(frames, start, stop, setup, stats):
                 continue
             if len(w) < 16 or type(w[15]) is not bool:
                 raise ValueError("missing player cargo observation")
+            if row["first_move"] is None and w[14] and w[14][0][0] == 16:
+                row["first_move"] = tick
             old = before.get(tag)
             damaged = old is not None and w[8] < old[8]
             if damaged and row["first_damage"] is None:

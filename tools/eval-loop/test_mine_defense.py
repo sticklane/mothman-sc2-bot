@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mine_defense import (
+    APPROACHES,
+    approaches,
     compare,
     contacts,
     guard_losses,
@@ -20,6 +22,22 @@ from mine_defense import (
 
 
 class MineDefenseTests(unittest.TestCase):
+    def test_approaches(self):
+        rows = [r for case in APPROACHES for r in approaches(case)]
+        self.assertEqual(len({r["id"] for r in rows}), 18)
+        for row in rows:
+            self.assertEqual(row["p1_natural_units"][0][1], 8)
+            self.assertEqual(row["max_loops"], 1120)
+            (attackers,) = row["p2_units"]
+            self.assertEqual(
+                row["enemy_race"],
+                {"roach": "Zerg", "stalker": "Protoss", "marine": "Terran"}[
+                    attackers[0]
+                ],
+            )
+        for row in approaches("reinforced"):
+            self.assertEqual(len(row["p1_natural_units"]), 2)
+
     def test_variants(self):
         short = list(scenarios())
         long = list(scenarios(long=True))

@@ -397,7 +397,8 @@ def recent_runs(folder, catalog):
     return last
 
 
-def cohort(play, keys, index, pair_dir=None):
+def cohort(play, keys, index, pair_dir=None, *, trace_pairs=False):
+    paths = []
     evidence = Evidence()
     counts = Counter()
     stats = Counter()
@@ -421,6 +422,18 @@ def cohort(play, keys, index, pair_dir=None):
             if has_orders is not None:
                 counts["games"] += 1
                 counts["with_commands"] += has_orders
+        if trace_pairs:
+            paths.extend(
+                dict(
+                    e,
+                    key=key,
+                    players=game["names"],
+                    map=game["map"],
+                    patch=game["patch"],
+                )
+                for e in pairs
+                if len(e.get("separation", [])) == 2
+            )
         sites = list(contacts(key, game, raw, pairs))
         evidence.record(key, game, pairs, sites, unit, counts, RADIUS)
         for scene in sites:
@@ -444,6 +457,7 @@ def cohort(play, keys, index, pair_dir=None):
         evidence,
         {
             "interactions": counts,
+            "paths": paths,
             "counts": stats,
             "products": effects,
             "local_effect_sites": local_effects,
@@ -564,7 +578,11 @@ def audit(catalog, play, index, runs, pair_dir=None):
         }
     for label, years in (("recent", (2025, 2026)), ("2024", (2024,))):
         group, evidence, stats = cohort(
-            play, sorted(k for k, y in keys.items() if y in years), index, pair_dir
+            play,
+            sorted(k for k, y in keys.items() if y in years),
+            index,
+            pair_dir,
+            trace_pairs=label == "recent",
         )
         result["cohorts"][label] = stats
         stats["matchups"] = {m: len(sites) for m, sites in group.items()}

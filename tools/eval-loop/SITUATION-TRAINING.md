@@ -1537,7 +1537,7 @@ In the Dec 19 check under `line-1545`, both builds matched the first change in t
 
 The drill comparison above builds a replay hash index in `pairs/`. Reuse it when adding games. Each event links the full index and recycle bits of two units. A credited kill gives the victim and killer, even for a projectile that outlives its source. A targeted order requires one unambiguous selected unit and an enemy tag. Unknown selections and builds without a command decoder stay unclassified. Repeated targets can produce many orders. A named spell product links the creator to the spawned object. It does not identify who took damage.
 
-Look at the preceding two position reports within 480 loops and earlier events for that pair. A change in separation needs the same tags at both times. Check each unit's path before inferring pursuit or retreat. The nearest opposing neighbor within 11 tiles can suggest a place to look even when nobody dies. Proximity alone establishes neither vision nor combat.
+Look at the preceding two position reports within 480 loops and earlier events for that pair. A change in separation needs the same tags at both times. Check each unit's path before inferring pursuit or retreat. The nearest opponent of each type within 11 tiles can suggest a place to look even when nobody dies. Proximity alone establishes neither vision nor combat.
 
 The report keeps the old casualty samples, adds disjoint local samples around interactions and checks the same roster criteria. The interaction filter can also find relevant pairs in very different armies. For example, review a Reaper attacking a worker even when an unrelated army is fighting elsewhere. Check role, other threats, reinforcements, terrain and upgrades before using an example as a drill. Spell generation now requires the actual creator to be in the starting sample. Keep trials with inconsistent spawn loops in `spell-exclusions.json` and out of the denominator.
 
@@ -1740,3 +1740,34 @@ In `pursuit-1759/early` the same 32 pairs yielded 15,967 observations from 41 ga
 The **Two steps earlier, no exit later** selector includes all outcomes. It found 13 baseline workers, eight lost, and 17 candidate workers, 12 lost. Nine candidate losses near the target came from four games. No observed mobile shooter covered the proposed endpoints at estimated arrival for these nine. Across all 103 later two-step choices on the candidate, the original attacker covered five endpoints and tracking was incomplete for 20. Another attacker covered one of the other 78.
 
 Start with Drone 88080389 at loop 21464 against PolyMorph. Check the earlier approach before trying a new destination. Keep all workers sharing an order together in validation, and split games by replay before learning. These cases were selected on a later repeat. Test the decision on fresh raids including workers who never receive a second order before changing live tactics.
+
+### Who closed the distance?
+
+Run the drill comparison and report commands above. Open the paths section in drills.html. Search by player, map, unit, full tag or replay key. Each result starts at a credited kill or a single-unit target order and walks back through the two tags. Both units must have tracker positions at the same two earlier ticks within 480 loops. The diagram connects recorded endpoints. Whole-tile positions do not establish the route, vision, spell impact or intent. The nearest-opponent search keeps one neighbor of each type per unit. A direct event can recover a pair even when neither was on that shortlist.
+
+In the 66 recent games, 6,613 of 25,127 kills and 52 of 432 targeted orders had at least one synchronized earlier sample. Two samples were available for 815 kills and eight orders. Search for Roach SCV 117178369 on Ultralove. Between loops 12480 and 12720, the Roach went from (87,143) to (87,145) and the SCV from (96,132) to (84,149). The kill followed at 12724. Include miners moving into danger when designing a drill. The killer's tag belongs only in the review.
+
+Against the previous published comparison, 194 of 303 combat drills became 198 with movement evidence. The additions were two High Templar and Marine cases, a burrowed Lurker and Marine case and a Cyclone and Roach case. Direct actions stayed at 231, comparable rosters at 38. Keep the 603 games from 2024 separate.
+
+### Check how early workers leave a raid
+
+Use the two-arm mining procedure above. For each case choose a fresh study directory under the comparison directory, set the score command below and pass approaches.json as the scenario catalog. Preserve the same seed, map and spawn for both arms. Run the same stage, observer and comparison steps. The final command writes approach-results.json. Regenerate drills.html to inspect the matched pairs and individual workers.
+
+```bash
+case_name=roach
+study="$out/approaches/$seed-$case_name"
+mkdir -p "$study"
+score=(python3 -B tools/eval-loop/mine_defense.py "$study" --approach "$case_name")
+"${score[@]}" > "$study/ids"
+# Run both arms and capture player vision as in the mining procedure.
+"${score[@]}" --baseline "$study/baseline" --candidate "$study/candidate"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+Use roach, front and opposite for different directions, reinforced for four supply of defenders at the natural, and marine and stalker as controls. These are synthetic attacks on two mining bases. A first Move is the first sample of an active order among main workers. It can be unrelated to combat. Inspect the selected worker's orders, first damage, survival and deliveries. Compare total income and hall losses too. A worker who survives without returning to mining can still leave the economy worse off.
+
+In the Dec 19 study under `approach-1817`, the experimental bot counted visible ground shooters already in range of miners before 4:30. The existing checks for a group, local defenders and a safer hall still applied. The experiment stayed out of production. The 66 recent pro games included 228 worker kills by Roaches across 20 games, none before 4:30. This early attack tests a vulnerability. Those kills cannot tell us how often pros escaped before taking damage.
+
+The 84 SC2 drills covered 42 pairs. All 12 east pairs on seed 8182 differed in mining setup. Exclude those even when the result looks favorable. Six Marine and Stalker controls had unchanged first Move timing. For the 24 west Roach pairs on seeds 8181 and 8183, the first observed main worker Move was earlier in all 24. Worker losses fell in 14, tied in four and increased in six. Total losses fell from 146 to 111, mineral income rose from 13,090 to 13,450 and Roaches killed fell from 15 to seven. Protoss lost 47 versus 23 miners, Terran 45 versus 33 and Zerg 54 versus 55. These are paired drill observations with variation even in controls.
+
+Open the approaches section and inspect batch 3f, Zerg. The candidate had all 16 Drones on Move by loop 64. The nearest of those Drones to the natural went from 23.2 tiles at loop 60 to 35.2 at loop 200. None reached it. Ten baseline Drones reached the natural and delivered. Test whether the first safe step still leaves a connected path to a mining base before trying earlier evacuation again. Preserve the unfavorable pair and its original fog of war.

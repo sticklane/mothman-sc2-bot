@@ -37,10 +37,26 @@ def render(folder):
     ]
     if len({game["sha"] for game in exposure}) != len(exposure):
         raise ValueError("duplicate replay in mine exposure report")
+    approaches = [
+        dict(batch=path.parent.name, **row)
+        for path in sorted((folder / "approaches").glob("*/approach-results.json"))
+        for row in json.loads(path.read_text()).values()
+    ]
     repeats = folder / "repeated/repeated.json"
     review = read("repeated/repeated.json") if repeats.is_file() else None
     payload = json.dumps(
-        [data, probes, lines, sight, excluded, mines, pro_mines, exposure, review],
+        [
+            data,
+            probes,
+            lines,
+            sight,
+            excluded,
+            mines,
+            pro_mines,
+            exposure,
+            review,
+            approaches,
+        ],
         separators=(",", ":"),
     ).replace("<", r"\u003c")
     html = Path(__file__).with_name("drill_report.html").read_text()

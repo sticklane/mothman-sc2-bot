@@ -24,7 +24,10 @@ def form(u, t):
 
 
 def proximity(positions, radius):
-    """Nearest opposing neighbor of each unit. This does not establish vision."""
+    """Keep the nearest opponent of each type, including screens in front of shooters.
+
+    This is a bounded set of leads. It cannot establish player vision.
+    """
     sides = [[], []]
     for tag, (p, n, x, y) in positions.items():
         if n not in OMIT and p in (1, 2):
@@ -38,7 +41,7 @@ def proximity(positions, radius):
             if d > radius**2:
                 continue
             pair = (d, a, b, (x + u) / 2, (y + v) / 2)
-            for i in (a, b):
+            for i in ((a, positions[b][1]), (b, positions[a][1])):
                 if i not in closest or pair < closest[i]:
                     closest[i] = pair
     return sorted(set(closest.values()))
@@ -106,6 +109,16 @@ def windows(data, radius):
                         round(math.dist(samples[t][a][2:], samples[t][b][2:]), 2),
                     ]
                     break
+        # Look up the exact pair independently of the proximity shortlist.
+        # Only compare positions from the same tick, strictly before the event.
+        separation = []
+        if kind in ("kill", "target"):
+            previous_xy = {pt[0]: pt[1:] for pt in before[0]}
+            separation = [
+                [tick, round(math.dist(previous_xy[tick], (x0, y0)), 2)]
+                for tick, x0, y0 in before[1]
+                if tick in previous_xy
+            ]
         pair = tuple(sorted((a, b))) if b is not None else None
         prev = previous.get(pair)
         if pair and kind != "product":
@@ -120,6 +133,7 @@ def windows(data, radius):
             "xy": [x, y],
             "before": before,
             "range": delta,
+            "separation": separation,
             "caster_xy": samples.get(t // STRIDE * STRIDE, {}).get(a, [None, None])[2:]
             if kind == "product"
             else None,
@@ -208,6 +222,10 @@ class Evidence:
                 stats["outside_" + k] += 1
             if e["range"]:
                 stats["earlier_distance"] += 1
+            if e.get("separation"):
+                stats["tracked_" + k] += 1
+                if len(e["separation"]) > 1:
+                    stats["twice_" + k] += 1
             if all(e["before"]):
                 stats["earlier_both"] += 1
             if k == "near" and not e["range"]:
@@ -220,6 +238,7 @@ class Evidence:
                 r[0] += 1
                 r[1].add(key)
                 rank = (
+                    len(e.get("separation", [])),
                     bool(e["prior"]),
                     sum(bool(x) for x in e["before"]),
                     not covered,

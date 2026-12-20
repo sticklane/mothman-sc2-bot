@@ -53,6 +53,36 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual([s["origin"] for s in sites], ["near"])
         self.assertIsNone(sites[0]["loss"])
 
+    def test_opponents_behind_a_screen(self):
+        # Each of the original units now has another, closer opponent.
+        self.data["units"].update(
+            {
+                12: [2, 1, "Zergling", 1, 1, None, []],
+                13: [1, 1, "Marine", 2, 1, None, []],
+            }
+        )
+        self.data["positions"].extend([[480, 12, 11, 20], [480, 13, 14, 20]])
+        events = list(windows(self.data, 11))
+        self.assertTrue(
+            any(e["kind"] == "near" and e["tags"] == [10, 11] for e in events)
+        )
+        # If both screens have the same types as the pair, the shortlist
+        # misses it. The credited event must still recover the exact tags.
+        self.data["units"][12][2] = "Drone"
+        self.data["units"][13][2] = "Reaper"
+        events = list(windows(self.data, 11))
+        self.assertFalse(
+            any(e["kind"] == "near" and e["tags"] == [10, 11] for e in events)
+        )
+        self.assertEqual(events[-1]["separation"], [[240, 12], [480, 5]])
+
+    def test_only_synchronized_positions_before_the_order(self):
+        self.data["positions"][1][0] = 241
+        self.data["events"][0][0] = 480
+        order, _, kill = windows(self.data, 11)
+        self.assertEqual(order["separation"], [])
+        self.assertEqual(kill["separation"], [[480, 5]])
+
     def test_slot_reuse(self):
         def event(t, kind, **fields):
             return dict(_event=kind, _gameloop=t, **fields)
