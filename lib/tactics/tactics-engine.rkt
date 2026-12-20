@@ -418,7 +418,9 @@
                [(vector? raw) (list raw)]
                [else '()])))
      (define door (confirmed-natural-door fp natural-wall))
-     (define guard (and (not door) (occupied-wall-guard fp)))
+     (define guard
+       (and (not door)
+            (occupied-wall-guard fp (eq? (macro-tactical-intent-posture intent) 'defend-rush))))
      (define situation-key (cons (or door guard) (owm-recent-hidden-contacts owm frame)))
      (define (worker-raids)
        (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq))

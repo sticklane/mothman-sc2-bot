@@ -20,7 +20,7 @@
          racket/math
          racket/set
          "../sc2-game-constants.rkt"
-         (only-in "../sc2-pathing.rkt" balanced-ground-point)
+         (only-in "../sc2-pathing.rkt" balanced-ground-point grid-cell-positive?)
          "../perception/frame-perception.rkt"
          (only-in "../sc2-common.rkt" unit-in-stasis?)
          "../opponent-world-model.rkt"
@@ -823,9 +823,71 @@
               (open-wall-point? ag door)
               door))))
 
+(define (gateway-screen-point fp power gate home)
+  (define px (rec-x power))
+  (define py (rec-y power))
+  (define dx (- (rec-x gate) px))
+  (define dy (- (rec-y gate) py))
+  (define across? (> (abs dx) (abs dy)))
+  (define span (if across? dx dy))
+  (define edge (wall-bldg-half-size 'pylon))
+  (define half (wall-bldg-half-size 'gateway))
+  (define gap (- (abs span) half edge))
+  (define bx (rec-x home))
+  (define by (rec-y home))
+  (and (<= 1.0 gap 2.0) ; physics: one or two tiles between facing edges
+       (<= (abs (if across? dy dx)) half)
+       (not (fp-active-enemy-combat-within? fp bx by EARLY-WIPE-CORE-TH-BREACH-DIST))
+       (let ([wave (fp-grid-query-radius (frame-perception-enemy-ground-grid fp)
+                                         px py SIM-ENGAGE-HORIZON-TILES #:include-bldgs? #f)])
+         (and (pair? wave)
+              (for/and ([e (in-list wave)]) (memq (fp-entry-sym e) '(zergling zealot)))
+              (let ()
+                ;; Face the opening until runners turn the far corner.
+                ;; Meet them on the side of the Pylon closest to home.
+                (define front (argmin (lambda (e) (dist2d px py (rec-x e) (rec-y e))) wave))
+                (define direction (if (positive? span) 1.0 -1.0))
+                (define approach (if across? (- (rec-x front) px) (- (rec-y front) py)))
+                (define around? (< (* direction approach) (- edge)))
+                (define step (* direction (if around? (- edge) (+ edge (* 0.5 gap)))))
+                (define toward-home (if across? (- by py) (- bx px)))
+                (define side
+                  (if around?
+                      (* (if (positive? toward-home) 1.0 -1.0)
+                         (+ edge (sim-unit-profile-radius (lookup-sim-unit-profile 'zealot))))
+                      0.0))
+                (define x (+ px (if across? step side)))
+                (define y (+ py (if across? side step)))
+                (define inside (- (dist2d x y bx by) 1.0)) ; physics: a runner one tile past the post
+                (define walk (frame-perception-pathing-ref fp))
+                (and (for/and ([e (in-list wave)])
+                       (> (dist2d (rec-x e) (rec-y e) bx by) inside))
+                     (or (not walk) (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
+                     (open-wall-point? (frame-perception-ally-all-grid fp) (cons x y))
+                     (cons x y)))))))
+
+;; A newly trained Zealot can use its producer and Pylon as cover
+;; before a complete wall exists. Never assume the entrance is sealed.
+(define (gateway-guard fp)
+  (define grid (frame-perception-ally-all-grid fp))
+  (define (ready-nearby sym x y radius)
+    (fp-grid-nearest grid x y radius
+                     #:pred (lambda (e)
+                              (and (eq? (fp-entry-sym e) sym)
+                                   (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 1.0)))))
+  (define halls (frame-perception-ally-ths fp))
+  (and (= (length halls) 1) (= (fp-ally-count fp 'zealot) 1)
+       (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
+                #:when (eq? (rec-sym u) 'zealot))
+         (define tag (hash-ref (rec-hash u) 'id #f))
+         (define p (ready-nearby 'pylon (rec-x u) (rec-y u) 3.0)) ; physics: adjacent to the power source
+         (define g (and p (ready-nearby 'gateway (rec-x p) (rec-y p) 5.0))) ; physics: facing 2x2 and 3x3 sides
+         (define post (and g (gateway-screen-point fp p g (car halls))))
+         (and tag post (cons tag post)))))
+
 ;; The production line may have a defender between two finished buildings
 ;; even without a planned natural. Preserve only an occupied position.
-(define (occupied-wall-guard fp)
+(define (occupied-wall-guard fp [rush? #f])
   (define ag (frame-perception-ally-all-grid fp))
   (define eg (frame-perception-enemy-ground-grid fp))
   (define (side? e)
@@ -879,12 +941,13 @@
        (pair? (frame-perception-ally-workers fp))
        (or (positive? (fp-ally-count fp 'adept)) (positive? (fp-ally-count fp 'zealot)))
        (or (positive? (fp-enemy-count fp 'zergling)) (positive? (fp-enemy-count fp 'zealot)))
-       (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
-                #:when (memq (rec-sym u) '(adept zealot)))
-         (define x (rec-x u))
-         (define y (rec-y u))
-         (define tag (hash-ref (rec-hash u) 'id #f))
-         (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))))
+       (or (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
+                    #:when (memq (rec-sym u) '(adept zealot)))
+             (define x (rec-x u))
+             (define y (rec-y u))
+             (define tag (hash-ref (rec-hash u) 'id #f))
+             (and tag (flanked? x y (rec-sym u)) (screening? x y) (cons tag (cons x y))))
+           (and rush? (gateway-guard fp)))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))
