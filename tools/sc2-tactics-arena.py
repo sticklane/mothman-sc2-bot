@@ -1758,6 +1758,8 @@ class SkirmishSpec:
     paired_mining: bool = False  # Compare the first combat observation across isolated runs.
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
+    p1_reinforce_loop: int | None = None  # add a second defender at the original spawn
+    p2_raid_pairs: list[list] = field(default_factory=list)  # [loop, dx, dy] after the initial split
     p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
     p2_feint_loops: int | None = None  # zero runs the direct attack control
@@ -2892,6 +2894,8 @@ def split_raid_orders(spec, attackers, visible, fallback, evidence, loop):
         targets = [e for e in visible if e.unit_type == UNIT_IDS[kind]
                    and (not second or e.tag == secondary["target_tag"])]
         if len(targets) == 1:
+            if spec.p2_raid_pairs:
+                log.setdefault("objective_xy", (targets[0].pos.x, targets[0].pos.y))
             log.setdefault("target_tag", targets[0].tag)
             log.setdefault("tags", [u.tag for u in group])
             if all(u.orders and u.orders[0].target_unit_tag == log["target_tag"]
@@ -2902,6 +2906,49 @@ def split_raid_orders(spec, attackers, visible, fallback, evidence, loop):
         if choices:
             target = min(choices, key=lambda e: sum(distance(u, e) for u in group))
             yield [u.tag for u in group], target.tag
+        elif not visible and spec.p2_raid_pairs and "objective_xy" in log:
+            # The guard can lead the pack out of vision of the wall. Search
+            # the last observed objective without looking up a hidden unit.
+            log.setdefault("return_loop", loop)
+            yield [u.tag for u in group], log["objective_xy"]
+
+
+def observe_raid_pair(attackers, evidence, elapsed):
+    """Read fresh tags from the attacking player's observation, including units in defender fog."""
+    waves = evidence.get("pairs")
+    if not waves or elapsed != waves[-1]["requested"]:
+        return
+    wave = waves[-1]
+    known = set(evidence["tags"]) | set(evidence["secondary"]["tags"])
+    for earlier in waves[:-1]:
+        known.update(earlier["tags"])
+    fresh = [u for u in attackers if u.tag not in known and u.unit_type == UNIT_IDS["zergling"]]
+    if len(fresh) != 2:
+        raise ValueError("missing or ambiguous Zergling pair")
+    wave.update(arrived=elapsed, tags=[u.tag for u in fresh], value=units_total_value(fresh),
+                xy=[[u.pos.x, u.pos.y] for u in fresh])
+
+
+def reinforce_raid(obs, evidence, elapsed, arrival):
+    """Request a second Zealot once. Confirm its tag and location on the next observation."""
+    own = {u.tag: u for u in obs.raw_data.units if u.alliance == 1 and u.unit_type == UNIT_IDS["zealot"]}
+    original, = evidence["spawn"]
+    if elapsed == arrival - 4:
+        evidence["relief"] = {"requested": arrival, "prior": list(own)}
+        return evidence["spawn"][original]
+    log = evidence.get("relief")
+    if log is None:
+        return
+    if elapsed == arrival:
+        fresh = own.keys() - set(log["prior"])
+        if len(fresh) != 1:
+            raise ValueError("missing or ambiguous reinforcement")
+        unit = own[fresh.pop()]
+        log.update(tag=unit.tag, arrived=elapsed, x=unit.pos.x, y=unit.pos.y,
+                   initial_hp_shield=unit.health + unit.shield,
+                   core_at_arrival=evidence["final_hp_shield"],
+                   guard_at_arrival=int(original) in own, value=units_total_value([unit]))
+    log.update(original_alive=int(original) in own, reinforcement_alive=log.get("tag") in own)
 
 
 def observe_split_raid(obs, evidence, elapsed):
@@ -2909,9 +2956,12 @@ def observe_split_raid(obs, evidence, elapsed):
     if elapsed == 0:
         evidence["spawn"] = {str(u.tag): {"x": u.pos.x, "y": u.pos.y} for u in own.values()
                              if u.unit_type in COMBAT_IDS and u.unit_type not in STRUCTURE_IDS}
-    # Keep order transitions for the original defenders. A sample of the
+    # Keep order transitions for each defender. A sample of the
     # first accepted move alone misses the withdrawal after a hold.
-    for key in evidence.get("spawn", {}):
+    defenders = list(evidence.get("spawn", {}))
+    if "tag" in evidence.get("relief", {}):
+        defenders.append(str(evidence["relief"]["tag"]))
+    for key in defenders:
         unit = own.get(int(key))
         if unit is None:
             continue
@@ -2928,6 +2978,8 @@ def observe_split_raid(obs, evidence, elapsed):
         if "target_tag" in group:
             target = own.get(group["target_tag"])
             group["final_hp_shield"] = target.health + target.shield if target else 0
+            if target is None:
+                group.setdefault("lost_at", elapsed)
     workers = [u for u in own.values() if u.unit_type in WORKER_IDS]
     economy = evidence.setdefault("economy", {})
     economy.setdefault("workers_start", len(workers))
@@ -2937,6 +2989,8 @@ def observe_split_raid(obs, evidence, elapsed):
     collected = obs.score.score_details.collected_minerals
     economy["mined"] = collected - economy.setdefault("initial", collected)
     economy["elapsed"] = elapsed
+    if elapsed == 448:
+        economy["mined_at_20s"] = economy["mined"]
     if elapsed >= FightSnapshots.horizon_loops:
         economy.setdefault("mined_at_8s", economy["mined"])
 
@@ -3454,6 +3508,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_loaded_transports=p2_lt,
             p2_worker_micro=p2_wm,
             p1_shields=sc.get("p1_shields", {}),
+            p2_raid_pairs=sc.get("p2_raid_pairs", []),
+            p1_reinforce_loop=sc.get("p1_reinforce_loop"),
             p2_raid_secondary=sc.get("p2_raid_secondary", ""),
             p2_raid_target=sc.get("p2_raid_target", ""),
             p1_minerals=p1_mins,
@@ -3569,6 +3625,26 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             for kind, value in s.p1_shields.items()
         ):
             errs.append(f"{s.id}: p1_shields needs positive points for starting units")
+        if s.p2_raid_pairs != []:
+            prior = 0
+            valid = s.p2_raid_secondary and s.home_workers and isinstance(s.p2_raid_pairs, list)
+            for pair in s.p2_raid_pairs if valid else ():
+                if (not isinstance(pair, list) or len(pair) != 3 or type(pair[0]) is not int
+                        or not prior + 8 <= pair[0] < s.max_loops or pair[0] % 4
+                        or not all(type(v) in (int, float) and abs(v) <= 20 for v in pair[1:])):
+                    valid = False
+                    break
+                prior = pair[0]
+            if not valid:
+                errs.append(f"{s.id}: p2_raid_pairs requires a split raid with home workers and ordered "
+                            "[loop, dx, dy] pairs on four-loop steps at least eight loops apart")
+        if s.p1_reinforce_loop is not None:
+            mobile = [(kind, n) for kind, n, *_ in s.p1_units if UNIT_IDS.get(kind) not in STRUCTURE_IDS]
+            if (not s.p2_raid_secondary or not s.home_workers or mobile != [("zealot", 1)]
+                    or type(s.p1_reinforce_loop) is not int
+                    or not 192 <= s.p1_reinforce_loop < s.max_loops or s.p1_reinforce_loop % 4):
+                errs.append(f"{s.id}: p1_reinforce_loop needs a split raid with one Zealot, home workers "
+                            "and a multiple of four after the first checkpoint and before the end")
         if s.p2_raid_secondary != "" and (
             not s.p2_raid_target or not isinstance(s.p2_raid_secondary, str)
             or s.p2_raid_secondary == s.p2_raid_target or len(s.p2_units) != 2
@@ -4761,10 +4837,15 @@ def run_host_driver(args: argparse.Namespace) -> int:
         if not matched_specs:
             raise ValueError(f"No scenarios matched --scenario-ids={args.scenario_ids!r}")
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
-    raids = [s for s in matched_specs if s.p2_raid_target != "" or s.p1_shields != {}]
+    raids = [
+        s for s in matched_specs
+        if s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
+    ]
     if raids:
         if args.mode != "duel" or opp_mode != "dummy":
             raise ValueError("structure raids and shield overrides require --mode duel --opponent dummy")
+        if any(s.p1_reinforce_loop is not None or s.p2_raid_pairs for s in raids) and args.step_size != 4:
+            raise ValueError("reinforcements need step size four")
         errors = validate_scenarios(raids)
         if errors:
             raise ValueError(errors[0])
@@ -7031,11 +7112,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 en_armed = [u for u in en_u if u.unit_type not in PURE_UNARMED_IDS]
                                 en_targets = en_armed if en_armed else en_u
                                 if scen_p2.p2_raid_secondary:
+                                    if scen_p2.p2_raid_pairs:
+                                        observe_raid_pair(my_u, dstate["raid_orders"], int(obs.game_loop) - dstate["fight_start_loop"])
                                     actions = [
                                         sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
                                             unit_command=raw_pb2.ActionRawUnitCommand(
-                                                ability_id=23, unit_tags=tags, target_unit_tag=tag)))
-                                        for tags, tag in split_raid_orders(
+                                                ability_id=23, unit_tags=tags,
+                                                **({"target_world_space_pos": common_pb2.Point2D(x=target[0], y=target[1])}
+                                                   if isinstance(target, tuple) else {"target_unit_tag": target}))))
+                                        for tags, target in split_raid_orders(
                                             scen_p2, my_u, en_u, en_targets, dstate["raid_orders"], int(obs.game_loop))
                                     ]
                                     if actions:
@@ -7593,8 +7678,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         scen = scenarios[dstate["scen_idx"]]
                         if any(r.get("id") == scen.id for r in dstate["results"]):
                             return
-                        p1_lost = max(0.0, dstate["p1_start_val"] - dstate["p1_rem_val"])
-                        p2_lost = max(0.0, dstate["p2_start_val"] - dstate["p2_rem_val"])
+                        added = dstate.get("raid_orders", {}).get("relief", {}).get("value", 0.0)
+                        p1_lost = max(0.0, dstate["p1_start_val"] + added - dstate["p1_rem_val"])
+                        joined = sum(pair.get("value", 0.0) for pair in dstate.get("raid_orders", {}).get("pairs", []))
+                        p2_lost = max(0.0, dstate["p2_start_val"] + joined - dstate["p2_rem_val"])
                         trade = round(p2_lost / max(1.0, p1_lost), 2) if p1_lost > 0 else (99.0 if p2_lost > 0 else 1.0)
                         p2_trade = round(p1_lost / max(1.0, p2_lost), 2) if p2_lost > 0 else (99.0 if p1_lost > 0 else 1.0)
                         p1_tag = "Mothman-P1" if opp_mode == "self" else "Mothman"
@@ -9652,7 +9739,26 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 else:
                                                     dstate["concurrent"].errors.add("missing synchronized opponent sample")
                                             if scen.p2_raid_secondary and scen.home_workers:
-                                                observe_split_raid(obs, dstate["raid_orders"], gl - dstate["fight_start_loop"])
+                                                elapsed = gl - dstate["fight_start_loop"]
+                                                evidence = dstate["raid_orders"]
+                                                observe_split_raid(obs, evidence, elapsed)
+                                                reinforcements = []
+                                                for arrival, dx, dy in scen.p2_raid_pairs:
+                                                    if elapsed == arrival - 4:
+                                                        evidence.setdefault("pairs", []).append({"requested": arrival})
+                                                        reinforcements.append((2, "zergling", 2, {
+                                                            "x": dstate["arena_cx"] + dx, "y": dstate["arena_cy"] + dy}))
+                                                if scen.p1_reinforce_loop is not None:
+                                                    point = reinforce_raid(obs, evidence, elapsed, scen.p1_reinforce_loop)
+                                                    if point:
+                                                        reinforcements.append((1, "zealot", 1, point))
+                                                if reinforcements:
+                                                    commands = [debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                        unit_type=UNIT_IDS[kind], owner=owner, quantity=count,
+                                                        pos=common_pb2.Point2D(**point)))
+                                                        for owner, kind, count, point in reinforcements]
+                                                    await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(
+                                                        debug=commands)))
                                             dstate["last_forces"] = (p1u, p2u)
                                             if "fight_snapshots" in dstate:
                                                 dstate["fight_snapshots"].observe(gl, p1u, p2u, p2_sample_loop)

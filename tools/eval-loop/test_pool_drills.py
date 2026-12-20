@@ -152,19 +152,7 @@ class PoolDrills(unittest.TestCase):
         with self.assertRaises(ValueError):
             review({"a": run}, "flank", raid_core=True)
 
-    def test_split_verifies_assignments_and_fixed_economy_window(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp)
-            prepare(dest, "flank", split=True)
-            cases_data = json.loads((dest / "cases.json").read_text())["scenarios"]
-            self.assertTrue(
-                all(
-                    c["home_workers"]
-                    and c["p2_raid_target"] == "cybernetics-core"
-                    and c["p2_raid_secondary"] == "pylon"
-                    for c in cases_data
-                )
-            )
+    def split_fixture(self):
         run = fixture(split=True)
         for row in run["scenarios"]:
             before = row["fight_snapshots"]["start"]
@@ -203,6 +191,111 @@ class PoolDrills(unittest.TestCase):
                 },
             }
             zealot["x"] += 0.55
+        return run
+
+    def test_reinforcement_after_the_original_checkpoint(self):
+        run = self.split_fixture()
+        for row in run["scenarios"]:
+            row["end_loop"] = 692
+            row["raid_orders"]["economy"].update(
+                elapsed=672, mined_at_20s=110, mined=195
+            )
+        control = review({"a": run}, "flank", split=True, reinforce_at=0)
+        self.assertEqual(control["pool-south-4-split"]["a"]["mined_at_20s"], 110)
+        for row in run["scenarios"]:
+            spawn = row["raid_orders"]["spawn"]["60"]
+            row["raid_orders"]["relief"] = {
+                "requested": 420,
+                "arrived": 420,
+                "tag": 90,
+                "prior": [60],
+                "x": spawn["x"],
+                "y": spawn["y"],
+                "initial_hp_shield": 150,
+                "core_at_arrival": 35,
+                "guard_at_arrival": True,
+                "original_alive": False,
+                "reinforcement_alive": True,
+            }
+        data = review({"a": run}, "flank", split=True, reinforce_at=420)
+        result = data["pool-south-4-split"]["a"]
+        self.assertEqual(result["mined_at_30s"], 195)
+        self.assertFalse(result["original_alive"])
+        self.assertTrue(result["reinforcement_alive"])
+        for invalid in (None, 0, 22, 396, 417, 700):
+            with self.assertRaises(ValueError):
+                review({"a": run}, "flank", split=True, reinforce_at=invalid)
+        with self.assertRaises(ValueError):
+            list(cases("flank", reinforce_at=420))
+        for key, value in (
+            ("tag", 60),
+            ("arrived", 424),
+            ("x", 0),
+            ("initial_hp_shield", 50),
+        ):
+            bad = copy.deepcopy(run)
+            bad["scenarios"][0]["raid_orders"]["relief"][key] = value
+            with self.assertRaises(ValueError):
+                review({"a": bad}, "flank", split=True, reinforce_at=420)
+
+    def test_follow_up_checks_owner_tags_times_and_positions(self):
+        run = self.split_fixture()
+        options = {"split": True, "reinforce_at": 0, "follow_up": True}
+        with self.assertRaises(ValueError):
+            list(cases("flank", split=True, follow_up=True))
+        for row, (_, case) in zip(
+            run["scenarios"], cases("flank", **options), strict=True
+        ):
+            row["end_loop"] = 692
+            raid = row["raid_orders"]
+            raid["economy"].update(elapsed=672, mined_at_20s=110, mined=195)
+            raid["objective_xy"] = [75.5, 87.5]
+            raid["secondary"]["objective_xy"] = [80, 88]
+            raid["pairs"] = [
+                {
+                    "requested": t,
+                    "arrived": t,
+                    "tags": [100 + t, 101 + t],
+                    "xy": [[80 + x, 88 + y], [80 + x, 88.5 + y]],
+                }
+                for t, x, y in case["p2_raid_pairs"]
+            ]
+            row["fight_snapshots"]["end"]["p2"].append(
+                {"tag": 140, "hp": 35, "shield": 0}
+            )
+        result = review({"a": run}, "flank", **options)["pool-south-4-split"]["a"]
+        self.assertEqual(result["follow_up_at_8s"], 1)
+        self.assertEqual(result["follow_up_total"], 6)
+        for key, value in (
+            ("arrived", 44),
+            ("tags", [10, 140]),
+            ("tags", [140, 140]),
+            ("xy", [[0, 0], [0, 1]]),
+        ):
+            bad = copy.deepcopy(run)
+            bad["scenarios"][0]["raid_orders"]["pairs"][0][key] = value
+            with self.assertRaises(ValueError):
+                review({"a": bad}, "flank", **options)
+        shifted = copy.deepcopy(run)
+        for xy in shifted["scenarios"][0]["raid_orders"]["pairs"][0]["xy"]:
+            xy[0] += 1
+        with self.assertRaisesRegex(ValueError, "changed follow-up positions"):
+            review({"a": run, "b": shifted}, "flank", **options)
+
+    def test_split_verifies_assignments_and_fixed_economy_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            prepare(dest, "flank", split=True)
+            cases_data = json.loads((dest / "cases.json").read_text())["scenarios"]
+            self.assertTrue(
+                all(
+                    c["home_workers"]
+                    and c["p2_raid_target"] == "cybernetics-core"
+                    and c["p2_raid_secondary"] == "pylon"
+                    for c in cases_data
+                )
+            )
+        run = self.split_fixture()
         result = review({"a": run}, "flank", split=True)["pool-south-4-split"]["a"]
         self.assertEqual(result["pylon_intercept_loop"], 16)
         self.assertEqual(result["first_attack_loop"], 28)

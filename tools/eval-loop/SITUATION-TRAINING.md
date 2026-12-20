@@ -2357,3 +2357,26 @@ Repeat with `--angle front` before each subcommand and new output directories. R
 1. Verify both groups received their intended attack orders. The comparison checks the original attacker tags and exact target buildings. The guard position comes from the spawn observation before debug health changes.
 2. Check each group's surviving attackers at eight seconds and the remaining points on each original building at twenty seconds. Contact loops measure proximity. Read `raid_orders.defender_orders` in the full result to see actions observed on the original defender. Each command gives the ability, target tag and map point when present. Elapsed loops are relative to the start.
 3. Compare minerals collected at eight and twenty seconds and workers with mining orders at the end. Run the full twenty seconds even when a group is eliminated. Check later losses and income in a real replay before drawing conclusions about ladder play.
+
+### Does the wall hold until help arrives?
+
+In the northern 12 Pool replay on Torches, one Zealot appeared at loop 2916 and the next one at 3336. Use the 420-loop gap to test the handoff. Keep the original twenty-second drill for comparison. To isolate the effect of help, run both of these thirty-second cases on the same build. Use a fresh output directory for each run.
+
+```sh
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 539 --reinforce-at 0 run "$BASE" "$OUT/alone"
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 539 --reinforce-at 420 run "$BASE" "$OUT/relief"
+```
+
+The arena creates a fresh Zealot at the first guard's starting point. The review checks its tag, location, health and arrival. This isolates defense from the bot's ability to afford, queue and rally the unit. Check the Core when help arrives and again at thirty seconds. Count each surviving Zealot separately and compare mineral collection at eight, twenty and thirty seconds. A guard that holds the wall for another ten seconds may still leave the next defender outnumbered.
+
+The next replay showed a Core with 495 combined points when the guard appeared. Three more pairs of Zerglings came into vision at offsets 40 to 44, 248 to 252 and 488 to 492 loops. Test that pressure on both builds with the following commands.
+
+```sh
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 420 --follow-up run "$BASE" "$OUT/waves-before"
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 420 --follow-up run "$NEXT" "$OUT/waves-after"
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 420 --follow-up review "$OUT/waves-before/result.json" "$OUT/waves-after/result.json"
+```
+
+Each pair appears together on the first sighting loop, at an approximate offset from the Pylon mirrored with the wall. These are scripted arrivals. They join the attack on the Core. If the attackers lose sight of every target, they search the last observed location of their objective. The review checks new tags and positions from the attacker's observations. SC2 can spread a group over two tiles. The comparison also checks that the center of each arriving pair is within half a tile across builds.
+
+Read `core_lost_loop` and `first_pylon_lost_loop` for the first observation where each building was missing. Check `return_loop` and inspect the attacking player's replay if the Core survives with many Zerglings left. A lure that buys time, an idle opponent and a cleared wave have different implications. Use a matched game to check promising changes after iterating on drills.

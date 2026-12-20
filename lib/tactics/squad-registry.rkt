@@ -823,7 +823,52 @@
               (open-wall-point? ag door)
               door))))
 
-(define (gateway-screen-point fp power gate home guard rush?)
+(define (production-contact fp px py wave)
+  (define allies (frame-perception-ally-all-grid fp))
+  (define (distance e) (dist2d px py (rec-x e) (rec-y e)))
+  (define (target e)
+    (define profile (lookup-sim-unit-profile (fp-entry-sym e)))
+    (define reach (+ (sim-unit-profile-radius profile) (sim-unit-profile-gnd-range profile)))
+    (and (not (entry-is-fog-snapshot? e))
+         (not (entry-is-hallucination? e))
+         (fp-grid-nearest
+          allies (rec-x e) (rec-y e) 3.0 ; physics: melee reach around 3x3 footprint
+          #:pred
+          (lambda (b)
+            (define u (fp-entry-unit b))
+            (define half (wall-bldg-half-size (fp-entry-sym b)))
+            (and (fp-entry-bldg? b)
+                 (memq (fp-entry-sym b) '(gateway cybernetics-core forge))
+                 (<= (distance b) 6.5) ; physics: Pylon power radius
+                 (< (unit-ehp-fraction u) (hash-ref u 'build-progress 1.0))
+                 (<= (dist2d 0.0 0.0
+                             (max 0.0 (- (abs (- (rec-x b) (rec-x e))) half))
+                             (max 0.0 (- (abs (- (rec-y b) (rec-y e))) half)))
+                     reach))))))
+  ;; Keep immediate Pylon cover. Attribute pressure to the actual local
+  ;; footprint so separate attacks do not inflate the damage estimate.
+  (and (for/and ([e (in-list wave)]) (> (distance e) 3.0)) ; physics: adjacent melee
+       (let ([pressure (make-hasheqv)] [fighter (lookup-sim-unit-profile 'zealot)])
+         (for ([e (in-list wave)] #:do [(define b (target e))] #:when b)
+           (define attack (lookup-sim-unit-profile (fp-entry-sym e)))
+           (define dps (/ (* (sim-unit-profile-gnd-hits attack) (sim-unit-profile-gnd-base attack))
+                          (sim-unit-profile-gnd-period attack)))
+           (define prior (hash-ref pressure (fp-entry-tag b) #f))
+           (define nearest (if (and prior (< (distance (cadr prior)) (distance e))) (cadr prior) e))
+           (hash-set! pressure (fp-entry-tag b) (list b nearest (+ dps (if prior (caddr prior) 0.0)))))
+         (define urgent
+           (for/fold ([best #f]) ([group (in-hash-values pressure)])
+             (define lifetime (/ (fp-unit-total-hp (fp-entry-unit (car group))) (caddr group)))
+             ;; Allow for travel from the far side of the Pylon and two
+             ;; swings. Use a fixed origin so the guard can finish the trip.
+             (define advance (+ (/ (+ (distance (cadr group)) (wall-bldg-half-size 'pylon))
+                                   (sim-unit-profile-speed fighter))
+                                (* 2.0 (sim-unit-profile-gnd-period fighter)))) ; physics: two attack cycles
+             (if (and (<= lifetime advance) (or (not best) (< lifetime (car best))))
+                 (cons lifetime (cadr group)) best)))
+         (and urgent (cons (rec-x (cdr urgent)) (rec-y (cdr urgent)))))))
+
+(define (gateway-screen-point fp power gate home guard rush? adjacent?)
   (define px (rec-x power))
   (define py (rec-y power))
   (define dx (- (rec-x gate) px))
@@ -888,10 +933,22 @@
                            (and in-combat? (at-guard? e #t))))
                      (or (not walk) (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
                      (open-wall-point? (frame-perception-ally-all-grid fp) (cons x y))
-                     ;; Do not interrupt a melee swing to change corners.
-                     (if in-combat?
-                         (cons (rec-x guard) (rec-y guard))
-                         (cons x y))))))))
+                     (or (and (> (fp-unit-total-hp (rec-hash guard) 0.0)
+                                 (* 2.0 ; physics: one volley on approach and one while leaving
+                                    (for/sum ([e (in-list wave)])
+                                      (define profile (lookup-sim-unit-profile (fp-entry-sym e)))
+                                      (* (sim-unit-profile-gnd-hits profile)
+                                         (sim-unit-profile-gnd-base profile)))))
+                              (let ([attacker (production-contact fp px py wave)])
+                                (and attacker
+                                     ;; Lure melee back to cover. Return to the
+                                     ;; exposed building when contact breaks.
+                                     (if in-combat? (cons x y) attacker))))
+                         (and adjacent?
+                              (if in-combat?
+                                  (cons (rec-x guard) (rec-y guard))
+                                  (cons x y))))))))))
+
 
 ;; A newly trained Zealot can use its producer and Pylon as cover
 ;; before a complete wall exists. Never assume the entrance is sealed.
@@ -907,9 +964,10 @@
        (for/or ([u (in-list (frame-perception-ally-combat-units fp))]
                 #:when (eq? (rec-sym u) 'zealot))
          (define tag (hash-ref (rec-hash u) 'id #f))
-         (define p (ready-nearby 'pylon (rec-x u) (rec-y u) 3.0)) ; physics: adjacent to the power source
+         (define p (ready-nearby 'pylon (rec-x u) (rec-y u) 6.5)) ; physics: Pylon power radius
+         (define adjacent? (and p (<= (dist2d (rec-x u) (rec-y u) (rec-x p) (rec-y p)) 3.0))) ; physics: adjacent to the power source
          (define g (and p (ready-nearby 'gateway (rec-x p) (rec-y p) 5.0))) ; physics: facing 2x2 and 3x3 sides
-         (define post (and g (gateway-screen-point fp p g (car halls) u rush?)))
+         (define post (and g (gateway-screen-point fp p g (car halls) u rush? adjacent?)))
          (and tag post (cons tag post)))))
 
 ;; The production line may have a defender between two finished buildings

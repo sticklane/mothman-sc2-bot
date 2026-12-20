@@ -8,8 +8,31 @@ import sys
 from pathlib import Path
 
 
-def cases(angle, post="gap", split=False):
+def validate_reinforcement(split, reinforce_at):
+    if reinforce_at is not None and (
+        not split
+        or type(reinforce_at) is not int
+        or (reinforce_at != 0 and (not 192 <= reinforce_at <= 448 or reinforce_at % 4))
+    ):
+        raise ValueError(
+            "reinforce-at needs --split and a multiple of four from 192 to 448, or zero for no help"
+        )
+
+
+# SC2 spreads newly created Zerglings. Apply the same bound to every pack.
+LING_SPREAD = 2.0
+
+
+def cases(angle, post="gap", split=False, reinforce_at=None, follow_up=False):
     """Hold the wall constant and vary only the wave size and approach."""
+    validate_reinforcement(split, reinforce_at)
+    if follow_up and reinforce_at is None:
+        raise ValueError(
+            "follow-up needs a 30s split drill with --reinforce-at (zero for no help)"
+        )
+    duration = 448 if split else 352
+    if reinforce_at is not None:
+        duration = 672
     for side, sign, start in (
         ("south", 1, [142.5, 33.5]),
         ("north", -1, [33.5, 138.5]),
@@ -34,7 +57,19 @@ def cases(angle, post="gap", split=False):
                     "category": "early-rush-defense",
                     "tier": "canonical",
                     "description": "Hold the first Pylon against a flank",
-                    "max_loops": 448 if split else 352,
+                    "max_loops": duration,
+                    **(
+                        {
+                            "p2_raid_pairs": [
+                                [40, -10 * sign, -1.5 * sign],
+                                [248, -14 * sign, 2 * sign],
+                                [488, -14 * sign, 2 * sign],
+                            ]
+                        }
+                        if follow_up
+                        else {}
+                    ),
+                    **({"p1_reinforce_loop": reinforce_at} if reinforce_at else {}),
                     "terrain": "open",
                     "use_main_base": False,
                     "allow_macro": True,
@@ -58,10 +93,18 @@ def cases(angle, post="gap", split=False):
 
 
 def prepare(
-    dest, angle, post="gap", raid_core=False, shields=None, core_hp=None, split=False
+    dest,
+    angle,
+    post="gap",
+    raid_core=False,
+    shields=None,
+    core_hp=None,
+    split=False,
+    reinforce_at=None,
+    follow_up=False,
 ):
     starts, rows = {}, []
-    for start, case in cases(angle, post, split):
+    for start, case in cases(angle, post, split, reinforce_at, follow_up):
         starts[case["id"]] = start
         if shields is not None:
             case["p1_shields"] = {"zealot": shields}
@@ -113,7 +156,31 @@ def split_metrics(row, case, packs, core, post, zealot, after, check):
         "wrong starting economy, income or trial duration",
     )
     remaining = {u["tag"] for u in after["p2"]}
-    check(remaining <= packs[0] | packs[1], "unknown attacker at checkpoint")
+    arrivals = case.get("p2_raid_pairs", [])
+    pairs = raid.get("pairs", [])
+    check(len(pairs) == len(arrivals), "wrong number of follow-up pairs")
+    known = packs[0] | packs[1]
+    at_checkpoint = set()
+    for (elapsed, dx, dy), pair in zip(arrivals, pairs, strict=True):
+        tags = set(pair["tags"])
+        check(
+            elapsed == pair["requested"] == pair["arrived"]
+            and len(tags) == len(pair["tags"]) == len(pair["xy"]) == 2
+            and not (tags & known)
+            and all(
+                math.hypot(x - row["arena_cx"] - dx, y - row["arena_cy"] - dy)
+                <= LING_SPREAD
+                for x, y in pair["xy"]
+            ),
+            "wrong follow-up timing, tags or placement",
+        )
+        known.update(tags)
+        if elapsed <= after["loop"] - row["start_loop"]:
+            at_checkpoint.update(tags)
+    check(
+        remaining <= packs[0] | packs[1] | at_checkpoint,
+        "unknown attacker at checkpoint",
+    )
     extra = {
         "core_attackers_at_8s": len(packs[0] & remaining),
         "pylon_attackers_at_8s": len(packs[1] & remaining),
@@ -121,19 +188,69 @@ def split_metrics(row, case, packs, core, post, zealot, after, check):
         if "contact_loop" in second
         else None,
         "final_core_hp_shield": raid["final_hp_shield"],
+        "core_lost_loop": raid.get("lost_at"),
+        "first_pylon_lost_loop": second.get("lost_at"),
         "final_first_pylon_hp_shield": second["final_hp_shield"],
         "mined_at_8s": econ["mined_at_8s"],
         "mined_at_20s": econ["mined"],
         "mining_end": econ["mining_end"],
     }
+    if arrivals:
+        check(
+            all("objective_xy" in log for log in (raid, second)),
+            "missing search objectives",
+        )
+        extra.update(
+            return_loop=raid["return_loop"] - row["start_loop"]
+            if "return_loop" in raid
+            else None,
+            follow_up_at_8s=len(remaining & at_checkpoint),
+            follow_up_total=2 * len(arrivals),
+        )
+    relief = raid.get("relief")
+    arrival = case.get("p1_reinforce_loop")
+    check(bool(relief) == bool(arrival), "wrong reinforcement setting")
+    if case["max_loops"] == 672:
+        check(
+            0 <= econ["mined_at_8s"] <= econ["mined_at_20s"] <= econ["mined"],
+            "inconsistent mining checkpoints",
+        )
+        extra.update(mined_at_20s=econ["mined_at_20s"], mined_at_30s=econ["mined"])
+    if arrival:
+        location = raid["spawn"][str(zealot["tag"])]
+        check(
+            relief["requested"] == relief["arrived"] == arrival
+            and relief["tag"] != zealot["tag"]
+            and relief["tag"] not in relief["prior"]
+            and relief["initial_hp_shield"] == 150
+            and math.hypot(relief["x"] - location["x"], relief["y"] - location["y"])
+            <= 1.5,
+            "wrong reinforcement timing, tag, health or placement",
+        )
+        extra.update(
+            arrival_loop=arrival,
+            core_at_arrival=relief["core_at_arrival"],
+            guard_at_arrival=relief["guard_at_arrival"],
+            original_alive=relief["original_alive"],
+            reinforcement_alive=relief["reinforcement_alive"],
+        )
     changes = raid.get("defender_orders", {}).get(str(zealot["tag"]), [])
     if changes:
         attacks = [
             c
             for c in changes
-            if c["command"][0] in (23, 3674) and c["command"][1] in packs[0] | packs[1]
+            if c["command"][0] in (23, 3674) and c["command"][1] in known
         ]
         attack = attacks[0] if attacks else None
+        if arrivals:
+            extra["first_follow_up_target_loop"] = next(
+                (
+                    c["elapsed"]
+                    for c in attacks
+                    if c["command"][1] not in packs[0] | packs[1]
+                ),
+                None,
+            )
         for kind, pack in zip(("core", "pylon"), packs, strict=True):
             extra[f"first_{kind}_attacker_target_loop"] = next(
                 (c["elapsed"] for c in attacks if c["command"][1] in pack), None
@@ -203,7 +320,9 @@ def measure(row, start, case, shields=None, core_hp=None):
     for team in ("p1", "p2"):
         units = list(before[team])
         for kind, count, x, y in case[team + "_units"]:
-            tolerance = {"zealot": 0.5, "probe": 0.5, "zergling": 2}.get(kind, 0)
+            tolerance = {"zealot": 0.5, "probe": 0.5, "zergling": LING_SPREAD}.get(
+                kind, 0
+            )
             group = []
             for u in units:
                 if u["type"] != kind:
@@ -302,11 +421,20 @@ def measure(row, start, case, shields=None, core_hp=None):
 
 
 def review(
-    runs, angle, post="gap", raid_core=False, shields=None, core_hp=None, split=False
+    runs,
+    angle,
+    post="gap",
+    raid_core=False,
+    shields=None,
+    core_hp=None,
+    split=False,
+    reinforce_at=None,
+    follow_up=False,
 ):
     results = {}
-    expected = list(cases(angle, post, split))
+    expected = list(cases(angle, post, split, reinforce_at, follow_up))
     reference = {}
+    pair_centers = {}
     for label, run in runs.items():
         if (run["map"], run["mode"], run["opponent_mode"]) != (
             "AcropolisAIE.SC2Map",
@@ -325,6 +453,18 @@ def review(
             if bool(row.get("raid_orders")) != (raid_core or split):
                 raise ValueError(f"{label}: {key} wrong attack objective")
             metrics = measure(row, start, case, shields, core_hp)
+            if follow_up:
+                centers = [
+                    tuple((a + b) / 2 for a, b in zip(*pair["xy"], strict=True))
+                    for pair in row["raid_orders"]["pairs"]
+                ]
+                if any(
+                    math.dist(a, b) > 0.5
+                    for a, b in zip(
+                        centers, pair_centers.setdefault(key, centers), strict=True
+                    )
+                ):
+                    raise ValueError(f"{label}: {key} changed follow-up positions")
             setup = (
                 metrics["initial_zealot_shields"],
                 metrics["initial_core_hp_shield"],
@@ -356,6 +496,8 @@ def run_batch(args):
         args.shields,
         args.core_hp,
         args.split,
+        args.reinforce_at,
+        args.follow_up,
     )
     output = dest / "result.json"
     command = [
@@ -410,6 +552,8 @@ def run_batch(args):
         args.shields,
         args.core_hp,
         args.split,
+        args.reinforce_at,
+        args.follow_up,
     )
     (dest / "review.json").write_text(json.dumps(data, indent=2))
     for key, row in data.items():
@@ -432,6 +576,26 @@ def run_batch(args):
                 "workers mining at end",
                 r["mining_end"],
             )
+            if "follow_up_total" in r:
+                print(
+                    key,
+                    "additional Zerglings",
+                    r["follow_up_total"],
+                    "all Zerglings left",
+                    r["final_lings"],
+                )
+            if "mined_at_30s" in r:
+                print(key, "mined by 30s", r["mined_at_30s"])
+            if "arrival_loop" in r:
+                print(
+                    key,
+                    "Core health + shields at relief",
+                    r["core_at_arrival"],
+                    "first Zealot survived",
+                    r["original_alive"],
+                    "second Zealot survived",
+                    r["reinforcement_alive"],
+                )
         print(
             key,
             "retreat loop",
@@ -444,8 +608,8 @@ def run_batch(args):
             r["core_damage"],
             "building damage at 8s",
             r["building_damage"],
-            "Zealot survived",
-            bool(r["final_zealot"]),
+            "Zealots left",
+            r["final_zealot"],
             "Zealot HP + shields at 8s",
             r["zealot_hp_shield"],
             "lings alive at 8s",
@@ -465,6 +629,16 @@ def main():
         action="store_true",
         help="split the wave between the Core and Pylon with miners at home",
     )
+    parser.add_argument(
+        "--follow-up",
+        action="store_true",
+        help="add three pairs of Zerglings on the replay schedule",
+    )
+    parser.add_argument(
+        "--reinforce-at",
+        type=int,
+        help="extend split drill to 30s and add a second Zealot at this loop (0 for no help)",
+    )
     parser.add_argument("--shields", type=int, help="starting Zealot shield points")
     parser.add_argument(
         "--core-hp", type=int, help="Core hull points with one shield point"
@@ -481,6 +655,13 @@ def main():
         parser.error("Zealot shields must be between 1 and 50")
     if args.core_hp is not None and not 28 <= args.core_hp <= 550:
         parser.error("Core hull must be 28 to 550 (arena requires more than 5% life)")
+    if args.follow_up and args.reinforce_at is None:
+        parser.error("follow-up needs --reinforce-at (zero for no help)")
+    if args.reinforce_at is not None:
+        try:
+            validate_reinforcement(args.split, args.reinforce_at)
+        except ValueError as error:
+            parser.error(str(error))
     if args.command == "prepare":
         prepare(
             args.directory,
@@ -490,6 +671,8 @@ def main():
             args.shields,
             args.core_hp,
             args.split,
+            args.reinforce_at,
+            args.follow_up,
         )
         return
     try:
@@ -509,6 +692,8 @@ def main():
                     args.shields,
                     args.core_hp,
                     args.split,
+                    args.reinforce_at,
+                    args.follow_up,
                 ),
                 indent=2,
             )

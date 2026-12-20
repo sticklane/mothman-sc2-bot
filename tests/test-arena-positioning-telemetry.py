@@ -518,6 +518,28 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         case.p1_units.append(("cybernetics-core", 1, 5, 0))
         self.assertTrue(a.validate_scenarios([case]))
 
+    def test_reinforcement_requires_one_guard_and_an_observable_arrival(self):
+        a = self.arena
+        spec = a.SkirmishSpec(
+            "raid", "Protoss", "Zerg", "Relief",
+            [("cybernetics-core", 1, -5, 0), ("pylon", 1, 0, 0)],
+            [("zergling", 2, -6, 0), ("zergling", 1, 1, 0)],
+            p2_raid_target="cybernetics-core", p2_raid_secondary="pylon",
+            allow_macro=True, home_workers=True, max_loops=672, p1_reinforce_loop=420,
+        )
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.p1_units.append(("zealot", 1, 2, 2))
+        self.assertFalse(a.validate_scenarios([spec]))
+        spec.p2_raid_pairs = [[40, 10, 1.5], [240, 12, 2]]
+        self.assertFalse(a.validate_scenarios([spec]))
+        for invalid in (None, [40], [[41, 10, 1]], [[40, 10, 1], [40, 0, 1]], [[240, 30, 2]]):
+            spec.p2_raid_pairs = invalid
+            self.assertTrue(a.validate_scenarios([spec]), invalid)
+        spec.p2_raid_pairs = []
+        for invalid in (True, 420.0, 188, 421, 672):
+            spec.p1_reinforce_loop = invalid
+            self.assertTrue(a.validate_scenarios([spec]), invalid)
+
     def test_split_raid_keeps_groups_separate_through_contact_and_losses(self):
         a = self.arena
         spec = a.SkirmishSpec(
@@ -557,6 +579,19 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertNotIn("contact_loop", log)
         pack[1].pos.x = 1
         self.assertEqual(orders(pack[1:], [other, core], 8), [([2], 7)])
+        self.assertFalse(orders(pack, [], 12))
+        spec.p2_raid_pairs = [[40, 10, 1]]
+        orders(pack, [first, core], 16)
+        self.assertEqual(orders(pack, [], 20), [([1, 2], (-5, 0)), ([3], (0, 0))])
+        self.assertEqual(log["return_loop"], 20)
+        log["pairs"] = [{"requested": 40}]
+        new = [unit("zergling", 9, 10), unit("zergling", 10, 10)]
+        a.observe_raid_pair(pack + new, log, 40)
+        self.assertEqual(log["pairs"][0]["tags"], [9, 10])
+        self.assertEqual(orders(pack + new, [], 44)[0], ([1, 2, 9, 10], (-5, 0)))
+        log["pairs"].append({"requested": 80})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            a.observe_raid_pair(pack + new, log, 80)
 
     def test_split_raid_tracks_order_changes_and_income_without_counting_the_bank(self):
         a = self.arena
@@ -569,7 +604,12 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         score = state(collected_minerals=75)
         obs = state(raw_data=state(units=[guard, worker]), score=state(score_details=score))
         log = {"target_tag": 10}
+        core = _mk_proto_unit(a.UNIT_IDS["cybernetics-core"], 4, 0)
+        core.tag, core.alliance, core.health, core.shield = 10, 1, 55, 0
+        obs.raw_data.units.append(core)
         a.observe_split_raid(obs, log, 0)
+        self.assertNotIn("lost_at", log)
+        obs.raw_data.units.pop()
         guard.orders = [state(ability_id=23, target_unit_tag=24, HasField=lambda _: False)]
         a.observe_split_raid(obs, log, 4)
         score.collected_minerals = 85
@@ -581,9 +621,36 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(log["economy"]["mined_at_8s"], 10)
         self.assertEqual(log["economy"]["mined"], 85)
         self.assertEqual(log["final_hp_shield"], 0)
+        self.assertEqual(log["lost_at"], 4)
         changes = log["defender_orders"]["12"]
         self.assertEqual([c["elapsed"] for c in changes], [0, 4, 448])
         self.assertEqual(changes[-1]["command"], [16, 0, [8, 9]])
+
+    def test_split_raid_reinforcement_needs_a_new_tag_and_accounts_for_its_value(self):
+        a = self.arena
+        def guard(tag):
+            unit = _mk_proto_unit(a.UNIT_IDS["zealot"], 3, 5)
+            unit.tag, unit.alliance = tag, 1
+            unit.health, unit.shield = 100, 50
+            return unit
+
+        units = [guard(1)]
+        obs = types.SimpleNamespace(raw_data=types.SimpleNamespace(units=units))
+        log = {"spawn": {"1": {"x": 3, "y": 5}}, "final_hp_shield": 72}
+        self.assertIsNone(a.reinforce_raid(obs, log, 412, 420))
+        self.assertEqual(a.reinforce_raid(obs, log, 416, 420), log["spawn"]["1"])
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            a.reinforce_raid(obs, log, 420, 420)
+        units.append(guard(2))
+        a.reinforce_raid(obs, log, 420, 420)
+        self.assertEqual(log["relief"]["value"], 100)
+        self.assertEqual(log["relief"]["core_at_arrival"], 72)
+        units.pop(0)
+        log["final_hp_shield"] = 0
+        a.reinforce_raid(obs, log, 424, 420)
+        self.assertTrue(log["relief"]["guard_at_arrival"])
+        self.assertFalse(log["relief"]["original_alive"])
+        self.assertTrue(log["relief"]["reinforcement_alive"])
 
     def test_zergling_raid_uses_visible_building_then_defender_in_contact(self):
         a = self.arena
