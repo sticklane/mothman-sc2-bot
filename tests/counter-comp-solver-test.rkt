@@ -128,6 +128,41 @@
 (define (reservations-have-sym? resvs sym)
   (not (not (findf (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) sym)) resvs))))
 
+(test-case "ZvT protects an opening Warren against mass Reapers only with a local guard"
+  (define opening
+    (ledger-request 'roach-warren 'bo 'T1-core 'build 150 0 0 'worker 0.0 1 (cons 28 31) 'bo-step))
+  (define (defend ling-x reapers)
+    (define fp
+      (build-frame-perception
+       4128
+       (append (for/list ([i 2]) (mk-fp-unit (+ 1 i) 'queen 35 32))
+               (for/list ([i 7]) (mk-fp-unit (+ 10 i) 'zergling ling-x 32)))
+       (list (mk-fp-unit 211 'hatchery 32 32) (mk-fp-unit 212 'hatchery 52 32))
+       (for/list ([i reapers]) (mk-fp-unit (+ 300 i) 'reaper 72 (+ 32 i)))
+       '() #:race 'Zerg))
+    (define in
+      (mk-step-input #:frame 4128 #:race 'Zerg #:enemy-race 'Terran #:perception fp
+                     #:minerals 130 #:gas 60 #:supply-used 28 #:supply-cap 44 #:larva-count 2
+                     #:mineral-harvesters 18 #:gas-harvesters 3
+                     #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1 'spine-crawler 1)
+                     #:open-slots (hasheq 'worker 21 'larva 2)
+                     #:units (hasheq 'drone 21 'queen 2 'zergling 7)
+                     #:researched-upgrades '(metabolic-boost)
+                     #:owm (mk-owm-summary #:frame 4128 #:enemy-race 'Terran #:confirmed-bases 1
+                                           #:believed-army-sup reapers #:believed-army-val (* 100 reapers)
+                                           #:imminent-sup reapers #:known-units (hasheq 'reaper reapers))))
+    (define ledger (make-resource-ledger in))
+    (ledger-reserve! ledger opening)
+    (set-ledger-crisis-preempt?! ledger #t)
+    (run-counter-comp-solver! (make-macro-engine-state) ledger in #f
+                              (worker-expand-plan 'defend-rush 24 1 6.0 12.0 0.0 #f 0.0 #f))
+    (for/list ([rv (in-list (resource-ledger-reservations ledger))]
+               #:when (eq? (ledger-request-id (ledger-reservation-req rv)) 'roach-warren))
+      (ledger-reservation-req rv)))
+  (check-equal? (defend 39 4) (list (struct-copy ledger-request opening [tier 'T0-survival])))
+  (check-equal? (defend 99 4) (list opening))
+  (check-equal? (defend 39 1) (list opening)))
+
 (let ()
   ;; Opening with two established mineral lines and a new third Hatchery.
   ;; Each extra Spore also consumes a Drone. Exercise both ledger outcomes.

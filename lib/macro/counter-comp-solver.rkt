@@ -9936,13 +9936,18 @@
          ;; Reapers can pull Drones off minerals without killing them. Keep
          ;; saving through a partial evacuation if the opening guard is
          ;; still home. Eggs cannot build and idle Drones earn no income.
-         (when (and (= (count-equivalent-structures (live-total-bldg-counts) 'roach-warren) 0)
+         (define guarded? (zerg-home-guard-ready? fp anc-mr 2.0)) ; physics: two Queens plus four Lings or one Roach
+         (when (and (zero? (count-equivalent-structures live-total-bldg-counts-base 'roach-warren))
+                    (zero? (ledger-committed-unit-count ledger 'roach-warren))
                     (or (>= workers 16) ; pro-data: W58-P0-3C(i) Warren worker floor
-                        (and (positive? (macro-step-input-mineral-harvesters input))
-                             (frame-perception? fp)
-                             (>= (fp-ally-count fp 'drone) 16) ; pro-data: same floor, including evacuated Drones
-                             (zerg-home-guard-ready? fp anc-mr 2.0)))) ; physics: two Queens plus four Lings or one Roach
-           (try-promote-tech! 'roach-warren 'T0-survival 'anti-mass-reaper-roach-warren))
+                        (and guarded? (positive? (macro-step-input-mineral-harvesters input))
+                             (>= (fp-ally-count fp 'drone) 16)))) ; pro-data: same floor, including evacuated Drones
+           ;; A build-order reservation counts as planned, but crisis spending
+           ;; can drain it. Preserve emergency reinforcement if the guard left.
+           (cond
+             [(zero? (count-equivalent-structures (live-total-bldg-counts) 'roach-warren))
+              (try-promote-tech! 'roach-warren 'T0-survival 'anti-mass-reaper-roach-warren)]
+             [guarded? (ledger-protect-opening-building! ledger 'roach-warren)]))
          (when (and (= (count-equivalent-structures (live-total-bldg-counts) 'spine-crawler) 0)
                     (tech-prereqs-ready? 'spine-crawler rdy units r-upgs)
                     (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M Spine Crawler mineral-line anchor

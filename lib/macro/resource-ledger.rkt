@@ -50,6 +50,7 @@
          ledger-try-commit!
          ledger-retain-orders!
          ledger-prune!
+         ledger-protect-opening-building!
          rebuild-ledger-reservations!
          ledger-reserve!
          ledger-committed-requests
@@ -1154,6 +1155,24 @@
                     acc))))
   (set-resource-ledger-reservations! ledger (reverse rebuilt))
   (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
+
+;; Defense and the opening can need the same building. Protect only the
+;; first opening reservation, preserving its position, cost, ETA and slot.
+(define (ledger-protect-opening-building! ledger sym)
+  (define rs (resource-ledger-reservations ledger))
+  (define target
+    (for/first ([rv (in-list rs)]
+                #:do [(define req (ledger-reservation-req rv))]
+                #:when (and (eq? (ledger-request-id req) sym)
+                            (eq? (ledger-request-controller req) 'bo)
+                            (eq? (ledger-request-action-kind req) 'build)))
+      rv))
+  (when (and target (eq? (ledger-request-tier (ledger-reservation-req target)) 'T1-core))
+    (define protected
+      (struct-copy ledger-request (ledger-reservation-req target) [tier 'T0-survival]))
+    (set-resource-ledger-reservations!
+     ledger (for/list ([rv (in-list rs)])
+              (if (eq? rv target) (struct-copy ledger-reservation rv [req protected]) rv)))))
 
 (define (ledger-prune! ledger drop?)
   ;; Visit funded orders oldest first, then reservations in funding order.
