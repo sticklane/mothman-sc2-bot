@@ -1827,3 +1827,32 @@ On Dec 19 the study in `nexus-1854` used 42 games. All six Torches games had dis
 | 5 | 3 | 9 to 11 | 4,335 to 4,070 | 0 to 0 | 0 to 0 | 1 to 1 | 15 to 15 |
 
 With zero or two defenders, all surviving Nexuses still had active attack orders against them at the last sample. With three Stalkers, worker target observations fell from 1,545 to 709 and three Stalkers died across two of the candidate games. With five, worker target observations rose from 502 to 848. Investigate who draws the next volley and how quickly the Stalkers can disengage. Validate with fresh connected spawns before using this as evidence for promotion.
+
+### Which orders actually changed on the same frame?
+
+Start with a scored defender capture. Use a fresh directory under the drill report, with a short descriptive name for each policy test. Point `baseline` and `candidate` at immutable compiled snapshots. Each must contain its own `lib` directory. The same Racket driver reads both versions using the snapshot supplied to `racket -S`.
+
+```bash
+study="$out/order-checks/Cover within one step"
+probe=(python3 -B tools/eval-loop/defender_orders.py "$study")
+"${probe[@]}" --stage "$raid1" "$raid2" --loops 120 900
+podman run --rm --network none -v "$study/in:/input:ro" -v "$arena/maps:/maps:ro" \
+  -v "$study/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py --wire /input /maps /out
+"${probe[@]}" --unit stalker --compare "$baseline" "$candidate"
+python3 -B tools/eval-loop/drill_report.py "$out"
+```
+
+Supply trial folders with side-one manifests as `raid1` and `raid2`. Choose an absolute replay loop interval that includes the approach. Reuse the captured files for each comparison. The probe groups all surviving units of the requested type into one committed home defense squad at their center, with a fixed camera and two available orders. Use isolated fights. This assumption can combine distant fronts in a full game. Perception carries the preceding observation. The order ledger, squad and ability state reset at each frame. The comparison checks proposed Layer 4 actions. A live click still depends on camera, command history and the governor. A changed proposal alone cannot predict the next hit or a game result.
+
+The Dec 19 study in `contact-1909` traced six Acropolis raids. The game beginning with replay digest `083055330d95` shows Stalker 4355260418 moving at loop 428 with five health and 4.51 loops of weapon cooldown left. The live replay then shows it ordered to attack at 432 and gone by 464. Its nearest healthy teammate was outside firing range at 428. Requiring immediate cover changed three of 1,097 observations containing Stalkers and missed this one. Allowing a teammate to close within one micro beat changed five, including 428. Adjacent observations share the same fight. Across the 66 recent professional replays, only 45 credited kills between Roaches and Stalkers had two earlier synchronized position samples. They cannot establish the exact timing of a retreat.
+
+Both experiments stayed out of production. These totals use the same 12 matched 90-second raids against five Roaches with two or three defending Stalkers. Each arm uses the same starts across six seeds on Acropolis. Initial states can match while paths differ before any wounded unit qualifies. Keep the results separate from the five-Stalker controls and the Ultralove sample.
+
+| Policy | Probes lost | Stalkers lost | Roaches killed | Nexuses lost | Minerals |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Current tactics | 52 | 14 | 47 | 2 | 14,780 |
+| Teammate in range | 40 | 24 | 42 | 2 | 15,980 |
+| Teammate within a step | 50 | 20 | 38 | 3 | 15,560 |
+
+Before repeating these trials, check whether the wounded unit's move actually reached the wire. Count the attackers that switched to its covering teammate and the teammate's next shot. The two experimental patches and their snapshots are saved with the study.

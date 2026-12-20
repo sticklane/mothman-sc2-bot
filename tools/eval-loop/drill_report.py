@@ -44,6 +44,10 @@ def render(folder):
     ]
     repeats = folder / "repeated/repeated.json"
     review = read("repeated/repeated.json") if repeats.is_file() else None
+    decisions = [
+        dict(label=path.parent.name, **json.loads(path.read_text()))
+        for path in sorted((folder / "order-checks").glob("*/orders.json"))
+    ]
     payload = json.dumps(
         [
             data,
@@ -56,6 +60,7 @@ def render(folder):
             exposure,
             review,
             approaches,
+            decisions,
         ],
         separators=(",", ":"),
     ).replace("<", r"\u003c")

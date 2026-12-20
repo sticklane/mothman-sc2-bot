@@ -30,6 +30,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
 <section id="paths"></section>
 <section id="approaches"></section>
+<section id="decisions" hidden></section>
 <section id="repeats"></section>
 <section id="visibility"></section>
 <section id="exposure"></section>
@@ -52,7 +53,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>Movement only</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats,approaches]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats,approaches,decisions]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -120,6 +121,23 @@ if(paths.length){
   el('pathChoice').innerHTML=options.join('');showPath();
  }
  el('pathSearch').oninput=findPaths;el('pathChoice').onchange=showPath;findPaths();
+}
+if(decisions?.length){
+ const action=items=>items.map(([kind,target,x,y])=>{
+  if(kind==='batch-attack-unit')return 'Attack #'+esc(target);
+  if(kind==='batch-move')return 'Move to '+Number(x).toFixed(1)+', '+Number(y).toFixed(1);
+  return esc(kind);
+ }).join(', ')||'No order';
+ el('decisions').hidden=false;
+ el('decisions').innerHTML='<h2>Which defender orders changed on identical frames?</h2>'+
+  '<p>Both builds see the same defender observations. Each frame starts with a fresh home defense squad, a centered camera and two orders available. This isolates the proposed action. Check the paired games for outcomes.</p>'+
+  decisions.map(d=>'<h3>'+esc(d.label)+'</h3><p>'+d.changed_frames+' of '+d.with_defenders+' frames with '+esc(d.unit)+' defenders changed across '+d.replays.length+' replays. '+d.frames+' frames checked in total.</p>'+
+   '<small>'+d.builds.map(esc).join(' → ')+'</small>'+
+   (d.changes.length?table(['Replay','Loop','Defender','HP + shields','Cooldown','Observed','Baseline','Candidate'],
+     d.changes.map(c=>[esc(c.sha.slice(0,10)),c.tick,'#'+esc(c.tag),Number(c.hp).toFixed(1),
+      c.cooldown===false?'—':Number(c.cooldown).toFixed(1),({0:'Idle',16:'Move',23:'Attack'})[c.observed]||esc(c.observed),
+      action(c.before),action(c.after)])):'')).join('')+
+  '<small>Cooldown is in game loops. Each row shows one unit. Changing a shared destination can affect several units on the same frame.</small>';
 }
 if(approaches?.length){
  const comparable=r=>!Object.keys(r.differences).length;
