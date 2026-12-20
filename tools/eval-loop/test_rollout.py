@@ -62,7 +62,7 @@ class RolloutTests(unittest.TestCase):
         with patch("rollout.freeze", return_value=Path("next")):
             self.assertEqual(self.advance(), "hold")
         trial = read(self.state / "trial.json")
-        self.assertEqual(trial["sampling"], "coverage-v1")
+        self.assertEqual(trial["sampling"], "coverage-v2")
         self.assertEqual(trial["candidate"], "next")
         self.assertEqual(self.advance(), "hold")
         self.assertEqual(read(self.state / "trial.json"), trial)

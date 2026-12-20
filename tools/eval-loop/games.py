@@ -195,13 +195,14 @@ def evidence(folder, index, root):
     return "Replay events unavailable.", None, link
 
 
-def logged(job, fixtures):
+def logged(job, fixtures, *, log=None):
     arm = None
     paths = {str(job / a / "arena/runs/ladder"): a for a in ARMS}
     rows = {}
-    if not (job / "worker.log").exists():
+    log = log or job / "worker.log"
+    if not log.exists():
         return rows
-    for line in (job / "worker.log").read_text(errors="replace").splitlines():
+    for line in log.read_text(errors="replace").splitlines():
         if RUN_LINE in line:
             arm = paths.get(line.split(RUN_LINE, 1)[1].strip())
         elif arm and (match := LINE.match(line)):
@@ -267,7 +268,8 @@ def first_pull(lines):
             continue
         sent = (
             f"{m['attacks']} received attack orders on that step."
-            if m["attacks"] != "0" else "No attack order went out to them on that step."
+            if m["attacks"] != "0"
+            else "No attack order went out to them on that step."
         )
         return (
             f"At {clock(int(m['tick']))}, the bot assigned {m['leased']} Drones "
@@ -614,6 +616,51 @@ def edit_notes(meta, state):
     <details><summary>Changed bot files against {escape(meta["baseline"][:8])}</summary><code>{"<br>".join(map(escape, paths))}</code></details></div>"""
 
 
+def release_progress(active, root):
+    """Show work in the parent's SC2 slot without crediting unverified results."""
+    if active.get("lane") not in ("external", "screen") or not active.get("path"):
+        return ""
+    source = Path(active["path"])
+    if source.parent != root / "runs" or not re.fullmatch(
+        r"[0-9]+-" + active["lane"], source.name
+    ):
+        return ""
+    release = root / "release"
+    folder = release / "trials/runs" / source.name
+    trial = document(release / "trial.json")
+    job = document(folder / "job.json")
+    if (
+        trial.get("active") is not True
+        or job.get("source") != str(source)
+        or job.get("path") != str(folder)
+        or any(not trial.get(a) or job.get(a) != trial[a] for a in ARMS)
+        or (folder / "comparison.json").exists()
+    ):
+        return ""
+    fixtures = document(folder / "fixtures.json").get("matches")
+    if (
+        not isinstance(fixtures, list)
+        or not fixtures
+        or not all(
+            isinstance(f, dict) and {"bot", "opponent", "map"} <= f.keys()
+            for f in fixtures
+        )
+    ):
+        return ""
+    try:
+        finished = Counter(
+            a for a, _ in logged(folder, fixtures, log=source / "worker.log")
+        )
+    except OSError:
+        return ""
+    return (
+        '<div class="focus"><strong>Release test in progress</strong>'
+        f"<p>Reference games finished {finished['baseline']}/{len(fixtures)} · "
+        f"Challenger games finished {finished['candidate']}/{len(fixtures)}</p>"
+        "<small>The release total updates after both sets finish and the pairs are checked.</small></div>"
+    )
+
+
 def overview(state, root, events):
     events = list(events)
     active = state.get("active", {}).get("sc2", {})
@@ -658,6 +705,8 @@ def overview(state, root, events):
             f'<div class="{"ok" if status == "Finished" else "now" if running else ""}"><strong>{title}</strong><br>{status}</div>'
         )
     top = f'<div class="stages">{"".join(stages)}</div>'
+    progress = release_progress(active, root)
+    top += progress
     candidate = state.get("candidate")
     seen = {candidate}
     for event in sorted(events, key=lambda e: e.get("start", 0), reverse=True):
@@ -681,7 +730,9 @@ def overview(state, root, events):
         body = match_set(m, root)
         if body:
             label = (
-                "Playing"
+                "Parent batch"
+                if m == active and progress
+                else "Playing"
                 if m == active
                 else "Last played"
                 if not panels

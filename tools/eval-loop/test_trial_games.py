@@ -364,7 +364,8 @@ class TrialGames(unittest.TestCase):
         with patch("rollout.after_batch"):
             after_external(source, self.root, pair.arena_pair)
         manifest = self.calls[-1][3]
-        chosen = manifest["matches"]
+        self.assertEqual(len(manifest["matches"]), 24)
+        chosen = manifest["matches"][:12]
         self.assertEqual(manifest["sampling"], COVERAGE)
         self.assertEqual(manifest["game_minutes"], 45)
         self.assertEqual(Counter(r["opponent"] for r in chosen), Counter(roster.keys()))
@@ -379,6 +380,17 @@ class TrialGames(unittest.TestCase):
         accepted = [
             [r[k] for k in ("bot", "opponent", "map", "random_seed")] for r in chosen
         ]
+        # Replay the two original rotations without the new batch in history.
+        legacy = dict(trial, sampling="coverage-v1")
+        with patch.object(Path, "glob", return_value=[]):
+            first = coverage_batch(self.runtime, job, legacy, [], 48)
+            second = coverage_batch(self.runtime, job, legacy, accepted, 48)
+            self.assertEqual(first["sampling"], legacy["sampling"])
+            self.assertEqual(first["matches"] + second["matches"], manifest["matches"])
+            partial = coverage_batch(self.runtime, job, trial, [], 17)
+            self.assertEqual(partial["matches"], manifest["matches"][:17])
+        with self.assertRaisesRegex(ValueError, "unknown trial sampling"):
+            coverage_batch(self.runtime, job, dict(trial, sampling="unknown"), [], 48)
         # Censored starts stay behind still-untried alternatives.
         remaining = coverage_batch(self.runtime, job, trial, accepted[1:], 12)
         self.assertEqual(

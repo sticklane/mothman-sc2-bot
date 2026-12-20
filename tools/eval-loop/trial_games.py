@@ -9,7 +9,8 @@ from pathlib import Path
 
 from loop import digest, read, require
 
-COVERAGE = "coverage-v1"
+LEGACY_COVERAGE = "coverage-v1"
+COVERAGE = "coverage-v2"
 TARGET_ELO = 1700
 
 
@@ -131,6 +132,9 @@ def trial_batch(fixtures, completed, reserve, sample):
 
 def coverage_batch(runtime, original, trial, completed, sample):
     """Sample only the plan's standard v2 pool, never result-selected rematches."""
+    sampling = trial["sampling"]
+    require(sampling in (LEGACY_COVERAGE, COVERAGE), "unknown trial sampling policy")
+    limit = 12 if sampling == LEGACY_COVERAGE else 24
     reserve = reserve_fixtures(runtime, original)
     require(reserve, "trial needs a matching external plan and policy")
     details = read(Path(original["plan"]) / "details.json")
@@ -188,13 +192,17 @@ def coverage_batch(runtime, original, trial, completed, sample):
     for fixture in accepted:
         count(*fixture)
     matches = []
-    while pool and len(matches) < min(12, sample - len(accepted)):
+    while pool and len(matches) < min(limit, sample - len(accepted)):
+        # Queue two rotations together. Only the within-rotation preference
+        # for distinct opponents resets. Keep all other exposure counts.
+        if len(matches) == 12:
+            batch.clear()
         row = min(pool, key=rank)
         pool.remove(row)
         matches.append(row)
         count(*key(row))
         batch[row["opponent"]] += 1
-    return {"matches": matches, "sampling": COVERAGE, "roster": details["roster"]}
+    return {"matches": matches, "sampling": sampling, "roster": details["roster"]}
 
 
 def after_external(source, snapshots, run_pair):
@@ -242,7 +250,6 @@ def after_external(source, snapshots, run_pair):
         trials, trial["candidate"], trial["baseline"], include_fixtures=True
     )
     if "sampling" in trial:
-        require(trial["sampling"] == COVERAGE, "unknown trial sampling policy")
         fixtures = coverage_batch(
             source.parent.parent, original, trial, previous["fixtures"], SAMPLE
         )
