@@ -641,13 +641,24 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(a.reinforce_raid(obs, log, 416, 420), log["spawn"]["1"])
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             a.reinforce_raid(obs, log, 420, 420)
+        units[0].weapon_cooldown = 12
         units.append(guard(2))
         a.reinforce_raid(obs, log, 420, 420)
         self.assertEqual(log["relief"]["value"], 100)
         self.assertEqual(log["relief"]["core_at_arrival"], 72)
+        units[0].weapon_cooldown = 8
+        units[1].weapon_cooldown = 16
+        a.reinforce_raid(obs, log, 424, 420)
+        units[0].weapon_cooldown = 4
+        units[1].weapon_cooldown = 12
+        a.reinforce_raid(obs, log, 428, 420)
         units.pop(0)
         log["final_hp_shield"] = 0
-        a.reinforce_raid(obs, log, 424, 420)
+        a.reinforce_raid(obs, log, 432, 420)
+        cycles = log["relief"]["cycles"]
+        self.assertEqual(cycles["first"]["starts"], [])
+        self.assertEqual(cycles["first"]["absent"], 432)
+        self.assertEqual(cycles["second"]["starts"], [424])
         self.assertTrue(log["relief"]["guard_at_arrival"])
         self.assertFalse(log["relief"]["original_alive"])
         self.assertTrue(log["relief"]["reinforcement_alive"])

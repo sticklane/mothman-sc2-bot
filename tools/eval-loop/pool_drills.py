@@ -23,9 +23,13 @@ def validate_reinforcement(split, reinforce_at):
 LING_SPREAD = 2.0
 
 
-def cases(angle, post="gap", split=False, reinforce_at=None, follow_up=False):
+def cases(
+    angle, post="gap", split=False, reinforce_at=None, follow_up=False, core_gap=2
+):
     """Hold the wall constant and vary only the wave size and approach."""
     validate_reinforcement(split, reinforce_at)
+    if type(core_gap) is not int or core_gap not in (0, 1, 2):
+        raise ValueError("Core gap must be zero, one or two tiles")
     if follow_up and reinforce_at is None:
         raise ValueError(
             "follow-up needs a 30s split drill with --reinforce-at (zero for no help)"
@@ -41,7 +45,8 @@ def cases(angle, post="gap", split=False, reinforce_at=None, follow_up=False):
             ("pylon", 0, 0),
             ("gateway", -0.5, 4.5),
             ("gateway", 5.5, -0.5),
-            ("cybernetics-core", -4.5, -0.5),
+            # The half widths of a Pylon and a Core sum to 2.5 tiles.
+            ("cybernetics-core", -2.5 - core_gap, -0.5),
             ("pylon", 4, 4),
             ("zealot", 1, 2) if post == "gap" else ("zealot", 1.5, -1),
         ]
@@ -102,9 +107,10 @@ def prepare(
     split=False,
     reinforce_at=None,
     follow_up=False,
+    core_gap=2,
 ):
     starts, rows = {}, []
-    for start, case in cases(angle, post, split, reinforce_at, follow_up):
+    for start, case in cases(angle, post, split, reinforce_at, follow_up, core_gap):
         starts[case["id"]] = start
         if shields is not None:
             case["p1_shields"] = {"zealot": shields}
@@ -234,6 +240,39 @@ def split_metrics(row, case, packs, core, post, zealot, after, check):
             original_alive=relief["original_alive"],
             reinforcement_alive=relief["reinforcement_alive"],
         )
+        if "cycles" in relief:
+            cycles = relief["cycles"]
+            shared_end = case["max_loops"] + 4
+            for role, alive in (
+                ("first", "original_alive"),
+                ("second", "reinforcement_alive"),
+            ):
+                entry = cycles[role]
+                starts = entry["starts"]
+                end = entry.get("absent", case["max_loops"] + 4)
+                check(
+                    ("absent" not in entry) == relief[alive]
+                    and arrival <= end <= case["max_loops"] + 4
+                    and (end > case["max_loops"]) == relief[alive]
+                    and end % 4 == 0
+                    and type(end) is int
+                    and all(type(tick) is int for tick in starts)
+                    and starts == sorted(set(starts))
+                    and all(arrival < tick < end and tick % 4 == 0 for tick in starts),
+                    "invalid defender cycle evidence",
+                )
+                shared_end = min(shared_end, end)
+                extra[role + "_cycles_after_arrival"] = len(starts)
+            extra["both_attacked_before_first_loss"] = all(
+                any(tick < shared_end for tick in cycles[role]["starts"])
+                for role in ("first", "second")
+            )
+            check(
+                ("absent" not in cycles["first"] or cycles["first"]["absent"] > arrival)
+                == relief["guard_at_arrival"]
+                and cycles["second"].get("absent", arrival + 4) > arrival,
+                "wrong guard presence at arrival",
+            )
     changes = raid.get("defender_orders", {}).get(str(zealot["tag"]), [])
     if changes:
         attacks = [
@@ -430,12 +469,20 @@ def review(
     split=False,
     reinforce_at=None,
     follow_up=False,
+    core_gap=2,
 ):
     results = {}
-    expected = list(cases(angle, post, split, reinforce_at, follow_up))
+    gaps = core_gap if isinstance(core_gap, list) else [core_gap] * len(runs)
+    if len(gaps) != len(runs):
+        raise ValueError("give one Core gap for each result")
+    if len(set(gaps)) > 1:
+        builds = {(r["rev_id"], r.get("commit_id")) for r in runs.values()}
+        if len(builds) != 1 or not all(r["rev_id"] for r in runs.values()):
+            raise ValueError("use the same build when comparing Core gaps")
     reference = {}
     pair_centers = {}
-    for label, run in runs.items():
+    for (label, run), gap in zip(runs.items(), gaps, strict=True):
+        expected = list(cases(angle, post, split, reinforce_at, follow_up, gap))
         if (run["map"], run["mode"], run["opponent_mode"]) != (
             "AcropolisAIE.SC2Map",
             "duel",
@@ -453,6 +500,8 @@ def review(
             if bool(row.get("raid_orders")) != (raid_core or split):
                 raise ValueError(f"{label}: {key} wrong attack objective")
             metrics = measure(row, start, case, shields, core_hp)
+            if split or gap != 2 or isinstance(core_gap, list):
+                metrics["core_gap"] = gap
             if follow_up:
                 centers = [
                     tuple((a + b) / 2 for a, b in zip(*pair["xy"], strict=True))
@@ -498,6 +547,7 @@ def run_batch(args):
         args.split,
         args.reinforce_at,
         args.follow_up,
+        args.core_gap,
     )
     output = dest / "result.json"
     command = [
@@ -554,6 +604,7 @@ def run_batch(args):
         args.split,
         args.reinforce_at,
         args.follow_up,
+        args.core_gap,
     )
     (dest / "review.json").write_text(json.dumps(data, indent=2))
     for key, row in data.items():
@@ -586,6 +637,13 @@ def run_batch(args):
                 )
             if "mined_at_30s" in r:
                 print(key, "mined by 30s", r["mined_at_30s"])
+            if "first_cycles_after_arrival" in r:
+                print(
+                    key,
+                    "weapon cycles after arrival",
+                    r["first_cycles_after_arrival"],
+                    r["second_cycles_after_arrival"],
+                )
             if "arrival_loop" in r:
                 print(
                     key,
@@ -620,6 +678,13 @@ def run_batch(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--angle", choices=("front", "flank"), default="flank")
+    parser.add_argument(
+        "--core-gap",
+        type=int,
+        choices=(0, 1, 2),
+        default=2,
+        help="empty tiles between the first Pylon and the Core",
+    )
     parser.add_argument("--post", choices=("gap", "corner"), default="gap")
     parser.add_argument(
         "--raid-core", action="store_true", help="attack the Core until intercepted"
@@ -645,7 +710,15 @@ def main():
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare").add_argument("directory", type=Path)
-    commands.add_parser("review").add_argument("outputs", nargs="+", type=Path)
+    compare = commands.add_parser("review")
+    compare.add_argument("outputs", nargs="+", type=Path)
+    compare.add_argument(
+        "--gaps",
+        type=int,
+        choices=(0, 1, 2),
+        nargs="+",
+        help="expected gap for each input in a same-build spacing comparison",
+    )
     run = commands.add_parser("run")
     run.add_argument("snapshot", type=Path)
     run.add_argument("directory", type=Path)
@@ -673,6 +746,7 @@ def main():
             args.split,
             args.reinforce_at,
             args.follow_up,
+            args.core_gap,
         )
         return
     try:
@@ -694,6 +768,7 @@ def main():
                     args.split,
                     args.reinforce_at,
                     args.follow_up,
+                    args.gaps or args.core_gap,
                 ),
                 indent=2,
             )

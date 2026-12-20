@@ -88,6 +88,28 @@ class PoolDrills(unittest.TestCase):
             self.assertEqual(rows[-1]["p2_units"], [["zergling", 6, 8, -3]])
             self.assertEqual(starts[rows[-1]["id"]], [33.5, 138.5])
 
+    def test_gap_comparison_changes_only_the_core(self):
+        original = self.split_fixture()
+        compact = copy.deepcopy(original)
+        for row in compact["scenarios"]:
+            for point in ("start", "end"):
+                core = next(
+                    u
+                    for u in row["fight_snapshots"][point]["p1"]
+                    if u["type"] == "cybernetics-core"
+                )
+                core["x"] += 2 if "south" in row["id"] else -2
+        runs = {"a": original, "b": compact}
+        data = review(runs, "flank", split=True, core_gap=[2, 0])
+        for case in data.values():
+            self.assertEqual((case["a"]["core_gap"], case["b"]["core_gap"]), (2, 0))
+        for gap in ([2], [2, 1], 2, [2, 3]):
+            with self.assertRaises(ValueError):
+                review(runs, "flank", split=True, core_gap=gap)
+        compact["rev_id"] = "other"
+        with self.assertRaisesRegex(ValueError, "same build"):
+            review(runs, "flank", split=True, core_gap=[2, 0])
+
     def test_pair_by_id_and_use_original_tags(self):
         run = fixture()
         other = copy.deepcopy(run)
@@ -222,6 +244,32 @@ class PoolDrills(unittest.TestCase):
         self.assertEqual(result["mined_at_30s"], 195)
         self.assertFalse(result["original_alive"])
         self.assertTrue(result["reinforcement_alive"])
+        self.assertNotIn("first_cycles_after_arrival", result)
+        for row in run["scenarios"]:
+            row["raid_orders"]["relief"]["cycles"] = {
+                "first": {"starts": [428], "absent": 456},
+                "second": {"starts": [432, 464]},
+            }
+        data = review({"a": run}, "flank", split=True, reinforce_at=420)
+        result = data["pool-south-4-split"]["a"]
+        self.assertEqual(result["first_cycles_after_arrival"], 1)
+        self.assertEqual(result["second_cycles_after_arrival"], 2)
+        self.assertTrue(result["both_attacked_before_first_loss"])
+        late = copy.deepcopy(run)
+        late["scenarios"][0]["raid_orders"]["relief"]["cycles"]["second"]["starts"] = [
+            464
+        ]
+        data = review({"a": late}, "flank", split=True, reinforce_at=420)
+        self.assertFalse(
+            data["pool-south-4-split"]["a"]["both_attacked_before_first_loss"]
+        )
+        for starts in ([420], [425], [428, 428], [456], [472]):
+            bad = copy.deepcopy(run)
+            bad["scenarios"][0]["raid_orders"]["relief"]["cycles"]["first"][
+                "starts"
+            ] = starts
+            with self.assertRaisesRegex(ValueError, "invalid defender cycle"):
+                review({"a": bad}, "flank", split=True, reinforce_at=420)
         for invalid in (None, 0, 22, 396, 417, 700):
             with self.assertRaises(ValueError):
                 review({"a": run}, "flank", split=True, reinforce_at=invalid)

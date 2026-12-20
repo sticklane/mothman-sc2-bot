@@ -2380,3 +2380,23 @@ python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 4
 Each pair appears together on the first sighting loop, at an approximate offset from the Pylon mirrored with the wall. These are scripted arrivals. They join the attack on the Core. If the attackers lose sight of every target, they search the last observed location of their objective. The review checks new tags and positions from the attacker's observations. SC2 can spread a group over two tiles. The comparison also checks that the center of each arriving pair is within half a tile across builds.
 
 Read `core_lost_loop` and `first_pylon_lost_loop` for the first observation where each building was missing. Check `return_loop` and inspect the attacking player's replay if the Core survives with many Zerglings left. A lure that buys time, an idle opponent and a cleared wave have different implications. Use a matched game to check promising changes after iterating on drills.
+
+### Do both Zealots fight before one falls?
+
+In a reinforcement drill, read each defender's weapon cycles after arrival alongside the building losses. The arena records increases in weapon cooldown from the owner's observations every four loops. It ignores any cooldown already running when help arrives. A cycle is evidence of an attack, with no guarantee of damage. The first guard can still be alive and far from the wall. Check `both_attacked_before_first_loss` to see whether both units started an attack after the handoff while both were present. They could attack at different times or target different enemies. Older results omit these fields.
+
+Use `--reinforce-at 260` to vary the time available to the first guard. In the 2024 Classic vs Elazer game on Ghost River, four Zerglings were recorded close to the first Pylon at loop 2640 and the second Zealot appeared at loop 2901. The drill rounds this interval to the nearest four-loop step. Tracker positions are intermittent. The sample does not establish first contact or reproduce the whole pro defense.
+
+### Does a narrower gap protect the Core?
+
+Keep the same frozen bot, arrival time and attack groups. Move the Core alone. Zero means its footprint touches the Pylon, one leaves a tile and two is the default. The first Pylon and Core touched in the Classic game. This experiment keeps the other drill positions fixed, including the Gateways and the spawn of each pack. The approach distance to the Core changes. Terrain, the rest of the wall and the pro's construction sequence can affect the result.
+
+```sh
+for gap in 2 1 0
+do
+  python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 420 --follow-up --core-gap "$gap" run "$BASE" "$OUT/gap-$gap"
+done
+python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 420 --follow-up review "$OUT/gap-2/result.json" "$OUT/gap-1/result.json" "$OUT/gap-0/result.json" --gaps 2 1 0
+```
+
+Supply the expected gaps in input order. The review verifies each observed footprint and rejects a change of build across different gaps. Compare Pylon damage, the loop the Core fell, each defender's weapon use and survival, remaining attackers and minerals mined. A change that buys time at the cost of both defenders needs a check against the next wave.

@@ -2949,6 +2949,18 @@ def reinforce_raid(obs, evidence, elapsed, arrival):
                    core_at_arrival=evidence["final_hp_shield"],
                    guard_at_arrival=int(original) in own, value=units_total_value([unit]))
     log.update(original_alive=int(original) in own, reinforcement_alive=log.get("tag") in own)
+    # An attack order can survive a retreat without a single weapon cycle.
+    # Seed from the arrival frame so an earlier swing cannot earn credit.
+    cycles = log.setdefault("cycles", {})
+    for role, tag in (("first", int(original)), ("second", log["tag"])):
+        state = cycles.setdefault(role, {"starts": []})
+        if tag in own:
+            cooldown = own[tag].weapon_cooldown
+            if cooldown > state.get("previous", cooldown):
+                state["starts"].append(elapsed)
+            state["previous"] = cooldown
+        else:
+            state.setdefault("absent", elapsed)
 
 
 def observe_split_raid(obs, evidence, elapsed):
