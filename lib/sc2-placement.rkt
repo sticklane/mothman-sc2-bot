@@ -7341,6 +7341,7 @@
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                    [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
                                    [allow-choke-wall? #t] [cannon-walls #f]
+                                   #:protect-gateways? [protect-gateways? #f]
                                    #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                    #:wall-state [wall-state #f]
                                    #:wall-nat-x [wall-nx nx-f] #:wall-nat-y [wall-ny ny-f])
@@ -7831,9 +7832,41 @@
              (cons (+ nx-f (* rad (cos ang)))
                    (+ ny-f (* rad (sin ang))))))
          (append wall-pyl-pts choke-arc nat-ring))
+       (define (backup-sites px0 py0)
+         (define pair-offsets
+           '((7.0 . 0.0) (-7.0 . 0.0) (0.0 . 7.0) (0.0 . -7.0) ; pro-data: 7.0t >=6.0t non-clumped Dual-Pylon spacing first
+             (6.0 . 0.0) (-6.0 . 0.0) (0.0 . 6.0) (0.0 . -6.0)
+             (6.0 . 2.0) (-6.0 . 2.0) (6.0 . -2.0) (-6.0 . -2.0)
+             (2.0 . 6.0) (-2.0 . 6.0) (2.0 . -6.0) (-2.0 . -6.0)
+             (5.0 . 0.0) (-5.0 . 0.0) (0.0 . 5.0) (0.0 . -5.0)
+             (5.0 . 3.0) (-5.0 . 3.0) (5.0 . -3.0) (-5.0 . -3.0)
+             (3.0 . 5.0) (-3.0 . 5.0) (3.0 . -5.0) (-3.0 . -5.0)
+             (4.0 . 4.0) (-4.0 . 4.0) (4.0 . -4.0) (-4.0 . -4.0)
+             (4.0 . 0.0) (-4.0 . 0.0) (0.0 . 4.0) (0.0 . -4.0)))
+         (map (lambda (d) (cons (+ px0 (car d)) (+ py0 (cdr d)))) pair-offsets))
        (define (non-clumped-6t? sx sy)
          (for/and ([pp (in-list existing-pylon-pts)])
            (>= (dist2d sx sy (car pp) (cdr pp)) 6.0))) ; pro-data: >=6.0t strict anti-clump separation
+       ;; In a one-base defense both Gateways can depend on the first
+       ;; Pylon before the Core starts. Include a Gateway still warping in.
+       ;; Keep ordinary supply placement if no legal site can cover both.
+       (define (protect-wall-production)
+         (and protect-gateways? (eq? placement-dir 'main)
+              (= (length pylons) 1) (pair? ready-pylons)
+              (= nat-pylon-cnt 1)
+              (let* ([p (car ready-pylons)]
+                     [gates (filter
+                             (lambda (b)
+                               (and (memq (unit-type-sym b) '(gateway warp-gate))
+                                    (= (pylon-count-at (hash-ref b 'x) (hash-ref b 'y)) 1)))
+                             pow-bldgs)])
+                (define (covers? x y)
+                  (for/and ([g (in-list gates)])
+                    (<= (dist2d x y (hash-ref g 'x) (hash-ref g 'y)) 6.40))) ; physics: Pylon power with margin
+                (and (>= (length gates) 2) ; pro-data: two Gateway wall against an early Pool
+                     (let ([sites (backup-sites (hash-ref p 'x) (hash-ref p 'y))])
+                       (best-scored-pylon sites nat-h 1.25 proto-egress-corridors grids-ok? ; physics: unit clearance
+                                          #:want-nat? #t #:artosis-3plus? #t #:extra-pred covers?))))))
        (cond
          ;; (a) Exemption 1: Re-power an unpowered structure immediately
          [unpowered-b
@@ -7859,6 +7892,7 @@
               (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t #:extra-pred within-repower?) ; physics: 0.0t touching gap
               (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t #:extra-pred within-repower? #:corridors-ov '()) ; physics: emergency repower behind mineral line
               (best-scored-pylon spine-pylon-cands main-h 2.0 proto-egress-corridors grids-ok? #:repower? #t))] ; physics: 2.0t fallback
+         [(protect-wall-production) => values]
          ;; (b) PvP Main-Ramp Wall Pylon #1 (`us_mw -> pro 80%`) or Open-Plateau Main Spine
          [(and (not existing-main-pylon)
                (not want-nat-pylon?)
@@ -7913,18 +7947,7 @@
           (define deps (cdr artosis-3plus-hit))
           (define px0 (snap-2x2-coord (hash-ref p 'x bx-f)))
           (define py0 (snap-2x2-coord (hash-ref p 'y by-f)))
-          (define pair-offsets
-            '((7.0 . 0.0) (-7.0 . 0.0) (0.0 . 7.0) (0.0 . -7.0) ; pro-data: 7.0t >=6.0t non-clumped Dual-Pylon spacing first
-              (6.0 . 0.0) (-6.0 . 0.0) (0.0 . 6.0) (0.0 . -6.0)
-              (6.0 . 2.0) (-6.0 . 2.0) (6.0 . -2.0) (-6.0 . -2.0)
-              (2.0 . 6.0) (-2.0 . 6.0) (2.0 . -6.0) (-2.0 . -6.0)
-              (5.0 . 0.0) (-5.0 . 0.0) (0.0 . 5.0) (0.0 . -5.0)
-              (5.0 . 3.0) (-5.0 . 3.0) (5.0 . -3.0) (-5.0 . -3.0)
-              (3.0 . 5.0) (-3.0 . 5.0) (3.0 . -5.0) (-3.0 . -5.0)
-              (4.0 . 4.0) (-4.0 . 4.0) (4.0 . -4.0) (-4.0 . -4.0)
-              (4.0 . 0.0) (-4.0 . 0.0) (0.0 . 4.0) (0.0 . -4.0)))
-          (define artosis-cands
-            (map (lambda (d) (cons (+ px0 (car d)) (+ py0 (cdr d)))) pair-offsets))
+          (define artosis-cands (backup-sites px0 py0))
           (define (covers-cluster? sx sy)
             (>= (count (lambda (b)
                          (<= (dist2d sx sy
@@ -9364,6 +9387,7 @@
                                             #:frame [frame 0]
                                             #:enemy-race [enemy-race 'Unknown]
                                             #:placement-dir [placement-dir 'auto]
+                                            #:protect-gateways? [protect-gateways? #f]
                                             #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                             #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                             #:allow-choke-wall? [allow-choke-wall? #t])
@@ -9377,6 +9401,7 @@
      #:frame frame #:enemy-race enemy-race
      #:perception fp #:worker-deaths worker-deaths
      #:wall-state wall-state #:cannon-walls cannon-walls
+     #:protect-gateways? protect-gateways?
      #:placement-dir placement-dir #:allow-choke-wall? allow-choke-wall?)))
 
 (define (solve-pro-simcity-layout-placement-inner bldg-sym race base-x base-y nat-x nat-y
@@ -9392,6 +9417,7 @@
                                                   #:frame [frame 0]
                                                   #:enemy-race [enemy-race 'Unknown]
                                                   #:placement-dir [placement-dir 'auto]
+                                                  #:protect-gateways? [protect-gateways? #f]
                                                   #:perception [fp #f] #:worker-deaths [worker-deaths '()]
                                                   #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                                   #:allow-choke-wall? [allow-choke-wall? #t])
@@ -9531,6 +9557,7 @@
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                      map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls
                                      #:perception fp #:worker-deaths worker-deaths
+                                     #:protect-gateways? protect-gateways?
                                      #:wall-state wall-state
                                      #:wall-nat-x raw-nx-f #:wall-nat-y raw-ny-f)]
          [else

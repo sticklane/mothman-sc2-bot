@@ -8034,6 +8034,11 @@
           [emergency-unblock-main-rear? 'in-main-safe]
           [one-base-rush-main-hold? 'main]
           [else raw-placement-dir]))
+      ;; Keep explicit locations and emergency supply recovery intact.
+      (define protect-gateways?
+        (and one-base-rush-main-hold? (eq? canon-b0 'pylon)
+             (not emergency-unblock-pylon?)
+             (eq? (m2:macro-step-output-posture m-out) 'defend-rush)))
       (define outer-def-cand-pt
         (and (not high-tech-main-only?)
              (not emergency-unblock-pylon?)
@@ -8244,7 +8249,7 @@
               (cons (exact-round (* 2.0 (exact->inexact (reserved-build-site-x rs)))) ; physics: 0.5t lattice key
                     (exact-round (* 2.0 (exact->inexact (reserved-build-site-y rs)))))))) ; physics: 0.5t lattice key
          (define memo-key
-           (list canon-b0 placement-dir allow-choke-wall?
+           (list canon-b0 placement-dir allow-choke-wall? protect-gateways?
                  (exact-round (* 2.0 sim-bx)) ; physics: 0.5t lattice key
                  (exact-round (* 2.0 sim-by)) ; physics: 0.5t lattice key
                  (exact-round (* 2.0 sim-nx)) ; physics: 0.5t lattice key
@@ -8373,6 +8378,7 @@
                                       #:frame frame
                                       #:enemy-race enemy-race
                                       #:placement-dir placement-dir
+                                      #:protect-gateways? protect-gateways?
                                       #:wall-state (rt-wall-state rt)
                                       #:cannon-walls (and (eq? placement-dir 'proxy)
                                                           (hash-ref (rt-cheese-state rt) 'cannon-wall-spots #f))
