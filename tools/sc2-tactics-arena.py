@@ -4023,6 +4023,8 @@ def run_single_container(
         stream_host.parent.mkdir(parents=True, exist_ok=True)
         stream_in_container = f"/out-stream/{stream_host.name}"
         mounts.extend(["-v", f"{stream_host.parent}:/out-stream:rw"])
+        if os.environ.get("MOTHMAN_TRACE_ORDERS") == "1":
+            mounts.extend(["-e", "MOTHMAN_TRACE_ORDERS=1"])
     replay_host_path: Path | None = None
     opp_mode = getattr(args, "opponent", "dummy")
     if save_replays_dir is not None and args.mode == "duel":
@@ -9690,6 +9692,17 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     batch_allow_macro = any(s.allow_macro for s in scenarios)
                     bot_env = dict(os.environ)
                     bot_env["MOTHMAN_TRACE_SQUADS"] = "1"
+                    def player_env(side: str, marker: Path) -> dict[str, str]:
+                        env = dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(marker))
+                        env.pop("MOTHMAN_TRACE_ORDERS_FILE", None)
+                        if env.get("MOTHMAN_TRACE_ORDERS") == "1" and args.stream_jsonl:
+                            # Concurrent containers may share a progress stream.
+                            stream = Path(args.stream_jsonl)
+                            with tempfile.NamedTemporaryFile(dir=stream.parent, delete=False,
+                                    prefix=f"{stream.stem}.{side}.orders.", suffix=".jsonl") as trace:
+                                env["MOTHMAN_TRACE_ORDERS_FILE"] = trace.name
+                        return env
+
                     if not batch_allow_macro:
                         bot_env["MOTHMAN_SKIP_BUILD_ORDER"] = "1"
 
@@ -9710,7 +9723,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         assert bot_dir2 is not None
                         bot_log2 = (bot_dir2 / "bot.log").open("wb")
                         bot_proc2 = subprocess.Popen(
-                            bot_cmd2, cwd=str(bot_dir2), env=dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(playable2)),
+                            bot_cmd2, cwd=str(bot_dir2), env=player_env("p2", playable2),
                             stdout=bot_log2, stderr=subprocess.STDOUT,
                         )
                     else:
@@ -9725,7 +9738,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     )
                     bot_log1 = (bot_dir1 / "bot.log").open("wb")
                     bot_proc1 = subprocess.Popen(
-                        bot_cmd1, cwd=str(bot_dir1), env=dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(playable1)),
+                        bot_cmd1, cwd=str(bot_dir1), env=player_env("p1", playable1),
                         stdout=bot_log1, stderr=subprocess.STDOUT,
                     )
                     async def _watch_done_or_crash() -> None:

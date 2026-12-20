@@ -998,7 +998,12 @@
       (define last-logged-saving-for #f)
       (define last-expansion #f)
       (define last-crossing #f)
-      (define trace (and (env-flag-enabled? "MOTHMAN_TRACE_SQUADS") (make-squad-trace)))
+      (define trace
+        (and (env-flag-enabled? "MOTHMAN_TRACE_SQUADS")
+             (make-squad-trace
+              #:orders (and (getenv "MOTHMAN_TRACE_ORDERS_FILE")
+                            (open-output-file (getenv "MOTHMAN_TRACE_ORDERS_FILE")
+                                              #:exists 'append)))))
       (define observe-squads (and trace (squad-observer trace)))
       (define last-chrono-plan #f)
       (define priority-logs-emitted 0)

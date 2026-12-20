@@ -1856,3 +1856,38 @@ Both experiments stayed out of production. These totals use the same 12 matched 
 | Teammate within a step | 50 | 20 | 38 | 3 | 15,560 |
 
 Before repeating these trials, check whether the wounded unit's move actually reached the wire. Count the attackers that switched to its covering teammate and the teammate's next shot. The two experimental patches and their snapshots are saved with the study.
+
+### Did the proposed retreat reach SC2?
+
+Run a frozen duel with `MOTHMAN_TRACE_ORDERS=1` and a separate `--stream-jsonl` ending in `stream.jsonl` for each scenario. Use four-loop steps, save the replay and stage both player views with the shelter procedure above. Each bot writes its own optional file next to the progress stream. Empty files from rejected starts are ignored. The trace includes the active and queued orders, cooldown, visible contacts, proposals, commands admitted by fair play, actions sent and SC2 responses. It creates no additional training windows.
+
+For each trial, use a directory containing a single completed scenario, its defender capture and its `attacker` capture. Use the same directory order for both commands. Set `report` to the directory containing `comparison.json` and `study` to a fresh absolute path outside the repository.
+
+```bash
+review=(python3 -B tools/eval-loop/order_trace.py "$report/live-orders.json" "$raid1" "$raid2" --unit stalker)
+"${review[@]}" --stage-paths "$study"
+podman run --rm --network none -v "$study/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$study/out:/out:rw" --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 -B /input/observe_workers.py /input /maps /out
+"${review[@]}" --paths "$study"
+python3 -B tools/eval-loop/drill_report.py "$report"
+```
+
+Open `drills.html#liveOrders`. Start with an enemy's active attack against a defender. Follow the uninterrupted runs of player vision and targeting back to their first observed samples. A lock already active at the start can be older. Then check whether a nonqueued move was proposed, admitted, sent and active at the next sample. A new point can reflect batching or map bounds. Formation slots can differ from the group destination. The report keeps these points separate. No admitted move can also mean the unit was already moving.
+
+The analysis checks full unit tags and observed order queues against the defender replay. It follows each attacker's first direct switch to a squadmate until a new command or interruption. A subsequent cooldown rise while the attacker still targets the squadmate is evidence consistent with firing. Several attackers can see the same shot. The records do not establish which enemy took damage. All opponent orders and path queries are for offline analysis only.
+
+On Dec 19, `orders-1924` recorded six new pairs on Acropolis with five Roaches and two or three Stalkers. Each setup used seeds 8181, 8183 and 8185. The report labels the current bot `base` and the withheld teammate-within-a-step experiment `new`. The counts cover all proposed Stalker moves while targeted, including ordinary kiting and group retreats. They cannot isolate the experimental branch.
+
+| Across six drills per build | Current | Experiment |
+| --- | ---: | ---: |
+| Unit decisions with a move proposal | 243 | 233 |
+| SC2 accepted a move | 204 | 186 |
+| Moving order four loops later | 197 | 161 |
+| Direct enemy switches to a squadmate | 96 | 89 |
+| Switches with a later cooldown rise during the lock | 31 | 34 |
+| Probes lost | 22 | 26 |
+| Roaches killed | 25 | 20 |
+| Minerals gathered | 7,815 | 7,550 |
+
+In `new8181-six` a Roach started targeting Stalker 4354998274 at loop 540. At 568 the Stalker had 50 HP including shields. Its move reached SC2 and was active at 572. Roach 4356833281 switched to Stalker 4355522562 at 580. The teammate's cooldown rose at 584.
+
+Across both builds, 26 of 80 accepted moves with zero reported path distance showed Attack four loops later, compared with 3 of 310 with positive distance. Zero can still allow partial movement. Mean displacement was 0.33 tiles for the 80 zero results and 0.60 for the 309 observable positive results. One defender was missing at the next sample. Decisions within a fight are correlated. Check alternative reachable destinations on the same frames before changing the kiting policy. The experiment stayed out of production.

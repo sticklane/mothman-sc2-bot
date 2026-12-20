@@ -61,6 +61,7 @@ def render(folder):
             review,
             approaches,
             decisions,
+            read("live-orders.json") if (folder / "live-orders.json").is_file() else None,
         ],
         separators=(",", ":"),
     ).replace("<", r"\u003c")

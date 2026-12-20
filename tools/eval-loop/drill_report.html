@@ -30,6 +30,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <section class="grid"><div class="panel" id="pairs"></div><div class="panel" id="gaps"></div></section>
 <section id="paths"></section>
 <section id="approaches"></section>
+<section id="liveOrders" hidden></section>
 <section id="decisions" hidden></section>
 <section id="repeats"></section>
 <section id="visibility"></section>
@@ -53,7 +54,7 @@ td,th{padding:10px 12px;border-bottom:1px solid #dce3e2;vertical-align:top}th{wh
 <select id="filter" aria-label="Evidence filter"><option value="">All drills</option><option>Comparable</option><option>Unit interaction</option><option>Interaction only</option><option>Spell creator</option><option>Movement</option><option>Movement only</option><option>New roster match</option><option>Parallel</option><option>Missing support</option><option>Missing units</option><option>Ability missed</option><option>Win with missed ability</option></select></div>
 <div id="total"></div><div id="rows" class="panel"></div>
 <script>
-const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats,approaches,decisions]=/*data*/;
+const [data,probes,lines,sight,excluded,mines,proMines,exposure,repeats,approaches,decisions,liveOrders]=/*data*/;
 const el=id=>document.getElementById(id), all=Object.entries(data.drills), recent=data.cohorts.recent.counts;
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const roster=o=>Object.entries(o).map(([u,n])=>n+' '+esc(u)).join(', ')||'No sampled units';
@@ -121,6 +122,49 @@ if(paths.length){
   el('pathChoice').innerHTML=options.join('');showPath();
  }
  el('pathSearch').oninput=findPaths;el('pathChoice').onchange=showPath;findPaths();
+}
+if(liveOrders){
+ const trials=Object.entries(liveOrders.trials), events=trials.flatMap(([,rows])=>rows);
+ const accepted=e=>e.delivery==='accepted', moving=e=>[16,3794].includes(e.next_ability);
+ const next=e=>moving(e)?'Move':e.next_ability===null?'Unobserved':e.next_ability===0?'Idle':
+  [23,24,25,3674].includes(e.next_ability)?'Attack':'Ability '+esc(e.next_ability);
+ const resolved=events.filter(accepted), measured=resolved.filter(e=>e.path_distance!=null);
+ const section=el('liveOrders');
+ section.hidden=false;
+ section.innerHTML='<h2>Did the defender move under fire?</h2>'+
+  '<p>Across '+trials.length+' drills, SC2 accepted <b>'+resolved.length+' of '+events.length+'</b> proposed moves while an attacker targeted a '+esc(liveOrders.unit)+'. The next observation showed a move order in <b>'+resolved.filter(moving).length+'</b> cases. Each unit counts once per decision. A single fight can include many decisions.</p>'+
+  (measured.length?table(['Path query','Accepted moves','Next order was Move','Next order was Attack','Mean displacement'],
+    [['Positive',measured.filter(e=>e.path_distance>0)],['Zero',measured.filter(e=>e.path_distance===0)]].map(([label,rows])=>{
+     const distances=rows.map(e=>e.displacement).filter(d=>d!=null);
+     return [label,rows.length,rows.filter(moving).length,rows.filter(e=>next(e)==='Attack').length,
+      distances.length?(distances.reduce((a,b)=>a+b,0)/distances.length).toFixed(2)+' tiles over '+distances.length+' observations':'Unavailable'];
+    }))+'<p>SC2 checks the group destination from each unit. A unit can still move partway when the query returns zero.</p>':'')+
+  '<div class="tools"><select id="liveTrial" aria-label="Drill"></select><select id="liveMove" aria-label="Move under fire"></select></div><div id="liveHistory" class="panel"></div>';
+ const trial=el('liveTrial'), move=el('liveMove'), info=el('liveHistory');
+ const point=p=>p?p.map(x=>x.toFixed(2)).join(', '):'Unavailable';
+ function showMove(){
+  const e=trials[trial.selectedIndex][1][move.selectedIndex];
+  if(!e){info.textContent='No proposed move under fire in this drill.';return;}
+  info.innerHTML='<b>Loop '+e.frame+' · #'+e.tag+' · '+e.hp+' HP including shields</b>'+
+   '<p>Proposed '+point(e.points.proposal)+' · Admitted '+point(e.points.admitted)+' · Sent '+point(e.points.wire)+'</p>'+
+   '<p>Delivery was '+esc(e.delivery)+'. Next order was '+next(e)+'. '+
+   (e.displacement==null?'Displacement unavailable.':'Moved '+e.displacement.toFixed(2)+' tiles.')+'</p>'+
+   table(['Attacker','In player vision since','Targeting since','Distance change','Switched to teammate','Teammate cooldown rose'],
+    e.attackers.map(a=>{
+     const s=e.switches.find(c=>c.enemy===a.enemy);
+     return ['#'+a.enemy,a.visible_since??'Out of view',a.targeted_since,
+      a.gap_change==null?'Unknown':a.gap_change.toFixed(2)+' tiles',
+      s?'#'+s.teammate+' at '+s.frame:'Unconfirmed',s?.cooldown_rise??'Unconfirmed'];
+    }))+'<small>Times are replay loops. A positive distance change means the units moved farther apart. A cooldown rise suggests the teammate fired while targeted. It cannot identify what the shot hit.</small>';
+ }
+ function chooseTrial(){
+  const rows=trials[trial.selectedIndex][1];
+  move.replaceChildren(...rows.map(e=>new Option('Loop '+e.frame+' · #'+e.tag+' · '+e.delivery+' · '+next(e))));
+  showMove();
+ }
+ trials.forEach(([name,rows])=>trial.add(new Option(name+' · '+rows.length+' moves')));
+ trial.onchange=chooseTrial;move.onchange=showMove;
+ if(trials.length)chooseTrial();
 }
 if(decisions?.length){
  const action=items=>items.map(([kind,target,x,y])=>{

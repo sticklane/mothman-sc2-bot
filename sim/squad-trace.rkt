@@ -12,9 +12,9 @@
 ;; Measurement interval only. Round up so an observation never covers less than 8s.
 (define interval (inexact->exact (ceiling (* 8 SC2-SCENARIO-FRAMES-PER-SEC))))
 (struct window (id frame ally enemy dead))
-(struct trace (port next last active pending previous) #:mutable)
-(define (make-squad-trace [out (current-error-port)])
-  (trace out 0 -1 (make-hash) '() '()))
+(struct trace (port orders next last active pending previous) #:mutable)
+(define (make-squad-trace [out (current-error-port)] #:orders [orders #f])
+  (trace out orders 0 -1 (make-hash) '() '()))
 (define (trace-pending? t) (pair? (trace-pending t)))
 (define (emit! t entry)
   (fprintf (trace-port t) "[SCBOT_SQUAD] ~a\n" (jsexpr->string entry))
@@ -32,6 +32,16 @@
             'order (hash-ref u 'order-ability-id 0) 'target (hash-ref u 'order-target-id 0)
             'hp (fp-unit-total-hp u) 'energy (hash-ref u 'energy 0)
             'x (hash-ref u 'x) 'y (hash-ref u 'y))))
+;; Orders are the current observation, before this frame's commands.
+(define (order-details u)
+  (hasheq 'cooldown (hash-ref u 'weapon-cooldown-frames #f)
+          'engaged (hash-ref u 'engaged-target-tag 0)
+          'orders
+          (for/list ([o (in-list (hash-ref u 'orders '()))])
+            (define x (hash-ref o 'target-x #f))
+            (define y (hash-ref o 'target-y #f))
+            (hasheq 'ability (hash-ref o 'ability-id) 'target (hash-ref o 'target-id 0)
+                    'point (and x y (list x y))))))
 (define (forecast v)
   (and v (hasheq 'action (symbol->string (sim-verdict-recommended-action v))
                  'commit (sim-verdict-commit-net-delta v)
@@ -90,6 +100,29 @@
           (hash-set* row 'defenders defenders 'defense defense 'previous (trace-previous t))
           row))
     (set-trace-pending! t (cons (cons actors entry) (trace-pending t))))
+  ;; One optional row per playable frame, even if the last squad disbands.
+  ;; Keep it off the window stream so it never changes the training sample.
+  (when (and playable? (trace-orders t))
+    (define squads
+      (for/list ([sv (in-list views)] #:when (pair? (squad-view-unit-tags sv)))
+        (hasheq 'id (format "~a" (squad-view-id sv))
+                'state (format "~a" (squad-view-state sv))
+                'tags (squad-view-unit-tags sv))))
+    (define tags (remove-duplicates (append defenders (append-map squad-view-unit-tags views))))
+    (define ours (units tags allies))
+    (define nearby
+      (remove-duplicates
+       (append-map (lambda (u) (contacts (hash-ref u 'x) (hash-ref u 'y))) ours)))
+    (define actors (for/hasheqv ([tag (in-list tags)]) (values tag #t)))
+    (define (orders cmds) (filter-map (lambda (c) (command actors c #f)) cmds))
+    (define row
+      (hasheq 'event "orders" 'frame frame 'reset reset? 'dead deaths
+              'squads squads 'defenders defenders
+              'ally (for/list ([u (in-list ours)])
+                      (hash-set u 'observed (order-details (hash-ref allies (hash-ref u 'tag)))))
+              'enemy (units nearby enemies)
+              'proposal (orders proposals) 'admitted (orders admitted)))
+    (set-trace-pending! t (cons (cons actors row) (trace-pending t))))
   (define (open! name state tags cx cy v)
     (define nearby (contacts cx cy))
     (when (pair? nearby)
@@ -153,7 +186,14 @@
          (filter values
                  (for/list ([c (in-list sent)] [r (if aligned? (in-list results) (in-cycle '(#f)))])
                    (command actors c r))))
-       (emit! t (hash-set row 'wire wire))]
+       (define record (hash-set row 'wire wire))
+       (cond
+         [(equal? (hash-ref row 'event) "orders")
+          (define out (trace-orders t))
+          (write-json record out)
+          (newline out)
+          (flush-output out)]
+         [else (emit! t record)])]
       [else (emit! t row)]))
   (set-trace-pending! t '()))
 
@@ -187,3 +227,37 @@
         (list (hash-ref e 'event) (hash-ref e 'frame)))
       '(("open" 36) ("close" 216))))
    (lambda () (when (file-exists? marker) (delete-file marker)))))
+
+(module+ test
+  (define log (open-output-string))
+  (define detail (open-output-string))
+  (define tt (make-squad-trace log #:orders detail))
+  (define watch (squad-observer tt #f))
+  (define fighter
+    (hasheq 'id 7 'type 'stalker 'x 0.0 'y 0.0 'hp 20 'weapon-cooldown-frames 4.5
+            'orders (list (hasheq 'ability-id 23 'target-id 8)
+                          (hasheq 'ability-id 16 'target-x 2.0 'target-y 3.0))))
+  (define threat (hash-set* fighter 'id 8 'type 'roach))
+  (define view (squad-view 'home 'commit '(7) #f 0.0 0.0 2.0 #f))
+  (for ([frame '(36 40)])
+    (watch frame #f (build-frame-perception frame (list fighter) '() (list threat) '())
+           '() (list view) '()
+           (list (intent-cmd 'micro 1 'home '(7 99) 16 'point 4.0 5.0 0 #f #f))
+           (list (fairplay-unit-cmd 16 'point 4.0 5.0 0 '(7) #f)) (hasheq))
+    (finish-squad-frame!
+     tt (list (sc2-raw-camera-move 0 0 0)
+              (sc2-raw-unit-command 16 (sc2-point2d 4.0 5.0) 0 '(7) #f))
+     (if (= frame 36) '(1 1) '(1))))
+  (define rows
+    (for/list ([line (in-lines (open-input-string (get-output-string detail)))])
+      (string->jsexpr line)))
+  (check-equal? (map (lambda (r) (hash-ref r 'frame)) rows) '(36 40))
+  (check-equal? (length (regexp-match* #rx"SCBOT_SQUAD" (get-output-string log))) 1)
+  (define (first-in row key) (car (hash-ref row key)))
+  (define obs (hash-ref (first-in (car rows) 'ally) 'observed))
+  (check-equal? (hash-ref obs 'cooldown) 4.5)
+  (check-equal? (hash-ref (cadr (hash-ref obs 'orders)) 'point) '(2.0 3.0))
+  (check-equal? (hash-ref (first-in (car rows) 'proposal) 'tags) '(7))
+  (check-equal? (hash-ref (first-in (car rows) 'admitted) 'point) '(4.0 5.0))
+  (check-equal? (hash-ref (first-in (car rows) 'wire) 'result) 1)
+  (check-false (hash-ref (first-in (cadr rows) 'wire) 'result)))

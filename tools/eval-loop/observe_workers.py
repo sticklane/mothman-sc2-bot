@@ -207,10 +207,9 @@ def crossing_queries(units, sites):
     ]
 
 
-def crossing(rpc, units, sites):
+def path_distances(rpc, requests):
     from s2clientprotocol import common_pb2, query_pb2
 
-    requests = crossing_queries(units, sites)
     paths = [
         query_pb2.RequestQueryPathing(
             unit_tag=tag, end_pos=common_pb2.Point2D(x=x, y=y)
@@ -220,10 +219,15 @@ def crossing(rpc, units, sites):
     reply = rpc(query=query_pb2.RequestQuery(pathing=paths))
     if reply.error or len(reply.query.pathing) != len(paths):
         raise ValueError("incomplete path query")
+    return [p.distance for p in reply.query.pathing]
+
+
+def crossing(rpc, units, sites):
+    requests = crossing_queries(units, sites)
     lanes = {"escape": {}, "backup": {}}
-    for (role, tag, _), path in zip(requests, reply.query.pathing):
+    for (role, tag, _), distance in zip(requests, path_distances(rpc, requests)):
         lane = lanes[role]
-        lane[tag] = lane.get(tag, False) or path.distance > 0
+        lane[tag] = lane.get(tag, False) or distance > 0
     return {
         k: {"tested": len(v), "reachable": sum(v.values())} for k, v in lanes.items()
     }
@@ -287,6 +291,12 @@ def observe(
                 pairs=game.get("capture_pairs", False),
                 cargo=game.get("capture_cargo", False),
             )
+            moves = game.get("moves", {}).get(str(tick))
+            if moves:
+                own = {u[0] for u in sample["units"] if not u[1]}
+                if any(tag not in own for _, tag, _ in moves):
+                    raise ValueError("move query for absent or opposing unit")
+                sample["distances"] = path_distances(rpc, moves)
             if tick == game.get("crossing_tick"):
                 sample["crossing"] = crossing(rpc, sample["units"], game["sites"])
             yield sample
