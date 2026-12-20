@@ -2356,6 +2356,22 @@ When comparing bot builds, repeat the trial with identical flags and a fresh out
 
 The destination is four tiles from the Nexus along the original approach. Compare `reached_main` and `first_main` within six tiles of the Nexus. Crossing lines move when the anchor changes. Review the owner traces in `raid_orders.tracks`, measured from that anchor. Compare `--hold` only as a placement control. It overrides the bot's guard order every step and the review checks that the guard stayed on the requested point. Repeat without it to measure bot decisions. Use `--guard-at` to vary where the guard starts relative to the new Pylon.
 
+### Can a mixed defense keep the ramp closed as new attackers arrive?
+
+Pick a main ramp with one completed Zealot and nearby Stalkers, Adepts or Sentries. Use a player capture that starts before the second Nexus finishes. Give the wall Pylon in capture coordinates. The window must cover the late attackers' travel time. These settings reproduce a Torches defense.
+
+```bash
+scene=(--capture "$FRAMES" --map-file TorchesAIE_v4.SC2Map --map-home 124.5 159.5 --loop 9320 --mixed-anchor 102 125 --window 384 --guard-at -3 -6.5)
+python3 -B tools/eval-loop/approach_drills.py "$OUT/base" "${scene[@]}" --snapshot "$BASE"
+python3 -B tools/eval-loop/approach_drills.py "$OUT/next" "${scene[@]}" --snapshot "$NEXT" --against "$OUT/base"
+```
+
+The two orders send Zerglings toward the same point by Move or Attack Move. The optional second pair moves only the starting Zealot. Each Zergling enters once at its first sighting within 16 tiles of the Pylon. Review requires identical initial positions and scheduled waves across builds. It checks every arrival on its scheduled loop within one tile because collisions can shift later spawns. Inspect defender orders, health, workers and mining alongside main arrivals. Vary the contact frame and extend the window before accepting a change. For the longer check above, replace the timing and guard flags with `--loop 9296 --loop 9368 --window 528` and keep the same anchor. Nearby frames from one fight count as one source game.
+
+If a result swings, run the unchanged baseline again into a fresh directory. Use `--review --against "$OUT/base" --repeat "$OUT/repeat"` on the candidate directory. Check `baseline_arrivals` for variation and `same_initial_defense` for differences in starting health or orders. A unit can already be attacking at the first observation. Treat such differences as a reason to inspect the start before attributing the result to the patch.
+
+The drill starts with eight workers, full health and completed buildings, including expansion sites still under construction in the capture. It omits unfinished defenders and later friendly reinforcements. The enemy follows the selected orders. This tests positioning under pressure and cannot reproduce the full game economy or establish a ladder gain.
+
 ### When the attackers ignore the guard
 
 In two Torches games, Zerglings reached the exposed Cybernetics Core while a Zealot held at the Pylon. On the northern start the Core fell shortly after completion. The normal dummy prefers armed units, so it rarely reproduces that decision.

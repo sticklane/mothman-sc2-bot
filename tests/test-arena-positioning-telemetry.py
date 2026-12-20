@@ -518,6 +518,24 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         case.p1_units.append(("cybernetics-core", 1, 5, 0))
         self.assertTrue(a.validate_scenarios([case]))
 
+    def test_breach_reinforcements_need_original_map_and_valid_time(self):
+        a = self.arena
+        spec = a.SkirmishSpec(
+            "wave", "Protoss", "Zerg", "Wave",
+            [("pylon", 1, 0, 0), ("zealot", 1, 0, 2), ("stalker", 1, 2, 2),
+             ("nexus", 1, -40.5, -24.5)], [("zergling", 1, -6, 0)],
+            p2_breach=["attack", 6, 0], allow_macro=True, home_workers=True,
+            breach_arrivals=[[12, -12, 0], [12, -12, 1]], breach_anchor=[104, 136],
+        )
+        self.assertFalse(a.validate_scenarios([spec]))
+        self.assertEqual(a.breach_order(spec.p2_breach, [], 104, 136), (23, (110, 136)))
+        spec.breach_anchor = None
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.breach_anchor = [104, 136]
+        for bad in ([[0, 1, 1]], [[13, 0, 1]], [[spec.max_loops, 1, 0]], [[12, float("nan"), 0]]):
+            spec.breach_arrivals = bad
+            self.assertTrue(a.validate_scenarios([spec]))
+
     def test_breach_path_uses_only_visible_targets_and_counts_unique_crossings(self):
         a = self.arena
         spec = a.SkirmishSpec(

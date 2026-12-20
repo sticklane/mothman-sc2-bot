@@ -1760,9 +1760,10 @@ class SkirmishSpec:
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
     p1_reinforce_loop: int | None = None  # add a second defender at the original spawn
     p2_raid_pairs: list[list] = field(default_factory=list)  # [loop, dx, dy] after the initial split
+    breach_arrivals: list[list] = field(default_factory=list)  # [loop, dx, dy] per new attacker
     breach_hold: bool = False  # isolate wall geometry from bot movement
     breach_anchor: list | None = None  # absolute map position of the reference Pylon
-    p2_breach: list | None = None  # [run or fight, homeward dx, dy] from the wall
+    p2_breach: list | None = None  # [run, fight or attack, homeward dx, dy] from the wall
     p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
     p2_feint_loops: int | None = None  # zero runs the direct attack control
@@ -2858,7 +2859,7 @@ def breach_order(path, visible, cx, cy):
     guard = next((u for u in visible if u.unit_type == UNIT_IDS["zealot"]), None)
     if mode == "fight" and guard:
         return 23, guard.tag
-    return 16, (cx + dx, cy + dy)
+    return (23 if mode == "attack" else 16), (cx + dx, cy + dy)
 
 
 def observe_breach(path, own, enemy, evidence, elapsed, cx, cy, home=None):
@@ -2868,6 +2869,14 @@ def observe_breach(path, own, enemy, evidence, elapsed, cx, cy, home=None):
     guard = next((u for u in own if u.unit_type == UNIT_IDS["zealot"]
                   and str(u.tag) in evidence["spawn"]), None)
     evidence["guard_hp"] = guard.health + guard.shield if guard else 0
+    if home:
+        if guard:
+            evidence["guard_tag"] = str(guard.tag)
+        for unit in own:
+            key = str(unit.tag)
+            if key in evidence["spawn"]:
+                evidence.setdefault("defenders", {}).setdefault(key, []).append(
+                    [elapsed, unit.unit_type, unit.pos.x - cx, unit.pos.y - cy, unit.health + unit.shield])
     if guard and home:
         evidence.setdefault("guard_track", []).append([elapsed, guard.pos.x - cx, guard.pos.y - cy])
     if guard is None:
@@ -3568,6 +3577,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_shields=sc.get("p1_shields", {}),
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
             p1_reinforce_loop=sc.get("p1_reinforce_loop"),
+            breach_arrivals=sc.get("breach_arrivals", []),
             breach_hold=sc.get("breach_hold", False),
             breach_anchor=sc.get("breach_anchor"),
             p2_breach=sc.get("p2_breach"),
@@ -3613,7 +3623,10 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             for uname, cnt, dx, dy in entries:
                 if cnt <= 0:
                     errs.append(f"{s.id}: {side_lbl} unit {uname!r} has non-positive count {cnt}")
-                if abs(dx) > 25.0 or abs(dy) > 25.0:
+                # Replay coordinates can include other bases across the map.
+                remote = s.breach_anchor and side_lbl == "p1" and uname in ("nexus", "pylon")
+                limit = 128 if remote else 25
+                if not (-limit <= dx <= limit and -limit <= dy <= limit):
                     errs.append(f"{s.id}: {side_lbl} unit {uname!r} offset ({dx}, {dy}) out of bounds")
         for u in s.p1_upgrades:
             ur = UPGRADE_SPECS[u][0]
@@ -3706,6 +3719,16 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     or not 192 <= s.p1_reinforce_loop < s.max_loops or s.p1_reinforce_loop % 4):
                 errs.append(f"{s.id}: p1_reinforce_loop needs a split raid with one Zealot, home workers "
                             "and a multiple of four after the first checkpoint and before the end")
+        if s.breach_arrivals != []:
+            valid = s.breach_anchor and s.p2_breach and isinstance(s.breach_arrivals, list)
+            for arrival in s.breach_arrivals if valid else ():
+                if (not isinstance(arrival, list) or len(arrival) != 3
+                        or type(arrival[0]) is not int or not 4 <= arrival[0] < s.max_loops or arrival[0] % 4
+                        or not all(type(v) in (int, float) and abs(v) <= 25 for v in arrival[1:])):
+                    valid = False
+                    break
+            if not valid:
+                errs.append(f"{s.id}: breach_arrivals needs a map anchor and one [loop, dx, dy] per Zergling on four-loop steps")
         if type(s.breach_hold) is not bool or (s.breach_hold and not s.breach_anchor):
             errs.append(f"{s.id}: breach_hold needs a fixed breach_anchor and a boolean flag")
         if s.breach_anchor is not None and (
@@ -3714,7 +3737,9 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: breach_anchor needs a Pylon tile and a breach drill")
         if s.p2_breach is not None:
             path = s.p2_breach
-            if (not isinstance(path, list) or len(path) != 3 or path[0] not in ("run", "fight")
+            mobile = [(k, n) for k, n, *_ in s.p1_units if UNIT_IDS.get(k) not in STRUCTURE_IDS]
+            escorts = [(k, n) for k, n in mobile if k != "zealot"]
+            if (not isinstance(path, list) or len(path) != 3 or path[0] not in ("run", "fight", "attack")
                     or not all(type(v) in (int, float) and math.isfinite(v) for v in path[1:])
                     or not (4 if s.breach_anchor else 5) <= math.hypot(*path[1:]) <= (60 if s.breach_anchor else 15)
                     or s.p2_raid_target or s.p2_raid_secondary or s.fights or s.p2_feint_loops is not None
@@ -3724,9 +3749,11 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     or s.our_race != "Protoss" or s.p1_loaded_transports or s.p2_loaded_transports
                     or s.p1_starter_buildings or not any(k == "pylon" and x == y == 0 for k, _, x, y in s.p1_units)
                     or {kind for kind, *_ in s.p2_units} != {"zergling"}
-                    or [(k, n) for k, n, *_ in s.p1_units if UNIT_IDS.get(k) not in STRUCTURE_IDS] != [("zealot", 1)]):
+                    or sum(n for k, n in mobile if k == "zealot") != 1
+                    or (escorts and not s.breach_anchor)
+                    or any(k not in ("adept", "stalker", "sentry") for k, _ in escorts)):
                 errs.append(f"{s.id}: p2_breach needs an open one-Zealot macro drill, Zerglings "
-                            "and [run or fight, dx, dy] behind the wall")
+                            "and [run, fight or attack, dx, dy] behind the wall")
         if s.p2_raid_secondary != "" and (
             not s.p2_raid_target or not isinstance(s.p2_raid_secondary, str)
             or s.p2_raid_secondary == s.p2_raid_target or len(s.p2_units) != 2
@@ -4922,12 +4949,12 @@ def run_host_driver(args: argparse.Namespace) -> int:
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
     raids = [
         s for s in matched_specs
-        if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != []
+        if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
     ]
     if raids:
         if args.mode != "duel" or opp_mode != "dummy":
             raise ValueError("structure raids and shield overrides require --mode duel --opponent dummy")
-        if any(s.p1_reinforce_loop is not None or s.p2_raid_pairs for s in raids) and args.step_size != 4:
+        if any(s.p1_reinforce_loop is not None or s.p2_raid_pairs or s.breach_arrivals for s in raids) and args.step_size != 4:
             raise ValueError("reinforcements need step size four")
         errors = validate_scenarios(raids)
         if errors:
@@ -8198,8 +8225,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if (req.HasField("step") and dstate["phase"] == "fighting"
                                         and scenarios[dstate["scen_idx"]].breach_hold):
                                     raid = dstate["raid_orders"]
-                                    if raid.get("guard_hp") and len(raid["spawn"]) == 1:
-                                        tag = int(next(iter(raid["spawn"])))
+                                    if raid.get("guard_hp") and raid.get("guard_tag"):
+                                        tag = int(raid["guard_tag"])
                                         hold = raw_pb2.ActionRawUnitCommand(ability_id=18, unit_tags=[tag])
                                         action = sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=hold))
                                         receipt = await rpc(sc2_ws, sc2api_pb2.Request(
@@ -9864,6 +9891,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     else:
                                                         evidence.setdefault("missing", []).append(elapsed)
                                                 reinforcements = []
+                                                for arrival, dx, dy in scen.breach_arrivals:
+                                                    if elapsed == arrival - 4:
+                                                        reinforcements.append((2, "zergling", 1, {
+                                                            "x": dstate["arena_cx"] + dx, "y": dstate["arena_cy"] + dy}))
                                                 for arrival, dx, dy in scen.p2_raid_pairs:
                                                     if elapsed == arrival - 4:
                                                         evidence.setdefault("pairs", []).append({"requested": arrival})

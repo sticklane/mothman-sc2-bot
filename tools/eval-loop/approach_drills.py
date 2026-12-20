@@ -130,6 +130,84 @@ def relocate(sample, wall):
     }
 
 
+def mixed_contact(frames, loop, anchor, window):
+    """Rebuild local defenders, other bases and first sightings of incoming Zerglings."""
+    if not 120 <= window <= 672 or window % 4:
+        raise ValueError("mixed window must be 120 to 672 loops on four-loop steps")
+    first = next((f for f in frames if f["tick"] == loop), None)
+    if first is None:
+        raise ValueError("missing capture tick")
+    if frames[-1]["tick"] < loop + window:
+        raise ValueError("capture ends before the wave")
+    allies = [u for u in first["units"] if not u[1]]
+    if not any(u[2] == "Pylon" and u[3:5] == anchor for u in allies):
+        raise ValueError("choose a visible wall Pylon")
+    # Only the original main maps to the arena start. The closest hall may
+    # be an expansion when the action takes place at the natural.
+    homes = [
+        u[3:5] for u in frames[0]["units"] if not u[1] and u[2] == "Nexus" and u[7]
+    ]
+    if len(homes) != 1 or not any(
+        u[2] == "Nexus" and u[3:5] == homes[0] and u[7] for u in allies
+    ):
+        raise ValueError("need an unambiguous starting Nexus still present at contact")
+    home = homes[0]
+    # The arena creates the main Nexus and its miners. Preserve other halls
+    # even during construction so the defense sees the same base count.
+    sites = {
+        **WALL,
+        "Nexus": "nexus",
+        "WarpGate": "warp-gate",
+        "ShieldBattery": "shield-battery",
+    }
+    structures = []
+    escorts = []
+    units = []
+    for u in allies:
+        kind, x, y = u[2:5]
+        local = math.dist(anchor, (x, y)) <= 16
+        if kind in sites and (local or kind in ("Nexus", "Pylon")) and u[3:5] != home:
+            structures.append([sites[kind], 1, x - anchor[0], y - anchor[1]])
+        if local and u[7]:
+            if kind == "Zealot":
+                units.append(u[2:5])
+            elif kind.lower() in FIGHTERS:
+                escorts.append([kind.lower(), 1, x - anchor[0], y - anchor[1]])
+    if len(units) != 1 or not escorts:
+        raise ValueError("need one completed Zealot and nearby support")
+    seen = set()
+    arrivals = []
+    for f in frames:
+        elapsed = f["tick"] - loop
+        if not 0 <= elapsed < window:
+            continue
+        for u in f["units"]:
+            if (
+                not u[1]
+                or u[2] != "Zergling"
+                or u[0] in seen
+                or math.dist(anchor, u[3:5]) > 16
+            ):
+                continue
+            if elapsed % 4:
+                raise ValueError("wave requires four-loop timing")
+            seen.add(u[0])
+            if elapsed:
+                arrivals.append([elapsed, u[3] - anchor[0], u[4] - anchor[1]])
+            else:
+                units.append(u[2:5])
+    return {
+        "loop": loop,
+        "relief": loop + window,
+        "anchor": anchor,
+        "home": home,
+        "buildings": structures,
+        "escorts": escorts,
+        "arrivals": arrivals,
+        "units": units,
+    }
+
+
 def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
     if (hold or wall is not None) and map_home is None:
         raise ValueError("alternate layout and hold control require the original map")
@@ -174,9 +252,16 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
         ]
     else:
         path = [travel * (hx - ax) / distance, travel * flip * (hy - ay) / distance]
-    defenders = [
-        [WALL[k], 1, x - ax, flip * (y - ay)] for k, x, y, _ in sample["buildings"]
-    ]
+    mixed = "escorts" in sample
+    if mixed:
+        if not map_home or wall:
+            raise ValueError("mixed cases need the original map and structures")
+        defenders = sample["buildings"] + sample["escorts"]
+        geometry["breach_arrivals"] = sample["arrivals"]
+    else:
+        defenders = [
+            [WALL[k], 1, x - ax, flip * (y - ay)] for k, x, y, _ in sample["buildings"]
+        ]
     attackers = []
     for kind, x, y in sample["units"]:
         if kind == "Zealot":
@@ -191,7 +276,7 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
         if not math.isfinite(math.hypot(*guard_at)) or math.hypot(*guard_at) > 12:
             raise ValueError("guard must start near the Pylon")
         defenders[-1] = ["zealot", 1, *guard_at]
-    for mode in ("run", "fight"):
+    for mode in ("run", "attack" if mixed else "fight"):
         yield (
             {
                 "id": f"approach-{label}-{mode}",
@@ -199,7 +284,9 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
                 "enemy_race": "Zerg",
                 "category": "early-rush-defense",
                 "tier": "canonical",
-                "description": "Hold until the next Zealot birth",
+                "description": "Defend the ramp against successive arrivals"
+                if mixed
+                else "Hold until the next Zealot birth",
                 "max_loops": duration,
                 "terrain": "open",
                 "allow_macro": True,
@@ -211,6 +298,36 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
             },
             start,
         )
+
+
+STRUCTURES = {
+    "pylon": 60,
+    "gateway": 62,
+    "cybernetics-core": 72,
+    "nexus": 59,
+    "warp-gate": 133,
+    "shield-battery": 1910,
+}
+FIGHTERS = {"zealot": 73, "stalker": 74, "adept": 311, "sentry": 77}
+
+
+def matches(expected, actual):
+    """Match one unit per site, within a tile, with the same type or arrival loop."""
+    matched = {}
+
+    def assign(key, seen):
+        kind, x, y = actual[key]
+        for i, (k, u, v) in enumerate(expected):
+            if i not in seen and kind == k and math.dist((x, y), (u, v)) <= 1:
+                seen.add(i)
+                if i not in matched or assign(matched[i], seen):
+                    matched[i] = key
+                    return True
+        return False
+
+    return len(actual) == len(expected) and all(
+        assign(k, set()) for k in range(len(actual))
+    )
 
 
 def metrics(row, case, start):
@@ -232,48 +349,63 @@ def metrics(row, case, start):
         and economy["workers_start"] == 8,
         "incomplete observation",
     )
-    ids = {"pylon": 60, "gateway": 62, "cybernetics-core": 72}
     buildings = sorted(
-        [ids[k], x, y] for k, _, x, y in case["p1_units"] if k != "zealot"
+        [STRUCTURES[k], x, y] for k, _, x, y in case["p1_units"] if k in STRUCTURES
     )
     require(evidence["structures"] == buildings, "shifted buildings")
     guard = next(u[2:] for u in case["p1_units"] if u[0] == "zealot")
-    require(len(evidence["spawn"]) == 1, "wrong guard count")
-    pos = next(iter(evidence["spawn"].values()))
-    xy = [pos["x"] - row["arena_cx"], pos["y"] - row["arena_cy"]]
-    require(math.dist(xy, guard) <= 1, "shifted guard")
+    defenders = [
+        [FIGHTERS[k], x, y]
+        for k, n, x, y in case["p1_units"]
+        if k in FIGHTERS
+        for _ in range(n)
+    ]
+    tracks = evidence.get("defenders", {})
+    require(len(evidence["spawn"]) == len(defenders), "wrong guard count")
+    if tracks or len(defenders) > 1:
+        require(set(tracks) == set(evidence["spawn"]), "missing defender tracks")
+        for track in tracks.values():
+            require(
+                track
+                and all(
+                    t[0] == 4 * i and t[1] == track[0][1] for i, t in enumerate(track)
+                ),
+                "incomplete defender track",
+            )
+        require(
+            matches(defenders, [t[0][1:4] for t in tracks.values()]),
+            "shifted defenders",
+        )
+    else:
+        pos = next(iter(evidence["spawn"].values()))
+        xy = [pos["x"] - row["arena_cx"], pos["y"] - row["arena_cy"]]
+        require(math.dist(xy, guard) <= 1, "shifted guard")
     actual = evidence["attackers"]
+    expected = [[0, *u[2:]] for u in case["p2_units"]]
+    expected.extend(case.get("breach_arrivals", []))
     require(
-        all(t == 0 and depth < 3 for _, _, t, depth in actual.values()),
-        "late or already inside attackers",
+        all(depth < 3 for _, _, _, depth in actual.values()), "already inside attackers"
     )
-    # Rounded tracker coordinates can coincide. Match unique attackers within
-    # one tile even when the engine spreads a pair in the opposite order.
-    expected = [u[2:] for u in case["p2_units"]]
-    matched = {}
-
-    def assign(key, seen):
-        for i, pt in enumerate(expected):
-            if i not in seen and math.dist(actual[key][:2], pt) <= 1:
-                seen.add(i)
-                if i not in matched or assign(matched[i], seen):
-                    matched[i] = key
-                    return True
-        return False
-
     require(
-        len(actual) == len(expected) and all(assign(k, set()) for k in actual),
+        matches(expected, [[t, x, y] for x, y, t, _ in actual.values()]),
         "shifted or missing pack",
     )
     route = evidence.get("route", [])
     mode, dx, dy = case["p2_breach"]
     point = (row["arena_cx"] + dx, row["arena_cy"] + dy)
-    attacks = [tag for _, ability, tag in route if ability == 23]
+    attacks = [
+        tag for _, ability, tag in route if ability == 23 and not isinstance(tag, list)
+    ]
     require(
         route
         and (mode == "fight") == bool(attacks)
         and all(
-            ability == 23 or (ability == 16 and math.dist(point, target) < 1e-4)
+            (ability == 23 and mode == "fight" and str(target) in evidence["spawn"])
+            or (
+                ability == (23 if mode == "attack" else 16)
+                and isinstance(target, list)
+                and math.dist(point, target) < 1e-4
+            )
             for _, ability, target in route
         )
         and all(str(tag) in evidence["spawn"] for tag in attacks),
@@ -289,7 +421,10 @@ def metrics(row, case, start):
         observed = {}
         for tag, track in evidence["tracks"].items():
             require(
-                track and all(t == 4 * i for i, (t, _, _) in enumerate(track)),
+                track
+                and all(
+                    t == actual[tag][2] + 4 * i for i, (t, _, _) in enumerate(track)
+                ),
                 "incomplete attacker track",
             )
             for t, x, y in track:
@@ -321,6 +456,25 @@ def metrics(row, case, start):
                 "guard moved in the hold control",
             )
             extra["guard_control"] = "forced hold"
+    if len(defenders) > 1:
+        orders = evidence.get("defender_orders", {})
+        initial = []
+        for tag, track in tracks.items():
+            require(
+                orders.get(tag) and orders[tag][0]["elapsed"] == 0,
+                "missing initial order",
+            )
+            ability, target, point = orders[tag][0]["command"]
+            # Tags are local to one game. Identify a target by its spawn.
+            destination = actual.get(str(target), [target])[:2] if target else point
+            initial.append([*track[0][1:], ability, destination])
+        extra["initial_defense"] = sorted(initial)
+    if tracks:
+        survivors = [
+            track[-1] for track in tracks.values() if track[-1][0] == case["max_loops"]
+        ]
+        extra["defenders_alive"] = len(survivors)
+        extra["defender_hp"] = sum(t[-1] for t in survivors)
     crossed = list(evidence["crossings"].values())
     return {
         "attackers": len(actual),
@@ -359,6 +513,7 @@ def review(directory, *, setups=None):
         or set(rows) != set(starts)
     ):
         raise ValueError("missing or duplicate results")
+    scores = {s["id"]: metrics(rows[s["id"]], s, starts[s["id"]]) for s in specs}
     if setups is not None:
         for spec in specs:
             k = spec["id"]
@@ -375,36 +530,51 @@ def review(directory, *, setups=None):
                 row["p1_bot"],
                 row["p2_bot"],
                 evidence["structures"],
-                list(evidence["spawn"].values()),
-                sorted(evidence["attackers"].values()),
+                sorted(track[0][1:4] for track in evidence["defenders"].values())
+                if len(evidence["spawn"]) > 1
+                else list(evidence["spawn"].values()),
+                # Collision resolution can shift later arrivals as the fight
+                # evolves. metrics() verifies each scheduled time and site.
+                sorted(pt for pt in evidence["attackers"].values() if pt[2] == 0),
             )
     return {
         "build": data["rev_id"],
         "engine": data["engine"],
-        "cases": {s["id"]: metrics(rows[s["id"]], s, starts[s["id"]]) for s in specs},
+        "cases": scores,
     }
 
 
-def compare(before, after):
-    """Reject different realized spawns even if both were within setup tolerance."""
+def compare(before, after, repeats=()):
+    """Reject different realized starting positions even if both were within setup tolerance."""
     original, current = {}, {}
     control = review(before, setups=original)
     trial = review(after, setups=current)
+    references = [control]
+    for directory in repeats:
+        setups = {}
+        repeat = review(directory, setups=setups)
+        if repeat["build"] != control["build"] or setups != original:
+            raise ValueError("repeat needs the baseline build and identical starts")
+        references.append(repeat)
     if original.keys() != current.keys():
         raise ValueError("different case sets")
+    pairs = {}
     for k, setup in current.items():
         if setup != original[k]:
             raise ValueError(f"{k} changed setup")
         if setup[0].get("breach_hold"):
             raise ValueError("forced hold controls cannot score bot changes")
-    return {
-        "baseline": control["build"],
-        "candidate": trial["build"],
-        "cases": {
-            k: {"before": control["cases"][k], "after": trial["cases"][k]}
-            for k in current
-        },
-    }
+        scores = [r["cases"][k] for r in references]
+        result = trial["cases"][k]
+        pair = {"before": scores[0], "after": result}
+        if "initial_defense" in result:
+            pair["same_initial_defense"] = all(
+                s["initial_defense"] == result["initial_defense"] for s in scores
+            )
+        if repeats and "reached_main" in result:
+            pair["baseline_arrivals"] = [s["reached_main"] for s in scores]
+        pairs[k] = pair
+    return {"baseline": control["build"], "candidate": trial["build"], "cases": pairs}
 
 
 def main():
@@ -414,7 +584,20 @@ def main():
         "replays", nargs="*", type=Path, help="decoded replay_archive JSON files"
     )
     p.add_argument("--capture", type=Path, help="player frames in json.gz")
-    p.add_argument("--loop", type=int)
+    p.add_argument(
+        "--loop",
+        type=int,
+        action="append",
+        help="capture tick, repeat to test several mixed defense starts",
+    )
+    p.add_argument(
+        "--mixed-anchor",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        help="wall Pylon in capture coordinates for a mixed defense",
+    )
+    p.add_argument("--window", type=int, help="length of the mixed defense in loops")
     p.add_argument(
         "--review", action="store_true", help="check a finished drill directory"
     )
@@ -448,13 +631,31 @@ def main():
     p.add_argument(
         "--against", type=Path, help="compare with the same cases on a previous build"
     )
+    p.add_argument(
+        "--repeat",
+        type=Path,
+        action="append",
+        default=[],
+        help="additional run of the --against build with the same starts",
+    )
     args = p.parse_args()
+    if args.repeat and (
+        not args.against
+        or len({d.resolve() for d in [args.directory, args.against, *args.repeat]})
+        != len(args.repeat) + 2
+    ):
+        p.error("--repeat needs --against and distinct run directories")
+    if (args.mixed_anchor or args.window is not None) and (
+        not (args.mixed_anchor and args.window and args.map_home and args.capture)
+        or args.wall
+    ):
+        p.error("mixed defense needs a capture, anchor, window and original map")
     if args.against and not (args.review or args.snapshot):
         p.error("--against needs --review or --snapshot")
 
     def report():
         result = (
-            compare(args.against, args.directory)
+            compare(args.against, args.directory, args.repeat)
             if args.against
             else review(args.directory)
         )
@@ -503,7 +704,19 @@ def main():
                 level.read_bytes()
             ).hexdigest() != game["map_sha256"]:
                 p.error("map file does not match the player capture")
-        samples["local"] = capture(game["frames"], args.loop)
+        if len(args.loop) != len(set(args.loop)) or (
+            len(args.loop) > 1 and not args.mixed_anchor
+        ):
+            p.error(
+                "use distinct --loop values with --mixed-anchor for multiple starts"
+            )
+        for tick in args.loop:
+            label = str(tick) if len(args.loop) > 1 else "local"
+            samples[label] = (
+                mixed_contact(game["frames"], tick, args.mixed_anchor, args.window)
+                if args.mixed_anchor
+                else capture(game["frames"], tick)
+            )
     if not samples:
         p.error("supply replay files or --capture")
     scenarios = []

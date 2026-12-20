@@ -1,6 +1,15 @@
 import unittest
+from unittest.mock import patch
 
-from approach_drills import capture, cases, metrics, tracker
+from approach_drills import (
+    capture,
+    cases,
+    compare,
+    matches,
+    metrics,
+    mixed_contact,
+    tracker,
+)
 
 
 class TestApproach(unittest.TestCase):
@@ -143,6 +152,78 @@ class TestApproach(unittest.TestCase):
         self.assertEqual(run, moved)
         with self.assertRaises(ValueError):
             next(cases("test", sample, [float("nan"), 0]))
+
+    def test_mixed_defense_uses_local_sightings_once_and_preserves_other_bases(self):
+        units = [
+            [1, 0, "Nexus", 50.5, 80.5, 0, 0, True],
+            [2, 0, "Pylon", 42, 78, 0, 0, True],
+            [3, 0, "WarpGate", 39.5, 74.5, 0, 0, True],
+            [4, 0, "Stalker", 39, 74, 0, 0, True],
+            [5, 0, "Zealot", 41, 74, 0, 0, True],
+            [6, 0, "Nexus", 98.5, 24.5, 0, 0, False],
+            [7, 0, "Adept", 43, 78, 0, 0, False],
+            [8, 1, "Zergling", 36, 75],
+            [9, 1, "Zergling", 36, 74],
+        ]
+        arriving = [[10, 1, "Zergling", 28, 73], [11, 1, "Zergling", 2, 8]]
+        frames = [
+            {"tick": 200, "units": units},
+            {"tick": 248, "units": arriving},
+            {"tick": 252, "units": arriving},
+            {"tick": 400, "units": []},
+        ]
+        with self.assertRaisesRegex(ValueError, "missing capture tick"):
+            mixed_contact(frames, 208, [42, 78], 120)
+        other = [12, 0, "Nexus", 40.5, 80.5, 0, 0, True]
+        with self.assertRaisesRegex(ValueError, "starting Nexus"):
+            mixed_contact(
+                [{"tick": 200, "units": units + [other]}, *frames[1:]],
+                200,
+                [42, 78],
+                200,
+            )
+        frames.insert(0, {"tick": 0, "units": units[:1]})
+        units.append(other)
+        sample = mixed_contact(frames, 200, [42, 78], 200)
+        self.assertEqual(sample["home"], [50.5, 80.5])
+        self.assertEqual(sample["escorts"], [["stalker", 1, -3, -4]])
+        self.assertEqual(sample["arrivals"], [[48, -14, -5]])
+        run, attack = [c for c, _ in cases("mixed", sample, map_home=[50.5, 80.5])]
+        self.assertEqual(attack["p2_breach"][0], "attack")
+        self.assertEqual(run["breach_arrivals"], sample["arrivals"])
+        self.assertIn(["nexus", 1, 56.5, -53.5], run["p1_units"])
+        self.assertEqual(len(run["p2_units"]), 2)
+        with self.assertRaises(ValueError):
+            mixed_contact(frames, 200, [42, 78], 204)
+        with self.assertRaises(ValueError):
+            mixed_contact(frames, 200, [44, 78], 200)
+        self.assertFalse(matches([[0, 1, 2], [48, 1, 2]], [[0, 1, 2], [52, 1, 2]]))
+        self.assertFalse(matches([[74, 1, 2], [73, 1, 2]], [[74, 1, 2], [74, 1, 2]]))
+
+    def test_repeat_reports_noise_and_checks_the_reference(self):
+        def review(name, *, setups):
+            setups["run"] = ({"id": "run"}, name == "shifted")
+            score = {
+                "initial_defense": [
+                    [73, 0, 1, 150, 23 if name == "repeat" else 0, None]
+                ],
+                "reached_main": 5 if name == "repeat" else 0,
+            }
+            return {
+                "build": "new" if name == "trial" else "base",
+                "cases": {"run": score},
+            }
+
+        with patch("approach_drills.review", review):
+            pair = compare("base", "trial", ["repeat"])["cases"]["run"]
+            self.assertEqual(pair["baseline_arrivals"], [0, 5])
+            self.assertFalse(pair["same_initial_defense"])
+            with self.assertRaisesRegex(ValueError, "baseline build"):
+                compare("base", "trial", ["trial"])
+            with self.assertRaisesRegex(ValueError, "identical starts"):
+                compare("base", "trial", ["shifted"])
+            with self.assertRaisesRegex(ValueError, "changed setup"):
+                compare("base", "shifted")
 
     def test_capture_waits_for_a_different_guard(self):
         guard = [3, 0, "Zealot", 31, 72]
