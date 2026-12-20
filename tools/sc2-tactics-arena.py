@@ -2846,7 +2846,9 @@ def sample_mining(state, workers, loop):
 def defending_units(units, state, want_workers, mineral_defense):
     """Admit local workers, then follow evacuees even outside the starting area."""
     cx, cy = state["arena_cx"], state["arena_cy"]
-    tracked = state["econ_seen_worker_tags"] if mineral_defense else ()
+    # A starting worker sent back to the main still contributes its value.
+    # Keep the distance filter for unrelated workers spawned at the main.
+    tracked = state["econ_seen_worker_tags"] if mineral_defense else state.get("start_hp", {})
     return [
         u for u in units
         if u.display_type == 1 and u.alliance == 1
@@ -9074,6 +9076,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate.pop("player_contact", None)
                                         dstate["p1_hp_override_tags"] = []
                                         dstate["last_forces"] = ([], [])
+                                        dstate["start_hp"] = {}
                                         dstate.pop("fight_snapshots", None)
                                         dstate.pop("opening_trial", None)
                                         dstate["cover_observation"] = {}

@@ -6,7 +6,11 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 Start each iteration with a short drill that reproduces a bad decision. Check the starting formations and first orders. Change one decision or one feature of the setup, then rerun the paired drill. If the score stays flat, inspect the orders and damage before adding more games. Use a fresh full game to check whether a promising change transfers.
 
-The local scheduler normally runs three tactical batches per full-game batch. The first available practice slot for a new build runs its targeted cases. Subsequent slots advance through the rotating catalog. The counter in `runtime/status.json` is `practice_batches`. It counts completed batches, including both arms, and survives restarts and new code. Retries respect backoff. If one group has no eligible work, the other can run. Match checks rotate by oldest start. If a confirmation has waited longest across all eligible jobs, it runs first. This ratio controls dispatches, so game counts and wall time will vary.
+The local scheduler starts with three tactical batches per full-game batch and keeps practicing until it spends twice the previous match batch's duration or reaches one catalog pass worth of batches. An hour-long screen can otherwise dominate a day of short drills. The cap includes the targeted batch. It limits time spent repeating practice and lets regular matches rotate. This is a scheduling target. Actual time and game counts vary.
+
+The first available practice slot on a new build runs its targeted cases. Subsequent slots advance through the rotating catalog. The counters in `runtime/status.json` are `practice_batches`, `practice_seconds`, `practice_goal_seconds` and `shard_count`. Both arms together count as one batch. Completed work survives restarts and new code. Failures back off. If one group has no eligible work, the other can run. The oldest eligible confirmation still runs first when it has waited longer than every other job.
+
+For a four-case practice loop, see [the first Zealot against a Pool rush](#the-first-zealot-against-a-pool-rush).
 
 For local attack orders and pro comparisons, [check tracker coverage against player vision](#check-tracker-coverage-against-player-vision).
 
@@ -2299,3 +2303,19 @@ python3 -B tools/eval-loop/fight_report.py "$study/drills.json" "$study/comparis
 ```
 
 Compare only matched starts. Inspect shared move orders, weapon cooldown resets and deaths after leaving the area. A group that withdraws from a losing fight can be making the right decision. Count rotations and repeated seeds as measurements of the same situation.
+
+## The first Zealot against a Pool rush
+
+The legacy PvZ 12 Pool drill starts with two Zealots, two Adepts and a Stalker against fourteen Zerglings. We also lose the first Zealot before help arrives. This shorter drill starts with just that Zealot, a Probe and the buildings, facing four or six Zerglings from each direction on mirrored spawns. It approximates a Torches opening on open ground on Acropolis with completed structures and macro enabled. It tests the defender's orders. It cannot establish when to build the Core, whether mining recovers or whether the bot can beat a particular opening.
+
+From the repository root, set BASE and NEXT to compiled snapshots and OUT to a new output directory. Each run saves the cases, actual results, replays, log and review. Keep the arena code fixed across both runs.
+
+```sh
+python3 -B tools/eval-loop/pool_drills.py run "$BASE" "$OUT/before"
+python3 -B tools/eval-loop/pool_drills.py run "$NEXT" "$OUT/after"
+python3 -B tools/eval-loop/pool_drills.py review "$OUT/before/result.json" "$OUT/after/result.json"
+```
+
+Use `--angle front` before the subcommand to attack toward the gap instead of around the Pylon. Use `--post corner` to move only the starting Zealot. Use the same options for review. Compare builds within each setup. The review checks actual spawns, building tiles and unit groups. SC2 can spread the wave slightly differently. If the attacker observation is missing at the start, the visible wave must be complete and at full health. The review requires attacker observations at the checkpoint.
+
+Check the first sampled accepted order (18 is Hold Position) and the first observed retreat in game loops from the start. Compare the original Zealot's health and shields, distance from the Pylon, net building damage and surviving wave at 180 loops, about eight seconds. The final counts and winner cover the entire drill. Verify unexpected losses against replay deaths. A starting worker can walk back to the distant main. Older runners could charge that as a loss after 35 tiles. Only advance a promising decision to a full game once it survives changes in angle and spawn.

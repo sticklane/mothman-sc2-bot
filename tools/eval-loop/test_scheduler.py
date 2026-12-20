@@ -318,6 +318,35 @@ class SchedulerTests(unittest.TestCase):
         state["practice_batches"] = 3
         self.assertEqual(s.choose("sc2", state, 22), "screen")
 
+    def test_practice_budget_accounts_for_long_games_and_stops_at_one_pass(self):
+        state = self.state
+        state["shard_count"] = 5
+        state["jobs"]["target"] = {"revision": "r"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s, "STATE", Path(tmp)):
+            save(Path(tmp) / "comparison.json", {"valid": 1, "expected": 1, "faults": [], "delta": 0})
+
+            def complete(lane, duration):
+                state["jobs"].setdefault(lane, {}).update(started=1)
+                state["active"]["sc2"] = {
+                    "lane": lane, "number": 0, "revision": "r", "path": ".", "start": 1
+                }
+                with patch.object(s.time, "time", return_value=1 + duration):
+                    s.finish(state, "sc2", 0)
+
+            complete("screen", 100)
+            self.assertEqual(state.pop("practice_goal_seconds"), 200)
+            self.assertEqual(s.practice_goal(state), 200)
+            for _ in range(3):
+                complete("drill", 50)
+            self.assertEqual(s.choose("sc2", state, 500), "drill")
+            complete("drill", 50)
+            self.assertEqual(s.choose("sc2", state, 500), "external")
+            complete("external", 500)
+            for _ in range(5):
+                self.assertEqual(s.choose("sc2", state, 600), "drill")
+                complete("drill", 1)
+            self.assertEqual(s.choose("sc2", state, 600), "attack")
+
     def test_drill_failure_does_not_spend_a_batch_or_block_games(self):
         state = self.state
         state["jobs"]["target"] = {"revision": "r"}

@@ -75,6 +75,19 @@ def admission():
     return ""
 
 
+def practice_goal(state):
+    if "practice_goal_seconds" in state:
+        return state["practice_goal_seconds"]
+    # An older scheduler may have drained its last match before upgrading.
+    matches = [job for lane, job in state["jobs"].items()
+               if lane in LANES["sc2"] and lane not in ("target", "drill")
+               and job.get("exit_code") == 0 and "finished" in job and "started" in job]
+    if not matches:
+        return 0
+    latest = max(matches, key=lambda job: job["finished"])
+    return 2 * max(0, latest["finished"] - latest["started"])
+
+
 def choose(pool, state, now):
     jobs = state["jobs"]
     revision = state["revision"]
@@ -100,7 +113,11 @@ def choose(pool, state, now):
         matches = [k for k in ready if k not in practice]
         # Keep an overdue confirmation in its original slot. Otherwise
         # practice on new code first, then advance through fresh shards.
-        if practice and (state.get("practice_batches", 0) < 3 or not matches):
+        # A screen can take an hour while a shard takes two minutes.
+        # Stop at one catalog pass even if the time target is still unmet.
+        batches = state.get("practice_batches", 0)
+        more = batches < 3 or state.get("practice_seconds", 0) < practice_goal(state)
+        if practice and (not matches or (more and batches < state.get("shard_count", 3))):
             return practice[0]
         ready = matches
     return ready[0] if ready else None
@@ -137,6 +154,8 @@ def refresh(state, base):
         baseline=base.name,
         candidate=candidate.name,
         plan=str(plan),
+        shard_count=len(read(plan / "shards.json")["shards"]),
+        practice_goal_seconds=practice_goal(state),
         intake_error=None,
     )
 
@@ -192,10 +211,12 @@ def finish(state, pool, code):
     job.update(last=str(out), finished=time.time(), exit_code=code)
     if done:
         if pool == "sc2":
+            elapsed = max(0, job["finished"] - meta.get("start", job["finished"]))
             if lane in ("target", "drill"):
                 state["practice_batches"] = state.get("practice_batches", 0) + 1
+                state["practice_seconds"] = state.get("practice_seconds", 0) + elapsed
             else:
-                state["practice_batches"] = 0
+                state.update(practice_batches=0, practice_seconds=0, practice_goal_seconds=2 * elapsed)
         job.update(
             count=meta["number"] + 1,
             revision=meta["revision"],

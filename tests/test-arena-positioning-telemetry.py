@@ -358,6 +358,12 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(len(seen - {u.tag for u in live}), 7)
         self.assertEqual(arena.units_total_value(group) - arena.units_total_value(live), 350)
         self.assertEqual(arena.defending_units(units, state, True, False), [])
+        # A combat drill has no economy ledger. Only follow starting tags.
+        state["start_hp"] = {u.tag: 45 for u in group}
+        combat = arena.defending_units(units, state, True, False)
+        self.assertEqual(combat, survivors)
+        self.assertEqual(arena.units_total_value(group) - arena.units_total_value(combat), 350)
+        self.assertEqual(arena.defending_units(units, state, False, False), [])
         self.assertEqual(arena.defending_units(units, state, False, True), [])
         seen.clear()
         self.assertEqual(arena.defending_units(units, state, True, True), [])
