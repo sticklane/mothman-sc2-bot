@@ -32,6 +32,49 @@ def scenario():
 
 
 class AirTests(unittest.TestCase):
+    def test_intercept_matches_the_aircraft_at_each_line(self):
+        frames = scenario()
+        for tick, frame in frames.items():
+            frame[8] = actor(8, 38)
+            frame[8][2], frame[8][14] = "SCV", [[295, 0]]
+            if tick:
+                frame[9] = actor(9, 33, True)
+                frame[9][2], frame[9][6] = "Banshee", True
+                frame[10] = actor(10, 28, target=9)
+                frame[11] = actor(11, 12, target=7 if tick >= 3 * STEP else 0)
+        rows = list(contacts(frames, {}, 3 * WINDOW))
+        west, east = [e for e in rows if e["kind"] == "arrival"]
+        self.assertEqual(west["intercept"]["first"]["tick"], 3 * STEP)
+        self.assertEqual(west["intercept"]["first"]["actor"], 11)
+        self.assertEqual(east["intercept"]["first"]["tick"], STEP)
+        self.assertEqual(east["intercept"]["first"]["target"], 9)
+        job = {"name": "Mothman-T", "sha": "g", "side": 1, "end": 3 * WINDOW}
+        row = {
+            "job": job,
+            "players": ["Mothman-T", "B"],
+            "result": 2,
+            "stop": 3 * WINDOW,
+            "events": rows,
+        }
+        summary = summarize([row])
+        groups = summary["arrivals"]
+        by_order = summary["by_order"]["external"]
+        self.assertEqual(by_order["later"]["miners"], 4)
+        self.assertEqual(by_order["at_contact"]["miners"], 1)
+        self.assertEqual(by_order["later"]["games"], 1)
+        self.assertEqual(groups["external"]["games"], 1)
+        self.assertEqual(groups["external_loss"]["at_contact"], 1)
+        self.assertEqual(groups["external_Tempest"]["later"], 1)
+
+    def test_intercept_stops_on_lost_vision_departure_or_tag_replacement(self):
+        for index, value in ((10, 1), (11, True), (3, 65), (0, 7 + (1 << 32))):
+            frames = scenario()
+            frames[2 * STEP][7][index] = value
+            frames[STEP][8] = actor(8, 12, target=7 + (1 << 32))
+            frames[3 * STEP][8] = actor(8, 12, target=7)
+            event = next(contacts(frames, {}, 3 * WINDOW))
+            self.assertEqual(event["intercept"], {"samples": 1, "first": None})
+
     def test_scan_retries_missing_tracker_and_reuses_finished_view(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -73,6 +116,13 @@ class AirTests(unittest.TestCase):
                 json.dumps({"build": BUILD, "events": []})
             )
             scan(root, out, 1)
+            cache = out / "views/abc-1.json"
+            old = json.loads(cache.read_text())
+            del old["events"][0]["intercept"]
+            cache.write_text(json.dumps(old))
+            scan(root, out, 1)
+            fresh = json.loads(cache.read_text())["events"][0]
+            self.assertEqual(fresh["intercept"], {"first": None, "samples": 1})
             with patch("air_contacts.ProcessPoolExecutor") as pool:
                 scan(root, out, 1)
                 pool.assert_not_called()

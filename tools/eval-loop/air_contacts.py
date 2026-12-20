@@ -11,6 +11,7 @@ from pathlib import Path
 from archive_review import read, validated_frames
 from clips import WORKERS
 from line_support import STEP, WINDOW, near, worker_state
+from pair_audit import active
 from pair_vision import visible
 from play_review import FLYING_HALLS, HALLS, save
 
@@ -88,6 +89,36 @@ def follow(frames, tick, stop, hall, miners, deaths):
     }
 
 
+def intercept(frames, tick, pairs, stop):
+    """Follow the original flyers while visible around the contacted miners."""
+    start = frames[tick]
+    origins = {tag: start[worker & 0xFFFFFFFF] for _, tag, worker, _ in pairs}
+    first = None
+    samples = 0
+    for t in range(tick, min(stop, tick + WINDOW), STEP):
+        frame = frames[t]
+        for tag, origin in list(origins.items()):
+            u = frame.get(tag & 0xFFFFFFFF)
+            if not (visible(u) and u[0] == tag and u[1] and u[6] and near(u, origin)):
+                del origins[tag]
+        if not origins:
+            break
+        samples += 1
+        if first is not None:
+            continue
+        for actor, target, _ in active(frame):
+            a, b = frame[actor], frame[target]
+            if b[0] in origins and a[14][0][1] == b[0]:
+                first = {
+                    "tick": t,
+                    "actor": a[0],
+                    "type": a[2],
+                    "target": b[0],
+                }
+                break
+    return {"samples": samples, "first": first}
+
+
 def contacts(frames, deaths, stop):
     """Track arrivals and group moves separately. A response can come much later."""
     last = {}
@@ -143,7 +174,7 @@ def contacts(frames, deaths, stop):
                 groups["move"] = leaving
                 moved[tag] = tick
             for kind, workers in groups.items():
-                yield {
+                event = {
                     "kind": kind,
                     "tick": tick,
                     "hall": tag,
@@ -153,6 +184,9 @@ def contacts(frames, deaths, stop):
                     "miners": list(workers.values()),
                     "outcome": follow(frames, tick, stop, h, workers, deaths),
                 }
+                if kind == "arrival":
+                    event["intercept"] = intercept(frames, tick, pairs, stop)
+                yield event
 
 
 def analyze(task):
@@ -197,6 +231,9 @@ def summarize(rows):
     totals = Counter()
     groups = defaultdict(Counter)
     breakdown = defaultdict(Counter)
+    arrivals = defaultdict(Counter)
+    arrival_games = defaultdict(set)
+    by_order = defaultdict(lambda: defaultdict(Counter))
     games = defaultdict(set)
     for row in rows:
         if "error" in row:
@@ -207,7 +244,7 @@ def summarize(rows):
         totals["truncated"] += row["stop"] < row["job"]["end"]
         for e in row["events"]:
             add_event(groups[e["kind"]], e)
-            if e["kind"] != "move" or not e["outcome"]:
+            if not e["outcome"]:
                 continue
             job = row["job"]
             opponent = row["players"][2 - job["side"]]
@@ -221,12 +258,38 @@ def summarize(rows):
                 result = {1: "win", 2: "loss", 3: "tie"}.get(row["result"], "unknown")
                 aircraft = "+".join(sorted({pair[0] for pair in e["pairs"]}))
                 labels = ["external", "external_" + result, "external_" + aircraft]
+            if e["kind"] == "arrival":
+                first = e["intercept"]["first"]
+                if first is None:
+                    timing = "no_target_seen"
+                elif first["tick"] == e["tick"]:
+                    timing = "at_contact"
+                else:
+                    timing = "later"
+                for label in labels:
+                    group = arrivals[label]
+                    group[timing] += 1
+                    group["single_sample"] += e["intercept"]["samples"] == 1
+                    add_event(group, e)
+                    add_event(by_order[label][timing], e)
+                    arrival_games[label, timing].add(job["sha"])
+                    arrival_games[label, None].add(job["sha"])
+                continue
             for label in labels:
                 add_event(breakdown[label], e)
                 games[label].add(job["sha"])
     for label, keys in games.items():
         breakdown[label]["games"] = len(keys)
-    return dict(totals, groups=groups, completed_moves=breakdown)
+    for (label, timing), keys in arrival_games.items():
+        group = arrivals[label] if timing is None else by_order[label][timing]
+        group["games"] = len(keys)
+    return dict(
+        totals,
+        groups=groups,
+        completed_moves=breakdown,
+        arrivals=arrivals,
+        by_order=by_order,
+    )
 
 
 def scan(root, out, workers):
@@ -241,7 +304,9 @@ def scan(root, out, workers):
         path = cache / (job["mid"] + ".json")
         if path.exists():
             row = json.loads(path.read_text())
-            if row["job"] == job:
+            if row["job"] == job and all(
+                e["kind"] != "arrival" or "intercept" in e for e in row["events"]
+            ):
                 rows.append(row)
                 continue
         todo.append((root, job))
