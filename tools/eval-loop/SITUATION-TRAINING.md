@@ -2093,6 +2093,16 @@ Read `coverage.json` before using `pair-drills.json`. The tracker section includ
 
 Drills require a direct pro match in the field. The generator checks the pro replay, side, prior loop, full tags, event and patch. It ranks by roster overlap, preferring a visible local order on ties. Separate sites at least 32 map units apart can yield different drills at the same loop. The output keeps the original pro positions relative to the center and supported upgrades. The local example can come from self play, a drill or another player. Check the source replay and patch before using it in training. Scenario validation checks structure. Test both builds for matching spawns, visibility and contact before comparing their scores.
 
+### Did the same caster produce a spell effect?
+
+The same archive command writes `casts.jsonl.gz` for all indexed non-reference duels, including contacts at bases. Inspect `casts` in `coverage.json` first. Pick a spell, a game result, an evidence type and a pro cohort. The report separates matches against other players by win, loss, tie or unknown result. Self play, MicroDummy and other players have their own groups.
+
+For each caster on either end of a pair, keep the best roster overlap per earlier tracker sample and cohort. Compare movement with movement and direct interactions with direct interactions. Several targets of the same caster count once within each group. Keep the cohorts and evidence types separate because a single cast can appear in several groups.
+
+Look for the first matching product from that player's full caster tag after the setup through the next 240 loops, including the last loop. Use `caster_index` on both tag lists. The paired counts are `both`, `local_only`, `pro_only` and `neither`. Exclude `short` and `unmatched` from comparisons. Check `pro_games` and `pro_windows` for repeated use of a reference. A window counts one distinct pro replay, setup loop and caster tag. These are selected examples. They cannot estimate general pro casting rates.
+
+The tracker exposes Adept shades, Reaper grenades, Purification Nova, Parasitic Bomb, Auto Turret, Force Field and hallucinated Phoenixes through named products. A product can appear anywhere. Check its coordinates, the caster's survival, ability availability, patch, terrain and vision before diagnosing a missed cast. A kill can select a caster that died during the window. A product alone cannot establish the intended target, damage or a correct decision.
+
 ### Which attack orders actually overlap?
 
 Run this alongside the archive review. It reads every available player view in the queue and checks every sample again, including pairs already seen fighting. It requires no prior kill, tracker setup or pro match. It can find an overlap that begins after both pairs first received orders.

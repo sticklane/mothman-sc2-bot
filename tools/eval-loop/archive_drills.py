@@ -1,11 +1,13 @@
 """Mine direct pro field examples from all indexed duels and reviewed player views."""
 
 import argparse
+import gzip
 import json
 import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from archive_casts import Support, reference_casts, write_casts
 from archive_review import read, reference_keys, review_revision
 from drill_comparison import unit
 from pair_drills import write_drills
@@ -101,14 +103,23 @@ def mine(work, out, play):
         rows = db.execute(
             "select sha,cohort,error from results order by sha"
         ).fetchall()
-    for key, cohort, error in rows:
-        groups["inventory"][cohort if not error else "failed"] += 1
-        if cohort != "other" or error:
-            continue
-        game = read(work / "sites" / (key + ".json.gz"))
-        if game["sha"] != key or game["year"]:
-            raise ValueError(f"unexpected replay identity {key}")
-        tracker_sites(game, best, groups["tracker"])
+    out.mkdir(parents=True, exist_ok=True)
+    index = reference_casts(work, refs)
+    totals = defaultdict(Support)
+    with gzip.open(out / "casts.jsonl.gz", "wt", compresslevel=3) as stream:
+        for key, cohort, error in rows:
+            groups["inventory"][cohort if not error else "failed"] += 1
+            if cohort != "other" or error:
+                continue
+            game = read(work / "sites" / (key + ".json.gz"))
+            if game["sha"] != key or game["year"]:
+                raise ValueError(f"unexpected replay identity {key}")
+            tracker_sites(game, best, groups["tracker"])
+            write_casts(game, index, stream, totals)
+    groups["casts"] = [
+        {"group": g, "evidence": e, "cohort": c, "spell": s, **support.summary()}
+        for (g, e, c, s), support in sorted(totals.items())
+    ]
     print(dict(groups["tracker"]), flush=True)
     root = work / "vision"
     if (root / "comparisons.sqlite").exists():
@@ -126,7 +137,6 @@ def mine(work, out, play):
             player_view(data, best, groups["vision"])
         groups["vision"]["games"] = len(games)
         print(dict(groups["vision"]), flush=True)
-    out.mkdir(parents=True, exist_ok=True)
     for _, cohort, _, _ in best.values():
         groups["pro_interactions"][cohort] += 1
     drills = write_drills(out, play, pro_fields(work, refs, best), parallel=True)
