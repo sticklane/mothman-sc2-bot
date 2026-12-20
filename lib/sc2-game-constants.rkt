@@ -3408,7 +3408,12 @@
   (cond
     [(not spec) default]
     [else
-     (define ab-id (sc2-spell-spec-ability-id spec))
+     ;; Read the same ability the actuator will issue. On some versions
+     ;; the canonical number gives the range of Shield Battery Recharge.
+     (define ab-id
+       (if (eq? (sc2-spell-spec-sym spec) 'microbial-shroud)
+           (or (unbox SC2-LIVE-SHROUD-ID) 0)
+           (sc2-spell-spec-ability-id spec)))
      (define live-rng (if (> ab-id 0) (sc2-ability-cast-range ab-id 0.0) 0.0))
      (if (fl> live-rng 0.0) live-rng (sc2-spell-spec-cast-range spec))]))
 
@@ -3478,6 +3483,7 @@
 ;; for backwards compatibility with existing wire tests and external callers).
 
 (define SC2-LIVE-DATA-LOADED?          : (Boxof Boolean) (box #f))
+(define SC2-LIVE-SHROUD-ID : (Boxof (Option Integer)) (box 4111))
 (define SC2-LIVE-AVAILABLE-ABILITIES   : (Mutable-HashTable Integer Boolean) (make-hasheqv))
 (define SC2-LIVE-AVAILABLE-ABILITY-IDS : (Mutable-HashTable Integer Boolean) SC2-LIVE-AVAILABLE-ABILITIES)
 (define SC2-LIVE-DEFINED-UPGRADES      : (Mutable-HashTable Symbol Integer) (make-hasheq))
@@ -3526,6 +3532,7 @@
 (: reset-sc2-live-availability-tables! (-> Void))
 (define (reset-sc2-live-availability-tables!)
   (set-box! SC2-LIVE-DATA-LOADED? #f)
+  (set-box! SC2-LIVE-SHROUD-ID 4111)
   (hash-clear! SC2-LIVE-AVAILABLE-ABILITIES)
   (hash-clear! SC2-LIVE-DEFINED-UPGRADES)
   (hash-clear! SC2-LIVE-DEFINED-UPGRADE-IDS))

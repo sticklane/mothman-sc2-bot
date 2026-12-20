@@ -46,7 +46,7 @@
  fp-unit-total-hp
  fp-unit-ground-z
  fp-unit-max-total-hp
- fp-prismatic-aligned? fp-graviton-beam? fp-psi-storm?
+ fp-prismatic-aligned? fp-microbial-shroud? fp-graviton-beam? fp-psi-storm?
  fp-cyclone-lock-active? fp-medivac-boosted?
  FP-CYCLONE-LOCK-ON-BUFF-ID FP-CYCLONE-TETHER-BREAK-RANGE
  fp-scan-side fp-scan-radius fp-explicitly-detected?
@@ -612,6 +612,7 @@
    enemy-by-tag
    enemy-motion
    prismatic-alignment-tags
+   shrouded-tags
    revealed-tags
    nova-tracks
    enemy-grenades
@@ -1273,6 +1274,12 @@
                          [(122 void-ray-prismatic-alignment prismatic-alignment) #t] ; sc2-constant: VoidRaySwarmDamageBoost
                          [else #f]))))
 
+(define (fp-microbial-shroud? u)
+  (fp-active-buff? u (lambda (b)
+                       (case b
+                         [(microbial-shroud amorphous-armorcloud 297) #t] ; sc2-constant: AmorphousArmorcloud
+                         [else #f]))))
+
 (define (fp-graviton-beam? u)
   (fp-active-buff? u (lambda (b)
                        (case b
@@ -1359,6 +1366,7 @@
            (when prior (hash-set! enemy-motion tag prior))]))))
   ;; Tags distinguish changes to individual squads even if the total is unchanged.
   (define prismatic-alignment-tags '())
+  (define shrouded-tags '())
   ;; The engine reports constant facing even as a Nova turns. Measure
   ;; displacement per loop only across consecutive visible observations.
   (define nova-tracks #hasheqv())
@@ -1473,6 +1481,8 @@
           (when (> tag 0)
             (hash-set! ally-by-tag tag u))
           (when (fp-explicitly-detected? u) (record-reveal! tag))
+          (when (and (not air?) (fp-microbial-shroud? u))
+            (set! shrouded-tags (cons tag shrouded-tags)))
           (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
             (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (unless hall?
@@ -1653,6 +1663,8 @@
           (when (> tag 0)
             (hash-set! enemy-by-tag tag u))
           (when (fp-explicitly-detected? u) (record-reveal! tag))
+          (when (and (not air?) (fp-microbial-shroud? u))
+            (set! shrouded-tags (cons tag shrouded-tags)))
           (when (and (eq? sym 'void-ray) (fp-prismatic-aligned? u))
             (set! prismatic-alignment-tags (cons tag prismatic-alignment-tags)))
           (hash-inc! enemy-counts sym)
@@ -2027,6 +2039,7 @@
    enemy-by-tag
    enemy-motion
    prismatic-alignment-tags
+   shrouded-tags
    revealed-tags
    nova-tracks
    enemy-grenades

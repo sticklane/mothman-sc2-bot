@@ -1665,6 +1665,34 @@
      (check-equal? (squad-view-state mv-ns2) 'retreat
                    "main-army transitions immediately to unified 'retreat while 70% of army survives"))
 
+   (test-case "Reassess attrition under Shroud and restore the full window when cover expires"
+     (define reg (make-squad-registry))
+     (define hydras (mk-many 'hydralisk 14 120.0 120.0 1.5))
+     (define ships (append (mk-many 'carrier 3 126.0 120.0 1.5)
+                           (mk-many 'tempest 2 128.0 120.0 1.5)))
+     (define bases (list (mk-bldg 'lair 32.0 32.0) (mk-bldg 'hatchery 54.0 32.0)))
+     (define owm (mk-owm-summary 11020 'Protoss 30.0 2600.0 (hasheq 'nexus 2) 2))
+     (define intent
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f #:primary-objective-xy '(150.0 . 150.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (for ([u (in-list hydras)])
+       (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army))
+     (define (loss frame dead covered)
+       (define group
+         (for/list ([u (in-list (drop hydras dead))] [i (in-naturals)])
+           (if (< i covered) (hash-set u 'buffs '(microbial-shroud)) u)))
+       (step-squad-registry! reg
+                             (build-frame-perception frame group bases ships '()
+                                                     #:supply-used 64 #:supply-cap 100 #:race 'Zerg)
+                             owm intent)
+       (hash-ref (hash-ref (squad-registry-tether-map reg) 0) 'ally-lost-4s))
+     (loss 11020 0 0)
+     (check-equal? (loss 11024 1 11) 0.0)
+     (define under-cover (loss 11028 2 10))
+     (check-true (> under-cover 0.0))
+     (check-equal? (loss 11032 2 3) (* 2.0 under-cover)))
+
    (test-case "1:11 Pro Snowball Finisher (>=9:00, >=1.60x army, >=1.25x income, sup>=55) drives main-army onto newest expansion & cg2 onto opposite outer line"
      (define p-ths-sb
        (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)

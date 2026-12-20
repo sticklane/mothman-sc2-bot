@@ -427,14 +427,27 @@ def observe_drill_contact(state, observation):
     info["peak"] = max(info["peak"], sum(seen.values()))
 
 
+def duel_playable(state):
+    return state["phase"] == "fighting" and state["p1_start_cnt"] > 0
+
+
+def hide_setup_contacts(state, observation):
+    """Do not prime spell reservations with targets while orders are discarded."""
+    if duel_playable(state):
+        return
+    units = observation.raw_data.units
+    for i in reversed(range(len(units))):
+        if units[i].alliance == 4:  # Enemy, including snapshots.
+            del units[i]
+
+
 def set_squad_playable(marker: Path, state: dict[str, Any]) -> None:
     """Publish this observation's action gate before sending it to this bot.
 
-    Setup observations include real contacts (e.g. during carrier fill). The
-    trace must wait for the proxy to release the roster, even if no order is
+    The trace must wait for the proxy to release the roster, even if no order is
     sent. Each bot has a private marker and observes it before its next step.
     """
-    playable = state["phase"] == "fighting" and state["p1_start_cnt"] > 0
+    playable = duel_playable(state)
     if playable != marker.exists():
         if playable:
             marker.touch()
@@ -656,7 +669,7 @@ class OrderEvidence:
                     state["ability_reject_codes"].setdefault(ability, code)
 
             if code == 1 and state.get("concurrent") and self.observation is not None:
-                state["concurrent"].command(cmd, self.observation.game_loop)
+                state["concurrent"].command(cmd, self.observation.game_loop, state.get("shroud_id", 4111))
             key = (ability, code)
             kind = cmd.WhichOneof("target")
             blink = cmd.ability_id in (1442, 3687) and kind == "target_world_space_pos"
@@ -744,6 +757,22 @@ class OrderEvidence:
 def research_catalog(data: Any) -> dict[str, tuple[int, int]]:
     """Index live upgrades by name. An ability starts research, an upgrade confirms completion."""
     return {u.name: (u.upgrade_id, u.ability_id) for u in data.upgrades if u.name and u.upgrade_id}
+
+
+def shroud_ability(abilities):
+    """Use the live point spell. Some catalogs assign 4111 to Battery Recharge."""
+    separators = str.maketrans("", "", "- _")
+    for ability in abilities:
+        name = (ability.friendly_name or ability.link_name).lower().translate(separators)
+        if (ability.ability_id > 0 and ability.available and ability.target == 2
+                and name.removeprefix("effect") in ("amorphousarmorcloud", "microbialshroud")):
+            return ability.ability_id
+    return None
+
+
+def wire_abilities(expected, shroud_id):
+    """Keep scenario IDs stable, but verify receipts using the game's numbers."""
+    return [shroud_id if ab == 4111 else ab for ab in expected if ab != 4111 or shroud_id]
 
 
 def matrix_setup(requested, expected, catalog, applied):
@@ -2312,7 +2341,7 @@ class ConcurrentFights:
             target = min(targets, key=lambda u: u.health + u.shield, default=None)
             yield group, target.tag if target else None, self.centers[i]
 
-    def command(self, cmd, loop):
+    def command(self, cmd, loop, shroud_id=4111):
         if self.start_loop is None:
             return
         elapsed = loop - self.start_loop
@@ -2322,9 +2351,9 @@ class ConcurrentFights:
             if row["result"] == "unresolved" and not own.isdisjoint(issued):
                 # The proxy passes only accepted orders. Attribute them by actor,
                 # even when several sites share one command.
-                if cmd.ability_id in row["source"].get("expected_abilities", ()):
+                if cmd.ability_id in wire_abilities(row["source"].get("expected_abilities", ()), shroud_id):
                     counts = row["accepted_abilities"]
-                    key = str(cmd.ability_id)
+                    key = str(4111 if cmd.ability_id == shroud_id else cmd.ability_id)
                     counts[key] = counts.get(key, 0) + len(issued & own)
                     row["first_ability_loops"].setdefault(key, elapsed)
                 row["shared_orders"] += int(shared)
@@ -6800,6 +6829,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "p1_upg_busy": False,
                         "p2_upg_busy": False,
                         "research_catalog": {},
+                        "shroud_id": 4111,
+                        "ability_catalog_loaded": False,
                         "p1_upgrade_ids_obs": [],
                         "p2_upgrade_ids_obs": [],
                         "p2_pre_cloak_pending": False,
@@ -7809,7 +7840,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     continue
 
                                 if req.HasField("action"):
-                                    if dstate["phase"] != "fighting":
+                                    if not duel_playable(dstate):
                                         # Suppress macro/worker actions during clearing/upgrading/spawning!
                                         dummy_resp = sc2api_pb2.Response(
                                             action=sc2api_pb2.ResponseAction(),
@@ -7880,6 +7911,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         keep_enemy_th=keep_p1_th,
                                         enemy_orig_th_pos=dstate["p1_orig_th_pos"],
                                     )
+                                    hide_setup_contacts(dstate, resp.observation.observation)
                                     if playable2 is not None:
                                         set_squad_playable(playable2, dstate)
 
@@ -8049,7 +8081,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         rej_ab_breakdown = dict(
                             sorted(dstate["ability_rejected"].items(), key=lambda kv: -kv[1])
                         )
-                        exp_ab_ids = [int(x) for x in (scen.expected_abilities or [])]
+                        requested = [int(x) for x in (scen.expected_abilities or [])]
+                        exp_ab_ids = wire_abilities(requested, dstate["shroud_id"])
                         exp_acc_map = {str(ab): int(dstate["ability_accepted"].get(str(ab), 0)) for ab in exp_ab_ids}
                         exp_att_map = {str(ab): int(dstate["ability_counts"].get(str(ab), 0)) for ab in exp_ab_ids}
                         engine_is_5014 = ("5014" in str(SC2_BIN) or "Base9" in str(SC2_BIN))
@@ -8059,12 +8092,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             exp_ab_ids,
                             int(scen.min_expected_casts),
                             dstate["ability_accepted"],
-                            requires_5014=bool(scen.requires_5014),
+                            requires_5014=bool(scen.requires_5014) and not (
+                                dstate["ability_catalog_loaded"] and 4111 in requested),
                             engine_is_5014=engine_is_5014,
                             unconfirmed=dstate["order_evidence"].unconfirmed,
                             matrix=matrix,
                         )
-                        if not exp_ab_ids:
+                        if requested and not exp_ab_ids:
+                            spell_ver, spell_patch_gated = None, True
+                        if not requested:
                             spell_ctx = ""
                         elif matrix and matrix["status"] != "complete":
                             spell_ctx = f" | Matrix research {matrix['status']}"
@@ -8195,8 +8231,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         }
                         if dstate["ability_reject_codes"]:
                             rec["p1_ability_reject_codes"] = dict(dstate["ability_reject_codes"])
-                        if exp_ab_ids:
-                            rec["expected_abilities"] = exp_ab_ids
+                        if requested:
+                            rec["expected_abilities"] = requested
+                            if requested != exp_ab_ids:
+                                rec["expected_wire_abilities"] = exp_ab_ids
                             rec["min_expected_casts"] = int(scen.min_expected_casts)
                             rec["expected_ability_accepted"] = exp_acc_map
                             rec["expected_ability_attempted"] = exp_att_map
@@ -8286,7 +8324,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     # Suppress ALL bot1 actions until `phase == "fighting"` (matching P2 symmetry!)
                                     # so Mothman never queues premature workers (-50M / 17th SCV) during wait_init/clearing/
                                     # upgrade/pre_setup/pre_bank/mine_warmup/preload/spawning/carrier_fill!
-                                    if dstate["phase"] != "fighting" or dstate["p1_start_cnt"] == 0:
+                                    if not duel_playable(dstate):
                                         dummy_resp = sc2api_pb2.Response(
                                             action=sc2api_pb2.ResponseAction(),
                                             status=sc2api_pb2.in_game,
@@ -8333,6 +8371,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             raise ValueError("guard hold rejected")
                                         raid["hold_steps"] = raid.get("hold_steps", 0) + 1
                                 resp = await rpc(sc2_ws, req)
+                                if req.HasField("data") and resp.HasField("data") and resp.data.abilities:
+                                    dstate["shroud_id"] = shroud_ability(resp.data.abilities)
+                                    dstate["ability_catalog_loaded"] = True
                                 if req.HasField("data") and resp.HasField("data") and req.data.upgrade_id:
                                     dstate["research_catalog"] = research_catalog(resp.data)
                                 if req.HasField("action"):
@@ -10201,7 +10242,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             spell_wait_hold = bool(
                                                 scen.expected_abilities
                                                 and fight_elapsed < min(scen.max_loops, 240)
-                                                and sum(int(dstate["ability_accepted"].get(str(ab), 0)) for ab in scen.expected_abilities) < int(scen.min_expected_casts)
+                                                and sum(int(dstate["ability_accepted"].get(str(ab), 0)) for ab in
+                                                        wire_abilities(scen.expected_abilities, dstate["shroud_id"])) < int(scen.min_expected_casts)
                                             )
                                             if scen.scoring_mode == "mineral-defense":
                                                 # Run full duration so gathered minerals reflect real mining uptime;
@@ -10293,6 +10335,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         keep_enemy_th=keep_p2_th,
                                         enemy_orig_th_pos=dstate["p2_orig_th_pos"],
                                     )
+                                    hide_setup_contacts(dstate, resp.observation.observation)
                                     set_squad_playable(playable1, dstate)
                                     if "contact_types" in dstate:
                                         observe_drill_contact(dstate, resp.observation.observation)

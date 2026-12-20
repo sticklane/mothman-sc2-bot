@@ -3178,11 +3178,10 @@
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
   ;; W8-TAC-2: Gate Infestor Neural Parasite (249) on 'neural-parasite upgrade
   (define neural-ok? (zerg-upgrade-ready? researched-upgrades 'neural-parasite neural-parasite-researched?))
-  ;; Loop 89 Track 2: Gate 5.0.14-only Microbial Shroud (`4111`) off on SC2 4.10 (`Base75689`)
-  ;; where `4111` is absent from live ResponseData (zero `code=3` wire rejects!).
+  ;; The canonical number can belong to a different ability in the live game.
+  (define shroud-id (unbox SC2-LIVE-SHROUD-ID))
   (define eff-microbial-shroud-ok?
-    (and microbial-shroud-ok?
-         (live-ability-explicitly-present? (sc2-spell-ability-id 'microbial-shroud 4111))))
+    (and microbial-shroud-ok? shroud-id (live-ability-explicitly-present? shroud-id)))
   (define eff-carrier-mode : Symbol
     (if (eq? carrier-mode-arg 'auto)
         (spellcaster-carrier-engagement-mode ally-units enemy-units)

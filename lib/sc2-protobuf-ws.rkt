@@ -2305,6 +2305,22 @@
          (<= (abs (- fx ex)) 3.6)
          (<= (abs (- fy ey)) 3.6))))
 
+;; Ability numbers can name different spells on different maps. The
+;; planner uses the canonical ID. Resolve it against the live catalog
+;; before checking the target type and serializing the command.
+(define (catalog-shroud-id abilities)
+  (if (null? abilities)
+      4111
+      (for/first ([e (in-list abilities)]
+                  #:when (and (positive? (sc2-data-entry-id e))
+                              (or (not (sc2-ability-data-entry? e))
+                                  (sc2-ability-data-entry-available? e))
+                              (or (not (sc2-ability-data-entry-rich? e))
+                                  (eq? (sc2-ability-data-entry-rich-target e) 'point))
+                              (regexp-match? #px"(?i:^(?:effect)?(?:amorphousarmorcloud|microbialshroud)$)"
+                                             (regexp-replace* #px"[- _]" (sc2-data-entry-name e) ""))))
+        (sc2-data-entry-id e))))
+
 (define (reset-sc2-live-response-data!)
   (reset-sc2-live-availability-tables!)
   (reset-sc2-live-game-data!)
@@ -3808,6 +3824,7 @@
     (reset-verifier-live-ability-modes!)
     (set-sc2-live-data-loaded! #t)
     (define abilities (sc2-data-abilities data))
+    (set-box! SC2-LIVE-SHROUD-ID (catalog-shroud-id abilities))
     (define live-avail-ab-ht (make-hasheqv))
     (for ([e (in-list abilities)])
       (define id (sc2-data-entry-id e))
@@ -13543,13 +13560,13 @@
          (not (memv 99 (sc2-unit-buff-ids u)))
          (not (set-member? step-activating-pulsar-beam-tags t))))
 
-  ;; SC2 4.10 (`Base75689`) lacks 5.0.14-only abilities (e.g. Microbial Shroud `4111`):
-  ;; when live ResponseData with populated abilities is loaded, require explicit `#t` presence.
-  (define (live-ability-explicitly-available? ab-id)
-    (if (and (unbox SC2-LIVE-DATA-LOADED?)
-             (> (hash-count SC2-LIVE-AVAILABLE-ABILITIES) 0))
-        (and (hash-ref SC2-LIVE-AVAILABLE-ABILITIES ab-id #f) #t)
-        #t))
+  (define shroud-id
+    (let ([id (unbox SC2-LIVE-SHROUD-ID)])
+      (and id
+           (or (not (unbox SC2-LIVE-DATA-LOADED?))
+               (zero? (hash-count SC2-LIVE-AVAILABLE-ABILITIES))
+               (hash-ref SC2-LIVE-AVAILABLE-ABILITIES id #f))
+           id)))
 
   ;; Immobile burrowed / sieged / phased / cocoon / incomplete non-structure units that reject
   ;; `Move (16)` / `Patrol (17)` with `2:NotSupported` (explicitly excludes burrow-moving `118`
@@ -19573,9 +19590,9 @@
                      (set-add! commanded-combat-tags cid))
                    (emit! (sc2-raw-unit-command ab-id (sc2-point2d tx ty) 0 valid-tr-ids #f)))]
                 [(memv ab-id '(74 4111 2545))
-                 ;; L58-P2: Burrowed Infestors (`127`) cannot cast Fungal Growth (`74`: `2:NotSupported`)
-                 ;; or Microbial Shroud (`4111`/`2545`: `211:TargetIsOutOfArc`), and SC2 4.10 lacks `4111`!
-                 (when (or (= ab-id 74) (live-ability-explicitly-available? ab-id))
+                 ;; Only unburrowed Infestors can cast Fungal Growth or Shroud.
+                 (define wire-id (if (= ab-id 74) ab-id shroud-id))
+                 (when wire-id
                    (define unburrowed-casters
                      (filter (lambda (cid)
                                (define cu (hash-ref self-unit-by-tag cid #f))
@@ -19586,7 +19603,7 @@
                    (when (pair? unburrowed-casters)
                      (for ([cid (in-list unburrowed-casters)])
                        (set-add! commanded-combat-tags cid))
-                     (emit! (sc2-raw-unit-command ab-id (sc2-point2d tx ty) 0 unburrowed-casters #f))))]
+                     (emit! (sc2-raw-unit-command wire-id (sc2-point2d tx ty) 0 unburrowed-casters #f))))]
                 [(= ab-id 3757)
                  (unless (and (pair? self-units)
                               (< cur-loop (unbox SC2-NEXUS-RECALL-READY-LOOP)))
@@ -21112,7 +21129,7 @@
             (record-unit-used! stag)
             (emit! (sc2-raw-unit-command 76 #f 0 (list stag) #f)))]
          [(eq? norm-aura 'microbial-shroud)
-          (when (live-ability-explicitly-available? 4111)
+          (when shroud-id
             (define infestor-u
               (for/first ([u (in-list self-units)]
                           #:when (and (= (sc2-unit-unit-type u) 111)
@@ -21123,7 +21140,7 @@
             (when infestor-u
               (define itag (sc2-unit-tag infestor-u))
               (record-unit-used! itag)
-              (emit! (sc2-raw-unit-command 4111 (sc2-point2d tx ty) 0 (list itag) #f))))])]
+              (emit! (sc2-raw-unit-command shroud-id (sc2-point2d tx ty) 0 (list itag) #f))))])]
 
       [(list 'high-ground-tactics hg-mode (? real? raw-x) (? real? raw-y) spot-flag)
        (define tx (scale-bot-coord-to-world raw-x home-x))
@@ -21290,8 +21307,12 @@
             (define ne-tags
               (and (list? raw-tags)
                    (filter-non-empty-unit-tags (filter exact-integer? raw-tags))))
-            (define ab-id (fairplay-unit-cmd-ability-id uc))
+            (define requested (fairplay-unit-cmd-ability-id uc))
             (define tkind (fairplay-unit-cmd-target-kind uc))
+            (define ab-id
+              (if (and (eqv? requested 4111) (eq? tkind 'point))
+                  (unbox SC2-LIVE-SHROUD-ID)
+                  requested))
             (define q? (and (fairplay-unit-cmd-queue? uc) #t))
             (define-values (mode-ok? has-pt? px py tu)
               (cond

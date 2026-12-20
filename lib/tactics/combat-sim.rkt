@@ -446,7 +446,8 @@
    undetected?
    energies                  ;; Positive observations, one per unit. Never pool cast costs.
    rep-tag
-   min-ehp-frac)
+   min-ehp-frac
+   shrouded-frac)
   #:transparent)
 
 (define (u-tag u)
@@ -819,6 +820,8 @@
             (define en (u-energy rec sym))
             (define tag (u-tag rec))
             (define aligned? (and (eq? sym 'void-ray) (fp-prismatic-aligned? (u-raw-hash rec))))
+            (define shrouded?
+              (and (not (sim-unit-profile-flying? prof)) (fp-microbial-shroud? (u-raw-hash rec))))
             (define same-group?
               (and last-group (eq? (vector-ref last-group 0) prof)
                    (eq? (vector-ref last-group 9) undet?)
@@ -836,13 +839,14 @@
                   (vector-set! cur 6 (fl+ (vector-ref cur 6) z))
                   (when (fl> en 0.0) (vector-set! cur 7 (cons en (vector-ref cur 7))))
                   (vector-set! cur 8 (cons (cons ux uy) (vector-ref cur 8)))
+                  (when shrouded? (vector-set! cur 13 (add1 (vector-ref cur 13))))
                   (when aligned? (vector-set! cur 12 (add1 (vector-ref cur 12))))
                   (when (and (> tag 0) (fl< u-ehp-frac (vector-ref cur 11)))
                     (vector-set! cur 10 tag)
                     (vector-set! cur 11 u-ehp-frac)))
                 (let ([fresh (vector prof 1 hp sh ux uy z (if (fl> en 0.0) (list en) '())
                                      (list (cons ux uy)) undet? tag u-ehp-frac
-                                     (if aligned? 1 0))])
+                                     (if aligned? 1 0) (if shrouded? 1 0))])
                   (hash-set! acc-ht key fresh)
                   (set! last-group fresh)))
             (unless same-group?
@@ -881,7 +885,8 @@
                            [air-bonus (fl+ (sim-unit-profile-air-bonus prof) bonus)]))))
       (sim-bucket effective-prof cnt (vector-ref v 2) (vector-ref v 3)
                   cx cy cz mean-r (sim-unit-profile-flying? prof)
-                  (vector-ref v 9) (vector-ref v 7) (vector-ref v 10) (vector-ref v 11))))
+                  (vector-ref v 9) (vector-ref v 7) (vector-ref v 10) (vector-ref v 11)
+                  (fl/ (exact->inexact (vector-ref v 13)) fcnt))))
   (define sorted
     (sort raw-buckets
           (lambda (a b)
@@ -994,6 +999,18 @@
         (define dps (fl/ (fl* (exact->inexact hits) per-hit) eff-prd))
         (define rng (effective-weapon-range atk-prof use-air-wpn? atk-upgs))
         (values dps rng eff-prd)])]))
+
+;; Project current coverage until the next observation. Scale only
+;; weapon damage from aircraft, including a Colossus's alternate weapon.
+(define (bucket-weapons atk bucket weapons armor shield? upgs)
+  (define-values (d r p close)
+    (pair-weapons atk (sim-bucket-prof bucket) weapons armor shield? upgs))
+  (define protected (sim-bucket-shrouded-frac bucket))
+  (if (and (sim-unit-profile-flying? atk) (fl> protected 0.0))
+      (let ([scale (fl- 1.0 (fl* 0.5 protected))]) ; physics: Shroud halves damage from aircraft
+        (when close (flvector-set! close 0 (fl* scale (flvector-ref close 0))))
+        (values (fl* scale d) r p close))
+      (values d r p close)))
 
 (define (pair-weapons atk tgt weapons armor shield? upgs)
   ;; Use the longest legal shot for approach. When both weapons can
@@ -1361,7 +1378,7 @@
              (fl>= (flabs (fl- (sim-bucket-cz bj) (sim-bucket-cz bi))) 1.4))) ; physics: >= 1.4z SC2 cliff step
       (unless (or uphill-blocked? (sim-bucket-undetected? bj))
         (define-values (ud urng uprd close)
-          (pair-weapons pi pj (flvector-ref a-wvec i) (flvector-ref e-avec j) e-gs? a-upgs))
+          (bucket-weapons pi bj (flvector-ref a-wvec i) (flvector-ref e-avec j) e-gs? a-upgs))
         (define eff-ud
           (if cliff-reaper-deny-melee?
               (fl* 0.08 ud) ; physics: cliff-jumping Reaper denies melee contact across >= 1.4z cliff
@@ -1375,7 +1392,7 @@
 
       (unless bi-undet?
         (define-values (ed erng eprd close)
-          (pair-weapons pj pi (flvector-ref e-wvec j) (flvector-ref a-avec i) a-gs? e-upgs))
+          (bucket-weapons pj bi (flvector-ref e-wvec j) (flvector-ref a-avec i) a-gs? e-upgs))
         (when close
           (unless ea-close (set! ea-close (make-vector n-pairs #f)))
           (vector-set! ea-close idx close))
@@ -2073,7 +2090,7 @@
        (define sh-tot (fl* fcnt (sim-unit-profile-max-shield prof)))
        (define spread (flmax (sim-unit-profile-radius prof) (fl* 0.55 (flsqrt fcnt)))) ; physics: 2D formation spread
        (cons (sim-bucket prof cnt hp-tot sh-tot fx fy fz spread
-                         (sim-unit-profile-flying? prof) #f '() 0 1.0)
+                         (sim-unit-profile-flying? prof) #f '() 0 1.0 0.0)
              acc))]))
 
 (define (compute-enemy-conflict-locus enemy-units enemy-buildings eval-x eval-y)

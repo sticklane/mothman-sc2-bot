@@ -22,6 +22,48 @@ def order(ability, *tags):
 
 
 class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
+    def test_shroud_uses_live_point_spell_and_only_credits_its_receipts(self):
+        battery = NS(ability_id=4111, friendly_name="Effect ShieldBatteryRecharge", available=True, target=3)
+        cloud = NS(ability_id=4109, friendly_name="Effect AmorphousArmorcloud", available=True, target=2)
+        live = arena.shroud_ability([battery, cloud])
+        expected = arena.wire_abilities([4111], live)
+        self.assertEqual(expected, [4109])
+        self.assertEqual(arena.evaluate_spell_verification(expected, 1, {"4111": 1}), (False, False))
+        self.assertEqual(arena.evaluate_spell_verification(expected, 1, {"4109": 1}), (True, False))
+        cloud.available = False
+        self.assertIsNone(arena.shroud_ability([battery, cloud]))
+        self.assertEqual(arena.wire_abilities([74, 4111], None), [74])
+        cloud.available, cloud.target = True, 3
+        self.assertIsNone(arena.shroud_ability([cloud]))
+        cloud.target, cloud.ability_id, cloud.friendly_name, cloud.link_name = 2, 4111, "", "Microbial_Shroud"
+        self.assertEqual(arena.shroud_ability([cloud]), 4111)
+
+    def test_concurrent_shroud_credits_only_the_casting_team(self):
+        def fight():
+            return dict(result="unresolved", source={"expected_abilities": [4111]},
+                        accepted_abilities={}, first_ability_loops={}, shared_orders=0,
+                        first_order=None, orders=0, first_local_order=None, local_orders=0,
+                        site=(20, 20))
+
+        fights = NS(start_loop=100, teams=[({5}, {6}), ({7}, {8})], rows=[fight(), fight()],
+                    spec=NS(allow_macro=False))
+        cmd = NS(ability_id=4109, unit_tags=[7], WhichOneof=lambda _: "target_world_space_pos",
+                 target_world_space_pos=NS(x=20, y=20))
+        arena.ConcurrentFights.command(fights, cmd, 112, shroud_id=4109)
+        self.assertEqual(fights.rows[0]["accepted_abilities"], {})
+        self.assertEqual(fights.rows[1]["accepted_abilities"], {"4111": 1})
+        self.assertEqual(fights.rows[1]["first_ability_loops"], {"4111": 12})
+
+    def test_only_show_enemies_when_both_players_can_issue_orders(self):
+        def delivered(phase, count):
+            units = [NS(alliance=a) for a in (4, 1, 2, 4, 3)]
+            arena.hide_setup_contacts(dict(phase=phase, p1_start_cnt=count), NS(raw_data=NS(units=units)))
+            return [u.alliance for u in units]
+
+        self.assertEqual(delivered("carrier_fill", 1), [1, 2, 3])
+        self.assertEqual(delivered("fighting", 0), [1, 2, 3])
+        self.assertEqual(delivered("fighting", 1), [4, 1, 2, 4, 3])
+
     def test_escape_drill_requires_jump_even_after_two_yamatos(self):
         catalog = Path(arena.__file__).with_name("arena-scenarios.json")
         [escape] = [row for row in json.loads(catalog.read_text())["scenarios"]

@@ -10761,9 +10761,23 @@
                          (if (or (fl> step-al 0.0) (fl> step-el 0.0) (> step-dc 0))
                              (cons (vector frame step-al step-nsl step-dc step-el) prev4-events)
                              prev4-events)))
+               ;; Damage before Shroud took effect does not predict the
+               ;; exchange under cover. Keep the complete history so it
+               ;; applies again immediately when protection is lost.
+               (define covered-since
+                 (and (pair? (frame-perception-shrouded-tags fp))
+                      (fl> local-vis-air-val (fl* 0.5 local-vis-enemy-val)) ; physics: majority air threat
+                      (> (* 2 (for/sum ([tag (in-list (frame-perception-shrouded-tags fp))]
+                                        #:when (hash-has-key? cur4-ally tag)) 1))
+                         (hash-count cur4-ally))
+                      (or (and (vector? prev4) (> (vector-length prev4) 5)
+                               prev4-contact? (vector-ref prev4 5))
+                          frame)))
                (hash-set! v-sweep-ht trk4-k
-                          (vector cur4-ally cur4-enemy ev4-next bilat-enemy-army-killed in-contact-4s?))
-               (for/fold ([sal 0.0] [sns 0.0] [sdc 0] [sel 0.0]) ([ev (in-list ev4-next)])
+                          (vector cur4-ally cur4-enemy ev4-next bilat-enemy-army-killed in-contact-4s? covered-since))
+               (for/fold ([sal 0.0] [sns 0.0] [sdc 0] [sel 0.0])
+                         ([ev (in-list ev4-next)]
+                          #:when (or (not covered-since) (> (vector-ref ev 0) covered-since)))
                  (values (fl+ sal (vector-ref ev 1))
                          (fl+ sns (vector-ref ev 2))
                          (+ sdc (vector-ref ev 3))
@@ -10787,6 +10801,7 @@
        (define sim-memo-sig
          (vector tags caster-key recent-contacts
                  (frame-perception-prismatic-alignment-tags fp)
+                 (frame-perception-shrouded-tags fp)
                  (frame-perception-revealed-tags fp)
                  (inexact->exact (round (* 2.0 cx))) ; physics: 0.5t squad centroid resolution
                  (inexact->exact (round (* 2.0 cy)))
