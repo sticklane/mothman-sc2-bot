@@ -27,8 +27,8 @@
   (make-default-macro-tactical-intent
    #:primary-objective-xy '(36.0 . 160.0)
    #:defend-bases-xy '((124.0 . 48.0) (90.0 . 76.0))))
-(define (step! engine model frame enemies)
-  (observe! model frame enemies)
+(define (step! engine model frame enemies #:clear? [clear? #f])
+  (observe! model frame enemies #:clear? clear?)
   (define fp (build-frame-perception frame army halls enemies '()
                                      #:race 'Protoss #:supply-used 80 #:supply-cap 100))
   (define result
@@ -63,6 +63,20 @@
   (check-equal? (car lone) 'commit)
   (check-true (> (cadr lone) (cadr first)))
   (check-equal? (caddr lone) '(batch-attack-unit)))
+
+(test-case "ordinary sight of the ground cannot clear cloaked support for an attack"
+  (define engine (make-tactics-engine-state))
+  (define model (make-opponent-world-model 'Protoss))
+  (define group
+    (for/list ([u (in-list (take (support 86.0) 6))])
+      (hash-set u 'type 'dark-templar)))
+  (step! engine model 11040 (cons screen group))
+  (define covered (step! engine model 11064 (list screen) #:clear? #t))
+  (check-equal? (car covered) 'regroup)
+  (check-equal? (caddr covered) '(batch-move))
+  (define alone (step! engine model 11184 (list screen) #:clear? #t))
+  (check-equal? (car alone) 'commit)
+  (check-equal? (caddr alone) '(batch-attack-unit)))
 
 (test-case "a distant group cannot prevent an intercept"
   (define engine (make-tactics-engine-state))
@@ -101,6 +115,40 @@
   (observe! model 164 '())
   (check-equal? (owm-recent-hidden-contacts model 164) '())
   (check-true (hash-has-key? (opponent-world-model-known-units model) 1)))
+
+(test-case "a cloaking attacker can disappear over visible terrain"
+  (define model (make-opponent-world-model 'Terran))
+  (define raid (unit 3 86.0 98.0 'banshee))
+  (define turret (unit 4 85.0 98.0 'missile-turret))
+  (define scan (hasheq 'effect-id 6 'alliance 1 'x 87.0 'y 98.0 'radius 4.0))
+  (define (vanish #:effects [effects '()] #:structures [structures '()] #:units [units '()])
+    (observe! model 100 (list raid screen))
+    (step-opponent-world-model!
+     model (hasheq 'frame 104 'enemy-race 'Terran 'our-race 'Terran
+                   'enemy-units '() 'ally-buildings structures 'ally-units units 'effects effects
+                   'visibility-grid (sc2-image-grid 8 200 200 (make-bytes 40000 2) #f #t)))
+    (owm-recent-hidden-contacts model 104))
+  (check-equal? (vanish) (list raid))
+  (observe! model 200 '() #:clear? #t)
+  (check-equal? (owm-recent-hidden-contacts model 200) '())
+  (check-equal? (vanish #:effects (list (hash-set scan 'alliance 4))) (list raid))
+  (check-equal? (vanish #:effects (list (hash-set scan 'x 91.0))) (list raid))
+  (check-equal? (vanish #:effects (list scan)) '())
+  (observe! model 108 '())
+  (check-equal? (owm-recent-hidden-contacts model 108) '())
+  (check-equal? (vanish #:structures (list (hash-set turret 'build-progress 0.8))) (list raid))
+  (check-equal? (vanish #:structures (list turret)) '())
+  (check-equal? (vanish #:structures (list (hash-set (unit 4 85.0 98.0 'photon-cannon)
+                                                      'powered? #f))) (list raid))
+  (check-equal? (vanish #:units (list (hash-set (unit 4 90.0 98.0 'observer)
+                                                 'is-hallucination #t))) (list raid))
+  (check-equal? (vanish #:units (list (unit 4 98.0 98.0 'observer))) (list raid))
+  (check-equal? (vanish #:units (list (unit 4 98.0 98.0 'observer-siege-mode))) '())
+  (check-equal? (vanish #:units (list (unit 4 98.0 98.0 'overseer-siege-mode))) '())
+  (check-equal? (vanish #:units (list (unit 4 90.0 98.0 'raven))) '())
+  (check-equal? (vanish #:units (list (unit 4 110.0 98.0 'raven))) (list raid))
+  (observe! model 108 '() #:dead '(3))
+  (check-equal? (owm-recent-hidden-contacts model 108) '()))
 
 (test-case "death, reacquisition and reset release a remembered fighter"
   (define model (make-opponent-world-model 'Protoss))

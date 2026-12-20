@@ -392,6 +392,9 @@
 
 (define CONTACT-DEPTH 12.0) ; physics: one vanguard depth in tiles
 
+(define (mobile-cloak-attacker? sym)
+  (and (memq sym '(banshee ghost dark-templar)) #t))
+
 (define (owm-hidden-siege-tanks model)
   (define st (and (opponent-world-model? model) (owm-l86-ring-state model)))
   (if st
@@ -1826,9 +1829,19 @@
         (>= (- frame last-ally-vec-sync-f) 16))) ; governor-param: 16f (4 ladder steps @ 4f/step) ally vec refresh cadence
   (when refresh-ally-pos?
     (hash-set! ring-st 'last-ally-vec-sync-f frame))
+  (define detectors '())
+  (define (record-detector! u)
+    (when (and (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+               (hash-ref u 'powered? #t)
+               (not (or (hash-ref u 'is-hallucination #f)
+                        (hash-ref u 'hallucination #f)
+                        (hash-ref u 'hallucination? #f)))
+               (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f)))
+      (set! detectors (cons u detectors))))
   (for ([au (in-list ally-units)] #:when (hash? au))
     (define atag (hash-ref au 'id 0))
     (define autype (unit-type-sym au))
+    (when (memq autype SC2-MOBILE-DETECTOR-SYMS) (record-detector! au))
     (when (and (exact-integer? atag) (> atag 0) ; physics: valid positive SC2 tag
                (not (memq autype '(creep-tumor-burrowed creep-tumor creep-tumor-queen larva egg))))
       (define prev-u (hash-ref known-ally-units atag #f))
@@ -1867,6 +1880,7 @@
   (for ([ab (in-list ally-bldgs)] #:when (hash? ab))
     (define atag (hash-ref ab 'id 0))
     (define abtype (unit-type-sym ab))
+    (when (memq abtype SC2-STATIC-DETECTOR-SYMS) (record-detector! ab))
     (when (and (exact-integer? atag) (> atag 0) ; physics: valid positive SC2 tag
                (not (memq abtype '(creep-tumor-burrowed creep-tumor creep-tumor-queen))))
       (define prev-b (hash-ref known-ally-bldgs atag #f))
@@ -2263,25 +2277,22 @@
       (if (pair? effects)
           (filter (lambda (e) (eq? (fp-scan-side e) 'ally)) effects)
           '())))
+  ;; Use the same active detectors for identifying hallucinations and
+  ;; clearing sightings. Stationary modes have a larger detection area.
+  (define (revealed? x y [limit +inf.0])
+    (or (for/or ([ef (in-list friendly-scans)])
+          (define r (min limit (fp-scan-radius ef)))
+          (<= (dist2 x y (hash-ref ef 'x) (hash-ref ef 'y)) (* r r)))
+        (for/or ([d (in-list detectors)])
+          (define r
+            (min limit
+                 (case (unit-type-sym d)
+                   [(observer-siege-mode overseer-siege-mode) 13.75] ; sc2-constant: stationary detect_range
+                   [else 11.0]))) ; sc2-constant: mobile and static detect_range
+          (<= (dist2 x y (hash-ref d 'x) (hash-ref d 'y)) (* r r)))))
   (define phoenix-inside-det-85?
-    (and (pair? vis-phoenix-pts)
-         (or (for/or ([au (in-list ally-units)] #:when (hash? au))
-               (and (memq (unit-type-sym au) '(observer observer-siege-mode raven overseer overseer-siege-mode))
-                    (let ([ax (exact->inexact (hash-ref au 'x base-x))]
-                          [ay (exact->inexact (hash-ref au 'y base-y))])
-                      (for/or ([pt (in-list vis-phoenix-pts)])
-                        (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: strictly <= 8.5t^2 inside mobile detector range
-             (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
-               (and (memq (sc2-canonical-structure-sym (unit-type-sym ab)) '(missile-turret photon-cannon spore-crawler))
-                    (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) 0.99)
-                    (let ([ax (exact->inexact (hash-ref ab 'x base-x))]
-                          [ay (exact->inexact (hash-ref ab 'y base-y))])
-                      (for/or ([pt (in-list vis-phoenix-pts)])
-                        (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: strictly <= 8.5t^2 inside static detector range
-             (for/or ([ef (in-list friendly-scans)])
-               (define r (min 8.5 (fp-scan-radius ef))) ; physics: same inner confirmation radius as detectors
-               (for/or ([pt (in-list vis-phoenix-pts)])
-                 (<= (dist2 (hash-ref ef 'x) (hash-ref ef 'y) (car pt) (cdr pt)) (* r r)))))))
+    (for/or ([pt (in-list vis-phoenix-pts)])
+      (revealed? (car pt) (cdr pt) 8.5))) ; physics: inner confirmation radius
   (define prev-phx-det-f (hash-ref ring-st 'non-halluc-phoenix-det-last-frame -9999)) ; physics: uninitialized frame sentinel
   (define prev-phx-det-streak (hash-ref ring-st 'non-halluc-phoenix-det-streak 0))
   (define phx-det-streak-now
@@ -3070,7 +3081,10 @@
              (and obs-vis-grid
                   (= 2 (sc2-image-grid-vis-ref obs-vis-grid
                                                 (exact-floor (hash-ref u 'x))
-                                                (exact-floor (hash-ref u 'y))))))
+                                                (exact-floor (hash-ref u 'y))))
+                  ;; Ordinary vision cannot rule out a unit that just cloaked.
+                  (or (not (mobile-cloak-attacker? (unit-type-sym u)))
+                      (revealed? (hash-ref u 'x) (hash-ref u 'y)))))
          (hash-remove! combat-sightings tag)
          contacts]
         [else (cons u contacts)])))
