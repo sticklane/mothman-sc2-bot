@@ -7206,6 +7206,17 @@
              [(and (pair? main-u) (= rem 1))
               ;; Air has nothing to shoot. Save the last command for ground combat.
               (void)]
+             ;; Fighter mode cannot fire at a ground target. Approach the
+             ;; assigned mineral line so the mode controller can deploy.
+             ;; Keep normal cover orders for escorts and mixed groups.
+             [(and raid-priority? (eq? st 'commit)
+                   (andmap (lambda (u) (eq? (uh-sym u) 'liberator)) air-only-u)
+                   (andmap (lambda (u) (memq (uh-sym u) '(liberator liberator-ag))) vis-units)
+                   (not (for/or ([ee (in-list gnd-enemies)])
+                          (fl> (sim-unit-profile-air-range
+                                (lookup-sim-unit-profile (fp-entry-sym ee))) 0.0))))
+              (try-emit-point! 'batch-move 'move (map uh-tag air-only-u)
+                               (squad-record-objective-x sq) (squad-record-objective-y sq))]
              [else
               ;; Only ground enemies present -> keep >=4 air-only units safely 3.0t behind army
               (try-emit-point! 'batch-move 'move (map uh-tag air-only-u)

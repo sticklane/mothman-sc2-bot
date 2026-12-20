@@ -1775,7 +1775,7 @@
 
 ;; W57-P1-5: Static defense symbols avoided by CG 2 outer-base counter-harass runbys
 (define RUNBY-STATIC-DEF-SYMS
-  '(photon-cannon planetary-fortress spine-crawler bunker missile-turret))
+  '(photon-cannon planetary-fortress spine-crawler bunker missile-turret spore-crawler))
 
 (define (raid-aa-tower? sym)
   (memq sym '(missile-turret spore-crawler)))
@@ -9429,12 +9429,19 @@
               (or (null? base-pts) (fl> (min-dist-to-own-bases cx cy) 38.0)) ; physics: home defense perimeter
               (let ()
                 (define mobile? (mobile-opening-raiders? ents))
+                ;; After clearing ground defenders, a Liberator group still
+                ;; needs to close on the mineral line to deploy again. Keep
+                ;; the same objective across both modes and check air towers.
+                (define liberators?
+                  (and (pair? ents)
+                       (for/and ([e (in-list ents)])
+                         (memq (fp-entry-sym e) '(liberator liberator-ag)))))
                 (define detectors
                   (and (not mobile?) (hidden-templars?)
                        (for/hasheqv ([d (in-list (frame-perception-enemy-detectors fp))])
                          (values (hash-ref d 'id 0) #t))))
                 (define (clear? x y)
-                  (or mobile?
+                  (or mobile? liberators?
                       (and detectors
                            (not (fp-grid-ormap-within
                                  (frame-perception-enemy-all-grid fp) x y HARASS-RETREAT-ENTER-DIST

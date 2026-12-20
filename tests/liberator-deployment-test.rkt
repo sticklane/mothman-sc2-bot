@@ -3,7 +3,9 @@
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt")
 
-(define (sample mode [x 74.0])
+;; Colossi give Marines and fighter-mode Liberators a legal shared
+;; target. Stalkers require a separate ground deployment.
+(define (sample mode [x 74.0] [enemy 'colossus])
   (define ab 2558)
   (define rt (make-live-bot-runtime #:race 'Terran #:skip-build-order? #t))
   (set-rt-skip-build-order?! rt #t)
@@ -23,7 +25,7 @@
                    (at 102 'liberator 74.0 88.0 180)
                    (for/list ([i (in-range 4)]) (at (+ 110 i) 'marine 75.0 (+ 85.0 (* i 0.5)) 45)))
             'enemy-units
-            (for/list ([i (in-range 5)]) (at (+ 220 i) 'stalker 84.0 (+ 86.0 i) 80))))
+            (for/list ([i (in-range 5)]) (at (+ 220 i) enemy 84.0 (+ 86.0 i) 80))))
     (define step (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
     (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref step 'fairplay-step-result)))])
       (set! out (cons (list f (fairplay-unit-cmd-ability-id c) (fairplay-unit-cmd-unit-tags c)) out))))
@@ -46,3 +48,12 @@
   (define orders (sample 'active 56.0))
   (check-true (for/or ([c orders]) (and (movement? c) (includes? c 110) #t)))
   (check-false (for/or ([c orders]) (and (movement? c) (includes? c 101)))))
+
+(test-case "Against Stalkers the Marines shoot while the Liberator deploys"
+  (define orders (sample 'release 74.0 'stalker))
+  (check-true (for/or ([c orders]) (and (= (second c) 23) (includes? c 110) #t)))
+  (check-false (for/or ([c orders]) (and (movement? c) (includes? c 101))))
+  (define deployments
+    (for/list ([c orders] #:when (and (= (second c) 2558) (includes? c 101))) (first c)))
+  (check-true (pair? deployments))
+  (check-true (>= (first deployments) 246)))

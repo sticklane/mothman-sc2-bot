@@ -30,7 +30,7 @@
   (define base
     (hash 'race race 'enemy-race foe
           'base-x hx 'base-y hy 'enemy-x 142.5 'enemy-y 33.5
-          'minerals 0 'gas 0 'supply-used (* (if (eq? type 'reaper) 1 2) size) 'supply-cap 24
+          'minerals 0 'gas 0 'supply-used (* (case type [(reaper) 1] [(liberator liberator-ag) 3] [else 2]) size) 'supply-cap 24
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 tower 139.0 34.0 300)) '()))))
@@ -45,14 +45,17 @@
                           (if trailing? (car trailer) (+ (if close? 139.0 135.0) (* 0.1 i)))
                           (if trailing? (cdr trailer) (+ (if close? 31.0 38.0) i))
                           (if (eq? type 'reaper) 60 90)))
-        (if (eq? type 'adept)
-            (let ([remaining (if (zero? i) (- 140 damage) 140)])
-              (hash-set* u 'weapon-cooldown-frames cooldown 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
-                         'shield (max 0 (- remaining 70))))
-            (if (eq? type 'dark-templar)
-                (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))
-                (hash-set* u 'hp (if (zero? i) (- hp damage) hp)
-                           'weapon-cooldown-frames cooldown)))))
+        (cond
+          [(memq type '(liberator liberator-ag))
+           (hash-set* u 'flying? #t 'hp (if (zero? i) (- hp damage) hp) 'max-hp hp)]
+          [(eq? type 'adept)
+           (let ([remaining (if (zero? i) (- 140 damage) 140)])
+             (hash-set* u 'weapon-cooldown-frames cooldown 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
+                        'shield (max 0 (- remaining 70))))]
+          [(eq? type 'dark-templar)
+           (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))]
+          [else (hash-set* u 'hp (if (zero? i) (- hp damage) hp)
+                           'weapon-cooldown-frames cooldown)])))
     (define enemies
       (append escort
               (if detector
@@ -403,3 +406,28 @@
     (define dt (raid #:type 'dark-templar #:size 3 #:guard guard #:static? tower))
     (define-values (_state visible? _cmds) (dt 1940 #t 0))
     (check-false visible?)))
+
+(test-case "Liberators stay on the mineral line after the last Queen falls"
+  (for ([mode '(liberator liberator-ag)])
+    (define step (raid #:type mode #:size 2 #:hp 180))
+    (for ([f (in-range 252 500 8)])
+      (define-values (state priority? _) (step f #f 0))
+      (check-not-false priority?)
+      (check-eq? state 'commit))))
+
+(test-case "Liberators respect known anti-air at the mineral line"
+  (for ([tower '(spore-crawler missile-turret photon-cannon)])
+    (define step (raid #:type 'liberator #:size 2 #:hp 180 #:static? tower))
+    (define-values (_ priority? orders) (step 252 #f 0))
+    (check-false priority?)))
+
+(test-case "Fighter mode closes on an exposed mineral line before the miners are visible"
+  (define step (raid #:type 'liberator #:size 2 #:hp 180 #:workers 0))
+  (check-true
+   (for/or ([f (in-range 252 316 4)])
+     (define-values (state priority? commands) (step f #f 0))
+     (and priority? (eq? state 'commit)
+          (for/or ([cmd (in-list commands)])
+            (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                 (> (fairplay-unit-cmd-target-x cmd) 142.5)
+                 (< (fairplay-unit-cmd-target-y cmd) 33.5)))))))
