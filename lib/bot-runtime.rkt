@@ -95,7 +95,8 @@
          (only-in "plan/drone-larvae.rkt" make-drone-larva-picker)
          "tactics/expansion-recon.rkt"
          "tactics/emergency-scan.rkt"
-         (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
+         (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht
+                  current-tactical-map-size)
          (only-in "tactics/transport-drop-micro.rkt" transport-fit-for-pickup?)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          "fairplay/recall-stun.rkt"
@@ -15344,7 +15345,8 @@
 
   (define t-out
     (parameterize ([current-tactical-neutral-units (hash-ref obs 'neutral-units '())]
-                   [current-tactical-expansion-centers expansion-pads])
+                   [current-tactical-expansion-centers expansion-pads]
+                   [current-tactical-map-size (cons sweep-map-w sweep-map-h)])
       (t2:step-tactics-engine!
        (rt-tactics-engine-state rt) step-fp-tac b-owm
        t-intent t-budget oledger

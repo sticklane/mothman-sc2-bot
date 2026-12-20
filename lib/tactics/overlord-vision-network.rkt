@@ -10,7 +10,7 @@
 ;;     or explicit pillar points) overlooking enemy natural and enemy 3rd.
 ;;   - OV #3-#10+: fanned across `18.0-26.0t` dead-space / drop-corridor perimeters
 ;;     around friendly bases with `>= 16.0t` pairwise spacing, fleeing local AA
-;;     (`fp-enemy-aa-within?` when Layer 1 `frame-perception` is provided).
+;;     (`fp-grid-nearest` when Layer 1 `frame-perception` is provided).
 ;;   - `3:35-4:15` (`(SC2-SECONDS->FRAMES 215.0)` .. `(SC2-SECONDS->FRAMES 255.0)`):
 ;;     triggers a dedicated main-base tech flyover scout whenever
 ;;     `owm-tech-entropy >= entropy-threshold`.
@@ -23,6 +23,8 @@
          "../perception/frame-perception.rkt")
 
 (provide
+ overlord-flee-waypoint
+ overlord-aa-entry?
  OVERLORD-PILLAR-SEARCH-RADIUS
  OVERLORD-DROP-PERIMETER-MIN-DIST
  OVERLORD-DROP-PERIMETER-MAX-DIST
@@ -325,16 +327,17 @@
               (loop2 (cdr rem) (cons pt chosen) (cons pt all-pts))
               (loop2 (cdr rem) chosen all-pts))]))]))
 
+;; Keep the fighter-mode alias used by tactical observations.
+(define (overlord-aa-entry? e)
+  (or (fp-entry-anti-air? e) (eq? (fp-entry-sym e) 'viking-fighter)))
+
 (define (local-aa-threat-point ox oy fp enemy-units enemy-bldgs radius)
   (define r (to-fl radius OVERLORD-AA-FLEE-RADIUS))
   (cond
-    [(and (frame-perception? fp)
-          (fp-enemy-aa-within? fp ox oy r #:include-bldgs? #t))
-     (define near-e (fp-grid-nearest (frame-perception-enemy-all-grid fp) ox oy r))
-     (if near-e
-         (cons (fp-entry-x near-e) (fp-entry-y near-e))
-         (cons ox oy))]
-    [(frame-perception? fp) #f]
+    [(frame-perception? fp)
+     (define near-e (fp-grid-nearest (frame-perception-enemy-all-grid fp) ox oy r
+                                     #:pred overlord-aa-entry?))
+     (and near-e (cons (fp-entry-x near-e) (fp-entry-y near-e)))]
     [else
      (let ([found
             (for/first ([e (in-list (append enemy-units enemy-bldgs))]
@@ -355,7 +358,7 @@
                  [mhp (flmax 1.0 (to-fl (hash-ref ov 'max-hp SC2-OVERLORD-MAX-HP) SC2-OVERLORD-MAX-HP))])
              (fl< hp (fl* 0.95 mhp))))))
 
-(define (compute-flee-waypoint ox oy threat-pt safe-x safe-y max-x max-y)
+(define (overlord-flee-waypoint ox oy threat-pt safe-x safe-y max-x max-y)
   (define tx (car threat-pt))
   (define ty (cdr threat-pt))
   (define away-dx (fl- ox tx))
@@ -371,8 +374,8 @@
           (define bd (flmax 0.001 (pt-dist 0.0 0.0 bx by)))
           (values (fl/ bx bd) (fl/ by bd)))
         (values (fl/ home-dx home-d) (fl/ home-dy home-d))))
-  (cons (clamp-coord (fl+ ox (fl* 14.0 ux)) 4.0 max-x)
-        (clamp-coord (fl+ oy (fl* 14.0 uy)) 4.0 max-y)))
+  (cons (clamp-coord (fl+ ox (fl* OVERLORD-AA-FLEE-RADIUS ux)) 4.0 max-x)
+        (clamp-coord (fl+ oy (fl* OVERLORD-AA-FLEE-RADIUS uy)) 4.0 max-y)))
 
 ;; Main Overlord vision network planner.
 (define (plan-overlord-vision-network
@@ -736,7 +739,7 @@
             (hash-set! scout-state 'ov-entropy-tech-scout-done? #t))
           (cond
             [(fl< hp (fl* 0.25 mhp)) ; physics: <25% HP critical abort
-             (define flee (compute-flee-waypoint ox oy (or aa-pt (cons ex ey)) (car safe-pod1) (cdr safe-pod1) max-x max-y))
+             (define flee (overlord-flee-waypoint ox oy (or aa-pt (cons ex ey)) (car safe-pod1) (cdr safe-pod1) max-x max-y))
              (set! retreated-ids (cons ov1-id retreated-ids))
              (record-assignment! ov1-id 'aa-retreat (car flee) (cdr flee)
                                  (list 'kite ov1-id (car flee) (cdr flee)))]
@@ -761,7 +764,7 @@
                      (not (overlord-damaged-or-under-attack? ov1)))
                 pillar1
                 safe-pod1))
-          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons enx eny))
+          (define flee (overlord-flee-waypoint ox oy (or aa-pt (cons enx eny))
                                               (car retreat-anchor) (cdr retreat-anchor) max-x max-y))
           (set! retreated-ids (cons ov1-id retreated-ids))
           (record-assignment! ov1-id 'aa-retreat (car flee) (cdr flee)
@@ -848,7 +851,7 @@
                      (not (overlord-damaged-or-under-attack? ov2)))
                 pillar2
                 safe-pod2))
-          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons e3x e3y))
+          (define flee (overlord-flee-waypoint ox oy (or aa-pt (cons e3x e3y))
                                               (car retreat-anchor) (cdr retreat-anchor) max-x max-y))
           (set! retreated-ids (cons ov2-id retreated-ids))
           (record-assignment! ov2-id 'aa-retreat (car flee) (cdr flee)
@@ -880,7 +883,7 @@
        (define aa-pt (local-aa-threat-point ox oy fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS))
        (cond
          [(or aa-pt (overlord-damaged-or-under-attack? ov))
-          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons ex ey)) safe-home-x safe-home-y max-x max-y))
+          (define flee (overlord-flee-waypoint ox oy (or aa-pt (cons ex ey)) safe-home-x safe-home-y max-x max-y))
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car flee) (cdr flee)
                               (list 'kite oid (car flee) (cdr flee)))]

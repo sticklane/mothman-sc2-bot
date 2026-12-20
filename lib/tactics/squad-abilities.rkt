@@ -78,6 +78,7 @@
  step-transport-safety!
  screen-transport-routes
  fragile-flyer-aa-retreat-target
+ current-tactical-map-size
  squad-ability-overlord-scout-state
  squad-ability-kinematic-progress-ht
  squad-ability-camera-requests
@@ -138,6 +139,10 @@
 (define ROACH-UNBURROW-HP-FRAC 0.80)         ; physics: unburrow regenerated Roach at >= 80% HP
 (define READY-WEAPON-PICKUP-MIN-CD 4.0)      ; physics: >= 4f cooldown required for non-emergency backswing pickup
 (define EMERGENCY-SAVE-EHP-FRAC 0.45)        ; physics: <= 45% EHP qualifies as emergency life-saving rescue
+;; Live SC2 supplies dimensions relative to the cropped playable origin.
+(define current-tactical-map-size
+  (make-parameter (cons SC2-DEFAULT-MAP-WIDTH SC2-DEFAULT-MAP-HEIGHT)))
+
 (define OVERLORD-VISION-CADENCE-FRAMES 90)   ; governor-param: 4.0s coarse Overlord pillar check cadence
 (define DETECTOR-ESCORT-REAR-TILES 2.5)      ; physics: safe rear tether distance behind parent squad
 (define OBSERVER-ESCORT-REAR-TILES 4.0)      ; physics: 4.0t (3.0..5.0t band) Observer rear escort standoff (11.0t detector covers front)
@@ -8321,55 +8326,73 @@
          (and tgt
               (fl< (dist2d (car tgt) (cdr tgt) tx ty) OVERLORD-ARRIVAL-DEADBAND-TILES)))
        (define selectable-ovs (filter overlord-selectable? overlord-units))
-       (define threatened-ov
+       (define size (current-tactical-map-size))
+       (define saw-aa? #f)
+       (define (overlord-escape u ux uy threats)
+         (define (distance2 e)
+           (define dx (fl- ux (fp-entry-x e)))
+           (define dy (fl- uy (fp-entry-y e)))
+           (fl+ (fl* dx dx) (fl* dy dy)))
+         (define nearest (argmin distance2 threats))
+         (define clearance (distance2 nearest))
+         ;; Leave room for minimap rounding inside the wire's playable inset.
+         (define xmax (fl- (car size) 4.0))
+         (define ymax (fl- (cdr size) 4.0))
+         (define direct
+           (overlord-flee-waypoint ux uy (cons (fp-entry-x nearest) (fp-entry-y nearest))
+                                   map-nat-x map-nat-y xmax ymax))
+         (define x-wall? (or (fl= (car direct) 4.0) (fl= (car direct) xmax)))
+         (define y-wall? (or (fl= (cdr direct) 4.0) (fl= (cdr direct) ymax)))
+         ;; A projected retreat can point back into fire. Check the actual
+         ;; click path, including AA just beyond the immediate alarm radius.
+         (define nearby
+           (if (or x-wall? y-wall?)
+               (filter overlord-aa-entry?
+                       (fp-grid-query-radius enemy-grid ux uy (fl* 2.0 OVERLORD-AA-FLEE-RADIUS)))
+               '()))
+         (define (route x y)
+           (define local?
+             (and (fairplay-tactical-budget-camera-fixated? budget)
+                  (point-in-budget-viewport? budget x y)))
+           (define fx (if local? x (quantize-minimap x)))
+           (define fy (if local? y (quantize-minimap y)))
+           (and (or local? (> (fairplay-tactical-budget-max-offscreen-batches budget) 0))
+                (fl>= (dist2d ux uy fx fy) OVERLORD-ARRIVAL-DEADBAND-TILES)
+                (for/and ([e (in-list nearby)])
+                  (fl>= (point-segment-dist-sq (fp-entry-x e) (fp-entry-y e) ux uy fx fy)
+                        clearance))
+                (cons fx fy)))
+         ;; Head-on pressure can pin the direct click against the wall.
+         ;; Try both tangents before giving up this unit's escape.
+         (define dest
+           (or (route (car direct) (cdr direct))
+               (and y-wall?
+                    (or (route (clamp-playable-xy (fl+ ux OVERLORD-AA-FLEE-RADIUS) xmax) (cdr direct))
+                        (route (clamp-playable-xy (fl- ux OVERLORD-AA-FLEE-RADIUS) xmax) (cdr direct))))
+               (and x-wall?
+                    (or (route (car direct) (clamp-playable-xy (fl+ uy OVERLORD-AA-FLEE-RADIUS) ymax))
+                        (route (car direct) (clamp-playable-xy (fl- uy OVERLORD-AA-FLEE-RADIUS) ymax))))))
+         (and dest
+              (not (overlord-already-moving-to? u (car dest) (cdr dest)))
+              (tactical-command-batch 'detectors-support 'control-group #f
+                                      'batch-move 'move (list (uh-tag u)) 0 (car dest) (cdr dest) #f)))
+       (define enemy-grid (frame-perception-enemy-all-grid fp))
+       ;; A trapped flyer must not take the only escape click from another.
+       (define escape
          (for/or ([u (in-list selectable-ovs)])
            (define-values (ux uy) (uh-xy u map-home-x map-home-y))
-           (define near-aa
-             (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy OVERLORD-AA-FLEE-RADIUS))])
-               (and (memq (fp-entry-sym ee)
-                          '(marine stalker queen hydralisk phoenix void-ray viking-fighter viking
-                            corruptor mutalisk cyclone thor thor-ap archon ghost
-                            battlecruiser carrier tempest missile-turret spore-crawler
-                            photon-cannon bunker auto-turret))
-                    ee)))
-           (and near-aa (list u ux uy (fp-entry-x near-aa) (fp-entry-y near-aa)))))
+           (define threats
+             (filter overlord-aa-entry?
+                     (fp-grid-query-radius enemy-grid ux uy OVERLORD-AA-FLEE-RADIUS)))
+           (and (pair? threats)
+                (begin (set! saw-aa? #t)
+                       (overlord-escape u ux uy threats)))))
+       (when (and saw-aa? (hash? eff-scout-state) (not (immutable? eff-scout-state)))
+         (hash-set! eff-scout-state 'ov1-peek-aborted? #t)
+         (hash-set! eff-scout-state 'enemy-aa-spotted? #t))
        (cond
-         [threatened-ov
-          (define u (first threatened-ov))
-          (define oid (uh-tag u))
-          (define ux (second threatened-ov))
-          (define uy (third threatened-ov))
-          (define ex0 (fourth threatened-ov))
-          (define ey0 (fifth threatened-ov))
-          ;; Mark enemy AA spotted in persistent scout-state so vision network retreats to safe pillars/pods
-          (when (and (hash? eff-scout-state) (not (immutable? eff-scout-state)))
-            (hash-set! eff-scout-state 'ov1-peek-aborted? #t)
-            (hash-set! eff-scout-state 'enemy-aa-spotted? #t))
-          (define away-dx (fl- ux ex0))
-          (define away-dy (fl- uy ey0))
-          (define away-d (flmax 1.0 (flsqrt (fl+ (fl* away-dx away-dx) (fl* away-dy away-dy)))))
-          (define home-dx (fl- map-nat-x ux))
-          (define home-dy (fl- map-nat-y uy))
-          (define home-d (flmax 1.0 (flsqrt (fl+ (fl* home-dx home-dx) (fl* home-dy home-dy)))))
-          (define bx0 (fl+ (fl* 0.65 (fl/ away-dx away-d)) (fl* 0.35 (fl/ home-dx home-d)))) ; physics: 65% away from threat + 35% toward natural
-          (define by0 (fl+ (fl* 0.65 (fl/ away-dy away-d)) (fl* 0.35 (fl/ home-dy home-d))))
-          (define bd0 (flmax 0.001 (flsqrt (fl+ (fl* bx0 bx0) (fl* by0 by0)))))
-          (define raw-fx (clamp-playable-xy (fl+ ux (fl* 14.0 (fl/ bx0 bd0))))) ; physics: 14.0t Overlord escape vector
-          (define raw-fy (clamp-playable-xy (fl+ uy (fl* 14.0 (fl/ by0 bd0)))))
-          (define dest-onscreen?
-            (and (fairplay-tactical-budget-camera-fixated? budget)
-                 (point-in-budget-viewport? budget raw-fx raw-fy)))
-          (define fx (if dest-onscreen? raw-fx (quantize-minimap raw-fx)))
-          (define fy (if dest-onscreen? raw-fy (quantize-minimap raw-fy)))
-          (when (and (> oid 0)
-                     (fl>= (dist2d ux uy fx fy) OVERLORD-ARRIVAL-DEADBAND-TILES)
-                     (or dest-onscreen? (> (fairplay-tactical-budget-max-offscreen-batches budget) 0))
-                     (not (overlord-already-moving-to? u fx fy)))
-            (set! out
-                  (cons (tactical-command-batch 'detectors-support 'control-group #f
-                                                'batch-move 'move
-                                                (list oid) 0 fx fy #f)
-                        out)))]
+         [escape (set! out (cons escape out))]
+         [saw-aa? (void)]
          [(and (pair? selectable-ovs)
                (>= (- frame (squad-ability-state-overlord-last-frame st))
                    OVERLORD-VISION-CADENCE-FRAMES))
@@ -8392,6 +8415,7 @@
           (define ov-plan
             (plan-overlord-vision-network
              overlord-units
+             #:map-width (car size) #:map-height (cdr size)
              #:frame frame
              #:base-x map-home-x
              #:base-y map-home-y
