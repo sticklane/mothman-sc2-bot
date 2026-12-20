@@ -4,6 +4,10 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 ## Start here
 
+Start each iteration with a short drill that reproduces a bad decision. Check the starting formations and first orders. Change one decision or one feature of the setup, then rerun the paired drill. If the score stays flat, inspect the orders and damage before adding more games. Use a fresh full game to check whether a promising change transfers.
+
+The local scheduler normally runs three tactical batches per full-game batch. The first available practice slot for a new build runs its targeted cases. Subsequent slots advance through the rotating catalog. The counter in `runtime/status.json` is `practice_batches`. It counts completed batches, including both arms, and survives restarts and new code. Retries respect backoff. If one group has no eligible work, the other can run. Match checks rotate by oldest start. If a confirmation has waited longest across all eligible jobs, it runs first. This ratio controls dispatches, so game counts and wall time will vary.
+
 For local attack orders and pro comparisons, [check tracker coverage against player vision](#check-tracker-coverage-against-player-vision).
 
 For simultaneous combat and production, see [the pro replay drill workflow](#fight-at-several-locations-while-running-one-bot).

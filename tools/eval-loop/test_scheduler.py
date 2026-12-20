@@ -295,6 +295,40 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(s.choose("cpu", state, 86499))
         self.assertEqual(s.choose("cpu", state, 86500), "macro")
 
+    def test_drills_lead_but_matches_keep_rotating(self):
+        state = self.state
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s, "STATE", Path(tmp)):
+            save(Path(tmp) / "comparison.json", {"valid": 1, "expected": 1, "faults": [], "delta": 0})
+            lanes = []
+            for now in range(16):
+                lane = s.choose("sc2", state, now)
+                lanes.append(lane)
+                job = state["jobs"].setdefault(lane, {})
+                job.update(started=now + 1, target="r")
+                state["active"]["sc2"] = {
+                    "lane": lane, "number": job.get("count", 0), "revision": "r", "path": "."
+                }
+                s.finish(state, "sc2", 0)
+        self.assertEqual(lanes[:3], ["target", "drill", "drill"])
+        self.assertEqual(lanes[3::4], ["screen", "external", "attack", "defense"])
+        self.assertEqual(lanes.count("drill"), 11)
+        self.assertEqual(s.choose("sc2", state, 20), "drill")
+        state["revision"] = "next"
+        self.assertEqual(s.choose("sc2", state, 21), "target")
+        state["practice_batches"] = 3
+        self.assertEqual(s.choose("sc2", state, 22), "screen")
+
+    def test_drill_failure_does_not_spend_a_batch_or_block_games(self):
+        state = self.state
+        state["jobs"]["target"] = {"revision": "r"}
+        state["jobs"]["drill"] = {"target": "r"}
+        state["active"]["sc2"] = {"lane": "drill", "revision": "r", "path": "absent"}
+        with patch.object(s, "event"):
+            s.finish(state, "sc2", 1)
+        self.assertEqual(state.get("practice_batches", 0), 0)
+        self.assertEqual(s.choose("sc2", state, 100), "screen")
+        self.assertEqual(s.choose("sc2", state, state["jobs"]["drill"]["retry"]), "drill")
+
     def test_sweep(self):
         for total, size in [(184, 4), (276, 4), (18, 3), (24, 4), (36, 4)]:
             rows = list(range(total))

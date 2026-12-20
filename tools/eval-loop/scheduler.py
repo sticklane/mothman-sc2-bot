@@ -91,11 +91,19 @@ def choose(pool, state, now):
             return j.get("revision") != revision
         return True
 
-    return min(
+    ready = sorted(
         (k for k in LANES[pool] if due(k)),
         key=lambda k: jobs.get(k, {}).get("started", 0),
-        default=None,
     )
+    if pool == "sc2" and ready and ready[0] != "confirm":
+        practice = [k for k in ("target", "drill") if k in ready]
+        matches = [k for k in ready if k not in practice]
+        # Keep an overdue confirmation in its original slot. Otherwise
+        # practice on new code first, then advance through fresh shards.
+        if practice and (state.get("practice_batches", 0) < 3 or not matches):
+            return practice[0]
+        ready = matches
+    return ready[0] if ready else None
 
 
 def event(kind, **data):
@@ -183,6 +191,11 @@ def finish(state, pool, code):
     done = code == 0 and (out / "comparison.json").exists()
     job.update(last=str(out), finished=time.time(), exit_code=code)
     if done:
+        if pool == "sc2":
+            if lane in ("target", "drill"):
+                state["practice_batches"] = state.get("practice_batches", 0) + 1
+            else:
+                state["practice_batches"] = 0
         job.update(
             count=meta["number"] + 1,
             revision=meta["revision"],
