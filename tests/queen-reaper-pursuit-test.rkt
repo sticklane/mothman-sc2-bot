@@ -78,3 +78,71 @@
          (check-eq? (tactical-command-batch-kind cmd) 'batch-move)
          (check-= (tactical-command-batch-target-x cmd) 60.5 1.5)
          (check-= (tactical-command-batch-target-y cmd) 70.5 1.5)]))))
+
+;; Zerglings peeled back at the edge of the base. The same Reaper order
+;; kept both Queens walking forward even when neither could shoot.
+(define (perimeter side focus? q1 q2 #:cooldown [cooldown 0.0] #:rx [rx 17.5]
+                   #:wounded [wounded #f])
+  (define (unit tag type dx dy hp)
+    (hasheq 'id tag 'tag tag 'type type 'unit-type type
+            'x (+ 60.5 (* side dx)) 'y (+ 70.5 dy) 'z (if (eq? type 'reaper) 12.5 12.0)
+            'hp hp 'max-hp (case type [(queen) 175.0] [(reaper) 60.0] [else hp])
+            'shield 0.0 'energy 0.0 'weapon-cooldown (if (= tag 1) cooldown 0.0)
+            'build-progress 1.0))
+  (define allies
+    (append (list (unit 1 'queen q1 0.0 20.0) (unit 2 'queen q2 0.5 165.0))
+            (for/list ([i (in-range 18)]) (unit (+ 10 i) 'zergling 5.0 (- (* i 0.3) 2.6) 35.0))
+            (for/list ([i (in-range 8)]) (unit (+ 40 i) 'drone -4.0 (* i 0.4) 40.0))))
+  (define enemies
+    (for/list ([i (in-range 5)]) (unit (+ 100 i) 'reaper (+ rx i) (* 0.3 i) (if (equal? i wounded) 8.0 60.0))))
+  (define fp (build-frame-perception 6072 allies (list (unit 80 'hatchery 0.0 0.0 1500.0))
+                                     enemies '() #:race 'Zerg))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 6072 #:cam-x (if focus? (+ 60.5 (* side 10.0)) 1.0) #:cam-y 70.5
+     #:camera-fixated? focus? #:focused-squad-id 'home-defense
+     #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+  (tactics-step-result-command-batches
+   (step-tactics-engine! (make-tactics-engine-state) fp #f #f budget #f)))
+(define (for-queen bs tag)
+  (filter (lambda (b) (memv tag (tactical-command-batch-unit-tags b))) bs))
+(for ([side '(-1 1)])
+  (for ([focus? '(#t #f)])
+    (test-case (format "Return with the melee screen when neither Queen can fire, side ~a focused ~a" side focus?)
+      (define bs (perimeter side focus? 6.0 8.0))
+      (for ([tag '(1 2)])
+        (define cmds (for-queen bs tag))
+        (check-equal? (map tactical-command-batch-kind cmds) '(batch-move))
+        (check-= (tactical-command-batch-target-x (car cmds)) 60.5 1.5))))
+  (test-case (format "Only the Queen in ground range takes the shot, side ~a" side)
+    (define bs (perimeter side #t 8.0 12.5))
+    (check-equal? (map tactical-command-batch-kind (for-queen bs 1)) '(batch-move))
+    (check-true (shooting? (for-queen bs 2))))
+  (test-case (format "Cooling Queen withdraws while her partner fires, side ~a" side)
+    (define bs (perimeter side #t 12.5 12.5 #:cooldown 12.0))
+    (check-equal? (map tactical-command-batch-kind (for-queen bs 1)) '(batch-move))
+    (check-true (shooting? (for-queen bs 2))))
+  (test-case (format "Reapers in the base still draw both Queens, side ~a" side)
+    (define bs (perimeter side #t 3.0 4.0 #:rx 11.0))
+    (for ([tag '(1 2)]) (check-true (shooting? (for-queen bs tag))))))
+
+(for ([side '(-1 1)])
+  (test-case (format "Finish the weaker Reaper when both Queens can reach it, side ~a" side)
+    (define bs (perimeter side #t 12.0 12.0 #:rx 16.5 #:wounded 1))
+    (for ([tag '(1 2)])
+      (define shots (for-queen bs tag))
+      (check-true (shooting? shots))
+      (check-equal? (tactical-command-batch-target-tag (car shots)) 101)))
+  (test-case (format "A low-health Reaper cannot draw either Queen out of range, side ~a" side)
+    (define bs (perimeter side #t 11.0 12.0 #:rx 16.5 #:wounded 1))
+    (for ([tag '(1 2)])
+      (define shots (for-queen bs tag))
+      (check-true (shooting? shots))
+      (check-equal? (tactical-command-batch-target-tag (car shots)) 100))))
+
+(test-case "A wounded Reaper beyond the threatened base defense limit stays excluded"
+  (define bs (perimeter 1 #t 13.0 13.0 #:rx 17.5 #:wounded 1))
+  (for ([tag '(1 2)])
+    (define shots (for-queen bs tag))
+    (check-true (shooting? shots))
+    (check-equal? (tactical-command-batch-target-tag (car shots)) 100)))

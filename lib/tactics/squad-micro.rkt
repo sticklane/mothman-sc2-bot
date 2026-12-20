@@ -5252,25 +5252,51 @@
            (for/or ([h (in-list th-hubs)])
              (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) HOME-DEFENSE-RADIUS-TILES))))) ; physics: <=38.0t home/natural defense zone
 
-;; A single visible Reaper can draw the Queens off creep while the rest
-;; of the raid is in fog. Use the same perimeter on and off camera. Keep
-;; covering either base if any target is within range of its defenders.
+(define REAPER-BASE-PERIMETER 13.5) ; physics: melee screen around the hall and mineral line
+(define QUEEN-REAPER-REACH
+  (+ (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
+     (unit-collision-radius 'queen) (unit-collision-radius 'reaper)))
+
+(define (reaper-near-hub? e hubs radius)
+  (define x (fp-entry-x e))
+  (define y (fp-entry-y e))
+  (for/or ([h (in-list hubs)])
+    (or (fl<= (dist2d x y (vector-ref h 0) (vector-ref h 1)) radius)
+        (fl<= (dist2d x y (vector-ref h 3) (vector-ref h 4)) radius))))
+
+;; After the Reapers leave both bases, a minimap attack would pull the
+;; whole group out. On camera we can still take shots without advancing.
 (define (queen-reaper-recall-point sid scx scy th-hubs enemies)
   (and (pair? enemies)
        (memq sid '(home-defense main-army reinforce-staging))
        (defending-near-hall? sid scx scy th-hubs)
-       (let ([reach (+ 13.5 ; physics: same base perimeter as the melee screen
-                       (hash-ref (sc2-unit-combat-stats 'queen) 'ground-range)
-                       (unit-collision-radius 'queen) (unit-collision-radius 'reaper))])
-         (for/and ([ee (in-list enemies)])
-           (define x (fp-entry-x ee))
-           (define y (fp-entry-y ee))
-           (and (eq? (fp-entry-sym ee) 'reaper)
-                (for/and ([h (in-list th-hubs)])
-                  (and (> (dist2d x y (vector-ref h 0) (vector-ref h 1)) reach)
-                       (> (dist2d x y (vector-ref h 3) (vector-ref h 4)) reach))))))
+       (for/and ([ee (in-list enemies)])
+         (and (eq? (fp-entry-sym ee) 'reaper)
+              (not (reaper-near-hub? ee th-hubs REAPER-BASE-PERIMETER))))
        (let ([h (argmin (lambda (h) (dist2d scx scy (vector-ref h 0) (vector-ref h 1))) th-hubs)])
          (cons (vector-ref h 0) (vector-ref h 1)))))
+
+(define (queen-can-fire-now? u target)
+  (and (eq? (uh-sym u) 'queen)
+       (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+       (let-values ([(x y) (uh-xy u SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)])
+         (fl<= (dist2d x y (fp-entry-x target) (fp-entry-y target)) QUEEN-REAPER-REACH))))
+
+;; Share a reachable target. The radius around the hall alone cannot
+;; tell whether the Queen herself must walk into the pack to shoot.
+(define (queen-perimeter-target units enemies hubs)
+  (define queens (filter (lambda (u) (eq? (uh-sym u) 'queen)) units))
+  (define limit (fl+ REAPER-BASE-PERIMETER QUEEN-REAPER-REACH))
+  (for/fold ([best #f] [most 0] #:result best)
+            ([e (in-list enemies)] #:when (reaper-near-hub? e hubs limit))
+    (define shots (count (lambda (u) (queen-can-fire-now? u e)) queens))
+    ;; Prefer an injured Reaper only when it costs no ready shots.
+    (if (or (> shots most)
+            (and best (= shots most)
+                 (< (fp-unit-total-hp (fp-entry-unit e))
+                    (fp-unit-total-hp (fp-entry-unit best)))))
+        (values e shots)
+        (values best most))))
 
 (define (resolve-cliff-reaper-melee-guard fp sid scx scy vis-units real-enemy-entries)
   (define nu (length vis-units))
@@ -5318,9 +5344,11 @@
     (and (positive? qcnt) (= nu (+ qcnt mcnt))
          (queen-reaper-recall-point sid scx scy th-hubs real-enemy-entries)))
   (cond
-    [recall (values '() recall #f)]
+    [recall
+     (define shot (queen-perimeter-target vis-units real-enemy-entries th-hubs))
+     (values (if shot (list shot) '()) recall #f shot)]
     [(not reaper-dom?)
-     (values real-enemy-entries #f #f)]
+     (values real-enemy-entries #f #f #f)]
     [else
      (define engageable-es
        (filter
@@ -5337,14 +5365,14 @@
                (and (if (and ez0 bz)
                         (reaper-on-base-level? ez0 bz)
                         (or (not (and ez0 mz)) (reaper-on-base-level? ez0 mz)))
-                    (fl<= (flmin (dist2d rx ry bx by) (dist2d rx ry mcx mcy)) 13.5)))] ; physics: <=13.5t same-elevation plateau breach
+                    (fl<= (flmin (dist2d rx ry bx by) (dist2d rx ry mcx mcy)) REAPER-BASE-PERIMETER)))] ; physics: <=13.5t same-elevation plateau breach
             [else
              (and (or (fp-entry-air? ee) (not (and ez0 mz)) (fl< (flabs (fl- ez0 mz)) 0.45))
                   (for/or ([h (in-list th-hubs)])
                     (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (vector-ref h 0) (vector-ref h 1)) 9.0)))]))
         real-enemy-entries))
      (if (pair? engageable-es)
-         (values engageable-es #f #t)
+         (values engageable-es #f #t #f)
          (let* ([rcx (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-x re))) (exact->inexact rcnt))]
                 [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re))) (exact->inexact rcnt))]
                 [near-h (filter (lambda (h) (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 32.0)) th-hubs)]
@@ -5359,7 +5387,7 @@
            (values (if (> (- nu mcnt) 0) real-enemy-entries '())
                    (cons (clamp-playable (fl+ gx (fl* step-o (fl/ vx vd))))
                          (clamp-playable (fl+ gy (fl* step-o (fl/ vy vd)))))
-                   #f)))]))
+                   #f #f)))]))
 
 (define (neutral-destructible-rock-hash? u)
   (and (hash? u)
@@ -6712,7 +6740,7 @@
                                      (set-member? keep e)))
                      nearby-enemies))
            nearby-enemies))
-     (define-values (enemy-entries cliff-reaper-hold-pt reaper-breach-engage?)
+     (define-values (enemy-entries cliff-reaper-hold-pt reaper-breach-engage? queen-volley-target)
        (resolve-cliff-reaper-melee-guard fp sid scx scy vis-units real-enemy-entries))
      (set! cur-enemy-entries enemy-entries)
      (define near-enemy-e
@@ -9343,6 +9371,7 @@
            (let-values ([(screen raw-non-melee)
                          (partition (lambda (u)
                                       (or (null? enemy-entries)
+                                          (and queen-volley-target (not (queen-can-fire-now? u queen-volley-target)))
                                           (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling))))
                                     raw-rem-after-spore)])
              ;; Keep ranged defenders shooting whenever the guard retained targets.
