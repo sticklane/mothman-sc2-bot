@@ -2082,6 +2082,28 @@
                    (if second-line (/ FAIRPLAY-VIEWPORT-WIDTH 2) FAIRPLAY-VIEWPORT-WIDTH))
                 (list back front)))))
 
+  ;; At six or seven fighters no order earns eight-unit batch credit.
+  ;; A complete hotkey group can still answer a visible contact even if
+  ;; the other squad acted on a different frame. Keep the small-batch
+  ;; cooldown and require a target within one minimap cell of the enemy.
+  (define (bound-defense-intercept? cmd tags)
+    (and (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
+         (pair? (cdr tags))
+         (= (fairplay-unit-cmd-ability-id cmd) 23) ; physics: SC2 attack-move
+         (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+         (not (fairplay-unit-cmd-queue? cmd))
+         (equal? (sort tags <)
+                 (vector-ref (selection-batcher-control-groups sb)
+                             (squad-cg-slot-ref 'home-defense 3))) ; governor-param: defense hotkey
+         (for/and ([t (in-list tags)])
+           (and (eq? (hash-ref tag->group-ht t #f) 'home-defense)
+                (single-combat-straggler-tag? sb fp t live-combat-cnt frame)))
+         (fp-grid-nearest (frame-perception-enemy-all-grid fp)
+                          (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)
+                          FAIRPLAY-MINIMAP-GRID-TILES #:include-bldgs? #f
+                          #:pred (lambda (e)
+                                   (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1))))) ; physics: visible
+
   (define p0-burst-starved? #f)
   (define admitted '())
   (for ([prio+cmd (in-list ordered-batches)])
@@ -2117,6 +2139,8 @@
              [(>= cur-avg8 4.8) SUB4-8PLUS-MIN-GAP-LOOPS] ; governor-param: 24f (1.07s) cadence when running mean 4.8..6.0
              [else 48])) ; governor-param: 48f (2.14s) protective gap when running mean approaches 4.6 floor
          (or (and split-orders (memq cmd split-orders))
+             (and (>= (- frame (selection-batcher-last-sub4-8plus-frame sb)) dyn-sub4-min-gap)
+                  (bound-defense-intercept? cmd tags))
              (and siege-focus?
                   (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
                   (>= (length tags) 2)) ; physics: 2..3 Sieged Tank/Lib splash-safety redirects when live-combat < 8

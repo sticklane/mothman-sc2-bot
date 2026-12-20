@@ -164,3 +164,37 @@
   (check-false (member '(1) (dispatch 6 '(1) '(2 3 4 5 6))))
   (check-false (member guards (dispatch 8 guards '(4 5 6 7 8))))
   (check-equal? (dispatch 6 guards fighters 82.0) '((1 2 3 4 5 6))))
+
+(test-case "A bound defense group can intercept a sighted raider while the rest of a small army is busy"
+  ;; Two Stalkers and a Zealot at the natural, four other fighters.
+  ;; The main army has no simultaneous order to merge with the intercept.
+  (define guards '(1 2 3))
+  (define (dispatch n #:bound [bound guards] #:actors [actors guards]
+                    #:display [display 1] #:x [x 38.0] #:ability [ability 23])
+    (define ctrl
+      (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                       #:initial-cam-x 65.0 #:initial-cam-y 145.0))
+    (define fp
+      (build-frame-perception
+       80 (for/list ([tag (in-range 1 (add1 n))])
+            (unit tag (if (= tag 3) 'zealot 'stalker) 65 145 80))
+       (list (unit 20 'nexus 38 146 1000))
+       (list (hash-set* (unit 30 'oracle 38 145 100) 'flying? #t 'display-type display))
+       '() #:race 'Protoss))
+    (attention-controller-bind-control-group! ctrl 3 bound)
+    (define order
+      (make-intent-cmd #:source 'tactical-squad #:priority 1
+                       #:squad-or-group-id 'home-defense #:unit-tags actors
+                       #:ability-id ability #:target-kind 'point #:target-x x #:target-y 145.0))
+    (map fairplay-unit-cmd-unit-tags
+         (fairplay-step-result-wire-unit-commands
+          (step-human-attention-controller! ctrl fp 80 (list order)))))
+  (check-equal? (dispatch 7) (list guards))
+  (check-equal? (dispatch 6 #:actors '(1 2) #:bound '(1 2)) '((1 2)))
+  (check-equal? (dispatch 8) '())
+  (check-equal? (dispatch 7 #:actors '(1 2)) '())
+  (check-equal? (dispatch 7 #:actors '(1) #:bound '(1)) '())
+  (check-equal? (dispatch 7 #:bound '()) '())
+  (check-equal? (dispatch 7 #:display 2) '())
+  (check-equal? (dispatch 7 #:x 25.0) '())
+  (check-equal? (dispatch 7 #:ability 16) '()))
