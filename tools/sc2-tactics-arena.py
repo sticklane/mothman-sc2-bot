@@ -1761,6 +1761,7 @@ class SkirmishSpec:
     p1_reinforce_loop: int | None = None  # add a second defender at the original spawn
     p2_raid_pairs: list[list] = field(default_factory=list)  # [loop, dx, dy] after the initial split
     breach_arrivals: list[list] = field(default_factory=list)  # [loop, dx, dy] per new attacker
+    breach_mining: bool = False  # Start the ramp defense with the home economy already running
     breach_hold: bool = False  # isolate wall geometry from bot movement
     breach_anchor: list | None = None  # absolute map position of the reference Pylon
     p2_breach: list | None = None  # [run, fight or attack, homeward dx, dy] from the wall
@@ -2002,6 +2003,16 @@ def home_worker_spawn(fights, race):
     return tuple(options.get("worker_spawn", (worker, 8, -4, 0)))
 
 
+def warmup_workers(scenario):
+    # The breach economy lives at home, outside the ramp formation. Spawning
+    # here sets warmup_spawned_p1_workers so the combat spawn skips these tags.
+    if scenario.breach_mining:
+        return [home_worker_spawn(scenario.fights, scenario.our_race)]
+    if scenario.use_main_base or worker_raid(scenario):
+        return scenario.p1_units
+    return []
+
+
 def mining_spawn_loop(scenario, ready_loop):
     # At step size four, fresh two-base lobbies were ready at loops 8 to 16.
     # Wait before spawning workers so each side mines for the same interval.
@@ -2016,7 +2027,7 @@ def mining_spawn_loop(scenario, ready_loop):
 def mining_warmup_loops(scenario):
     # Paired raids need active Gather orders before the first cargo return
     # can redistribute workers. Keep the original single-line bank timing.
-    if scenario.paired_mining or scenario.p1_natural_units or worker_raid(scenario):
+    if scenario.paired_mining or scenario.p1_natural_units or worker_raid(scenario) or scenario.breach_mining:
         return 8
     return 40 if scenario.p1_minerals > 0 else 48
 
@@ -3071,6 +3082,25 @@ def reinforce_raid(obs, evidence, elapsed, arrival):
             state.setdefault("absent", elapsed)
 
 
+def duel_setup_ready(scen, state, loop, remaining):
+    """Wait for both controllers and keep debug kills out of worker defense."""
+    if remaining:
+        state.pop("cleared_at", None)
+        return False
+    cleared = state.setdefault("cleared_at", loop)
+    earliest = state["phase_start_loop"] + 4
+    if scen:
+        earliest = max(earliest, scen.two_base_setup_loop)
+        if scen.p2_natural_withdraw or scen.fights or scen.p2_breach:
+            # Both controllers clear asynchronously. Align short combat starts.
+            earliest = max(earliest, 20)
+        if scen.home_workers:
+            # mineral-line-defense.rkt remembers deaths through age 48 inclusive.
+            # Align normal clears (loops 8-16), but also cover delayed removals.
+            earliest = max(earliest, max(16, cleared) + 49)
+    return state["p2_clear_ok"] and loop >= earliest
+
+
 def observe_split_raid(obs, evidence, elapsed):
     own = {u.tag: u for u in obs.raw_data.units if u.alliance == 1}
     if elapsed == 0:
@@ -3106,9 +3136,15 @@ def observe_split_raid(obs, evidence, elapsed):
     economy["workers_end"] = len(workers)
     economy["mining_end"] = sum(bool(w.orders) and w.orders[0].ability_id in ACTIVE_MINING_ORDERS
                                 for w in workers)
+    if elapsed == 0:
+        economy["mining_start"] = economy["mining_end"]
     collected = obs.score.score_details.collected_minerals
     economy["mined"] = collected - economy.setdefault("initial", collected)
     economy["elapsed"] = elapsed
+    if economy["mining_end"]:
+        economy.setdefault("first_mining_loop", elapsed)
+    if economy["mined"] > 0:
+        economy.setdefault("first_income_loop", elapsed)
     if elapsed == 448:
         economy["mined_at_20s"] = economy["mined"]
     if elapsed >= FightSnapshots.horizon_loops:
@@ -3631,6 +3667,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
             p1_reinforce_loop=sc.get("p1_reinforce_loop"),
             breach_arrivals=sc.get("breach_arrivals", []),
+            breach_mining=sc.get("breach_mining", False),
             breach_hold=sc.get("breach_hold", False),
             breach_anchor=sc.get("breach_anchor"),
             p2_breach=sc.get("p2_breach"),
@@ -3782,6 +3819,8 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                     break
             if not valid:
                 errs.append(f"{s.id}: breach_arrivals needs a map anchor and one [loop, dx, dy] per Zergling on four-loop steps")
+        if type(s.breach_mining) is not bool or (s.breach_mining and not s.p2_breach):
+            errs.append(f"{s.id}: breach_mining needs a breach drill and a boolean flag")
         if type(s.breach_hold) is not bool or (s.breach_hold and not s.breach_anchor):
             errs.append(f"{s.id}: breach_hold needs a fixed breach_anchor and a boolean flag")
         if s.breach_anchor is not None and (
@@ -8364,7 +8403,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         p1_has_w = sc_w.use_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p1_units)
                                         p2_has_w = sc_w.use_p2_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p2_units)
                                         has_tumor = any(u == "creep-tumor-burrowed" for u, _, _, _ in (sc_w.p1_units + sc_w.p2_units))
-                                        return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w))
+                                        return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w) or sc_w.breach_mining)
 
                                     def _advance_pipeline(after_stage: str, sc_n: SkirmishSpec, cur_gl: int, obs_n: Any) -> None:
                                         """Uniform phase router: clearing -> upgrade -> pre_setup -> pre_bank -> mine_warmup -> preload -> spawning."""
@@ -8466,6 +8505,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             and not (dstate["p1_orig_th_tag"] is None and u.unit_type in TOWNHALL_IDS)
                                             and not (keep_p1_larva and u.unit_type == 151)
                                         ]
+                                        ready = duel_setup_ready(next_sc, dstate, gl, rem_u)
                                         # Only kill non-original units (incl. temp upgrade buildings & workers)
                                         if rem_u:
                                             await rpc(sc2_ws, sc2api_pb2.Request(
@@ -8473,14 +8513,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     debug=[debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=[u.tag for u in rem_u]))]
                                                 )
                                             ))
-                                        # Both controllers clear their starts asynchronously.
-                                        # Keep the measured setup jitter (8 to 16 loops) out
-                                        # of withdrawal, runby and concurrent combat comparisons.
-                                        elif (dstate["p2_clear_ok"]
-                                              and (not next_sc or gl >= next_sc.two_base_setup_loop)
-                                              and gl >= dstate["phase_start_loop"] + 4
-                                              and (not next_sc or not (next_sc.p2_natural_withdraw or next_sc.fights or next_sc.p2_breach)
-                                                   or gl >= 20)):
+                                        elif ready:
+                                            dstate.pop("cleared_at", None)
                                             scen = scenarios[dstate["scen_idx"]]
                                             need_p2_mtags = bool(scen.use_p2_main_base or scen.p2_worker_micro != "brawl")
                                             if need_p2_mtags and not dstate["p2_main_mineral_tags"] and gl < dstate["phase_start_loop"] + 28:
@@ -9222,8 +9256,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             an, obs, dstate["p1_orig_th_pos"], dstate["p1_main_mineral_positions"]
                                         ) if scen.p1_natural_units else None)
                                         dbg_wu: list[Any] = []
-                                        if (scen.use_main_base or worker_raid(scen)) and dstate["p1_orig_th_pos"] is not None:
-                                            for uname, cnt, _dx, _dy in scen.p1_units:
+                                        if dstate["p1_orig_th_pos"] is not None:
+                                            for uname, cnt, _dx, _dy in warmup_workers(scen):
                                                 if UNIT_IDS[uname] in WORKER_IDS:
                                                     w_pts = compute_per_patch_worker_positions(
                                                         dstate["p1_main_mineral_positions"],

@@ -89,7 +89,13 @@ class TestApproach(unittest.TestCase):
         case, start = next(cases("test", tracker(self.game), map_home=home, hold=True))
         case["max_loops"] = 8
         evidence = {
-            "economy": {"workers_start": 8, "workers_end": 8, "elapsed": 8, "mined": 0},
+            "economy": {
+                "workers_start": 8,
+                "mining_start": 8,
+                "workers_end": 8,
+                "elapsed": 8,
+                "mined": 0,
+            },
             "structures": [[60, 0, 0], [62, 3.5, 0.5]],
             "spawn": {"42": {"x": 41, "y": 87}},
             "attackers": {"100": [-6, -1, 0, -6], "101": [-5.4, -1, 0, -5]},
@@ -223,6 +229,20 @@ class TestApproach(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ground route"):
             start_conditions(None, row)
 
+    def test_cannot_credit_a_longer_warmup_to_the_bot(self):
+        def review(name, *, setups):
+            setups["run"] = ({},)
+            start = {"loop": 28 if name == "old" else 76, "reachable": 1}
+            return {"build": "same", "cases": {"run": {"start": start}}}
+
+        with patch("approach_drills.review", review):
+            with self.assertRaisesRegex(ValueError, "setup clock"):
+                compare("old", "new")
+            with self.assertRaisesRegex(ValueError, "setup clock"):
+                compare("new", "new", ["old"])
+            with self.assertRaisesRegex(ValueError, "setup clock"):
+                compare("new", "new", [], ["old"])
+
     def test_closed_wall_cannot_score_a_bot_change(self):
         def review(name, *, setups):
             setups["run"] = ({},)
@@ -233,6 +253,30 @@ class TestApproach(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "layout control"),
         ):
             compare("base", "trial")
+
+    def test_partial_repeats_show_when_a_regression_reverses(self):
+        def review(name, *, setups):
+            cases = {
+                "run": {
+                    "reached_main": {"base": 0, "trial": 13, "base2": 14, "trial2": 0}[
+                        name
+                    ]
+                }
+            }
+            if not name.endswith("2"):
+                cases["other"] = {"reached_main": 1}
+            for k in cases:
+                setups[k] = ({"id": k},)
+            return {"build": name.rstrip("2"), "cases": cases}
+
+        with patch("approach_drills.review", review):
+            pairs = compare("base", "trial", ["base2"], ["trial2"])["cases"]
+            self.assertEqual(pairs["run"]["baseline_arrivals"], [0, 14])
+            self.assertEqual(pairs["run"]["candidate_arrivals"], [13, 0])
+            self.assertTrue(pairs["run"]["arrival_ranges_overlap"])
+            self.assertNotIn("candidate_arrivals", pairs["other"])
+            with self.assertRaisesRegex(ValueError, "candidate build"):
+                compare("base", "trial", [], ["base2"])
 
     def test_repeat_reports_noise_and_checks_the_reference(self):
         def review(name, *, setups):
@@ -285,6 +329,7 @@ class TestApproach(unittest.TestCase):
         evidence = {
             "economy": {
                 "workers_start": 8,
+                "mining_start": 8,
                 "workers_end": 9,
                 "elapsed": 284,
                 "mined": 45,
@@ -305,6 +350,11 @@ class TestApproach(unittest.TestCase):
             "arena_cy": 88,
             "end_reason": "economy_window_complete",
         }
+        self.assertTrue(case["breach_mining"])
+        evidence["economy"]["mining_start"] = 7
+        with self.assertRaisesRegex(ValueError, "mining warmup"):
+            metrics(row, case, start)
+        evidence["economy"]["mining_start"] = 8
         score = metrics(row, case, start)
         self.assertEqual((score["crossed"], score["remaining"]), (1, 0))
         with self.assertRaises(ValueError):

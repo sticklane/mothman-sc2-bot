@@ -291,6 +291,7 @@ def cases(label, sample, guard_at=None, map_home=None, wall=None, hold=False):
                 "terrain": "open",
                 "allow_macro": True,
                 "home_workers": True,
+                "breach_mining": True,
                 "p1_units": defenders,
                 "p2_units": attackers,
                 "p2_breach": [mode, *path],
@@ -349,6 +350,11 @@ def metrics(row, case, start):
         and economy["workers_start"] == 8,
         "incomplete observation",
     )
+    if case.get("breach_mining"):
+        require(
+            economy.get("mining_start") == economy["workers_start"],
+            "incomplete mining warmup",
+        )
     buildings = sorted(
         [STRUCTURES[k], x, y] for k, _, x, y in case["p1_units"] if k in STRUCTURES
     )
@@ -487,7 +493,14 @@ def metrics(row, case, start):
         "workers": economy["workers_end"],
         **{
             key: economy[key]
-            for key in ("mining_end", "mined_at_8s", "mined_at_20s")
+            for key in (
+                "mining_start",
+                "first_mining_loop",
+                "first_income_loop",
+                "mining_end",
+                "mined_at_8s",
+                "mined_at_20s",
+            )
             if key in economy
         },
         **extra,
@@ -585,8 +598,7 @@ def review(directory, *, setups=None):
         raise ValueError("missing or duplicate results")
     scores = {s["id"]: metrics(rows[s["id"]], s, starts[s["id"]]) for s in specs}
     for key, score in scores.items():
-        if "reached_main" in score:
-            score["start"] = start_conditions(directory, rows[key])
+        score["start"] = start_conditions(directory, rows[key])
     if setups is not None:
         for spec in specs:
             k = spec["id"]
@@ -617,18 +629,31 @@ def review(directory, *, setups=None):
     }
 
 
-def compare(before, after, repeats=()):
+def compare(before, after, repeats=(), candidate_repeats=()):
     """Reject different realized starting positions even if both were within setup tolerance."""
     original, current = {}, {}
     control = review(before, setups=original)
     trial = review(after, setups=current)
-    references = [control]
-    for directory in repeats:
-        setups = {}
-        repeat = review(directory, setups=setups)
-        if repeat["build"] != control["build"] or setups != original:
-            raise ValueError("repeat needs the baseline build and identical starts")
-        references.append(repeat)
+
+    def collect(first, expected, directories, side):
+        # Re-run only the uncertain cases. A different formation or clock is
+        # a separate experiment, even when the scenario names match.
+        runs = {k: [v] for k, v in first["cases"].items()}
+        for directory in directories:
+            setups = {}
+            repeat = review(directory, setups=setups)
+            if (
+                repeat["build"] != first["build"]
+                or not setups
+                or any(expected.get(k) != setup for k, setup in setups.items())
+            ):
+                raise ValueError(f"repeat needs the {side} build and identical starts")
+            for k, score in repeat["cases"].items():
+                runs[k].append(score)
+        return runs
+
+    references = collect(control, original, repeats, "baseline")
+    candidates = collect(trial, current, candidate_repeats, "candidate")
     if original.keys() != current.keys():
         raise ValueError("different case sets")
     pairs = {}
@@ -637,22 +662,32 @@ def compare(before, after, repeats=()):
             raise ValueError(f"{k} changed setup")
         if setup[0].get("breach_hold"):
             raise ValueError("forced hold controls cannot score bot changes")
-        scores = [r["cases"][k] for r in references]
-        result = trial["cases"][k]
+        scores, trials = references[k], candidates[k]
+        result = trials[0]
+        group = scores + trials
         pair = {"before": scores[0], "after": result}
         if "start" in result:
-            group = [*scores, result]
             if any(s["start"].get("reachable") == 0 for s in group):
                 raise ValueError(
                     f"{k} has no grid route to the first wave, review as a layout control"
                 )
+            if any(s["start"]["loop"] != result["start"]["loop"] for s in group):
+                raise ValueError(
+                    f"{k} changed setup clock, rerun controls with the same warmup"
+                )
             pair["start_check"] = start_differences(group)
         if "initial_defense" in result:
             pair["same_initial_defense"] = all(
-                s["initial_defense"] == result["initial_defense"] for s in scores
+                s["initial_defense"] == result["initial_defense"] for s in group
             )
-        if repeats and "reached_main" in result:
-            pair["baseline_arrivals"] = [s["reached_main"] for s in scores]
+        if len(group) > 2 and "reached_main" in result:
+            base = [s["reached_main"] for s in scores]
+            new = [s["reached_main"] for s in trials]
+            pair["baseline_arrivals"] = base
+            pair["candidate_arrivals"] = new
+            pair["arrival_ranges_overlap"] = max(min(base), min(new)) <= min(
+                max(base), max(new)
+            )
         pairs[k] = pair
     return {"baseline": control["build"], "candidate": trial["build"], "cases": pairs}
 
@@ -718,13 +753,21 @@ def main():
         default=[],
         help="additional run of the --against build with the same starts",
     )
+    p.add_argument(
+        "--candidate-repeat",
+        type=Path,
+        action="append",
+        default=[],
+        help="additional run of the candidate on some or all of the same starts",
+    )
     args = p.parse_args()
-    if args.repeat and (
+    repeats = args.repeat + args.candidate_repeat
+    if repeats and (
         not args.against
-        or len({d.resolve() for d in [args.directory, args.against, *args.repeat]})
-        != len(args.repeat) + 2
+        or len({d.resolve() for d in [args.directory, args.against, *repeats]})
+        != len(repeats) + 2
     ):
-        p.error("--repeat needs --against and distinct run directories")
+        p.error("repeats need --against and distinct run directories")
     if (args.mixed_anchor or args.window is not None) and (
         not (args.mixed_anchor and args.window and args.map_home and args.capture)
         or args.wall
@@ -735,7 +778,7 @@ def main():
 
     def report():
         result = (
-            compare(args.against, args.directory, args.repeat)
+            compare(args.against, args.directory, args.repeat, args.candidate_repeat)
             if args.against
             else review(args.directory)
         )

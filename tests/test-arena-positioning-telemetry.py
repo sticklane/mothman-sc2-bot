@@ -549,6 +549,13 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
             breach_arrivals=[[12, -12, 0], [12, -12, 1]], breach_anchor=[104, 136],
         )
         self.assertFalse(a.validate_scenarios([spec]))
+        self.assertEqual(a.warmup_workers(spec), [])
+        spec.breach_mining = "false"
+        self.assertTrue(a.validate_scenarios([spec]))
+        spec.breach_mining = True
+        self.assertFalse(a.validate_scenarios([spec]))
+        self.assertEqual(a.warmup_workers(spec), [("probe", 8, -4, 0)])
+        self.assertEqual(a.mining_warmup_loops(spec), 8)
         self.assertEqual(a.breach_order(spec.p2_breach, [], 104, 136), (23, (110, 136)))
         spec.breach_anchor = None
         self.assertTrue(a.validate_scenarios([spec]))
@@ -672,6 +679,32 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             a.observe_raid_pair(pack + new, log, 80)
 
+    def test_worker_drills_outlast_debug_casualties_even_after_delayed_clear(self):
+        ready = self.arena.duel_setup_ready
+        for mode in ("fights", "p2_breach", "p2_raid_secondary"):
+            spec = types.SimpleNamespace(home_workers=True, two_base_setup_loop=0,
+                                         p2_natural_withdraw=False, fights=[], p2_breach=None)
+            setattr(spec, mode, True)
+            state = {"phase_start_loop": 4, "p2_clear_ok": True}
+            self.assertFalse(ready(spec, state, 8, []))
+            self.assertFalse(ready(spec, state, 28, []))
+            self.assertTrue(ready(spec, state, 68, []))
+            self.assertFalse(ready(spec, state, 72, [object()]))
+            self.assertFalse(ready(spec, state, 76, []))
+            self.assertFalse(ready(spec, state, 124, []))
+            self.assertTrue(ready(spec, state, 125, []))
+            state["p2_clear_ok"] = False
+            self.assertFalse(ready(spec, state, 126, []))
+
+    def test_combat_only_keeps_existing_setup_timing(self):
+        state = {"phase_start_loop": 4, "p2_clear_ok": True}
+        spec = types.SimpleNamespace(home_workers=False, two_base_setup_loop=0,
+                                     p2_natural_withdraw=False, fights=[1], p2_breach=None)
+        self.assertFalse(self.arena.duel_setup_ready(spec, state, 16, []))
+        self.assertTrue(self.arena.duel_setup_ready(spec, state, 20, []))
+        spec.two_base_setup_loop = 120
+        self.assertFalse(self.arena.duel_setup_ready(spec, state, 100, []))
+
     def test_split_raid_tracks_order_changes_and_income_without_counting_the_bank(self):
         a = self.arena
         guard = _mk_proto_unit(a.UNIT_IDS["zealot"], 1, 3)
@@ -690,13 +723,19 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertNotIn("lost_at", log)
         obs.raw_data.units.pop()
         guard.orders = [state(ability_id=23, target_unit_tag=24, HasField=lambda _: False)]
+        self.assertNotIn("first_mining_loop", log["economy"])
+        worker.orders = [state(ability_id=3666)]
         a.observe_split_raid(obs, log, 4)
+        self.assertNotIn("first_income_loop", log["economy"])
         score.collected_minerals = 85
         a.observe_split_raid(obs, log, 180)
         guard.orders = [state(ability_id=16, target_unit_tag=0, HasField=lambda _: True,
                               target_world_space_pos=state(x=8, y=9))]
         score.collected_minerals = 160
         a.observe_split_raid(obs, log, 448)
+        self.assertEqual(log["economy"]["mining_start"], 0)
+        self.assertEqual(log["economy"]["first_mining_loop"], 4)
+        self.assertEqual(log["economy"]["first_income_loop"], 180)
         self.assertEqual(log["economy"]["mined_at_8s"], 10)
         self.assertEqual(log["economy"]["mined"], 85)
         self.assertEqual(log["final_hp_shield"], 0)
