@@ -925,6 +925,19 @@
 (define (build-bo-eval-world-and-scouts st input)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
+  ;; The default picked before scouting can belong to a different matchup.
+  ;; Resolve it before the supply and expansion checks read the active book.
+  ;; Preserve completed steps, explicit plans and defensive transitions.
+  (define active (macro-engine-state-active-playbook st))
+  (when (and active (memq enemy-race '(Terran Protoss Zerg))
+             (not (macro-step-input-override-playbook input))
+             (not (macro-engine-state-bo-branched-reason st))
+             (not (macro-engine-state-bo-handoff-active? st))
+             (or (eq? active (lookup-default-playbook race 'Random))
+                 (eq? active (lookup-default-playbook race 'Unknown))))
+    (define resolved (lookup-default-playbook race enemy-race))
+    (unless (eq? active resolved)
+      (set-macro-engine-state-active-playbook! st resolved)))
   (define frame (macro-step-input-frame input))
   (define rdy (macro-step-input-ready-bldg-counts input))
   (define tot (macro-step-input-total-bldg-counts input))

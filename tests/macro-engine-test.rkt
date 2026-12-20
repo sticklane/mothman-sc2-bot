@@ -324,6 +324,46 @@
               reservations)
        #t))
 
+;; A Random opponent is scouted after the opening has already started.
+;; Keep the same macro state and check the next decision in every matchup.
+(let ()
+  (define races '(Terran Protoss Zerg))
+  (for* ([our races] [initial '(Random Unknown)] [revealed races])
+    (define st (make-macro-engine-state))
+    (define (step enemy frame)
+      (define output
+        (step-macro-engine!
+         st (mk-step-input #:frame frame #:race our #:enemy-race enemy
+                           #:minerals 50 #:gas 0 #:mineral-harvesters 12 #:gas-harvesters 0
+                           #:supply-used 12 #:supply-cap 15
+                           #:ready-bldgs (hasheq (race-expand-sym our) 1)
+                           #:units (hasheq (race-worker-sym our) 12))))
+      (bo-front-result-active-playbook (macro-step-output-bo-front output)))
+    (define before (step initial 0))
+    (define after (step revealed 1600))
+    (check-eq? before (lookup-default-playbook our initial))
+    (check-eq? after (lookup-default-playbook our revealed))
+    (check-eq? (step revealed 1604) after)))
+
+;; Scouting must respect deliberate plans, including a pinned default.
+(let ()
+  (define provisional (lookup-default-playbook 'Terran 'Random))
+  (define (check-kept active #:override [override #f] #:branch [branch #f] #:handoff? [handoff? #f])
+    (define st (make-macro-engine-state))
+    (set-macro-engine-state-active-playbook! st active)
+    (set-macro-engine-state-bo-branched-reason! st branch)
+    (set-macro-engine-state-bo-handoff-active?! st handoff?)
+    (define-values (_world _scouts)
+      (build-bo-eval-world-and-scouts
+       st (mk-step-input #:frame 1600 #:race 'Terran #:enemy-race 'Terran
+                         #:override-playbook override)))
+    (check-eq? (macro-engine-state-active-playbook st) active))
+  (check-kept provisional #:override provisional)
+  (check-kept provisional #:branch 'cheese-rush-defend)
+  (check-kept provisional #:handoff? #t)
+  (check-kept (car (list-playbooks-for-matchup 'TvZ #:cheese? #t)))
+  (check-kept (struct-copy bo-playbook provisional [id 'custom])))
+
 ;; Replay 5208351 at 14:31. Isolate the gas-starved Starports from
 ;; worker transfers by keeping the same saturation target in both cases.
 (let ()
