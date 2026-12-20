@@ -261,3 +261,86 @@
                      (= (camera-salience-request-focus-y req) 57.0))))
   (check-equal? (map tactical-command-batch-kind (commands-for 1 (step eng 520 units line wave)))
                 '(batch-hold)))
+
+;; A second wave reached a remote production wall while both fresh
+;; Zealots were walking 35 tiles back to the mineral line.
+(define (between-waves focus? #:enemies [enemies (pack 57.0 22.0)]
+                       #:frame [frame 3720] #:broken? [broken? #f]
+                       #:returning [returning '()] #:first [first enemies]
+                       #:extra [extra '()] #:drift? [drift? #f] #:build? [build? #f])
+  (define eng (make-tactics-engine-state))
+  (define plan (hasheq 'slot-1 '(56.5 . 19.5) 'slot-2 '(54.5 . 23.5)
+                       'door '(55.5 . 21.5) 'sealed? #t 'grid-solved? #t))
+  (define bs (list (unit 31 'gateway 56.5 19.5) (unit 32 'gateway 54.5 23.5)
+                   (unit 33 'pylon 52.0 18.0) (unit 30 'nexus 19.5 15.5)))
+  (define plug (unit 1 'zealot 55.1 21.1 16.0))
+  (define support (unit 2 'zealot 53.8 21.2 150.0))
+  (define probe (unit 4 'probe 16.0 14.0 40.0))
+  (define (run f allies buildings foes)
+    (define fp (build-frame-perception f (cons probe allies) buildings foes '() #:race 'Protoss))
+    (define budget
+      (make-default-fairplay-tactical-budget
+       #:frame f #:cam-x (if focus? 55.0 19.0) #:cam-y 21.0 #:camera-fixated? focus?
+       #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+    (tactics-step-result-command-batches
+     (step-tactics-engine! eng fp #f #f budget #f #:natural-wall plan)))
+  (run 2960 (list plug) bs first)
+  (run 3520 (list plug support) bs enemies)
+  (define allies (list* plug support (unit 3 'zealot 51.5 21.5 150.0) extra))
+  (define drifting (list plug (unit 2 'zealot 46.0 19.0 150.0)))
+  (define orders
+    (append* (for/list ([f (in-range frame (+ frame 80) 4)])
+               (define late? (> f frame))
+               (define buildings
+                 (cond [broken? (cdr bs)]
+                       [(and build? late?) (cons (unit 35 'pylon 54.0 21.0) bs)]
+                       [else bs]))
+               (run f (cond [(and drift? late?) drifting]
+                            [drift? (list plug support)]
+                            [else allies])
+                    buildings returning))))
+  (define reg (tactics-engine-state-registry eng))
+  (define hd (hash-ref (squad-registry-squads reg) 'home-defense))
+  (values (squad-registry-tags-for reg 'home-defense)
+          (squad-record-anchor-x hd) orders))
+
+(for ([focus? '(#t #f)])
+  (test-case (format "Cover a wounded wall guard through a lull, focused ~a" focus?)
+    (define-values (tags x orders) (between-waves focus?))
+    (check-equal? (sort tags <) '(1 2 3))
+    (check-true (<= 50.0 x 55.5))
+    (for ([b orders] #:when (eq? (tactical-command-batch-kind b) 'batch-move))
+      (check-true (>= (tactical-command-batch-target-x b) 48.0)))))
+
+(test-case "A scout, a lost wall or a long quiet spell releases the reserves"
+  (define (released? thunk)
+    (define-values (tags x orders) (thunk))
+    (check-false (memv 2 tags))
+    (check-false (memv 3 tags)))
+  (released? (lambda () (between-waves #t #:enemies (take (pack 57.0 22.0) 1))))
+  (released? (lambda () (between-waves #t #:first '())))
+  (released? (lambda () (between-waves #t #:first (pack 21.0 16.0))))
+  (released? (lambda () (between-waves #t #:broken? #t)))
+  (released? (lambda () (between-waves #t #:frame 4800))))
+
+(test-case "A runby past the door takes priority over holding the wall"
+  (define-values (tags x orders) (between-waves #t #:returning (pack 23.0 16.0)))
+  (check-true (< x 45.0)))
+
+(test-case "A distant reinforcement stays available to the main army"
+  (define-values (tags x orders)
+    (between-waves #t #:extra (list (unit 5 'zealot 13.0 15.0 150.0))))
+  (check-equal? (sort tags <) '(1 2 3)))
+
+(test-case "A reserve already walking away must return to its original post"
+  (define-values (tags x orders) (between-waves #t #:drift? #t))
+  (check-true (> x 50.0))
+  (check-not-false
+   (for/or ([b (in-list (commands-for 2 orders))])
+     (and (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos))
+          (> (tactical-command-batch-target-x b) 50.0)))))
+
+(test-case "A new structure blocks the reserve's previous post"
+  (define-values (tags x orders) (between-waves #t #:drift? #t #:build? #t))
+  (check-equal? (sort tags <) '(1 2))
+  (check-equal? x 46.0))

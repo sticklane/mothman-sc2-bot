@@ -794,6 +794,14 @@
       spawning-pool hydralisk-den lurker-den infestation-pit spire barracks factory) 1.5] ; physics: 3x3 wall tech/prod half-width
     [else #f]))
 
+(define (open-wall-point? ag pt)
+  (not (fp-grid-ormap-within
+        ag (car pt) (cdr pt) 4.0 ; physics: encloses a 5x5 structure's corners
+        (lambda (e _d2)
+          (define r (and (fp-entry-bldg? e) (wall-bldg-half-size (fp-entry-sym e))))
+          (and r (< (abs (- (fp-entry-x e) (car pt))) r)
+               (< (abs (- (fp-entry-y e) (cdr pt))) r))))))
+
 ;; Guard a solved wall as soon as every footprint has a live foundation.
 ;; The first Zealot can arrive well before the Core is half warped in.
 ;; A planned order alone, a cancellation or a misplaced building leaves it open.
@@ -812,12 +820,7 @@
                         (and (fp-entry-bldg? e)
                              (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
                              (positive? (hash-ref (fp-entry-unit e) 'build-progress 1.0)))))))
-              (not (fp-grid-ormap-within
-                    ag (car door) (cdr door) 4.0 ; physics: encloses a 5x5 structure's corners
-                    (lambda (e _d2)
-                      (define r (and (fp-entry-bldg? e) (wall-bldg-half-size (fp-entry-sym e))))
-                      (and r (< (abs (- (fp-entry-x e) (car door))) r)
-                           (< (abs (- (fp-entry-y e) (cdr door))) r)))))
+              (open-wall-point? ag door)
               door))))
 
 ;; The production line may have a defender between two finished buildings
@@ -3565,8 +3568,8 @@
        (fl<= (dist2d (fp-entry-x entry) (fp-entry-y entry) (car base) (cdr base))
              20.0))) ; physics: same radius as the home breach cluster
 
-(define (update-ground-pressure! memory frame base count)
-  (define prev (hash-ref memory 'ground-pressure #f))
+(define (update-ground-pressure! memory frame base count [key 'ground-pressure])
+  (define prev (hash-ref memory key #f))
   (define recent
     (and base prev (equal? base (ground-pressure-base prev))
          (<= 0 (- frame (ground-pressure-last prev)) WAVE-CLEAR-LIMIT)
@@ -3576,7 +3579,7 @@
         (ground-pressure base (if recent (ground-pressure-first recent) frame) frame)
         recent))
   (unless (eq? prev next)
-    (if next (hash-set! memory 'ground-pressure next) (hash-remove! memory 'ground-pressure)))
+    (if next (hash-set! memory key next) (hash-remove! memory key)))
   (and next (>= (- (ground-pressure-last next) (ground-pressure-first next)) WAVE-CONTACT-SPAN)))
 
 (define (home-enemy-threat-val he)
@@ -6381,11 +6384,35 @@
   (define prev-door-tag (hash-ref v-sweep-ht 'choke-door-tag #f))
   (define guard-between-waves?
     (update-ground-pressure! v-sweep-ht frame guard-base close-ground-count))
+  ;; A one-base wall can be well outside the mining line's defense radius.
+  ;; Track melee pressure there separately, so a scout at either location
+  ;; cannot extend the other location's garrison.
+  (define wall-site (and guard-base confirmed-door))
+  (define wall-radius 11.0) ; physics: same runby radius as occupied-wall-guard
+  (define wall-attackers
+    (if wall-site
+        (for/sum ([e (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                    (car wall-site) (cdr wall-site) wall-radius
+                                                    #:include-bldgs? #f))]
+                  #:when (and (memq (fp-entry-sym e) '(zergling zealot))
+                              (not (entry-is-hallucination? e))))
+          1)
+        0))
+  (define wall-pressure?
+    (update-ground-pressure! v-sweep-ht frame wall-site wall-attackers 'wall-pressure))
+  (define back-up-door?
+    (and wall-pressure? (not guard-between-waves?) (not home-breach?)
+         (not outer-siege-regroup?) (not (macro-tactical-intent-timing-attack-ready? intent))))
+  (define (wall-support? ee)
+    (and back-up-door? (memq (fp-entry-sym ee) '(zealot adept stalker))
+         (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (car wall-site) (cdr wall-site))
+               wall-radius)))
   (define (local-guard? ee)
-    (and guard-between-waves?
-         (near-guard-base? guard-base ee)
-         (ally-entry-has-gnd-dps? ee)))
-  (when (and guard-between-waves? (not home-breach?))
+    (or (wall-support? ee)
+        (and guard-between-waves?
+             (near-guard-base? guard-base ee)
+             (ally-entry-has-gnd-dps? ee))))
+  (when (and (or guard-between-waves? back-up-door?) (not home-breach?))
     (for ([ee (in-list (entries-for 'main-army))] #:when (local-guard? ee))
       (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
   (when (and (not home-breach?) (not home-recently-threatened?))
@@ -7395,6 +7422,23 @@
                 (assign-tag! reg dt 'home-defense frame)
                 dt)
               (begin (hash-remove! v-sweep-ht 'choke-door-tag) #f)))))
+  ;; Use a defender's actual position on the inside of the wall. Keep
+  ;; that point fixed through the lull, even if an old order takes the
+  ;; defender away. A new foundation can invalidate the standing room.
+  (define wall-reserve
+    (and back-up-door? choke-door-tag (null? home-enemies)
+         (let ([depth (dist2d (car wall-site) (cdr wall-site) (car home-xy) (cdr home-xy))]
+               [post (hash-ref v-sweep-ht 'wall-reserve #f)])
+           (or (and post (open-wall-point? (frame-perception-ally-all-grid fp) post) post)
+               (for/first ([ee (in-list (entries-for 'home-defense))]
+                           #:when (and (not (= (fp-entry-tag ee) choke-door-tag))
+                                       (wall-support? ee)
+                                       (fl< (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                                                    (car home-xy) (cdr home-xy)) depth)))
+                 (cons (fp-entry-x ee) (fp-entry-y ee)))))))
+  (if wall-reserve
+      (hash-set! v-sweep-ht 'wall-reserve wall-reserve)
+      (hash-remove! v-sweep-ht 'wall-reserve))
   (define nav-owm-entropy
     (if owm
         (fl* 2.0 (owm-epistemic-fog-uncertainty owm #:fog-staleness fog-stale-fl)) ; governor-param: OWM epistemic tech entropy proxy
@@ -13858,6 +13902,8 @@
                (values (car battery-leash-anchor-xy) (cdr battery-leash-anchor-xy))]
               [cliff-reaper-melee-anchor
                (values (car cliff-reaper-melee-anchor) (cdr cliff-reaper-melee-anchor))]
+              [(and (eq? sid 'home-defense) wall-reserve (> (length tags) 1))
+               (values (car wall-reserve) (cdr wall-reserve))]
               [(and (eq? sid 'home-defense) (not (pair? home-enemies))
                     choke-door-tag raw-door-xy (= (length tags) 1))
                (values (car raw-door-xy) (cdr raw-door-xy))]
