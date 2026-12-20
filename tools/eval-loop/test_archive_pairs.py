@@ -1,12 +1,14 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from archive_pairs import compare, matcher, recover, scan
+from archive_pairs import compare, direct_coverage, matcher, recover, scan
 from archive_review import review
 from archive_vision import capture_job, perspectives, study_queue
 from interactions import windows
@@ -45,6 +47,41 @@ def example():
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_direct_sites_share_a_frame_and_can_mix_reference_years(self):
+        def site(y, cohort, loop=1, kind="kill", evidence="direct"):
+            return {
+                "loop": loop,
+                "xy": [0, y],
+                "interaction": {"kind": kind},
+                "peers": {cohort: {evidence: {"key": "p"}}},
+            }
+
+        a = site(0, "recent")
+        counts = direct_coverage(
+            [
+                a,
+                a,
+                site(32, "2024", kind="target"),
+                site(64, "recent", kind="near"),
+                site(96, "recent", evidence="movement"),
+                site(128, "recent", loop=2),
+            ]
+        )
+        self.assertEqual(counts["direct_games_3"], 1)
+        self.assertEqual(counts["direct_games_4"], 0)
+        self.assertEqual(counts["either_games_2"], 1)
+        self.assertEqual(counts["either_games_3"], 0)
+        self.assertEqual(counts["recent_games_2"], 0)
+        self.assertEqual(counts["recent_games_1"], 1)
+        self.assertEqual(counts["recent_frames_1"], 2)
+
+    def test_central_site_does_not_hide_two_separated_flanks(self):
+        points = [[0, 0], [1, -16], [1, 16]]
+        sites = [
+            {"loop": 1, "xy": p, "interaction": {"kind": "target"}} for p in points
+        ]
+        self.assertEqual(direct_coverage(sites)["direct_games_2"], 1)
+
     def test_simultaneous_sites_are_distinct_from_repeat_evidence(self):
         game, data = example()
         sites, stats = recover("test", game, list(windows(data, 11)))
@@ -59,6 +96,7 @@ class ArchiveTests(unittest.TestCase):
         match = matcher(groups)
         self.assertEqual(sum(map(len, groups.values())), 1)
         compare(game, sites, stats, {"recent": match})
+        self.assertEqual(direct_coverage(sites)["recent_games_5"], 1)
         self.assertEqual(stats["recent_target_direct"], 5)
         self.assertEqual(sites[0]["peers"]["recent"]["direct"]["overlap"], 1)
         self.assertFalse(match("PvT", sites[0]))
@@ -89,6 +127,9 @@ class ArchiveTests(unittest.TestCase):
             (root / "clone.sc2replay").write_text("first")
             scan(work, play, [root], 1)
             stamp = dest.stat().st_mtime_ns
+            with closing(sqlite3.connect(work / "archive.sqlite")) as db:
+                db.execute("update results set counts='{}'")
+                db.commit()
             seed("second")
             (root / "bad.SC2Replay").write_text("bad")
             scan(work, play, [root], 1)
@@ -97,7 +138,11 @@ class ArchiveTests(unittest.TestCase):
                 (stats["requested"], stats["processed"], stats["failed"]), (3, 3, 1)
             )
             self.assertEqual(stats["counts"]["other"]["sites"], 10)
+            self.assertEqual(stats["counts"]["other"]["direct_games_5"], 2)
             self.assertEqual(stamp, dest.stat().st_mtime_ns)
+            scan(work, play, [root], 1)
+            again = json.loads((work / "progress.json").read_text())
+            self.assertEqual(again["counts"], stats["counts"])
 
     def test_partial_vision_never_credits_an_unobserved_outcome(self):
         job = {"side": 1, "sha": "abc", "name": "A", "end": 300}

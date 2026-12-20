@@ -2005,6 +2005,19 @@ Read `progress.json` for processed games, failures, games with recoverable setup
 
 For each earlier loop, count separated sites by choosing the first coordinate in sorted order and keeping each subsequent point at least 32 map units from all retained centers. The count is conservative. `ticks_5` means five or more. An ongoing fight can appear at multiple loops. Measure uncertainty by game.
 
+### How many games have several comparable decisions at once?
+
+Use `counts.other` in `progress.json` once `processed` equals `requested`. This includes drills and self play. The archive backfills the following counts from saved sites on the first run. Each subsequent scan reuses the results until the reference set changes.
+
+| Counter suffix N from 1 to 5 | Games with at least N separated locations at one prior snapshot |
+|---|---|
+| `direct_games_N` | A unit target or credited kill follows at each location |
+| `recent_games_N` | All N also match direct examples from 2025 or 2026 |
+| `2024_games_N` | All N also match direct examples from 2024 |
+| `either_games_N` | Each location matches either reference group |
+
+The search checks all combinations up to five locations with centers at least 32 map units apart. Each game contributes once per threshold. Substitute `frames` for `games` to count qualifying snapshots. Missing counters mean zero on a completed scan. The columns overlap. The pro examples can come from different games. The later events can occur at different times and the tracker cannot establish visibility. Check the player observations below before scoring decisions. Use `counts.recent` and `counts.2024` for direct interactions within the reference games themselves.
+
 ### Verify player vision
 
 After inventory, stage matching builds and maps. The queue includes every Mothman side in self play and both sides when neither player has a Mothman name. Staging copies only those replays and the two worker scripts into the container input directory.
@@ -2014,6 +2027,8 @@ python3 -B tools/eval-loop/archive_vision.py --stage "$work" --maps "$arena/maps
 ```
 
 After staging has created `vision/in/queue.json`, start the capture workers once. Leave the shard count unchanged while workers are running. Use the same output folder on restart to reuse finished captures. The last command scores captures when their tracker records and pro references are available.
+
+The local scheduler allows the named `mothman-archive-` workers below to run alongside one match batch. It checks the image and the replay worker command. A regular SC2 game still blocks another batch.
 
 ```bash
 for i in 0 1 2 3

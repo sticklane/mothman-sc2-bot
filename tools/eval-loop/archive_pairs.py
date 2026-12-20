@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import time
 from collections import Counter, defaultdict
@@ -46,6 +47,50 @@ def recover(key, game, pairs):
         counts["sites"] += n
         counts[f"ticks_{min(n, 5)}"] += 1
     return sites, counts
+
+
+def separated(rows, limit):
+    """Largest subset up to limit. A greedy first point can block two others."""
+    best = []
+
+    def visit(chosen, remaining):
+        nonlocal best
+        if len(chosen) > len(best):
+            best = chosen
+        while len(best) < limit and len(chosen) + len(remaining) > len(best):
+            pick = remaining.pop()
+            visit(
+                chosen + [pick],
+                [r for r in remaining if math.dist(r["xy"], pick["xy"]) >= 32],
+            )
+
+    # Keep the first pair at a given center. Recompute after screening visibility.
+    unique = {}
+    for row in rows:
+        unique.setdefault(tuple(row["xy"]), row)
+    visit([], list(reversed(list(unique.values()))))
+    return best
+
+
+def direct_coverage(sites):
+    """Count each game once per threshold, even across many frames and tags."""
+    frames = defaultdict(lambda: defaultdict(list))
+    for site in sites:
+        if site["interaction"]["kind"] not in ("target", "kill"):
+            continue
+        centers = frames[site["loop"]]
+        centers["direct"].append(site)
+        for cohort in ("recent", "2024"):
+            if site.get("peers", {}).get(cohort, {}).get("direct"):
+                centers[cohort].append(site)
+                centers["either"].append(site)
+    counts = Counter(direct_games_1=0)
+    for centers in frames.values():
+        for label, rows in centers.items():
+            for n in range(1, len(separated(rows, 5)) + 1):
+                counts[f"{label}_games_{n}"] = 1
+                counts[f"{label}_frames_{n}"] += 1
+    return counts
 
 
 def matcher(groups):
@@ -136,6 +181,7 @@ def analyze(work, play, key, path, matchers, year=None):
     counts["orders_decoded" if orders else "tracker_only"] += 1
     if not year:
         compare(game, sites, counts, matchers)
+    counts.update(direct_coverage(sites))
     payload = {
         "sha": key,
         "players": game["names"],
@@ -161,8 +207,17 @@ def analyze(work, play, key, path, matchers, year=None):
 
 
 def worker(task):
-    key, path = task
+    key, path, backfill = task
     try:
+        if backfill:
+            # Reuse the existing comparisons when only the report changed.
+            with gzip.open(WORK / "sites" / (key + ".json.gz")) as stream:
+                game = json.load(stream)
+            if game["sha"] != key:
+                raise ValueError("cached replay identity mismatch")
+            counts = game["counts"]
+            counts.update(direct_coverage(game["sites"]))
+            return key, counts, ""
         _, _, counts = analyze(WORK, PLAY, key, path, MATCHERS)
         return key, counts, ""
     except Exception as exc:  # noqa: BLE001 - record each unreadable replay and continue
@@ -245,15 +300,24 @@ def scan(work, play, roots, workers):
     MATCHERS = {label: matcher(group) for label, group in groups.items()}
     revision = hashlib.sha256(json.dumps(refs, sort_keys=True).encode()).hexdigest()
     done = set()
+    backfill = set()
     for key, raw in db.execute(
         "select sha,counts from results where reference=? and error='' and cohort='other'",
         (revision,),
     ):
         if key in paths and (work / "sites" / (key + ".json.gz")).is_file():
-            done.add(key)
-            count("other", json.loads(raw), "")
+            counts = json.loads(raw)
+            if "direct_games_1" not in counts:
+                backfill.add(key)
+            else:
+                done.add(key)
+                count("other", counts, "")
     publish()
-    todo = [(k, p) for k, p in paths.items() if k not in years and k not in done]
+    todo = [
+        (k, p, k in backfill)
+        for k, p in paths.items()
+        if k not in years and k not in done
+    ]
     todo.sort(
         key=lambda item: (
             not (work / "pairs" / (item[0] + ".json")).exists(),

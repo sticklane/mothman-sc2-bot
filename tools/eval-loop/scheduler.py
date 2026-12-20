@@ -29,18 +29,37 @@ def utc():
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def occupied(native, line):
+    name, image, command = line.split("\t", 2)
+    # Archive observations run continuously alongside the evaluation queue.
+    if (
+        name.startswith("mothman-archive-")
+        and image == IMAGE
+        and command.startswith(
+            (
+                "-B /input/archive_vision.py --shard ",
+                "-B /study/archive_vision.py --shard ",
+            )
+        )
+    ):
+        return False
+    return name.lower().startswith(native.SC2_CONTAINER_NAME_PREFIXES) or any(
+        term in image.lower() for term in native.SC2_IMAGE_SUBSTRINGS
+    )
+
+
 def admission():
     native = daemon(BASE)
     rt = native.detect_container_runtime()
     if not rt:
         return "container runtime unavailable"
-    for args in (["ps", "-q"], ["image", "inspect", IMAGE]):
+    listing = ["ps", "--no-trunc", "--format", "{{.Names}}\t{{.Image}}\t{{.Command}}"]
+    for args in (["image", "inspect", IMAGE], listing):
         try:
             proc = subprocess.run(
                 [rt, *args],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=12,
             )
@@ -48,8 +67,11 @@ def admission():
                 return proc.stderr.strip()[-350:] or "runtime probe failed"
         except (OSError, subprocess.TimeoutExpired) as exc:
             return str(exc)
-    if native.count_active_sc2_containers(rt):
-        return "another SC2 container is active"
+    for line in proc.stdout.splitlines():
+        if line.count("\t") < 2:
+            return "incomplete container listing"
+        if occupied(native, line):
+            return "another SC2 container is active"
     return ""
 
 

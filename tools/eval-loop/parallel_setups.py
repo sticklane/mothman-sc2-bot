@@ -9,34 +9,12 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from archive_pairs import separated
 from archive_review import read, validated_frames
 from drill_comparison import RADIUS, dice, perspective, unit
 from pair_audit import STEP, active, on_screen, outcome, visible_context
 from play_review import HALLS, save
 from situations import STATIC
-
-
-def separated(rows, limit):
-    """Largest subset up to limit. A greedy first point can block two others."""
-    best = []
-
-    def visit(chosen, remaining):
-        nonlocal best
-        if len(chosen) > len(best):
-            best = chosen
-        while len(best) < limit and len(chosen) + len(remaining) > len(best):
-            pick = remaining.pop()
-            visit(
-                chosen + [pick],
-                [r for r in remaining if math.dist(r["xy"], pick["xy"]) >= 32],
-            )
-
-    # Keep the first pair at a given center. Recompute after screening visibility.
-    unique = {}
-    for row in rows:
-        unique.setdefault(tuple(row["xy"]), row)
-    visit([], list(reversed(list(unique.values()))))
-    return best
 
 
 def candidates(sites, count, cohorts):
@@ -87,6 +65,10 @@ def mine(root, count, cohorts):
     games = {}
     for sha, _, raw in records:
         stats = json.loads(raw)
+        if "direct_games_1" in stats:
+            group = "either" if len(cohorts) > 1 else cohorts[0]
+            if not stats.get(f"{group}_games_{count}"):
+                continue
         if (
             sum(
                 stats.get(f"{year}_{kind}_direct", 0)
