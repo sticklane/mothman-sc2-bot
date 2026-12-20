@@ -557,7 +557,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 319)
+        self.assertEqual(len(specs), 322)
         ladder = [s for s in specs if "ladder-defense" in s.patterns]
         self.assertEqual({s.id for s in ladder}, {
             "sc2-def-rd36-pvp-stalker-immortal-defense",

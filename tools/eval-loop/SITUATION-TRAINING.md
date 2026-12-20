@@ -237,6 +237,23 @@ job="$arena/eval-loop/runtime/checks/fronts-1049/recover.json"
 
 The output shows the local workers, evacuation state, saturation hold and commands. In this test the first Gather for all 11 Drones moved from loop 15560 to 15516. This diagnostic starts with a fresh standard runtime and skips from the opening to loop 15000. Commands do not affect later observations. Validate worker survival, harvest recovery and match results in real games before promotion.
 
+## Did anti-air arrive in time?
+
+Run the four Oracle defenses together to separate worker evacuation from Stalker positioning. The regular solo Oracle incident includes only the first two. The other two vary the starting positions of the same two Stalkers along the approach. Use a compiled snapshot and a new output directory.
+
+```bash
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --mode duel --opponent dummy --suite all --race all \
+  --map AcropolisAIE.SC2Map --step-size 4 --duel-seed 4827 --workers 3 \
+  --scenarios "$PWD/tools/arena-scenarios.json" \
+  --scenario-ids sc2-def-rd29-pvp-oracle-probe-recovery,sc2-def-oracle-paired-cover,sc2-def-oracle-nearby-stalkers,sc2-def-oracle-distant-stalkers \
+  --out "$study/arena.json" --save-replays-dir "$study/replays"
+```
+
+In a seeded duel, `start_like` requests the reference scenario's observed starting town hall. An explicit start file for a comparison across builds takes precedence. Keep all played games. Compare variants only when `same_start` is true. False indicates a mismatch and null indicates missing evidence, including a reference in a different shard.
+
+`mineral_defense_delta` subtracts the reference from the variant. Fewer workers lost and more minerals gathered are favorable. Mining uptime uses the order recorded by the game. Check the replay for the first shot, worker deaths before intercept, and whether the Oracle left or died. A held attack can still cost a mineral line. Check actual unit placement because the requested offsets can move on blocked terrain.
+
 ## When can miners safely return?
 
 Use a training replay to choose a decision that rarely gets repeated. In 5212281 raiders visibly withdrew. An earlier Gather command on the saved frames leaves two questions open. Will workers actually mine sooner? What happens if the raiders come back while the main is still under attack?

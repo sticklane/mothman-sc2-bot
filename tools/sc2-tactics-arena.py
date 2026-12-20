@@ -1761,6 +1761,7 @@ class SkirmishSpec:
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
     two_base_setup_loop: int = 0
     p2_hall_focus_loops: int | None = None
+    start_like: str = ""  # Use the observed spawn of a related paired duel.
 
 
 @dataclass
@@ -3338,6 +3339,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             home_workers=bool(fights and (sc.get("home_workers") or sc.get("allow_macro"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
+            start_like=sc.get("start_like", ""),
             paired_mining=sc.get("paired_mining", False),
             scout_depot=sc.get("scout_depot", False),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
@@ -3372,7 +3374,15 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
     seen_ids: set[str] = set()
     cats_present: set[str] = set()
     fast_core_cats: set[str] = set()
+    by_id = {s.id: s for s in specs}
     for s in specs:
+        if not isinstance(s.start_like, str):
+            errs.append(f"{s.id}: start_like requires a scenario ID")
+        elif s.start_like:
+            parent = by_id.get(s.start_like)
+            if (not parent or parent.start_like
+                    or (s.map, s.our_race, s.enemy_race) != (parent.map, parent.our_race, parent.enemy_race)):
+                errs.append(f"{s.id}: start_like needs an independent scenario on the same map and matchup")
         if s.id in seen_ids:
             errs.append(f"Duplicate scenario id: {s.id!r}")
         seen_ids.add(s.id)
@@ -4020,6 +4030,37 @@ def partition_duel_batches(
     return batches
 
 
+def run_related_duel(reference, spec, args, *params):
+    """Request the actual reference spawn unless a previous build already pins this drill."""
+    if reference is not None and spec.id not in args.paired_starts:
+        rows = reference.result().get("scenarios", [])
+        start = next((row.get("p1_start_xy") for row in rows if row.get("id") == spec.start_like), None)
+        if start:
+            args = argparse.Namespace(**vars(args))
+            args.paired_starts = {**args.paired_starts, spec.id: start}
+    return run_single_container(args, *params)
+
+
+def record_related_starts(specs, rows):
+    """Keep every played game. A forced final draw can still yield the other spawn."""
+    for spec in specs:
+        if not spec.start_like or spec.id not in rows:
+            continue
+        row = rows[spec.id]
+        reference = rows.get(spec.start_like, {})
+        xy = reference.get("p1_start_xy")
+        row["start_like"] = spec.start_like
+        row["same_start"] = xy == row["p1_start_xy"] if xy and row.get("p1_start_xy") else None
+        if row["same_start"] and row.get("scoring_mode") == reference.get("scoring_mode") == "mineral-defense":
+            # Keep casualties and income separate. A kill bonus can hide
+            # a damaged economy when both variants destroy the attacker.
+            row["mineral_defense_delta"] = {
+                key: row[key] - reference[key]
+                for key in ("workers_lost", "minerals_gathered", "mining_uptime_pct")
+                if isinstance(row.get(key), (int, float)) and isinstance(reference.get(key), (int, float))
+            }
+
+
 def launch_paired_duel(command, expected, launch):
     """Reject only unopened lobbies. The last attempt always plays."""
     rejected = []
@@ -4618,11 +4659,18 @@ def run_host_driver(args: argparse.Namespace) -> int:
         batch_keys: list[tuple[str, str, str, int, list[SkirmishSpec]]] = batches
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(batch_keys)))) as pool:
             futs = {}
-            for eff_map, r1, r2, b_idx, b_specs in batch_keys:
+            # Submit references first so one worker suffices even when a
+            # control appears earlier than its reference in the catalog.
+            references = {}
+            schedule = sorted(batch_keys, key=lambda b: bool(b[-1][0].start_like)) if paired else batch_keys
+            for eff_map, r1, r2, b_idx, b_specs in schedule:
                 m_slug = Path(eff_map).stem
                 btag = f"{r1}_vs_{r2}_b{b_idx}" if eff_map == args.map else f"{m_slug}_{r1}_vs_{r2}_b{b_idx}"
+                spec = b_specs[0]
                 fut = pool.submit(
-                    run_single_container,
+                    run_related_duel,
+                    references.get(spec.start_like) if paired else None,
+                    spec,
                     args,
                     r1,
                     save_replays_dir,
@@ -4632,6 +4680,8 @@ def run_host_driver(args: argparse.Namespace) -> int:
                     eff_map,
                     rev_meta,
                 )
+                if paired:
+                    references[spec.id] = fut
                 futs[fut] = (eff_map, r1, r2, b_idx, btag)
             sub_reports: dict[str, dict[str, Any]] = {}
             for fut in concurrent.futures.as_completed(futs):
@@ -4731,6 +4781,8 @@ def run_host_driver(args: argparse.Namespace) -> int:
                         )
                     )
 
+        if paired:
+            record_related_starts(matched_specs, by_id_res)
         all_scens = [by_id_res[s.id] for s in matched_specs if s.id in by_id_res] + extra_res
         sc2_wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
         report = _build_aggregate_report(args, all_scens, sc2_wall_ms, opp_mode)

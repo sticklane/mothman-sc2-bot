@@ -98,6 +98,64 @@ class TestTacticsArenaShardingAndStreaming(unittest.TestCase):
                          sorted(batch[-1][0].id for batch in batches))
         self.assertTrue(all(len(batch[-1]) == 1 for batch in batches))
 
+    def test_related_duel_uses_observed_spawn_without_mutating_other_jobs(self):
+        spec = SimpleNamespace(id="cover", start_like="raid")
+        reference = mock.Mock()
+        xy = [33.5, 138.5]
+        other = [142.5, 33.5]
+        reference.result.return_value = {"scenarios": [{"id": "raid", "p1_start_xy": xy}]}
+        args = argparse.Namespace(paired_starts={"another": other})
+        with mock.patch.object(self.arena, "run_single_container") as launch:
+            self.arena.run_related_duel(reference, spec, args, "Protoss")
+            self.assertEqual(launch.call_args.args[0].paired_starts, {"another": other, "cover": xy})
+            self.assertEqual(args.paired_starts, {"another": other})
+            args.paired_starts["cover"] = other
+            self.arena.run_related_duel(reference, spec, args, "Protoss")
+            self.assertEqual(launch.call_args.args[0].paired_starts["cover"], other)
+
+    def test_related_duel_reports_final_draw_and_missing_reference(self):
+        spec = SimpleNamespace(id="cover", start_like="raid")
+        rows = {"cover": {"p1_start_xy": [33.5, 138.5]}}
+        for xy, matched in ((None, None), ([142.5, 33.5], False), ([33.5, 138.5], True)):
+            if xy:
+                rows["raid"] = {"p1_start_xy": xy}
+            self.arena.record_related_starts([spec], rows)
+            self.assertIs(rows["cover"]["same_start"], matched)
+
+    def test_income_and_casualties_compare_only_matched_spawns(self):
+        spec = SimpleNamespace(id="cover", start_like="raid")
+        for xy, same in (([142.5, 33.5], False), ([33.5, 138.5], True)):
+            raid = dict(p1_start_xy=[33.5, 138.5], scoring_mode="mineral-defense",
+                        workers_lost=11, minerals_gathered=125, mining_uptime_pct=None)
+            cover = dict(raid, p1_start_xy=xy, workers_lost=2, minerals_gathered=535)
+            self.arena.record_related_starts([spec], {"raid": raid, "cover": cover})
+            if same:
+                self.assertEqual(cover["mineral_defense_delta"], {"workers_lost": -9, "minerals_gathered": 410})
+            else:
+                self.assertNotIn("mineral_defense_delta", cover)
+
+    def test_scheduled_mineral_controls_request_the_attacked_base(self):
+        by_id = {s.id: s for s in self.all_specs}
+        incidents = json.loads((REPO_ROOT / "tools/eval-loop/incidents.json").read_text())
+        paired = {"solo-oracle", "reaper-plateau", "air-evacuation", "cannon-pursuit"}
+        for incident in incidents:
+            if incident["id"] in paired:
+                self.assertEqual(by_id[incident["control"]].start_like, incident["scenario"])
+                paired.remove(incident["id"])
+        self.assertFalse(paired)
+
+    def test_oracle_controls_keep_other_factors_fixed(self):
+        by_id = {s.id: s for s in self.all_specs}
+        attack = by_id["sc2-def-rd29-pvp-oracle-probe-recovery"]
+        controls = [s for s in self.all_specs if s.start_like == attack.id]
+        self.assertEqual(len(controls), 3)
+        for control in controls:
+            for key in ("p2_units", "max_loops", "terrain", "scoring_mode", "pass_net_econ_min"):
+                self.assertEqual(getattr(control, key), getattr(attack, key))
+            self.assertEqual(control.p1_units[:-1], attack.p1_units)
+            self.assertEqual(control.p1_units[-1][:2], ("stalker", 2))
+        self.assertEqual(len({s.p1_units[-1][2:] for s in controls}), 3)
+
     def test_unplayed_lobby_retry_and_final_attempt(self):
         rejected = {"rejected_start": [142.5, 33.5]}
         played = {"scenarios": [{"winner": "MicroDummy"}]}
