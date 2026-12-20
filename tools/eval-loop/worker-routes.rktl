@@ -71,5 +71,13 @@
         (error 'scene "worker mismatch at ~a" tick))
       (and ((car data) x y (car target) (cadr target) #:include-workers? #t #:escaping? (not returning?))
            #t))))
-(write-json (hasheq 'motion motion? 'siege (and siege-zones #t) 'zones counts 'exposed results))
+(define report (hasheq 'motion motion? 'siege (and siege-zones #t) 'zones counts 'exposed results))
+;; A worker can reach the outside of the line while the raiders are
+;; standing between the mineral patch and the resource drop-off.
+(define (shuttle-risk row)
+  (match-define (list (list x y) (list tx ty)) (hash-ref row 'shuttle))
+  (define exposed? (car (hash-ref frames (hash-ref row 'tick))))
+  (and (or (exposed? x y tx ty #:include-workers? #t)
+           (exposed? tx ty x y #:include-workers? #t)) #t))
+(write-json (if returning? (hash-set report 'shuttle (map shuttle-risk rows)) report))
 (newline)

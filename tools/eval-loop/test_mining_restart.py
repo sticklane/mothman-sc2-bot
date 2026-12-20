@@ -2,6 +2,7 @@ import gzip
 import json
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,14 +28,17 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(recovery(frames, 16, [11], 900)["miners"], [])
 
     def test_no_double_booking_and_reassign_flexible_worker(self):
+        jobs = {1: {(8, 10), (9, 11)}, 2: {(8, 10)}, 3: {(8, 10)}}
+        self.assertEqual(slots(jobs, {8: [15, 16], 9: [9, 10]}, Counter()), 2)
+        self.assertEqual(slots(jobs, {8: [0, 16], 9: [0, 16]}, Counter({10: 1})), 2)
         self.assertEqual(
-            slots({1: {8, 9}, 2: {8}, 3: {8}}, {8: [15, 16], 9: [9, 10]}), 2
+            slots({w: {(8, 10)} for w in range(25, 50)}, {8: [0, 16]}, Counter()), 2
         )
 
     def test_count_once_and_require_path_and_clear_patch(self):
         e = {
             "workers": [
-                [2**32 + i, 0, 0, order]
+                [2**32 + i, 0, 0, order, 0]
                 for i, order in enumerate((0, 0, 0, 0, 16, 298))
             ],
             "halls": [[8, 6, 0, 16, 16], [9, 13, 0, 0, 1]],
@@ -46,7 +50,7 @@ class RestartTests(unittest.TestCase):
             routes = return_routes(None, e, {0, 1, 2, 3})
         self.assertEqual(rpc.call_args.args[1][0][2], [2.5, 0])
         f = {"economy": e, "tick": 1, "routes": routes}
-        self.assertEqual(len(checks({1: f})), 2)
+        self.assertEqual(len(list(checks({1: f}))), 2)
         blocked = {(1, 2**32 + 1, 18, 0), (1, 2**32 + 2, 1, 0), (1, 2**32 + 2, 18, 0)}
         p = probe(f, set(range(7)), blocked)
         self.assertEqual(
@@ -59,11 +63,16 @@ class RestartTests(unittest.TestCase):
                 "mining": 1,
                 "path": 3,
                 "clear": 2,
+                "cycle": 2,
                 "spare": 1,
                 "slots": 1,
             },
         )
         self.assertEqual(p["options"][0]["hall"], 9)
+        self.assertEqual(next(checks({1: f}))["shuttle"][1], [3.5, 0])
+        held = probe(f, {0}, blocked | {(1, 9, 7)})
+        self.assertEqual(held["counts"]["clear"], 1)
+        self.assertEqual(held["counts"]["slots"], 0)
         self.assertEqual(return_routes(None, dict(e, minerals=[]), {0}), [])
 
     def test_schedule_short_visit_and_missing_frame(self):
@@ -131,7 +140,7 @@ class RestartTests(unittest.TestCase):
             "routes": [],
             "economy": {
                 "tick": 464,
-                "workers": [[1, 0, 0, 0], [2, 0, 0, 0]],
+                "workers": [[1, 0, 0, 0, 0], [2, 0, 0, 0, 0]],
                 "minerals": [],
                 "halls": [],
             },

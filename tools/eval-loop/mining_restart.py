@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import json
+import math
 import shutil
 import subprocess
 from collections import Counter, defaultdict
@@ -104,23 +105,39 @@ def stage(source, work):
     return len(planned)
 
 
+def deposit(approach, hall):
+    """Intersect the patch approach ray with the near edge of the 5x5 hall."""
+    dx, dy = approach[0] - hall[0], approach[1] - hall[1]
+    span = max(abs(dx), abs(dy))
+    if span <= 2.5:
+        raise ValueError("mineral approach overlaps hall")
+    scale = 2.5 / span
+    return [hall[0] + scale * dx, hall[1] + scale * dy]
+
+
 def checks(samples):
-    groups = defaultdict(dict)
     for t, f in samples.items():
+        groups = defaultdict(dict)
         economy = f["economy"]
         workers = {w[0]: w[:3] for w in economy["workers"]}
         minerals = {m[0]: m[1:3] for m in economy["minerals"]}
-        for w, _, m, _, length in f["routes"]:
+        halls = {h[0]: h[1:3] for h in economy["halls"]}
+        for w, h, m, point, length in f["routes"]:
             if length > 0:
-                groups[(t, *minerals[m])][w] = workers[w]
-    return [
-        {"tick": t, "target": [x, y], "workers": list(ws.values())}
-        for (t, x, y), ws in groups.items()
-    ]
+                groups[h, m, tuple(point)][w] = workers[w]
+        for (h, m, point), ws in groups.items():
+            yield {
+                "tick": t,
+                "hall": h,
+                "mineral": m,
+                "target": minerals[m],
+                "workers": list(ws.values()),
+                "shuttle": [point, deposit(point, halls[h])],
+            }
 
 
 def screen(samples, folder, side, snapshot):
-    rows = checks(samples)
+    rows = list(checks(samples))
     job = {
         "folder": str(folder.resolve()),
         "side": side,
@@ -138,31 +155,44 @@ def screen(samples, folder, side, snapshot):
         timeout=120,
     )
     blocked = set()
-    for row, flags in zip(rows, json.loads(result.stdout)["exposed"], strict=True):
+    result_data = json.loads(result.stdout)
+    for row, flags, unsafe in zip(
+        rows, result_data["exposed"], result_data["shuttle"], strict=True
+    ):
+        if unsafe:
+            blocked.add((row["tick"], row["hall"], row["mineral"]))
         for w, flag in zip(row["workers"], flags, strict=True):
             if flag:
                 blocked.add((row["tick"], w[0], *row["target"]))
     return blocked
 
 
-def slots(options, halls):
-    """Maximum matching within one visit, respecting each hall's reported vacancy."""
-    reserved = {}
-
-    def assign(w, seen):
-        for h in sorted(options[w]):
+def slots(options, halls, occupied):
+    """Max flow from workers through individual mineral patches to halls."""
+    capacity = defaultdict(Counter)
+    for w, choices in options.items():
+        capacity["start"][w] = 1
+        for h, m in sorted(choices):
+            capacity[w][m] = 1
+            capacity[m][h] = max(0, 2 - occupied[m])
             used, ideal = halls[h]
-            for slot in range(max(0, ideal - used)):
-                key = h, slot
-                if key in seen:
-                    continue
-                seen.add(key)
-                if key not in reserved or assign(reserved[key], seen):
-                    reserved[key] = w
-                    return True
+            capacity[h]["end"] = max(0, ideal - used)
+
+    def augment(node, seen):
+        if node == "end":
+            return True
+        seen.add(node)
+        for other, room in capacity[node].items():
+            if room and other not in seen and augment(other, seen):
+                capacity[node][other] -= 1
+                capacity[other][node] += 1
+                return True
         return False
 
-    return sum(assign(w, set()) for w in options)
+    matched = 0
+    while augment("start", set()):
+        matched += 1
+    return matched
 
 
 def probe(f, tags, blocked):
@@ -170,9 +200,24 @@ def probe(f, tags, blocked):
     e = f["economy"]
     halls = {h[0]: h[3:] for h in e["halls"]}
     minerals = {m[0]: m[1:3] for m in e["minerals"]}
+    occupied = Counter(
+        target
+        for _, _, _, order, target, *_ in e["workers"]
+        if order in MINING and target in minerals
+    )
+    # Each patch feeds the closest completed hall. Otherwise overlapping
+    # resource radii could give the same patch four slots.
+    owner = (
+        {
+            m: min(e["halls"], key=lambda h: (math.dist(xy, h[1:3]), h[0]))[0]
+            for m, xy in minerals.items()
+        }
+        if halls
+        else {}
+    )
     routes = defaultdict(list)
     for w, h, m, _, length in f["routes"]:
-        if length > 0:
+        if length > 0 and owner[m] == h:
             routes[w].append((length, h, m))
     counts = Counter(workers=len(tags))
     examples = []
@@ -194,15 +239,23 @@ def probe(f, tags, blocked):
         if not clear:
             continue
         counts["clear"] += 1
-        spare = [(d, h, m) for d, h, m in clear if halls[h][0] < halls[h][1]]
+        cycle = [(d, h, m) for d, h, m in clear if (t, h, m) not in blocked]
+        if not cycle:
+            continue
+        counts["cycle"] += 1
+        spare = [
+            (d, h, m)
+            for d, h, m in cycle
+            if halls[h][0] < halls[h][1] and occupied[m] < 2
+        ]
         if spare:
             counts["spare"] += 1
-            options[w] = {h for _, h, _ in spare}
-        d, h, m = min(spare or clear)
+            options[w] = {(h, m) for _, h, m in spare}
+        d, h, m = min(spare or cycle)
         examples.append(
             {"worker": w, "hall": h, "patch": m, "distance": d, "spare": bool(spare)}
         )
-    counts["slots"] = slots(options, halls)
+    counts["slots"] = slots(options, halls, occupied)
     return {"tick": t, "counts": dict(counts), "options": examples, "halls": halls}
 
 
