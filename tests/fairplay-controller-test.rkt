@@ -3512,6 +3512,44 @@
     (check-equal? (run 220 8.0 '(5 6 7 8) 16) '((5 6 7 8)))
     (check-equal? (run 260 9.0 (range 1 9) 16) '()))
 
+  (test-case "Mode switches keep a mixed selection only for a complete two-type Tab"
+    (define (follow-up race kind ability actors #:third? [third? #f])
+      (define sb (make-selection-batcher))
+      (define army '(1 2 3 4 5 6))
+      (define fp
+        (build-frame-perception
+         100 (for/list ([tag army])
+               (hasheq 'id tag 'type
+                       (cond [(<= tag 2) kind]
+                             [(and third? (= tag 3)) 'marauder]
+                             [else (case race [(Protoss) 'zealot] [(Zerg) 'roach] [else 'marine])])
+                       'x 80.0 'y 80.0 'hp 100 'max-hp 100))
+         '() '() '() #:race race))
+      (selection-batcher-bind-group! sb 1 army)
+      (define (issue frame cap tags id)
+        (map fairplay-unit-cmd-unit-tags
+             (step-selection-batcher!
+              sb (make-pro-fairplay-profile race #:rolling-60s-apm-cap cap) fp frame
+              (list (make-intent-cmd #:source 'tactical-viewport #:unit-tags tags
+                                     #:squad-or-group-id 'main-army #:ability-id id
+                                     #:target-kind (if (= id 16) 'point 'none)
+                                     #:target-x 90.0 #:target-y 90.0))
+              #:in-view? (lambda (_) #f))))
+      ;; Recall, Tab and cast. A failed attempt consumes no selection.
+      (check-equal? (issue 100 2.0 actors ability) '())
+      (check-equal? (issue 120 3.0 actors ability) (list actors))
+      (check-equal? (selection-batcher-total-apm-events sb) 3)
+      (issue 140 4.0 army 16))
+    (for ([race '(Terran Terran Terran Terran Protoss Protoss Zerg Zerg)]
+          [kind '(siege-tank siege-tank-sieged widow-mine widow-mine-burrowed
+                  warp-prism warp-prism-phasing lurker-mp lurker-mp-burrowed)]
+          [ability '(388 390 2095 2097 1528 1530 2108 2110)])
+      (check-equal? (follow-up race kind ability '(1 2)) '((1 2 3 4 5 6))))
+    ;; All of these require isolating portraits, then recalling the army.
+    (check-equal? (follow-up 'Terran 'siege-tank 388 '(1)) '())
+    (check-equal? (follow-up 'Terran 'siege-tank 388 '(1 2) #:third? #t) '())
+    (check-equal? (follow-up 'Zerg 'lurker-mp 3661 '(1 2)) '()))
+
   (test-case "A spare key remembers a visible wing until a producer needs it"
     (define sb (make-selection-batcher))
     (define tags (range 1 9))

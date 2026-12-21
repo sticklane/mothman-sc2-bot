@@ -1825,10 +1825,23 @@
     [(253) 'marauder] ; sc2-constant: Marauder Stim
     [else #f]))
 
+;; Only the matching form can take each mode command. Generic Burrow
+;; can affect other types, so it still needs an isolated selection.
+(define (mode-subgroup? cmd type)
+  (case (fairplay-unit-cmd-ability-id cmd)
+    [(388) (eq? type 'siege-tank)] ; sc2-constant: Siege Mode
+    [(390) (eq? type 'siege-tank-sieged)] ; sc2-constant: Unsiege
+    [(1528) (eq? type 'warp-prism)] ; sc2-constant: Phasing Mode
+    [(1530) (eq? type 'warp-prism-phasing)] ; sc2-constant: Transport Mode
+    [(2095) (eq? type 'widow-mine)] ; sc2-constant: Burrow Mine
+    [(2097) (eq? type 'widow-mine-burrowed)] ; sc2-constant: Unburrow Mine
+    [(2108) (memq type '(lurker lurker-mp))] ; sc2-constant: Burrow Lurker
+    [(2110) (memq type '(lurker-burrowed lurker-mp-burrowed))] ; sc2-constant: Unburrow Lurker
+    [else #f]))
+
 ;; A type-specific command leaves the rest of the selection intact.
-;; Only model one Tab when both types are known and every member of
-;; the requested type receives the order. A partial type, Move or
-;; Attack still needs a separate selection via the portrait panel.
+;; With more than two types, isolating a portrait is cheaper than
+;; budgeting a full Tab cycle without knowing the subgroup order.
 (define (subgroup-selection sb fp cmd training-batches ordinary-cost)
   (define tags (fairplay-unit-cmd-unit-tags cmd))
   (define (kind t) (normalize-unit-sym (rec-sym (fp-ally-unit-by-tag fp t))))
@@ -1836,27 +1849,29 @@
   (define tab?
     (and (eq? (fairplay-unit-cmd-target-kind cmd) 'none)
          (or (eq? (stim-type cmd) type)
+             (mode-subgroup? cmd type)
              (and (packable-producer? type)
                   (for/or ([p (in-list training-batches)]) (eq? cmd (cdr p)))))))
-  (define (complete? members)
+  (define (complete? members one-tab?)
     (and (not (eq? type 'unknown))
          (> (length members) (length tags))
          (let-values ([(ours rest) (partition (lambda (t) (eq? type (kind t))) members)])
            (and (equal? tags ours)
                 (let ([other (kind (car rest))])
-                  (and (not (eq? other 'unknown))
-                       (andmap (lambda (t) (eq? other (kind t))) rest)))))))
+                  (for/and ([t (in-list rest)])
+                    (define k (kind t))
+                    (and (not (eq? k 'unknown)) (or (not one-tab?) (eq? other k)))))))))
   (define active (selection-batcher-active-selection-tags sb))
   (cond
-    [(and (or tab? (> ordinary-cost 2)) (complete? active))
-     (if tab?
-         (values active type (if (eq? type (selection-batcher-focused-type sb)) 1 2))
-         (values tags #f 2))] ; physics: isolate by portrait, then issue the order
+    [(and tab? (complete? active #t))
+     (values active type (if (eq? type (selection-batcher-focused-type sb)) 1 2))]
+    [(and (> ordinary-cost 2) (complete? active #f))
+     (values tags #f 2)] ; physics: isolate by portrait, then issue the order
     [else
      (define recalled
        (and tab? (>= ordinary-cost 3) ; physics: recall, Tab, command
             (for/first ([members (in-vector (selection-batcher-control-groups sb))]
-                        #:when (complete? members)) members)))
+                        #:when (complete? members #t)) members)))
      (if recalled (values recalled type 3) (values tags #f ordinary-cost))]))
 
 ;; The wire needs separate Stim orders for Marines and Marauders. When
