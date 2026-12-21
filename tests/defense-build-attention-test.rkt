@@ -101,3 +101,51 @@
     ;; A normal visit still becomes possible when the rolling count falls.
     (check-equal? (run 'spore-crawler #:change region)
                   (run 'spore-crawler #:tier 'T2-macro #:change region))))
+
+;; The placement is already in view. Centering on it would fit both
+;; points, but the current camera still excludes the ungrouped worker.
+(for ([race '(Zerg Protoss Terran)]
+      [worker '(drone probe scv)]
+      [building '(spawning-pool gateway barracks)])
+  (test-case (format "Visit the offscreen ~a before placing a visible ~a" worker building)
+    (define ctrl (make-human-attention-controller #:initial-cam-x 42.0 #:initial-cam-y 32.0))
+    (define pending
+      (macro-order->intent-cmds
+       (macro-order 'build building 1 'worker 'auto #f '(38.5 . 32.0) 'T1-core 'production)
+       '(101) #:target-xy (cons 38.5 32.0)))
+    (define sent #f)
+    (define saw-worker? #f)
+    (for ([frame (in-range 910 990 4)] #:break sent)
+      (define fp
+        (build-frame-perception frame (list (hasheq 'id 101 'type worker 'x 28.0 'y 32.0))
+                                '() '() '() #:race race))
+      (define out (step-human-attention-controller! ctrl fp frame pending '()))
+      (define fb (fairplay-step-result-feedback out))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands out))])
+        (check-true saw-worker?)
+        (check-true (attention-feedback-fixation-ready? fb))
+        (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(101))
+        (check-equal? (fairplay-unit-cmd-ability-id cmd) (intent-cmd-ability-id (car pending)))
+        (check-equal? (fairplay-unit-cmd-target-x cmd) 38.5)
+        (set! sent #t))
+      (set! saw-worker? (in-fairplay-viewport? (attention-feedback-cam-x fb)
+                                              (attention-feedback-cam-y fb) 28.0 32.0)))
+    (check-true sent)))
+
+(test-case "A partial builder dispatch binds only workers sent from the screen"
+  (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+  (define fp
+    (build-frame-perception
+     112 (for/list ([tag '(101 102 103)] [x '(32.0 90.0 33.0)])
+           (hasheq 'id tag 'type 'scv 'x x 'y 32.0))
+     '() '() '() #:race 'Terran))
+  (attention-controller-bind-control-group! ctrl 9 '(103))
+  (define depart
+    (make-intent-cmd #:source 'macro-build #:priority 2 #:squad-or-group-id 'base-build
+                     #:unit-tags '(101 102) #:ability-id 16 #:target-kind 'point
+                     #:target-x 110.0 #:target-y 110.0))
+  (define result (step-human-attention-controller! ctrl fp 112 (list depart) '()))
+  (check-equal? (map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands result))
+                '((101)))
+  (define groups (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback result)))
+  (check-equal? (sort (hash-ref groups 9 '()) <) '(101 103)))

@@ -1701,8 +1701,13 @@
                [(command-center-flying orbital-command-flying) 4] ; governor-param: town halls
                [else #f]))
            (and ok? slot
-                (not (in-fairplay-viewport? ax ay x y 23.0 15.0)) ; physics: co-screen actor and target
                 (cond
+                  ;; A visible placement can still leave the unbound builder
+                  ;; beyond the screen edge. Ask for the source in that case.
+                  [(in-fairplay-viewport? ax ay x y 23.0 15.0) ; physics: co-screen actor and target
+                   (and (in-fairplay-viewport? cam-x0 cam-y0 ax ay)
+                        (not (in-fairplay-viewport? cam-x0 cam-y0 x y 23.0 15.0)) ; physics: selectable inset
+                        (cons x y))]
                   [(and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y 23.0 15.0)) ; physics: viewport inset
                    (selection-batcher-bind-group! sb slot (list t) #:append? #t)
                    #f]
@@ -2221,11 +2226,25 @@
                       (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))
                 #t)))
     (for ([(grp it) (in-hash pending-minimap)])
-      (when (for/or ([tag (in-list (intent-cmd-unit-tags it))])
-              (hash-ref clicks
-                        (list tag (intent-cmd-ability-id it) (intent-cmd-queue? it)
-                              (intent-cmd-target-x it) (intent-cmd-target-y it))
-                        #f))
+      (define (sent? tag)
+        (hash-ref clicks
+                  (list tag (intent-cmd-ability-id it) (intent-cmd-queue? it)
+                        (intent-cmd-target-x it) (intent-cmd-target-y it))
+                  #f))
+      (when (ormap sent? (intent-cmd-unit-tags it))
+        ;; Keep departing builders selectable during a simultaneous home
+        ;; defense. Only append workers actually sent from the current view.
+        (when (and fp-live-units? (eq? (intent-cmd-source it) 'macro-build)
+                   (= (intent-cmd-ability-id it) 16)) ; physics: MOVE
+          (define builders
+            (for/list ([tag (in-list (intent-cmd-unit-tags it))]
+                       #:when (and (sent? tag)
+                                   (not (set-member? post-bound-tags-set tag))
+                                   (in-command-view? tag)
+                                   (memq (fp-rec-sym (hash-ref post-ally-bt tag #f)) '(scv drone probe))))
+              tag))
+          (when (pair? builders)
+            (selection-batcher-bind-group! sb 9 builders #:append? #t))) ; governor-param: worker hotkey
         (selection-batcher-mark-minimap-used! sb grp frame))))
 
   ;; 6c. Increment shift-queue minimap burst counter ONLY for distinct queued waypoints
