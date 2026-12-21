@@ -24,7 +24,14 @@ class RolloutTests(unittest.TestCase):
             "source": "new",
         }
         release.save(self.state / "trial.json", self.trial)
-        self.paired = {"pairs": 48, "eligible": True, "reasons": []}
+        self.paired = {
+            "pairs": 48,
+            "eligible": True,
+            "reasons": [],
+            "gained": 8,
+            "lost": 1,
+            "excluded": {},
+        }
         self.live = {"uploads": self.uploads, "eligible": True, "reasons": []}
         for name, ret in [
             ("release.gameplay", "other"),
@@ -72,6 +79,46 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.advance(), "hold")
         with patch("rollout.release.gameplay", return_value="new"):
             self.assertEqual(self.advance(), "hold")
+        self.assertFalse(read(self.state / "trial.json")["qualified"])
+
+    def test_impossible_finish_retires_candidate_without_a_release(self):
+        self.paired.update(
+            pairs=46,
+            gained=5,
+            lost=4,
+            eligible=False,
+            reasons=["need games"],
+            excluded={"invalid_pairs": 8},
+        )
+        rollout.after_batch(self.state)
+        report = read(self.state / "decision.json")
+        self.assertAlmostEqual(report["best_case_p_value"], 562 / 2048)
+        self.assertFalse(report["eligible"])
+        self.assertFalse(report["trial"]["active"])
+        self.assertFalse(report["trial"]["qualified"])
+        self.assertIn("cannot pass", read(self.state / "status.json")["message"])
+        with patch("rollout.release.gameplay", return_value="new"):
+            self.assertEqual(self.advance(), "hold")
+        self.paired.update(pairs=0, gained=0, lost=0)
+        with patch("rollout.freeze", return_value=Path("next")):
+            self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json")["candidate"], "next")
+
+    def test_timer_can_reject_but_never_qualify_early(self):
+        self.paired.update(
+            pairs=47, gained=4, lost=0, eligible=False, reasons=["need games"]
+        )
+        self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json"), self.trial)
+        self.paired.update(gained=8)
+        self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json"), self.trial)
+        self.paired.update(gained=3, excluded={"unreadable_or_mismatched": 1})
+        self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json"), self.trial)
+        self.paired.update(excluded={})
+        self.assertEqual(self.advance(), "hold")
+        self.assertFalse(read(self.state / "trial.json")["active"])
         self.assertFalse(read(self.state / "trial.json")["qualified"])
 
     def test_out_of_band_release_holds(self):

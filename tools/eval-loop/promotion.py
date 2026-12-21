@@ -11,6 +11,7 @@ from progress import ARMS, LADDER
 
 RACES = ("Protoss", "Terran", "Zerg")
 ENTRIES = tuple("Mothman-" + r + "2" for r in "PTZX")
+SIGN_ALPHA = 0.05
 FIXTURE = ("bot1", "bot2", "map", "random_seed")
 
 
@@ -102,6 +103,12 @@ def _stats(scores):
     }
 
 
+def sign_tail(gained, lost):
+    """One-sided exact sign test on pairs with a change in score."""
+    n = gained + lost
+    return sum(math.comb(n, i) for i in range(gained, n + 1)) / (2**n)
+
+
 def evaluate(
     runtime: Path,
     candidate: str,
@@ -110,7 +117,7 @@ def evaluate(
     min_pairs=24,
     min_per_race=4,
     max_race_loss=0.05,
-    alpha=0.05,
+    alpha=SIGN_ALPHA,
     limit=None,
     min_per_entry=0,
     include_fixtures=False,
@@ -200,8 +207,7 @@ def evaluate(
             reasons.append(f"{race} regressed by {-stats['delta']:.1%}")
     # One-sided exact sign test on discordant pairs only. Also require
     # positive mean points because a draw changes the score by half a point.
-    n = overall["gained"] + overall["lost"]
-    p = sum(math.comb(n, i) for i in range(overall["gained"], n + 1)) / (2**n)
+    p = sign_tail(overall["gained"], overall["lost"])
     if p > alpha or (overall["delta"] or 0) <= 0:
         reasons.append("Insufficient evidence of paired superiority")
     return dict(

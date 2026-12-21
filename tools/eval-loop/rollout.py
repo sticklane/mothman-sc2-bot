@@ -13,7 +13,7 @@ from loop import read, require
 from scorecard import utc_time
 from trial_games import COVERAGE
 
-# Decide once at a fixed sample size. Dashboard refreshes do not add more looks.
+# Only the full fixed sample can qualify. A partial sample can rule out a pass.
 SAMPLE = 48
 TRIAL_NAMES = {name + "2" for name in release.BASE}
 
@@ -36,18 +36,40 @@ def decision(state, trial, reference):
         reasons.append("Live entries changed during testing. Reconcile the reference.")
     if trial["baseline"] != reference["snapshot"]:
         reasons.append("Reference snapshot changed")
+    # Each additional gain can only decrease the upper tail. A loss can
+    # only increase it, and a tie leaves it unchanged. Never project over
+    # unreadable runs that could later change the set of accepted pairs.
+    remaining = SAMPLE - local["pairs"]
+    bound = None
+    if (
+        trial.get("active")
+        and 0 < remaining < SAMPLE
+        and not local["excluded"].get("unreadable_or_mismatched")
+    ):
+        best = promotion.sign_tail(local["gained"] + remaining, local["lost"])
+        if best > promotion.SIGN_ALPHA:
+            bound = best
+            reasons.insert(
+                0,
+                f"Stopped. The challenger cannot pass even with gains in all "
+                f"remaining pairs (best possible p = {best:.4f}).",
+            )
     return {
         "local": local,
         "exposure": live,
         "reasons": reasons,
         "eligible": not reasons,
+        **({"best_case_p_value": bound} if bound is not None else {}),
     }
 
 
 def record(state, trial, reference):
     report = decision(state, trial, reference)
     local = report["local"]
-    if local["pairs"] >= SAMPLE:
+    if "best_case_p_value" in report:
+        trial.update(active=False, qualified=False)
+        release.save(state / "trial.json", trial)
+    elif local["pairs"] >= SAMPLE:
         trial.update(active=False, qualified=local["eligible"])
         release.save(state / "trial.json", trial)
     release.save(state / "decision.json", dict(**report, trial=trial, at=release.now()))
@@ -72,7 +94,7 @@ def after_batch(state):
             f"Paired SC2 games · {local['pairs']}/{SAMPLE} complete · "
             f"{local['gained']} improved and {local['lost']} worsened. "
         )
-        if local["pairs"] < SAMPLE:
+        if local["pairs"] < SAMPLE and trial["active"]:
             message += "Keeping the same two builds for the next batch."
         elif report["reasons"]:
             message += report["reasons"][0]
