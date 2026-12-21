@@ -9130,7 +9130,7 @@
                       (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-build))
                                   macro-cam-bids)))
              (set! macro-cam-bids
-                   (cons (fp2:camera-bid 'base-build (* 0.5 (+ wx c-tx)) (* 0.5 (+ wy c-ty)) 0.88 #f 12) ; governor-param: pre-fixate camera before 100M
+                   (cons (fp2:build-preview-bid 'base-build (* 0.5 (+ wx c-tx)) (* 0.5 (+ wy c-ty)) 0.88 #f 12) ; governor-param: pre-fixate before resources arrive
                          macro-cam-bids)))
            (when (and (> d-rem 2.5) ; physics: >2.5t not yet standing at build pad
                       (memv (safe-nonneg-int (hash-ref w-rec 'order-ability-id 0) 0)

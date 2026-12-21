@@ -482,6 +482,16 @@ class ConcurrentTests(unittest.TestCase):
 
         self.assertEqual(pair()[1]["excluded"], "")
         self.assertEqual(pair()[1]["swap_ours"], "2 marauder")
+        for resource in ("minerals", "vespene"):
+            target = f"p1_{resource}_target"
+            actual = f"p1_fight_start_{resource}"
+            first.update({target: 95, actual: 95})
+            second.update({target: 95, actual: 100})
+            self.assertEqual(pair()[0]["excluded"], actual)
+            del second[actual]
+            self.assertEqual(pair()[1]["excluded"], actual)
+            second[actual] = 95
+            self.assertEqual(pair()[0]["excluded"], "")
         b[1]["positions"][0].pop()
         self.assertEqual(pair()[0]["excluded"], "field rosters")
         b[0]["positions"] = []

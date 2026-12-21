@@ -65,6 +65,24 @@
   (test-suite
    "Wave 77 First-Principles Pro Fair-Play & Event-Driven Scheduler Suite"
 
+   (test-case "An unfunded preview waits through combat without losing the builder's place"
+     (define profile (make-pro-fairplay-profile 'Terran))
+     (define fight (camera-bid 'main-army 32.0 32.0 1.08 #t 28))
+     (define preview (build-preview-bid 'base-build 90.0 90.0 0.88 #f 12))
+     (define funded (camera-bid 'base-build 90.0 90.0 0.88 #f 12))
+     (define (first-visit build battles)
+       (define sched (make-camera-scheduler #:initial-region 'main-army))
+       (for/first ([frame (in-range 4 145 4)]
+                   #:when (begin
+                            (step-camera-scheduler! sched profile frame
+                                                    (cons (build frame) battles))
+                            (= (camera-scheduler-cam-x sched) 90.0)))
+         frame))
+     (check-false (first-visit (lambda (_) preview) (list fight)))
+     (check-true (exact-positive-integer? (first-visit (lambda (_) preview) '())))
+     (check-true (< (first-visit (lambda (_) funded) (list fight)) 100))
+     (check-equal? (first-visit (lambda (f) (if (< f 100) preview funded)) (list fight)) 100))
+
    (test-case "W77-1: Event-driven task-completion camera release at 8f (357ms) vs continuous battle hold"
      (check-equal? FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 8)
      (check-equal? FAIRPLAY-POST-TASK-EXIT-LOOPS 4)

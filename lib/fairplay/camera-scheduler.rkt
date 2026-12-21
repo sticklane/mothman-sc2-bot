@@ -20,6 +20,7 @@
          "fairplay-types.rkt")
 
 (provide camera-scheduler?
+         build-preview-bid
          staged-idle-transfer-bid
          delayed-defense-bid
          make-camera-scheduler
@@ -70,6 +71,7 @@
 (struct delayed-worker-bid camera-bid () #:transparent)
 (struct staged-idle-transfer-bid delayed-worker-bid () #:transparent)
 (struct delayed-defense-bid delayed-worker-bid () #:transparent)
+(struct build-preview-bid camera-bid () #:transparent)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -738,6 +740,10 @@
     (define combat-permits-reg?
       (cond
         [(or active-nova-focus-hold? offscreen-nova-crisis?) #f]
+        ;; Keep the wait age for a builder approaching the site, but
+        ;; don't interrupt a fight before the build can be issued.
+        [(and (build-preview-bid? b)
+              (or active-combat-crisis? offscreen-combat-crisis?)) #f]
         [worker-ready? #t]
         [starved-unbound-sync-ready? #t]
         [combat-expand-glance-ready? #t]

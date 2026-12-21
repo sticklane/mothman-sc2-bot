@@ -25,6 +25,7 @@
          "../tactics/tactics-types.rkt")
 
 (provide (all-from-out "fairplay-types.rkt")
+         build-preview-bid
          current-attention-observer
          attention-controller?
          make-human-attention-controller

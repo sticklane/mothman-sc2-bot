@@ -314,6 +314,15 @@ def mismatch(left, right, *, swap=False):
             return field
     if not left["duel_seed"] or not left["p1_start_xy"]:
         return "missing seed or spawn"
+    # A final mining trip can overshoot the setup target and make a build
+    # affordable on only one side. Legacy runs without a bank omit both keys.
+    for resource in ("minerals", "vespene"):
+        target = f"p1_{resource}_target"
+        actual = f"p1_fight_start_{resource}"
+        if any(target in game or actual in game for game in (left, right)):
+            for field in (target, actual):
+                if left.get(field) is None or left[field] != right.get(field):
+                    return field
     for i, (a, b) in enumerate(
         zip(left["concurrent"]["fights"], right["concurrent"]["fights"], strict=True)
     ):
