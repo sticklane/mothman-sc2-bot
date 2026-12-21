@@ -2641,10 +2641,23 @@ not observe individual Tab presses or simulate their exact timing.
 
 When a group spans fronts, the controller can save visible units from
 the army, home defense or reinforcements on an empty key from 5 through
-8. The original group stays intact. Regular bindings reclaim those keys.
+8. The original group stays intact. When a new production building
+would displace a saved army, it can join another production key with
+at most two building types. Only buildings in the current view can
+join. If no compatible key exists, the building reclaims its usual key.
 The controller compares a single recall and portrait edits with combining
 saved groups. Count the actions spent saving each group as well as the
 actions spent recalling it.
+
+On a two-type key, the controller keeps the selection through complete
+Stim subgroups and individual training orders from a unique producer of
+its type. For example, training from a Barracks and a Starport on the
+same key costs up to five inputs. The controller budgets a recall, a
+possible Tab to the first type, a train command, Tab and the second
+train command. Two Barracks on the key would require a separate selection
+to address one specific Barracks. A Move for one type also needs a
+portrait click, which changes the selection. A rejected order leaves
+both the selection and the focused type alone.
 
 For example, suppose four Marines and two Marauders at one fight all
 need Stim. A box selection, one Stim press per type and Tab cost four

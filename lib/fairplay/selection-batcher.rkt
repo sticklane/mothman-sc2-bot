@@ -103,6 +103,7 @@
 
 (struct selection-batcher
   (active-selection-tags
+   focused-type                ;; last Tab focus within the active selection
    wing-keys                   ;; spare hotkey -> parent army, defense or reinforcement group
    control-groups              ;; 10-element vector of sorted tag lists (0..9)
    apm-event-log               ;; list of (cons frame cost) within 1344 loops
@@ -138,6 +139,7 @@
 (define (make-selection-batcher)
   (selection-batcher
    '()
+   #f
    (make-hasheqv)
    (make-vector 10 '()) ; physics: SC2 10 control groups 0..9
    '()
@@ -170,6 +172,7 @@
 
 (define (reset-selection-batcher! sb)
   (set-selection-batcher-active-selection-tags! sb '())
+  (set-selection-batcher-focused-type! sb #f)
   (hash-clear! (selection-batcher-wing-keys sb))
   (for ([i (in-range 10)]) ; physics: clear control groups 0..9
     (vector-set! (selection-batcher-control-groups sb) i '()))
@@ -462,6 +465,9 @@
     [(hash? excl) (and (hash-ref excl t #f) #t)]
     [else #f]))
 
+(define (packable-producer? type)
+  (memq type '(barracks factory starport gateway warp-gate warpgate robotics-facility stargate)))
+
 ;; Prunes dead units and binds new ally structures/units ONLY when they lie inside
 ;; the currently fixated 24x18 camera viewport (never globally sweeping off-screen!).
 (define (selection-batcher-sync-onscreen-groups!
@@ -499,18 +505,33 @@
             (selection-batcher-bind-group! sb cg-idx onscreen-tags #:append? #t))))
       ;; CG 4: TownHalls
       (bind-entries! (frame-perception-ally-ths fp) 4)
+      ;; Keep a saved wing when another production key has room for a
+      ;; second type. Never mix an army into the production selection.
+      (define (producer-slot slot t sym)
+        (define (members k) (vector-ref cgs k))
+        (define production-keys '(5 6 7)) ; governor-param: normal production keys
+        (define (fits? k)
+          (define types
+            (cons sym (for/list ([tag (in-list (members k))])
+                        (normalize-unit-sym (rec-sym (fp-ally-unit-by-tag fp tag))))))
+          (and (andmap packable-producer? types)
+               (<= (length (remove-duplicates types)) 2))) ; physics: one Tab
+        (or (for/first ([k (in-list production-keys)] #:when (memv t (members k))) k)
+            (and (hash-has-key? (selection-batcher-wing-keys sb) slot)
+                 (pair? (members slot))
+                 (for/first ([k (in-list production-keys)]
+                             #:when (and (pair? (members k))
+                                         (not (hash-has-key? (selection-batcher-wing-keys sb) k))
+                                         (fits? k)))
+                   k))
+            slot))
       ;; CG 5..7: Production buildings partitioned by role
       (when (list? (frame-perception-ally-prod-bldgs fp))
         (for ([e (in-list (frame-perception-ally-prod-bldgs fp))])
           (define t (rec-tag e))
           (define-values (ex ey ok?) (rec-xy e))
           (when (and (> t 0) ok? (real-placed-rec? e) (in-fairplay-viewport? cam-x cam-y ex ey))
-            (define raw-sym (rec-sym e))
-            (define sym
-              (cond
-                [(symbol? raw-sym) raw-sym]
-                [(string? raw-sym) (string->symbol (string-downcase raw-sym))]
-                [else 'unknown]))
+            (define sym (normalize-unit-sym (rec-sym e)))
             (define slot
               (cond
                 [(memq sym '(barracks barracks-techlab barracks-tech-lab barracks-reactor gateway warp-gate warpgate)) 5] ; governor-param: CG 5 primary infantry/gateway + attached addons
@@ -518,7 +539,7 @@
                 [(memq sym '(starport starport-techlab starport-tech-lab starport-reactor stargate)) 7] ; governor-param: CG 7 air + attached addons
                 [else #f]))
             (when slot
-              (selection-batcher-bind-group! sb slot (list t) #:append? #t)))))
+              (selection-batcher-bind-group! sb (producer-slot slot t sym) (list t) #:append? #t)))))
       ;; CG 8: Tech & upgrade buildings
       (bind-entries! (frame-perception-ally-tech-bldgs fp) 8)
       ;; CG 5 (Zerg): On-screen Queens (dedicated Inject/Creep/AA CG)
@@ -1356,7 +1377,7 @@
                                          (intent-cmd-queue? it)))
                 out)))
 
-  out)
+  (values out training-batches))
 
 (define (canonicalize-pt-dedup-ability ab-id)
   (if (memv ab-id '(16 19 3666)) 16 ab-id)) ; physics: canonicalize Move/Scan-Move/Smart-Move point signature
@@ -1788,17 +1809,52 @@
                 (for/list ([t (in-list remote)]) (car (hash-ref slots t)))) <))
        (apply min (map cost (if (member combined common) common (cons combined common))))])))
 
+(define (stim-type cmd)
+  (case (fairplay-unit-cmd-ability-id cmd)
+    [(380) 'marine] ; sc2-constant: Marine Stim
+    [(253) 'marauder] ; sc2-constant: Marauder Stim
+    [else #f]))
+
+;; A type-specific command leaves the rest of the selection intact.
+;; Only model one Tab when both types are known and every member of
+;; the requested type receives the order. A partial type, Move or
+;; Attack still needs a separate selection via the portrait panel.
+(define (subgroup-selection sb fp cmd training-batches ordinary-cost)
+  (define tags (fairplay-unit-cmd-unit-tags cmd))
+  (define (kind t) (normalize-unit-sym (rec-sym (fp-ally-unit-by-tag fp t))))
+  (define type (kind (car tags)))
+  (define tab?
+    (and (eq? (fairplay-unit-cmd-target-kind cmd) 'none)
+         (or (eq? (stim-type cmd) type)
+             (and (packable-producer? type)
+                  (for/or ([p (in-list training-batches)]) (eq? cmd (cdr p)))))))
+  (define (complete? members)
+    (and (not (eq? type 'unknown))
+         (> (length members) (length tags))
+         (let-values ([(ours rest) (partition (lambda (t) (eq? type (kind t))) members)])
+           (and (equal? tags ours)
+                (let ([other (kind (car rest))])
+                  (and (not (eq? other 'unknown))
+                       (andmap (lambda (t) (eq? other (kind t))) rest)))))))
+  (define active (selection-batcher-active-selection-tags sb))
+  (cond
+    [(and (or tab? (> ordinary-cost 2)) (complete? active))
+     (if tab?
+         (values active type (if (eq? type (selection-batcher-focused-type sb)) 1 2))
+         (values tags #f 2))] ; physics: isolate by portrait, then issue the order
+    [else
+     (define recalled
+       (and tab? (>= ordinary-cost 3) ; physics: recall, Tab, command
+            (for/first ([members (in-vector (selection-batcher-control-groups sb))]
+                        #:when (complete? members)) members)))
+     (if recalled (values recalled type 3) (values tags #f ordinary-cost))]))
+
 ;; The wire needs separate Stim orders for Marines and Marauders. When
 ;; both groups paid for a fresh selection, those four events also cover
 ;; a box, two ability presses and Tab. Keep the box for the hotkey only
 ;; if the orders covered every visible member exactly once.
 (define (stim-box? sb fp admitted box)
   (define costs (selection-batcher-apm-event-log sb))
-  (define (stim-type cmd)
-    (case (fairplay-unit-cmd-ability-id cmd)
-      [(380) 'marine] ; sc2-constant: Marine Stim
-      [(253) 'marauder] ; sc2-constant: Marauder Stim
-      [else #f]))
   (and (pair? (cdr admitted)) (frame-perception? fp)
        (let* ([a (car admitted)] [b (cadr admitted)]
               [type-a (stim-type a)] [type-b (stim-type b)])
@@ -1813,8 +1869,8 @@
                        (eq? (rec-sym (fp-ally-unit-by-tag fp t)) (stim-type cmd)))))))))
 
 ;; Keep the full army on its usual key. If it spans several views, save a
-;; local selection on a vacant non-stealing hotkey. A real producer, caster
-;; or detector takes the slot back as soon as it binds. Never borrow a
+;; local selection on a vacant non-stealing hotkey. Regular bindings
+;; reclaim the slot when they need it. Never borrow a
 ;; populated key, or add a remote member to the box.
 (define (save-visible-wing! sb in-view? room live-combat-cnt fp admitted)
   (define cgs (selection-batcher-control-groups sb))
@@ -1841,6 +1897,7 @@
                        (hash-set! wings key parent)
                        (vector-set! cgs key box)
                        (set-selection-batcher-active-selection-tags! sb box)
+                       (set-selection-batcher-focused-type! sb #f)
                        cost)))))))
 
 ;; Main selection-batcher step: filters illegal harvest/decel tricks, coalesces into
@@ -1949,7 +2006,7 @@
   ;;    & enforce post-coalesce FP-4b across all attack abilities (23, 24, 25, 3674 & enemy SMART=1):
   ;;    trim workers with (- frame last-g) <= 20 in any >= 3-worker attack batch to at most 2 (2 < 3)!
   (define move-by-tag (make-hasheqv))
-  (define raw-batches
+  (define-values (raw-batches training-batches)
     (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt fp move-by-tag))
   (define batches
     (for/fold ([acc '()]) ([prio+cmd (in-list raw-batches)])
@@ -2366,13 +2423,17 @@
 
     (when straggler-admissible?
       (define same-sel? (equal? tags (selection-batcher-active-selection-tags sb)))
-      (define apm-cost
+      (define ordinary-cost
         (cond [same-sel? 1]
               [(and in-view? (frame-perception? fp))
                (unless selection-cost
                  (set! selection-cost (make-remote-selection-cost sb fp in-view?)))
                (add1 (selection-cost tags))]
               [else 2]))
+      (define-values (selected focus apm-cost)
+        (if (and (not same-sel?) in-view? (frame-perception? fp))
+            (subgroup-selection sb fp cmd training-batches ordinary-cost)
+            (values tags #f ordinary-cost)))
       (define epm-cost 1)
       (define burst-ok? (<= (+ apm-5s apm-cost) max-5s-events))
       (define is-gather-wire-cmd?
@@ -2393,7 +2454,8 @@
          (set! apm-60s (+ apm-60s apm-cost))
          (set! apm-5s (+ apm-5s apm-cost))
          (set! epm-60s (+ epm-60s epm-cost))
-         (set-selection-batcher-active-selection-tags! sb tags)
+         (set-selection-batcher-active-selection-tags! sb selected)
+         (set-selection-batcher-focused-type! sb focus)
          (set-selection-batcher-apm-event-log!
           sb (cons (cons frame apm-cost) (selection-batcher-apm-event-log sb)))
          (set-selection-batcher-epm-event-log!

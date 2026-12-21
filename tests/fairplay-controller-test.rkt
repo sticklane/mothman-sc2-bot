@@ -3437,6 +3437,73 @@
                   '((1)))
     (check-equal? (fairplay-telemetry-total-replay-apm-events (fairplay-step-result-telemetry step)) 3))
 
+  (test-case "Keep two wings while a visible Starport joins the Barracks key"
+    (define sb (make-selection-batcher))
+    (define army (range 1 13))
+    (define fp
+      (build-frame-perception
+       100 (for/list ([t army])
+             (hasheq 'id t 'type 'marine 'x (+ 30.0 (* 40.0 (quotient (sub1 t) 4)))
+                     'y 80.0 'hp 45 'max-hp 45))
+       (list (hasheq 'id 21 'type 'barracks 'x 30.0 'y 30.0 'build-progress 1.0)
+             (hasheq 'id 22 'type 'starport 'x 32.0 'y 30.0 'build-progress 1.0)
+             (hasheq 'id 23 'type 'starport 'x 90.0 'y 90.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (selection-batcher-bind-group! sb 1 army)
+    (selection-batcher-bind-group! sb 5 '(21))
+    (for ([start '(1 5)] [frame '(100 132)])
+      (define wing (range start (+ start 4)))
+      (step-selection-batcher!
+       sb (make-pro-fairplay-profile 'Terran) fp frame
+       (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'main-army
+                              #:unit-tags wing #:ability-id 16 #:target-kind 'point
+                              #:target-x 40.0 #:target-y 80.0))
+       #:in-view? (lambda (t) (memv t wing))))
+    (selection-batcher-sync-onscreen-groups! sb fp 30.0 30.0 #t)
+    (define groups (selection-batcher-control-groups-hash sb))
+    (check-equal? (hash-ref groups 8) '(1 2 3 4))
+    (check-equal? (hash-ref groups 7) '(5 6 7 8))
+    (check-equal? (hash-ref groups 5) '(21 22))
+    (define before (selection-batcher-total-apm-events sb))
+    (define issued
+      (step-selection-batcher!
+       sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap (+ before 5.0)) fp 164
+       (for/list ([t '(21 22)] [ability '(560 620)])
+         (make-intent-cmd #:source 'train-batch #:unit-tags (list t)
+                          #:ability-id ability #:target-kind 'none))
+       #:in-view? (lambda (_) #f)))
+    (check-equal? (map fairplay-unit-cmd-unit-tags issued) '((21) (22)))
+    (check-equal? (- (selection-batcher-total-apm-events sb) before) 5))
+
+  (test-case "Switch Stim types on a recalled key and keep the full group selected"
+    (define sb (make-selection-batcher))
+    (define fp
+      (build-frame-perception
+       100 (for/list ([tag (in-range 1 9)])
+             (hasheq 'id tag 'type (if (< tag 5) 'marine 'marauder)
+                     'x 80.0 'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (selection-batcher-bind-group! sb 1 (range 1 9))
+    (define (run frame cap tags ability)
+      (map fairplay-unit-cmd-unit-tags
+           (step-selection-batcher!
+            sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap cap) fp frame
+            (list (make-intent-cmd #:source 'tactical-viewport #:unit-tags tags
+                                   #:squad-or-group-id 'main-army #:ability-id ability
+                                   #:target-kind (if (= ability 16) 'point 'none)
+                                   #:target-x (case frame [(220) 65.0] [(260) 76.0] [else 90.0])
+                                   #:target-y 90.0))
+            #:in-view? (lambda (_) #f))))
+    (check-equal? (run 100 3.0 '(1 2 3 4) 380) '((1 2 3 4)))
+    (check-equal? (run 120 4.0 '(5 6 7 8) 253) '())
+    (check-equal? (run 140 5.0 '(5 6 7 8) 253) '((5 6 7 8)))
+    ;; Tab did not isolate the Marauders for a shared ability.
+    (check-equal? (run 160 6.0 '(5 6 7 8) 16) '())
+    (check-equal? (run 180 6.0 (range 1 9) 16) (list (range 1 9)))
+    ;; Isolate the type by portrait, then a full-group order needs a recall.
+    (check-equal? (run 220 8.0 '(5 6 7 8) 16) '((5 6 7 8)))
+    (check-equal? (run 260 9.0 (range 1 9) 16) '()))
+
   (test-case "A spare key remembers a visible wing until a producer needs it"
     (define sb (make-selection-batcher))
     (define tags (range 1 9))
