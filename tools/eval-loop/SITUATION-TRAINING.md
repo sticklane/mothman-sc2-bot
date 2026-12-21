@@ -3162,6 +3162,23 @@ Use the raw SC2 unit type ID for the replay build. The wait runs from the first 
 
 Ladder captures use the playable area as their coordinate system from loop zero. Keep full-map tracker positions and duel captures separate. An offset can change which tile a minimap click reaches. Compare the recorded command and its selection with the reconstructed proposals and admitted orders. Allow one more observation after the last decision to recover its recorded order. Use the actual replay for outcomes. A reconstruction can diverge even on the same build.
 
+## Did the first exchange improve?
+
+Use two SC2 duel reports captured with `--capture-inputs` and a sibling `replays/` directory in each run. From the repo root, compare the saved observations before scheduling another batch.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks/volley-1047"
+PYTHONPATH="$arena/pylibs" python3 -B tools/eval-loop/opening_exchange.py \
+  "$checks/walk/result.json" "$checks/fire/result.json" > "$checks/exchange.json"
+```
+
+Keep every outcome. Use `matched` to separate differences in starts from changes in play. This checks the visible starting formations, health, shields, cooldowns, spawn, setup and observation cadence. The setup loop can differ. Identical starts can still diverge before the first order.
+
+Each contact follows the starting units of one fight through movement. Times count loops since release. A cooldown rise indicates weapon use. The damage column sums observed health and shield decreases between consecutive sightings, including a confirmed death after a sighting. It excludes the sample with the first friendly loss. Visibility gaps can hide damage. A missing event stays null. Use the recorded outcome even if surviving army value favors the other side.
+
+Check `observed_before_first_order` for events that predate any recorded order to that group, including events visible on the same tick as the first order. A command can only affect later observations. Recheck the first changed command on identical inputs before attributing an improvement to a decision.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.
