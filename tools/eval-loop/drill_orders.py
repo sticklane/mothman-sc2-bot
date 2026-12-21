@@ -1,4 +1,4 @@
-"""Compare the orders two frozen bots would issue on the same duel observations."""
+"""Compare frozen bots on the same duel or ladder observations."""
 
 import argparse
 import hashlib
@@ -12,9 +12,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-def stage(dest, replay, race, side, start, step, until):
-    if not 0 < step <= start <= until or start % step or until % step:
+def stage(
+    dest, replay, race, side, start, step, until, *,
+    ladder_bot=None, opponent=None, cheese_profile=None,
+):
+    if not 0 < step <= until or not 0 <= start <= until or start % step or until % step:
         raise ValueError("release and cutoff must be on the observation clock")
+    if ladder_bot:
+        slots = {f"Mothman-{r}{v}" for r in (race[0], "X") for v in ("", "2", "C")}
+        if ladder_bot not in slots or start != 0:
+            raise ValueError("ladder bot must match the played race and start at loop zero")
+        if cheese_profile and not ladder_bot.endswith("C"):
+            raise ValueError("cheese profile requires a cheese bot")
+    elif not start or opponent or cheese_profile:
+        raise ValueError("loop zero and ladder settings require a ladder bot")
     raw = replay.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     mid = f"{sha}-{side}"
@@ -27,8 +38,14 @@ def stage(dest, replay, race, side, start, step, until):
         "start": start,
         "capture_runtime_data": True,
         "sample_ticks": [],
-        "wire_ticks": list(range(step, until + 1, step)),
+        "wire_ticks": list(range(0 if ladder_bot else step, until + 1, step)),
     }
+    if ladder_bot:
+        game["ladder"] = {
+            "bot": ladder_bot,
+            "opponent": opponent or ladder_bot,
+            "profile": cheese_profile or "auto",
+        }
     dest.mkdir()
     (dest / f"{mid}.SC2Replay").write_bytes(raw)
     shutil.copyfile(
@@ -51,10 +68,13 @@ def plan(root, data, race, step, until):
             raise ValueError("race differs from staged drill")
         start = row["start"]
         proxy = row.get("source") == "duel-proxy"
+        ladder = row.get("ladder")
+        if ladder and (proxy or start != 0):
+            raise ValueError("ladder observations must begin at zero without duel setup")
         ticks = [t for t in row["wire_ticks"] if t <= until]
         if (
             not ticks
-            or ticks != list(range(0 if proxy else step, until + 1, step))
+            or ticks != list(range(0 if proxy or ladder else step, until + 1, step))
             or start not in ticks
         ):
             raise ValueError(
@@ -72,6 +92,7 @@ def plan(root, data, race, step, until):
                 "start": start,
                 "ticks": ticks,
                 **({"proxy_macro": row["allow_macro"]} if proxy else {}),
+                **({"ladder": ladder} if ladder else {}),
             }
         )
     if not games:
@@ -103,6 +124,46 @@ def observation(game, tick):
     if obs.game_loop != tick or obs.player_common.player_id != game["side"]:
         raise ValueError(f"wrong clock or player in {path}")
     return response
+
+
+def arrivals(game, unit_type):
+    """Measure uninterrupted waits from first sight, including unfinished waits."""
+    rows, waiting = {}, {}
+    for tick in game["ticks"]:
+        response = observation(game, tick)
+        commands = {}
+        for action in response.actions:
+            for tag in action.action_raw.unit_command.unit_tags:
+                commands.setdefault(tag, action.game_loop)
+        seen = set()
+        for u in response.observation.raw_data.units:
+            if u.alliance != 1 or u.unit_type != unit_type or u.build_progress < 1:
+                continue
+            tag = u.tag
+            seen.add(tag)
+            if tag not in rows:
+                rows[tag] = waiting[tag] = {
+                    "tag": tag, "first_seen": tick, "xy": [u.pos.x, u.pos.y],
+                    "wait_loops": 0, "max_displacement": 0, "event": "cutoff",
+                }
+            row = waiting.get(tag)
+            if row is None:
+                continue
+            if tag in commands or u.orders or u.weapon_cooldown > 0:
+                row["event"] = ("command" if tag in commands else
+                                "order" if u.orders else "cooldown")
+                row["observed_at"] = tick
+                if tag in commands:
+                    row["command_loop"] = commands[tag]
+                del waiting[tag]
+            else:
+                row["wait_loops"] = tick - row["first_seen"]
+                row["max_displacement"] = max(
+                    row["max_displacement"], math.dist(row["xy"], [u.pos.x, u.pos.y])
+                )
+        for tag in waiting.keys() - seen:
+            waiting.pop(tag)["event"] = "left_view"
+    return list(rows.values())
 
 
 def recorded_window(game, tick):
@@ -822,13 +883,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     prepare = sub.add_parser(
-        "stage", help="prepare one standalone duel for observe_workers.py"
+        "stage", help="prepare a duel or ladder replay for observe_workers.py"
     )
     prepare.add_argument("replay", type=Path)
     prepare.add_argument(
-        "--start", type=int, required=True, help="start_loop from the arena result"
+        "--start", type=int, required=True, help="duel release loop or zero for ladder"
     )
     prepare.add_argument("--side", type=int, choices=(1, 2), default=1)
+    prepare.add_argument("--ladder-bot", help="use ladder coordinates and runtime from --start 0")
+    prepare.add_argument("--opponent", help="opponent ID used for opening selection")
+    prepare.add_argument("--cheese-profile", help="requested opening from the match manifest")
+    waits = sub.add_parser("arrivals", help="measure initial waits in recorded observations")
+    waits.add_argument("--unit-type", type=int, required=True, help="raw SC2 unit type ID")
     check = sub.add_parser("compare", help="reconstruct orders from saved observations")
     check.add_argument("baseline", type=Path)
     check.add_argument("candidate", type=Path)
@@ -893,7 +959,7 @@ def main():
         parser.add_argument(
             "--data", type=Path, help="matching SC2 ResponseData for older captures"
         )
-    for parser in (prepare, check, trace):
+    for parser in (prepare, check, trace, waits):
         parser.add_argument("capture", type=Path)
         parser.add_argument(
             "--race", choices=("Zerg", "Terran", "Protoss"), required=True
@@ -910,19 +976,30 @@ def main():
             args.start,
             args.step,
             args.until,
+            ladder_bot=args.ladder_bot,
+            opponent=args.opponent,
+            cheese_profile=args.cheese_profile,
         )
         return
-    inputs = plan(args.capture, args.data, args.race, args.step, args.until)
+    inputs = plan(args.capture, getattr(args, "data", None), args.race, args.step, args.until)
+    if args.action == "arrivals":
+        print(json.dumps([
+            {"name": g["name"], "unit_type": args.unit_type,
+             "arrivals": arrivals(g, args.unit_type)} for g in inputs["games"]
+        ], indent=2))
+        return
     inputs["allow_macro"] = args.macro
     for game in inputs["games"]:
+        if "ladder" in game and not args.macro:
+            p.error("ladder replays require --macro")
         if "proxy_macro" in game and game["proxy_macro"] != args.macro:
             p.error("use the same --macro setting as the live duel")
     mode = args.include_setup_deaths
-    if any("proxy_macro" in g for g in inputs["games"]) and mode not in (
+    if any("proxy_macro" in g or "ladder" in g for g in inputs["games"]) and mode not in (
         False,
         "neither",
     ):
-        p.error("the live proxy already filtered setup deaths")
+        p.error("setup death overrides apply only to standalone duels")
     if args.action == "attention":
         if args.since not in inputs["games"][0]["ticks"]:
             trace.error("--since must be a captured step through --until")

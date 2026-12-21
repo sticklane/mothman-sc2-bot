@@ -3134,6 +3134,34 @@ before crediting a tactic. Older runs leave these columns empty.
    Verify the command and the cost to the displaced task before running paired
    live drills. The reconstruction cannot predict the resulting fight.
 
+## How long did a new unit wait in a ladder game?
+
+Use the bot slot, opponent ID and requested opening from the match manifest. For Random, pass the race actually played. This example follows the first Void Ray in a local PvT game on SC2 build 75689. Run from the repository root with a new capture directory.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks/arrival-0916"
+replay="$checks/latest/arena/runs/ladder/replays/001_Mothman-PC_vs_RustyNikolaj_AcropolisAIE.SC2Replay"
+capture="$checks/ladder-review"
+python3 tools/eval-loop/drill_orders.py stage "$replay" "$capture" \
+  --ladder-bot Mothman-PC --race Protoss --side 1 --opponent RustyNikolaj \
+  --cheese-profile pvt-proxy-stargate-voidray --start 0 --until 7200
+podman run --rm --network none -v "$capture:/study:rw" -v "$arena/maps:/maps:ro" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /study/observe_workers.py /study /maps /study --wire
+export PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+python3 tools/eval-loop/drill_orders.py arrivals "$capture" \
+  --race Protoss --unit-type 80 --until 7200
+python3 tools/eval-loop/drill_orders.py attention \
+  "$arena/snapshots/sentry-0239/core-game-escort49" "$capture" \
+  --race Protoss --macro --all-groups --recorded --since 4200 --until 7196 \
+  > "$capture/attention.json"
+```
+
+Use the raw SC2 unit type ID for the replay build. The wait runs from the first complete observation of a friendly tag of that type through its last consecutive sample without a command, order or weapon cooldown. Check displacement alongside the wait. Units can move or fight automatically. A cutoff or disappearance gives only a lower bound. Changing type or returning to view does not start a second wait for that tag.
+
+Ladder captures use the playable area as their coordinate system from loop zero. Keep full-map tracker positions and duel captures separate. An offset can change which tile a minimap click reaches. Compare the recorded command and its selection with the reconstructed proposals and admitted orders. Allow one more observation after the last decision to recover its recorded order. Use the actual replay for outcomes. A reconstruction can diverge even on the same build.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.

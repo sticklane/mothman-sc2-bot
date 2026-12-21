@@ -54,9 +54,20 @@
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
   (define proxy? (hash-has-key? game 'proxy_macro))
+  (define ladder (hash-ref game 'ladder #f))
+  (define live? (or proxy? ladder))
   (define info (sc2-response-game-info (response (build-path dir "info.pb"))))
   (random-seed 0)
-  (define rt (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race))
+  (define rt
+    (if ladder
+        (let ([bot (hash-ref ladder 'bot)])
+          (make-live-bot-runtime
+           #:race race #:bot-name (string->symbol bot)
+           #:started-as-random? (regexp-match? #rx"-X" bot)
+           #:cheese-mode? (regexp-match? #rx"C$" bot)
+           #:cheese-profile (string->symbol (hash-ref ladder 'profile))
+           #:cheese-seed (hash-ref ladder 'opponent)))
+        (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race)))
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
   (define trace '())
   (define actors (make-hasheqv))
@@ -143,7 +154,7 @@
                                  #:when (= (sc2-unit-alliance u) 1))
                      (values (sc2-unit-tag u) u))))
     (define result
-      (if proxy?
+      (if live?
           (step-live-bot-runtime!
            rt (sc2-observation->runtime-obs-hash
                obs #:game-info info #:our-player-id side #:configured-race race
@@ -154,7 +165,7 @@
                obs #:game-info info #:our-player-id side #:configured-race race))))
     (define fp-res (hash-ref result 'fairplay-step-result))
     (cond
-      [proxy?
+      [live?
        (define commands
          (for/list ([c (in-list (fairplay-step-result->sc2-raw-actions fp-res))]
                     #:when (sc2-raw-unit-command? c))

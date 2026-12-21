@@ -6,9 +6,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from drill_orders import (
+    arrivals,
     attack_history,
     attack_summary,
     blocked_cell,
@@ -627,6 +629,66 @@ class DrillOrders(unittest.TestCase):
         self.assertTrue((self.folder / "observe_workers.py").is_file())
         with self.assertRaises(FileExistsError):
             stage(self.folder, self.replay, "Terran", 2, 8, 4, 16)
+
+    def test_arrivals_stop_at_activity_or_missing_observation(self):
+        def unit(tag, x=1, **changes):
+            fields = dict(tag=tag, unit_type=80, pos=SimpleNamespace(x=x, y=1),
+                          alliance=1, build_progress=1, orders=[], weapon_cooldown=0)
+            return SimpleNamespace(**dict(fields, **changes))
+
+        def frame(units, actions=()):
+            return SimpleNamespace(actions=actions, observation=SimpleNamespace(
+                raw_data=SimpleNamespace(units=units)))
+
+        cast = SimpleNamespace(game_loop=9, action_raw=SimpleNamespace(
+            unit_command=SimpleNamespace(unit_tags=[1, 6])))
+        frames = [
+            frame([unit(1), unit(2), unit(3), unit(4, alliance=4), unit(5, build_progress=.5)]),
+            frame([unit(1, x=3), unit(3, weapon_cooldown=1), unit(5), unit(6)]),
+            frame([unit(1), unit(2), unit(5), unit(6), unit(7, orders=[23])], [cast]),
+        ]
+        with patch("drill_orders.observation", side_effect=frames):
+            rows = {r["tag"]: r for r in arrivals({"ticks": [4, 8, 12]}, 80)}
+        self.assertNotIn(4, rows)
+        self.assertEqual(rows[1]["command_loop"], 9)
+        self.assertEqual(rows[6]["command_loop"], 9)
+        self.assertEqual(rows[1]["wait_loops"], 4)
+        self.assertEqual(rows[1]["max_displacement"], 2)
+        self.assertEqual(rows[2]["event"], "left_view")
+        self.assertEqual(rows[3]["event"], "cooldown")
+        self.assertEqual(rows[5]["first_seen"], 8)
+        self.assertEqual(rows[5]["event"], "cutoff")
+        self.assertEqual(rows[7]["event"], "order")
+
+    def test_ladder_stage_preserves_opening_and_uses_observed_orders(self):
+        folder = self.folder.parent / "ladder"
+        stage(folder, self.replay, "Protoss", 1, 0, 4, 16,
+              ladder_bot="Mothman-PC", opponent="Opponent", cheese_profile="auto")
+        game = plan(folder, None, "Protoss", 4, 12)["games"][0]
+        self.assertEqual(game["ticks"], [0, 4, 8, 12])
+        self.assertEqual(game["ladder"], {
+            "bot": "Mothman-PC", "opponent": "Opponent", "profile": "auto",
+        })
+        self.assertNotIn("proxy_macro", game)
+        self.assertNotIn("ladder", self.inputs["games"][0])
+        with patch("drill_orders.observation") as observe:
+            observe.return_value.actions = []
+            self.assertEqual(recorded_window(game, 0)["through"], 4)
+            observe.assert_called_once_with(game, 4)
+
+    def test_ladder_requires_matching_race_clock_and_cheese_slot(self):
+        folder = self.folder.parent / "ladder"
+        for start, bot, profile in [(0, None, None), (4, "Mothman-P", None),
+                                    (0, "Mothman-T", None), (0, "Mothman-P", "auto")]:
+            with self.assertRaises(ValueError):
+                stage(folder, self.replay, "Protoss", 1, start, 4, 16,
+                      ladder_bot=bot, cheese_profile=profile)
+        stage(folder, self.replay, "Protoss", 1, 0, 4, 16, ladder_bot="Mothman-XC")
+        with patch("sys.argv", ["drill_orders", "attention", "snapshot", str(folder),
+                                "--race", "Protoss", "--since", "4", "--until", "12"]), \
+             contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            main()
+        self.assertIn("ladder replays require --macro", err.getvalue())
 
     def test_live_capture_includes_loop_zero_and_counts_requests_once(self):
         manifest = self.folder / "contacts.json"

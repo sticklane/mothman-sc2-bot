@@ -264,13 +264,22 @@ def observe(
     from s2clientprotocol import sc2api_pb2 as sc
 
     side = game["side"]
+    # The ladder client requests playable-area coordinates. Drills and
+    # tracker-based studies use the full map, including its outer border.
+    options = sc.InterfaceOptions(raw=True)
+    if game.get("ladder"):
+        options = sc.InterfaceOptions(
+            raw=True, score=True, show_cloaked=True, raw_affects_selection=True,
+            raw_crop_to_playable_area=True, show_placeholders=True,
+            show_burrowed_shadows=True,
+        )
     started = rpc(
         start_replay=sc.RequestStartReplay(
             replay_path=str(path.resolve()),
             map_data=level,
             observed_player_id=side,
             disable_fog=False,
-            options=sc.InterfaceOptions(raw=True),
+            options=options,
         )
     ).start_replay
     if started.HasField("error"):
