@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tactics film room · Mothman</title>
+<style>
+:root{color-scheme:dark;--ink:#e9eeef;--sub:#9eafb8;--line:#30404a;--green:#a9efba;--bg:#10171d;--panel:#152028;--red:#ff9686;--blue:#93caff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+button,input,select,textarea,a{color:inherit;font:inherit}
+button,select,input,textarea{border:1px solid var(--line);border-radius:7px;background:#0e161c;padding:8px 11px;min-width:0}
+button,a,select,input[type=range]{cursor:pointer}
+button:hover,select:hover{border-color:var(--green);color:var(--green)}button:disabled{opacity:.5;cursor:default}
+a{color:var(--green);text-underline-offset:3px}
+header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:15px 23px;border-bottom:1px solid var(--line);justify-content:space-between}
+header strong{font:700 20px system-ui;letter-spacing:-.6px}
+header svg{color:var(--green);width:33px}
+main{display:grid;grid-template-columns:minmax(276px,23%) minmax(430px,1fr) minmax(280px,23%);max-width:2050px;margin:auto}
+aside,article,section{height:calc(100dvh - 68px);min-height:540px;overflow:auto}
+aside,section{background:var(--panel);border-right:1px solid var(--line)}
+aside{display:flex;flex-direction:column}
+section{border-left:1px solid var(--line);padding:18px}
+article{padding:18px 24px;min-width:0}
+h1,h2,p{margin:0}h1{font-size:clamp(19px,1.55vw,26px);line-height:1.22;letter-spacing:-.6px;margin:7px 0 13px}h2{font-size:16px}
+small,.dim{color:var(--sub);font-size:13px}
+.eyebrow{letter-spacing:1.35px;font-size:11px;font-weight:700;text-transform:uppercase}
+.label{font:600 12px ui-monospace,monospace}
+.space{justify-content:space-between}.good,.Win{color:var(--green)}.Loss{color:var(--red)}.Draw{color:#f1ca80}
+.filters{padding:15px;display:grid;gap:9px;grid-template-columns:1fr 1fr}.filters>*{width:100%}.wide{grid-column:1/-1}
+#list{overflow-y:auto;flex:1}
+.item{display:flex;width:100%;gap:11px;text-align:left;background:none;border:0;border-top:1px solid var(--line);border-radius:0;padding:14px;align-items:center}
+.item.selected{background:#22362e;box-shadow:inset 3px 0 var(--green)}.item img,.thumb{width:80px;height:60px;border-radius:5px;background:#0d181e;flex-shrink:0;display:grid;place-items:center;font-size:11px;color:var(--sub)}
+.item b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:13px;margin-top:3px;font-weight:580;line-height:1.35}
+.item span{font-size:12px}.item .label{font-size:11px}
+#screen{position:relative;background:#05080a;border-radius:8px 8px 0 0;overflow:hidden;aspect-ratio:4/3;margin:auto;max-height:62vh}
+#screen canvas,#screen img{display:block;width:100%;height:100%;object-fit:contain}
+#placeholder{position:absolute;inset:0;display:grid;place-content:center;text-align:center;color:#bed0d9;padding:30px;background:#091319}
+#placeholder:empty{display:none}
+#player{max-width:calc(62vh * 4 / 3);margin:auto;background:#070d10;border-radius:8px;overflow:hidden}
+.controls{padding:10px 12px}.controls button,.controls select{padding:5px 9px}
+#seek{width:100%;margin:0 0 4px;padding:0;accent-color:var(--green)}
+#clock{font:13px ui-monospace,monospace;white-space:nowrap}
+#play,.primary{background:var(--green);color:#112016;border-color:transparent;font-weight:700}
+#play{min-width:65px}
+#desc{color:#d6e0e5;margin:15px 0 10px;overflow-wrap:anywhere}
+#details{overflow-wrap:anywhere;padding:11px 0}
+.actions{border-top:1px solid var(--line);padding-top:15px;margin:12px 0}
+#reason{margin-left:auto}
+#forms{margin:16px 0 22px}
+textarea{width:100%;resize:vertical;padding:12px;margin:8px 0 5px}
+#notes{margin-top:16px}.note{border-top:1px solid var(--line);padding:13px 0}.note p{white-space:pre-wrap;overflow-wrap:anywhere;margin:7px 0}
+.time{color:var(--green);padding:4px 7px;font:13px ui-monospace,monospace}
+#message{margin-top:6px;color:var(--green)}
+#fronts{display:flex;gap:6px;flex-wrap:wrap}.front{padding:3px 6px;border:1px solid var(--line);border-radius:4px;font-size:12px}
+#tip{padding:13px 0;border-top:1px solid var(--line);margin-top:16px}
+@media(max-width:1090px){main{grid-template-columns:275px 1fr}aside{grid-row:span 2;height:calc(100dvh - 68px);position:sticky;top:0}article,section{height:auto;min-height:0}section{border-top:1px solid var(--line)}}
+@media(max-width:730px){main{display:flex;flex-direction:column}article{order:1;padding:14px}section{order:2}aside{order:3;position:static;height:650px}header{padding:12px 14px}header .dim{font-size:12px}#player{max-width:100%}#screen{max-height:none}.controls .row{gap:6px}}
+body{font-size:16px}button,input,select,textarea,.item b{font-size:14px}.label,.eyebrow,.item .label{font-size:12px}
+select{appearance:none;padding-right:26px!important;background-image:linear-gradient(45deg,transparent 50%,#9eafb8 50%),linear-gradient(135deg,#9eafb8 50%,transparent 50%);background-position:calc(100% - 15px) center,calc(100% - 10px) center;background-size:5px 5px;background-repeat:no-repeat}
+@media(max-width:730px){
+ header{gap:5px}header strong{font-size:18px}header a{font-size:14px}input,select,textarea,button{font-size:16px}
+ .controls .row{gap:4px}.controls button,.controls select{font-size:14px;padding:8px}.controls #clock{font-size:12px}
+ .actions{margin:6px 0;gap:6px}.actions button{min-height:42px}
+ aside{height:86dvh}.filters{padding:10px}.item{padding:10px}
+ #browse{display:block;text-align:center;padding:12px;font-size:16px;border:1px solid #577283;background:#192a33;border-radius:8px}
+ #tip{margin:0;padding:8px 0}#notes{margin-top:10px}
+}
+</style>
+<header><div class="row"><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg><strong>Tactics film room</strong></div>
+<div class="row"><span id="counter" class="dim">Loading recordings…</span><a href="/comments.json" download="drill-comments.json">Export comments</a></div></header>
+<main>
+<aside id="library"><div class="filters">
+<input id="search" type="search" class="wide" aria-label="Search drills" placeholder="Find a unit, tactic or drill…">
+<select id="race" aria-label="Our race"><option value="">All races</option></select>
+<select id="result" aria-label="Outcome"><option value="">All outcomes</option><option>Loss</option><option>Win</option><option>Draw</option></select>
+<select id="category" class="wide" aria-label="Category"><option value="">All categories</option></select>
+<select id="scope" aria-label="Collection"><option value="">All drills</option><option>Catalog</option><option>Additional</option><option>Concurrent</option></select>
+<select id="show" aria-label="Review status"><option>Ready</option><option>All clips</option><option>Commented</option><option>Unreviewed</option><option>Rendering</option></select>
+<div class="row space wide"><small id="count"></small><button id="clear">Reset</button></div>
+</div><div id="list"></div></aside>
+<article>
+<div class="row"><span class="eyebrow good" id="group"></span><span class="label" id="match"></span><b id="reason"></b></div>
+<h1 id="title">Choose a drill</h1>
+<div id="player"><div id="screen"><canvas id="canvas" width="640" height="480"></canvas><div id="placeholder">Loading…</div></div>
+<div class="controls"><input id="seek" aria-label="Game time" type="range" min="0" value="0" step="1">
+<div class="row space"><div class="row"><button id="play">Play</button><button id="back" title="Previous frame">−1</button><button id="next" title="Next frame">+1</button><span id="clock"></span></div>
+<select aria-label="Playback speed" id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div></div></div>
+<p id="desc"></p><div id="fronts"></div><div id="details" class="dim"></div>
+<div class="row space actions"><div class="row"><a id="webp">WebP</a><a id="replay">SC2 replay</a></div><div class="row"><button id="prevClip">Previous</button><button id="nextClip">Next drill</button></div></div>
+</article>
+<section><div class="row space"><h2>Review notes</h2><small id="nCount"></small></div>
+<form id="forms"><label class="dim" for="draft">Comment at <b class="good" id="stamp"></b></label>
+<textarea id="draft" rows="5" maxlength="4000" placeholder="What did you notice?"></textarea>
+<div class="row space"><small>Saved on this machine</small><button class="primary" id="post">Add comment</button></div><p id="message" role="status"></p></form>
+<div id="notes"></div><p id="tip" class="dim">Click a timestamp to revisit the play. Space pauses the clip. Use ← and → to step through frames.</p>
+<a href="#library" id="browse">Browse drills</a>
+</section></main>
+<script>
+const $=id=>document.getElementById(id), text=(id,str)=>$(id).textContent=str;
+const pretty=s=>String(s||'').replaceAll('-',' ').replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
+const el=(tag,cl='',str='')=>{let e=document.createElement(tag);e.className=cl;e.textContent=str;return e};
+const fmt=t=>{const tenths=Math.round(t*10/22.4);return Math.floor(tenths/600)+':'+(tenths%600/10).toFixed(1).padStart(4,'0')};
+// The SC2 encoder writes complete, opaque VP8 frames. Decode a single
+// still at a time on mobile browsers without the WebCodecs image API.
+function framesFromWebp(data){
+ const v=new DataView(data), frames=[];
+ const word=i=>v.getUint32(i,true),header=new Uint8Array(12);
+ header.set([82,73,70,70,0,0,0,0,87,69,66,80]);
+ for(let i=12;i+8<=v.byteLength;){
+  const n=word(i+4);
+  if(i+8+n>v.byteLength)throw Error('Incomplete animation');
+  if(word(i)===0x464d4e41){
+   if(n<24||word(i+24)!==0x20385056)throw Error('Missing VP8 frame');
+   frames.push(new Uint8Array(data,i+24,n-16));
+  }
+  i+=8+n+(n%2);
+ }
+ if(!frames.length)throw Error('No frames');
+ return {tracks:{selectedTrack:{frameCount:frames.length}},close(){},async decode({frameIndex}){
+  const frame=frames[frameIndex];new DataView(header.buffer).setUint32(4,frame.length+4,true);
+  const blob=new Blob([header,frame],{type:'image/webp'});
+  if(window.createImageBitmap)return {image:await createImageBitmap(blob)};
+  const image=new Image(), src=URL.createObjectURL(blob);
+  try{image.src=src;await image.decode();return {image}}finally{URL.revokeObjectURL(src)}
+ }};
+}
+const match=g=>g.race[0]+'v'+g.enemy[0];
+const units=a=>Object.entries(a||{}).map(([k,n])=>n+' '+pretty(k)).join(', ');
+const title=g=>{if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
+ const prefix=g.fronts.length===1?'Solo':'Fights at '+g.fronts.length+' sites';
+ return prefix+' · '+units(g.p1).split(', ').slice(0,3).join(', ');
+ }
+ const d=g.description.replace(/^Real SC2[^:]*: */,''); return (g.fronts.length ? pretty(g.name) : d.split(':')[0]).replace(/\s*\([PTZ]v[PTZ]\)$/,'')};
+const url=path=>fetch(path).then(r=>{if(!r.ok)throw Error(r.status);return r.json()});
+let all=[],ready={},notes=[],current,visible=[],decoder,frame=0,lastFrame=0,playing=false,timer,serial=0,shown=0,run=0;
+const ctx=$('canvas').getContext('2d'),drafts=new Map();
+function comments(){return notes.filter(n=>n.clip===current?.key)}
+function list(){
+ const q=$('search').value.toLowerCase().trim().split(/\s+/), mode=$('show').value, marked=new Set(notes.map(n=>n.clip));
+ visible=all.filter(g=>{const ok=ready[g.key],has=marked.has(g.key);
+ if(mode==='Ready'&&!ok||mode==='Rendering'&&ok||mode==='Commented'&&!has||mode==='Unreviewed'&&(!ok||has))return false;
+ for(const k of ['race','category','result'])if($(k).value && $(k).value!==g[k])return false;
+ const f=$('scope').value;if(f && (f==='Concurrent'?g.fronts.length<2:g.collection!==f))return false;
+ return q.every(w=>g.terms.includes(w))});
+ visible.sort((a,b)=>Number(!!ready[b.key])-Number(!!ready[a.key]));
+ const area=$('list'),scroll=area.scrollTop;area.replaceChildren();
+ text('count',visible.length+' drills');
+ for(const g of visible){
+ const item=el('button','item'+(g===current?' selected':''));item.dataset.key=g.key;
+ if(ready[g.key]){
+ let im=el('img');im.loading='lazy';im.src='/media/'+g.key+'.jpg';im.alt='';item.append(im)
+ }else item.append(el('div','thumb','Queued'));
+ const block=el('div');block.append(el('span','label',match(g)+'  '),el('span',g.result,g.result),el('span','dim',marked.has(g.key)?'  • Noted':''),el('b','',title(g)));item.append(block);
+ item.onclick=()=>select(g);area.append(item)
+ }
+ if(!visible.length)area.append(el('p','filters dim','No matches'));
+ area.scrollTop=scroll;
+}
+function showNotes(){
+ const box=$('notes');box.replaceChildren();
+ const ns=comments();text('nCount',ns.length+(ns.length===1?' comment':' comments'));
+ for (const n of ns){
+ const a=el('div','note'),t=el('button','time',fmt(n.loop));
+ t.onclick=()=>{seek(Math.round((n.loop-ready[current.key].first)/ready[current.key].step));$('player').scrollIntoView({block:'center'})};
+ a.append(t,el('small','','  '+new Date(n.created*1000).toLocaleString()),el('p','',n.body));box.append(a)
+ }
+ if(!ns.length)box.append(el('p','dim','Pause on a decision and leave a note for the next iteration.'));
+}
+function pause(){clearTimeout(timer);playing=false;run++;text('play','Play')}
+function loop(){return Math.min(current.end,ready[current.key].first+frame*ready[current.key].step)}
+function stamp(){let t=loop();text('stamp',fmt(t));text('clock',fmt(t)+' / '+fmt(ready[current.key].last));$('seek').value=frame}
+async function draw(i){
+ const id=++serial, d=decoder;
+ if(!d)return;
+ const result=await d.decode({frameIndex:i}).catch(()=>null);if(!result)return;
+ if(id===serial && decoder===d){ctx.drawImage(result.image,0,0,640,480);frame=i;stamp();text('placeholder','')}
+ result.image.close?.();
+}
+function seek(i){pause();draw(Math.max(0,Math.min(lastFrame,i)))}
+function play(){
+ if(!decoder)return;
+ playing=true;text('play','Pause');
+ const order=++run;
+ async function tick(){
+ if(!playing||order!==run)return;
+ const start=performance.now();
+ await draw(frame===lastFrame?0:frame+1);
+ if(playing&&order===run)timer=setTimeout(tick,Math.max(0,1000*ready[current.key].step/22.4/Number($('speed').value)-(performance.now()-start)));
+ }
+ timer=setTimeout(tick,1000*ready[current.key].step/22.4/Number($('speed').value))
+}
+async function select(g,autoplay=true){
+ if(!g)return;
+ if(current)drafts.set(current.key,{body:$('draft').value,frame});
+ pause();serial++;decoder?.close();decoder=null;current=g;frame=0;
+ const key=g.key,r=ready[key],base='/media/'+key;
+ history.replaceState(null,'','#'+key);
+ const old=document.querySelector('.selected');old?.classList.remove('selected');
+ document.querySelector('[data-key="'+key+'"]')?.classList.add('selected');
+ text('title',title(g));text('group',pretty(g.category));text('match',match(g));text('reason',g.result+' · '+pretty(g.reason));$('reason').className=g.result;
+ text('desc',g.description+(g.fronts.length?' '+units(g.p1)+' vs '+units(g.p2):''));
+ text('details',[g.name, g.map.replace('.SC2Map',''),g.rev, new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
+ const strip=$('fronts');strip.replaceChildren();
+ g.fronts.forEach((f,i)=>strip.append(el('span','front '+pretty(f.result),(i===r?.site?'On screen · ':'')+'Front '+(i+1)+' '+f.result)));
+ $('webp').href=base+'.webp';$('webp').download=g.name+'.webp';$('webp').hidden=!r;
+ $('replay').href=base+'.SC2Replay';$('replay').download=g.name+'.SC2Replay';
+ $('draft').value=drafts.get(key)?.body||'';text('message','');showNotes();text('stamp','—');text('clock','');
+ text('placeholder',r?'Loading footage…':'Queued for native rendering. The original replay is available below.');
+ $('seek').value=0;
+ for(const id of ['back','next','play','seek','draft','post'])$(id).disabled=true;
+ document.querySelector('article').scrollTop=0;
+ if(innerWidth<=730)document.querySelector('article').scrollIntoView();
+ if(!r)return;
+ try{
+ const data=await (await fetch(base+'.webp')).arrayBuffer();if(current!==g)return;
+ const d=framesFromWebp(data);decoder=d;
+ if(current!==g)return;
+ lastFrame=Math.min(d.tracks.selectedTrack.frameCount-1,Math.floor((r.last-r.first)/r.step));
+ $('seek').max=lastFrame;let draft=drafts.get(key);
+ await draw(draft?.body?draft.frame:0);
+ if(current!==g)return;
+ for(const id of ['back','next','play','seek','draft','post'])$(id).disabled=false;
+ if(autoplay&&!draft?.body)play()
+ }catch(e){if(current===g)text('placeholder','The clip could not load. Tap WebP below to open the animation.')}
+}
+async function sync(){
+ const state=await url('/state'),previous=ready;ready=state.ready;notes=state.notes;
+ const n=all.filter(g=>ready[g.key]).length;
+ text('counter',n+' of '+all.length+' clips ready  ·  '+notes.length+' comments');
+ if(shown!==n || $('show').value==='Commented'|| $('show').value==='Unreviewed'){list();shown=n}
+ if(current && !previous[current.key]&&ready[current.key])select(current,false);
+ if(current)showNotes()
+}
+$('forms').onsubmit=async e=>{
+ e.preventDefault();if(!$('draft').value.trim()||!current)return;
+ const key=current.key;pause();$('post').disabled=true;
+ try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:key,loop:loop(),text:$('draft').value})});
+ if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);
+ if(current.key===key){$('draft').value='';text('message','Comment saved');showNotes()}
+ list();text('counter',shown+' of '+all.length+' clips ready  ·  '+notes.length+' comments')
+ }catch{if(current.key===key)text('message','Save failed. Your text is still here.')}finally{if(current.key===key)$('post').disabled=false}
+};
+$('draft').onfocus=pause;
+$('play').onclick=()=>playing?pause():play();$('seek').oninput=e=>seek(Number(e.target.value));
+$('back').onclick=()=>seek(frame-1);$('next').onclick=()=>seek(frame+1);
+function jump(i){
+ if(!visible.length)return;
+ select(visible[(Math.max(visible.indexOf(current),0)+visible.length+i)%visible.length]);
+ if(innerWidth>730)document.querySelector('.selected')?.scrollIntoView({block:'nearest'});
+}
+$('prevClip').onclick=()=>jump(-1);$('nextClip').onclick=()=>jump(1);
+document.onkeydown=e=>{
+ if(/INPUT|TEXTAREA|SELECT|BUTTON/.test(e.target.tagName)||!decoder)return;
+ if(e.code==='Space'){e.preventDefault();$('play').onclick()}
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();seek(frame+(e.key==='ArrowLeft'?-1:1))}
+};
+for(const f of document.querySelectorAll('.filters input,.filters select')) f.oninput=list;
+$('clear').onclick=()=>{for(const f of document.querySelectorAll('.filters select'))f.selectedIndex=0;$('search').value='';list()};
+$('browse').onclick=e=>{e.preventDefault();$('library').scrollIntoView();$('search').focus()};
+async function init(){
+ all=(await url('/index')).clips;
+ for(const g of all)g.terms=[g.description,g.name,g.rev,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
+ for(const id of ['race','category'])for(const opt of [...new Set(all.map(g=>g[id]))].sort())$(id).add(new Option(pretty(opt),opt));
+ await sync();select(all.find(g=>g.key===location.hash.slice(1))||visible[0]||all[0]);
+ setInterval(()=>sync().catch(()=>text('counter','Connection lost · retrying')),18000);
+}
+init().catch(()=>text('placeholder','Could not open the local review library. Reload to retry.'));
+</script>
+</html>

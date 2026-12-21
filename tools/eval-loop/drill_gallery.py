@@ -1,0 +1,571 @@
+"""Index recorded tactical drills, render native WebPs and host a local review."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+ARENA = Path.home() / "sc2-local-arena"
+RUNTIME = ARENA / "eval-loop/runtime"
+ROOT = RUNTIME / "drill-gallery"
+sys.path.append(str(ARENA / "pylibs"))
+sys.path.append(str(TOOLS / "iteration-loop"))
+FPS = 22.4
+
+
+def save(file, data):
+    tmp = file.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.replace(file)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def replay_index(folder):
+    from clips import _streams
+
+    games = defaultdict(list)
+    for f in folder.glob("arena_dummy_*.SC2Replay"):
+        match = re.search(r"(Protoss|Terran|Zerg)_vs_(Protoss|Terran|Zerg)_", f.name)
+        if match:
+            try:
+                with _streams(f) as (_, header, _):
+                    games[(*match.groups(), header["m_elapsedGameLoops"])].append(f)
+            except Exception as e:  # noqa: BLE001 - malformed third-party archives
+                print("Unreadable replay", f, e, flush=True)
+    return games
+
+
+@lru_cache(maxsize=1)
+def arena():
+    spec = importlib.util.spec_from_file_location(
+        "review_arena", TOOLS / "sc2-tactics-arena.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def paired_replays(path, rounds, games, map_name):
+    # With a fixed duel seed the arena starts a new replay per scenario.
+    # Rebuild its ordering only when the complete batch agrees with the archive.
+    cases = path.parent / "cases.json"
+    if not cases.is_file() or not all(g.get("duel_seed") is not None for g in rounds):
+        return {}
+    specs = arena().load_scenarios(str(cases))
+    rows = {g["id"]: g for g in rounds}
+    if set(rows) != {s.id for s in specs} or len(specs) != len(rounds):
+        return {}
+    result = {}
+    for _, race, enemy, index, batch in arena().partition_duel_batches(
+        specs, 1, map_name
+    ):
+        name = batch[0].id
+        file = (
+            path.parent
+            / "replays"
+            / f"arena_dummy_{race}_vs_{enemy}_b{index}.SC2Replay"
+        )
+        if file not in games.get((race, enemy, rows[name]["end_loop"]), []):
+            return {}
+        result[name] = file
+    return result
+
+
+def recording(row, folder, games, counts):
+    for field in ("fight_replay", "breach_replay"):
+        if row.get(field):
+            f = folder / Path(row[field]).name
+            if f.is_file() and row.get(field + "_sha256") == digest(f):
+                return f
+    if row.get("fight_replay") or row.get("breach_replay"):
+        return None
+    key = row["race"], row["enemy_race"], row["end_loop"]
+    choices = games.get(key, [])
+    if counts[key] == 1 and len(choices) == 1:
+        return choices[0]
+
+
+def reports(runtime):
+    for root in ("runs", "order-trials"):
+        for kind in ("candidate", "baseline"):
+            yield from (runtime / root).glob(f"*/{kind}/arena.json")
+    for file in (runtime / "checks").rglob("result.json"):
+        if (file.parent / "replays").is_dir():
+            yield file
+
+
+def map_name(replay, default):
+    # Arena batches can override the report's default map for individual drills.
+    match = re.fullmatch(r"arena_dummy_(.+)_(?:Protoss|Terran|Zerg)_vs_.*", replay.name)
+    return match[1] + ".SC2Map" if match else Path(default).name
+
+
+def recorded_map(title, default, maps):
+    # Standalone drills can predate the command manifest. SC2's title omits
+    # the file version, so only infer one when the match is unambiguous.
+    def slug(name):
+        return re.sub(r"[^a-z0-9]", "", name.lower())
+
+    choices = [
+        m.name
+        for m in maps.glob("*.SC2Map")
+        if slug(re.sub(r"_v[0-9]+$", "", m.stem)) == slug(title)
+    ]
+    return choices[0] if len(choices) == 1 else default
+
+
+def describe(file, report, row, replay, catalog):
+    name = row["id"]
+    start, end = row["start_loop"], row["end_loop"]
+    fights = (row.get("concurrent") or {}).get("fights", [])
+    fronts = [
+        {
+            "xy": g["site"],
+            "result": g["result"],
+            "first": g.get("first_damage"),
+            "last": g.get("last_damage"),
+        }
+        for g in fights
+    ]
+    winner = row.get("winner")
+    result = {"Mothman": "Win", "MicroDummy": "Loss"}.get(winner, "Draw")
+    fingerprint = digest(replay)
+    key = hashlib.sha256(f"{name}/{fingerprint}/{start}/{end}".encode()).hexdigest()[
+        :24
+    ]
+    return {
+        "key": key,
+        "name": name,
+        "description": row.get("description") or name,
+        "collection": "Catalog" if name in catalog else "Additional",
+        "category": row.get("category") or "Other",
+        "race": row["race"],
+        "enemy": row["enemy_race"],
+        "result": result,
+        "reason": row.get("win_type"),
+        "start": start,
+        "end": end,
+        "p1": row.get("p1_start_types"),
+        "p2": row.get("p2_start_types"),
+        "center": [row.get("arena_cx"), row.get("arena_cy")],
+        "fronts": fronts,
+        "replay": str(replay.resolve()),
+        "sha": fingerprint,
+        "report": str(file.resolve()),
+        "map": map_name(replay, report["map"]),
+        "rev": report.get("rev_id") or report.get("commit_id"),
+        "recorded": int(replay.stat().st_mtime),
+    }
+
+
+def standalone(runtime, existing):
+    # Early experiments contain one replay and one streamed result. The clock
+    # includes a variable setup period. Recover the actual release from the end.
+    from clips import _streams
+
+    paths = list((runtime / "checks").rglob("stream.jsonl"))
+    paths.sort(
+        key=lambda f: ((f.parent / "duel.json").is_file(), f.stat().st_mtime),
+        reverse=True,
+    )
+    for path in paths:
+        folder = path.parent
+        games = list((folder / "replays").glob("arena_dummy*.SC2Replay"))
+        if len(games) != 1:
+            continue
+        lines = path.read_text().splitlines()
+        if len(lines) != 1:
+            continue
+        row = json.loads(lines[0])
+        name = row.get("id")
+        if not name or name in existing or row.get("error"):
+            continue
+        f = games[0]
+        if f"{row['race']}_vs_{row['enemy_race']}" not in f.name:
+            continue
+        report = {"map": "AcropolisAIE.SC2Map", "rev_id": row.get("rev_id")}
+        cmd = folder / "command.json"
+        if cmd.is_file():
+            args = json.loads(cmd.read_text())
+            if "--map" in args:
+                report["map"] = args[args.index("--map") + 1]
+        with _streams(f) as (archive, header, protocol):
+            end = header["m_elapsedGameLoops"]
+            title = protocol.decode_replay_details(archive.read_file("replay.details"))[
+                "m_title"
+            ]
+            report["map"] = recorded_map(title.decode(), report["map"], ARENA / "maps")
+            detail = folder / "duel.json"
+            if detail.is_file():
+                saved = json.loads(detail.read_text())["scenarios"]
+                if (
+                    len(saved) == 1
+                    and saved[0].get("id") == name
+                    and saved[0].get("end_loop") == end
+                ):
+                    row.update(saved[0])
+            if not row.get("end_loop"):
+                duration = row.get("elapsed_frames") or row.get("loops_simulated")
+                if not duration or duration > end:
+                    continue
+                start = end - duration
+                row.update(start_loop=start, end_loop=end)
+                # Anchor the observer on the earliest opposing-player kill.
+                # If neither player lost a unit, follow the staged enemy spawn.
+                spawns = [Counter(), Counter()]
+                points = []
+                first = None
+                for event in protocol.decode_replay_tracker_events(
+                    archive.read_file("replay.tracker.events")
+                ):
+                    t = event["_gameloop"]
+                    side = event.get("m_controlPlayerId")
+                    if (
+                        event["_event"].endswith("SUnitBornEvent")
+                        and side in (1, 2)
+                        and abs(t - start) <= 12
+                    ):
+                        unit = event["m_unitTypeName"].decode(errors="replace")
+                        spawns[side - 1][unit] += 1
+                        if side == 2:
+                            points.append([event["m_x"], event["m_y"]])
+                    if (
+                        t >= start
+                        and first is None
+                        and event["_event"].endswith("SUnitDiedEvent")
+                        and event.get("m_killerPlayerId") in (1, 2)
+                    ):
+                        first = (event["m_x"], event["m_y"])
+                x, y = first or (points[0] if points else (80, 88))
+                row.update(
+                    arena_cx=x,
+                    arena_cy=y,
+                    p1_start_types=spawns[0],
+                    p2_start_types=spawns[1],
+                )
+                label = " vs ".join(
+                    ", ".join(f"{n} {unit}" for unit, n in group.most_common(5)) or race
+                    for group, race in zip(spawns, [row["race"], row["enemy_race"]])
+                )
+                row["description"] = label
+        yield describe(path, report, row, f, set())
+
+
+def inventory(runtime, root):
+    root.mkdir(parents=True, exist_ok=True)
+    catalog = {
+        x["id"]
+        for x in json.loads((TOOLS / "arena-scenarios.json").read_text())["scenarios"]
+    }
+    pending = set(catalog)
+    rows = {}
+    for path in sorted(reports(runtime), key=lambda f: f.stat().st_mtime, reverse=True):
+        folder = path.parent / "replays"
+        if not folder.is_dir():
+            continue
+        data = json.loads(path.read_text())
+        rounds = [
+            r
+            for r in data.get("scenarios", [])
+            if r.get("end_loop")
+            and r.get("start_loop") is not None
+            and r.get("enemy_race")
+            and not r.get("error")
+        ]
+        if not rounds:
+            continue
+        pending.update(r["id"] for r in rounds)
+        needed = [r for r in rounds if r["id"] not in rows]
+        if not needed:
+            continue
+        counts = Counter((r["race"], r["enemy_race"], r["end_loop"]) for r in rounds)
+        games = replay_index(folder)
+        paired = None
+        for row in needed:
+            replay = recording(row, folder, games, counts)
+            if replay is None and not (
+                row.get("fight_replay") or row.get("breach_replay")
+            ):
+                if paired is None:
+                    paired = paired_replays(path, rounds, games, data["map"])
+                replay = paired.get(row["id"])
+            if replay:
+                rows[row["id"]] = describe(path, data, row, replay, catalog)
+    for detail in standalone(runtime, rows):
+        rows[detail["name"]] = detail
+    missing = sorted(pending - rows.keys())
+    print(
+        "Catalog",
+        len(catalog),
+        "matched",
+        len(catalog & rows.keys()),
+        "unique",
+        len(rows),
+        "missing",
+        len(missing),
+        missing[:15],
+    )
+    save(root / "index.json", {"clips": list(rows.values()), "missing": missing})
+
+
+def focus(row):
+    if row["fronts"]:
+
+        def priority(front):
+            return (
+                front["first"] is not None,
+                front["result"] == "loss",
+                (front["last"] or 0) - (front["first"] or 0),
+            )
+
+        return max(range(len(row["fronts"])), key=lambda i: priority(row["fronts"][i]))
+    return None
+
+
+def render_one(root, row):
+    from PIL import Image
+    from sc2_3d_renderer import render_replay_clip_sync
+
+    key = row["key"]
+    assets = root / "media"
+    done = assets / (key + ".json")
+    if done.exists() and done.with_suffix(".webp").exists():
+        return
+    tmp = assets / (key + ".part.webp")
+    poster = assets / (key + ".part.png")
+    try:
+        replay = Path(row["replay"])
+        if digest(replay) != row["sha"]:
+            raise ValueError("replay changed since indexing")
+        site = focus(row)
+        xy = row["fronts"][site]["xy"] if site is not None else row["center"]
+        duration = row["end"] - max(24, row["start"])
+        step = max(2, math.ceil(duration / 108))
+        frames = math.ceil(duration / step)
+        spec = render_replay_clip_sync(
+            replay_path=replay,
+            out_webp=tmp,
+            out_png=poster,
+            map_path=ARENA / "maps" / row["map"],
+            video_format="webp",
+            start_loop=row["start"],
+            step=step,
+            num_frames=frames,
+            fps=max(2, round(FPS / step)),
+            focus_hint=tuple(xy),
+            camera_distance=36,
+            render_size=(640, 480),
+            webp_size=(640, 480),
+            title=f"Front {site + 1}" if site is not None else "Tactical drill",
+            p1_name="Mothman",
+            p2_name="Opponent",
+        )
+        with Image.open(tmp) as image:
+            if not image.is_animated or spec["frames"] < frames - 2:
+                raise ValueError(f"short animation {image.n_frames}/{frames}")
+            image.seek(image.n_frames - 1)
+            image.load()
+            length = spec["frames"]
+        with Image.open(poster) as image:
+            image.thumbnail((320, 240))
+            image.convert("RGB").save(done.with_suffix(".jpg"), quality=85)
+        tmp.replace(done.with_suffix(".webp"))
+        save(
+            done,
+            {
+                "first": spec["start_loop"],
+                "last": spec["end_loop"],
+                "step": step,
+                "frames": length,
+                "site": site,
+                "bytes": spec["video_bytes"],
+            },
+        )
+        print("OK", row["name"], length, spec["wall_sec"], flush=True)
+    except Exception as e:  # noqa: BLE001 - keep rendering independent games
+        print("ERROR", row["name"], str(e)[:300], flush=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+        poster.unlink(missing_ok=True)
+
+
+def render(root, jobs):
+    os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+    (root / "media").mkdir(exist_ok=True)
+    clips = json.loads((root / "index.json").read_text())["clips"]
+    # Give reviewers a mix of races and situations while the queue runs.
+    counts = Counter()
+
+    def order(row):
+        group = row["category"], row["race"]
+        counts[group] += 1
+        return counts[group], -row["recorded"]
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(lambda r: render_one(root, r), sorted(clips, key=order)))
+    failed = [
+        r["name"] for r in clips if not (root / "media" / (r["key"] + ".json")).exists()
+    ]
+    if failed:
+        raise SystemExit(f"Missing {len(failed)} animations: {failed[:10]}")
+
+
+def connect(root):
+    db = sqlite3.connect(root / "comments.sqlite")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, clip TEXT, name TEXT, loop INTEGER, body TEXT, created INTEGER)"
+    )
+    return db
+
+
+def notes(root):
+    with closing(connect(root)) as db:
+        return [dict(r) for r in db.execute("SELECT * FROM notes ORDER BY id DESC")]
+
+
+def add_note(root, rows, request):
+    key = request["clip"]
+    row = rows[key]
+    loop = request["loop"]
+    text = request["text"]
+    if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+        raise ValueError("Enter a comment up to 4,000 characters")
+    if type(loop) is not int or not row["start"] <= loop <= row["end"]:
+        raise ValueError("Outside the recording")
+    with closing(connect(root)) as db, db:
+        db.execute(
+            "INSERT INTO notes(clip,name,loop,body,created) VALUES(?,?,?,?,?)",
+            (key, row["name"], loop, text.strip(), int(time.time())),
+        )
+
+
+def handler(root):
+    index = json.loads((root / "index.json").read_text())
+    rows = {g["key"]: g for g in index["clips"]}
+    media = root / "media"
+
+    def available():
+        return {
+            f.stem: json.loads(f.read_text())
+            for f in media.glob("*.json")
+            if f.stem in rows
+        }
+
+    class Review(BaseHTTPRequestHandler):
+        def local(self):
+            return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+        def send(self, data, kind="application/json"):
+            body = data if isinstance(data, bytes) else json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Cache-Control",
+                "private, max-age=86400" if kind.startswith("image/") else "no-store",
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            if not self.local():
+                return self.send_error(403)
+            url = self.path.split("?", 1)[0]
+            if url == "/":
+                return self.send(
+                    Path(__file__).with_name("drill_gallery.html").read_bytes(),
+                    "text/html; charset=utf-8",
+                )
+            if url == "/index":
+                return self.send(
+                    {
+                        "clips": [
+                            {
+                                k: v
+                                for k, v in row.items()
+                                if k not in ("replay", "report")
+                            }
+                            for row in rows.values()
+                        ],
+                        "missing": index["missing"],
+                    }
+                )
+            if url == "/state":
+                return self.send({"ready": available(), "notes": notes(root)})
+            if url == "/comments.json":
+                return self.send(notes(root))
+            m = re.fullmatch(r"/media/([0-9a-f]{24})\.(webp|jpg|SC2Replay)", url)
+            if m and m[1] in rows:
+                if m[2] == "SC2Replay":
+                    f = Path(rows[m[1]]["replay"])
+                    if f.is_file() and digest(f) == rows[m[1]]["sha"]:
+                        return self.send(f.read_bytes(), "application/octet-stream")
+                else:
+                    f = media / url.split("/")[-1]
+                    if f.is_file():
+                        return self.send(
+                            f.read_bytes(),
+                            "image/webp" if m[2] == "webp" else "image/jpeg",
+                        )
+            self.send_error(404)
+
+        def do_POST(self):
+            if (
+                not self.local()
+                or self.headers.get("Origin") != "http://" + self.headers["Host"]
+            ):
+                return self.send_error(403)
+            if (
+                self.path != "/comment"
+                or self.headers.get_content_type() != "application/json"
+            ):
+                return self.send_error(400)
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 32000:
+                    raise ValueError("Invalid length")
+                add_note(root, rows, json.loads(self.rfile.read(size)))
+            except (ValueError, TypeError, KeyError):
+                return self.send_error(400)
+            return self.send(notes(root))
+
+    return Review
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["index", "render", "serve"])
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--port", type=int, default=8794)
+    args = parser.parse_args()
+    if args.action == "index":
+        inventory(RUNTIME, args.root)
+    elif args.action == "render":
+        render(args.root, args.jobs)
+    else:
+        ThreadingHTTPServer(
+            ("127.0.0.1", args.port), handler(args.root)
+        ).serve_forever()
