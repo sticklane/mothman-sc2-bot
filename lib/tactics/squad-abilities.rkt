@@ -4746,8 +4746,8 @@
        (define eg-stim (frame-perception-enemy-all-grid fp))
        (define stim-engage-r
          (if (eq? sstate 'retreat) STIMPACK-RETREAT-PURSUIT-RANGE STIMPACK-TRIGGER-RANGE))
-       (define-values (active-bio-total active-bio-unstimmed stim-tags-rev)
-         (for/fold ([tot 0] [unst 0] [tags '()]) ([u (in-list onscreen-units)])
+       (define-values (active-bio-total active-bio-unstimmed eligible-rev)
+         (for/fold ([tot 0] [unst 0] [eligible '()]) ([u (in-list onscreen-units)])
            (define t (uh-tag u))
            (define sym (uh-sym u))
            (if (and (> t 0)
@@ -4764,10 +4764,9 @@
                          (if (and unstimmed?
                                   (not (hash-has-key? acted-tags t))
                                   (uh-stim-hp-ok? u sym))
-                             (cons t tags)
-                             tags)))
-               (values tot unst tags))))
-       (define stim-tags (reverse stim-tags-rev))
+                             (cons u eligible)
+                             eligible)))
+               (values tot unst eligible))))
        (define last-squad-stim-f (hash-ref mode-last-ht (cons sid 'stim-last-frame) -9999))
        (define squad-cadence-ok?
          (or (< frame last-squad-stim-f)
@@ -4776,16 +4775,26 @@
          (if (> active-bio-total 0)
              (fl/ (exact->inexact active-bio-unstimmed) (exact->inexact active-bio-total))
              0.0))
-       (when (and (pair? stim-tags)
+       (when (and (pair? eligible-rev)
                   (or squad-cadence-ok?
                       (fl>= unstimmed-frac STIMPACK-UNSTIMMED-BYPASS-FRAC)))
-         (when (emit-batch!
-                (tactical-command-batch sid 'viewport-type-click #t
-                                        'batch-ability-no-target 'stimpack
-                                        stim-tags 0 #f #f #f))
-           (hash-set! mode-last-ht (cons sid 'stim-last-frame) frame)
-           (for ([t (in-list stim-tags)] #:when (hash-has-key? acted-tags t))
-             (hash-set! stim-ht t (+ frame STIMPACK-DURATION-FRAMES))))))
+         ;; SC2 expands mixed Stim to both abilities on the entire selection,
+         ;; charging each unit twice. Spend the first batch on the larger group.
+         (define-values (marines marauders)
+           (partition (lambda (u) (eq? (uh-sym u) 'marine)) (reverse eligible-rev)))
+         (for ([group (in-list (sort (list marines marauders) > #:key length))]
+               #:break (zero? rem-batches)
+               #:when (pair? group))
+           ;; Distinct IDs keep the command scheduler from reuniting them.
+           (define ability (if (eq? group marines) 'stim-marine 'stim-marauder))
+           (define tags (map uh-tag group))
+           (when (emit-batch!
+                  (tactical-command-batch sid 'viewport-type-click #t
+                                          'batch-ability-no-target ability
+                                          tags 0 #f #f #f))
+             (hash-set! mode-last-ht (cons sid 'stim-last-frame) frame)
+             (for ([t (in-list tags)] #:when (hash-has-key? acted-tags t))
+               (hash-set! stim-ht t (+ frame STIMPACK-DURATION-FRAMES)))))))
      (define (mode-dwell-ready? uid)
        (>= (- frame (hash-ref mode-last-ht uid -9999)) SIEGE-MODE-DWELL-MIN-FRAMES))
      (define (reenter-siege-ready? uid)

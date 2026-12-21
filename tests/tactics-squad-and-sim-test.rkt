@@ -10,6 +10,10 @@
          racket/flonum
          racket/list
          racket/math
+         (only-in "../lib/fairplay/fairplay-types.rkt"
+                  make-pro-fairplay-profile fairplay-unit-cmd-ability-id fairplay-unit-cmd-unit-tags)
+         (only-in "../lib/fairplay/human-attention-controller.rkt" tactical-batch->intent-cmd)
+         (only-in "../lib/fairplay/selection-batcher.rkt" make-selection-batcher step-selection-batcher!)
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/tactics/tactics-types.rkt"
@@ -419,7 +423,7 @@
   (check-equal? (length batches) 1)
   (define stim-b
     (for/or ([b (in-list batches)])
-      (and (eq? (tactical-command-batch-ability-sym b) 'stimpack) b)))
+      (and (eq? (tactical-command-batch-ability-sym b) 'stim-marine) b)))
   (check-not-false stim-b)
   (check-equal? (length (tactical-command-batch-unit-tags stim-b)) 8)
 
@@ -4884,6 +4888,8 @@
 
 (test-case "W56-P0-2: Bio Stimpack anti-spam (non-Stimmed, >=45% HP, <=11t enemy combat, 120f cadence w/ 40% bypass)"
   (define st-s56 (make-squad-ability-state))
+  (define (stim-batch? b)
+    (memq (tactical-command-batch-ability-sym b) '(stimpack stim stim-marine stim-marauder)))
   (define bud-s56 (make-default-fairplay-tactical-budget
                    #:frame 2000 #:cam-x 60.0 #:cam-y 60.0 #:viewport-w 28.0 #:viewport-h 20.0
                    #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
@@ -4894,7 +4900,7 @@
     (step-squad-abilities! st-s56 (build-frame-perception 2000 bio-stage '() e-zel-near '() #:race 'Terran)
                            (squad-view 'main-army 'stage (map (lambda (u) (hash-ref u 'id)) bio-stage) #f 59.0 60.0 8.0 #f)
                            bud-s56 (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-stage)
+  (check-false (ormap stim-batch? bs-stage)
                "W56-P0-2: Must NEVER fire Stimpack in 'stage")
   (define e-bldg-only (list (mk-bldg 126902 'pylon 64.0 60.0)))
   (define-values (bs-bldg _a1)
@@ -4902,7 +4908,7 @@
                            (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) bio-stage) #f 59.0 60.0 8.0 #f)
                            (struct-copy fairplay-tactical-budget bud-s56 [frame 2004])
                            (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-bldg)
+  (check-false (ormap stim-batch? bs-bldg)
                "W56-P0-2: Must NOT fire Stimpack against structures with 0 real enemy combat")
 
   ;; (b) Exclude already-Stimmed (Marine 'stimpack/27, Marauder 'stimpack-marauder/24), <45% HP (<=20 Marine / <=50 Marauder), and >11t Bio
@@ -4914,15 +4920,42 @@
           (mk-unit 126105 'marauder 59.0 60.5 #:hp 50.0 #:max-hp 125.0)                                     ; <45% HP Marauder
           (mk-unit 126106 'marine 50.0 60.0 #:hp 45.0 #:max-hp 45.0)                                        ; 14.0t > 11.0t from enemy
           (mk-unit 126107 'marauder 58.0 60.5 #:hp 90.0 #:max-hp 125.0)))                                   ; eligible
+  (define fp-mix (build-frame-perception 2010 bio-mixed '() e-zel-near '() #:race 'Terran))
   (define-values (bs-mix _a2)
-    (step-squad-abilities! st-s56 (build-frame-perception 2010 bio-mixed '() e-zel-near '() #:race 'Terran)
+    (step-squad-abilities! st-s56 fp-mix
                            (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) bio-mixed) #f 58.0 60.0 10.0 #f)
                            (struct-copy fairplay-tactical-budget bud-s56 [frame 2010])
                            (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (define stim-b-mix (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-mix))
-  (check-not-false stim-b-mix "W56-P0-2: Eligible fresh healthy Bio <=11t must Stim")
-  (check-equal? (sort (tactical-command-batch-unit-tags stim-b-mix) <) '(126101 126107)
-                "W56-P0-2: Only non-Stimmed, >=45% HP, <=11t Bio tags may receive Stimpack")
+  (define (stim-groups batches)
+    (for/list ([b (in-list batches)] #:when (stim-batch? b))
+      (cons (tactical-command-batch-ability-sym b) (sort (tactical-command-batch-unit-tags b) <))))
+  (check-equal? (sort (stim-groups bs-mix) < #:key cadr) '((stim-marine 126101) (stim-marauder 126107))
+                "Stim eligible Marines and Marauders in separate selections to avoid double HP cost")
+  (define stim-commands
+    (step-selection-batcher! (make-selection-batcher) (make-pro-fairplay-profile 'Terran) fp-mix 2010
+                             (map tactical-batch->intent-cmd (filter stim-batch? bs-mix))))
+  (check-equal? (sort (for/list ([cmd (in-list stim-commands)])
+                        (cons (fairplay-unit-cmd-ability-id cmd) (fairplay-unit-cmd-unit-tags cmd)))
+                      < #:key car)
+                '((253 126107) (380 126101))
+                "The scheduler must not recombine both types into one generic Stim command")
+
+  (for ([majority '(marine marauder)] [minority '(marauder marine)])
+    (define cohort
+      (for/list ([sym (in-list (list minority majority majority))] [i (in-naturals 1)])
+        (define hp (if (eq? sym 'marine) 45.0 125.0))
+        (mk-unit i sym (+ 58.0 (* i 0.3)) 60.0 #:hp hp #:max-hp hp)))
+    (define state (make-squad-ability-state))
+    (define-values (orders acted)
+      (step-squad-abilities! state (build-frame-perception 2010 cohort '() e-zel-near '() #:race 'Terran)
+                             (squad-view 'main-army 'commit '(1 2 3) #f 58.0 60.0 10.0 #f)
+                             (struct-copy fairplay-tactical-budget bud-s56 [frame 2010] [max-onscreen-batches 1])
+                             (make-order-ledger) #:max-batches 1 #:ally-upgrades '(stimpack)))
+    (check-equal? (stim-groups orders)
+                  (list (list (if (eq? majority 'marine) 'stim-marine 'stim-marauder) 2 3))
+                  "Spend the last batch on the larger group")
+    (check-equal? (sort (hash-keys (squad-ability-state-stim-until-ht state)) <) '(2 3)
+                  "Only issued Stim orders start the individual cooldown"))
 
   ;; (c) 120f squad-level cadence blocks 1-2 reinforcement re-spam (<40% un-Stimmed), allows >=40% fresh wave
   (define st-cad (make-squad-ability-state))
@@ -4932,7 +4965,7 @@
                            (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1) #f 59.0 60.0 8.0 #f)
                            (struct-copy fairplay-tactical-budget bud-s56 [frame 2200])
                            (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1))
+  (check-not-false (findf stim-batch? bs-w1))
   ;; +30f later (<120f): 2 fresh reinforcements join 8 already-Stimmed (2/10 = 20% < 40%) -> NO Stim spam!
   (define wave1-plus2
     (append (map (lambda (u) (hash-set u 'buffs '(stimpack))) wave1)
@@ -4942,7 +4975,7 @@
                            (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1-plus2) #f 59.0 60.0 8.0 #f)
                            (struct-copy fairplay-tactical-budget bud-s56 [frame 2230])
                            (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1p2)
+  (check-false (ormap stim-batch? bs-w1p2)
                "W56-P0-2: 120f squad cadence must suppress Stim re-spam when <40% of Bio cohort is un-Stimmed")
   ;; +40f later (<120f): 7 fresh Marines arrive (7/15 = 46.7% >= 40%) -> Stim ONLY the 7 un-Stimmed Marines!
   (define wave2-fresh (for/list ([i (in-range 7)]) (mk-unit (+ 126231 i) 'marine (+ 58.0 (* 0.3 i)) 61.0)))
@@ -4952,7 +4985,7 @@
                            (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1-plus7) #f 59.0 60.0 8.0 #f)
                            (struct-copy fairplay-tactical-budget bud-s56 [frame 2240])
                            (make-order-ledger) #:ally-upgrades '(stimpack)))
-  (define stim-b-w2 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1p7))
+  (define stim-b-w2 (findf stim-batch? bs-w1p7))
   (check-not-false stim-b-w2 "W56-P0-2: >=40% un-Stimmed active Bio cohort bypasses 120f cadence")
   (check-equal? (length (tactical-command-batch-unit-tags stim-b-w2)) 7
                 "W56-P0-2: Wave-bypass Stim must include ONLY the 7 un-Stimmed Marines"))
