@@ -225,7 +225,7 @@ class TrialGames(unittest.TestCase):
             pair.arena_job("screen", [], self.runtime / "runs/8-screen", 0, None)
             follow.assert_called_once()
 
-    def test_no_nested_dry_or_nonexternal_jobs(self):
+    def test_no_nested_dry_or_confirmation_jobs(self):
         with (
             patch.object(pair, "arena_pair"),
             patch("trial_games.after_external") as follow,
@@ -234,7 +234,7 @@ class TrialGames(unittest.TestCase):
             pair.arena_job(
                 "external", [], self.runtime / "runs/7-external", 0, None, True
             )
-            pair.arena_job("defense", [], self.runtime / "runs/8-defense", 0, None)
+            pair.arena_job("confirm", [], self.runtime / "runs/8-confirm", 0, None)
             follow.assert_not_called()
 
     def test_same_parent_run_cannot_start_trial_twice(self):
@@ -320,12 +320,7 @@ class TrialGames(unittest.TestCase):
         pair.save(self.runtime.parent / "policy.json", dict(policy, epoch="different"))
         self.assertEqual(reserve_fixtures(self.runtime, job), [])
 
-    def test_new_trial_uses_plan_not_result_selected_parent_matches(self):
-        from collections import Counter
-
-        from trial_games import COVERAGE, after_external, coverage_batch
-
-        trial = dict(self.trial, sampling=COVERAGE)
+    def coverage_plan(self):
         policy = {"confirmation_opponents": ["reserved"], "confirmation_maps": []}
         roster = {
             str(i): {"name": str(i), "race": race, "elo": elo}
@@ -355,6 +350,49 @@ class TrialGames(unittest.TestCase):
             for slot in "PTZX"
         ]
         pair.save(plan / "external.json", {"matches": rows})
+        return plan, roster
+
+    def test_attack_and_defense_only_lend_the_slot_to_coverage_v2(self):
+        from trial_games import COVERAGE, LEGACY_COVERAGE, coverage_batch
+
+        plan, _ = self.coverage_plan()
+        trial = dict(self.trial, sampling=COVERAGE)
+        for i, lane in enumerate(("attack", "defense")):
+            source = self.runtime / "runs" / f"{300 + i}-{lane}"
+            source.mkdir(parents=True)
+            job = dict(lane=lane, plan=str(plan), number=i)
+            pair.save(source / "job.json", job)
+            pair.save(source / "comparison.json", {"delta": 1 if i else -1})
+            own = {"bot": "Mothman-PC", "opponent": "Mothman-Z2", "map": "A"}
+            pair.save(source / "fixtures.json", {"game_minutes": 30, "matches": [own]})
+            folder = self.trials / "runs" / source.name
+            expected = coverage_batch(self.runtime, job, trial, [], 48)
+            original = pair.arena_pair
+
+            def run_trial(*args, **kwargs):
+                if "trial_fixtures" in kwargs:
+                    return original(*args, **kwargs)
+
+            with patch.object(pair, "arena_pair", run_trial):
+                for config in (self.trial, dict(trial, sampling=LEGACY_COVERAGE)):
+                    pair.save(self.config, config)
+                    pair.arena_job(lane, [], source, i, plan)
+                    self.assertFalse(folder.exists())
+                pair.save(self.config, trial)
+                with patch("rollout.after_batch") as report:
+                    pair.arena_job(lane, [], source, i, plan)
+                    report.assert_called_once_with(self.config.parent)
+            self.assertEqual(read(folder / "fixtures.json"), dict(expected, game_minutes=45))
+            self.assertEqual(read(folder / "job.json")["lane"], "external")
+            self.assertEqual(read(source / "fixtures.json")["matches"], [own])
+
+    def test_new_trial_uses_plan_not_result_selected_parent_matches(self):
+        from collections import Counter
+
+        from trial_games import COVERAGE, after_external, coverage_batch
+
+        trial = dict(self.trial, sampling=COVERAGE)
+        plan, roster = self.coverage_plan()
         # The parent includes a recheck opponent outside the unadapted plan.
         self.config.unlink()
         source = self.batch()
@@ -402,6 +440,6 @@ class TrialGames(unittest.TestCase):
         self.assertEqual(
             coverage_batch(self.runtime, job, trial, accepted, 12)["matches"], []
         )
-        pair.save(home.parent / "bots/roster.json", [])
+        pair.save(self.runtime.parent.parent / "bots/roster.json", [])
         with self.assertRaisesRegex(ValueError, "roster changed"):
             coverage_batch(self.runtime, job, trial, [], 12)

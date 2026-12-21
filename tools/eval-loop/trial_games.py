@@ -12,6 +12,14 @@ from loop import digest, read, require
 LEGACY_COVERAGE = "coverage-v1"
 COVERAGE = "coverage-v2"
 TARGET_ELO = 1700
+ORIGINAL_LANES = ("external", "screen")
+TRIAL_LANES = (*ORIGINAL_LANES, "attack", "defense")
+
+
+def trial_lanes(trial):
+    # Only coverage-v2 can borrow a self-play slot. Its fixture selection
+    # depends entirely on the frozen external pool and prior attempts.
+    return TRIAL_LANES if trial.get("sampling") == COVERAGE else ORIGINAL_LANES
 
 
 def frozen(root, name):
@@ -213,15 +221,16 @@ def after_external(source, snapshots, run_pair):
     trial = read(config)
     if trial.get("active") is not True:
         return
+    stamp, _, lane = source.name.partition("-")
     require(
-        re.fullmatch(r"[0-9]+-(external|screen)", source.name)
-        and not source.is_symlink(),
+        re.fullmatch(r"[0-9]+", stamp) and lane in TRIAL_LANES and not source.is_symlink(),
         "invalid external trial source",
     )
+    if lane not in trial_lanes(trial):
+        return
     original = read(source / "job.json")
     require(
-        original["lane"] in ("external", "screen")
-        and source.name.endswith("-" + original["lane"])
+        original["lane"] == lane
         and (source / "comparison.json").is_file(),
         "unfinished external source",
     )

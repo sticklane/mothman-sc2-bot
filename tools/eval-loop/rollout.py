@@ -76,6 +76,17 @@ def record(state, trial, reference):
     return report
 
 
+def trial_progress(trial, local):
+    slots = "screening or external"
+    if trial.get("sampling") == COVERAGE:
+        slots = "screening, external, attack or defense"
+    return (
+        f"Build {trial['head'][:12]} · {local['pairs']}/{SAMPLE} verified pairs · "
+        f"{local['gained']} improved and {local['lost']} worsened. "
+        f"Paired games run after {slots} batches."
+    )
+
+
 def after_batch(state):
     """A timer check and a worker completion must never replace each other's state."""
     with (state / "lock").open("a") as lock:
@@ -95,7 +106,7 @@ def after_batch(state):
             f"{local['gained']} improved and {local['lost']} worsened. "
         )
         if local["pairs"] < SAMPLE and trial["active"]:
-            message += "Keeping the same two builds for the next batch."
+            message = trial_progress(trial, local)
         elif report["reasons"]:
             message += report["reasons"][0]
         else:
@@ -134,6 +145,8 @@ def advance(state, source, head):
     report = record(state, trial, reference)
     local = report["local"]
     if not report["eligible"]:
+        if trial["active"] and local["pairs"] < SAMPLE:
+            return "hold", trial_progress(trial, local)
         return (
             "hold",
             f"{local['pairs']}/{SAMPLE} matched games. {report['reasons'][0]}",

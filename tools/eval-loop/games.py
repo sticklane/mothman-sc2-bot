@@ -12,6 +12,7 @@ from clips import WORKERS, _decode, _main_clash
 from ladder_worker import reviewed_pairs
 from loop import read
 from progress import LADDER, RUN_LINE, SNAPSHOTS
+from trial_games import TRIAL_LANES, trial_lanes
 
 ARMS = ("baseline", "candidate")
 RESULTS = {"Player1Win": "Win", "Player2Win": "Loss", "Tie": "Draw"}
@@ -618,7 +619,7 @@ def edit_notes(meta, state):
 
 def release_progress(active, root):
     """Show work in the parent's SC2 slot without crediting unverified results."""
-    if active.get("lane") not in ("external", "screen") or not active.get("path"):
+    if active.get("lane") not in TRIAL_LANES or not active.get("path"):
         return ""
     source = Path(active["path"])
     if source.parent != root / "runs" or not re.fullmatch(
@@ -631,6 +632,7 @@ def release_progress(active, root):
     job = document(folder / "job.json")
     if (
         trial.get("active") is not True
+        or active["lane"] not in trial_lanes(trial)
         or job.get("source") != str(source)
         or job.get("path") != str(folder)
         or any(not trial.get(a) or job.get(a) != trial[a] for a in ARMS)

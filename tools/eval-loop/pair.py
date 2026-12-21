@@ -11,6 +11,7 @@ from pathlib import Path
 from breadth import breadth
 from freeze import ARENA, ROOT, index
 from loop import HOME, compare, digest, read, require
+from trial_games import TRIAL_LANES
 
 ATTACK_BATCH = 3
 DEFENSE_BATCH = 3
@@ -813,7 +814,7 @@ def arena_job(lane, snaps, out, n, plan, dry=False):
             print("Opening trial failed", exc, flush=True)
             if folder.is_dir():
                 save(folder / "error.json", {"error": str(exc)})
-    if lane in ("external", "screen") and not dry and out.parent == HOME / "runtime/runs":
+    if lane in TRIAL_LANES and not dry and out.parent == HOME / "runtime/runs":
         # Keep the existing SC2 worker slot. No second scheduler or nested lock.
         try:
             from trial_games import after_external

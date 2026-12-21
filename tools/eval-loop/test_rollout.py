@@ -52,6 +52,18 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("48/48", read(self.state / "status.json")["message"])
         self.assertTrue(read(self.state / "decision.json")["eligible"])
 
+    def test_partial_trial_reports_the_build_and_remaining_work(self):
+        self.paired.update(pairs=20, gained=4, lost=2, eligible=False, reasons=["need games"])
+        release.save(self.state / "trial.json", dict(self.trial, sampling=rollout.COVERAGE))
+        choice, message = rollout.advance(self.state, Path("."), "b" * 40)
+        self.assertEqual(choice, "hold")
+        self.assertIn("20/48", message)
+        self.assertIn("a" * 12, message)
+        self.assertIn("4 improved and 2 worsened", message)
+        self.assertIn("defense", message)
+        rollout.after_batch(self.state)
+        self.assertEqual(read(self.state / "status.json")["message"], message)
+
     def test_holds_one_change_while_main_moves(self):
         self.paired.update(pairs=16, eligible=False, reasons=["need games"])
         self.assertEqual(self.advance(), "hold")

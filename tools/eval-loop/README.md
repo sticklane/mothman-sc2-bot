@@ -4,6 +4,12 @@ The scheduler runs paired local matches, tactical drills, and headless simulatio
 
 For replay selection, practice coverage and paired two-base drills, see [How to choose and test a situation](SITUATION-TRAINING.md). Run these tools from the checkout.
 
+## Release trials
+
+The evaluator can run a separate batch of up to 24 paired games after a screen, external, attack or defense batch. It uses the same SC2 worker slot. Only coverage-v2 trials use the extra attack and defense slots. They select standard v2 entries from the frozen external plan. Parent scores, our cheese profiles, self-play games and reserved confirmations stay out of the release sample.
+
+Check `runtime/release/status.json` for the frozen commit and verified pair count. The dashboard shows games in flight for each build. After both arms finish, `runtime/release/decision.json` lists exclusions and the release decision. The same two builds must complete 48 valid pairs for promotion. A trial can stop early if even winning every remaining pair would fail the sign test.
+
 ## Local self-play
 
 Each defense batch keeps the three scheduled cheese defenses and any repeat of a previous regression. Up to two spare match slots go to practice against standard Protoss, Terran and Zerg opponents from the frozen control ZIPs. The local source version plays first in each game. Mirror games use a different entry name for the opponent. Both arms face the same ZIP, map and seed.

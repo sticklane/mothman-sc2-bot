@@ -7,6 +7,24 @@ from pair import save
 
 
 class ReleaseProgressTests(unittest.TestCase):
+    def test_release_uses_external_games_even_during_a_defense_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "runs/2-defense"
+            source.mkdir(parents=True)
+            active = {"path": str(source), "lane": "defense"}
+            release = root / "release"
+            folder = release / "trials/runs" / source.name
+            folder.mkdir(parents=True)
+            trial = dict(active=True, baseline="a", candidate="b", sampling="coverage-v2")
+            save(release / "trial.json", trial)
+            save(folder / "job.json", dict(trial, path=str(folder), source=str(source)))
+            save(folder / "fixtures.json", {"matches": [dict(bot="B", opponent="O", map="M")]})
+            (source / "worker.log").write_text("")
+            self.assertIn("Reference games finished 0/1", release_progress(active, root))
+            save(release / "trial.json", dict(trial, sampling="coverage-v1"))
+            self.assertFalse(release_progress(active, root))
+
     def test_only_the_active_trial_and_unique_completed_fixtures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
