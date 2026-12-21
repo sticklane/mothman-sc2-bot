@@ -4800,15 +4800,16 @@
                              (fl+ (fl* ux (fp-motion-dx motion)) (fl* uy (fp-motion-dy motion))))])
          (cond
            ;; Do not wait while the opponent leaves or fires unanswered.
-           [(or (and closing-only? (not (and approach (fl> approach 0.0))))
-                (and approach (fl< approach 0.0))
+           [(or (and approach (fl< approach 0.0))
                 (and (weapon-in-reach? foe (uh-sym u) #f gap2 (current-ground-range foe) (current-air-range foe))
                      (not (weapon-in-reach? escort (fp-entry-sym enemy) #f gap2 reach
                                             (effective-weapon-range escort #t upgrades)))))
             'follow]
            [(or (weapon-in-reach? profile (fp-entry-sym enemy) #f
                                   (fl+ (fl* dx dx) (fl* dy dy)) radius 0.0)
-                (not (zero? (hash-ref (fp-entry-unit gun) 'order-ability-id 0)))) 'fire]
+                (not (zero? (hash-ref (fp-entry-unit gun) 'order-ability-id 0))))
+            (if (and closing-only? (not (and approach (fl> approach 0.0)))) 'follow 'fire)]
+           [(and closing-only? (not (and approach (fl> approach 0.0)))) 'crossing]
            [else 'wait]))))
 
 (define (screen-crossing? fp wing qx qy upgrades)
@@ -4818,18 +4819,20 @@
               (memv (hash-ref u 'order-ability-id 0) '(16 3794)))) ; physics: Move
        (for/or ([u (in-list units)]) (screen-action fp u qx qy upgrades))))
 
-;; Use the confirmed order age. A stationary opponent cannot stall the
-;; rally longer than the time to cross the local engagement area.
-(define (keep-screen? fp ledger u click upgrades)
+;; Once the normal wait expires, check whether crossing a stationary
+;; firing line without the deployed gun would sacrifice the escort.
+(define (keep-screen? fp ledger u click upgrades unsafe?)
   (define order (and (in-progress-order-ledger? ledger)
                      (order-ledger-unit-active-order ledger (uh-tag u))))
   (and order (eq? (tracked-order-kind order) 'hold-position)
        (let ([age (- (frame-perception-frame fp) (tracked-order-issued-frame order))]
              [speed (sim-unit-profile-speed (lookup-sim-unit-profile (uh-mode-sym u)))])
          (and (>= age 0) (fl> speed 0.0)
-              (memq (screen-action fp u (car click) (cdr click) upgrades
+              (case (screen-action fp u (car click) (cdr click) upgrades
                                    #:closing-only? (>= (* age speed) (* SC2-FASTER-FPS SIM-ENGAGE-HORIZON-TILES)))
-                    '(fire wait))))))
+                [(fire wait) #t]
+                [(crossing) (unsafe?)]
+                [else #f])))))
 
 ;; A shared minimap order can cover multiple contacts. Include only
 ;; wings that would independently take this same shot on this route.
@@ -4859,12 +4862,23 @@
      (define local (force plans))
      (define participating (make-hasheqv))
      (define holding (make-hasheq))
+     ;; Group the actual selection once, and only if a hold has expired.
+     (define crossings
+       (delay
+         (define assess (hash-ref nav-meta 'unsafe-crossing? #f))
+         (for/hasheq ([wing (in-list (group-by (lambda (t) (hash-ref local t #f))
+                                               (mobile-point-tags fp eff-tags)))])
+           (values (hash-ref local (car wing) #f)
+                   (delay
+                     (define-values (x y) (uh-xy (fp-ally-unit-by-tag fp (car wing)) (car click) (cdr click)))
+                     (and assess (assess wing x y)))))))
      (unless (zero? (hash-count local))
        (for ([t (in-list eff-tags)])
          (define plan (hash-ref local t #f))
          (define u (and plan (fp-ally-unit-by-tag fp t)))
          (when (and u rally? (eqv? (hash-ref u 'order-ability-id 0) 18) ; physics: Hold Position
-                    (keep-screen? fp oledger u click ally-upgrades))
+                    (keep-screen? fp oledger u click ally-upgrades
+                                  (lambda () (force (hash-ref (force crossings) plan #f)))))
            (hash-set! participating t plan)
            (hash-set! holding plan #t))
          (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack

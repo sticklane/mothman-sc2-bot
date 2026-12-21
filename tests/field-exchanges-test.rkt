@@ -573,7 +573,7 @@
                     #:previous-x [old-x #f] #:elapsed [elapsed 4] #:rally [rally 150.0]
                     #:home? [home? #f] #:gun-x [gun-x #f] #:packing? [packing? #f]
                     #:single? [single? #f] #:report [report void] #:held [held #f]
-                    #:unit [unit 'marine])
+                    #:unit [unit 'marine] #:foes [foes 5] #:crossing [crossing #f])
       (define sid 'reinforce-staging)
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -607,13 +607,27 @@
                      (if second? (units 1 14 110.0 'siege-tank 175.0 388)
                          (units 1 14 112.0 'marine 45.0 16)))
          (if home? (units 1 200 39.0 'command-center 1500.0) '())
-         (append (units 5 100 x unit 45.0)
+         (append (units foes 100 x unit 45.0)
                      (units 5 110 116.0 'marine 45.0))
          '() #:race 'Terran
          #:previous (and old-x
                          (build-frame-perception
-                          (- 344 elapsed) '() '() (units 5 100 old-x 'marine 45.0)
+                          (- 344 elapsed) '() '() (units foes 100 old-x 'marine 45.0)
                           '() #:race 'Terran))))
+      (when crossing
+        ;; Keep the two known selections but use the registry's real
+        ;; engagement forecast with the current visible opposition.
+        (define source (make-squad-registry))
+        (define-values (_views _n _b)
+          (step-squad-registry! source fp (make-opponent-world-model 'Terran)
+                                (make-default-macro-tactical-intent)))
+        (define assess (hash-ref (hash-ref (squad-registry-tether-map source) 0) 'unsafe-crossing?))
+        (hash-update! (squad-registry-tether-map reg) 0
+                      (lambda (meta)
+                        (hash-set meta 'unsafe-crossing?
+                                  (lambda (tags x y)
+                                    (crossing (sort tags <))
+                                    (assess tags x y))))))
       (for/list ([b (in-list
                      (step-squad-micro!
                       reg abilities fp
@@ -660,6 +674,21 @@
     (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:previous-x 53.5 #:escort 18 #:held 152) remote-only)
     (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:previous-x 55.5 #:escort 18 #:held 80) move)
     (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 300) move)
+    (define checked '())
+    (define (record tags) (set! checked (cons tags checked)))
+    (define (expired foes #:rally [rally 150.0] #:state [state 'regroup]
+                     #:previous [prior #f] #:packing? [packing? #f])
+      (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 300
+              #:rally rally #:state state #:previous-x prior #:packing? packing?
+              #:foes foes #:crossing record))
+    (check-equal? (expired 9) remote-only)
+    (check-equal? (expired 2) move)
+    (check-equal? (expired 9 #:state 'retreat) move)
+    (check-equal? (expired 9 #:packing? #t) move)
+    (check-equal? (expired 9 #:previous 55.5) move)
+    (check-equal? (expired 9 #:rally 12.0) move)
+    (check-equal? checked '((1 2 3 4 5 6) (1 2 3 4 5 6))
+                  "One assessment per exposed wing. Other fronts cannot lend fighters.")
     (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.5) remote-only)
     (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.0) move)
     (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.5 #:elapsed 20) move)

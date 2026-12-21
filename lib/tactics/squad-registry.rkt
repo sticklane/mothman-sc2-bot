@@ -9282,6 +9282,12 @@
                                     #:recent-contacts (contacts-near x y)
                                     #:ally-upgrades ally-upgrades #:enemy-upgrades enemy-upgs
                                     #:chokes chokes #:owm owm #:enemy-race erace))
+  ;; A favorable stationary exchange can depend on guns that cannot
+  ;; accompany a rally. Evaluate only the units leaving this contact.
+  (define (unsafe-crossing? tags x y)
+    (define v (local-forecast tags x y))
+    (and (fl< (sim-verdict-commit-net-delta v) 0.0)
+         (fl< (sim-verdict-commit-net-delta v) (sim-verdict-retreat-net-delta v))))
   (define field-fights
     (and (not core-main-th-breached-10t?)
          (for/hasheq ([sid '(main-army reinforce-staging)])
@@ -9302,6 +9308,7 @@
                             'proportional-home-peel? proportional-home-peel-active?
                             'home-breach-cluster-count (length breach-clusters)
                             'field-fights field-fights
+                            'unsafe-crossing? unsafe-crossing?
                             'breached-mineral-lines
                             (for/list ([cl (in-list breach-clusters)]
                                        #:when (and (home-breach-cluster-base-xy cl)
