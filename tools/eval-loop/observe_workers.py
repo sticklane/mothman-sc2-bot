@@ -278,6 +278,12 @@ def observe(
     if wire is not None:
         info = rpc(game_info=sc.RequestGameInfo())
         (wire / "info.pb").write_bytes(info.SerializeToString())
+        if game.get("capture_runtime_data"):
+            static = rpc(data=sc.RequestData(
+                ability_id=True, unit_type_id=True, upgrade_id=True,
+                buff_id=True, effect_id=True,
+            ))
+            (wire / "data.pb").write_bytes(static.SerializeToString())
     types = None
     if game.get("capture_forces"):
         from s2clientprotocol import data_pb2

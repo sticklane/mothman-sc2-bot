@@ -6,6 +6,8 @@ The goal is a verified AI Arena rating of 1700 for each of the twelve entries, i
 
 Start each iteration with a short drill that reproduces a bad decision. Check the starting formations and first orders. Change one decision or one feature of the setup, then rerun the paired drill. If the score stays flat, inspect the orders and damage before adding more games. Use a fresh full game to check whether a promising change transfers.
 
+Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
+
 The local scheduler starts with three tactical batches per full-game batch and keeps practicing until it spends twice the previous match batch's duration or reaches one catalog pass worth of batches. An hour-long screen can otherwise dominate a day of short drills. The cap includes the targeted batch. It limits time spent repeating practice and lets regular matches rotate. This is a scheduling target. Actual time and game counts vary.
 
 The first available practice slot on a new build runs its targeted cases. Subsequent slots advance through the rotating catalog. The counters in `runtime/status.json` are `practice_batches`, `practice_seconds`, `practice_goal_seconds` and `shard_count`. Both arms together count as one batch. Completed work survives restarts and new code. Failures back off. If one group has no eligible work, the other can run. The oldest eligible confirmation still runs first when it has waited longer than every other job.
@@ -2466,3 +2468,29 @@ python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 4
 ```
 
 Supply the expected gaps in input order. The review verifies each observed footprint and rejects a change of build across different gaps. Compare Pylon damage, the loop the Core fell, each defender's weapon use and survival, remaining attackers and minerals mined. A change that buys time at the cost of both defenders needs a check against the next wave.
+
+## Did the change affect the decision?
+
+Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks/fleet-1821"
+capture="$checks/review-fleet"
+snapshots="$arena/snapshots/sentry-0239"
+python3 tools/eval-loop/drill_orders.py stage \
+  "$checks/baseA/replays/arena_self_Zerg_vs_Protoss_b3.SC2Replay" "$capture" \
+  --race Zerg --start 124 --until 240
+podman run --rm --network none -v "$capture:/study:rw" -v "$arena/maps:/maps:ro" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /study/observe_workers.py /study /maps /study --wire
+python3 tools/eval-loop/drill_orders.py compare \
+  "$snapshots/core-game-airRangeJ" "$snapshots/core-game-airLeadL" "$capture" \
+  --race Zerg --until 240
+```
+
+Reuse the capture and repeat only the last command. Each bot sees the same player observations from setup onward. The driver hides enemy units before release, warms up the runtime and compares outgoing unit commands from release through the cutoff. Check command counts for a silent bot. The report shows the first differing loop and both sets of orders with full unit tags. Run the same build on both sides as a control when testing a new drill.
+
+This reconstructs decisions with the standard race bot in tactical mode. It does not replay live scheduling, the exact second player's release delay or a cheese policy. Later frames still reflect the original game's orders. Check the actual replay for damage, spell coverage and movement. Use short live drills to measure outcomes with a nearby start and another opponent response.
+
+In four Hydralisk openings, changing Shroud placement changed commands on the first playable loop in all four. Three attempts to change anti-air targeting left both losing openings unchanged through loop 240. The best of those attempts won three of eight live drills against four for the baseline. We kept the existing targeting policy.

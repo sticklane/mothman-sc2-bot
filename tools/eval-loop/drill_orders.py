@@ -1,0 +1,162 @@
+"""Compare the orders two frozen bots would issue on the same duel observations."""
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+def stage(dest, replay, race, side, start, step, until):
+    if not 0 < step <= start <= until or start % step or until % step:
+        raise ValueError("release and cutoff must be on the observation clock")
+    raw = replay.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    mid = f"{sha}-{side}"
+    game = {
+        "mid": mid,
+        "sha": sha,
+        "side": side,
+        "name": replay.name,
+        "race": race,
+        "start": start,
+        "capture_runtime_data": True,
+        "sample_ticks": [],
+        "wire_ticks": list(range(step, until + 1, step)),
+    }
+    dest.mkdir()
+    (dest / f"{mid}.SC2Replay").write_bytes(raw)
+    shutil.copyfile(
+        Path(__file__).with_name("observe_workers.py"), dest / "observe_workers.py"
+    )
+    (dest / "contacts.json").write_text(json.dumps({"games": [game]}))
+
+
+def plan(root, data, race, step, until):
+    if step <= 0 or until <= 0 or until % step:
+        raise ValueError("need a positive step and aligned cutoff")
+    games = []
+    manifest = root / "contacts.json"
+    if manifest.exists():
+        rows = json.loads(manifest.read_text())["games"]
+    else:
+        rows = json.loads((root / "games.json").read_text())
+    for row in rows:
+        if row.get("race", race) != race:
+            raise ValueError("race differs from staged drill")
+        start = row["start"]
+        ticks = [t for t in row["wire_ticks"] if t <= until]
+        if (
+            not ticks
+            or ticks != list(range(step, until + 1, step))
+            or start not in ticks
+        ):
+            raise ValueError(
+                f"need continuous observations through release and cutoff for {row['mid']}"
+            )
+        folder = (root / row["mid"]).resolve()
+        if folder.parent != root.resolve() or row["side"] not in (1, 2):
+            raise ValueError("invalid observation folder or player")
+        games.append(
+            {
+                "path": str(folder),
+                "data": str(data.resolve() if data else folder / "data.pb"),
+                "name": row["name"],
+                "side": row["side"],
+                "start": start,
+                "ticks": ticks,
+            }
+        )
+    if not games:
+        raise ValueError("no drills")
+    return {"race": race, "games": games}
+
+
+def run(repo, inputs):
+    driver = Path(__file__).with_name("drill-orders.rkt").resolve()
+    result = subprocess.run(
+        ["racket", "-S", str(repo.resolve()), str(driver)],
+        cwd=repo,
+        input=json.dumps(inputs),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"{repo}: {result.stderr[-1400:]}")
+    return json.loads(result.stdout)
+
+
+def compare(inputs, baseline, candidate):
+    rows = []
+    for game, a, b in zip(inputs["games"], baseline, candidate, strict=True):
+        changes = [
+            {"tick": tick, "baseline": left, "candidate": right}
+            for tick, left, right in zip(game["ticks"], a, b, strict=True)
+            if tick >= game["start"] and left != right
+        ]
+        rows.append(
+            {
+                "name": game["name"],
+                "start": game["start"],
+                "baseline_commands": sum(
+                    len(cmds) for t, cmds in zip(game["ticks"], a) if t >= game["start"]
+                ),
+                "candidate_commands": sum(
+                    len(cmds) for t, cmds in zip(game["ticks"], b) if t >= game["start"]
+                ),
+                "changed": len(changes),
+                "first": changes[0] if changes else None,
+            }
+        )
+    return rows
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="action", required=True)
+    prepare = sub.add_parser(
+        "stage", help="prepare one standalone duel for observe_workers.py"
+    )
+    prepare.add_argument("replay", type=Path)
+    prepare.add_argument(
+        "--start", type=int, required=True, help="start_loop from the arena result"
+    )
+    prepare.add_argument("--side", type=int, choices=(1, 2), default=1)
+    check = sub.add_parser("compare", help="reconstruct orders from saved observations")
+    check.add_argument("baseline", type=Path)
+    check.add_argument("candidate", type=Path)
+    check.add_argument(
+        "--data", type=Path, help="matching SC2 ResponseData for older captures"
+    )
+    for parser in (prepare, check):
+        parser.add_argument("capture", type=Path)
+        parser.add_argument(
+            "--race", choices=("Zerg", "Terran", "Protoss"), required=True
+        )
+        parser.add_argument("--step", type=int, default=4)
+        parser.add_argument("--until", type=int, required=True)
+    args = p.parse_args()
+    if args.action == "stage":
+        stage(
+            args.capture,
+            args.replay,
+            args.race,
+            args.side,
+            args.start,
+            args.step,
+            args.until,
+        )
+        return
+    inputs = plan(args.capture, args.data, args.race, args.step, args.until)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.map(
+            lambda repo: run(repo, inputs), (args.baseline, args.candidate)
+        )
+    print(json.dumps(compare(inputs, left, right), indent=2))
+
+
+if __name__ == "__main__":
+    main()
