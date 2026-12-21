@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from fight_history import Replay
 from fight_outcomes import follow, outcomes
+from fight_report import exchange_summary
 
 
 class OutcomeTests(unittest.TestCase):
@@ -41,6 +42,62 @@ class OutcomeTests(unittest.TestCase):
             "p1_start_xy": [33.5, 138.5],
             "concurrent": {"valid": True, "fights": self.fronts},
         }
+
+    def test_value_follows_victim_through_retreat_and_crossfire(self):
+        for front in self.fronts:
+            front.update(ours_start=50.0, enemy_start=25.0)
+        self.replay.deaths = {1: 100, 2: 32, 4: 101}
+        self.replay.killers = {1: 4, 2: 3}
+        first, second = outcomes(self.game, self.replay)
+        self.assertEqual(first["our_tracked_value_lost"], 50)
+        self.assertEqual(first["our_late_value_lost"], 50)
+        self.assertEqual(first["enemy_tracked_value_lost"], 25)
+        self.assertEqual(first["enemy_late_value_lost"], 0)
+        self.assertEqual(first["tracked_trade"], -25)
+        self.assertEqual(first["late_trade"], -50)
+        self.assertEqual(second["enemy_tracked_value_lost"], 0)
+        self.assertEqual(self.fronts[0]["result"], "loss")
+
+    def test_unknown_or_changed_prices_leave_counts_intact(self):
+        self.fronts[0].update(ours_start=75.0, enemy_start=25.0)
+        self.replay.births[2] = (18, 2, "unknown", 42, 20)
+        self.replay.deaths = {1: 50, 2: 32}
+        first, second = outcomes(self.game, self.replay)
+        self.assertEqual(first["our_deaths"], 1)
+        self.assertEqual(first["enemy_deaths"], 1)
+        self.assertIsNone(first["our_tracked_value_lost"])
+        self.assertIsNone(first["enemy_late_value_lost"])
+        self.assertIsNone(first["tracked_trade"])
+        self.assertIsNone(second["our_tracked_value_lost"])
+
+    def test_comparison_excludes_incomplete_windows_and_prices_from_both_sides(self):
+        row = {
+            "matched_tracking": True,
+            "result": "win",
+            "reason": "elimination",
+            "tracked_trade": -50,
+            "late_trade": -75,
+            "prior_result": "loss",
+            "prior_reason": "position conceded",
+            "prior_tracked_trade": 25,
+            "prior_late_trade": 50,
+        }
+        rows = [
+            row,
+            dict(row, matched_tracking=False),
+            dict(row, excluded="spawn"),
+            dict(row, prior_tracked_trade=None),
+            dict(row, tracked_trade=None),
+        ]
+        old, new = exchange_summary(rows, ("prior_", ""))
+        self.assertEqual(old["profitable_concessions"], 1)
+        self.assertEqual(new["wins_at_a_loss"], 1)
+        self.assertEqual((old["net_trade"], new["net_trade"]), (25, -50))
+        self.assertEqual((old["after_result"], new["after_result"]), (50, -75))
+        self.assertEqual((old["sites"], new["sites"]), (1, 1))
+        for group in exchange_summary(rows[1:], ("prior_", "")):
+            self.assertEqual(group["sites"], 0)
+            self.assertNotIn("net_trade", group)
 
     def test_late_crossfire_does_not_rewrite_local_result(self):
         self.replay.deaths = {1: 100, 2: 32, 3: 101, 4: 75}

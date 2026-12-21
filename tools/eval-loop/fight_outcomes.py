@@ -4,9 +4,10 @@ import hashlib
 import json
 import math
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
-from fight_history import read_replay
+from fight_history import canonical, read_replay
 
 FIELDS = (
     "tracking_loops",
@@ -19,6 +20,12 @@ FIELDS = (
     "enemy_deaths",
     "our_late_deaths",
     "enemy_late_deaths",
+    "our_tracked_value_lost",
+    "enemy_tracked_value_lost",
+    "our_late_value_lost",
+    "enemy_late_value_lost",
+    "tracked_trade",
+    "late_trade",
     "our_kills_here",
     "our_kills_elsewhere",
     "our_losses_to_other_sites",
@@ -29,6 +36,51 @@ FIELDS = (
     "tracker_sha256",
     "checksum_verified",
 )
+
+
+@cache
+def arena_values():
+    from mix_drills import arena_module
+
+    arena = arena_module()
+    return {
+        canonical(name): arena.UNIT_VALUES[uid]
+        for name, uid in arena.UNIT_IDS.items()
+        if uid in arena.UNIT_VALUES
+    }
+
+
+def tracked_losses(front, group, replay, deaths):
+    """Price original units at release, including losses after conceding ground."""
+    prices = arena_values()
+    result = {}
+    for side, label in enumerate(("our", "enemy")):
+        initial = front.get(("ours_start", "enemy_start")[side])
+        roster = [replay.births[tag & 0xFFFFFFFF][2] for tag in group[side]]
+        # An older arena may have used different costs. Never mix the two
+        # scales or silently give an unknown unit a value of zero.
+        priced = (
+            initial is not None
+            and all(unit in prices for unit in roster)
+            and sum(prices[unit] for unit in roster) == initial
+        )
+        for window in ("tracked", "late"):
+            result[f"{label}_{window}_value_lost"] = (
+                sum(
+                    prices[event["starting_unit"]]
+                    for event in deaths
+                    if event["side"] == label and (window == "tracked" or event["late"])
+                )
+                if priced
+                else None
+            )
+    for window in ("tracked", "late"):
+        ours = result[f"our_{window}_value_lost"]
+        theirs = result[f"enemy_{window}_value_lost"]
+        result[f"{window}_trade"] = (
+            None if ours is None or theirs is None else theirs - ours
+        )
+    return result
 
 
 def archived_tags(game, fronts):
@@ -168,6 +220,8 @@ def outcomes(game, replay):
     for i, (f, c) in enumerate(zip(fronts, counts, strict=True)):
         if not 0 <= f.get("end_loop", 0) <= stop - start:
             raise ValueError("site result outside exercise")
+        for key, value in tracked_losses(f, groups[i], replay, deaths[i]).items():
+            c[key] = value
         c["death_events"] = json.dumps(
             sorted(deaths[i], key=lambda event: (event["loop"], event["tag"]))
         )

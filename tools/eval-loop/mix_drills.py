@@ -250,7 +250,7 @@ def isolated_drill(row):
         raise ValueError("expected an original drill with additional fights")
     return {
         **row,
-        "id": row["id"] + "-alone",
+        "id": row.get("solo_id", row["id"] + "-alone"),
         "fights": row["fights"][:1],
         "description": "Play the first original drill without the other fights.",
     }

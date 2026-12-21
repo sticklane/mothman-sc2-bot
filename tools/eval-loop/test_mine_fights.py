@@ -793,6 +793,8 @@ class ConcurrentTests(unittest.TestCase):
         )
         solo = isolated_drill(row)
         self.assertEqual(arena.parse_fights(solo), arena.parse_fights(row)[:1])
+        self.assertEqual(solo["id"], row["id"] + "-alone")
+        self.assertEqual(isolated_drill(dict(row, solo_id="opening"))["id"], "opening")
         self.assertTrue(solo["allow_macro"])
         self.assertFalse(compose(arena, drills, groups, 4, 1)[0])
         (pair,) = compose(arena, drills, {}, 2, 1, picks=["b"])[0]

@@ -482,6 +482,34 @@ def with_repeat(catalog, baseline, candidate, repeat):
         }
 
 
+def exchange_summary(sites, prefixes):
+    """Compare only fully priced groups observed for the same duration."""
+    priced = [
+        r
+        for r in sites
+        if not r.get("excluded")
+        and r.get("matched_tracking", len(prefixes) == 1)
+        and all(r.get(p + "tracked_trade") is not None for p in prefixes)
+    ]
+    for p in prefixes:
+        if not priced:
+            yield {"group": p.rstrip("_") or "current", "sites": 0}
+            continue
+        yield {
+            "group": p.rstrip("_") or "current",
+            "sites": len(priced),
+            "net_trade": sum(r[p + "tracked_trade"] for r in priced),
+            "after_result": sum(r[p + "late_trade"] for r in priced),
+            "wins_at_a_loss": sum(
+                r[p + "result"] == "win" and r[p + "tracked_trade"] < 0 for r in priced
+            ),
+            "profitable_concessions": sum(
+                r[p + "reason"] == "position conceded" and r[p + "tracked_trade"] > 0
+                for r in priced
+            ),
+        }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("catalog", type=Path)
@@ -524,10 +552,12 @@ if __name__ == "__main__":
     }:
         parser.error("repeat needs its own run")
     games = load_games(args.reports, track=args.follow)
+    prefixes = ("",)
     catalog = json.loads(args.catalog.read_text())["scenarios"]
     if not catalog:
         parser.error("no exercises in catalog")
     if args.swapped:
+        prefixes = ("", "swap_")
         rows = list(
             swap_pairs(catalog, games, load_games(args.swapped, track=args.follow))
         )
@@ -674,6 +704,8 @@ if __name__ == "__main__":
                 "friendly fire deaths",
                 sum(r["our_friendly_fire_deaths"] for r in sites),
             )
+            for stats in exchange_summary(sites, prefixes):
+                print("Starting groups at exercise end", stats)
             defenses = [r for r in sites if r["objective"] == "protect_workers"]
             if defenses:
                 wins = [r for r in defenses if r["result"] == "win"]
