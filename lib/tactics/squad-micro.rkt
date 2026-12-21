@@ -9853,6 +9853,11 @@
           ;; A passing Interceptor can cross the squad between clicks. Use
           ;; the firing line for clearance instead of reversing direction
           ;; with the projectile or summon nearest to the squad center.
+          ;; An escort that already received orders shouldn't put the
+          ;; remaining ground troops inside an anti-air threat ring.
+          (define exposed-to-air-weapons?
+            (for/or ([u (in-list rem-units)])
+              (or (uh-flying? u) (eq? (uh-sym u) 'colossus))))
           (define nearest-artillery
             (for/fold ([best #f] [distance +inf.0] #:result best)
                       ([ee (in-list enemy-entries)])
@@ -9861,7 +9866,8 @@
               (define d (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)))
               (if (and (fl< d distance) (not (fp-entry-hallucination? ee))
                        (or (memq es '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
-                           (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
+                           (fl>= (flmax (sim-unit-profile-gnd-range ep)
+                                        (if exposed-to-air-weapons? (sim-unit-profile-air-range ep) 0.0))
                                  9.0))) ; physics: artillery weapon range in tiles
                   (values ee d)
                   (values best distance))))
@@ -10118,6 +10124,19 @@
                     (for/and ([u (in-list retreat-shooters)])
                       (eq? (uh-sym u) 'siege-tank-sieged))))
              (define minority-retreat-shooters? (< (* 2 (length retreat-shooters)) rem-n))
+             ;; On an open-field withdrawal, ranged troops must be able to
+             ;; hit the same pursuer. A shot at the front rank doesn't
+             ;; authorize chasing a higher priority target behind it.
+             (define ranged-withdrawal?
+               (and (not minority-retreat-shooters?) field-withdrawal? (not hard-disengage?)
+                    (>= rem-n 4) ; governor-param: minimum retreat cohort
+                    (not (ormap fp-entry-air? enemy-entries))
+                    (not (ormap melee-enemy-entry? enemy-entries))
+                    (for/and ([u (in-list rem-units)])
+                      (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+                      (and (not (uh-flying? u)) (not (unit-fragile-caster-leash? u))
+                           (fl> (sim-unit-profile-speed p) 0.0)
+                           (fl> (current-ground-range p) 1.5))))) ; physics: ranged ground attackers
              (define fighting-retreat-beat?
                (and minority-retreat-shooters? (not hard-disengage?)
                     (fl<= retreat-vanguard-ed 6.5) ; physics: <=6.5t close pursuit fighting-retreat window
@@ -10166,6 +10185,7 @@
                                          viper infestor infestor-burrowed ravager high-templar archon queen))
                                  (fl<= (dist2d ux0 uy0 (fp-entry-x ee) (fp-entry-y ee)) 10.5))))))) ; physics: <=10.5t Snipe window
              (when (and (>= rem-n 4) ; pro-data: >=4 units in each cohort required for retreat split
+                        (not ranged-withdrawal?)
                         (not all-shooters-sieged-tanks?)
                         (not (and (>= (length retreat-shooters) 4)
                                   (>= (length retreat-movers) 4))))
@@ -10184,10 +10204,13 @@
                   (set! retreat-movers   (filter (lambda (u) (and (not (eq? (uh-sym u) 'siege-tank-sieged))
                                                                   (not (retreat-viper-125e-hold? u))))
                                                  rem-units))]))
+             (when ranged-withdrawal?
+               (set! retreat-movers rem-units)
+               (set! retreat-shooters '()))
              ;; A losing estimate alone does not rule out a volley. Keep
              ;; forced withdrawals and escapes from area damage uninterrupted.
              (define volley
-               (and hard-disengage? (not cohort-retreat-on?)
+               (and (or hard-disengage? ranged-withdrawal?) (not cohort-retreat-on?)
                     (not retreating-from-artillery?)
                     (or (not bio-melee-retreat?)
                         (and (not ret-outnumbered?)

@@ -1208,6 +1208,25 @@
        (check-true (< (exit-x side 85.0 cam) 76.0))
        (check-true (> (exit-x side 67.0 cam) 76.0))))
 
+   (test-case "Retreating Marines shoot the reachable pursuer without chasing a distant Thor"
+     (define (orders x [budget 4])
+       (retreat-orders #t (list (mk-unit 91001 'thor 88.0 88.0)
+                                (mk-unit 91002 'marauder x 88.0))
+                       #:anchor '(32.0 . 88.0) #:latch #f #:type 'marine
+                       #:ready 12 #:budget budget))
+     (define volley (orders 80.0))
+     (check-equal? (map tactical-command-batch-kind volley) '(batch-attack-unit))
+     (check-equal? (tactical-command-batch-target-tag (car volley)) 91002)
+     (check-equal? (length (tactical-command-batch-unit-tags (car volley))) 12)
+     (define split (orders 82.0))
+     (check-equal? (map tactical-command-batch-kind split) '(batch-attack-unit batch-move))
+     (check-equal? (tactical-command-batch-target-tag (car split)) 91002)
+     (check-equal? (sort (tactical-command-batch-unit-tags (car split)) <)
+                   '(68103 68104 68107 68108 68111 68112))
+     (for ([ms (list (orders 85.0) (orders 82.0 1))])
+       (check-equal? (map tactical-command-batch-kind ms) '(batch-move))
+       (check-equal? (length (tactical-command-batch-unit-tags (car ms))) 12)))
+
    (test-case "Losing ground squads can return fire without walking toward the pursuit"
      (define (pullback ready foes #:forced? [forced? #f] #:budget [budget 4])
        (retreat-orders #t foes #:anchor '(32.0 . 88.0) #:type 'marine
