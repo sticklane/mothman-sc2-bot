@@ -697,6 +697,37 @@ class ConcurrentTests(unittest.TestCase):
         g["kills"].append([241, 2, "Drone", 42, 20, "Marine", False])
         self.assertFalse(open_field(g, [], site))
 
+    def test_contact_boundary_uses_the_same_tick_and_one_hop_per_side(self):
+        from mine_fights import nearby_omissions, open_field, position_samples
+
+        g = game()
+        g["kills"] = g["kills"][:1]
+        g["positions"].extend(
+            [
+                [240, 1, "Marine", 51, 20, 51],  # on the boundary
+                [240, 1, "Marine", 52, 20, 52],
+                [240, 1, "Marine", 52, 20, 52],  # same tag
+                [240, 1, "Marauder", 53, 20, 53],
+                [240, 1, "Marine", 52, 23, 54],  # only close to omitted units
+                [240, 2, "Roach", 52, 20, 55],  # close only to enemies
+                [480, 1, "Marine", 52, 20, 56],
+            ]
+        )
+        site, reverse = [f for _, f in contacts(g, "pro1")]
+        samples = position_samples(g)
+        missing = {"Marine": 1, "Marauder": 1}
+        self.assertEqual(nearby_omissions(samples, site), {"our": missing, "enemy": {}})
+        self.assertEqual(
+            nearby_omissions(samples, reverse), {"our": {}, "enemy": missing}
+        )
+        self.assertFalse(open_field(g, [], site))
+        self.assertFalse(open_field(g, [], reverse))
+        site["p1_units"] = [["marine", 3, -1, 1], ["marauder", 1, -1, -1]]
+        self.assertTrue(open_field(g, [], site))
+        self.assertIsNone(nearby_omissions({}, site))
+        site["source"]["objective"] = "protect_workers"
+        self.assertIsNone(nearby_omissions(samples, site))
+
     def test_source_audit_detects_missing_fighters_and_base_context(self):
         from unittest.mock import patch
 
@@ -722,8 +753,17 @@ class ConcurrentTests(unittest.TestCase):
             "pro_map": g["map"],
             "objective": "hold",
         }
+        g["positions"].extend(
+            [
+                [240, 2, "Zergling", 50, 20, 200],
+                [240, 2, "Roach", 53, 20, 201],
+            ]
+        )
         with patch("replay_archive.load", return_value=g):
             annotate_sources([row], [self.row], Path("archive"))
+        self.assertTrue(row["pro_group_clipped"])
+        self.assertEqual(json.loads(row["pro_our_omitted_neighbors"]), {})
+        self.assertEqual(json.loads(row["pro_enemy_omitted_neighbors"]), {"Roach": 1})
         self.assertEqual(row["pro_our_hall_distance"], 5)
         self.assertIsNone(row["pro_enemy_hall_distance"])
         self.assertEqual(json.loads(row["pro_our_excess_deaths"]), {"Marine": 1})

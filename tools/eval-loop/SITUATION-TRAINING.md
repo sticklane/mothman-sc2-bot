@@ -1342,7 +1342,9 @@ Of the original workers alive without mining orders at clearance, `resumed_end` 
 
 Pass `--play "$arena/eval-loop/runtime/play"` to `fight_report.py` to add each side's nearest completed grounded town hall distance, deaths and deaths beyond the drill roster by unit type. The audit uses the pro contact location, a radius of 11 and the 120 loops before and after the sample. Excess deaths can reflect missing units, reinforcements or earlier losses. Count distinct replay, side, sample and location combinations before using repeated failures to choose a training target.
 
-For stricter comparisons, add `--open-field` to the `--recovery --stack` command in the loop above, using a fresh directory. This removes added fights within 12 units of a completed town hall on either side and those with excess deaths. The home raid stays unchanged. Skip sizes with no qualifying stacks. The check cannot recover unseen units, creep, elevation or upgrades. Keep broader stress tests separate and review the pro replay before changing tactics or creating labels for training.
+For stricter comparisons, add `--open-field` to the `--recovery --stack` command in the loop above, using a fresh directory. This removes added fights within 12 units of a completed town hall on either side, those with excess deaths and those where the sample boundary cuts through a group. The home raid stays unchanged. Skip sizes with no qualifying stacks.
+
+Run `fight_report.py` with `--play` on existing drills. When `pro_group_clipped` is true, inspect `pro_our_omitted_neighbors` and `pro_enemy_omitted_neighbors`. The check counts supported fighters outside the 11-tile circle within three tiles of a sampled ally inside it at the same tick. It credits extra units of that type already in the drill. Blank means unassessed, including worker raids. This is a proximity check. It cannot establish who fought, or recover unseen units, creep, elevation or upgrades. Try adding the missing rank and varying the enemy response before using a loss to change tactics or create training labels.
 
 ### Did the distant group actually fight?
 

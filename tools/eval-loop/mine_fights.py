@@ -34,6 +34,9 @@ ROSTER = {
     },
 }
 RACES = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
+CONTACT_RADIUS = 11
+EDGE_GAP = 3  # Review compact ranks cut by the sample boundary.
+FIGHTERS = frozenset(name for roster in ROSTER.values() for name in roster)
 
 
 def position_samples(g):
@@ -44,10 +47,11 @@ def position_samples(g):
     return samples
 
 
-def contacts(g, key):
+def contacts(g, key, *, samples=None):
     """Anchor each site to a casualty, never fill in unobserved units."""
     races = [g["bases"][str(side)][0] for side in (1, 2)]
-    samples = position_samples(g)
+    if samples is None:
+        samples = position_samples(g)
     losses = defaultdict(list)
     for loop, side, name, x, y, killer, building in g["kills"]:
         if (
@@ -62,7 +66,9 @@ def contacts(g, key):
             if any(math.dist((x, y), center) < 32 for center in sites):
                 continue
             local = [
-                u for u in samples[tick].values() if math.dist((x, y), u[2:]) <= 11
+                u
+                for u in samples[tick].values()
+                if math.dist((x, y), u[2:]) <= CONTACT_RADIUS
             ]
             sides = [Counter(u[1] for u in local if u[0] == i) for i in (1, 2)]
             if not all(
@@ -258,7 +264,9 @@ def contact_context(game, halls, site):
         local = Counter(
             name
             for t, owner, name, x, y, _, _ in game["kills"]
-            if owner == side and abs(t - tick) <= 120 and math.dist(xy, (x, y)) <= 11
+            if owner == side
+            and abs(t - tick) <= 120
+            and math.dist(xy, (x, y)) <= CONTACT_RADIUS
         )
         roster = Counter()
         for name, n, *_ in site[army]:
@@ -273,7 +281,53 @@ def contact_context(game, halls, site):
         yield prefix, min(distances, default=None), local, excess
 
 
-def open_field(game, halls, site):
+def nearby_omissions(samples, site):
+    """Count adjacent fighters omitted at the contact boundary, by perspective."""
+    src = site["source"]
+    if src.get("objective") == "protect_workers":
+        return None
+    units = samples.get(src["loop"], {}).values()
+    missing = {}
+    for prefix, side, army in (
+        ("our", src["side"], "p1_units"),
+        ("enemy", 3 - src["side"], "p2_units"),
+    ):
+        inside, outside = [], []
+        for owner, name, x, y in units:
+            if owner != side or name not in FIGHTERS:
+                continue
+            distance = math.dist(src["xy"], (x, y))
+            if distance <= CONTACT_RADIUS:
+                inside.append((name, (x, y)))
+            elif distance <= CONTACT_RADIUS + EDGE_GAP:
+                outside.append((name, (x, y)))
+        if not inside:
+            return None
+        # One hop only. Do not join two fights through a chain of units.
+        adjacent = Counter(
+            name
+            for name, xy in outside
+            if any(math.dist(xy, pos) <= EDGE_GAP for _, pos in inside)
+        )
+        # A manually expanded drill may already include the outer rank.
+        roster = Counter()
+        for name, count, *_ in site[army]:
+            roster[name] += count
+        extra = roster - Counter(name.lower() for name, _ in inside)
+        missing[prefix] = {
+            name: count - extra[name.lower()]
+            for name, count in adjacent.items()
+            if count > extra[name.lower()]
+        }
+    return missing
+
+
+def open_field(game, halls, site, *, samples=None):
+    edge = nearby_omissions(
+        position_samples(game) if samples is None else samples, site
+    )
+    if edge is None or any(edge.values()):
+        return False
     return all(
         (distance is None or distance > 12) and not excess
         for _, distance, _, excess in contact_context(game, halls, site)
@@ -290,7 +344,8 @@ def mine(folder, *, raid_rows=None, since=2024, recovery=False, open_only=False)
         if exclusion(g) or g["year"] < since:
             continue
         added = set()
-        for matchup, fight in contacts(g, key):
+        samples = position_samples(g)
+        for matchup, fight in contacts(g, key, samples=samples):
             s = fight["source"]
             group = (matchup, key, s["loop"], s["side"])
             by_game[group].append(fight)
@@ -302,7 +357,11 @@ def mine(folder, *, raid_rows=None, since=2024, recovery=False, open_only=False)
         if open_only:
             halls = list(hall_sites(g))
             for group in added:
-                by_game[group] = [f for f in by_game[group] if open_field(g, halls, f)]
+                by_game[group] = [
+                    f
+                    for f in by_game[group]
+                    if open_field(g, halls, f, samples=samples)
+                ]
                 if not by_game[group]:
                     del by_game[group]
     return by_game
@@ -539,7 +598,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--open-field",
         action="store_true",
-        help="omit extra fights near bases or with unrepresented deaths",
+        help="omit extra fights near bases, with unrepresented deaths or with clipped groups",
     )
     parser.add_argument(
         "--field-side",

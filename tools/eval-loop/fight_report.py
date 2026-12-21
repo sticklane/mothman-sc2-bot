@@ -239,7 +239,7 @@ def annotate_sources(rows, catalog, folder):
     """Audit sparse pro contacts against nearby base and casualty records."""
     from collections import defaultdict
 
-    from mine_fights import contact_context
+    from mine_fights import contact_context, nearby_omissions, position_samples
     from replay_archive import load
     from situations import hall_sites
 
@@ -251,11 +251,17 @@ def annotate_sources(rows, catalog, folder):
     for key, group in groups.items():
         game = load(folder, key)
         halls = list(hall_sites(game))
+        samples = position_samples(game)
         for row in group:
             site = plans[row["exercise"]][row["site"] - 1]
             if game["patch"] != row["patch"] or game["map"] != row["pro_map"]:
                 raise ValueError("pro source changed")
+            edge = nearby_omissions(samples, site)
+            row["pro_group_clipped"] = None if edge is None else any(edge.values())
             for prefix, distance, local, excess in contact_context(game, halls, site):
+                row[f"pro_{prefix}_omitted_neighbors"] = (
+                    None if edge is None else json.dumps(edge[prefix], sort_keys=True)
+                )
                 row[f"pro_{prefix}_hall_distance"] = (
                     round(distance, 2) if distance is not None else None
                 )
@@ -624,6 +630,14 @@ if __name__ == "__main__":
         rows = list(summarize(catalog, games))
     if args.play:
         annotate_sources(rows, catalog, args.play)
+        checked = [r for r in rows if r.get("pro_group_clipped") is not None]
+        if checked:
+            print(
+                sum(r["pro_group_clipped"] for r in checked),
+                "of",
+                len(checked),
+                "pro fight attempts omitted adjacent fighters at the sample boundary",
+            )
     if args.follow:
         for row in rows:
             # A pair can support an opening comparison even when the games ran
