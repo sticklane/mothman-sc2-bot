@@ -16,7 +16,22 @@
 
 (define (response path) (decode-sc2-response (file->bytes path)))
 
-(define (run game race include-setup-deaths? macro?)
+(define (bid b)
+  (hasheq 'region (symbol->string (camera-bid-region-id b))
+          'x (camera-bid-focus-x b) 'y (camera-bid-focus-y b)
+          'salience (camera-bid-salience b) 'urgent (camera-bid-urgent-crisis? b)
+          'dwell (camera-bid-min-dwell-loops b)))
+
+(define (proposal i)
+  (hasheq 'source (symbol->string (intent-cmd-source i))
+          'group (format "~a" (intent-cmd-squad-or-group-id i))
+          'priority (intent-cmd-priority i)
+          'units (sort (intent-cmd-unit-tags i) <)
+          'ability (intent-cmd-ability-id i)
+          'target (intent-cmd-target-unit-tag i)
+          'x (intent-cmd-target-x i) 'y (intent-cmd-target-y i)))
+
+(define (run game race include-setup-deaths? macro? since)
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
@@ -24,7 +39,30 @@
   (random-seed 0)
   (define rt (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race))
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
-  (for/list ([tick (in-list (hash-ref game 'ticks))])
+  (define trace '())
+  (define (observe frame x y ready? intents explicit orders sync tours result)
+    (when (>= frame since)
+      (define fb (fairplay-step-result-feedback result))
+      (define row
+        (hasheq 'tick frame 'command_view (list x y)
+                'viewport (list (attention-feedback-viewport-w fb) (attention-feedback-viewport-h fb))
+                'fixated ready?
+                'bids (hasheq 'explicit (map bid explicit) 'orders (map bid orders)
+                              'sync (map bid sync) 'tour (map bid tours))
+                'moved (and (fairplay-step-result-wire-camera-action result) #t)
+                'focus (format "~a" (attention-feedback-focused-region-id fb))
+                'camera_after (list (attention-feedback-cam-x fb) (attention-feedback-cam-y fb))
+                'dwell_remaining (attention-feedback-dwell-remaining-loops fb)
+                'proposals (map proposal intents)
+                'commands (map command (fairplay-step-result-wire-unit-commands result))))
+      (set! trace (cons row trace))))
+  ;; Ordinary order comparisons also run on older snapshots without tracing.
+  (define observer
+    (if since
+        (dynamic-require '(lib "fairplay/human-attention-controller.rkt" "lib")
+                         'current-attention-observer)
+        (make-parameter #f)))
+  (define (step tick)
     (define raw (sc2-response-observation
                  (response (build-path dir (format "~a.pb" tick)))))
     (unless (and (= tick (sc2-observation-game-loop raw))
@@ -43,7 +81,13 @@
                    obs #:game-info info #:our-player-id side #:configured-race race))
     (define result (step-live-bot-runtime! rt input))
     (map command (fairplay-step-result-wire-unit-commands
-                  (hash-ref result 'fairplay-step-result)))))
+                  (hash-ref result 'fairplay-step-result))))
+  (cond
+    [since
+     (parameterize ([observer observe])
+       (for-each step (hash-ref game 'ticks)))
+     (hasheq 'name (hash-ref game 'name) 'start start 'frames (reverse trace))]
+    [else (map step (hash-ref game 'ticks))]))
 
 (module+ main
   (define plan (read-json))
@@ -52,6 +96,7 @@
     (parameterize ([current-output-port (current-error-port)])
       (for/list ([game (in-list (hash-ref plan 'games))])
         (run game race (hash-ref plan 'include_setup_deaths #f)
-             (hash-ref plan 'allow_macro #f)))))
+             (hash-ref plan 'allow_macro #f)
+             (hash-ref plan 'attention_since #f)))))
   (write-json results)
   (newline))

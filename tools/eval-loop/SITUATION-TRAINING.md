@@ -2478,6 +2478,38 @@ python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 4
 
 Supply the expected gaps in input order. The review verifies each observed footprint and rejects a change of build across different gaps. Compare Pylon damage, the loop the Core fell, each defender's weapon use and survival, remaining attackers and minerals mined. A change that buys time at the cost of both defenders needs a check against the next wave.
 
+## Did another task interrupt the fight?
+
+When an isolated drill improves but the same fight gets worse alongside other
+tasks, trace the first missed action. Use the capture described below and a
+snapshot with `current-attention-observer`. Include `--macro` for economy
+drills. The trace replays the full setup before the requested window.
+
+```sh
+python3 tools/eval-loop/drill_orders.py attention "$snapshot" "$capture" \
+  --race Terran --macro --since 552 --until 588 > "$checks/attention.json"
+```
+
+Each summary counts direct tactical viewport attacks on a unit. A match means
+at least one proposed unit got the same attack on the same target in that step.
+`unsent_during_jump_by_focus` groups unmatched proposals by where the camera
+went when fixation was lost. Treat those counts as leads. Duplicate orders
+can be suppressed even if the camera stays still.
+
+1. Check `proposals` for the squad, unit tags and intended target. A proposal
+   already accounts for the view available to the squad. If it picked a
+   different target, check whether the preferred one was visible and in view.
+2. Compare `bids` from explicit requests, proposed orders, control group
+   synchronization and base tours. Inspect `focus`, `moved` and `dwell_remaining`.
+   The scheduler can change its focus label without moving the camera.
+3. Use `command_view`, `viewport` and `fixated` to check that step. A camera
+   move can put the target in `camera_after` too late for those commands.
+   Compare `proposals` with `commands` and then the actual replay. Budget,
+   selection and duplicate suppression can also prevent an order.
+4. Change one request in an experimental build and replay the same observations.
+   Verify the command and the cost to the displaced task before running paired
+   live drills. The reconstruction cannot predict the resulting fight.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.

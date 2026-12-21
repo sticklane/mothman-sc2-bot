@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -153,6 +154,35 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
     return rows
 
 
+def attack_summary(frames):
+    """Count squad proposals once, even if the controller split the command."""
+    total = matched = 0
+    jumps = Counter()
+    for frame in frames:
+        for proposal in frame["proposals"]:
+            if (
+                proposal["source"] != "tactical-viewport"
+                or proposal["ability"] != 23
+                or not proposal["target"]
+            ):
+                continue
+            total += 1
+            if any(
+                cmd["ability"] == proposal["ability"]
+                and cmd["target"] == proposal["target"]
+                and not set(cmd["units"]).isdisjoint(proposal["units"])
+                for cmd in frame["commands"]
+            ):
+                matched += 1
+            elif frame["moved"] and not frame["fixated"]:
+                jumps[frame["focus"]] += 1
+    return {
+        "direct_attacks": total,
+        "sent_for_any_unit": matched,
+        "unsent_during_jump_by_focus": dict(jumps),
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
@@ -172,19 +202,28 @@ def main():
         action="store_true",
         help="show actual replay commands in the step after the first difference",
     )
-    check.add_argument(
-        "--macro", action="store_true", help="enable build orders for economy drills"
+    trace = sub.add_parser(
+        "attention", help="trace competing camera requests and orders"
     )
+    trace.add_argument("snapshot", type=Path)
+    trace.add_argument("--since", required=True, type=int, help="first loop to report")
+    trace.add_argument("--include-setup-deaths", action="store_true")
     check.add_argument(
         "--include-setup-deaths",
         choices=("neither", "baseline", "both"),
         default="neither",
         help="reproduce old arena debug losses for these bots",
     )
-    check.add_argument(
-        "--data", type=Path, help="matching SC2 ResponseData for older captures"
-    )
-    for parser in (prepare, check):
+    for parser in (check, trace):
+        parser.add_argument(
+            "--macro",
+            action="store_true",
+            help="enable build orders for economy drills",
+        )
+        parser.add_argument(
+            "--data", type=Path, help="matching SC2 ResponseData for older captures"
+        )
+    for parser in (prepare, check, trace):
         parser.add_argument("capture", type=Path)
         parser.add_argument(
             "--race", choices=("Zerg", "Terran", "Protoss"), required=True
@@ -206,6 +245,18 @@ def main():
     inputs = plan(args.capture, args.data, args.race, args.step, args.until)
     inputs["allow_macro"] = args.macro
     mode = args.include_setup_deaths
+    if args.action == "attention":
+        if args.since not in inputs["games"][0]["ticks"]:
+            trace.error("--since must be a captured step through --until")
+        inputs.update(attention_since=args.since, include_setup_deaths=mode)
+        rows = run(args.snapshot, inputs)
+        for game, row in zip(inputs["games"], rows, strict=True):
+            expected = [t for t in game["ticks"] if t >= args.since]
+            if [f["tick"] for f in row["frames"]] != expected:
+                raise ValueError(f"incomplete attention trace for {game['name']}")
+            row["summary"] = attack_summary(row["frames"])
+        print(json.dumps(rows, indent=2))
+        return
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.map(
             run,

@@ -25,6 +25,7 @@
          "../tactics/tactics-types.rkt")
 
 (provide (all-from-out "fairplay-types.rkt")
+         current-attention-observer
          attention-controller?
          make-human-attention-controller
          reset-human-attention-controller!
@@ -1635,6 +1636,10 @@
         (values (car pt0) (cdr pt0) #t)]
        [else (values 0.0 0.0 #f)])]))
 
+;; Offline replay observers see the scheduler inputs and the viewport used
+;; for commands. A camera move can take effect after those commands.
+(define current-attention-observer (make-parameter #f))
+
 ;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
 (define (step-human-attention-controller!
          ctrl fp frame intents [explicit-cam-bids '()]
@@ -2182,6 +2187,10 @@
   (define res (fairplay-step-result wire-cam wire-cmds fb tel))
   (hash-set! STEP-RESULT-EMITTED-SIGS-HT res emitted-sigs)
   (hash-set! CTRL-LAST-EMITTED-SIGS-HT ctrl emitted-sigs)
+  (define observe (current-attention-observer))
+  (when observe
+    (observe frame eff-cam-x eff-cam-y fix-now? intents
+             normalized-explicit-bids intent-bids unbound-sync-bids tour-bids res))
   res)
 
 ;; =============================================================================

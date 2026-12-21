@@ -87,6 +87,24 @@
        (check-equal? (points 75.0) '((62.0 3 4 5) (75.0 1 2)))))
 
    ;; --------------------------------------------------------------------------
+   (test-case "An attention trace separates the command view from a new camera destination"
+     (define (step)
+       (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+       (step-human-attention-controller!
+        ctrl (build-frame-perception 200 '() '() '() '() #:race 'Terran) 200 '()
+        (list (camera-bid 'main-army 80.0 80.0 1.0 #t 8))))
+     (define plain (step))
+     (define seen #f)
+     (define traced
+       (parameterize ([current-attention-observer
+                       (lambda (frame x y ready? intents explicit _orders _sync _tour result)
+                         (set! seen (list frame x y ready? intents (map camera-bid-region-id explicit) result)))])
+         (step)))
+     (check-equal? plain traced)
+     (check-equal? seen (list 200 32.0 32.0 #f '() '(main-army) traced))
+     (check-equal? (attention-feedback-focused-region-id (fairplay-step-result-feedback traced)) 'main-army)
+     (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action traced))))
+
    ;; 1. Bulletproof FP2 Decel-Skip Guard on Unit-Targeted AbilityId.SMART (1)
    ;; --------------------------------------------------------------------------
    (test-case "W41-FP2: Unit-targeted AbilityId.SMART (1) is suppressed within <32 loops of MOVE (16) and passes at >=32 loops (#5183667)"

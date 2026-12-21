@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from drill_orders import compare, main, plan, recorded_window, stage
+from drill_orders import attack_summary, compare, main, plan, recorded_window, stage
 
 
 class DrillOrders(unittest.TestCase):
@@ -21,6 +21,74 @@ class DrillOrders(unittest.TestCase):
         self.folder = root / "capture"
         stage(self.folder, self.replay, "Terran", 2, 8, 4, 16)
         self.inputs = plan(self.folder, None, "Terran", 4, 12)
+
+    def test_jump_counts_only_unmatched_direct_attack_proposals(self):
+        attack = {
+            "source": "tactical-viewport",
+            "ability": 23,
+            "target": 81,
+            "units": [1, 2],
+        }
+        frame = {
+            "focus": "base-build",
+            "moved": True,
+            "fixated": False,
+            "proposals": [attack, dict(attack, target=0), dict(attack, source="macro")],
+            "commands": [dict(attack, units=[3]), dict(attack, target=82)],
+        }
+        matched = dict(frame, commands=[dict(attack, units=[i]) for i in (1, 2)])
+        self.assertEqual(
+            attack_summary(
+                [frame, matched, dict(frame, moved=False), dict(frame, fixated=True)]
+            ),
+            {
+                "direct_attacks": 4,
+                "sent_for_any_unit": 1,
+                "unsent_during_jump_by_focus": {"base-build": 1},
+            },
+        )
+
+    def test_attention_keeps_history_and_requires_continuous_output(self):
+        args = [
+            "drill_orders",
+            "attention",
+            "snapshot",
+            str(self.folder),
+            "--race",
+            "Terran",
+            "--since",
+            "8",
+            "--until",
+            "12",
+            "--macro",
+        ]
+        rows = [{"frames": [{"tick": t, "proposals": []} for t in (8, 12)]}]
+        out = io.StringIO()
+        with (
+            patch("sys.argv", args),
+            patch("drill_orders.run", return_value=rows) as replay,
+            contextlib.redirect_stdout(out),
+        ):
+            main()
+            self.assertEqual(
+                json.loads(out.getvalue())[0]["summary"]["direct_attacks"], 0
+            )
+            snapshot, inputs = replay.call_args.args
+            self.assertEqual(snapshot, Path("snapshot"))
+            self.assertEqual(inputs["games"][0]["ticks"], [4, 8, 12])
+            self.assertEqual(inputs["attention_since"], 8)
+            self.assertTrue(inputs["allow_macro"])
+            self.assertFalse(inputs["include_setup_deaths"])
+            rows[0]["frames"].pop()
+            with self.assertRaisesRegex(ValueError, "incomplete attention trace"):
+                main()
+            args[args.index("8")] = "7"
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+            self.assertEqual(replay.call_count, 2)
 
     def test_staging(self):
         (game,) = self.inputs["games"]
