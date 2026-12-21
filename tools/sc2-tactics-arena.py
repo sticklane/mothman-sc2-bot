@@ -427,6 +427,79 @@ def observe_drill_contact(state, observation):
     info["peak"] = max(info["peak"], sum(seen.values()))
 
 
+@dataclass
+class CarrierSetup:
+    owner: int
+    count: int
+    start: int
+    deferred: list[Any]
+    building: set[int] = field(default_factory=set)
+    ready: bool = False
+    dispatch: int | None = None
+    release: int | None = None
+    playable: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def schedule(self, loop):
+        # Schedule at least one observation ahead so both clients see the
+        # split. Align first control to a common 16-step boundary despite
+        # small differences in upgrade and queue completion times.
+        self.dispatch = ((loop + 8 + 63) // 64) * 64 - 4
+
+    def verify(self, loop, p2_loop, complete, condition):
+        # Freshly spawned mirror fleets auto-queue Interceptors immediately.
+        # Only isolated fleets should have completed production by release.
+        keys = ("hp_missing", "cooling", "interceptor_orders") if self.owner else ("hp_missing", "cooling")
+        if (self.dispatch is None or loop != self.dispatch + 4 or p2_loop != loop or not complete
+                or any(condition[side][key] for side in ("p1", "p2") for key in keys)):
+            raise ValueError(f"Contaminated Carrier start at {loop}, complete={complete}, {condition}")
+
+    def observe(self, owner, units):
+        if owner != self.owner or self.release is not None:
+            return
+        ships = [u for u in units if u.alliance == 1 and u.unit_type == UNIT_IDS["carrier"]]
+        busy = {u.tag for u in ships if any(o.ability_id == 1042 for o in u.orders)}
+        self.building.update(busy)
+        self.ready = (len(ships) == self.count and not busy
+                      and all(u.tag in self.building for u in ships))
+
+
+def stage_carriers(scen, commands, loop, step):
+    """Isolate one fleet during refill, or start mirrors at native stock."""
+    if (step != 4 or scen.fights or scen.p2_breach or scen.use_main_base
+            or scen.use_p2_main_base or scen.p1_starter_buildings
+            or scen.p1_loaded_transports or scen.p2_loaded_transports
+            or scen.p1_natural_units or scen.p2_natural_units):
+        return None
+    ships = [c.create_unit for c in commands
+             if c.HasField("create_unit") and c.create_unit.unit_type == UNIT_IDS["carrier"]]
+    owners = {c.owner for c in ships}
+    if not owners:
+        return None
+    if len(owners) == 2:
+        # Neither fleet can safely reload in range of the other. Spawn
+        # both together and leave Interceptor production to the players.
+        setup = CarrierSetup(0, 0, loop, [c for c in commands if c.HasField("create_unit")])
+        commands[:] = [c for c in commands if not c.HasField("create_unit")]
+        setup.schedule(loop)
+        return setup
+    deferred = [c for c in commands
+                if c.HasField("create_unit") and c.create_unit.unit_type != UNIT_IDS["carrier"]]
+    if not deferred:
+        return None
+    commands[:] = [c for c in commands
+                   if not c.HasField("create_unit") or c.create_unit.unit_type == UNIT_IDS["carrier"]]
+    return CarrierSetup(owners.pop(), sum(c.quantity for c in ships), loop, deferred)
+
+
+def opening_condition(units):
+    return {
+        "hp_missing": round(sum(max(0.0, u.health_max + u.shield_max - u.health - u.shield)
+                                for u in units), 2),
+        "cooling": sum(u.weapon_cooldown > 0 for u in units),
+        "interceptor_orders": sum(o.ability_id == 1042 for u in units for o in u.orders),
+    }
+
+
 def duel_playable(state):
     return state["phase"] == "fighting" and state["p1_start_cnt"] > 0
 
@@ -4302,6 +4375,9 @@ def format_stream_jsonl_record(
         "shard_count": int(shard_count),
         "finished_at": str(rec.get("finished_at") or datetime.now(timezone.utc).isoformat()),
     }
+    if rec.get("opening_condition"):
+        payload["opening_condition"] = rec["opening_condition"]
+        payload["start_loop"] = rec["start_loop"]
     if rec.get("duel_seed") is not None:
         payload["duel_seed"] = rec["duel_seed"]
     if rec.get("turret_cover"):
@@ -7034,6 +7110,26 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         if acts:
                             await rpc(ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts)))
 
+                    async def duel_step(ws, req, loop):
+                        # Split one shared step. Debug spawns appear after three
+                        # loops on the arena build. Both clients advance by
+                        # the original count and receive no intermediate frame.
+                        setup = dstate.get("carrier_setup")
+                        if setup and setup.dispatch == loop:
+                            if req.step.count != 4:
+                                raise ValueError("Carrier setup requires synchronized four-loop steps")
+                            before = 1
+                            await rpc(ws, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=before)))
+                            req.step.count -= before
+                            if ws is sc2_ws:
+                                await rpc(ws, sc2api_pb2.Request(
+                                    debug=sc2api_pb2.RequestDebug(debug=setup.deferred)
+                                ))
+                                setup.release = loop + before
+                                dstate["phase_start_loop"] = setup.release
+                                dstate["phase"] = "fighting"
+                        return await rpc(ws, req)
+
                     async def _p2_housekeeping(obs: Any) -> None:
                         """Shared P2 clearing / upgrade / pre-cloak helper for both dummy and self-play."""
                         dstate["p2_upgrade_ids_obs"] = list(obs.raw_data.player.upgrade_ids)
@@ -7057,7 +7153,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 dstate["p2_main_mineral_site"] = build_site_from_mineral_positions(
                                     dstate["p2_orig_th_pos"], mpos2, map_center=ctr2,
                                 )
+                        dstate["p2_obs_loop"] = int(obs.game_loop)
                         phase = dstate["phase"]
+                        if phase == "carrier_fill" and dstate.get("carrier_setup"):
+                            dstate["carrier_setup"].observe(2, obs.raw_data.units)
                         if phase == "clearing":
                             p2_kill = [
                                 u.tag for u in obs.raw_data.units
@@ -7189,6 +7288,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 )
                             ]
                             dstate["p2_own_units_loop"] = int(obs.game_loop)
+                            setup = dstate.get("carrier_setup")
+                            if setup and not setup.playable.is_set():
+                                await asyncio.wait_for(setup.playable.wait(), timeout=2.0)
                             if obs.HasField("score"):
                                 cur_p2_cm = float(getattr(obs.score.score_details, "collected_minerals", 0.0))
                                 if not dstate["p2_runby_mine_issued"] and (
@@ -7820,7 +7922,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     ))
                                 if acts_p2:
                                     await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
-                            await rpc(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)))
+                            await duel_step(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)), obs.game_loop)
 
                     async def duel_ws_handler_p2(http_req: web.Request) -> web.WebSocketResponse:
                         """Live Mothman-P2 WebSocket proxy for --opponent self."""
@@ -7879,7 +7981,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if dstate["done"].is_set():
                                     break
                                 if req.HasField("step"):
-                                    rpc_task = asyncio.create_task(rpc(sc2_ws2, req))
+                                    rpc_task = asyncio.create_task(duel_step(sc2_ws2, req, dstate.get("p2_obs_loop", -1)))
                                     done_task = asyncio.create_task(dstate["done"].wait())
                                     finished, pending_t = await asyncio.wait({rpc_task, done_task}, return_when=asyncio.FIRST_COMPLETED)
                                     for pt in pending_t:
@@ -8171,6 +8273,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_hp_override_tags": dstate["p1_hp_override_tags"],
                             "p2_start_cnt": dstate["p2_start_cnt"],
                             "p1_start_types": dstate["p1_start_types"],
+                            "opening_condition": dstate.get("opening_condition"),
                             **({"player_contact": dstate["player_contact"]} if "player_contact" in dstate else {}),
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
@@ -8370,7 +8473,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if list(receipt.action.result) != [1]:
                                             raise ValueError("guard hold rejected")
                                         raid["hold_steps"] = raid.get("hold_steps", 0) + 1
-                                resp = await rpc(sc2_ws, req)
+                                if req.HasField("step"):
+                                    resp = await duel_step(sc2_ws, req, dstate.get("last_obs_loop", -1))
+                                else:
+                                    resp = await rpc(sc2_ws, req)
                                 if req.HasField("data") and resp.HasField("data") and resp.data.abilities:
                                     dstate["shroud_id"] = shroud_ability(resp.data.abilities)
                                     dstate["ability_catalog_loaded"] = True
@@ -8574,6 +8680,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate.pop("mining_dispatch", None)
                                                 dstate["warmup_p1_mine_issued"] = False
                                                 dstate["warmup_p2_mine_issued"] = False
+                                                dstate.pop("carrier_setup", None)
+                                                dstate.pop("opening_condition", None)
                                                 dstate["carrier_fill_issued_p1"] = False
                                                 dstate["carrier_fill_issued_p2"] = False
                                                 dstate["p2_disruptor_cd"] = {}
@@ -9563,10 +9671,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if dstate.get("show_map_active"):
                                             dbg.append(debug_pb2.DebugCommand(game_state=debug_pb2.show_map))
                                             dstate["show_map_active"] = False
+                                        has_carriers = any(u == "carrier" for u, _, _, _ in (scen.p1_units + scen.p2_units))
+                                        setup = stage_carriers(scen, dbg, gl, args.step_size) if has_carriers else None
+                                        dstate["carrier_setup"] = setup
                                         if dbg:
                                             await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg)))
-                                        has_carriers = any(u == "carrier" for u, _, _, _ in (scen.p1_units + scen.p2_units))
-                                        if has_carriers:
+                                        if setup and setup.dispatch is not None:
+                                            dstate["phase"] = "carrier_release"
+                                        elif has_carriers:
                                             dstate["carrier_fill_cheats_on"] = False
                                             dstate["carrier_fill_issued_p1"] = False
                                             dstate["carrier_fill_issued_p2"] = False
@@ -9635,6 +9747,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["last_obs_sent_ts"] = None
 
                                     elif dstate["phase"] == "carrier_fill" and gl >= dstate["phase_start_loop"] + 2:
+                                        setup = dstate.get("carrier_setup")
+                                        if setup:
+                                            setup.observe(1, obs.raw_data.units)
                                         # Top off debug-spawned Carriers from SC2's default 4/8 -> full 8/8 Interceptors (`1042`)!
                                         if not dstate["carrier_fill_cheats_on"]:
                                             await rpc(sc2_ws, sc2api_pb2.Request(
@@ -9660,7 +9775,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 ]
                                                 await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_ic1)))
                                             dstate["carrier_fill_issued_p1"] = True
-                                        elif gl >= dstate["phase_start_loop"] + 16:
+                                        elif setup and gl - setup.start >= 180:
+                                            raise ValueError("Carrier production did not finish before the setup deadline")
+                                        elif (setup.ready if setup else gl >= dstate["phase_start_loop"] + 16):
                                             if dstate["carrier_fill_cheats_on"]:
                                                 await rpc(sc2_ws, sc2api_pb2.Request(
                                                     debug=sc2api_pb2.RequestDebug(debug=[
@@ -9669,11 +9786,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     ])
                                                 ))
                                                 dstate["carrier_fill_cheats_on"] = False
-                                            dstate["phase"] = "fighting"
+                                            if setup:
+                                                setup.schedule(gl)
+                                            dstate["phase"] = "carrier_release" if setup else "fighting"
                                             dstate["phase_start_loop"] = gl
                                             dstate["fight_start_loop"] = gl
                                             dstate["round_t0"] = time.monotonic()
 
+                                    elif dstate["phase"] == "carrier_release":
+                                        if gl > dstate["carrier_setup"].dispatch:
+                                            raise ValueError("Missed scheduled Carrier spawn")
                                     elif dstate["phase"] == "fighting":
                                         scen = scenarios[dstate["scen_idx"]]
                                         cx, cy = dstate["arena_cx"], dstate["arena_cy"]
@@ -9693,7 +9815,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        dual_start = bool(scen.fights or scen.p2_breach or ((dstate.get("dual") or scen.paired_mining) and not dstate["p1_start_cnt"]))
+                                        paired = dstate.get("dual") or scen.paired_mining or dstate.get("carrier_setup")
+                                        dual_start = bool(scen.fights or scen.p2_breach or (paired and not dstate["p1_start_cnt"]))
                                         if args.opening_trial or dual_start:
                                             deadline = time.monotonic() + (0.5 if dual_start else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
@@ -9733,9 +9856,25 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                        if u.alliance == 1 and u.unit_type in WORKER_IDS)
                                         p1_tot_c = units_total_count(p1u)
                                         p2_tot_c = units_total_count(p2u)
+                                        setup = dstate.get("carrier_setup")
+                                        complete = p1_tot_c >= exp_p1 and p2_tot_c >= exp_p2
+                                        if setup and not dstate["p1_start_cnt"]:
+                                            condition = {
+                                                "p1": opening_condition(p1u),
+                                                "p2": opening_condition(p2u),
+                                                "p2_observed_loop": p2_sample_loop,
+                                                "spawn_loop": setup.release,
+                                                "carrier_owner": setup.owner or "both",
+                                                "carrier_load": "refill" if setup.owner else "native",
+                                                "carrier_queues_drained": setup.ready if setup.owner else None,
+                                                "carrier_setup_loops": gl - setup.start,
+                                            }
+                                            setup.verify(gl, p2_sample_loop, complete, condition)
+                                            dstate["phase_start_loop"] = gl
+                                            dstate["round_t0"] = time.monotonic()
+                                            dstate["opening_condition"] = condition
                                         if dstate["p1_start_cnt"] == 0 and (
-                                            (p1_tot_c >= exp_p1 and (exp_p2 == 0 or p2_tot_c >= exp_p2))
-                                            or (gl >= dstate["phase_start_loop"] + 16 and p1u and (exp_p2 == 0 or p2u))
+                                            complete or (gl >= dstate["phase_start_loop"] + 16 and p1u and (exp_p2 == 0 or p2u))
                                         ):
                                             if scen.fights:
                                                 dstate["concurrent"].start(p1u, p2u, gl, obs.raw_data.units)
@@ -9749,6 +9888,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             # Subsequent combat ticks replace the previous-frame map.
                                             dstate["start_hp"] = dstate["prev_unit_hp_map"]
                                             dstate["p1_start_cnt"] = p1_tot_c
+                                            if setup:
+                                                setup.playable.set()
                                             dstate["p2_start_cnt"] = p2_tot_c
                                             dstate["p1_start_types"] = units_type_counts(p1u)
                                             if scen.source == "pro-tracker":
@@ -10470,6 +10611,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             except (asyncio.CancelledError, Exception):
                                 pass
 
+                    setup = dstate.get("carrier_setup")
+                    if setup and not setup.playable.is_set():
+                        raise RuntimeError(f"Carrier setup failed before play: {dstate['errors']}")
                     if "rejected_start" in dstate:
                         print(json.dumps({"rejected_start": dstate["rejected_start"]}))
                         return 0
