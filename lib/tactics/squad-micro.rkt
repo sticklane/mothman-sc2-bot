@@ -59,8 +59,8 @@
          "order-ledger.rkt"
          "concave-positioning.rkt")
 
-;; Offline replay comparison. A withheld click leaves any previous move
-;; in progress, so check actual outcomes before enabling this in games.
+;; Offline comparison for reinforcement waves. The main army already
+;; checks its local forecasts before issuing a shared withdrawal.
 (define current-separate-retreats? (make-parameter #f))
 
 (provide
@@ -4653,6 +4653,22 @@
   (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
   (and fields (hash-ref fields sid #f)))
 
+;; Each contact shares a single forecast promise. Compare identities without
+;; running the simulations, including contacts omitted from this selection.
+(define (independent-fields nav-meta sid)
+  (define plans (field-plans nav-meta sid))
+  (define local (and plans (force plans)))
+  (define first (and local (for/first ([p (in-hash-values local)]) p)))
+  (and first (for/or ([p (in-hash-values local)]) (not (eq? p first))) local))
+
+(define (retreat-tags nav-meta sid selected)
+  (define plans (independent-fields nav-meta sid))
+  (if plans
+      (for/list ([t (in-list selected)]
+                 #:unless (let ([p (hash-ref plans t #f)]) (and p (force p))))
+        t)
+      selected))
+
 ;; Keep the route, but allow return fire if the wing is starting
 ;; beside a favorable fight or has come into range on that route.
 (define (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades
@@ -5089,14 +5105,13 @@
                      (not (raider-in-worker-range? fp (uh-sym u) ux uy
                                                    (squad-record-objective-x sq)
                                                    (squad-record-objective-y sq))))))))
-     (define move-only-constraint?
+     (define local-move-only?
        (or all-unarmed-or-pure-caster?
            leave-front?
            queen-recall-off
            (and screen-off (null? (tower-screen-contacts screen-off)))
            approaching-miners?
            reinforce-holds-sub75-ht?
-           cohort-retreat-off?
            outer-wave-muster-off?
            defensive-muster-move-only?
            battery-rally-off?
@@ -5110,6 +5125,7 @@
            (eq? sid 'recon-scout)
            (and choke-door-tag (= (length tags) 1) (= (car tags) choke-door-tag)
                 (not home-def-enemy-22t?))))
+     (define move-only-constraint? (or cohort-retreat-off? local-move-only?))
      (define force-pure-move? (or urgent-retreat-off? move-only-constraint?))
      (define winning-sweep-off-active?
        (and (eq? st 'commit)
@@ -5260,24 +5276,18 @@
                    (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
               (escort qx qy)
               (cons qx qy)))
-        (define selected (field-click-tags fp nav-meta sid eff-tags click ally-upgrades))
+        (define selected
+          (if early-wipe-disengage-off? eff-tags
+              (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)))
         ;; A squad-wide retreat can interrupt several independent fights.
         ;; Preserve a favorable contact's orders when the click also
         ;; includes another fight. Explicit disengagement still wins.
         (define click-tags
-          (let* ([plans (and urgent-retreat-off? (current-separate-retreats?)
-                             (not early-wipe-disengage-off?)
-                             (not move-only-constraint?) (eq? kind 'batch-move)
-                             (field-plans nav-meta sid))]
-                 [local (and plans (force plans))]
-                 [first (and local (for/or ([t (in-list selected)]) (hash-ref local t #f)))])
-            (if (and first (for/or ([t (in-list selected)])
-                             (define p (hash-ref local t #f))
-                             (and p (not (eq? p first)))))
-                (for/list ([t (in-list selected)]
-                           #:unless (let ([p (hash-ref local t #f)]) (and p (force p))))
-                  t)
-                selected)))
+          (if (and urgent-retreat-off? (or (eq? sid 'main-army) (current-separate-retreats?))
+                   (not early-wipe-disengage-off?)
+                   (not local-move-only?) (eq? kind 'batch-move))
+              (retreat-tags nav-meta sid selected)
+              selected))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -6627,7 +6637,11 @@
             (fl<= y (fl+ vcy hh))))
 
      (define (try-emit-point! raw-kind0 raw-ab-sym0 raw-tags raw-tx raw-ty
-                              #:regroup? [regroup? #f])
+                              #:regroup? [regroup? #f] #:withdraw? [withdraw? #f])
+       (define (withdrawal-selection selected)
+         (if (and withdraw? (eq? sid 'main-army) (not early-wipe-disengage-arg?))
+             (retreat-tags nav-meta sid selected)
+             selected))
        (define force-reinf-move?
          (and (eq? sid 'reinforce-staging) (< (length raw-tags) 4))) ; pro-data: <4-tag high-supply reinforce dispatches via Move
        (define raw-kind (if force-reinf-move? 'batch-move raw-kind0))
@@ -6683,8 +6697,10 @@
                (raid-destination? sq eff-tx eff-ty)
                (following-raid-route? sq sv fp nav-meta tags frame)) (void)]
          [(point-in-safe-viewport? eff-tx eff-ty)
-          (try-emit!
-           (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 eff-tx eff-ty #f))]
+          (define local-tags (withdrawal-selection tags))
+          (when (pair? local-tags)
+            (try-emit!
+             (tactical-command-batch sid 'viewport-box #t kind ab-sym local-tags 0 eff-tx eff-ty #f)))]
          [(or (= (squad-record-last-offscreen-frame sq) frame)
               (>= (- frame (squad-record-last-offscreen-frame sq))
                   (if (eq? ab-sym 'urgent-retreat)
@@ -6692,7 +6708,7 @@
                       OFFSCREEN-SQUAD-CADENCE-FRAMES)))
           (define qx (quantize-minimap eff-tx))
           (define qy (quantize-minimap eff-ty))
-          ;; Full control-group minimap click issues to all unacted mobile members of the squad
+          ;; A minimap order can reach other contacts that also need to retreat.
           (define cg-tags
             (if (and (= (length raw-tags) (length vis-units))
                      ;; The escort point belongs only to the selected Medivacs.
@@ -6721,7 +6737,9 @@
           ;; the whole control group. Check the other fights here as well.
           (define selected (if (pair? cg-tags) cg-tags tags))
           (define click-tags
-            (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))
+            (if early-wipe-disengage-arg? selected
+                (withdrawal-selection
+                 (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))))
           (define fire?
             (and regroup? (eq? sid 'reinforce-staging)
                  (not early-wipe-disengage-arg?) (not force-reinf-move?)
@@ -9812,6 +9830,11 @@
                   (values ee d)
                   (values best distance))))
           (define retreating-from-artillery? (and nearest-artillery #t))
+          ;; Only a strategic withdrawal can yield to the local forecast.
+          ;; Never suppress dodges, artillery clearance or an evacuation.
+          (define field-withdrawal?
+            (and (not early-wipe-disengage-latched?) (not retreating-from-artillery?)
+                 (null? hazards)))
           (define clearance-source
             (if (and nearest-artillery near-enemy-e
                      (hash-ref MICRO-SPAWNED-SUBMUNITION-SYMS (fp-entry-sym near-enemy-e) #f))
@@ -10155,7 +10178,8 @@
                [(or early-wipe-disengage-latched? cohort-retreat-on?)
                 ;; W52-P0-3 & W68-P0-2: Emit pure zero-fire unified batch-move pullback FIRST so mobile survivors escape as ONE group!
                 (when (pair? retreat-movers)
-                  (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move) (map uh-tag retreat-movers) tx ty))
+                  (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move)
+                                   (map uh-tag retreat-movers) tx ty #:withdraw? field-withdrawal?))
                 (when (and (> rem 0) (pair? retreat-shooters))
                   (emit-ready-attack-batches! retreat-shooters))]
                [else
@@ -10164,7 +10188,8 @@
                       (try-emit-point! 'batch-attack-pos 'attack (map uh-tag retreat-shooters) ex ey)
                       (emit-ready-attack-batches! retreat-shooters)))
                 (when (and (> rem 0) (pair? retreat-movers))
-                  (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty))])])]
+                  (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty
+                                   #:withdraw? field-withdrawal?))])])]
 
          [(commit)
           (define enemy-hashes-c (map fp-entry-unit enemy-entries))

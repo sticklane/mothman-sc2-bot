@@ -214,16 +214,22 @@
 
 (module+ test
   (test-case "An offscreen retreat can leave a distant wing firing on its way home"
-    (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0])
+    (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0]
+                    #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
+                    #:camera [camera #f] #:emergency? [emergency? #f])
       (define reg (make-squad-registry))
-      (define sid 'reinforce-staging)
       (define sq (hash-ref (squad-registry-squads reg) sid))
+      (when emergency?
+        (hash-set! (squad-registry-visited-sweep-pads reg)
+                   (cons 'early-wipe-disengage-until sid) 360))
       (define tags (if separate? '(1 2 3 4 5 10 11 12 13 14) '(1 2 3 4 5)))
       (define left (delay favorable?))
       (define right (delay #t))
       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
       (hash-set! (squad-registry-tether-map reg) 0
-                 (hasheq 'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
+                 (hasheq 'cohort-retreat-latched? latched?
+                         'cohort-retreat-sids (if latched? (list sid) '())
+                         'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
                                                           (values t (if (< t 10) left right)))))))
       (set-squad-record-state! sq 'retreat)
       (set-squad-record-anchor-x! sq 34.0)
@@ -239,14 +245,32 @@
                       reg (make-squad-ability-state) fp
                       (list (squad-view sid 'retreat tags #f (if separate? 85.0 45.0) 80.0 10.0 #f))
                       (make-default-fairplay-tactical-budget
-                       #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:focused-squad-id sid
-                       #:max-onscreen-batches 0 #:max-offscreen-batches 1)
+                       #:frame 344 #:cam-x (or camera 34.0) #:cam-y (if camera 80.0 130.0)
+                       #:focused-squad-id sid
+                       #:max-onscreen-batches (if camera 1 0) #:max-offscreen-batches (if camera 0 1))
                       (make-order-ledger)))])
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
     (check-equal? (depart #t #t) '((batch-attack-pos 1 2 3 4 5)))
     (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    ;; Even before either side fires, the cohort verdict covers several fights.
+    (for ([camera '(#f 45.0)])
+      (check-equal? (depart #f #t #:other-gap 6.5 #:sid 'main-army #:latched? #t
+                            #:camera camera)
+                    '((batch-move 1 2 3 4 5)))
+      (check-equal? (depart #t #t #:other-gap 6.5 #:sid 'main-army #:emergency? #t
+                            #:camera camera)
+                    '((batch-move 1 2 3 4 5 10 11 12 13 14))))
+    ;; A viewport step can only affect the visible group. Do not pull
+    ;; it out of its fight or redirect a viewport click to the far side.
+    (check-equal? (depart #f #t #:other-gap 6.5 #:sid 'main-army #:latched? #t
+                          #:camera 125.0) '())
+    (check-equal? (depart #t #t #:other-gap 6.5 #:sid 'main-army #:emergency? #t
+                          #:camera 125.0) '((batch-move 10 11 12 13 14)))
+    (check-equal? (depart #t #t #:other-gap 6.5 #:sid 'main-army) '())
+    (check-equal? (depart #t #f #:sid 'main-army #:latched? #t)
+                  '((batch-move 1 2 3 4 5)))
     (parameterize ([current-separate-retreats? #t])
       (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5)))
       (check-equal? (depart #t #t #:other-gap 6.5) '())

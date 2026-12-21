@@ -2573,10 +2573,21 @@ units from two or more unresolved fights. Each entry includes the loop,
 site numbers and outgoing command. Check the proposals at that loop for
 the source and squad. Membership follows starting tags, so verify that
 the groups are still apart before blaming a shared retreat for a loss.
-Repeat with `--separate-retreats` to leave groups whose local forecast
-favors engagement out of a shared retreat. This experiment preserves
-explicit disengagement and forced movement. Check each group's previous
-order. Omitting a new Move cannot stop an old one.
+When the main army has separate contacts, the bot now checks each
+contact's forecast before a strategic withdrawal. A group that can
+profitably keep fighting retains its orders while another group retreats.
+This applies to offscreen orders, minimap selection during a camera visit
+and short steps inside the viewport. Emergency disengagement still takes
+priority. Use `--separate-retreats` to also try the offscreen rule on
+reinforcements. Omitting a new Move cannot stop an old one.
+
+Measure camera service and order changes separately. Compare
+`first_fixation` and `longest_gap_samples` per site with the accepted
+orders before and after a jump. A fast camera visit can still end with
+another group's retreat canceling a shot. For live comparisons, match
+the actual spawn, start loop and tracking duration, then check each
+site's outcome, losses and mining. A drop in shared moves alone does
+not show that a group should have stayed in the fight.
 
 Add `--attack-history` to read the original unit orders and weapon cooldowns
 at every proposed direct attack. Compare `observed_same_attack`,
