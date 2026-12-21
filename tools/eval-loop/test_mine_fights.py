@@ -25,7 +25,7 @@ from mine_fights import (
     stack_recovery,
     swap_field,
 )
-from mix_drills import compose, isolated_drill
+from mix_drills import approach_drill, compose, isolated_drill
 
 spec = importlib.util.spec_from_file_location(
     "simultaneous", Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
@@ -83,6 +83,76 @@ class ConcurrentTests(unittest.TestCase):
         )
         self.trial.start(self.ours, self.enemy, 100)
         self.trial.observe(self.ours, self.enemy, NS(game_loop=100))
+
+    def test_advance_delay_is_local_and_measured_from_release(self):
+        source = self.row["fights"][0]["source"]
+        for delay in (-1, True, 1.5, self.row["max_loops"]):
+            source["advance_after"] = delay
+            with self.assertRaisesRegex(ValueError, "advance delay"):
+                arena.parse_fights(self.row)
+        source["advance_after"] = 5
+        arena.parse_fights(self.row)
+
+        def issued(tick):
+            return [
+                tags
+                for _, tags, _, _ in self.trial.orders(
+                    self.enemy, self.ours, tick, None
+                )
+            ]
+
+        self.assertEqual(issued(104), [[4]])
+        self.assertEqual(issued(108), [[3], [4]])
+        self.assertEqual(issued(112), [[3], [4]])
+        self.assertEqual(self.trial.rows[0]["advance_order"], 8)
+        self.assertNotIn("advance_order", self.trial.rows[1])
+        result = {
+            "id": self.row["id"],
+            "concurrent": self.trial.report(),
+            "allow_macro": False,
+            "opponent_mode": "dummy",
+            "end_reason": "max_loops",
+        }
+        for front, damage in zip(
+            result["concurrent"]["fights"], [None, 4], strict=True
+        ):
+            front.update(result="loss", reason="position conceded", first_damage=damage)
+        rows = list(summarize([self.row], [result]))
+        self.assertEqual([r["advance_order"] for r in rows], [8, None])
+        self.assertEqual(
+            [r["conceded_without_observed_damage"] for r in rows], [True, False]
+        )
+
+    def test_staggered_formations_keep_units_and_production(self):
+        catalog = Path(__file__).with_name("production_fights.json")
+        for base in json.loads(catalog.read_text())["scenarios"]:
+            variant = approach_drill(base, 96)
+            self.assertEqual(len(arena.parse_fights(variant)), 4)
+            self.assertEqual(variant["home_production"], base["home_production"])
+            self.assertNotEqual(variant["id"], approach_drill(base, 0)["id"])
+            for old, new in zip(base["fights"], variant["fights"], strict=True):
+                self.assertNotIn("advance_after", old["source"])
+                self.assertEqual(new["source"]["advance_after"], 96)
+                for key in ("p1_units", "p2_units"):
+                    names = [name for name, n, *_ in old[key] for _ in range(n)]
+                    self.assertEqual([r[0] for r in new[key]], names)
+                    self.assertEqual(len({tuple(r[2:]) for r in new[key]}), len(names))
+            with self.assertRaises(ValueError):
+                approach_drill(base, base["max_loops"])
+            base["fights"][0]["p1_units"][0][1] = 11
+            with self.assertRaisesRegex(ValueError, "one to ten"):
+                approach_drill(base, 0)
+
+    def test_staggered_pro_contacts_retain_source_and_use_open_ground(self):
+        variant = approach_drill(self.row, 24)
+        parsed = arena.parse_fights(variant)
+        for (src, ours, enemy), original in zip(parsed, self.fights, strict=True):
+            self.assertEqual(src["key"], original["source"]["key"])
+            self.assertEqual(src["formation"], "staggered")
+            self.assertGreater(enemy[0][2] - ours[0][2], 12)
+        self.fights[0]["source"]["objective"] = "protect_workers"
+        with self.assertRaisesRegex(ValueError, "open fights"):
+            approach_drill(self.row, 24)
 
     def test_live_base_and_sampled_raider_required(self):
         g = game()

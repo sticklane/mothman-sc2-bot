@@ -162,6 +162,12 @@ def summarize(catalog, games):
                 **front.get("outcomes", {}),
                 "drill_id": src.get("drill_id"),
                 "drill_category": src.get("category"),
+                "formation": src.get("formation"),
+                "advance_after": src.get("advance_after"),
+                "advance_order": front.get("advance_order"),
+                "conceded_without_observed_damage": (
+                    front.get("reason") == "position conceded" and damage is None
+                ),
                 "first_ability_loops": json.dumps(times, sort_keys=True)
                 if times is not None
                 else None,

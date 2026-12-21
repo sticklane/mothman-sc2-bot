@@ -105,7 +105,14 @@ def observation(game, tick):
 
 
 def recorded_window(game, tick):
-    """Orders in the following observation, independent of either reconstruction."""
+    """Prefer actual requests, including rejections, before replay observations."""
+    if "proxy_macro" in game:
+        sent = json.loads((Path(game["path"]) / "sent.json").read_text())
+        return {
+            "source": "proxy_requests",
+            "through": tick,
+            "commands": sent.get(str(tick), []),
+        }
     following = next((t for t in game["ticks"] if t > tick), None)
     if following is None:
         return None
@@ -304,6 +311,16 @@ def site_attention(frames, game, result, *, all_groups=False):
         field_samples = relabels = longest_unseen = 0
         local = []
         first_proposal = first_command = first_binding = None
+        first_sight = first_fire = previous_binding = None
+        enemy_tags = set(fight["starting_tags"][1])
+        fire_loop = min(
+            (
+                t
+                for t in (fight.get("ours_first_reset"), fight.get("enemy_first_reset"))
+                if t is not None
+            ),
+            default=None,
+        )
         first_remote = None
         recalls = Counter()
         for f in frames:
@@ -311,6 +328,14 @@ def site_attention(frames, game, result, *, all_groups=False):
             if elapsed < 0 or (end is not None and elapsed >= end):
                 continue
             ticks.append(elapsed)
+            # Sight and weapon cooldowns belong to the incoming observation.
+            # The current step can still add hotkeys in response to either.
+            if first_sight is None and not enemy_tags.isdisjoint(
+                f.get("visible_enemies", ())
+            ):
+                first_sight = {"loop": elapsed, "prior_binding": previous_binding}
+            if elapsed == fire_loop:
+                first_fire = {"loop": elapsed, "prior_binding": previous_binding}
             if first_proposal is None:
                 for proposal in f.get("proposals", ()):
                     members = groups[i].intersection(proposal["units"])
@@ -324,14 +349,15 @@ def site_attention(frames, game, result, *, all_groups=False):
                         break
             # The ordinary roster omits keys unrelated to issued commands.
             # Complete rosters describe membership after this step's actions.
-            if all_groups and first_binding is None:
+            if all_groups:
                 slots = [
                     {"slot": g["slot"], "units": sorted(members)}
                     for g in f["roster"]
                     if (members := groups[i].intersection(dict(g["members"])))
                 ]
-                if slots:
-                    first_binding = {"loop": elapsed, "slots": slots}
+                previous_binding = {"loop": elapsed, "slots": slots}
+                if slots and first_binding is None:
+                    first_binding = previous_binding
             cx, cy = f["command_view"]
             w, h = f["viewport"]
             if tracks_bids:
@@ -398,6 +424,8 @@ def site_attention(frames, game, result, *, all_groups=False):
                 "last_sample": ticks[-1] if ticks else None,
                 "fixated_samples": len(visits),
                 "first_fixation": visits[0] if visits else None,
+                "first_enemy_sight": first_sight,
+                "first_weapon_reset": first_fire,
                 "first_proposal": first_proposal,
                 "first_command": first_command,
                 "first_remote_bound_command": first_remote,
@@ -601,7 +629,7 @@ def main():
     check.add_argument(
         "--recorded",
         action="store_true",
-        help="show actual replay commands in the step after the first difference",
+        help="show proxy requests or subsequent replay commands for the first difference",
     )
     trace = sub.add_parser(
         "attention", help="trace competing camera requests and orders"

@@ -2299,6 +2299,10 @@ def parse_fights(sc):
                     or not math.hypot(*spawn[2:]) <= 9):
                 raise ValueError("invalid mineral defense worker spawn")
         delay = group.get("source", {}).get("withdraw_after")
+        advance = group.get("source", {}).get("advance_after", 0)
+        if (type(advance) is not int or not 0 <= advance < sc.get("max_loops", DEFAULT_MAX_LOOPS)
+                or (advance and (home or delay is not None))):
+            raise ValueError("advance delay must be inside an open fight")
         if delay is not None and (not home or type(delay) is not int
                                   or not 0 < delay < sc["max_loops"]):
             raise ValueError("withdrawal must be during a worker raid")
@@ -2315,7 +2319,8 @@ def parse_fights(sc):
                 allowed -= PURE_UNARMED_IDS
             # A mineral-line approach can start farther out. The actual
             # spawn must still pass the 11-tile check in ConcurrentFights.
-            radius = 11 if legacy and home else 9 if legacy else 6
+            staggered = group.get("source", {}).get("formation") == "staggered"
+            radius = 11 if legacy and home else 9 if legacy or staggered else 6
             if not any(UNIT_IDS[name] not in PURE_UNARMED_IDS for name, *_ in entries) or any(
                 UNIT_IDS[name] not in allowed or n < 1
                 or not math.hypot(dx, dy) <= radius
@@ -2354,7 +2359,7 @@ def fight_sites(terrain, count, home=None, *, formations=()):
         available = candidates
         if formations:
             src, own, enemy = formations[len(selected)]
-            if src.get("drill_id"):
+            if src.get("drill_id") or src.get("formation") == "staggered":
                 extra = {(round(dx), round(dy)) for name, _, dx, dy in own + enemy
                          if UNIT_IDS[name] not in AIR_UNIT_IDS
                          and (abs(dx) > 7 or abs(dy) > 4)}
@@ -2514,6 +2519,12 @@ class ConcurrentFights:
                    and loop - self.start_loop >= self.withdraw_after)
         for group, tag, xy in self.attacks(army, visible):
             row = self.rows[self.centers.index(xy)]
+            advance = row["source"].get("advance_after", 0)
+            if advance:
+                # Idle units can still auto-acquire nearby enemies.
+                if loop - self.start_loop < advance:
+                    continue
+                row.setdefault("advance_order", loop - self.start_loop)
             target = row["source"].get("pull_wounded")
             if target:
                 if "pull_tag" not in row:

@@ -2636,6 +2636,37 @@ input count. A cheaper selection can let the next Move interrupt fire.
 
 ### Did the fight start before anyone could select the squad?
 
+To give the bot time to select units, use the same formations with two
+different enemy start times. For example, generate both versions of the
+production exercise in separate directories.
+
+```sh
+for delay in 0 96
+do
+  out="$checks/approach-$delay"
+  mkdir -p "$out"
+  python3 tools/eval-loop/mix_drills.py "$out/cases.json" \
+    --catalog tools/eval-loop/production_fights.json --approach "$delay"
+  printf '{"production-zerg-approach-%s":[142.5,33.5],"production-terran-approach-%s":[142.5,33.5]}\n' \
+    "$delay" "$delay" > "$out/starts.json"
+done
+```
+
+Run the duel above for each directory using its own `cases.json`,
+`starts.json`, replays and results. The generator spreads up to ten units
+per side at each open site into two staggered ranks. It keeps the units,
+upgrades and source references. The new positions and timing are synthetic
+even when the lineups come from pro games. Compare actual starting positions
+and release loops. The bot receives no free camera visits or hotkeys.
+
+The delay controls the dummy's first scripted order. `advance_after` gives
+the requested delay and `advance_order` records the actual loop for a
+delayed order. Idle enemies can fire earlier and the bot can leave the site.
+The fight report flags `conceded_without_observed_damage` when the army
+left without a sampled health or shield drop on either side. A unit lost
+between samples can still be missing. Check deaths, shots and any orders
+to regroup before treating the result as evidence about combat.
+
 Run `attention` with `--sites "$checks/result.json" --all-groups --recorded`
 and start the trace at release. Check that the reconstructed commands
 match the recording. Read each entry in `sites` in game loops from release.
@@ -2649,6 +2680,13 @@ match the recording. Read each entry in `sites` in game loops from release.
   they cover. It requires `--all-groups`. The roster is sampled after the
   step. A key present in the first sample may have been set earlier.
   `first_fixation` tracks the objective center. A unit can move away from it.
+* `first_enemy_sight` uses the player's vision of a starting opponent.
+  `first_weapon_reset` uses the first local weapon cooldown rise from either
+  side recorded by the arena. Spells may deal damage without one. Each
+  event includes the previous step's `prior_binding`. Null means no earlier
+  complete roster was available. An empty list of slots means no starting
+  unit at this site was bound. A hotkey acquired on the event step is late
+  for this measurement. Count unique tags across keys.
 * `first_remote_bound_command` lists the bound actors at this site outside
   the usable view and the selection needed for the full order. Inspect
   `commands_with_remote_members` for subsequent orders as well. A shared
@@ -2661,6 +2699,11 @@ A `whole_type` match describes group membership. Check the ability before
 inferring that Tab could leave the rest of the group selected. For instance,
 ability 560 trains a Marine, while 16 moves the selected units. Neither
 the action trace nor the roster records physical key presses.
+
+For proxy captures the replay tool uses the same action translator as the
+ladder bot. When translation changes an order, the trace retains both
+`controller_commands` and the translated `commands`. Check these when a
+point order approaches the edge of the playable map.
 
 ## Did another task interrupt the fight?
 
@@ -2896,6 +2939,17 @@ The arena and driver also hide death tags before release. Earlier drills counted
 
 Use `compare --macro` for drills with `allow_macro` enabled so both bots run their build orders. Compare economy and combat-only exercises in separate batches. This reconstructs decisions with the standard race bot. It does not replay live scheduling, the exact second player's release delay or a cheese policy. Later frames still reflect the original game's orders.
 
-Add `--recorded` to compare the first changed decision with the actual replay. Run with `PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`. Capture at least one step beyond the decision. For a difference at loop 356 with step 4, inspect the commands recorded on loops 357 through 360. An empty list means no unit command was recorded in that interval. A null window means the capture cutoff left no next observation. Check the unit tags, targets and positions for the build that played the replay. If neither reconstruction matches, investigate the discrepancy before crediting the change. Check later movement, spell coverage and damage in the replay. Use short live drills to measure outcomes with a nearby start and another opponent response.
+Add `--recorded` to check the first changed decision. A proxy capture gives
+the requests from that step, including rejected orders. For an older
+replay, run with `PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`
+and capture at least one step beyond the decision. For a difference at
+loop 356 with step 4, inspect the commands recorded on loops 357 through
+360. An empty list means no unit command was recorded in that interval.
+A null window means the capture cutoff left no next observation.
+Check the unit tags, targets and positions for the build that played the
+replay. If neither reconstruction matches, investigate the discrepancy
+before crediting the change. Check later movement, spell coverage and
+damage in the replay. Use short live drills to measure outcomes with a
+nearby start and another opponent response.
 
 In four Hydralisk openings, changing Shroud placement changed commands on the first playable loop in all four. Three attempts to change anti-air targeting left both losing openings unchanged through loop 240. The best of those attempts won three of eight live drills against four for the baseline. We kept the existing targeting policy.

@@ -16,6 +16,17 @@
 
 (define (response path) (decode-sc2-response (file->bytes path)))
 
+;; The live wire translator clamps point orders to playable bounds and
+;; resolves patch-specific abilities. Compare what the proxy can receive.
+(define (wire-command c)
+  (define p (sc2-raw-unit-command-target-pos c))
+  (hasheq 'units (sort (sc2-raw-unit-command-unit-tags c) <)
+          'ability (sc2-raw-unit-command-ability-id c)
+          'target (sc2-raw-unit-command-target-unit-tag c)
+          'queued (sc2-raw-unit-command-queue? c)
+          'x (if p (sc2-point2d-x p) 0.0)
+          'y (if p (sc2-point2d-y p) 0.0)))
+
 ;; Earlier snapshots have ordinary camera bids without group membership.
 (define scheduler '(lib "fairplay/camera-scheduler.rkt" "lib"))
 (define field? (dynamic-require scheduler 'field-camera-bid? (lambda () #f)))
@@ -49,6 +60,7 @@
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
   (define trace '())
   (define actors (make-hasheqv))
+  (define visible-enemies '())
   (define last-events 0)
   (define (observe frame x y ready? intents explicit orders sync tours result)
     (define total (fairplay-telemetry-total-replay-apm-events (fairplay-step-result-telemetry result)))
@@ -77,6 +89,7 @@
                 'camera_after (list (attention-feedback-cam-x fb) (attention-feedback-cam-y fb))
                 'dwell_remaining (attention-feedback-dwell-remaining-loops fb)
                 'proposals (map proposal intents)
+                'visible_enemies visible-enemies
                 ;; Include the uncommanded members too. A tag's presence on a
                 ;; hotkey alone cannot distinguish a recall from a partial pick.
                 'roster
@@ -121,6 +134,11 @@
                                       (sc2-observation-units raw))])
           raw))
     (when (and since (>= tick since))
+      (set! visible-enemies
+            (for/list ([u (in-list (sc2-observation-units obs))]
+                       #:when (and (= (sc2-unit-alliance u) 4)
+                                   (= (sc2-unit-display-type u) 1)))
+              (sc2-unit-tag u)))
       (set! actors (for/hasheqv ([u (in-list (sc2-observation-units obs))]
                                  #:when (= (sc2-unit-alliance u) 1))
                      (values (sc2-unit-tag u) u))))
@@ -134,8 +152,23 @@
           (step-live-bot-runtime!
            rt (sc2-observation->runtime-obs-hash
                obs #:game-info info #:our-player-id side #:configured-race race))))
-    (map command (fairplay-step-result-wire-unit-commands
-                  (hash-ref result 'fairplay-step-result))))
+    (define fp-res (hash-ref result 'fairplay-step-result))
+    (cond
+      [proxy?
+       (define commands
+         (for/list ([c (in-list (fairplay-step-result->sc2-raw-actions fp-res))]
+                    #:when (sc2-raw-unit-command? c))
+           (wire-command c)))
+       (when (and since (>= tick since))
+         (define row (car trace))
+         (unless (= tick (hash-ref row 'tick))
+           (error 'drill-orders "missing observer step at ~a" tick))
+         (define proposed (hash-ref row 'commands))
+         (unless (equal? proposed commands)
+           (set! trace (cons (hash-set* row 'commands commands 'controller_commands proposed)
+                             (cdr trace)))))
+       commands]
+      [else (map command (fairplay-step-result-wire-unit-commands fp-res))]))
   (cond
     [since
      (parameterize ([observer observe])

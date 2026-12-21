@@ -268,6 +268,49 @@ def isolated_drill(row, site=1):
     }
 
 
+def approach_drill(row, delay):
+    """Spread small teams into two ranks before the dummy advances."""
+    if (
+        not row.get("fights")
+        or type(delay) is not int
+        or not 0 <= delay < row["max_loops"]
+    ):
+        raise ValueError("expected a mixed drill and an advance inside its duration")
+    fights = []
+    for fight in row["fights"]:
+        src = fight["source"]
+        if (
+            not (src.get("drill_id") or src.get("key"))
+            or src.get("objective") == "protect_workers"
+        ):
+            raise ValueError("approach drills require open fights with a source")
+        out = {"source": dict(src, advance_after=delay, formation="staggered")}
+        for side, sign in (("p1_units", -1), ("p2_units", 1)):
+            if not 1 <= sum(n for _, n, *_ in fight[side]) <= 10:
+                raise ValueError("two ranks fit one to ten units per side")
+            units = [name for name, n, *_ in fight[side] for _ in range(n)]
+            # Request a separate position for every tag. Spawning a stack
+            # lets collision resolution change positions between repeats.
+            out[side] = [
+                [
+                    name,
+                    1,
+                    sign * (8.25 if i % 2 == 0 else 6.75),
+                    0.75 * (i - (len(units) - 1) / 2),
+                ]
+                for i, name in enumerate(units)
+            ]
+        fights.append(out)
+    name = f"{row['id']}-approach-{delay}"
+    return dict(
+        row,
+        id=name,
+        solo_id=name + "-alone",
+        fights=fights,
+        description=f"Start in two ranks. Enemy orders begin after {delay} loops.",
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
@@ -313,7 +356,14 @@ def main():
         type=Path,
         help="also write a catalog playing the first drill alone",
     )
-    p.add_argument(
+    variants = p.add_mutually_exclusive_group()
+    variants.add_argument(
+        "--approach",
+        type=int,
+        metavar="LOOPS",
+        help="spread small open teams in a mixed --catalog and delay enemy orders",
+    )
+    variants.add_argument(
         "--isolate",
         type=int,
         choices=range(1, 6),
@@ -323,11 +373,14 @@ def main():
     if args.controls and args.controls.resolve() == args.output.resolve():
         p.error("use separate files for controls and exercises")
     archive = json.loads(args.catalog.read_text())["scenarios"]
-    if args.isolate:
+    if args.isolate or args.approach is not None:
         if args.controls or args.output.resolve() == args.catalog.resolve():
-            p.error("write isolated exercises to a separate output")
+            p.error("write exercise variants to a separate output")
         try:
-            rows = [isolated_drill(row, args.isolate) for row in archive]
+            if args.isolate:
+                rows = [isolated_drill(row, args.isolate) for row in archive]
+            else:
+                rows = [approach_drill(row, args.approach) for row in archive]
         except ValueError as e:
             p.error(str(e))
         args.output.write_text(

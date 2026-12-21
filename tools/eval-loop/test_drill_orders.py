@@ -249,6 +249,47 @@ class DrillOrders(unittest.TestCase):
         self.assertIsNone(late["first_binding"])
         self.assertIsNone(late["first_command"])
 
+    def test_sight_and_fire_use_the_previous_roster_even_after_rebinding(self):
+        game = {"start": 80, "side": 1}
+        fight = {
+            "site": [0, 0],
+            "starting_tags": [[1, 2], [10]],
+            "ours_first_reset": 12,
+            "enemy_first_reset": 8,
+        }
+        result = {"start_loop": 80, "concurrent": {"valid": True, "fights": [fight]}}
+        frame = {
+            "command_view": [0, 0],
+            "viewport": [24, 18],
+            "fixated": True,
+            "commands": [],
+            "roster": [],
+        }
+        mixed = [{"slot": 8, "members": [[1, 48], [3, 51]]}]
+        frames = [
+            dict(frame, tick=80, visible_enemies=[11]),
+            dict(frame, tick=84, visible_enemies=[10], roster=mixed),
+            dict(frame, tick=88, visible_enemies=[10]),
+            dict(frame, tick=92),
+        ]
+        (site,) = site_attention(frames, game, result, all_groups=True)
+        self.assertEqual(
+            site["first_enemy_sight"],
+            {"loop": 4, "prior_binding": {"loop": 0, "slots": []}},
+        )
+        self.assertEqual(
+            site["first_weapon_reset"],
+            {
+                "loop": 8,
+                "prior_binding": {"loop": 4, "slots": [{"slot": 8, "units": [1]}]},
+            },
+        )
+        (late,) = site_attention(frames[2:], game, result, all_groups=True)
+        self.assertIsNone(late["first_enemy_sight"]["prior_binding"])
+        self.assertIsNone(late["first_weapon_reset"]["prior_binding"])
+        (partial,) = site_attention(frames, game, result)
+        self.assertIsNone(partial["first_weapon_reset"]["prior_binding"])
+
     def test_moving_view_tracks_relabels_only_for_continuing_units(self):
         game = {"start": 8, "side": 1}
         fight = {"site": [0, 0], "starting_tags": [[1, 2, 3], [10]], "end_loop": 24}
@@ -407,6 +448,17 @@ class DrillOrders(unittest.TestCase):
         self.assertEqual(result["reconstructed"], 3)
         self.assertEqual(result["recorded"], 2)
         self.assertEqual(result["frames"][0]["commands"][0]["result"], 2)
+        (diff,) = compare(
+            {"games": [game]}, [[[], [], [cmd], []]], [[[], [], [], []]], recorded=True
+        )
+        self.assertEqual(
+            diff["first"]["recorded"],
+            {
+                "source": "proxy_requests",
+                "through": 8,
+                "commands": [dict(cmd, result=2)],
+            },
+        )
 
     def test_replay_agreement_does_not_treat_missing_next_observation_as_empty(self):
         game = self.inputs["games"][0]
