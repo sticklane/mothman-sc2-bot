@@ -1287,6 +1287,14 @@
      (define second-anchor (list (mk-unit 803 'stalker 128.0 81.0)))
      (define (rock x y) (not (and (= x 124) (<= y 84))))
      (check-not-equal? (march 128.0 80.0 rock) (march 128.0 80.0 clear))
+     ;; A building can occupy the objective. Its edge remains reachable
+     ;; from the escort, unless a separate wall cuts off that approach.
+     (define (occupied x y)
+       (and (rock x y) (not (and (<= 34 x 38) (<= 78 y 82)))))
+     (check-not-equal? (march 128.0 80.0 occupied) (march 128.0 80.0 clear))
+     (define (sealed x y)
+       (and (occupied x y) (not (= x 40))))
+     (check-equal? (march 128.0 80.0 sealed) (march 128.0 80.0 clear))
      (check-equal? (march 128.0 80.0 rock second-anchor)
                    (march 128.0 80.0 clear second-anchor))
      ;; Only the snapped minimap click at (120,81) is blocked.

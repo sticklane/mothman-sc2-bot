@@ -1,7 +1,8 @@
 #lang racket/base
 
 (require racket/math
-         (only-in "../sc2-pathing.rkt" grid-cell-positive? compute-bfs-distance-grid bfs-distance-at)
+         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
+         (only-in "../sc2-ground-distance.rkt" make-distance-sweep)
          racket/flonum
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
@@ -155,7 +156,25 @@
     [(and last (= x (vector-ref last 0)) (= y (vector-ref last 1))) (vector-ref last 2)]
     [else
      (define size (add1 (exact-ceiling SC2-MAP-SAFE-MAX-COORD)))
-     (define field (compute-bfs-distance-grid size size walk x y))
+     (define (index i j) (+ i (* size j)))
+     (define terrain (make-bytes (* size size)))
+     (for* ([j (in-range size)] [i (in-range size)]
+            #:when (grid-cell-positive? (walk i j)))
+       (bytes-set! terrain (index i j) 1))
+     ;; A building can cover the objective. Start at the first open
+     ;; perimeter, never beyond it, even if that edge is disconnected.
+     (define seeds
+       (for/or ([r (in-range 4)]) ; physics: center through edge of a 5x5 town hall
+         (define cells
+           (for*/list ([i (in-range (- x r) (+ x r 1))]
+                       [j (in-range (- y r) (+ y r 1))]
+                       #:when (and (<= 0 i) (< i size) (<= 0 j) (< j size)
+                                   (= r (max (abs (- i x)) (abs (- j y))))
+                                   (= (bytes-ref terrain (index i j)) 1)))
+             (index i j)))
+         (and (pair? cells) cells)))
+     (define-values (field fill!) (make-distance-sweep size size terrain (or seeds '())))
+     (fill! #f)
      (hash-set! march-fields walk (vector x y field))
      field]))
 
@@ -172,10 +191,10 @@
                  (walkable-segment? walk x y (- (quantize-minimap px) x)
                                             (- (quantize-minimap py) y))))
        (let ([field (march-field walk tx ty)])
-         (for*/fold ([best #f] [score (bfs-distance-at field x y)] #:result best)
+         (for*/fold ([best #f] [score (field x y)] #:result best)
                     ([a (cells x)] [b (cells y)]
                      #:when (<= (+ (sqr (- a x)) (sqr (- b y))) (sqr leash)))
-           (define left (bfs-distance-at field a b))
+           (define left (field a b))
            (if (and (< left score) (walkable-segment? walk x y (- a x) (- b y)))
                (values (cons a b) left)
                (values best score))))))
