@@ -2664,6 +2664,45 @@ activity and mining over the same window.
 Repeat the unchanged build to measure variation. Score the escorted
 case separately and check whether the tank push still wins.
 
+To test a deployed tank with a Marine screen, generate four synthetic
+variants of the five-site drill. Use a fresh `$checks` directory. Run the
+same command with `"$checks/held.json"` and the generated start file.
+
+```sh
+mkdir -p "$checks"
+python3 - "$checks" <<'PY'
+import copy, json, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+plan = json.loads(Path("tools/eval-loop/regroup_fights.json").read_text())
+base = next(s for s in plan["scenarios"] if s["id"] == "packed-nearby-5")
+cases = []
+for extra, delay in [(1, 112), (0, 144), (1, 160), (0, 192)]:
+    case = copy.deepcopy(base)
+    case.update(id=f"screen-5-{delay}", max_loops=672,
+                description="Two deployed tanks and three mobile tanks under simultaneous pressure.")
+    for site, fight in enumerate(case["fights"], 1):
+        for side, shift in [("p1_units", -extra), ("p2_units", extra)]:
+            for unit in fight[side]:
+                unit[2] += shift
+        if site in (1, 3):
+            tank = next(u for u in fight["p1_units"] if u[0] == "siege-tank")
+            tank[0] = "siege-tank-sieged"
+            fight["source"]["advance_after"] = delay if site == 1 else delay + 64
+        fight["source"]["drill_id"] = f"{case['id']}-site-{site}"
+    cases.append(case)
+(out / "held.json").write_text(json.dumps(dict(plan, scenarios=cases)))
+(out / "starts.json").write_text(json.dumps({s["id"]: [142.5, 33.5] for s in cases}))
+PY
+```
+
+Compare the first Unsiege (390), first enemy sight and first weapon reset
+on sites one and three. The delay controls the opponent's advance. Our own
+movement can trigger contact earlier. Check whether the Marines leave
+cover while the tank transforms. Compare changes within each start because
+both spacing and delay vary across starts.
+
 With `attention --recorded --sites`, each site's `observed_weapons`
 summarizes the original player observations through the selected
 window, before the site ends. Keys are SC2 unit type IDs. Compare
@@ -2869,8 +2908,13 @@ would displace a saved army, it can join another production key with
 at most two building types. Only buildings in the current view can
 join. If no compatible key exists, the building reclaims its usual key.
 The controller compares a single recall and portrait edits with combining
-saved groups. Count the actions spent saving each group as well as the
-actions spent recalling it.
+saved groups. When keys overlap, it also tries the key covering the most
+requested units for each offscreen actor. For example, a tank might be on
+8 by itself and on 1 with its escorts. To move that squad with a second
+wing on 0, recall 0 and Shift-recall 1. Adding 8 would select nobody new.
+Charge for removing any unwanted portraits and for the Move. Compare
+`selection.estimated_events` and the actual ordered tags on the same
+capture. Count the initial cost of saving each group as well.
 
 On a two-type key, the controller keeps the selection through complete
 Stim subgroups and individual training orders from a unique producer of
@@ -2942,6 +2986,15 @@ and `moved_since_attack` count come from the reconstructed bot within the
 trace window. The previous attack must have exactly the same selected
 units and target. A queued move does not interrupt it. Once decisions
 diverge, the recorded world still follows the original game.
+
+Within each proposal, `shooters` lists the observed actors. Compare the
+current `order`, `engaged_target` and weapon `cooldown` with the proposed
+target. SC2 can report type 32 with zero cooldown while a tank is still
+deploying (order 388). Check the next observations for a cooldown reset
+and a surviving target before attributing damage. Each actor's
+`command_sizes` lists the sizes of immediate attacks on that target
+that included it. An empty list can mean the order was queued. A size
+of one means a solo order, even if the actor came from a mixed group.
 
 Each summary counts direct tactical viewport attacks on a unit. A match means
 at least one proposed unit got the same attack on the same target in that step.

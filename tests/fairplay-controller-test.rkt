@@ -3639,6 +3639,33 @@
     (issue 164 (range 1 9) '() 55.0)
     (check-equal? (selection-batcher-total-apm-events sb) 9))
 
+  (test-case "A tank on a spare key can ride with its escort on a combined recall"
+    (define sb (make-selection-batcher))
+    (define wanted '(1 2 3 4 5))
+    (define fp
+      (build-frame-perception
+       100 (for/list ([tag (in-range 1 8)])
+             (hasheq 'id tag 'type (if (memv tag '(1 2 7)) 'siege-tank 'marine)
+                     'x (if (= tag 1) 30.0 80.0) 'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (selection-batcher-bind-group! sb 0 '(1 6 7))
+    (selection-batcher-bind-group! sb 1 '(2 3 4 5))
+    (selection-batcher-bind-group! sb 8 '(2))
+    (define (move frame cap visible)
+      (map fairplay-unit-cmd-unit-tags
+           (step-selection-batcher!
+            sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap cap) fp frame
+            (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'reinforce-staging
+                                   #:unit-tags wanted #:ability-id 16 #:target-kind 'point
+                                   #:target-x 55.0 #:target-y 80.0))
+            #:in-view? (lambda (t) (and (memv t visible) #t)))))
+    ;; Recall 0 and 1, drop the extra Marine and tank, then Move.
+    (check-equal? (move 100 4.0 '()) '())
+    (check-equal? (selection-batcher-total-apm-events sb) 0)
+    (check-equal? (move 132 5.0 '(3 4 5)) (list wanted))
+    (check-equal? (selection-batcher-total-apm-events sb) 5)
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 8) '(2)))
+
   (test-case "A shared click must not reverse a fighter's Move"
     (define (issued x n ability group)
       (define units

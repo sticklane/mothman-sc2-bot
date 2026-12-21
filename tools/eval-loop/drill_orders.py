@@ -705,17 +705,32 @@ def attack_history(game, frames):
             tags = tuple(sorted(p["units"]))
             units = [actors[t] for t in tags if t in actors]
             prior = attacks.get((tags, target))
-            sent = {
-                tag
+            delivered = [
+                cmd
                 for cmd in f["commands"]
                 if cmd["ability"] == 23 and cmd["target"] == target
-                for tag in cmd["units"]
-            }
+            ]
+            sent = {tag for cmd in delivered for tag in cmd["units"]}
             yield {
                 "tick": tick,
                 "target": target,
                 "units": tags,
                 "sent": len(sent.intersection(tags)),
+                "shooters": [
+                    {
+                        "tag": unit.tag,
+                        "type": unit.unit_type,
+                        "order": unit.orders[0].ability_id if unit.orders else None,
+                        "engaged_target": unit.engaged_target_tag or None,
+                        "cooldown": unit.weapon_cooldown,
+                        "command_sizes": [
+                            len(cmd["units"])
+                            for cmd in delivered
+                            if not cmd["queued"] and unit.tag in cmd["units"]
+                        ],
+                    }
+                    for unit in units
+                ],
                 "jump": f["moved"] and not f["fixated"],
                 "prior_attack": prior,
                 "moved_since_attack": None

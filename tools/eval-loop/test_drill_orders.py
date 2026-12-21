@@ -701,15 +701,28 @@ class DrillOrders(unittest.TestCase):
             {
                 "tick": 16,
                 "proposals": [shot],
-                "commands": [dict(attack, units=[2])],
+                "commands": [
+                    dict(attack, units=[2]),
+                    dict(attack, units=[1], queued=True),
+                    dict(attack, units=[1], target=11),
+                ],
                 "moved": False,
                 "fixated": True,
             },
         ]
-        own = NS(owner=2, tag=1, orders=[NS(ability_id=16)], weapon_cooldown=0)
+        own = NS(
+            owner=2,
+            tag=1,
+            unit_type=48,
+            orders=[NS(ability_id=16)],
+            weapon_cooldown=0,
+            engaged_target_tag=0,
+        )
         firing = NS(
             owner=2,
             tag=2,
+            unit_type=32,
+            engaged_target_tag=10,
             orders=[NS(ability_id=23, target_unit_tag=10)],
             weapon_cooldown=4,
         )
@@ -718,7 +731,28 @@ class DrillOrders(unittest.TestCase):
         with patch("drill_orders.observation", return_value=obs):
             (r,) = attack_history({"side": 2}, frames)
         self.assertEqual(
-            (r["prior_attack"], r["moved_since_attack"], r["sent"]), (8, 1, 1)
+            (r["prior_attack"], r["moved_since_attack"], r["sent"]), (8, 1, 2)
+        )
+        self.assertEqual(
+            r["shooters"],
+            [
+                {
+                    "tag": 1,
+                    "type": 48,
+                    "order": 16,
+                    "engaged_target": None,
+                    "cooldown": 0,
+                    "command_sizes": [],
+                },
+                {
+                    "tag": 2,
+                    "type": 32,
+                    "order": 23,
+                    "engaged_target": 10,
+                    "cooldown": 4,
+                    "command_sizes": [1],
+                },
+            ],
         )
         self.assertEqual(
             (

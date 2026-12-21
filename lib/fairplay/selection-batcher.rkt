@@ -1817,7 +1817,22 @@
        (define combined
          (sort (remove-duplicates
                 (for/list ([t (in-list remote)]) (car (hash-ref slots t)))) <))
-       (apply min (map cost (if (member combined common) common (cons combined common))))])))
+       (define choices (if (member combined common) common (cons combined common)))
+       ;; A spare key can duplicate a unit already on its escort's key.
+       ;; Try the keys covering the most requested units, including visible
+       ;; escorts. Compare the full cost since extra portraits can erase
+       ;; the saving. The number of hotkeys is fixed.
+       (define overlap
+         (and (pair? (cdr remote))
+              (for/or ([t (in-list remote)]) (pair? (cdr (hash-ref slots t))))
+              (let ([hits (make-vector (vector-length groups) 0)])
+                (for* ([t (in-list tags)] [k (in-list (hash-ref slots t '()))])
+                  (vector-set! hits k (add1 (vector-ref hits k))))
+                (sort (remove-duplicates
+                       (for/list ([t (in-list remote)])
+                         (argmax (lambda (k) (vector-ref hits k)) (hash-ref slots t)))) <))))
+       (apply min (map cost (if (and overlap (not (member overlap choices)))
+                                (cons overlap choices) choices)))])))
 
 (define (stim-type cmd)
   (case (fairplay-unit-cmd-ability-id cmd)
