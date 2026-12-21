@@ -339,6 +339,73 @@ def focus(row):
     return None
 
 
+# The private player accepts 24 MB including the poster and metadata.
+# Its frame controls decode one complete VP8 frame at a time.
+WEBP_LIMIT = 23_750_000
+
+
+def full_rate(done, row):
+    try:
+        meta = json.loads(done.read_text())
+        first = max(24, row["start"])
+        size = done.with_suffix(".webp").stat().st_size
+        return (
+            meta["step"] == 1
+            and meta["first"] == first
+            and row["end"] - 3 <= meta["last"] < row["end"]
+            and meta["frames"] == meta["last"] - first + 1
+            and 0 < meta["bytes"] == size <= WEBP_LIMIT
+            and done.with_suffix(".jpg").is_file()
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def frame_size(scale):
+    # Preserve 4:3 and even dimensions for the encoder.
+    units = max(1, min(80, int(80 * scale)))
+    return 8 * units, 6 * units
+
+
+def fit_webp(path, length):
+    """Keep every game loop, shrinking only oversized animations."""
+    from PIL import Image
+    from sc2_3d_renderer import WebPStreamEncoder
+
+    size = path.stat().st_size
+    if size <= WEBP_LIMIT:
+        return
+    small = path.with_suffix(".small.webp")
+    scale = math.sqrt(WEBP_LIMIT / size) * 0.9
+    try:
+        with Image.open(path) as image:
+            for _ in range(3):
+                width, height = frame_size(scale * image.width / 640)
+                encoder = WebPStreamEncoder(
+                    small,
+                    in_w=width,
+                    in_h=height,
+                    out_w=width,
+                    out_h=height,
+                    fps=FPS,
+                    quality=64,
+                )
+                try:
+                    for index in range(length):
+                        image.seek(index)
+                        encoder.write_frame(image)
+                finally:
+                    size = encoder.finish(hold_last_frames=0)
+                if size <= WEBP_LIMIT:
+                    break
+                scale *= 0.8
+            else:
+                raise ValueError("Animation exceeds the phone upload limit")
+        small.replace(path)
+    finally:
+        small.unlink(missing_ok=True)
+
+
 def render_one(root, row):
     from PIL import Image
     from sc2_3d_renderer import render_replay_clip_sync
@@ -346,7 +413,7 @@ def render_one(root, row):
     key = row["key"]
     assets = root / "media"
     done = assets / (key + ".json")
-    if done.exists() and done.with_suffix(".webp").exists():
+    if full_rate(done, row):
         return
     tmp = assets / (key + ".part.webp")
     poster = assets / (key + ".part.png")
@@ -356,9 +423,10 @@ def render_one(root, row):
             raise ValueError("replay changed since indexing")
         site = focus(row)
         xy = row["fronts"][site]["xy"] if site is not None else row["center"]
-        duration = row["end"] - max(24, row["start"])
-        step = max(2, math.ceil(duration / 108))
-        frames = math.ceil(duration / step)
+        first = max(24, row["start"])
+        frames = row["end"] - first
+        # Allow about 30 kB per 640x480 frame before checking the actual size.
+        size = frame_size(math.sqrt(WEBP_LIMIT / (30_000 * frames)))
         spec = render_replay_clip_sync(
             replay_path=replay,
             out_webp=tmp,
@@ -366,23 +434,30 @@ def render_one(root, row):
             map_path=ARENA / "maps" / row["map"],
             video_format="webp",
             start_loop=row["start"],
-            step=step,
+            step=1,
             num_frames=frames,
-            fps=max(2, round(FPS / step)),
+            fps=FPS,
             focus_hint=tuple(xy),
             camera_distance=36,
             render_size=(640, 480),
-            webp_size=(640, 480),
+            webp_size=size,
             title=f"Front {site + 1}" if site is not None else "Tactical drill",
             p1_name="Mothman",
             p2_name="Opponent",
         )
+        length = spec["frames"]
+        if (
+            spec["start_loop"] != first
+            or spec["end_loop"] != first + length - 1
+            or not frames - 2 <= length <= frames
+        ):
+            raise ValueError("Missing game loops in the recording")
+        fit_webp(tmp, length)
         with Image.open(tmp) as image:
-            if not image.is_animated or spec["frames"] < frames - 2:
+            if not image.is_animated or image.n_frames < length:
                 raise ValueError(f"short animation {image.n_frames}/{frames}")
             image.seek(image.n_frames - 1)
             image.load()
-            length = spec["frames"]
         with Image.open(poster) as image:
             image.thumbnail((320, 240))
             image.convert("RGB").save(done.with_suffix(".jpg"), quality=85)
@@ -392,10 +467,10 @@ def render_one(root, row):
             {
                 "first": spec["start_loop"],
                 "last": spec["end_loop"],
-                "step": step,
+                "step": 1,
                 "frames": length,
                 "site": site,
-                "bytes": spec["video_bytes"],
+                "bytes": done.with_suffix(".webp").stat().st_size,
             },
         )
         print("OK", row["name"], length, spec["wall_sec"], flush=True)
@@ -421,7 +496,9 @@ def render(root, jobs):
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         list(pool.map(lambda r: render_one(root, r), sorted(clips, key=order)))
     failed = [
-        r["name"] for r in clips if not (root / "media" / (r["key"] + ".json")).exists()
+        r["name"]
+        for r in clips
+        if not full_rate(root / "media" / (r["key"] + ".json"), r)
     ]
     if failed:
         raise SystemExit(f"Missing {len(failed)} animations: {failed[:10]}")

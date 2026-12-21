@@ -25,8 +25,15 @@ resumes completed clips by key. A replay or time window change gives a new
 key so earlier comments stay with the original clip. Restart serve after
 reindexing.
 
-Each animation samples the native replay. The first 24 setup loops may be
-absent. For concurrent drills the camera prioritizes an active losing fight
+Each drill records one frame per replay loop, or 22.4 frames per second at
+normal playback. The frame buttons now advance one loop. The first 24 setup
+loops may be absent. Rerunning render upgrades older sparse recordings
+under their existing IDs, preserving comment timestamps. The phone player
+accepts 24 MB per upload. Long clips use smaller frames to keep the full
+frame rate. To stage an upgrade separately, copy the frozen index.json to
+another directory and use that directory as the render root.
+
+For concurrent drills the camera prioritizes an active losing fight
 and then duration. Other fronts may be outside the frame. Use the local replay
 for alternate angles. Results come from different builds and opponents.
 Measure a gameplay change separately with paired runs.

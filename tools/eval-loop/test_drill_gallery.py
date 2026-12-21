@@ -106,3 +106,63 @@ class GalleryTests(TestCase):
             {"first": 20, "last": 140, "result": "loss"},
         ]
         self.assertEqual(gallery.focus({"fronts": fights}), 2)
+
+    def test_upgrade_and_resume_require_contiguous_full_rate_media(self):
+        row = {"start": 0, "end": 696}
+        done = self.root / "fight.json"
+        done.with_suffix(".jpg").write_bytes(b"poster")
+        done.with_suffix(".webp").write_bytes(b"clip")
+        valid = {"first": 24, "last": 695, "frames": 672, "step": 1, "bytes": 4}
+        for edit in (
+            {"step": 7, "frames": 96, "last": 689},
+            {"first": 25},
+            {"frames": 671},
+            {"last": 690, "frames": 667},
+            {"bytes": 5},
+        ):
+            gallery.save(done, valid | edit)
+            self.assertFalse(gallery.full_rate(done, row))
+        gallery.save(done, valid)
+        self.assertTrue(gallery.full_rate(done, row))
+
+    def test_long_clip_keeps_native_clock_and_focus(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        media = self.root / "media"
+        media.mkdir()
+        row = {
+            "key": "fight",
+            "name": "sample",
+            "replay": str(self.replay),
+            "sha": gallery.digest(self.replay),
+            "start": 216,
+            "end": 2456,
+            "map": "Test.SC2Map",
+            "center": [12, 16],
+            "fronts": [],
+        }
+        calls = []
+
+        def record(**kw):
+            calls.append(kw)
+            raise RuntimeError("stop before graphics")
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"sc2_3d_renderer": SimpleNamespace(render_replay_clip_sync=record)},
+            ),
+            patch("builtins.print"),
+        ):
+            gallery.render_one(self.root, row)
+        (call,) = calls
+        self.assertEqual(
+            (call["step"], call["fps"], call["num_frames"]), (1, 22.4, 2240)
+        )
+        self.assertEqual(call["focus_hint"], (12, 16))
+        w, h = call["webp_size"]
+        self.assertLess(w, 640)
+        self.assertEqual(w * 3, h * 4)
+        self.assertFalse((media / "fight.json").exists())
