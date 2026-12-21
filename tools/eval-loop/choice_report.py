@@ -17,6 +17,12 @@ def coverage(rows):
             )
             for n in (1, 3, 5)
         ),
+        sum(
+            r["comparable"]
+            and any(p["aligned"] >= 5 for p in r["peers"])
+            and not any(r.get("unlocated", []))
+            for r in rows
+        ),
     ]
 
 
@@ -33,6 +39,8 @@ def records(rows):
                 "front": r["front"],
                 "loop": r["tick"],
                 "unresolved_fronts": r["active_fronts"],
+                "offset": r["start_offset"],
+                "unlocated": r.get("unlocated"),
                 "phase": r.get("phase", "start"),
                 "match": r["match"],
                 "role": r["role"],
@@ -105,10 +113,12 @@ def write_report(out, rows, later):
     lines = [
         "# Tactical decision review",
         "",
+        "Later windows cover located tags only. Check unlocated survivors in windows.csv before comparing forces. An opening starts at the first usable sample, which may follow a setup delay.",
+        "",
         "Each row counts a local window once. Peers share matchup, role, local unit types and checked research. Aligned peers also share single or multiple fronts and start within four tiles of the same nearest-enemy distance. Support thresholds apply within one pro patch.",
         "",
-        "| Window | Total | Both have orders and peers | Aligned | 3+ games | 5+ games |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Window | Total | Both have orders and peers | Aligned | 3+ games | 5+ games | 5+ and no known missing survivors |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for label, group in [("Opening", rows), ("Later", later)]:
         for mode in (False, True):
@@ -128,8 +138,8 @@ def write_report(out, rows, later):
             "",
             "A difference can be a good play. Compare the next four seconds of credited deaths, objectives and the full clip. Multiple orders can appear together. Missing commands, spell effects and off-screen context limit interpretation.",
             "",
-            "| Drill | Front | Loop | Result | Our losses / theirs | Observed signal | Bot | Pro games | Patch |",
-            "|---|---:|---:|---|---|---|---|---|---|",
+            "| Drill | Front | Loop | Result | Our losses / theirs | Observed signal | Bot | Pro games | Patch | Unlocated survivors |",
+            "|---|---:|---:|---|---|---|---|---|---|---:|",
         ]
     )
     for r in rows + later:
@@ -137,7 +147,7 @@ def write_report(out, rows, later):
             for flag in p["review"]:
                 a, b = r["after"]["deaths"]
                 lines.append(
-                    f"| {r['name']} (#{r['key']}) | {r['front'] or 1} | {r['tick']} | {r['outcome']} | {a} / {b} | {flag['action']} | {'seen' if flag['local'] else 'unseen'} | {flag['pro']} / {flag['games']} | {p['patch']} |"
+                    f"| {r['name']} (#{r['key']}) | {r['front'] or 1} | {r['tick']} | {r['outcome']} | {a} / {b} | {flag['action']} | {'seen' if flag['local'] else 'unseen'} | {flag['pro']} / {flag['games']} | {p['patch']} | {sum(sum(u.values()) for u in r.get('unlocated', []))} |"
                 )
     lines.extend(
         [

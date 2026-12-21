@@ -22,6 +22,7 @@ from choice_report import write_report
 from clips import _streams
 from drill_comparison import UPGRADES, dice, role, unit
 from drill_gallery import TOOLS, arena, digest, save
+from interactions import form
 from pair_events import extract, tag
 
 
@@ -54,7 +55,42 @@ def kinds():
     return {value: unit(name) for name, value in arena().UNIT_IDS.items()}
 
 
-def actors(row, fight, side):
+def decision_loop(row, fallback):
+    """Delayed setup samples can identify a decision only from their own tick."""
+    t = row.get("start_loop")
+    if t is None:
+        return fallback
+    sample = (row.get("fight_snapshots") or {}).get("start") or {}
+    if (
+        row.get("concurrent")
+        or sample.get("p2_source") != "owner"
+        or sample.get("loop", t) <= t
+    ):
+        return t
+    for key in ("p1", "p2"):
+        observed = Counter(unit(u["type"]) for u in sample.get(key, []))
+        planned = Counter(
+            {unit(k): v for k, v in (row.get(key + "_start_types") or {}).items()}
+        )
+        if not planned or observed != planned:
+            return t
+    return sample["loop"]
+
+
+def roster_tags(data, tick, side, army):
+    """Recover membership only. A worker born before the attack may have moved."""
+    matched = {
+        k: unit(form(u, tick))
+        for k, u in data["units"].items()
+        if u[0] == side
+        and u[1] <= tick
+        and (u[5] is None or tick < u[5])
+        and unit(form(u, tick)) in army
+    }
+    return set(matched) if Counter(matched.values()) == army else set()
+
+
+def actors(row, fight, side, tick):
     """Only bind an API tag to a replay tag at the exact initial snapshot."""
     if fight:
         positions = fight["positions"][side - 1]
@@ -71,7 +107,7 @@ def actors(row, fight, side):
     team = {
         u["tag"] & 0xFFFFFFFF: (unit(u["type"]), u["x"], u["y"])
         for u in start.get(key, [])
-        if start.get("loop") == row.get("start_loop")
+        if start.get("loop") == tick and start.get("p2_source") != "stale"
     }
     return Counter(
         {unit(k): v for k, v in (row.get(key + "_start_types") or {}).items()}
@@ -151,12 +187,12 @@ def availability(row, fight=None):
     }
 
 
-def later_samples(item, pts, orders, effects, teams, start, end):
+def later_samples(item, pts, orders, effects, teams, start, end, units=None):
     """Follow only the two original groups. No spawning reinforcements or borrowed tags."""
     if not all(teams) or orders is None:
         return
     for t, d in sorted(pts.items()):
-        if t < start + WINDOW or t + WINDOW > end:
+        if t < start + (WINDOW if item["evidence"] else 1) or t + WINDOW > end:
             continue
         a, b = [
             {k: d[k][1:] for k in group if k in d and d[k][0] == side}
@@ -167,9 +203,25 @@ def later_samples(item, pts, orders, effects, teams, start, end):
         ev = evidence(a, b, [o for o in orders if t <= o[0] < t + WINDOW], 1)
         if ev["gap"] > 22:
             continue
+        missing = []
+        for group, located in zip(teams, (a, b)):
+            missing.append(
+                Counter(
+                    unit(form(units[k], t))
+                    for k in group
+                    if k not in located
+                    and k in units
+                    and (units[k][5] is None or t < units[k][5])
+                )
+                if units is not None
+                else None
+            )
         yield dict(
             item,
+            unlocated=missing,
             tick=t,
+            start_offset=item.get("start_offset", 0) + t - start,
+            window=WINDOW,
             own=Counter(u[0] for u in a.values()),
             enemy=Counter(u[0] for u in b.values()),
             evidence=ev,
@@ -193,7 +245,7 @@ def local_file(task):
             archive.read_file("replay.game.events")
         )
         orders = decode(tr, game, h["m_version"]["m_baseBuild"])
-    t = row.get("start_loop") or g["start"]
+    t = decision_loop(row, g["start"])
     # The API accepts commands on the observation tick. Replay orders occur
     # on the next loop. Exclude setup and everything after the fixed window.
     actions = (
@@ -222,12 +274,12 @@ def local_file(task):
         end = front_end(row, f, g["end"])
         teams = []
         for side in (1, 2):
-            army, team = actors(row, f, side)
+            army, team = actors(row, f, side, t)
             if not army:
                 army = Counter(
                     {unit(k): v for k, v in (g["p" + str(side)] or {}).items()}
                 )
-            if not team:
+            if not team and t == row.get("start_loop"):
                 xy = f["site"] if f else g["center"]
                 if all(v is not None for v in xy):
                     nearby = {
@@ -268,6 +320,7 @@ def local_file(task):
             "expected": ability(row, f),
             "availability": availability(row, f),
             "tick": t,
+            "start_offset": t - g["start"],
             "evidence": ev,
             "start_verified": row.get("start_loop") is not None,
             "window": min(end - t, WINDOW),
@@ -283,10 +336,20 @@ def local_file(task):
             item[side + "_ids"] = ids
             item[side + "_upgrades"] = row.get(p + "_upgrades")
         result.append(item)
-        if ev:
+        members = (a, b)
+        if not f and not ev and item["start_verified"]:
+            members = (roster_tags(data, t, 1, our), roster_tags(data, t, 2, enemy))
+        if all(members):
             result.extend(
                 later_samples(
-                    dict(item, phase="later"), pts, orders, effects, (a, b), t, end
+                    dict(item, phase="later"),
+                    pts,
+                    orders,
+                    effects,
+                    members,
+                    t,
+                    end,
+                    data["units"],
                 )
             )
     for item in result:

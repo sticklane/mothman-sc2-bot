@@ -1,7 +1,14 @@
 import unittest
 
 from choice_contacts import arc, consequences, evidence
-from drill_choices import availability, compatible, later_samples, review
+from drill_choices import (
+    availability,
+    compatible,
+    decision_loop,
+    later_samples,
+    review,
+    roster_tags,
+)
 from upgrade_pairs import compare_pair, pairs
 
 
@@ -143,6 +150,48 @@ class ChoiceTests(unittest.TestCase):
         unknown = review(dict(self.d, evidence=None), idx)
         self.assertFalse(unknown["comparable"])
         self.assertFalse(any(p["review"] for p in unknown["peers"]))
+
+    def test_delayed_observation_cannot_label_an_earlier_order(self):
+        snap = {
+            "loop": 14,
+            "p2_source": "owner",
+            "p1": [{"type": "SCV"}],
+            "p2": [{"type": "Zealot"}],
+        }
+        row = {
+            "start_loop": 10,
+            "fight_snapshots": {"start": snap},
+            "p1_start_types": {"scv": 1},
+            "p2_start_types": {"zealot": 1},
+        }
+        self.assertEqual(decision_loop(row, 0), 14)
+        snap["p2_source"] = "stale"
+        self.assertEqual(decision_loop(row, 0), 10)
+        snap["p2_source"] = "owner"
+        snap["p2"] = []
+        self.assertEqual(decision_loop(row, 0), 10)
+
+    def test_recover_worker_identity_without_reusing_spawn_coordinates(self):
+        units = {
+            1: [1, 1, "SCV", 100, 100, None, []],
+            2: [1, 19, "SCV", 10, 10, None, []],
+            3: [2, 10, "Zealot", 10, 10, None, []],
+        }
+        self.assertEqual(roster_tags({"units": units}, 10, 1, {"scv": 1}), {1})
+        self.assertFalse(roster_tags({"units": units}, 20, 1, {"scv": 1}))
+        pts = {100: {2: (1, "scv", 7, 0), 3: (2, "zealot", 6, 0)}}
+        (later,) = later_samples(
+            dict(self.d, evidence=None),
+            pts,
+            self.events,
+            [],
+            ({1, 2}, {3}),
+            20,
+            190,
+            units,
+        )
+        self.assertEqual(later["unlocated"], [{"scv": 1}, {}])
+        self.assertEqual(later["evidence"]["gap"], 1)
 
     def test_single_tech_pair_preserves_other_side(self):
         r = {

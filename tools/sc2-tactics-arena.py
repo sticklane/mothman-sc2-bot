@@ -10241,7 +10241,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 trial = OpeningTrial(args.opening_trial, gl, args.step_size)
                                                 trial.setup(p1u, p2u, p2_sample_loop)
                                                 dstate["opening_trial"] = trial
-                                            if scen.scoring_mode == "combat":
+                                            if scen.scoring_mode in ("combat", "worker-runby", "mineral-defense"):
                                                 dstate["fight_snapshots"] = FightSnapshots(
                                                     gl, args.step_size, (exp_p1, exp_p2),
                                                     health_override=len(init_val_cmds) > energy_commands,
