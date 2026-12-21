@@ -4751,19 +4751,20 @@
          (and (not (memq (uh-sym u) '(siege-tank siege-tank-sieged)))
               (standoff-shot? fp u #f ally-upgrades #:toward (cons qx qy))))))
 
-;; A repeated rally can include several fights on one key. Spend the
-;; click on a marching group with a favorable shot. Leave the orders
-;; at the remaining contacts alone until their own turn.
-(define (marching-field fp nav-meta sid tags qx qy ally-upgrades #:muster? [muster? #f])
+;; A shared minimap order can cover multiple contacts. Include only
+;; wings that would independently take this same shot on this route.
+(define (marching-fields fp nav-meta sid tags qx qy ally-upgrades #:muster? [muster? #f])
   (define fields (independent-fields nav-meta sid))
   (and fields
-       (for/first ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
-                   #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
-                               (or (and (not muster?)
-                                        (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades))
-                                   (and (hash-ref fields (car wing) #f)
-                                        (screen-deployment? fp wing qx qy ally-upgrades)))))
-         wing)))
+       (let ([ready
+              (for/list ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
+                         #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
+                                     (or (and (not muster?)
+                                              (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades))
+                                         (and (hash-ref fields (car wing) #f)
+                                              (screen-deployment? fp wing qx qy ally-upgrades)))))
+                wing)])
+         (and (pair? ready) (append* ready)))))
 
 (define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
   ;; Keep the support counted by a local forecast with its shooters.
@@ -5371,7 +5372,7 @@
           (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
                (eq? kind 'batch-move) (not movement-required?) (not early-wipe-disengage-off?)
                (not urgent-retreat-off?) (not cohort-retreat-off?)
-               click (marching-field fp nav-meta sid click-tags qx qy ally-upgrades
+               click (marching-fields fp nav-meta sid click-tags qx qy ally-upgrades
                                      #:muster? distant-muster?)))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
@@ -6841,7 +6842,7 @@
                  (pair? click-tags)
                  (or (and (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades) click-tags)
                      (and (not withdraw?)
-                          (marching-field fp nav-meta sid click-tags qx qy ally-upgrades)))))
+                          (marching-fields fp nav-meta sid click-tags qx qy ally-upgrades)))))
           (define local-step
             (and withdraw? (not early-wipe-disengage-arg?) (eq? kind 'batch-move)
                  (field-retreat-step fp sv nav-meta click-tags qx qy)))

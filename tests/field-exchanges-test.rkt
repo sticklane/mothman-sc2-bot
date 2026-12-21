@@ -432,7 +432,8 @@
 
 (module+ test
   (test-case "A routine rally through a firing line lets the deploying tank's escort shoot"
-    (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup])
+    (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup]
+                    #:second-tank? [second? #f])
       (define sid 'reinforce-staging)
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -451,11 +452,14 @@
       ;; One hotkey attempt eight loops ago. Only the observation can
       ;; establish that the tank is actually deploying.
       (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 6 336)
+      (when second? (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 14 336))
       (define fp
         (build-frame-perception
          344 (append (units 5 1 45.0 'marine 45.0 16)
                      (units 1 6 43.0 'siege-tank 175.0 mode)
-                     (units 5 10 112.0 'marine 45.0 16))
+                     (units 4 10 112.0 'marine 45.0 16)
+                     (if second? (units 1 14 110.0 'siege-tank 175.0 388)
+                         (units 1 14 112.0 'marine 45.0 16)))
          '() (append (units 5 100 x 'marine 45.0)
                      (units 5 110 116.0 'marine 45.0))
          '() #:race 'Terran))
@@ -469,6 +473,11 @@
                       (make-order-ledger)))])
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
     (check-equal? (orders) '((batch-attack-pos 1 2 3 4 5 6)))
+    ;; One minimap click can cover both deployments, or just the second.
+    (check-equal? (orders #:second-tank? #t)
+                  '((batch-attack-pos 1 2 3 4 5 6 10 11 12 13 14)))
+    (check-equal? (orders #:second-tank? #t #:enemy 40.0)
+                  '((batch-attack-pos 10 11 12 13 14)))
     (define move '((batch-move 1 2 3 4 5 6 10 11 12 13 14)))
     (check-equal? (orders #:order 16) move)
     (check-equal? (orders #:enemy 40.0) move)

@@ -2652,10 +2652,15 @@ the first shot. Recall and Tab can switch the tanks into siege mode
 while keeping the group selected. A Marine-only Move needs a portrait
 selection. A cheaper selection alone need not change the issued order.
 
-Compare the first repeated rally with the camera elsewhere. When the
-local forecast favors fighting and a weapon is ready in range, look
-for Attack-Move to the same point from just that group. Check the
-other groups' orders, shots, deaths and mining over the same window.
+Compare the first repeated rally with the camera elsewhere. Check each
+fight on the same hotkey separately. A marching group can fire when its
+forecast favors fighting and it has a ready shot. A tank deploying in
+the path of incoming ground fire can also need cover. If two groups
+qualify for Attack-Move to the same point, look for both sets of tags
+in one order. Check that a third group with a different job keeps its
+orders. Then follow the next camera switch. A local Move can cancel
+fire even after a successful remote command. Compare deaths, weapon
+activity and mining over the same window.
 Repeat the unchanged build to measure variation. Score the escorted
 case separately and check whether the tank push still wins.
 
