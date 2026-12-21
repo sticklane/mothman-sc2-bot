@@ -11,6 +11,7 @@ from unittest.mock import patch
 from drill_orders import (
     attack_history,
     attack_summary,
+    blocked_cell,
     compare,
     compare_recorded,
     gather_waits,
@@ -21,12 +22,89 @@ from drill_orders import (
     shared_moves,
     site_activity,
     site_attention,
+    site_order_changes,
     site_weapons,
     stage,
 )
 
 
 class DrillOrders(unittest.TestCase):
+    def test_order_comparison_is_local_and_skips_missing_or_finished_ticks(self):
+        move = {
+            "ability": 16,
+            "x": 1.1,
+            "y": 2,
+            "target": 0,
+            "queued": False,
+            "units": [2, 1],
+        }
+        actual = {8: [move], 16: [], 20: [move]}
+        frames = [
+            {"tick": 4, "commands": []},
+            {"tick": 8, "commands": [dict(move, units=[1], x=1.10000001)]},
+            {"tick": 12, "commands": [move]},
+            {"tick": 16, "commands": [move]},
+            {"tick": 20, "commands": []},
+        ]
+
+        def compare(tag):
+            return site_order_changes(
+                frames, actual, 8, {"starting_tags": [[tag], []], "end_loop": 12}
+            )
+
+        a, b = compare(1), compare(2)
+        self.assertEqual((a["compared"], a["missing"], a["changed"]), (2, 1, 1))
+        self.assertEqual(a["first"]["loop"], 8)
+        self.assertEqual(a["first"]["reconstructed"][0]["units"], [1])
+        self.assertEqual((b["first"]["loop"], b["changed"]), (0, 2))
+        self.assertEqual(b["first"]["recorded"][0]["units"], [2])
+
+    def test_blocked_orders_use_map_bits_and_ignore_flying_units(self):
+        from types import SimpleNamespace as NS
+
+        grid = NS(size=NS(x=5, y=2), data=bytes([1, 128]), bits_per_pixel=1)
+        self.assertFalse(blocked_cell(grid, 2.9, 1))
+        self.assertFalse(blocked_cell(grid, 3, 1))
+        self.assertTrue(blocked_cell(grid, 4, 1))
+        self.assertIsNone(blocked_cell(grid, -0.1, 0))
+        self.assertIsNone(blocked_cell(grid, 5, 0))
+        self.assertIsNone(blocked_cell(None, 4, 1))
+        grid.bits_per_pixel = 8
+        grid.data = bytes([255] * 9 + [0])
+        self.assertFalse(blocked_cell(grid, 3, 1))
+        self.assertTrue(blocked_cell(grid, 4, 1))
+        units = [
+            NS(
+                tag=i,
+                unit_type=kind,
+                is_flying=air,
+                alliance=1,
+                pos=NS(x=1, y=1),
+                weapon_cooldown=0,
+                orders=[],
+            )
+            for i, kind, air in [(1, 48, False), (2, 55, True)]
+        ]
+        obs = NS(observation=NS(raw_data=NS(units=units)))
+        move = {
+            "ability": 16,
+            "target": 0,
+            "x": 4,
+            "y": 1,
+            "queued": False,
+            "units": [1, 2],
+        }
+        frames = [{"tick": 8, "commands": [move, dict(move, x=3)]}]
+        fights = [{"site": [1, 1], "starting_tags": [[1, 2]]}]
+        with (
+            patch("drill_orders.observation", return_value=obs),
+            patch("drill_orders.start_pathing", return_value=grid),
+        ):
+            _, (rows,) = site_activity(
+                frames, {"start": 8}, {"concurrent": {"fights": fights}}
+            )
+        self.assertEqual(rows, [{"loop": 0, "to": [4, 1], "blocked_ground": [1]}])
+
     def test_move_changes_follow_orders_at_each_site(self):
         from types import SimpleNamespace as NS
 

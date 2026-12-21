@@ -7,6 +7,7 @@
          "../sc2-game-constants.rkt")
 
 (provide covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
+         artillery-exit
          OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
 
 (define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
@@ -140,6 +141,38 @@
     (define ix (exact-floor (+ x (* dx t))))
     (define iy (exact-floor (+ y (* dy t))))
     (and (>= ix 0) (>= iy 0) (grid-cell-positive? (walk ix iy)))))
+
+;; A clearance point beyond a cliff can leave the infantry running in
+;; place under fire. Try a local step that opens space from the gun and
+;; doesn't cut through its escort. Leave open routes to the normal planner.
+(define (artillery-exit fp entries gun x y tx ty in-view?)
+  (define walk (frame-perception-pathing-ref fp))
+  (define dx (- tx x))
+  (define dy (- ty y))
+  (define d (sqrt (+ (sqr dx) (sqr dy))))
+  (define stride VIEWPORT-EDGE-STEP-TILES)
+  (and walk (positive? d)
+       (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))
+       (not (grid-cell-positive? (walk (exact-floor tx) (exact-floor ty))))
+       (let* ([ux (/ dx d)] [uy (/ dy d)]
+              [gx (- (fp-entry-x gun) x)] [gy (- (fp-entry-y gun) y)]
+              [foes (for/list ([e (in-list entries)] #:when (and (visible? e) (ground-threat? e)))
+                      (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y)))])
+         ;; Require room for a full step. A short click at the lip of
+         ;; the same drop interrupts fire without getting the line out.
+         (or (for/or ([turn (in-list kite-turns)])
+               (define vx (* stride (- (* ux (car turn)) (* uy (cdr turn)))))
+               (define vy (* stride (+ (* uy (car turn)) (* ux (cdr turn)))))
+               (define px (+ x vx))
+               (define py (+ y vy))
+               (and (<= (+ (* gx vx) (* gy vy)) 0.0)
+                    (walkable-segment? walk x y vx vy)
+                    (opening-speed foes vx vy (sqr stride) #f)
+                    (if (in-view? px py)
+                        (cons px py)
+                        (let ([hx (+ x (* 0.5 vx))] [hy (+ y (* 0.5 vy))])
+                          (and (in-view? hx hy) (cons hx hy))))))
+             'trapped))))
 
 ;; Only the next movement step changes. Preserve the registry's rally point
 ;; so a squad resumes its planned route as soon as the lane opens.

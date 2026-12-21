@@ -107,7 +107,7 @@
 (define (retreat-orders cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                         #:center [c '(76.0 . 88.0)] #:type [sym 'roach]
                         #:ready [ready 0] #:bases [bases '()] #:budget [budget 4]
-                        #:prepare [prepare values])
+                        #:prepare [prepare values] #:walk [walk #f])
   (define state 'retreat)
   (define army
     (for/list ([i (in-range 12)])
@@ -126,7 +126,8 @@
   (set-squad-record-anchor-y! sq (cdr a))
   (set-squad-record-objective-x! sq 83.0)
   (set-squad-record-objective-y! sq 88.0)
-  (define fp (build-frame-perception 14000 army bases enemies '() #:race 'Zerg))
+  (define fp (build-frame-perception 14000 army bases enemies '() #:race 'Zerg
+                                     #:map-grids (hasheq 'pathing-ref walk)))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
    (list (squad-view 'main-army state tags #f (car c) (cdr c) 24.0 #f))
@@ -1192,6 +1193,34 @@
      (for ([b retreat]) (check-equal? (tactical-command-batch-kind b) 'batch-move))
      (check-equal? (sort (append-map tactical-command-batch-unit-tags retreat) <)
                    (range 1 13)))
+
+   (test-case "A retreat under artillery fire needs a walkable exit"
+     (define (orders walk #:flying? [flying? #f] #:ready [ready 12]
+                     #:enemy-x [enemy-x 80.0] #:order [order 0])
+       (retreat-orders #t (list (mk-unit 91001 'marine enemy-x 88.0)
+                                 (mk-unit 91002 'siege-tank-sieged 87.0 88.0))
+                       #:anchor '(32.0 . 88.0) #:type (if flying? 'viking-fighter 'marine)
+                       #:prepare (lambda (u) (hash-set u 'order-ability-id order))
+                       #:ready ready #:walk walk))
+     (define (corner x y) (and (>= x 74) (<= 86 y 89)))
+     (define held (orders corner))
+     (check-equal? (map tactical-command-batch-kind held) '(batch-hold))
+     (check-equal? (length (tactical-command-batch-unit-tags (car held))) 12)
+     (check-equal? (map tactical-command-batch-kind (orders corner #:ready 0)) '(batch-hold))
+     ;; The front rank is gone and its replacements are just outside range.
+     (check-equal? (map tactical-command-batch-kind (orders corner #:enemy-x 84.0 #:order 16))
+                   '(batch-hold))
+     (check-equal? (orders corner #:order 18) '())
+     (define (ledge x y) (>= x 74))
+     (define side (orders ledge))
+     (check-equal? (map tactical-command-batch-kind side) '(batch-move))
+     (define step (car side))
+     (check-true (<= 74.0 (tactical-command-batch-target-x step) 76.0))
+     (check-true (> (abs (- 88.0 (tactical-command-batch-target-y step))) 2.0))
+     (for ([bs (list (orders #f) (orders (lambda (x y) #t) #:order 18)
+                     (orders corner #:flying? #t))])
+       (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+       (check-true (< (tactical-command-batch-target-x (car bs)) 74.0))))
 
    (test-case "Passing Interceptors do not rotate the escape from the artillery line"
      (define (exit-x side ship-x cam)

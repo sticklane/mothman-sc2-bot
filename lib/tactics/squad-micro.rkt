@@ -10338,7 +10338,35 @@
                  (hash-set! SQUAD-FIGHTING-RETREAT-TABLE sq frame)
                  (set! retreat-movers
                        (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u)))) retreat-movers))))
+             (define exit
+               (and nearest-artillery (null? hazards) (pair? retreat-movers)
+                    (not early-wipe-disengage-latched?)
+                    (for/and ([u (in-list retreat-movers)])
+                      (and (not (uh-flying? u)) (not (unit-fragile-caster-leash? u))
+                           (fl> (unit-max-range u) 1.5))) ; physics: ranged ground escort
+                    (artillery-exit fp enemy-entries nearest-artillery scx scy tx ty
+                                    point-in-safe-viewport?)))
              (cond
+               [(or (pair? exit)
+                    ;; The front rank can die between volleys. Keep the
+                    ;; next rank in place as the pursuers close the gap.
+                    (and (eq? exit 'trapped)
+                         (not (zero-armed-enemies-in-weapon-window?
+                               retreat-movers enemy-entries scx scy))))
+                (define tags (map uh-tag retreat-movers))
+                (cond
+                  [(pair? exit)
+                   (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move)
+                                    tags (car exit) (cdr exit) #:local-route? #t)]
+                  ;; No path out. Fire without pursuing beyond the screen.
+                  [(or (not (for/or ([u (in-list retreat-movers)])
+                              (memv 18 (unit-order-ability-ids-micro u)))) ; physics: Hold Position
+                       (for/or ([u (in-list retreat-movers)])
+                         (memv (hash-ref u 'order-ability-id 0) '(16 3794)))) ; physics: Move
+                   (try-emit! (tactical-command-batch sid 'viewport-box #t
+                                                      'batch-hold 'hold-position tags 0 #f #f #f))])
+                (when (and (> rem 0) (pair? retreat-shooters))
+                  (emit-ready-attack-batches! retreat-shooters))]
                [(or early-wipe-disengage-latched? cohort-retreat-on?)
                 ;; W52-P0-3 & W68-P0-2: Emit pure zero-fire unified batch-move pullback FIRST so mobile survivors escape as ONE group!
                 (when (pair? retreat-movers)

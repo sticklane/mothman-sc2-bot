@@ -465,11 +465,35 @@ def move_change(unit, cmd):
     return None
 
 
+def start_pathing(game):
+    if not game.get("path"):
+        return None
+    path = Path(game["path"]) / "info.pb"
+    if not path.is_file():
+        return None
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    return sc.Response.FromString(path.read_bytes()).game_info.start_raw.pathing_grid
+
+
+def blocked_cell(grid, x, y):
+    """Check the clicked tile on the initial map, independent of unit pathfinding."""
+    if grid is None or grid.bits_per_pixel not in (1, 8):
+        return None
+    if not (0 <= x < grid.size.x and 0 <= y < grid.size.y):
+        return None
+    index = math.floor(y) * grid.size.x + math.floor(x)
+    if grid.bits_per_pixel == 1:
+        return not (grid.data[index // 8] & (128 >> (index % 8)))
+    return grid.data[index] == 0
+
+
 def site_activity(frames, game, result):
     """Use the same local observation window for firing and order changes."""
     fights = result["concurrent"]["fights"]
     sites = [{} for _ in fights]
     moves = [[] for _ in fights]
+    grid = start_pathing(game)
     owner = {
         tag: i for i, fight in enumerate(fights) for tag in fight["starting_tags"][0]
     }
@@ -521,12 +545,17 @@ def site_activity(frames, game, result):
             ):
                 continue
             changes = {}
+            blocked = blocked_cell(grid, cmd["x"], cmd["y"])
             for tag in sorted(set(cmd["units"]).intersection(present)):
                 reason = move_change(present[tag], cmd)
                 if reason:
                     changes.setdefault(owner[tag], {}).setdefault(reason, []).append(
                         tag
                     )
+                if blocked and not present[tag].is_flying:
+                    changes.setdefault(owner[tag], {}).setdefault(
+                        "blocked_ground", []
+                    ).append(tag)
             for i, affected in changes.items():
                 moves[i].append(
                     {"loop": elapsed, "to": [cmd["x"], cmd["y"]], **affected}
@@ -567,21 +596,61 @@ def shared_moves(frames, result, *, regroup=False):
                 yield {"tick": frame["tick"], "sites": sites, "command": cmd}
 
 
+def command_signature(cmd):
+    return (
+        cmd["ability"],
+        tuple(sorted(cmd["units"])),
+        cmd["target"],
+        # Unit-target requests omit the bot's cached target position.
+        None if cmd["target"] else struct.pack("<ff", cmd["x"] or 0, cmd["y"] or 0),
+        cmd["queued"],
+    )
+
+
+def site_order_changes(frames, actual, start, fight):
+    """Compare the part of each order that reaches this site's starting units."""
+    tags = set(fight["starting_tags"][0])
+    end = fight.get("end_loop")
+
+    def local(commands):
+        return [
+            dict(cmd, units=sorted(tags.intersection(cmd["units"])))
+            for cmd in commands
+            if not tags.isdisjoint(cmd["units"])
+        ]
+
+    compared = missing = changed = 0
+    first = None
+    for frame in frames:
+        tick = frame["tick"]
+        elapsed = tick - start
+        if elapsed < 0 or (end is not None and elapsed >= end):
+            continue
+        if tick not in actual:
+            missing += 1
+            continue
+        compared += 1
+        before = local(actual[tick])
+        after = local(frame["commands"])
+        if Counter(map(command_signature, before)) != Counter(
+            map(command_signature, after)
+        ):
+            changed += 1
+            if first is None:
+                first = {"loop": elapsed, "recorded": before, "reconstructed": after}
+    return {
+        "compared": compared,
+        "missing": missing,
+        "changed": changed,
+        "first": first,
+    }
+
+
 def compare_recorded(game, frames):
     """Compare the reconstructed output with the proxy or subsequent observation."""
     sent = None
     if "proxy_macro" in game:
         sent = json.loads((Path(game["path"]) / "sent.json").read_text())
-
-    def signature(cmd):
-        return (
-            cmd["ability"],
-            tuple(sorted(cmd["units"])),
-            cmd["target"],
-            # Unit-target requests omit the bot's cached target position.
-            None if cmd["target"] else struct.pack("<ff", cmd["x"] or 0, cmd["y"] or 0),
-            cmd["queued"],
-        )
 
     matched = reconstructed = recorded = 0
     missing = []
@@ -600,8 +669,8 @@ def compare_recorded(game, frames):
         else:
             commands = sent.get(str(tick), [])
         actual.append({"tick": tick, "commands": commands})
-        a = Counter(map(signature, frame["commands"]))
-        b = Counter(map(signature, commands))
+        a = Counter(map(command_signature, frame["commands"]))
+        b = Counter(map(command_signature, commands))
         matched += sum((a & b).values())
         reconstructed += len(frame["commands"])
         recorded += len(commands)
@@ -854,11 +923,18 @@ def main():
                         for f in row["frames"]
                     )
                     weapons, moves = site_activity(samples, game, result)
-                    for site, observed, changes in zip(
-                        row["sites"], weapons, moves, strict=True
+                    for site, observed, changes, fight in zip(
+                        row["sites"],
+                        weapons,
+                        moves,
+                        result["concurrent"]["fights"],
+                        strict=True,
                     ):
                         site["observed_weapons"] = observed
                         site["recorded_move_changes"] = changes
+                        site["order_comparison"] = site_order_changes(
+                            row["frames"], actual, game["start"], fight
+                        )
                 for stream in [row, row["recorded"]] if args.recorded else [row]:
                     stream["shared_moves"] = list(
                         shared_moves(stream["frames"], result)

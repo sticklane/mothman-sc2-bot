@@ -2677,11 +2677,26 @@ a transport or died. Check the tracked losses before attributing it.
 Replaying a different controller on those inputs changes proposed
 orders. The recorded cooldowns remain those of the original game.
 
+With `--sites` and `--recorded`, check each site's `order_comparison`.
+It counts compared, missing and changed ticks until that fight ends and
+shows the first difference. A shared click that drops only the other
+wing leaves this site's order unchanged. Point coordinates use the
+precision of the wire. Replay both builds on each recording. Check
+that its original build reproduces the commands before interpreting
+differences elsewhere.
+
 The same report gives `recorded_move_changes` for each site. It compares
 each unqueued point Move in the recording with the first order on each
 local unit just before the request. The `attack` list includes Attack
 and Attack-Move. The `reverse` list means the new point is more than
 90 degrees from the pending Move destination as seen from that unit.
+The `blocked_ground` list includes local ground units ordered onto a
+blocked tile on the initial pathing grid, even when they were idle.
+The report reads that grid from the captured `info.pb`. A missing grid
+leaves this check unavailable. SC2 can adjust a click, some units can
+cross cliffs and the grid can change during play. Check where the
+units actually went and whether they could still fire.
+
 A shared click can appear at several sites. Check the following
 observation for acceptance, actual travel and shots. An emergency
 withdrawal can legitimately replace an attack.
@@ -2712,6 +2727,15 @@ terrain, workers at the fight and prior damage. The pro tracker
 records nine SCV losses on Oliveira's side within 13 tiles of the tank
 over the next 112 loops. Those losses matter when interpreting a
 retreat. The drill cannot measure whether the workers escaped.
+
+On Acropolis with the fixed start above, site three puts the friendly
+tank close to a cliff. Check the initial grid before attributing the
+outcome to the pro formation. To test whether the available retreat
+route matters, negate the x offset of every unit on both sides of site
+three and keep the other sites unchanged. For a separate timing check,
+use the original offsets and set `fights[2].source.advance_after` to
+32 loops. Record the actual spawn offsets and the enemy's first shots.
+Units already in weapon range can fire before the advance.
 
 Follow each wing through camera changes. Check the distance from the
 nearest visible attacker before and after each Move, how many Marines
