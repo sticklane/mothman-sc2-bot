@@ -311,7 +311,7 @@
            (eq? (hash-ref u 'stimmed #f) #t)
            (eq? (hash-ref u 'stim? #f) #t)
            (eq? (hash-ref u 'stimpack? #f) #t)
-           (uh-has-buff-sym-or-id? u '(stimpack stimpack-marauder stim) '(27 24)) ; physics: SC2 buff 27 Marine / 24 Marauder Stimpack
+           (fp-stim-active? u)
            (and (squad-ability-state? ability-st)
                 (>= frame 0)
                 (<= frame (hash-ref (squad-ability-state-stim-until-ht ability-st) (uh-tag u) -9999))))))

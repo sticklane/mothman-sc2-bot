@@ -4136,6 +4136,34 @@
           (for ([tag (in-list (cdr site))]) (hash-set! local tag keep?))))))
   local)
 
+;; Attribute the same observed exchange to both sides. Use live maximum
+;; health for upgrades such as Combat Shield. A new Stim consumes health
+;; even when enemy hits land during the very same observation interval.
+(struct contact-health (value fraction maximum stim-cost x y))
+(define (observe-contact-health entry)
+  (define sym (fp-entry-sym entry))
+  (define u (fp-entry-unit entry))
+  (define profile (lookup-sim-unit-profile sym))
+  (define hull (sim-unit-profile-max-hp profile))
+  (define shield (sim-unit-profile-max-shield profile))
+  (define maximum (flmax 1.0 (fp-unit-max-total-hp u hull shield)))
+  (define fraction (clamp-fl (fl/ (fp-unit-total-hp u hull shield) maximum) 0.0 1.0))
+  (define cost
+    (cond [(not (memq sym '(marine marauder))) 0.0]
+          [(not (fp-stim-active? u)) 0.0]
+          [(eq? sym 'marine) 10.0] ; physics: Marine Stim health cost
+          [else 20.0])) ; physics: Marauder Stim health cost
+  (contact-health (sim-unit-profile-value profile) fraction maximum cost
+                  (fp-entry-x entry) (fp-entry-y entry)))
+
+(define (contact-damage before after)
+  (define drop (flmax 0.0 (fl- (contact-health-fraction before) (contact-health-fraction after))))
+  (define cost (if (fl= (contact-health-stim-cost before) 0.0)
+                   (contact-health-stim-cost after) 0.0))
+  (define combat-drop (flmax 0.0 (fl- drop (fl/ cost (contact-health-maximum after)))))
+  (values (fl* (contact-health-value before) drop)
+          (fl* (contact-health-value before) combat-drop)))
+
 (define (step-squad-registry! reg fp owm intent
                               #:ally-upgrades [ally-upgrades '()]
                               #:chokes [chokes '()]
@@ -10705,7 +10733,7 @@
          (fl/ squad-est-val (flmax 150.0 contested-p80-val)))
 
        ;; Rolling 4.0s (90f) off-base telescoping EHP+death loss tracker for early negative-slope disengage
-       (define-values (squad-ally-lost-4s squad-nonstim-lost-4s squad-dead-4s squad-enemy-lost-4s)
+       (define-values (squad-total-lost-4s squad-ally-lost-4s squad-dead-4s squad-enemy-lost-4s)
          (if (not (and (eq? sid 'main-army) (not skirmish-mode?)))
              (values 0.0 0.0 0 0.0)
              (let* ([trk4-k (cons 'combat-loss-4s sid)]
@@ -10721,27 +10749,12 @@
                  (define asym (fp-entry-sym ae))
                  (when (and (not (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f))
                             (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f)))
-                   (define ap (lookup-sim-unit-profile asym))
-                   (define uval (sim-unit-profile-value ap))
-                   (define mhp (flmax 1.0 (sim-unit-profile-max-hp ap)))
-                   (define msh (flmax 0.0 (sim-unit-profile-max-shield ap)))
-                   (define mehp (fl+ mhp msh))
-                   (define uh (fp-entry-unit ae))
-                   (define efrac (clamp-fl (fl/ (fp-unit-total-hp uh mhp msh) mehp) 0.0 1.0))
-                   (hash-set! cur4-ally (fp-entry-tag ae) (vector uval efrac mehp asym))))
+                   (hash-set! cur4-ally (fp-entry-tag ae) (observe-contact-health ae))))
                (for ([ee (in-list (fp-grid-query-radius eg-4s cx cy 26.0))]) ; physics: 26.0t local enemy attrition scan
                  (when (and (not (fp-entry-bldg? ee))
                             (fp-entry-combat? ee)
                             (not (entry-is-hallucination? ee)))
-                   (define esym (fp-entry-sym ee))
-                   (define ep (lookup-sim-unit-profile esym))
-                   (define eval0 (sim-unit-profile-value ep))
-                   (define mhp (flmax 1.0 (sim-unit-profile-max-hp ep)))
-                   (define msh (flmax 0.0 (sim-unit-profile-max-shield ep)))
-                   (define mehp (fl+ mhp msh))
-                   (define uh (fp-entry-unit ee))
-                   (define efrac (clamp-fl (fl/ (fp-unit-total-hp uh mhp msh) mehp) 0.0 1.0))
-                   (hash-set! cur4-enemy (fp-entry-tag ee) (vector eval0 efrac (fp-entry-x ee) (fp-entry-y ee)))))
+                   (hash-set! cur4-enemy (fp-entry-tag ee) (observe-contact-health ee))))
                (define in-contact-4s?
                  (and (not own-terr?)
                       (not home-breach?)
@@ -10752,38 +10765,26 @@
                      (let ()
                        (define-values (al0 nsl0 dc0)
                          (for/fold ([al 0.0] [ns 0.0] [dc 0]) ([(utag pvec) (in-hash prev4-ally)])
-                           (define uval (vector-ref pvec 0))
-                           (define pfrac (vector-ref pvec 1))
-                           (define mehp (vector-ref pvec 2))
-                           (define asym (vector-ref pvec 3))
                            (define cvec (hash-ref cur4-ally utag #f))
                            (cond
                              [cvec
-                              (define df (flmax 0.0 (fl- pfrac (vector-ref cvec 1))))
-                              (define dv (fl* uval df))
-                              (define stim-drop?
-                                (and (memq asym '(marine marauder))
-                                     (fl<= (fl* df mehp) 20.5))) ; physics: <=20.5 HP Stimpack self-damage exclusion
-                              (values (fl+ al dv)
-                                      (if stim-drop? ns (fl+ ns dv))
-                                      dc)]
+                              (define-values (dv combat) (contact-damage pvec cvec))
+                              (values (fl+ al dv) (fl+ ns combat) dc)]
                              [(not (fp-ally-unit-by-tag fp utag))
-                              (define dv (fl* uval pfrac))
+                              (define dv (fl* (contact-health-value pvec) (contact-health-fraction pvec)))
                               (values (fl+ al dv) (fl+ ns dv) (+ dc 1))]
                              [else (values al ns dc)])))
                        (define-values (tag-dead-el surv-dmg-el)
                          (if (hash? prev4-enemy)
                              (for/fold ([de 0.0] [se 0.0]) ([(etag erec) (in-hash prev4-enemy)])
-                               (define eval0 (vector-ref erec 0))
-                               (define pfrac (vector-ref erec 1))
                                (define cvec (hash-ref cur4-enemy etag #f))
                                (cond
                                  [cvec
-                                  (define df (flmax 0.0 (fl- pfrac (vector-ref cvec 1))))
-                                  (values de (fl+ se (fl* eval0 df)))]
+                                  (define-values (_total combat) (contact-damage erec cvec))
+                                  (values de (fl+ se combat))]
                                  [(and (local-kill? etag)
-                                       (fl<= (dist2d (vector-ref erec 2) (vector-ref erec 3) cx cy) 24.0)) ; physics: <=24.0t visible kill attribution
-                                  (values (fl+ de (fl* eval0 pfrac)) se)]
+                                       (fl<= (dist2d (contact-health-x erec) (contact-health-y erec) cx cy) 24.0)) ; physics: <=24.0t visible kill attribution
+                                  (values (fl+ de (fl* (contact-health-value erec) (contact-health-fraction erec))) se)]
                                  [else (values de se)]))
                              (values 0.0 0.0)))
                        (values al0 nsl0 dc0 (fl+ surv-dmg-el tag-dead-el)))
@@ -11346,12 +11347,10 @@
               (fl> (dist2d eval-x eval-y (car nat-spine-xy) (cdr nat-spine-xy)) 26.0) ; pro-data: >26.0t outside Natural core
               (>= (length ents) 3) ; pro-data: >=3 combat units required for cohesive cohort breakoff
               (fl>= (fl/ (flmax 1.0 raw-squad-val)
-                         (flmax 1.0 (fl+ raw-squad-val squad-ally-lost-4s)))
+                         (flmax 1.0 (fl+ raw-squad-val squad-total-lost-4s)))
                     0.40) ; pro-data: >=40% army still alive required for outer-base breakoff save
               (fl< (flmin def-local-val-parity sim-trade-ratio) 0.72) ; pro-data: <0.72x local parity on losing outer base
               (fl>= squad-ally-lost-4s 150.0) ; physics: >=150v real 4s combat loss floor
-              (or (>= squad-dead-4s 1)
-                  (fl>= squad-nonstim-lost-4s 150.0)) ; physics: >=1 death or >=150v non-Stim combat damage
               (fl> squad-ally-lost-4s (fl* 1.55 (flmax 1.0 squad-enemy-lost-4s))))) ; pro-data: >1.55x 4s allied-to-enemy loss ratio
        (define core-main-nat-th-hp-below-50pct?
          (and home-breach?
@@ -12460,10 +12459,10 @@
               (not universal-stalemate-closeout-push?)
               (>= (length ents) 3) ; pro-data: >=3 combat units required for cohort retreat
               (fl>= (fl/ (flmax 1.0 raw-squad-val)
-                         (flmax 1.0 (fl+ raw-squad-val squad-ally-lost-4s)))
+                         (flmax 1.0 (fl+ raw-squad-val squad-total-lost-4s)))
                     0.50) ; pro-data: >=50% (55..85%) surviving army early breakoff window
               (or (>= squad-dead-4s 1)
-                  (fl>= squad-nonstim-lost-4s 180.0)) ; physics: >=1 death or >=180v non-Stim combat damage
+                  (fl>= squad-ally-lost-4s 180.0)) ; physics: >=1 death or >=180v non-Stim combat damage
               (negative-trade-slope-breakoff?
                squad-ally-lost-4s
                squad-enemy-lost-4s

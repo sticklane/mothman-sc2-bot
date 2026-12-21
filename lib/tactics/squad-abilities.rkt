@@ -539,17 +539,6 @@
          (fl* raw SC2-FASTER-FPS)
          raw)]))
 
-(define (uh-has-stim-buff? u)
-  (define (buffs-have-stim? bs)
-    (and (list? bs)
-         (not (not (or (memq 'stimpack bs)
-                       (memq 'stimpack-marauder bs)
-                       (memv 27 bs)   ; sc2-constant: BuffId Stimpack = 27
-                       (memv 24 bs)))))) ; sc2-constant: BuffId StimpackMarauder = 24
-  (and (hash? u)
-       (or (buffs-have-stim? (hash-ref u 'buffs '()))
-           (buffs-have-stim? (hash-ref u 'buff-ids '())))))
-
 (define (uh-stim-hp-ok? u sym)
   (if (not (hash? u))
       #f
@@ -4885,7 +4874,7 @@
                       (fp-grid-ormap-within eg-stim ux uy stim-engage-r
                                             (lambda (ee _d2) (real-enemy-combat-fp-entry? ee))
                                             #:include-bldgs? #f)))
-               (let ([unstimmed? (and (not (uh-has-stim-buff? u))
+               (let ([unstimmed? (and (not (fp-stim-active? u))
                                       (>= frame (hash-ref stim-ht t -9999)))])
                  (values (+ tot 1)
                          (if unstimmed? (+ unst 1) unst)

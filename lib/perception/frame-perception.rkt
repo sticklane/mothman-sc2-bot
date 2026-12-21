@@ -47,7 +47,7 @@
  fp-unit-ground-z
  fp-unit-max-total-hp
  fp-prismatic-aligned? fp-microbial-shroud? fp-graviton-beam? fp-psi-storm?
- fp-cyclone-lock-active? fp-medivac-boosted?
+ fp-cyclone-lock-active? fp-medivac-boosted? fp-stim-active?
  FP-CYCLONE-LOCK-ON-BUFF-ID FP-CYCLONE-TETHER-BREAK-RANGE
  fp-scan-side fp-scan-radius fp-explicitly-detected?
 
@@ -1262,6 +1262,14 @@
       (fp-active-buff? u (lambda (b)
                            (or (eqv? b FP-CYCLONE-LOCK-ON-BUFF-ID)
                                (and (memq b '(lock-on lock-on-ground lockon)) #t))))))
+
+;; Match both wire IDs and normalized observations. An ability order
+;; alone does not establish that the unit paid the health cost.
+(define (fp-stim-active? u)
+  (fp-active-buff? u (lambda (b)
+                       (case b
+                         [(27 24 stimpack stimpack-marauder stim) #t] ; sc2-constant: Marine and Marauder Stim
+                         [else #f]))))
 
 (define (fp-medivac-boosted? u)
   (fp-active-buff? u (lambda (b)
