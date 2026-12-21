@@ -143,11 +143,12 @@
 (define (bio-orders allies threats cd #:enemy [prepare values] #:state [state 'commit]
                     #:budget [budget 3] #:race [race 'Terran]
                     #:sid [sid 'main-army] #:verdict [v #f] #:anchor [ax #f]
-                    #:workers [workers '()] #:bases [bases '()] #:off? [off? #f])
+                    #:workers [workers '()] #:bases [bases '()] #:off? [off? #f]
+                    #:ally [prepare-ally values])
   (define frame 3400)
   (define army
     (for/list ([p allies] [i (in-naturals 1)])
-      (mk-unit i (car p) (cadr p) (caddr p) #:cd cd)))
+      (prepare-ally (mk-unit i (car p) (cadr p) (caddr p) #:cd cd))))
   (define tags (map (lambda (u) (hash-ref u 'tag)) army))
   (define foes
     (for/list ([p threats] [i (in-naturals 301)])
@@ -1193,6 +1194,38 @@
      (for ([b retreat]) (check-equal? (tactical-command-batch-kind b) 'batch-move))
      (check-equal? (sort (append-map tactical-command-batch-unit-tags retreat) <)
                    (range 1 13)))
+
+   (test-case "A retreating back line fires together while the exposed pair keeps moving"
+     (define army '((marine 76.0 88.0) (marine 76.0 89.0) (marine 76.0 87.0)
+                    (marine 78.0 89.0) (marine 79.0 88.0)))
+     (define (orders #:cd [cd 0.0] #:budget [budget 3] #:moving? [moving? #t]
+                     #:threat [threat 'zergling] #:wounded-x [x 80.0])
+       (define enemies
+         (cons (list 'zergling x 88.0)
+               (for/list ([i (in-range 17)])
+                 (list (if (zero? i) threat 'zergling)
+                       (+ 80.0 (* 0.8 (quotient i 4)))
+                       (+ 86.4 (* 0.8 (modulo i 4)))))))
+       (bio-orders army enemies cd #:state 'retreat #:budget budget
+                   #:enemy (lambda (u)
+                             (if (= (hash-ref u 'tag) 301)
+                                 (hash-set* u 'hp 10.0 'health 10.0) u))
+                   #:ally (lambda (u)
+                            (if moving?
+                                (hash-set* u 'order-ability-id 16 'order-target-x 71.0 'order-target-y 88.0)
+                                u))))
+     (define batches (orders))
+     (check-equal? (map tactical-command-batch-kind batches) '(batch-attack-unit batch-move))
+     (check-equal? (sort (tactical-command-batch-unit-tags (car batches)) <) '(1 2 3))
+     (check-equal? (tactical-command-batch-target-tag (car batches)) 301)
+     (check-equal? (sort (tactical-command-batch-unit-tags (cadr batches)) <) '(4 5))
+     (for ([bs (list (orders #:cd 2.0) (orders #:moving? #f) (orders #:budget 1)
+                     (orders #:threat 'baneling) (orders #:threat 'zealot))])
+       (for ([b bs]) (check-equal? (tactical-command-batch-kind b) 'batch-move))
+       (check-equal? (sort (append-map tactical-command-batch-unit-tags bs) <) '(1 2 3 4 5)))
+     (define far (orders #:wounded-x 84.0))
+     (check-equal? (tactical-command-batch-kind (car far)) 'batch-attack-unit)
+     (check-not-equal? (tactical-command-batch-target-tag (car far)) 301))
 
    (test-case "An artillery exit cannot drag the far wing across the gun"
      (define (orders cam direction gun-x)

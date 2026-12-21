@@ -1642,7 +1642,7 @@
 
 (struct shooter (tag x y reach speed radius cooldown))
 
-(define (retreat-volley movers enemies in-view?)
+(define (retreat-volley movers enemies in-view? covering?)
   ;; Only target a pursuer already in range. Count eligible shooters from
   ;; the current formation, including the collision radii at both ends.
   (define melee (filter melee-enemy-entry? enemies))
@@ -1650,12 +1650,14 @@
   ;; Keep two pairs together in a small skirmish. Larger forces still
   ;; require four shooters and four movers for a split.
   (define small? (and (< n 8) (null? melee))) ; governor-param: two groups of four
-  (define group-min (if small? 2 4)) ; governor-param: never leave a lone mover
+  (define group-min (if (or small? (and covering? (< n 8))) 2 4)) ; governor-param: never leave a lone mover
   (define ready
     (for/list ([u (in-list movers)]
                #:when (and (not (uh-flying? u))
                            (not (unit-fragile-caster-leash? u))
-                           (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)))
+                           (if covering?
+                               (zero? (uh-weapon-cooldown-frames u))
+                               (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))))
       (define p (lookup-sim-unit-profile (uh-mode-sym u)))
       (define-values (x y) (uh-xy u -999.0 -999.0))
       (define radius (sim-unit-profile-radius p))
@@ -1671,10 +1673,16 @@
                   (fl<= (dist2d x y (fp-entry-x ee) (fp-entry-y ee))
                         (fl+ (fl+ radius (sim-unit-profile-radius ep))
                              (fl+ (sim-unit-profile-gnd-range ep)
-                                  (fl* exposed-sec (sim-unit-profile-speed ep)))))))
+                                  (fl* exposed-sec
+                                       (if (and covering? (eq? (fp-entry-sym ee) 'zergling))
+                                           6.58 ; physics: Metabolic Boost
+                                           (sim-unit-profile-speed ep))))))))
            (shooter (uh-tag u) x y (fl+ radius (current-ground-range p))
                     (sim-unit-profile-speed p) radius (uh-weapon-cooldown-frames u)))))
   (define candidates (filter values ready))
+  (define (life ee)
+    (define p (lookup-sim-unit-profile (fp-entry-sym ee)))
+    (fp-unit-total-hp (fp-entry-unit ee) (sim-unit-profile-max-hp p) (sim-unit-profile-max-shield p)))
   ;; Keep the rear rank moving with units that cannot shoot.
   (define (group best)
     (and best
@@ -1694,7 +1702,7 @@
   (and (>= (length candidates) group-min)
        (for/fold ([best #f] [size 0] #:result (group best))
                  ([ee (in-list enemies)]
-                  #:break (= size n)
+                  #:break (and (= size n) (not covering?))
                   #:when (and (fp-entry-combat? ee) (not (fp-entry-bldg? ee))
                               (not (fp-entry-air? ee)) (not (fp-entry-hallucination? ee))
                               (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
@@ -1722,7 +1730,11 @@
                                             (fl+ enemy-reach (shooter-radius u)))))
                  u)))
          (define k (length firing))
-         (if (and (> k size) (>= k group-min) (or (= k n) (>= n (* 2 group-min))))
+         ;; Prefer finishing a wounded pursuer if the same number can
+         ;; fire. This also lets separated groups share a target click.
+         (if (and (>= k group-min) (or (= k n) (>= n (* 2 group-min)))
+                  (or (> k size)
+                      (and covering? (= k size) best (< (life ee) (life (car best))))))
              (values (cons ee firing) k)
              (values best size)))))
 
@@ -10597,10 +10609,20 @@
                (set! retreat-shooters '()))
              ;; A losing estimate alone does not rule out a volley. Keep
              ;; forced withdrawals and escapes from area damage uninterrupted.
+             ;; Once the retreat is underway, the rear rank can keep
+             ;; moving while a group that opened enough space fires.
+             (define covering?
+               (and ret-outnumbered? (not ret-near-own-th-18t?)
+                    (not early-wipe-disengage-latched?)
+                    (pair? retreat-movers)
+                    (for/and ([u (in-list retreat-movers)])
+                      (memv (hash-ref u 'order-ability-id 0) '(16 3794))) ; physics: Move
+                    (for/or ([ee (in-list enemy-entries)]) (melee-enemy-entry? ee))
+                    (ordinary-melee-pursuit? enemy-entries)))
              (define volley-window?
                (and (or hard-disengage? ranged-withdrawal?) (not cohort-retreat-on?)
                     (not retreating-from-artillery?)
-                    (or (not bio-melee-retreat?)
+                    (or covering? (not bio-melee-retreat?)
                         (and (not ret-outnumbered?)
                              (not ret-near-own-th-18t?)
                              (ordinary-melee-pursuit? enemy-entries)))
@@ -10610,11 +10632,10 @@
                         (* 2 ONSCREEN-MICRO-BEAT-FRAMES)) ; physics: leave a movement beat after the shot
                     (>= (length retreat-movers) 2))) ; governor-param: a pair can fire together
              (define volley
-               (and volley-window? (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
-             ;; If melee is closing, only stop when the whole moving
-             ;; group can hit the same target before contact.
+               (and volley-window? (retreat-volley retreat-movers enemy-entries point-in-safe-viewport? covering?)))
+             ;; Leave a command slot for the rest of the withdrawal.
              (when (and volley (or (= (length (cdr volley)) (length retreat-movers))
-                                   (and (not bio-melee-retreat?) (> rem 1))))
+                                   (and (or covering? (not bio-melee-retreat?)) (> rem 1))))
                (define remaining-before rem)
                (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                                   (cdr volley) (fp-entry-tag (car volley)) #f #f #f))
