@@ -6624,7 +6624,14 @@
     (and field? (not ready?)
          (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack or generic attack
          (hash-ref u 'engaged-target-tag #f)))
-  (and (or ready? (exact-positive-integer? engaged))
+  ;; Attack-move can report tag zero between volleys. Preserve it only
+  ;; for a favorable local exchange with a visible target still in range.
+  (define reloading-point?
+    (and (eqv? engaged 0) forecast
+         (eqv? (hash-ref u 'order-target-id 0) 0)
+         (real? (hash-ref u 'order-target-x #f))
+         (real? (hash-ref u 'order-target-y #f))))
+  (and (or ready? (exact-positive-integer? engaged) reloading-point?)
        (let-values ([(x y) (uh-xy u -999.0 -999.0)])
          (define p (lookup-sim-unit-profile (uh-mode-sym u)))
          (define reach-g (effective-weapon-range p #f ally-upgrades))
@@ -6642,7 +6649,7 @@
           (frame-perception-enemy-all-grid fp) x y
           (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
-            (and (or ready? (= engaged (fp-entry-tag ee)))
+            (and (or ready? reloading-point? (= engaged (fp-entry-tag ee)))
                  (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
@@ -6653,7 +6660,8 @@
                                    (fl+ reach-g approach) reach-g)
                                reach-a)])
                    (or (and shot? (if forecast (force forecast) (not toward)))
-                       (and toward (or (not forecast) (fl> reach-g 1.5)) ; physics: a ranged line can wait for a shot
+                       (and toward (not reloading-point?)
+                            (or (not forecast) (fl> reach-g 1.5)) ; physics: a ranged line can wait for a shot
                             (not (fp-entry-air? ee)) (unit-can-hit-ground? (fp-entry-unit ee))
                             (fl> (fl+ (fl* (fl- (fp-entry-x ee) x) (fl- (car toward) x))
                                       (fl* (fl- (fp-entry-y ee) y) (fl- (cdr toward) y)))

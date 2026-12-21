@@ -26,10 +26,13 @@
 ;; Marine on the left is in range when the others are behind him.
 (define (orders right-foes #:left [left 63.0] #:order [order 0]
                 #:reload-target [target #f]
+                #:attack-point [point #f]
                 #:support [support 60.0] #:budget [budget 1])
   (define front (first (units 1 1 60.0 'marine 45.0 order)))
   (define army (append (list (if target
                                 (hash-set* front 'engaged-target-tag target
+                                           'order-target-x (and point (car point))
+                                           'order-target-y (and point (cdr point))
                                            'weapon-cooldown-frames 10.0)
                                 front))
                        (units 4 2 support 'marine 45.0 order)
@@ -56,11 +59,51 @@
     (define (reload target [order 23] [left 63.0])
       (orders 14 #:order order #:support 56.0 #:left left #:reload-target target))
     (check-equal? (reload 100) withdraw)
+    (define (attack-move target left [order 23])
+      (orders 14 #:order order #:support 56.0 #:left left #:reload-target target
+              #:attack-point '(65.0 . 80.0)))
+    (check-equal? (attack-move 0 63.0) withdraw
+                  "An attack-move can lose its target tag between volleys")
+    (check-equal? (attack-move 0 63.0 3674) withdraw)
+    (check-equal? (attack-move 0 63.0 16) all)
+    (check-equal? (attack-move 150 63.0) all "Respect an explicit target on the other front")
+    (check-equal? (attack-move 0 66.5) (reload 100 23 66.5))
+    (check-equal? (reload 0) all "No target or attack point to protect")
     (check-equal? (reload 150) all "The engaged enemy is at the other front")
     (check-equal? (reload 999) all "Lost sight of the engaged enemy")
     (check-equal? (reload 100 23 66.5) '((batch-attack-pos 1 2 3 4 5 10 11 12 13 14))
                   "The target has left Marine range, so the group can join the other attack")
     (check-equal? (reload 100 16) all "A Move order will continue carrying the wing away"))
+  (test-case "A routine regroup respects an attack-move during reload across races"
+    (define (step unit race favorable? target)
+      (define reg (make-squad-registry))
+      (define sid 'reinforce-staging)
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define tags '(1 2 3 4 5))
+      (define wing (delay favorable?))
+      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hasheq 'field-fights (hasheq sid (delay (for/hasheqv ([t tags]) (values t wing))))))
+      (set-squad-record-state! sq 'regroup)
+      (set-squad-record-anchor-x! sq 34.0)
+      (set-squad-record-anchor-y! sq 130.0)
+      (define allies
+        (for/list ([u (units 5 1 45.0 unit 45.0 23)])
+          (hash-set* u 'order-target-id target 'engaged-target-tag 0 'weapon-cooldown-frames 8.0
+                     'order-target-x 48.0 'order-target-y 80.0)))
+      (define fp (build-frame-perception 344 allies '() (units 1 100 48.0 'stalker 80.0)
+                                         '() #:race race))
+      (step-squad-micro!
+       reg (make-squad-ability-state) fp
+       (list (squad-view sid 'regroup tags #f 45.0 80.0 10.0 #f))
+       (make-default-fairplay-tactical-budget
+        #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:max-onscreen-batches 0 #:max-offscreen-batches 1)
+       (make-order-ledger)))
+    (for ([unit '(marine stalker hydralisk)] [race '(Terran Protoss Zerg)])
+      (check-equal? (step unit race #t 0) '() (symbol->string unit))
+      (check-true (pair? (step unit race #f 0)) "Allow withdrawal from a losing exchange")
+      (check-true (pair? (step unit race #t 150)) "Respect an explicit order target")))
+
   (test-case "Idle support stays with a winning shooter when the distant wing withdraws"
     (check-equal? (orders 14 #:support 56.0) '((batch-move 10 11 12 13 14)))
     (check-equal? (orders 14 #:budget 0) '()))
