@@ -6502,6 +6502,28 @@
               [dy (+ (- (fp-entry-y ee) y) (* scale (fp-motion-dy motion)))])
          (weapon-in-reach? p (fp-entry-sym ee) #f (+ (* dx dx) (* dy dy)) reach-g reach-a))))
 
+;; A Move can interrupt acquisition just before the pursuer crosses
+;; weapon range. Only wait on the actual target, never on a prediction
+;; about a different enemy in the same fight.
+(define (acquiring-pursuer? fp u enemies upgrades)
+  (define tag (hash-ref u 'engaged-target-tag #f))
+  (and (exact-positive-integer? tag)
+       (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack or generic attack
+       (zero? (uh-weapon-cooldown-frames u))
+       (for/or ([ee (in-list enemies)] #:when (= tag (fp-entry-tag ee)))
+         (define-values (x y) (uh-xy u -999.0 -999.0))
+         (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+         (define dx (fl- (fp-entry-x ee) x))
+         (define dy (fl- (fp-entry-y ee) y))
+         (define g (effective-weapon-range p #f upgrades))
+         (define a (effective-weapon-range p #t upgrades))
+         (and (live-weapon-contact? ee) (not (fp-entry-hallucination? ee))
+              (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+              (can-unit-attack-entry? u ee x y)
+              (not (weapon-in-reach? p (fp-entry-sym ee) #f
+                                     (fl+ (fl* dx dx) (fl* dy dy)) g a))
+              (closing-into-range? fp ee p x y g a)))))
+
 (define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f]
                         #:forecast [forecast #f]
                         #:toward [toward #f]
@@ -10349,7 +10371,7 @@
                (set! retreat-shooters '()))
              ;; A losing estimate alone does not rule out a volley. Keep
              ;; forced withdrawals and escapes from area damage uninterrupted.
-             (define volley
+             (define volley-window?
                (and (or hard-disengage? ranged-withdrawal?) (not cohort-retreat-on?)
                     (not retreating-from-artillery?)
                     (or (not bio-melee-retreat?)
@@ -10360,8 +10382,9 @@
                     (null? hazards) (null? retreat-shooters)
                     (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999))
                         (* 2 ONSCREEN-MICRO-BEAT-FRAMES)) ; physics: leave a movement beat after the shot
-                    (>= (length retreat-movers) 2) ; governor-param: a pair can fire together
-                    (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
+                    (>= (length retreat-movers) 2))) ; governor-param: a pair can fire together
+             (define volley
+               (and volley-window? (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
              ;; If melee is closing, only stop when the whole moving
              ;; group can hit the same target before contact.
              (when (and volley (or (= (length (cdr volley)) (length retreat-movers))
@@ -10373,6 +10396,15 @@
                  (hash-set! SQUAD-FIGHTING-RETREAT-TABLE sq frame)
                  (set! retreat-movers
                        (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u)))) retreat-movers))))
+             ;; Leave the current orders alone for one beat. The same
+             ;; cooldown as a volley ensures a chance to withdraw next.
+             (when (and volley-window? (not volley) ranged-withdrawal?
+                        (not early-wipe-disengage-latched?) (not ret-outnumbered?)
+                        (not nearest-artillery)
+                        (for/or ([u (in-list retreat-movers)])
+                          (acquiring-pursuer? fp u enemy-entries ally-upgrades)))
+               (hash-set! SQUAD-FIGHTING-RETREAT-TABLE sq frame)
+               (set! retreat-movers '()))
              (define exit
                (and nearest-artillery (null? hazards) (pair? retreat-movers)
                     (not early-wipe-disengage-latched?)

@@ -223,11 +223,12 @@
           (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))))
 
 (module+ test
-  (test-case "An offscreen retreat can leave a distant wing firing on its way home"
+  (test-case "An ordinary retreat can leave a wing firing on its way home"
     (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0]
                     #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
                     #:camera [camera #f] #:emergency? [emergency? #f]
-                    #:crossing [crossing #f] #:report [report void])
+                    #:crossing [crossing #f] #:report [report void]
+                    #:lead [lead #f] #:previous [previous #f])
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
       (when emergency?
@@ -245,12 +246,15 @@
       (set-squad-record-state! sq 'retreat)
       (set-squad-record-anchor-x! sq (if crossing 105.0 34.0))
       (set-squad-record-anchor-y! sq (if crossing 80.0 130.0))
+      (define wing (units 5 1 45.0 'marine 45.0))
       (define fp
         (build-frame-perception
-         344 (append (units 5 1 45.0 'marine 45.0) (units (if separate? 5 0) 10 125.0 'marine 45.0))
+         344 (append (if lead (cons lead (cdr wing)) wing)
+                     (units (if separate? 5 0) 10 125.0 'marine 45.0))
          '() (append (or crossing (units 1 100 (+ 45.0 gap) 'stalker 80.0))
                      (units (if separate? 5 0) 110 (+ 125.0 other-gap) 'stalker 80.0))
-         '() #:race 'Terran))
+         '() #:race 'Terran
+         #:previous (and previous (build-frame-perception 340 '() '() previous '() #:race 'Terran))))
       (for/list ([b (in-list
                      (step-squad-micro!
                       reg (make-squad-ability-state) fp
@@ -262,6 +266,23 @@
                       (make-order-ledger)))])
         (report b)
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
+    ;; The first Marine has acquired the pursuer just beyond range.
+    ;; A Move here delays the entire line's opening volley.
+    (define acquiring (hash-set (car (units 1 1 45.0 'marine 45.0 23)) 'engaged-target-tag 100))
+    (define (withdraw old-x [lead acquiring] #:emergency? [emergency? #f])
+      (depart #f #f #:camera 45.0 #:lead lead #:emergency? emergency?
+              #:crossing (units 5 100 51.2 'marine 45.0)
+              #:previous (and old-x (units 5 100 old-x 'marine 45.0))))
+    (define leave '((batch-move 1 2 3 4 5)))
+    (check-equal? (withdraw 51.7) '())
+    (check-equal? (withdraw #f) leave)
+    (check-equal? (withdraw 51.2) leave)
+    (check-equal? (withdraw 50.7) leave)
+    (check-equal? (withdraw 51.7 #f) leave)
+    (check-equal? (withdraw 51.7 (hash-set acquiring 'weapon-cooldown-frames 10.0)) leave)
+    (check-equal? (withdraw 51.7 (hash-set acquiring 'order-ability-id 16)) leave)
+    (check-equal? (withdraw 51.7 (hash-set acquiring 'engaged-target-tag 999)) leave)
+    (check-equal? (withdraw 51.7 #:emergency? #t) leave)
     ;; The other contact at x=125 pulls the army midpoint to x=85.
     ;; Only the left wing at x=45 needs to turn around the Stalkers.
     (for* ([sid '(main-army reinforce-staging)]
