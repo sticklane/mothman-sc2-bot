@@ -9,11 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from drill_orders import (
+    attack_history,
     attack_summary,
     compare,
     main,
     plan,
     recorded_window,
+    shared_moves,
     site_attention,
     stage,
 )
@@ -55,6 +57,14 @@ class DrillOrders(unittest.TestCase):
         a, b = site_attention(frames, game, result)
         self.assertEqual((a["samples"], b["samples"]), (2, 3))
         self.assertEqual((a["shared_commands"], b["shared_commands"]), (1, 2))
+        frames[0]["commands"] = [shared]
+        frames[2]["commands"].extend(
+            [dict(shared, queued=True), dict(shared, units=[1, 2])]
+        )
+        self.assertEqual(
+            list(shared_moves(frames, result)),
+            [{"tick": 8, "sites": [1, 2], "command": shared}],
+        )
         self.assertIsNone(a["first_fixation"])
         self.assertEqual(b["first_fixation"], 4)
         self.assertEqual(b["first_direct_attack"], 4)
@@ -212,6 +222,52 @@ class DrillOrders(unittest.TestCase):
             self.assertEqual(row["first"]["recorded"], empty)
         (row,) = compare(self.inputs, a, [[[], [], [1]]], recorded=True)
         self.assertIsNone(row["first"]["recorded"])
+
+    def test_attack_history_distinguishes_replay_orders_from_new_commands(self):
+        from types import SimpleNamespace as NS
+
+        squad = [2, 1, 3]
+        attack = {"ability": 23, "units": squad, "target": 10, "queued": False}
+        shot = dict(attack, source="tactical-viewport")
+        move = {"ability": 16, "units": [1], "target": 0, "queued": False}
+        frames = [
+            {"tick": 8, "proposals": [], "commands": [attack]},
+            {
+                "tick": 12,
+                "proposals": [],
+                "commands": [move, dict(move, units=[2], queued=True)],
+            },
+            {
+                "tick": 16,
+                "proposals": [shot],
+                "commands": [dict(attack, units=[2])],
+                "moved": False,
+                "fixated": True,
+            },
+        ]
+        own = NS(owner=2, tag=1, orders=[NS(ability_id=16)], weapon_cooldown=0)
+        firing = NS(
+            owner=2,
+            tag=2,
+            orders=[NS(ability_id=23, target_unit_tag=10)],
+            weapon_cooldown=4,
+        )
+        enemy = NS(owner=1, tag=3)
+        obs = NS(observation=NS(raw_data=NS(units=[own, firing, enemy])))
+        with patch("drill_orders.observation", return_value=obs):
+            (r,) = attack_history({"side": 2}, frames)
+        self.assertEqual(
+            (r["prior_attack"], r["moved_since_attack"], r["sent"]), (8, 1, 1)
+        )
+        self.assertEqual(
+            (
+                r["observed"],
+                r["observed_moving"],
+                r["observed_same_attack"],
+                r["observed_reloading"],
+            ),
+            (2, 1, 1, 1),
+        )
 
     def test_recorded_commands_exclude_old_actions_and_camera_moves(self):
         with patch.dict(os.environ, PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION="python"):

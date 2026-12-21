@@ -214,7 +214,7 @@
 
 (module+ test
   (test-case "An offscreen retreat can leave a distant wing firing on its way home"
-    (define (depart favorable? separate? [gap 6.5])
+    (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0])
       (define reg (make-squad-registry))
       (define sid 'reinforce-staging)
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -232,7 +232,7 @@
         (build-frame-perception
          344 (append (units 5 1 45.0 'marine 45.0) (units (if separate? 5 0) 10 125.0 'marine 45.0))
          '() (append (units 1 100 (+ 45.0 gap) 'stalker 80.0)
-                     (units (if separate? 5 0) 110 129.0 'stalker 80.0))
+                     (units (if separate? 5 0) 110 (+ 125.0 other-gap) 'stalker 80.0))
          '() #:race 'Terran))
       (for/list ([b (in-list
                      (step-squad-micro!
@@ -246,6 +246,11 @@
     (check-equal? (depart #t #t) '((batch-attack-pos 1 2 3 4 5)))
     (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t) '((batch-move 1 2 3 4 5)))
+    (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    (parameterize ([current-separate-retreats? #t])
+      (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5)))
+      (check-equal? (depart #t #t #:other-gap 6.5) '())
+      (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5))))
     (check-equal? (depart #t #t 10.0) '((batch-move 1 2 3 4 5))))
 
   (test-case "A retreat only cancels the exchange when the withdrawing army is local"

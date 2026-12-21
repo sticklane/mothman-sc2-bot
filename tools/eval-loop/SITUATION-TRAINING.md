@@ -2497,6 +2497,30 @@ python3 -B tools/eval-loop/pool_drills.py --split --core-hp 494 --reinforce-at 4
 
 Supply the expected gaps in input order. The review verifies each observed footprint and rejects a change of build across different gaps. Compare Pylon damage, the loop the Core fell, each defender's weapon use and survival, remaining attackers and minerals mined. A change that buys time at the cost of both defenders needs a check against the next wave.
 
+## How should the bot share attention?
+
+Keep each local fight's decision separate from the camera visit that
+executes it. The registry already groups nearby units by contact. A single
+reinforcement hotkey can span several contacts. Its name is a poor key for
+remembering which fight needs help.
+
+1. Track members, the local objective, current orders and the next useful
+   action per contact. Carry waiting time with surviving members when
+   groups split or change names. Drop work when the contact disappears.
+2. Let the scheduler choose which view needs the next click. A group
+   already firing can often wait. A group moving past a target may need
+   attention before its next shot. Count macro work in the same budget.
+3. Recheck visibility, selection, the target and emergency overrides on
+   arrival. Issue only legal commands and keep the existing limits on
+   camera movement and actions. Check whether a later shared command
+   cancels work that just succeeded.
+
+This is the design to test. The default scheduler still tracks regions.
+Compare the same fight alone and alongside other fights with identical
+starting conditions. Vary the local decision, group selection and camera
+policy separately. Check time to useful action, missed shots, casualties
+and mining for every location. A faster first view alone is inconclusive.
+
 ## Did another task interrupt the fight?
 
 When an isolated drill improves but the same fight gets worse alongside other
@@ -2508,6 +2532,26 @@ drills. The trace replays the full setup before the requested window.
 python3 tools/eval-loop/drill_orders.py attention "$snapshot" "$capture" \
   --race Terran --macro --since 552 --until 588 > "$checks/attention.json"
 ```
+
+With `--sites`, inspect `shared_moves` for a single unqueued Move sent to
+units from two or more unresolved fights. Each entry includes the loop,
+site numbers and outgoing command. Check the proposals at that loop for
+the source and squad. Membership follows starting tags, so verify that
+the groups are still apart before blaming a shared retreat for a loss.
+Repeat with `--separate-retreats` to leave groups whose local forecast
+favors engagement out of a shared retreat. This experiment preserves
+explicit disengagement and forced movement. Check each group's previous
+order. Omitting a new Move cannot stop an old one.
+
+Add `--attack-history` to read the original unit orders and weapon cooldowns
+at every proposed direct attack. Compare `observed_same_attack`,
+`observed_moving` and `observed_reloading` with `observed`. Verify that
+all selected units were visible. A zero cooldown alone cannot establish
+that a weapon can hit the target. The `sent` count, `prior_attack` loop
+and `moved_since_attack` count come from the reconstructed bot within the
+trace window. The previous attack must have exactly the same selected
+units and target. A queued move does not interrupt it. Once decisions
+diverge, the recorded world still follows the original game.
 
 Each summary counts direct tactical viewport attacks on a unit. A match means
 at least one proposed unit got the same attack on the same target in that step.

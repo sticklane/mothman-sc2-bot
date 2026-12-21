@@ -90,18 +90,23 @@ def run(repo, inputs):
     return json.loads(result.stdout)
 
 
+def observation(game, tick):
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    path = Path(game["path"]) / f"{tick}.pb"
+    response = sc.Response.FromString(path.read_bytes()).observation
+    obs = response.observation
+    if obs.game_loop != tick or obs.player_common.player_id != game["side"]:
+        raise ValueError(f"wrong clock or player in {path}")
+    return response
+
+
 def recorded_window(game, tick):
     """Orders in the following observation, independent of either reconstruction."""
     following = next((t for t in game["ticks"] if t > tick), None)
     if following is None:
         return None
-    from s2clientprotocol import sc2api_pb2 as sc
-
-    path = Path(game["path"]) / f"{following}.pb"
-    response = sc.Response.FromString(path.read_bytes()).observation
-    obs = response.observation
-    if obs.game_loop != following or obs.player_common.player_id != game["side"]:
-        raise ValueError(f"wrong clock or player in {path}")
+    response = observation(game, following)
     commands = []
     for action in response.actions:
         if not tick < action.game_loop <= following:
@@ -235,6 +240,85 @@ def site_attention(frames, game, result):
     return sites
 
 
+def shared_moves(frames, result):
+    """Count a move once across all unresolved sites, using validated start tags."""
+    groups = [
+        (set(f["starting_tags"][0]), f.get("end_loop"))
+        for f in result["concurrent"]["fights"]
+    ]
+    for frame in frames:
+        elapsed = frame["tick"] - result["start_loop"]
+        if elapsed < 0:
+            continue
+        for cmd in frame["commands"]:
+            if cmd["ability"] != 16 or cmd.get("queued") or cmd["target"]:
+                continue
+            sites = [
+                i
+                for i, (group, end) in enumerate(groups, 1)
+                if (end is None or elapsed < end) and not group.isdisjoint(cmd["units"])
+            ]
+            if len(sites) > 1:
+                yield {"tick": frame["tick"], "sites": sites, "command": cmd}
+
+
+def attack_history(game, frames):
+    """Compare reconstructed decisions with original observations at that tick."""
+    attacks, moves = {}, {}
+    for f in frames:
+        tick = f["tick"]
+        actors = None
+        for p in f["proposals"]:
+            target = p["target"]
+            if p["source"] != "tactical-viewport" or p["ability"] != 23 or not target:
+                continue
+            if actors is None:
+                obs = observation(game, tick).observation
+                actors = {
+                    u.tag: u for u in obs.raw_data.units if u.owner == game["side"]
+                }
+            tags = tuple(sorted(p["units"]))
+            units = [actors[t] for t in tags if t in actors]
+            prior = attacks.get((tags, target))
+            sent = {
+                tag
+                for cmd in f["commands"]
+                if cmd["ability"] == 23 and cmd["target"] == target
+                for tag in cmd["units"]
+            }
+            yield {
+                "tick": tick,
+                "target": target,
+                "units": tags,
+                "sent": len(sent.intersection(tags)),
+                "jump": f["moved"] and not f["fixated"],
+                "prior_attack": prior,
+                "moved_since_attack": None
+                if prior is None
+                else sum(moves.get(t, prior) > prior for t in tags),
+                "observed": len(units),
+                "observed_same_attack": sum(
+                    1
+                    for u in units
+                    if u.orders
+                    and u.orders[0].ability_id in (23, 3674)
+                    and u.orders[0].target_unit_tag == target
+                ),
+                "observed_moving": sum(
+                    1 for u in units if u.orders and u.orders[0].ability_id == 16
+                ),
+                "observed_reloading": sum(u.weapon_cooldown > 0 for u in units),
+            }
+        for cmd in f["commands"]:
+            if cmd["queued"]:
+                continue
+            if cmd["ability"] == 23 and cmd["target"]:
+                attacks[tuple(sorted(cmd["units"])), cmd["target"]] = tick
+            elif cmd["ability"] in (16, 19, 3666) and not cmd["target"]:
+                for tag in cmd["units"]:
+                    moves[tag] = tick
+
+
 def attack_summary(frames):
     """Count squad proposals once, even if the controller split the command."""
     total = matched = 0
@@ -287,6 +371,16 @@ def main():
         "attention", help="trace competing camera requests and orders"
     )
     trace.add_argument("snapshot", type=Path)
+    trace.add_argument(
+        "--separate-retreats",
+        action="store_true",
+        help="test preserving favorable contacts during a shared withdrawal",
+    )
+    trace.add_argument(
+        "--attack-history",
+        action="store_true",
+        help="include observed orders and reconstructed attack interruptions",
+    )
     trace.add_argument(
         "--field-scheduling",
         choices=("region", "units", "handoff"),
@@ -342,6 +436,7 @@ def main():
             trace.error("--since must be a captured step through --until")
         inputs.update(attention_since=args.since, include_setup_deaths=mode)
         inputs["field_scheduling"] = args.field_scheduling
+        inputs["separate_retreats"] = args.separate_retreats
         if args.sites:
             results = {
                 r["fight_replay_sha256"]: r
@@ -353,13 +448,17 @@ def main():
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
+            if args.attack_history:
+                row["attack_history"] = list(attack_history(game, row["frames"]))
             row["field_scheduling"] = args.field_scheduling
+            row["separate_retreats"] = args.separate_retreats
             if args.sites:
                 key = Path(game["path"]).name
                 result = results.get(key.removesuffix("-1"))
                 if not result or key != result["fight_replay_sha256"] + "-1":
                     raise ValueError(f"no matching player one replay for {key}")
                 row["sites"] = site_attention(row["frames"], game, result)
+                row["shared_moves"] = list(shared_moves(row["frames"], result))
         print(json.dumps(rows, indent=2))
         return
     with ThreadPoolExecutor(max_workers=2) as pool:

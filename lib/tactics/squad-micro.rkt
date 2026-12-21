@@ -59,7 +59,12 @@
          "order-ledger.rkt"
          "concave-positioning.rkt")
 
+;; Offline replay comparison. A withheld click leaves any previous move
+;; in progress, so check actual outcomes before enabling this in games.
+(define current-separate-retreats? (make-parameter #f))
+
 (provide
+ current-separate-retreats?
  OFFSCREEN-SQUAD-CADENCE-FRAMES
  OFFSCREEN-MINIMAP-GRID-TILES
  ONSCREEN-MICRO-BEAT-FRAMES
@@ -5255,7 +5260,24 @@
                    (or all-unarmed-or-pure-caster? (pair? caster-off-tags)))
               (escort qx qy)
               (cons qx qy)))
-        (define click-tags (field-click-tags fp nav-meta sid eff-tags click ally-upgrades))
+        (define selected (field-click-tags fp nav-meta sid eff-tags click ally-upgrades))
+        ;; A squad-wide retreat can interrupt several independent fights.
+        ;; Preserve a favorable contact's orders when the click also
+        ;; includes another fight. Explicit disengagement still wins.
+        (define click-tags
+          (let* ([plans (and urgent-retreat-off? (current-separate-retreats?)
+                             (not early-wipe-disengage-off?)
+                             (not move-only-constraint?) (eq? kind 'batch-move)
+                             (field-plans nav-meta sid))]
+                 [local (and plans (force plans))]
+                 [first (and local (for/or ([t (in-list selected)]) (hash-ref local t #f)))])
+            (if (and first (for/or ([t (in-list selected)])
+                             (define p (hash-ref local t #f))
+                             (and p (not (eq? p first)))))
+                (for/list ([t (in-list selected)]
+                           #:unless (let ([p (hash-ref local t #f)]) (and p (force p))))
+                  t)
+                selected)))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond

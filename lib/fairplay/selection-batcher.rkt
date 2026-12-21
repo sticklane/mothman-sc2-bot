@@ -105,7 +105,7 @@
    control-groups              ;; 10-element vector of sorted tag lists (0..9)
    apm-event-log               ;; list of (cons frame cost) within 1344 loops
    epm-event-log               ;; list of frame within 1344 loops
-   recent-cmd-sigs             ;; hash: sig -> frame
+   recent-cmd-sigs             ;; list signature -> frame, unit tag -> last unqueued move frame
    unit-last-pt-cmd-ht         ;; hasheqv: unit-tag -> #(frame canon-ab tx ty ux uy has-uxy?)
    minimap-group-last-frame    ;; hasheq: group-sym -> frame
    squad-2box-last-frame       ;; hasheq: group-sym -> frame
@@ -1951,8 +1951,14 @@
             (= ab-id ARCHON-MORPH-ABILITY-ID)))
       (cond
         [(and (not repeatable-prod?)
-              (or (and (not combat-pt?)
-                       (< (- frame prev-f) eff-sig-dedup-loops))
+            (or (and (not combat-pt?)
+                     (< (- frame prev-f) eff-sig-dedup-loops)
+                     ;; A kite ends the previous attack even if the next
+                     ;; volley selects exactly the same units and target.
+                     ;; Still check the actual orders and budget below.
+                     (not (and (not q?) (eq? tk 'unit) (= ab-id 23)
+                               (for/or ([t (in-list tags)])
+                                 (> (hash-ref sig-ht t prev-f) prev-f)))))
                   (and (eq? tk 'point)
                        (not (build-placement-ability? ab-id))
                        (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?
@@ -2248,6 +2254,12 @@
          (set-selection-batcher-epm-event-log!
           sb (cons frame (selection-batcher-epm-event-log sb)))
          (hash-set! sig-ht (cmd-epm-signature cmd) frame)
+         ;; Record only committed movement. Queued waypoints leave the
+         ;; current order intact and rejected moves never reach this point.
+         (when (and (not (fairplay-unit-cmd-queue? cmd))
+                    (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+                    (= (canonicalize-pt-dedup-ability ab-id) 16))
+           (for ([t (in-list tags)]) (hash-set! sig-ht t frame)))
          (when (and (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
                     (not (build-placement-ability? ab-id)))
            (define canon-ab (canonicalize-pt-dedup-ability ab-id))

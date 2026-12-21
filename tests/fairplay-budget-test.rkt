@@ -87,6 +87,43 @@
        (check-equal? (points 75.0) '((62.0 3 4 5) (75.0 1 2)))))
 
    ;; --------------------------------------------------------------------------
+   (test-case "Attack, kite and resume the same target inside the duplicate window"
+     (define tags '(1 2 3 4))
+     (define prof (make-pro-fairplay-profile 'Terran))
+     (define attack
+       (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'reinforce-staging
+                        #:unit-tags tags #:ability-id 23 #:target-kind 'unit #:target-unit-tag 100))
+     (define (resume #:queued? [queued? #f] #:moving [moving tags] #:active [active 0]
+                     #:blocked? [blocked? #f])
+       (define sb (make-selection-batcher))
+       (define move
+         (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'reinforce-staging
+                          #:unit-tags moving #:ability-id 16 #:target-kind 'point
+                          #:target-x 26.0 #:target-y 32.0 #:queue? queued?))
+       (define (issue frame it n [budget prof])
+         (define fp
+           (build-frame-perception
+            frame (for/list ([t (in-range 1 9)])
+                    (hash 'id t 'type 'marine 'x 32.0 'y 32.0 'hp 45.0 'max-hp 45.0
+                          'order-ability-id (if (<= t n) 23 16)
+                          'order-target-id (if (<= t n) 100 0)))
+            '() (list (hash 'id 100 'type 'stalker 'x 36.0 'y 32.0 'hp 80.0 'max-hp 80.0))
+            '() #:race 'Terran))
+         (map fairplay-unit-cmd-ability-id
+              (step-selection-batcher! sb budget fp frame (list it))))
+       (check-equal? (issue 420 attack 0) '(23))
+       (check-equal? (issue 424 attack 0) '())
+       (check-equal? (issue 428 move 0 (if blocked? (struct-copy fairplay-profile prof [rolling-60s-apm-cap 1.0]) prof))
+                     (if blocked? '() '(16)))
+       (define volley (issue 436 attack active))
+       (when (pair? volley) (check-equal? (issue 440 attack 0) '()))
+       volley)
+     (check-equal? (resume #:active 2) '(23))
+     (check-equal? (resume #:active 4) '())
+     (check-equal? (resume #:queued? #t) '())
+     (check-equal? (resume #:moving '(5 6 7 8)) '())
+     (check-equal? (resume #:blocked? #t) '()))
+
    (test-case "An attention trace separates the command view from a new camera destination"
      (define (step)
        (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))

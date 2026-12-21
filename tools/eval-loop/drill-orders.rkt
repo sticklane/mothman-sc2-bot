@@ -61,7 +61,8 @@
                 'camera_after (list (attention-feedback-cam-x fb) (attention-feedback-cam-y fb))
                 'dwell_remaining (attention-feedback-dwell-remaining-loops fb)
                 'proposals (map proposal intents)
-                'commands (map command (fairplay-step-result-wire-unit-commands result))))
+                'commands (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands result))])
+                            (hash-set (command cmd) 'queued (fairplay-unit-cmd-queue? cmd)))))
       (set! trace (cons row trace))))
   ;; Ordinary order comparisons also run on older snapshots without tracing.
   (define observer
@@ -106,8 +107,15 @@
                        (unless (eq? policy 'region)
                          (error 'drill-orders "snapshot does not support per-unit scheduling"))
                        (make-parameter 'region))))
+  (define separate? (hash-ref plan 'separate_retreats #f))
+  (define retreats
+    (if separate?
+        (dynamic-require '(lib "tactics/squad-micro.rkt" "lib") 'current-separate-retreats?
+                         (lambda () (error 'drill-orders "snapshot lacks separate retreats")))
+        (make-parameter #f)))
   (define results
     (parameterize ([current-output-port (current-error-port)]
+                   [retreats separate?]
                    [scheduling policy])
       (for/list ([game (in-list (hash-ref plan 'games))])
         (run game race (hash-ref plan 'include_setup_deaths #f)
