@@ -776,6 +776,27 @@ class ConcurrentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "value ratio"):
                 pick(invalid)
 
+    def test_minimum_size_applies_to_each_pro_side_across_unit_types(self):
+        anchor = self.original("field")
+        full = dict(
+            self.fights[0],
+            p1_units=[["marine", 3, -2, 0]],
+            p2_units=[["roach", 1, 2, 1], ["zergling", 2, 2, -1]],
+        )
+
+        def pick(fight, minimum):
+            return compose(
+                arena, [anchor], {("TvZ", "pro"): [fight]}, 2, 1, min_pro_units=minimum
+            )[0]
+
+        (row,) = pick(full, 3)
+        self.assertEqual(row["fights"][0]["p1_units"], anchor["p1_units"])
+        self.assertEqual(row["fights"][1], full)
+        self.assertFalse(pick(dict(full, p1_units=[["marine", 2, -2, 0]]), 3))
+        self.assertFalse(pick(dict(full, p2_units=[["roach", 2, 2, 0]]), 3))
+        with self.assertRaisesRegex(ValueError, "minimum pro units"):
+            pick(full, 0)
+
     def test_mineral_defense_with_legacy_and_pro_fights(self):
         miners = ["scv", 16, -3.2, 0.0]
         raid = self.original(

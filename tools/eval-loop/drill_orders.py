@@ -89,7 +89,7 @@ def run(repo, inputs):
     return json.loads(result.stdout)
 
 
-def compare(inputs, baseline, candidate):
+def compare(inputs, baseline, candidate, setup_deaths="neither"):
     rows = []
     for game, a, b in zip(inputs["games"], baseline, candidate, strict=True):
         changes = [
@@ -100,6 +100,7 @@ def compare(inputs, baseline, candidate):
         rows.append(
             {
                 "name": game["name"],
+                "include_setup_deaths": setup_deaths,
                 "start": game["start"],
                 "baseline_commands": sum(
                     len(cmds) for t, cmds in zip(game["ticks"], a) if t >= game["start"]
@@ -129,6 +130,12 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("candidate", type=Path)
     check.add_argument(
+        "--include-setup-deaths",
+        choices=("neither", "baseline", "both"),
+        default="neither",
+        help="reproduce old arena debug losses for these bots",
+    )
+    check.add_argument(
         "--data", type=Path, help="matching SC2 ResponseData for older captures"
     )
     for parser in (prepare, check):
@@ -151,11 +158,17 @@ def main():
         )
         return
     inputs = plan(args.capture, args.data, args.race, args.step, args.until)
+    mode = args.include_setup_deaths
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.map(
-            lambda repo: run(repo, inputs), (args.baseline, args.candidate)
+            run,
+            (args.baseline, args.candidate),
+            (
+                dict(inputs, include_setup_deaths=mode != "neither"),
+                dict(inputs, include_setup_deaths=mode == "both"),
+            ),
         )
-    print(json.dumps(compare(inputs, left, right), indent=2))
+    print(json.dumps(compare(inputs, left, right, mode), indent=2))
 
 
 if __name__ == "__main__":

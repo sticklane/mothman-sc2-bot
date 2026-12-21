@@ -1419,6 +1419,8 @@ python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/pres
 
 Repeat `--pick` to name more drills. Remaining spots take contacts from distinct pro replays of the same matchup. Without picks, the generator groups compatible original drills first. It uses each at most once per catalog. Change the seed to vary partners. Keep the generated catalogs with the results because the replay pool grows. Use `--open-field` to filter out pro contacts near bases. Each composite is a new test. Its open ground, upgrades and simultaneous opponents can differ from the source replay.
 
+For a busier version of the Ravager exercise, add `--min-pro-units 3 --pro-value-ratio 2`. Each added fight needs three or more units per side, and the more expensive force can cost at most twice as much as its opponent. The original drill stays unchanged. Check how many units fired at each site, the first local order, the first Bile order and the trade before retreat. The default still includes small harassment contacts. If too few separate replays qualify, reduce the number of sites.
+
 To run older drills only, use this generation command in a fresh directory and follow the same run and reporting steps.
 
 ```bash
@@ -2490,6 +2492,8 @@ python3 tools/eval-loop/drill_orders.py compare \
 ```
 
 Reuse the capture and repeat only the last command. Each bot sees the same player observations from setup onward. The driver hides enemy units before release, warms up the runtime and compares outgoing unit commands from release through the cutoff. Check command counts for a silent bot. The report shows the first differing loop and both sets of orders with full unit tags. Run the same build on both sides as a control when testing a new drill.
+
+The arena and driver also hide death tags before release. Earlier drills counted workers and temporary tech removed during setup as losses, enough to trigger retreats in some Carrier fights. New duel results say `setup_deaths_filtered: true`. To investigate an older result that lacks that field, add `--include-setup-deaths both` to the comparison. To isolate the filter's effect, pass the same snapshot twice and use `--include-setup-deaths baseline`. Establish fresh controls before judging changes in win rate.
 
 This reconstructs decisions with the standard race bot in tactical mode. It does not replay live scheduling, the exact second player's release delay or a cheese policy. Later frames still reflect the original game's orders. Check the actual replay for damage, spell coverage and movement. Use short live drills to measure outcomes with a nearby start and another opponent response.
 

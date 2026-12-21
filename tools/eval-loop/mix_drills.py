@@ -116,6 +116,7 @@ def compose(
     share_upgrades=False,
     home_defense=False,
     pro_value_ratio=None,
+    min_pro_units=1,
 ):
     """Take compatible fixtures first. Fill unused sites from different replay contacts."""
     pools = defaultdict(list)
@@ -167,12 +168,18 @@ def compose(
         not math.isfinite(pro_value_ratio) or pro_value_ratio < 1
     ):
         raise ValueError("pro value ratio must be finite and at least one")
+    if min_pro_units < 1:
+        raise ValueError("minimum pro units per side must be positive")
     contacts = defaultdict(list)
     for key, fs in sorted(groups.items()):
         contacts[key[0]].extend(
             f
             for f in fs
-            if pro_value_ratio is None or comparable_value(f, pro_value_ratio)
+            if (pro_value_ratio is None or comparable_value(f, pro_value_ratio))
+            and all(
+                sum(n for _, n, *_ in f[side]) >= min_pro_units
+                for side in ("p1_units", "p2_units")
+            )
         )
     rows = []
     used = set()
@@ -276,6 +283,12 @@ def main():
     )
     p.add_argument("--open-field", action="store_true")
     p.add_argument(
+        "--min-pro-units",
+        type=int,
+        default=1,
+        help="minimum unit count on each side of each added pro fight",
+    )
+    p.add_argument(
         "--pro-value-ratio",
         type=float,
         help="limit the larger pro force's unit value relative to the smaller one",
@@ -309,6 +322,7 @@ def main():
             share_upgrades=args.share_upgrades,
             home_defense=args.home_defense,
             pro_value_ratio=args.pro_value_ratio,
+            min_pro_units=args.min_pro_units,
         )
     except ValueError as e:
         p.error(str(e))

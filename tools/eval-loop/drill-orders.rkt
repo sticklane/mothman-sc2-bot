@@ -1,7 +1,7 @@
 #lang racket/base
 
 ;; Run under racket -S SNAPSHOT. Keep the controller's history through
-;; setup, but hide opponents until the duel proxy releases the armies.
+;; setup, matching the duel proxy's contact and debug death filters.
 (require json racket/file racket/list
          (lib "sc2-protobuf-ws.rkt" "lib")
          (lib "bot-runtime.rkt" "lib")
@@ -16,7 +16,7 @@
 
 (define (response path) (decode-sc2-response (file->bytes path)))
 
-(define (run game race)
+(define (run game race include-setup-deaths?)
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
@@ -33,6 +33,9 @@
     (define obs
       (if (< tick start)
           (struct-copy sc2-observation raw
+                       [dead-unit-tags (if include-setup-deaths?
+                                           (sc2-observation-dead-unit-tags raw)
+                                           '())]
                        [units (filter (lambda (u) (not (= 4 (sc2-unit-alliance u))))
                                       (sc2-observation-units raw))])
           raw))
@@ -48,6 +51,6 @@
   (define results
     (parameterize ([current-output-port (current-error-port)])
       (for/list ([game (in-list (hash-ref plan 'games))])
-        (run game race))))
+        (run game race (hash-ref plan 'include_setup_deaths #f)))))
   (write-json results)
   (newline))

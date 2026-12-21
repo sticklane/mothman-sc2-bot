@@ -54,15 +54,18 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fights.rows[1]["accepted_abilities"], {"4111": 1})
         self.assertEqual(fights.rows[1]["first_ability_loops"], {"4111": 12})
 
-    def test_only_show_enemies_when_both_players_can_issue_orders(self):
+    def test_show_enemies_and_deaths_from_first_playable_observation(self):
         def delivered(phase, count):
             units = [NS(alliance=a) for a in (4, 1, 2, 4, 3)]
-            arena.hide_setup_contacts(dict(phase=phase, p1_start_cnt=count), NS(raw_data=NS(units=units)))
-            return [u.alliance for u in units]
+            event = NS(dead_units=[11, 12])
+            obs = NS(raw_data=NS(units=units, event=event))
+            arena.hide_setup_contacts(dict(phase=phase, p1_start_cnt=count), obs)
+            return [u.alliance for u in units], event.dead_units
 
-        self.assertEqual(delivered("carrier_fill", 1), [1, 2, 3])
-        self.assertEqual(delivered("fighting", 0), [1, 2, 3])
-        self.assertEqual(delivered("fighting", 1), [4, 1, 2, 4, 3])
+        for phase in ("warmup", "carrier_fill", "cleanup"):
+            self.assertEqual(delivered(phase, 1), ([1, 2, 3], []))
+        self.assertEqual(delivered("fighting", 0), ([1, 2, 3], []))
+        self.assertEqual(delivered("fighting", 1), ([4, 1, 2, 4, 3], [11, 12]))
 
     def test_escape_drill_requires_jump_even_after_two_yamatos(self):
         catalog = Path(arena.__file__).with_name("arena-scenarios.json")

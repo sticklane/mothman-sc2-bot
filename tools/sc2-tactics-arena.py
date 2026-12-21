@@ -505,9 +505,12 @@ def duel_playable(state):
 
 
 def hide_setup_contacts(state, observation):
-    """Do not prime spell reservations with targets while orders are discarded."""
+    """Keep setup targets and debug kills out of each bot's combat history."""
     if duel_playable(state):
         return
+    # Debug cleanup removes workers, tech and the previous drill's survivors.
+    # Forwarding those tags can trigger a retreat before the first real loss.
+    del observation.raw_data.event.dead_units[:]
     units = observation.raw_data.units
     for i in reversed(range(len(units))):
         if units[i].alliance == 4:  # Enemy, including snapshots.
@@ -4378,6 +4381,8 @@ def format_stream_jsonl_record(
     if rec.get("opening_condition"):
         payload["opening_condition"] = rec["opening_condition"]
         payload["start_loop"] = rec["start_loop"]
+    if "setup_deaths_filtered" in rec:
+        payload["setup_deaths_filtered"] = rec["setup_deaths_filtered"]
     if rec.get("duel_seed") is not None:
         payload["duel_seed"] = rec["duel_seed"]
     if rec.get("turret_cover"):
@@ -8265,6 +8270,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "end_loop": int(cur_loop),
                             "p1_start_xy": dstate["p1_orig_th_pos"],
                             "duel_seed": args.duel_seed,
+                            "setup_deaths_filtered": True,
                             "arena_cx": round(float(dstate["arena_cx"]), 2),
                             "arena_cy": round(float(dstate["arena_cy"]), 2),
                             "p1_spec": p1_lbl,

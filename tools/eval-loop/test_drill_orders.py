@@ -1,10 +1,13 @@
+import contextlib
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from drill_orders import compare, plan, stage
+from drill_orders import compare, main, plan, stage
 
 
 class DrillOrders(unittest.TestCase):
@@ -52,6 +55,40 @@ class DrillOrders(unittest.TestCase):
         (row,) = compare(self.inputs, a, a)
         self.assertEqual(row["changed"], 0)
         self.assertIsNone(row["first"])
+
+    def test_setup_deaths_are_opt_in_and_scoped_to_requested_builds(self):
+        def orders(repo, inputs):
+            include = inputs["include_setup_deaths"]
+            return [[[int(include)]] * 3]
+
+        argv = [
+            "drill_orders",
+            "compare",
+            "old",
+            "new",
+            str(self.folder),
+            "--race",
+            "Terran",
+            "--until",
+            "12",
+        ]
+        for mode in ("neither", "baseline", "both"):
+            args = [] if mode == "neither" else ["--include-setup-deaths", mode]
+            out = io.StringIO()
+            with (
+                patch("sys.argv", argv + args),
+                patch("drill_orders.run", orders),
+                contextlib.redirect_stdout(out),
+            ):
+                main()
+            (row,) = json.loads(out.getvalue())
+            self.assertEqual(row["include_setup_deaths"], mode)
+            if mode == "baseline":
+                self.assertEqual(
+                    row["first"], {"tick": 8, "baseline": [1], "candidate": [0]}
+                )
+            else:
+                self.assertIsNone(row["first"])
 
     def test_missing_output_is_an_error(self):
         with self.assertRaises(ValueError):
