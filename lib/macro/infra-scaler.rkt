@@ -2293,7 +2293,8 @@
   (define protoss-reaper-rush-inf?
     (protoss-early-reaper-rush-active?
      race frame units en-reaper-cnt-inf en-rax-cnt-inf
-     en-rax-tl-cnt-inf en-rax-rx-cnt-inf en-marauder-cnt-inf))
+     en-rax-tl-cnt-inf en-rax-rx-cnt-inf en-marauder-cnt-inf
+     #:early-gas? (owm-early-two-rax-gas? owm)))
   (when (or terran-reaper-rush-inf? protoss-reaper-rush-inf?)
     (define (reaper-greed-req? rq)
       (define rid (ledger-request-id rq))

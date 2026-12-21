@@ -690,9 +690,11 @@
 
 ;; A Reactor can train two Reapers at once. Adding one to an early
 ;; three-Barracks opening should keep our defensive production active.
-;; Later, require direct evidence of Reapers or three bare Barracks.
+;; Two early Barracks with both geysers can support the same pressure
+;; before a scout sees the third. Later require Reapers or three bare Barracks.
 (define (protoss-early-reaper-rush-active? race frame units en-reaper-cnt
-                                           [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+                                           [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0]
+                                           #:early-gas? [early-gas? #f])
   (define naked-rax (max 0 (- en-rax-cnt (+ en-rax-tl-cnt en-rax-rx-cnt))))
   (and (eq? race 'Protoss)
        (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
@@ -700,17 +702,20 @@
            (and (zero? en-marauder-cnt)
                 (or (>= naked-rax 3) ; pro-data: three bare Barracks
                     (and (<= frame EARLY-REAPER-PRODUCTION-FRAME)
-                         (>= en-rax-cnt 3) ; pro-data: early three-Barracks production
-                         (positive? en-rax-rx-cnt)
+                         (or early-gas?
+                             (and (>= en-rax-cnt 3) ; pro-data: early three-Barracks production
+                                  (positive? en-rax-rx-cnt)))
                          (zero? en-rax-tl-cnt)))))
        (not (protoss-reaper-rush-stabilized? units))))
 
 ;; Returns #t when Protoss under active early Mass Reaper rush has < 4 standing Stalkers/Adepts
 ;; and must block expand graduation until defensive ranged mass stabilizes.
 (define (protoss-reaper-rush-expand-blocked? race frame units en-reaper-cnt
-                                             [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+                                             [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0]
+                                             #:early-gas? [early-gas? #f])
   (and (protoss-early-reaper-rush-active? race frame units en-reaper-cnt
-                                          en-rax-cnt en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt)
+                                          en-rax-cnt en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt
+                                          #:early-gas? early-gas?)
        (< (protoss-reaper-rush-ranged-count units) PROTOSS-REAPER-EXPAND-MIN-RANGED)))
 
 ;; Tech/support symbols suppressed while `protoss-early-reaper-rush-active?` is #t:

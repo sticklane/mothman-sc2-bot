@@ -6778,7 +6778,8 @@
              (owm-or-fp-enemy-count owm-det fp 'barracks)
              (owm-or-fp-enemy-count owm-det fp 'barracks-techlab)
              (det-ebcnt 'barracks-reactor)
-             (det-ecnt 'marauder))))
+             (det-ecnt 'marauder)
+             #:early-gas? (owm-early-two-rax-gas? owm-det))))
      (define ally-combat-sup-det (max 0.0 (- sup-used (exact->inexact workers-det))))
      (define active-army-cohorts-det (clamp-fl (/ ally-combat-sup-det 36.0) 0.75 2.75)) ; physics: ~1 mobile detection cohort per 36 combat supply
      (define enemy-cloak-pressure-det

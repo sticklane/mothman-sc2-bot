@@ -1777,6 +1777,48 @@
   (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 2 0 1))
   (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 3 1 1))
   (check-false (protoss-early-reaper-rush-active? 'Protoss (SC2-SECONDS->FRAMES 260) (hasheq) 0 3 0 1))
+  ;; A scout can lose sight of the first geyser before reaching the second.
+  (define scout (make-opponent-world-model 'Terran))
+  (define (observe seconds . buildings)
+    (step-opponent-world-model!
+     scout (hasheq 'frame (SC2-SECONDS->FRAMES seconds) 'enemy-race 'Terran
+                   'enemy-buildings buildings 'enemy-units '())))
+  (define (structure id type)
+    (hasheq 'id id 'type type 'x (+ 90.0 (* 5.0 id)) 'y 90.0 'build-progress 0.6))
+  (define first-sweep (list (structure 1 'barracks) (structure 2 'barracks)
+                            (structure 3 'refinery)))
+  (define other-gas (structure 4 'refinery))
+  (check-false (owm-early-two-rax-gas? (apply observe 74 first-sweep)))
+  (check-false (owm-early-two-rax-gas? (observe 75 (structure 3 'refinery))))
+  (check-true (owm-early-two-rax-gas? (observe 80 other-gas)))
+  (define hidden (observe 150))
+  (check-true (owm-early-two-rax-gas? hidden))
+  (check-equal? (hash-ref (opponent-world-summary-known-unit-counts hidden) 'reaper 0) 0)
+  (define gas-orders
+    (macro-step-output-orders
+     (step-macro-engine! (make-macro-engine-state)
+                         (struct-copy macro-step-input early-rax [owm hidden]))))
+  (for ([sym '(gateway stalker shield-battery)])
+    (check-true (orders-have-sym? gas-orders sym) (symbol->string sym)))
+  (for ([sym '(stargate nexus)])
+    (check-false (orders-have-sym? gas-orders sym) (symbol->string sym)))
+  (check-false (owm-early-two-rax-gas? (observe 151 (structure 5 'factory))))
+  (reset-opponent-world-model! scout 'Terran)
+  (check-false (owm-early-two-rax-gas? (apply observe 96 other-gas first-sweep)))
+  (reset-opponent-world-model! scout 'Terran)
+  (check-true (owm-early-two-rax-gas? (apply observe 95 other-gas first-sweep)))
+  (check-false (owm-early-two-rax-gas?
+                (observe 110 (structure 5 'orbital-command) (structure 11 'command-center))))
+  (reset-opponent-world-model! scout 'Terran)
+  (check-true (owm-early-two-rax-gas? (apply observe 80 other-gas first-sweep)))
+  (reset-opponent-world-model! scout 'Terran)
+  (check-false (owm-early-two-rax-gas? scout))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 2 1 #:early-gas? #t))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss scout-frame (hasheq) 0 2 0 0 1 #:early-gas? #t))
+  (check-false (protoss-early-reaper-rush-active? 'Protoss (SC2-SECONDS->FRAMES 196)
+                                                 (hasheq) 0 2 #:early-gas? #t))
+  (check-false (protoss-reaper-rush-expand-blocked? 'Protoss scout-frame
+                                                   (hasheq 'stalker 2 'adept 2) 0 2 #:early-gas? #t))
   ;; At 2:44 the first Adept is still training. The 160 mineral bank
   ;; can start a second Gateway or a Battery, but cannot pay for both.
   (define ready-pvt (hasheq 'nexus 2 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1))

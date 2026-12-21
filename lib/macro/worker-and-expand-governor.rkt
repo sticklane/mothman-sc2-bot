@@ -1534,7 +1534,8 @@
   (define protoss-reaper-rush-hold-we?
     (protoss-early-reaper-rush-active?
      race frame (macro-step-input-unit-counts input)
-     e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we))
+     e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we
+     #:early-gas? (owm-early-two-rax-gas? owm)))
   ;; W52-P0-1A: Distinguish real confirmed early proxy/rush (>= 4.0 enemy combat supply near bases,
   ;; confirmed proxy production/cannon building <= 36t, worker rush, or confirmed 1-base high-prod scout)
   ;; from a harmless 1-worker scout or unconfirmed fog prior so Natural CC/Nexus/Hatch never stalls to 305s.

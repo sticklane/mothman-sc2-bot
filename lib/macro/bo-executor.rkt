@@ -2690,11 +2690,13 @@
   (define protoss-reaper-rush-bo?
     (protoss-early-reaper-rush-active?
      race frame (bo-eval-world-live-units world)
-     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
+     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo
+     #:early-gas? (owm-early-two-rax-gas? owm)))
   (define protoss-reaper-expand-blocked-bo?
     (protoss-reaper-rush-expand-blocked?
      race frame (bo-eval-world-live-units world)
-     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
+     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo
+     #:early-gas? (owm-early-two-rax-gas? owm)))
 
   (define handoff-safety-valve?
     (and core-prereqs-ok?

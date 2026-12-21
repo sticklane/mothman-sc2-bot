@@ -97,6 +97,7 @@
          opponent-world-summary-rush-posterior-floor
          owm-home-prod-count
          owm-natural-verified-empty?
+         owm-early-two-rax-gas?
          owm-home-tech-count
          owm-scouted-enemy-main?
          owm-early-pool-latched?
@@ -259,6 +260,11 @@
 (define (owm-natural-verified-empty? x)
   (define ring (owm-l86-ring-state x))
   (and ring (hash-ref ring 'natural-verified-empty? #f)))
+
+;; A production tell, never a count of unseen combat units.
+(define (owm-early-two-rax-gas? x)
+  (define ring (owm-l86-ring-state x))
+  (and ring (hash-ref ring 'early-two-rax-gas? #f)))
 
 (define (owm-home-prod-count x)
   (define v (owm-proxy-state-vec x))
@@ -4814,6 +4820,16 @@
     (hash-update! known-bldg-counts-mut (tracked-enemy-bldg-canon-type rec) add1 0))
   ;; Seeing a Reaper implies a Barracks even if its production line is hidden.
   (define observed-barracks (hash-ref known-bldg-counts-mut 'barracks 0))
+  ;; Record the opening before adding inferred tech. Require both pairs
+  ;; by the opening scout deadline and retire the tell on contrary evidence.
+  (hash-set! ring-st 'early-two-rax-gas?
+             (and (or (hash-ref ring-st 'early-two-rax-gas? #f)
+                      (<= frame (SC2-SECONDS->FRAMES 95.0))) ; governor-param: opening scout deadline
+                  (>= observed-barracks 2) ; physics: two parallel infantry queues
+                  (>= (hash-ref known-bldg-counts-mut 'refinery 0) 2) ; physics: both main geysers
+                  (< confirmed-bases 2) ; physics: no observed expansion
+                  (zero? (hash-ref known-bldg-counts-mut 'factory 0))
+                  (zero? (hash-ref known-bldg-counts-mut 'starport 0))))
   (for ([isym (in-set implied-set)]
         #:when (and (not (set-member? destroyed-tech isym))
                     (= (hash-ref known-bldg-counts-mut isym 0) 0)))
@@ -6005,6 +6021,7 @@
             'air-rush-dist-tiles air-rush-dist-tiles
             'nat-pad-cleared-frame nat-pad-cleared-f
             'natural-verified-empty? natural-verified-empty?
+            'early-two-rax-gas? (hash-ref ring-st 'early-two-rax-gas? #f)
             'third-pad-cleared-frame third-pad-cleared-f
             'nat-pad-unscouted? nat-pad-unscouted?
             'third-pad-unscouted? third-pad-unscouted?
