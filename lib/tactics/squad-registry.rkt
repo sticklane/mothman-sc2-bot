@@ -4070,7 +4070,7 @@
 ;; One selection can contain multiple fights. A forecast at the vanguard
 ;; cannot tell us whether a distant wing should break off its own exchange.
 ;; Defer local rollouts until a minimap order could interrupt a shot.
-(define (field-exchanges fp entries forecast main)
+(define (field-exchanges fp entries forecast main #:reinforcements? [reinforcements? #f])
   (define local (make-hasheqv))
   (define (contact? e)
     (fp-grid-ormap-within
@@ -4096,6 +4096,7 @@
       (define pending
         (for/hasheqv ([e (in-list entries)]) (values (fp-entry-tag e) e)))
       (define sites '())
+      (define rally-groups '())
       (for ([e (in-list (sort entries < #:key fp-entry-tag))]
             #:when (hash-has-key? pending (fp-entry-tag e)))
         (define x (fp-entry-x e))
@@ -4108,17 +4109,25 @@
            (when (hash-has-key? pending t)
              (set! pending (hash-remove pending t))
              (set! tags (cons t tags)))))
-        (when (and (pair? tags) (contact? e))
-          (set! sites (cons (cons e tags) sites))))
+        (cond
+          [(and (pair? tags) (contact? e))
+           (set! sites (cons (cons e tags) sites))]
+          [(and reinforcements? (>= (length tags) 4)) ; pro-data: full reinforcement cohort
+           (set! rally-groups (cons e rally-groups))]))
       (for ([site (in-list sites)])
         (define anchor (car site))
-        (when (or (and separate? (= (length (cdr site)) (length entries)))
+        ;; The last reinforcement group still in combat may share its
+        ;; rally key with distant groups that have finished fighting.
+        (define last-contact?
+          (and (null? (cdr sites))
+               (for/or ([other (in-list rally-groups)]) (far? anchor other))))
+        (when (or last-contact? (and separate? (= (length (cdr site)) (length entries)))
                   (for/or ([other (in-list sites)]) (far? anchor (car other))))
           (define keep?
             (delay
               (define v (forecast (cdr site) (fp-entry-x anchor) (fp-entry-y anchor)))
               (and (eq? (sim-verdict-recommended-action v) 'commit)
-                   (or (not separate?) (fl> (sim-verdict-commit-net-delta v) 0.0))
+                   (or (not (or separate? last-contact?)) (fl> (sim-verdict-commit-net-delta v) 0.0))
                    (not (sim-verdict-blocked-by-stealth? v))
                    (fl> (sim-verdict-commit-net-delta v) (sim-verdict-retreat-net-delta v)))))
           (for ([tag (in-list (cdr site))]) (hash-set! local tag keep?))))))
@@ -9278,7 +9287,8 @@
          (for/hasheq ([sid '(main-army reinforce-staging)])
            (define main
              (if (eq? sid 'reinforce-staging) (hash-ref final-ents-by-sid 'main-army '()) '()))
-           (values sid (delay (field-exchanges fp (hash-ref final-ents-by-sid sid '()) local-forecast main))))))
+           (values sid (delay (field-exchanges fp (hash-ref final-ents-by-sid sid '()) local-forecast main
+                                               #:reinforcements? (eq? sid 'reinforce-staging)))))))
   (define disp-vec (bump-squad-dispatch-telemetry! reg new-cg2-dispatch? new-cg9-dispatch?))
   (let ([tm0 (hash-ref (squad-registry-tether-map reg) 0 #f)])
     (when (hash? tm0)

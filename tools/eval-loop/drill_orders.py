@@ -307,8 +307,8 @@ def site_attention(frames, game, result):
     return sites
 
 
-def shared_moves(frames, result):
-    """Count a move once across all unresolved sites, using validated start tags."""
+def shared_moves(frames, result, *, regroup=False):
+    """Find moves across active sites, or between active and finished sites."""
     groups = [
         (set(f["starting_tags"][0]), f.get("end_loop"))
         for f in result["concurrent"]["fights"]
@@ -320,12 +320,22 @@ def shared_moves(frames, result):
         for cmd in frame["commands"]:
             if cmd["ability"] != 16 or cmd.get("queued") or cmd["target"]:
                 continue
-            sites = [
-                i
-                for i, (group, end) in enumerate(groups, 1)
-                if (end is None or elapsed < end) and not group.isdisjoint(cmd["units"])
-            ]
-            if len(sites) > 1:
+            sites, finished = [], []
+            for i, (group, end) in enumerate(groups, 1):
+                if group.isdisjoint(cmd["units"]):
+                    continue
+                if end is None or elapsed < end:
+                    sites.append(i)
+                else:
+                    finished.append(i)
+            if regroup and sites and finished:
+                yield {
+                    "tick": frame["tick"],
+                    "sites": sites,
+                    "finished_sites": finished,
+                    "command": cmd,
+                }
+            elif not regroup and len(sites) > 1:
                 yield {"tick": frame["tick"], "sites": sites, "command": cmd}
 
 
@@ -591,11 +601,12 @@ def main():
                 if not result or key != result["fight_replay_sha256"] + "-1":
                     raise ValueError(f"no matching player one replay for {key}")
                 row["sites"] = site_attention(row["frames"], game, result)
-                row["shared_moves"] = list(shared_moves(row["frames"], result))
-                if args.recorded:
-                    actual = row["recorded"]
-                    actual["shared_moves"] = list(
-                        shared_moves(actual["frames"], result)
+                for stream in [row, row["recorded"]] if args.recorded else [row]:
+                    stream["shared_moves"] = list(
+                        shared_moves(stream["frames"], result)
+                    )
+                    stream["regroup_moves"] = list(
+                        shared_moves(stream["frames"], result, regroup=True)
                     )
         print(json.dumps(rows, indent=2))
         return

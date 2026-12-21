@@ -2611,6 +2611,15 @@ units from two or more unresolved fights. Each entry includes the loop,
 site numbers and outgoing command. Check the proposals at that loop for
 the source and squad. Membership follows starting tags, so verify that
 the groups are still apart before blaming a shared retreat for a loss.
+
+Check `regroup_moves` and `recorded.regroup_moves` when only one fight
+remains. Each entry lists the unresolved objectives in `sites` and the
+completed objectives in `finished_sites`. A move involving two active
+sites and one finished site appears in both reports. A finished objective
+can still have enemies nearby. Check the surviving units and their orders
+at the time of the click. Reinforcements can now leave a winning group
+firing while another group of at least four returns to the rally point.
+
 When the main army has separate contacts, the bot now checks each
 contact's forecast before a strategic withdrawal. A group that can
 profitably keep fighting retains its orders while another group retreats.
@@ -2630,10 +2639,12 @@ larger group of Marines can require additional portrait clicks. The
 controller estimates these inputs against the action budget. It does
 not observe individual Tab presses or simulate their exact timing.
 
-When the army spans fronts, the controller can save a visible part of
-the army or home defense on an empty key from 5 through 8. The original
-group stays intact. Regular bindings reclaim those keys. The controller
-compares a single recall and portrait edits with combining saved groups.
+When a group spans fronts, the controller can save visible units from
+the army, home defense or reinforcements on an empty key from 5 through
+8. The original group stays intact. Regular bindings reclaim those keys.
+The controller compares a single recall and portrait edits with combining
+saved groups. Count the actions spent saving each group as well as the
+actions spent recalling it.
 
 Check `selection.counts` for each capture. Each actor counts once per
 command. The trace records its position and modeled groups when the

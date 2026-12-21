@@ -3465,6 +3465,36 @@
     (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 8) '(90))
     (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 1) tags))
 
+  (test-case "Recall two saved reinforcement groups without moving a third fight"
+    (define sb (make-selection-batcher))
+    (define tags (range 1 13))
+    (selection-batcher-bind-group! sb 0 tags)
+    (define fp
+      (build-frame-perception
+       100 (for/list ([tag tags])
+             (hasheq 'id tag 'type (if (odd? tag) 'marine 'marauder)
+                     'x (+ 30.0 (* 40.0 (quotient (sub1 tag) 4))) 'y 80.0
+                     'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (define (issue frame actors visible x)
+      (define cmds
+        (step-selection-batcher!
+         sb (make-pro-fairplay-profile 'Terran) fp frame
+         (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'reinforce-staging
+                                #:unit-tags actors #:ability-id 16 #:target-kind 'point
+                                #:target-x x #:target-y 80.0))
+         #:in-view? (lambda (t) (and (memv t visible) #t))))
+      (check-equal? (map fairplay-unit-cmd-unit-tags cmds) (list actors)))
+    (issue 100 (range 1 5) (range 1 5) 32.0)
+    (issue 132 (range 5 9) (range 5 9) 72.0)
+    (define groups (selection-batcher-control-groups-hash sb))
+    (check-equal? (hash-ref groups 0) tags)
+    (check-equal? (hash-ref groups 8) (range 1 5))
+    (check-equal? (hash-ref groups 7) (range 5 9))
+    (check-equal? (selection-batcher-total-apm-events sb) 6)
+    (issue 164 (range 1 9) '() 55.0)
+    (check-equal? (selection-batcher-total-apm-events sb) 9))
+
   (test-case "A shared click must not reverse a fighter's Move"
     (define (issued x n ability group)
       (define units

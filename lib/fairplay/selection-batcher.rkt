@@ -102,7 +102,7 @@
 
 (struct selection-batcher
   (active-selection-tags
-   wing-keys                   ;; spare hotkey -> parent army or defense group
+   wing-keys                   ;; spare hotkey -> parent army, defense or reinforcement group
    control-groups              ;; 10-element vector of sorted tag lists (0..9)
    apm-event-log               ;; list of (cons frame cost) within 1344 loops
    epm-event-log               ;; list of frame within 1344 loops
@@ -1781,7 +1781,7 @@
   (define key
     (for/first ([k (in-list '(8 7 6 5))] #:when (null? (vector-ref cgs k))) k)) ; governor-param: non-stealing slots
   (and key (pair? active) (in-view? (car active))
-       (for/or ([parent (in-list '(1 3))]) ; governor-param: army and home defense
+       (for/or ([parent (in-list '(1 3 0))]) ; governor-param: army, home defense, reinforcements
          (define members (vector-ref cgs parent))
          (and (memv (car active) members)
               (let* ([box (filter in-view? members)]

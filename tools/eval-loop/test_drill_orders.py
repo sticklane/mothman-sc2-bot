@@ -90,6 +90,22 @@ class DrillOrders(unittest.TestCase):
         stage(self.folder, self.replay, "Terran", 2, 8, 4, 16)
         self.inputs = plan(self.folder, None, "Terran", 4, 12)
 
+    def test_regroup_move_with_two_live_sites_and_two_finished_sites(self):
+        fights = [
+            {"starting_tags": [[i], []], "end_loop": end}
+            for i, end in enumerate([4, 8, 12, None], 1)
+        ]
+        result = {"start_loop": 80, "concurrent": {"fights": fights}}
+        move = {"ability": 16, "units": [1, 2, 3, 4], "target": 0}
+        frames = [
+            {"tick": 88, "commands": [move, dict(move, units=[1, 2])]},
+            {"tick": 92, "commands": [dict(move, queued=True)]},
+        ]
+        (shared,) = shared_moves(frames, result)
+        (rally,) = shared_moves(frames, result, regroup=True)
+        self.assertEqual(shared["sites"], [3, 4])
+        self.assertEqual(rally, dict(shared, finished_sites=[1, 2]))
+
     def test_site_access_and_shared_commands_end_at_concession(self):
         game = {"start": 8, "side": 1}
         fights = [
@@ -122,6 +138,10 @@ class DrillOrders(unittest.TestCase):
         self.assertEqual(
             list(shared_moves(frames, result)),
             [{"tick": 8, "sites": [1, 2], "command": shared}],
+        )
+        self.assertEqual(
+            list(shared_moves(frames, result, regroup=True)),
+            [{"tick": 16, "sites": [2], "finished_sites": [1], "command": shared}],
         )
         self.assertIsNone(a["first_fixation"])
         self.assertEqual(b["first_fixation"], 4)

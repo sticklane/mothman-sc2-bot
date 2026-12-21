@@ -73,6 +73,7 @@
     (check-equal? (orders 14 #:order 16) all)))
 
 (define (separate-orders main-foes wing-foes [wing-x 133.5] #:detached? [detached? #f]
+                         #:rally [rally 0]
                          #:march [march #f] #:raw? [raw? #f])
   (define (fighters n start sym x y hp shield)
     (for/list ([u (in-list (units n start x sym hp))] [i (in-naturals)])
@@ -86,7 +87,8 @@
      28
      (append (fighters 7 1 'zealot 78.5 89.0 100.0 50.0)
              (fighters 3 10 'stalker 130.5 145.0 80.0 80.0)
-             (fighters 1 13 'stalker 130.5 (if detached? 109.0 146.2) 80.0 80.0))
+             (fighters 1 13 'stalker 130.5 (if detached? 109.0 146.2) 80.0 80.0)
+             (fighters rally 14 'stalker 130.5 109.0 80.0 80.0))
      (fighters 1 90 'nexus 142.5 33.5 1000.0 1000.0)
      (append (fighters main-foes 100 'hydralisk 81.5 89.0 90.0 0.0)
              (fighters wing-foes 200 'hydralisk wing-x 145.0 90.0 0.0))
@@ -106,6 +108,14 @@
               (sort (tactical-command-batch-unit-tags b) <)))))
 
 (module+ test
+  (test-case "A free reinforcement group can rally without pulling the last group out of combat"
+    (define main '(batch-attack-unit 1 2 3 4 5 6 7))
+    (check-equal? (separate-orders 2 1 #:rally 4)
+                  (list main '(batch-move 14 15 16 17)))
+    (for ([foes '(0 14)])
+      (check-not-false (member '(batch-move 10 11 12 13 14 15 16 17)
+                               (separate-orders 2 foes #:rally 4)))))
+
   (test-case "A retreat stays a Move even when the wing could fire en route"
     (define b (last (separate-orders 2 0 #:raw? #t)))
     (define rally (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
