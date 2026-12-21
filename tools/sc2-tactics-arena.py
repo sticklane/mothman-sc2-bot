@@ -1691,9 +1691,6 @@ UPGRADE_SPECS: dict[str, tuple[str, int, int, bool, tuple[int, int] | None, int 
     "TempestGroundAttackUpgrade": ("Protoss", 64, 49, True, None, None),
     "PsiStorm": ("Protoss", 68, 1126, True, None, None),
     "ShadowStride": ("Protoss", 69, 2720, True, None, None),
-    "ProtossGroundWeapons1": ("Protoss", 63, 1062, True, None, None),
-    "ProtossGroundWeapons2": ("Protoss", 63, 1063, True, None, 65),
-    "ProtossGroundWeapons3": ("Protoss", 63, 1064, True, None, 65),
     # Terran (TechLab addons built in-place on parent Barracks/Factory/Starport via 421/454/487)
     "Stim": ("Terran", 37, 730, False, (21, 421), None),
     "CombatShield": ("Terran", 37, 731, False, (21, 421), None),
@@ -1833,11 +1830,29 @@ UPGRADE_ALIASES: dict[str, list[str]] = {
 }
 
 
-# Sequential upgrade prerequisites (e.g., +2 requires +1 completed first; +3 requires +2)
-UPGRADE_PREREQ_UPGRADES: dict[str, str] = {
-    "ProtossGroundWeapons2": "ProtossGroundWeapons1",
-    "ProtossGroundWeapons3": "ProtossGroundWeapons2",
-}
+# SC2 build 75689 ResponseData. The three research abilities for each
+# family are consecutive. Higher levels also require a tech structure.
+UPGRADE_PREREQ_UPGRADES: dict[str, str] = {}
+for _family, _race, _building, _ability, _tech in (
+    ("TerranInfantryWeapons", "Terran", 22, 652, 29),
+    ("TerranInfantryArmors", "Terran", 22, 656, 29),
+    ("ProtossGroundWeapons", "Protoss", 63, 1062, 65),
+    ("ProtossGroundArmors", "Protoss", 63, 1065, 65),
+    ("ProtossShields", "Protoss", 63, 1068, 65),
+    ("ZergMeleeWeapons", "Zerg", 90, 1186, 101),
+    ("ZergGroundArmors", "Zerg", 90, 1189, 101),
+    ("ZergMissileWeapons", "Zerg", 90, 1192, 101),
+):
+    for _level in (1, 2, 3):
+        _name = f"{_family}{_level}"
+        UPGRADE_SPECS[_name] = (
+            _race, _building, _ability + _level - 1, _race == "Protoss",
+            None, _tech if _level > 1 else None,
+        )
+        UPGRADE_ALIASES[_name.lower()] = [_name]
+        UPGRADE_ALIASES[f"{_family.lower()}level{_level}"] = [_name]
+        if _level > 1:
+            UPGRADE_PREREQ_UPGRADES[_name] = f"{_family}{_level - 1}"
 
 
 def normalize_upgrades(raw_list: list[str] | None) -> list[str]:

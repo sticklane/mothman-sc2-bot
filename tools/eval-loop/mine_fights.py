@@ -38,6 +38,40 @@ CONTACT_RADIUS = 11
 EDGE_GAP = 3  # Review compact ranks cut by the sample boundary.
 FIGHTERS = frozenset(name for roster in ROSTER.values() for name in roster)
 
+# Nominal ground weapon ranges from the arena's 75689 ResponseData.
+# Screen for possible support only. Tracker coordinates are rounded and
+# cannot establish sight, upgrades, weapon readiness or a shot.
+GROUND_REACH = {
+    "Adept": 4,
+    "Roach": 4,
+    "Hellion": 5,
+    "Hydralisk": 5,
+    "Marine": 5,
+    "Queen": 5,
+    "Reaper": 5,
+    "Sentry": 5,
+    "Banshee": 6,
+    "Battlecruiser": 6,
+    "Cyclone": 6,
+    "Ghost": 6,
+    "HighTemplar": 6,
+    "Immortal": 6,
+    "Marauder": 6,
+    "Ravager": 6,
+    "Stalker": 6,
+    "VikingAssault": 6,
+    "VoidRay": 6,
+    "Colossus": 7,
+    "Mothership": 7,
+    "SiegeTank": 7,
+    "Thor": 7,
+    "ThorAP": 7,
+    "LurkerMPBurrowed": 8,
+    "BroodLord": 10,
+    "Tempest": 10,
+    "SiegeTankSieged": 13,
+}
+
 
 def position_samples(g):
     samples = defaultdict(dict)
@@ -322,11 +356,41 @@ def nearby_omissions(samples, site):
     return missing
 
 
+def outside_support(samples, site):
+    """Find outside shooters within reach of a sampled opposing fighter."""
+    src = site["source"]
+    if src.get("objective") == "protect_workers":
+        return None
+    inside = {1: [], 2: []}
+    outside = []
+    for owner, name, x, y in samples.get(src["loop"], {}).values():
+        distance = math.dist(src["xy"], (x, y))
+        if distance <= CONTACT_RADIUS:
+            if name in FIGHTERS:
+                inside[owner].append((name, (x, y)))
+        elif distance <= CONTACT_RADIUS + GROUND_REACH.get(name, 0):
+            outside.append((owner, name, x, y))
+    if not all(inside.values()):
+        return None
+    return [
+        (owner, name, x, y)
+        for owner, name, x, y in outside
+        if any(
+            (2 if name == "SiegeTankSieged" else 0)
+            <= math.dist((x, y), pos)
+            <= GROUND_REACH[name]
+            for _, pos in inside[3 - owner]
+        )
+    ]
+
+
 def open_field(game, halls, site, *, samples=None):
-    edge = nearby_omissions(
-        position_samples(game) if samples is None else samples, site
-    )
+    if samples is None:
+        samples = position_samples(game)
+    edge = nearby_omissions(samples, site)
     if edge is None or any(edge.values()):
+        return False
+    if outside_support(samples, site):
         return False
     return all(
         (distance is None or distance > 12) and not excess

@@ -2556,6 +2556,44 @@ Reconstructed decisions can diverge even for the original bot. Compare
 attributing a problem to group selection. A new decision in a replay
 requires a fresh live drill to measure its consequences.
 
+## Could another unit cover this position?
+
+Before treating a lost position as a tactical error, compare the units
+traded, the objective and the support available in the source replay.
+`fight_report.py --play` adds outside support for both sides. These units
+were outside the 11-tile sample but within nominal ground weapon range of
+an opponent inside it. The check uses rounded tracker positions and base
+ranges from arena build 75689. It cannot establish vision, terrain,
+weapon readiness, collision radii, patch changes or actual fire. An empty
+result leaves those questions open. Open-field mining skips flagged fights.
+
+Generate a controlled pair for each supported side. The control removes
+only that side's outside support. Both variants use the same centered
+formation, supported upgrades completed by that loop and opposing support.
+The evidence includes nearby deaths within 120 loops either side of the
+sample, with negative offsets for earlier deaths. Units that already died
+do not respawn. Health, cooldowns, terrain and opponent behavior are
+standardized. Treat the exercise as a test of dependence on support.
+
+~~~sh
+python3 tools/eval-loop/support_drills.py "$checks/support.json"
+python3 tools/eval-loop/support_drills.py "$checks/support-four.json" --fronts 4 --macro
+~~~
+
+The default uses eligible 2025 and 2026 games. Use `--since 2024` for
+older evidence or `--key` for one replay. The existing review filter
+excludes patch 5.0.16. Use `--fronts 1 --macro` to isolate the effect of
+mining. Additional fights come from separate games of the same year,
+patch and matchup, favoring larger groups. They share the first fight's
+upgrades and use standard formations. Report them as a composite.
+
+Run both members together in dummy duel mode with `--duel-seed` and
+`--capture-inputs`. Check both spawns, start loops, unit types and applied
+upgrades before comparing outcomes. In a composite, compare site one
+and the other sites separately. A local win can coincide with a loss
+elsewhere. Count both perspectives of one pro contact only once when
+reporting replay coverage.
+
 ## Did another task interrupt the fight?
 
 When an isolated drill improves but the same fight gets worse alongside other

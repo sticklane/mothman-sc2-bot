@@ -245,7 +245,12 @@ def annotate_sources(rows, catalog, folder):
     """Audit sparse pro contacts against nearby base and casualty records."""
     from collections import defaultdict
 
-    from mine_fights import contact_context, nearby_omissions, position_samples
+    from mine_fights import (
+        contact_context,
+        nearby_omissions,
+        outside_support,
+        position_samples,
+    )
     from replay_archive import load
     from situations import hall_sites
 
@@ -264,7 +269,17 @@ def annotate_sources(rows, catalog, folder):
                 raise ValueError("pro source changed")
             edge = nearby_omissions(samples, site)
             row["pro_group_clipped"] = None if edge is None else any(edge.values())
+            support = outside_support(samples, site)
             for prefix, distance, local, excess in contact_context(game, halls, site):
+                side = row["pro_side"] if prefix == "our" else 3 - row["pro_side"]
+                row[f"pro_{prefix}_outside_support"] = (
+                    None
+                    if support is None
+                    else json.dumps(
+                        Counter(n for owner, n, *_ in support if owner == side),
+                        sort_keys=True,
+                    )
+                )
                 row[f"pro_{prefix}_omitted_neighbors"] = (
                     None if edge is None else json.dumps(edge[prefix], sort_keys=True)
                 )

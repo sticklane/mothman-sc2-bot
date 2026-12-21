@@ -755,10 +755,86 @@ class ConcurrentTests(unittest.TestCase):
         self.assertFalse(open_field(g, [], site))
         self.assertFalse(open_field(g, [], reverse))
         site["p1_units"] = [["marine", 3, -1, 1], ["marauder", 1, -1, -1]]
+        # The adjacent ranks are represented but the outside Roach can
+        # shoot the Marine at x=51 without being near its own group.
+        self.assertFalse(open_field(g, [], site))
+        g["positions"] = [p for p in g["positions"] if p[-1] != 55]
         self.assertTrue(open_field(g, [], site))
         self.assertIsNone(nearby_omissions({}, site))
         site["source"]["objective"] = "protect_workers"
         self.assertIsNone(nearby_omissions(samples, site))
+
+    def test_support_checks_targets_and_keeps_the_same_geometry_in_both_arms(self):
+        from collections import Counter
+
+        from mine_fights import open_field, outside_support, position_samples
+        from support_drills import pairs, simultaneous
+
+        g = game()
+        g["upgrades"] = [
+            [240, 1, "TerranInfantryWeaponsLevel1"],
+            [241, 1, "Stimpack"],
+            [219, 2, "ZergMeleeWeaponsLevel1"],
+        ]
+        g["positions"].extend(
+            [
+                [240, 1, "SiegeTankSieged", 55, 20, 10],
+                [240, 1, "SiegeTankSieged", 55, 20, 10],
+                [240, 1, "SiegeTankSieged", 56, 20, 11],
+                [240, 1, "SiegeTank", 54, 20, 12],
+                [480, 1, "SiegeTankSieged", 53, 20, 13],
+            ]
+        )
+        src = self.fights[0]
+        self.assertEqual(
+            outside_support(position_samples(g), src), [(1, "SiegeTankSieged", 55, 20)]
+        )
+        self.assertFalse(open_field(g, [], src))
+        stats = Counter()
+        rows = list(pairs(g, "pro1", arena, stats))
+        control, covered = rows
+        self.assertEqual(stats["with_support"], 1)
+        self.assertEqual(control["p1_upgrades"], ["TerranInfantryWeapons1"])
+        self.assertEqual(covered["p2_upgrades"], ["ZergMeleeWeapons1"])
+        self.assertEqual(covered["start_like"], control["id"])
+        self.assertEqual(control["p2_units"], covered["p2_units"])
+        self.assertEqual(control["p1_units"], covered["p1_units"][:-1])
+        self.assertEqual(covered["p1_units"][-1][0], "siege-tank-sieged")
+        self.assertEqual(covered["p1_units"][-1][2] - covered["p2_units"][0][2], 13)
+        other = dict(self.fights[1], source=dict(self.fights[1]["source"], key="pro2"))
+        other["p1_units"] = [["marine", 1, -2, 0]]
+        other["p2_units"] = [["zergling", 2, 2, 0]]
+        groups = {("TvZ", "pro2", 240, 1): [other]}
+        a, b = simultaneous(rows, groups, 2, True, arena, stats)
+        self.assertEqual(b["start_like"], a["id"])
+        self.assertTrue(a["home_workers"])
+        self.assertEqual(a["fights"][1:], b["fights"][1:])
+        self.assertEqual(a["p1_upgrades"], b["p1_upgrades"])
+        self.assertEqual(list(simultaneous(rows, groups, 3, True, arena, stats)), [])
+
+    def test_ground_upgrade_families_are_sequential_and_match_the_tracker(self):
+        from drill_comparison import UPGRADES
+
+        for family, first in (
+            ("TerranInfantryWeapons", 652),
+            ("TerranInfantryArmors", 656),
+            ("ProtossGroundWeapons", 1062),
+            ("ProtossGroundArmors", 1065),
+            ("ProtossShields", 1068),
+            ("ZergMeleeWeapons", 1186),
+            ("ZergGroundArmors", 1189),
+            ("ZergMissileWeapons", 1192),
+        ):
+            names = arena.normalize_upgrades([family + "Level3", family + "2"])
+            self.assertEqual(names, [family + str(i) for i in (1, 2, 3)])
+            self.assertEqual(
+                [arena.UPGRADE_SPECS[n][2] for n in names],
+                list(range(first, first + 3)),
+            )
+            self.assertEqual(
+                [UPGRADES[n] for n in names],
+                [family + "Level" + str(i) for i in (1, 2, 3)],
+            )
 
     def test_source_audit_detects_missing_fighters_and_base_context(self):
         from unittest.mock import patch
@@ -789,11 +865,16 @@ class ConcurrentTests(unittest.TestCase):
             [
                 [240, 2, "Zergling", 50, 20, 200],
                 [240, 2, "Roach", 53, 20, 201],
+                [240, 1, "SiegeTankSieged", 54, 20, 202],
             ]
         )
         with patch("replay_archive.load", return_value=g):
             annotate_sources([row], [self.row], Path("archive"))
         self.assertTrue(row["pro_group_clipped"])
+        self.assertEqual(
+            json.loads(row["pro_our_outside_support"]), {"SiegeTankSieged": 1}
+        )
+        self.assertEqual(json.loads(row["pro_enemy_outside_support"]), {})
         self.assertEqual(json.loads(row["pro_our_omitted_neighbors"]), {})
         self.assertEqual(json.loads(row["pro_enemy_omitted_neighbors"]), {"Roach": 1})
         self.assertEqual(row["pro_our_hall_distance"], 5)

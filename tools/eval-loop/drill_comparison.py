@@ -110,7 +110,18 @@ UPGRADES = {
     "AnionPulseCrystals": "PhoenixRangeUpgrade",
     "FluxVanes": "VoidRaySpeedUpgrade",
     **{
-        f"ProtossGroundWeapons{i}": f"ProtossGroundWeaponsLevel{i}" for i in range(1, 4)
+        f"{family}{i}": f"{family}Level{i}"
+        for family in (
+            "TerranInfantryWeapons",
+            "TerranInfantryArmors",
+            "ProtossGroundWeapons",
+            "ProtossGroundArmors",
+            "ProtossShields",
+            "ZergMeleeWeapons",
+            "ZergGroundArmors",
+            "ZergMissileWeapons",
+        )
+        for i in range(1, 4)
     },
 }
 
