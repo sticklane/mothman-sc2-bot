@@ -242,6 +242,47 @@
   (check-true (> (meet '()) 84.0))
   (check-true (< (meet (mk-many 'marine 4 89.0 109.0 1.0)) 84.0)))
 
+(test-case "Only an idle forward fighter gets a clear route to the advancing squad"
+  (define nexus (list (mk-bldg 'nexus 142.5 33.5)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'cheese-commit #:timing-attack-ready? #t #:harass-enabled? #f
+     #:primary-objective-xy '(33.5 . 138.5)
+     #:defend-bases-xy '((142.5 . 33.5))))
+  (define escort (mk-many 'stalker 3 92.0 84.0 1.0))
+  (define rear (mk-unit 'adept 139.0 35.0))
+  (define ray (mk-unit 'void-ray 85.0 128.0))
+  (define ground (mk-unit 'stalker 85.0 128.0))
+  (define (march unit #:walk [walk (lambda (x y) #t)] #:turrets [turrets '()]
+                 #:wave [wave '()])
+    (define reg (make-squad-registry))
+    (define (step frame additions)
+      (define fp
+        (build-frame-perception frame (append escort additions) nexus '() turrets
+                                #:supply-used (if (null? additions) 26 32)
+                                #:supply-cap 39 #:race 'Protoss
+                                #:map-grids (hasheq 'pathing-ref walk)))
+      (define-values (views _nd _hb) (step-squad-registry! reg fp #f intent))
+      (define budget
+        (make-default-fairplay-tactical-budget #:frame frame #:cam-x 92.0 #:cam-y 84.0))
+      (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'reinforce-staging)
+                              (memv (hash-ref unit 'id) (tactical-command-batch-unit-tags b))))
+             (step-squad-micro! reg (make-squad-ability-state) fp views budget (make-order-ledger))))
+    (void (step 4960 '()))
+    (step 4988 (cons unit wave)))
+  (define (cliff x y) (not (= y 110)))
+  (for ([unit (in-list (list ray ground))])
+    (define move (if (eq? unit ray) (march unit #:walk cliff #:wave (list rear)) (march unit)))
+    (check-not-false move)
+    (check-equal? (tactical-command-batch-unit-tags move) (list (hash-ref unit 'id)))
+    (check-equal? (tactical-command-batch-kind move) 'batch-move)
+    (check-true (<= (dist2d (tactical-command-batch-target-x move)
+                            (tactical-command-batch-target-y move) 92.0 84.0)
+                    CONVOY-LINK-DIST-TILES)))
+  (check-false (march ground #:walk cliff))
+  (check-false (march ray #:turrets (list (mk-bldg 'missile-turret 88.0 110.0))))
+  (check-false (march (hash-set ray 'orders (list (hasheq 'ability-id 16))))))
+
 (test-case "W40-2: Active commit blocks >16t mid-map merges (even at 174 sup) & stages convoy 20..26t behind front"
   (define nexuses-6
     (for/list ([bidx (in-range 6)])

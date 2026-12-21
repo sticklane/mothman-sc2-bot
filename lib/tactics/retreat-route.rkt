@@ -8,7 +8,7 @@
          "../sc2-game-constants.rkt")
 
 (provide covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
-         artillery-exit ground-march-step
+         artillery-exit ground-march-step walkable-segment?
          OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
 
 (define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization

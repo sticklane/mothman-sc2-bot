@@ -30,7 +30,8 @@
          "battery-rally.rkt"
          "rally-point.rkt"
          "../plan/opening-muster.rkt"
-         (only-in "retreat-route.rkt" withdrawal-step)
+         (only-in "retreat-route.rkt" withdrawal-step walkable-segment?
+                  quantize-minimap OFFSCREEN-MINIMAP-GRID-TILES)
          "combat-sim.rkt"
          (only-in "detector-cover.rkt" exposing-detector? live-weapon-contact?)
          (only-in "transport-drop-micro.rkt"
@@ -9307,6 +9308,7 @@
                             'outer-base-observer-patrols outer-obs-patrol-alist
                             'proportional-home-peel? proportional-home-peel-active?
                             'home-breach-cluster-count (length breach-clusters)
+                            'reinforcement-link #f
                             'field-fights field-fights
                             'unsafe-crossing? unsafe-crossing?
                             'breached-mineral-lines
@@ -9425,20 +9427,21 @@
               (fl< (dist2d cx cy (car obj-xy) (cdr obj-xy))
                    (dist2d mvx mvy (car obj-xy) (cdr obj-xy)))
               (not (fp-active-enemy-combat-within? fp cx cy CONVOY-INTERDICT-RADIUS))))
+       (define (near-side x y)
+         (define d (flmax OFFBASE-REINF-MERGE-RADIUS (dist2d x y mvx mvy)))
+         (define scale (fl/ OFFBASE-REINF-MERGE-RADIUS d))
+         (define lx (fl+ mvx (fl* scale (fl- x mvx))))
+         (define ly (fl+ mvy (fl* scale (fl- y mvy))))
+         (and (not (corridor-interdicted-3pt? x y lx ly))
+              (not (fp-active-enemy-combat-within? fp lx ly CONVOY-INTERDICT-RADIUS))
+              (cons lx ly)))
        (define convoy-link-xy
          (and (or forward-approach?
                   (and clear-rear-approach? convoy-staged-at-rear-pocket?
                        (eq? (squad-record-state sq) 'stage)
                        (fl<= (dist2d cx cy mvx mvy)
                              (fl+ CONVOY-REAR-STAGING-OFFSET-TILES 3.0)))) ; physics: one minimap cell around the staging point
-              (let* ([dx (fl- cx mvx)] [dy (fl- cy mvy)]
-                     [d (flmax OFFBASE-REINF-MERGE-RADIUS (dist2d cx cy mvx mvy))]
-                     [scale (fl/ OFFBASE-REINF-MERGE-RADIUS d)]
-                     [lx (fl+ mvx (fl* scale dx))]
-                     [ly (fl+ mvy (fl* scale dy))])
-                (and (not (corridor-interdicted-3pt? cx cy lx ly))
-                     (not (fp-active-enemy-combat-within? fp lx ly CONVOY-INTERDICT-RADIUS))
-                     (cons lx ly)))))
+              (near-side cx cy)))
        (define is-caster-excursion-squad?
          (and (eq? sid 'harass-prong-b)
               caster-excursion-squad-active?
@@ -14326,6 +14329,49 @@
        (when local-withdrawal
          (set! ax (car local-withdrawal))
          (set! ay (cdr local-withdrawal)))
+       ;; One forward reinforcement can be a long way from the rest of
+       ;; the staging group. Let it meet the advancing force without
+       ;; releasing the rear wave or changing the squad's retreat point.
+       (when (and (eq? sid 'reinforce-staging) (memq next-state '(regroup stage))
+                  (eq? main-cur-order 'commit) (pair? main-ents-now) (pair? base-pts)
+                  (not (or home-breach? skirmish-mode? main-inner-home-def?
+                           main-cohort-retreat-now? main-engaged-now?
+                           defend-outnumbered-disengage? staging-opening?))
+                  (fl> (min-dist-to-own-bases mvx mvy) OWN-TERRITORY-RADIUS-TILES))
+         (define forward
+           (filter (lambda (e)
+                     (fl> (min-dist-to-own-bases (fp-entry-x e) (fp-entry-y e))
+                          OWN-TERRITORY-RADIUS-TILES))
+                   ents))
+         (when (and (pair? forward) (null? (cdr forward)))
+           (define e (car forward))
+           (define x (fp-entry-x e))
+           (define y (fp-entry-y e))
+           (define d (dist2d x y mvx mvy))
+           (define link
+             (and (fp-entry-combat? e) (fp-entry-ready-ally? e) (not (unit-staging-hold? e))
+                  (fl> d CONVOY-LINK-DIST-TILES)
+                  (fl< d (min-dist-to-own-bases x y))
+                  (near-side x y)))
+           (define tm (hash-ref (squad-registry-tether-map reg) 0 #f))
+           (when (and link (hash? tm))
+             (define tx (quantize-minimap (car link)))
+             (define ty (quantize-minimap (cdr link)))
+             (define steps (exact-ceiling (/ d OFFSCREEN-MINIMAP-GRID-TILES)))
+             (when (and (fl<= (dist2d tx ty mvx mvy) CONVOY-LINK-DIST-TILES)
+                        (or (fp-entry-air? e)
+                            (let ([walk (frame-perception-pathing-ref fp)])
+                              (and walk (walkable-segment? walk x y (fl- tx x) (fl- ty y)))))
+                        (for/and ([i (in-range (add1 steps))])
+                          (define f (/ (exact->inexact i) steps))
+                          (define px (+ x (* f (- tx x))))
+                          (define py (+ y (* f (- ty y))))
+                          ;; Ground pad checks omit dedicated anti-air structures.
+                          (not (or (fp-pad-contested? fp px py CONVOY-LINK-DIST-TILES)
+                                   (and (fp-entry-air? e)
+                                        (fp-enemy-aa-within? fp px py CONVOY-LINK-DIST-TILES))))))
+               (hash-set! (squad-registry-tether-map reg) 0
+                          (hash-set tm 'reinforcement-link (vector (fp-entry-tag e) tx ty)))))))
        (when (eq? sid 'home-defense)
          (define tm (hash-ref (squad-registry-tether-map reg) 0 #f))
          (when (hash? tm)

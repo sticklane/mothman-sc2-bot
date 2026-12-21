@@ -4971,6 +4971,16 @@
     (and (eq? st 'retreat)
          (not home-def-enemy-near-pre?)
          (memq sid '(main-army home-defense harass-prong-a harass-prong-b reinforce-staging))))
+  (define link (and (eq? sid 'reinforce-staging) (hash? nav-meta)
+                    (hash-ref nav-meta 'reinforcement-link #f)))
+  (define meeting?
+    (and link (memq st '(stage regroup))
+         main-sv (eq? (squad-view-state main-sv) 'commit)
+         (not early-wipe-disengage-off?)
+         (memv (vector-ref link 0) tags)
+         (not (unit-busy-in-fp? fp (vector-ref link 0)))
+         (let ([u (fp-ally-unit-by-tag fp (vector-ref link 0))])
+           (not (or (unarmed-caster? u) (immobile-rooted-siege-unit? u))))))
   (when (or urgent-retreat-off? recon-flee-pt)
     (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))
   (define shift-q-rec
@@ -4991,11 +5001,22 @@
   (cond
     [(or (<= rem-offscreen 0)
          (null? tags)
-         (and (eq? sid 'reinforce-staging)
+         (and (eq? sid 'reinforce-staging) (not meeting?)
               (reinforce-sub4-cohort-held? fp tags dist-to-main total-combat-cnt #:retreat? urgent-retreat-off?))
          (< (- frame (squad-record-last-offscreen-frame sq))
             eff-cadence))
      '()]
+    [meeting?
+     ;; Submit the actual local selection. The batcher can combine
+     ;; compatible moves and still owns the single-unit delay and quota.
+     (define b (tactical-command-batch sid 'control-group #f 'batch-move 'move
+                                       (list (vector-ref link 0)) 0
+                                       (vector-ref link 1) (vector-ref link 2) #f))
+     (cond
+       [(batch-redundant-in-ledger? oledger fp b frame) '()]
+       [else
+        (set-squad-record-last-offscreen-frame! sq frame)
+        (list b)])]
     [shift-q-rec
      (define next-item (car (vector-ref shift-q-rec 0)))
      (define rest-pts (cdr (vector-ref shift-q-rec 0)))
