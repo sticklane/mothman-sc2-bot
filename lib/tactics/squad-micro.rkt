@@ -4600,11 +4600,37 @@
        (not (eq? (sim-verdict-recommended-action verdict) 'commit))
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 
+(define (field-plans nav-meta sid)
+  (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
+  (and fields (hash-ref fields sid #f)))
+
+;; Keep the route, but allow return fire if the wing is starting
+;; beside a favorable fight or has come into range on that route.
+(define (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades
+                       #:departing? [departing? #f])
+  (define plans (field-plans nav-meta sid))
+  (define local (and plans (force plans)))
+  (define plan (and local (hash-ref local (car click-tags) #f)))
+  (and plan
+       (for/and ([t (in-list click-tags)])
+         (define u (fp-ally-unit-by-tag fp t))
+         (and u (eq? plan (hash-ref local t #f))
+              (not (unarmed-caster? u))
+              (not (eq? (uh-sym u) 'high-templar))
+              (if departing?
+                  (zero? (hash-ref u 'order-ability-id 0))
+                  (unit-already-moving-within-3.5t? u qx qy))
+              (let-values ([(x y) (uh-xy u qx qy)])
+                (fl> (dist2d x y qx qy) SIM-ENGAGE-HORIZON-TILES))))
+       (for/or ([t (in-list click-tags)])
+         (standoff-shot? fp (fp-ally-unit-by-tag fp t) #f ally-upgrades
+                         #:departing? departing?))
+       (force plan)))
+
 (define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
   ;; Keep the support counted by a local forecast with its shooters.
   ;; A move already in progress cannot be stopped just by omitting a click.
-  (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
-  (define plans (and fields (hash-ref fields sid #f)))
+  (define plans (field-plans nav-meta sid))
   (cond
     [(and plans click)
      (define local (force plans))
@@ -5192,6 +5218,12 @@
                                      (cdr intercept) 0
                                      (quantize-minimap (fp-entry-x (car intercept)))
                                      (quantize-minimap (fp-entry-y (car intercept))) #f)]
+            [(and (eq? sid 'reinforce-staging) (eq? st 'regroup)
+                  (eq? kind 'batch-move) (not force-pure-move?) (not early-wipe-disengage-off?)
+                  click (pair? click-tags)
+                  (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades #:departing? #t))
+             (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
+                                     click-tags 0 qx qy #f)]
             [else
              (and click (pair? click-tags)
                   (tactical-command-batch sid 'control-group #f kind ab-sym click-tags 0 (car click) (cdr click) #f))]))
@@ -6273,7 +6305,8 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
-(define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f])
+(define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f]
+                        #:departing? [departing? #f])
   (define ready? (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))
   ;; A shared Move would cancel a favorable exchange when the whole
   ;; group reloads together. Only protect an ongoing attack in reach.
@@ -6287,11 +6320,12 @@
          (define reach-g (effective-weapon-range p #f ally-upgrades))
          (define reach-a (effective-weapon-range p #t ally-upgrades))
          (define r (sim-unit-profile-radius p))
-         ;; When deciding whether to interrupt a separate melee fight,
-         ;; allow one micro beat to close on a visible melee opponent.
+         ;; Allow one beat to close for a melee exchange or a ranged
+         ;; group starting an Attack-Move alongside a ground fight.
          ;; Actual shots and windups still require current weapon reach.
          (define approach
-           (if (and field? ready? (not (uh-flying? u)) (fl> reach-g 0.0) (fl<= reach-g 1.5))
+           (if (and ready? (not (uh-flying? u)) (fl> reach-g 0.0)
+                    (if departing? (fl> reach-g 1.5) (and field? (fl<= reach-g 1.5)))) ; physics: ranged vs melee
                (fl* (sim-unit-profile-speed p) (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS))
                0.0))
          (fp-grid-ormap-within
@@ -6304,7 +6338,7 @@
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
                  (weapon-in-reach? p (fp-entry-sym ee) (fp-entry-air? ee) d2
-                                   (if (and (fl> approach 0.0) (melee-enemy-entry? ee))
+                                   (if (and (fl> approach 0.0) (or departing? (melee-enemy-entry? ee)))
                                        (fl+ reach-g approach) reach-g)
                                    reach-a)))))))
 
@@ -6520,7 +6554,8 @@
             (fl>= y (fl- vcy hh))
             (fl<= y (fl+ vcy hh))))
 
-     (define (try-emit-point! raw-kind0 raw-ab-sym0 raw-tags raw-tx raw-ty)
+     (define (try-emit-point! raw-kind0 raw-ab-sym0 raw-tags raw-tx raw-ty
+                              #:regroup? [regroup? #f])
        (define force-reinf-move?
          (and (eq? sid 'reinforce-staging) (< (length raw-tags) 4))) ; pro-data: <4-tag high-supply reinforce dispatches via Move
        (define raw-kind (if force-reinf-move? 'batch-move raw-kind0))
@@ -6610,7 +6645,14 @@
           (define selected (if (pair? cg-tags) cg-tags tags))
           (define click-tags
             (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))
-          (define b (tactical-command-batch sid 'control-group #f kind ab-sym
+          (define fire?
+            (and regroup? (eq? sid 'reinforce-staging)
+                 (not early-wipe-disengage-arg?) (not force-reinf-move?)
+                 (pair? click-tags)
+                 (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades)))
+          (define b (tactical-command-batch sid 'control-group #f
+                                            (if fire? 'batch-attack-pos kind)
+                                            (if fire? 'attack ab-sym)
                                             click-tags 0 qx qy #f))
           (when (and (pair? click-tags)
                      (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
@@ -9630,7 +9672,8 @@
                                                 #:nav-meta nav-meta))
           (define tx (if convoy-pace-r (vector-ref convoy-pace-r 0) base-tx))
           (define ty (if convoy-pace-r (vector-ref convoy-pace-r 1) base-ty))
-          (try-emit-point! 'batch-move 'move (map uh-tag rem-units) tx ty)]
+          (try-emit-point! 'batch-move 'move (map uh-tag rem-units) tx ty
+                           #:regroup? (not convoy-pace-r))]
 
          [(retreat)
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally

@@ -64,10 +64,15 @@
     (check-equal? (orders 14 #:left 70.0) '((batch-attack-pos 1 2 3 4 5 10 11 12 13 14)))
     (check-equal? (orders 14 #:order 16) all)))
 
-(define (separate-orders main-foes wing-foes [wing-x 133.5] #:detached? [detached? #f])
+(define (separate-orders main-foes wing-foes [wing-x 133.5] #:detached? [detached? #f]
+                         #:march [march #f] #:raw? [raw? #f])
   (define (fighters n start sym x y hp shield)
     (for/list ([u (in-list (units n start x sym hp))] [i (in-naturals)])
-      (hash-set* u 'y (+ y (* 0.4 i)) 'shield shield 'max-shield shield)))
+      (define fighter (hash-set* u 'y (+ y (* 0.4 i)) 'shield shield 'max-shield shield))
+      (if (and march (eq? sym 'stalker))
+          (hash-set* fighter 'order-ability-id 16
+                     'order-target-x (car march) 'order-target-y (cdr march))
+          fighter)))
   (define fp
     (build-frame-perception
      28
@@ -86,11 +91,17 @@
      (make-tactics-engine-state) fp (make-opponent-world-model 'Zerg) intent
      (make-default-fairplay-tactical-budget
       #:frame 28 #:cam-x 80.0 #:cam-y 90.0 #:max-offscreen-batches 2)))
-  (for/list ([b (in-list (tactics-step-result-command-batches result))])
-    (cons (tactical-command-batch-kind b)
-          (sort (tactical-command-batch-unit-tags b) <))))
+  (define batches (tactics-step-result-command-batches result))
+  (if raw? batches
+      (for/list ([b (in-list batches)])
+        (cons (tactical-command-batch-kind b)
+              (sort (tactical-command-batch-unit-tags b) <)))))
 
 (module+ test
+  (test-case "A retreat stays a Move even when the wing could fire en route"
+    (define b (last (separate-orders 2 0 #:raw? #t)))
+    (define rally (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+    (check-not-false (member '(batch-move 10 11 12 13) (separate-orders 2 1 #:march rally))))
   (test-case "A separate reinforcement squad keeps a favorable volley while the main army fights"
     (define main '((batch-attack-unit 1 2 3 4 5 6 7)))
     (define recall '(batch-move 10 11 12 13))
@@ -153,3 +164,63 @@
     (check-equal? (melee-orders 4.0) (list all))
     (check-equal? (melee-orders 1.3 #:order 16) (list all))
     (check-equal? (melee-orders 1.3 #:foes 9) (list all))))
+
+;; The camera sees the northern bio group, whose control group also
+;; includes a southern wing already marching to the regroup point.
+(define (regroup march #:gap [gap 6.0] #:foes [foes 4] #:cooldown [cooldown 0.0]
+                 #:offscreen? [offscreen? #f])
+  (define (group n start x y sym hp [shield 0.0])
+    (for/list ([u (in-list (units n start x sym hp))] [i (in-naturals)])
+      (define soldier (hash-set* u 'y (+ y (* i 0.7)) 'shield shield 'max-shield shield))
+      (if (and march (<= 30 start 32))
+          (hash-set* soldier 'order-ability-id 16 'weapon-cooldown-frames cooldown
+                     'order-target-x (car march) 'order-target-y (cdr march))
+          soldier)))
+  (define fp
+    (build-frame-perception
+     336
+     (append (group 10 1 73.0 93.0 'marine 45.0)
+             (group 7 11 132.0 146.0 'marine 45.0)
+             (group 2 30 36.0 26.0 'marauder 125.0)
+             (group 4 32 36.0 27.4 'marine 45.0))
+     (group 1 90 33.5 138.5 'command-center 1500.0)
+     (append (group foes 100 (+ 36.0 gap) 26.0 'stalker 80.0 80.0)
+             (group 5 150 136.0 146.0 'stalker 80.0 80.0)
+             (group 7 180 82.0 93.0 'stalker 80.0 80.0))
+     '() #:race 'Terran #:supply-used 29 #:supply-cap 15))
+  (define intent (make-default-macro-tactical-intent
+                  #:primary-objective-xy '(142.5 . 33.5)
+                  #:defend-bases-xy '((33.5 . 138.5)) #:harass-enabled? #f))
+  (define result
+    (step-tactics-engine!
+     (make-tactics-engine-state) fp (make-opponent-world-model 'Protoss) intent
+     (make-default-fairplay-tactical-budget
+      #:frame 336 #:cam-x (if offscreen? 33.5 132.0) #:cam-y (if offscreen? 138.5 146.0)
+      #:focused-squad-id 'reinforce-staging
+      #:max-onscreen-batches 1 #:max-offscreen-batches (if offscreen? 2 0))))
+  (for/list ([b (in-list (tactics-step-result-command-batches result))])
+    (list (tactical-command-batch-kind b)
+          (sort (tactical-command-batch-unit-tags b) <)
+          (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))))
+
+(module+ test
+  (test-case "A camera visit elsewhere lets one marching wing fire on a repeat regroup"
+    (define rally '(39.0 . 135.0))
+    (define move (list (list 'batch-move '(30 31 32 33 34 35) rally)))
+    (check-equal? (regroup rally) (list (list 'batch-attack-pos '(30 31 32 33 34 35) rally)))
+    (check-equal? (regroup #f) '())
+    (check-equal? (regroup '(142.5 . 33.5)) move)
+    (check-equal? (regroup rally #:cooldown 9.0) move)
+    (check-equal? (regroup rally #:gap 10.0) move)
+    (check-equal? (regroup rally #:foes 14) move)))
+
+(module+ test
+  (test-case "An idle wing about to enter range can shoot while regrouping off camera"
+    (define (depart gap foes)
+      (regroup #f #:gap gap #:foes foes #:offscreen? #t))
+    (define main '(batch-move (1 2 3 4 5 6 7 8 9 10) (39.0 . 135.0)))
+    (define regroup-both (list main '(batch-move (30 31 32 33 34 35) (39.0 . 135.0))))
+    (check-equal? (depart 7.5 2)
+                  (list main '(batch-attack-pos (30 31 32 33 34 35) (39.0 . 135.0))))
+    (check-equal? (depart 10.0 2) regroup-both)
+    (check-equal? (depart 7.5 14) regroup-both)))
