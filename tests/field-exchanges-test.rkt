@@ -529,7 +529,8 @@
                     #:second-tank? [second? #f] #:escort [escort 16]
                     #:previous-x [old-x #f] #:elapsed [elapsed 4] #:rally [rally 150.0]
                     #:home? [home? #f] #:gun-x [gun-x #f] #:packing? [packing? #f]
-                    #:single? [single? #f] #:report [report void])
+                    #:single? [single? #f] #:report [report void] #:held [held #f]
+                    #:unit [unit 'marine])
       (define sid 'reinforce-staging)
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -549,6 +550,10 @@
       ;; establish that the tank is actually deploying.
       (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 6 336)
       (when second? (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 14 336))
+      (define ledger (make-order-ledger))
+      (when held
+        (for ([t '(1 2 3 4 5 6)])
+          (order-ledger-record-issued! ledger t 'hold-position 'hold-position #:frame (- 344 held))))
       (define fp
         (build-frame-perception
          344 (append (units 5 1 45.0 'marine 45.0 escort)
@@ -559,7 +564,7 @@
                      (if second? (units 1 14 110.0 'siege-tank 175.0 388)
                          (units 1 14 112.0 'marine 45.0 16)))
          (if home? (units 1 200 39.0 'command-center 1500.0) '())
-         (append (units 5 100 x 'marine 45.0)
+         (append (units 5 100 x unit 45.0)
                      (units 5 110 116.0 'marine 45.0))
          '() #:race 'Terran
          #:previous (and old-x
@@ -573,7 +578,7 @@
                       (make-default-fairplay-tactical-budget
                        #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:focused-squad-id sid
                        #:max-onscreen-batches 0 #:max-offscreen-batches 1)
-                      (make-order-ledger)))])
+                      ledger))])
         (report b)
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
     (check-equal? (orders) '((batch-attack-pos 1 2 3 4 5 6)))
@@ -598,6 +603,30 @@
     (check-equal? (orders #:gun-x 40.0 #:enemy 36.0) move)
     (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:state 'retreat) move)
     (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:escort 0) move)
+    ;; Wait only outside tank range. An incoming enemy can cross the
+    ;; gun's range before the escort gets its own first shot.
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0
+                          #:report (lambda (b)
+                                     (check-equal? (target b) '(#f . #f))
+                                     (check-true (assert-disjoint-squad-commands! #f (list b)))))
+                  '((batch-hold 1 2 3 4 5 6)))
+    (define remote-only '((batch-move 10 11 12 13 14)))
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 80) remote-only)
+    (check-equal? (orders #:gun-x 35.0 #:enemy 52.0 #:unit 'stalker) screen)
+    (check-equal? (orders #:gun-x 35.0 #:enemy 52.0 #:unit 'stalker #:escort 18 #:held 80) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:previous-x 53.5 #:escort 18 #:held 152) remote-only)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:previous-x 55.5 #:escort 18 #:held 80) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 300) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.5) remote-only)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.0) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 53.0 #:escort 18 #:held 300 #:previous-x 53.5 #:elapsed 20) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 80 #:packing? #t) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18 #:held 80 #:state 'retreat) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 56.0 #:escort 18) move)
+    (for ([bad (list (tactical-command-batch 'main-army 'control-group #f 'batch-hold 'hold-position '(1) 0 5.0 2.0 #f)
+                     (tactical-command-batch 'main-army 'control-group #f 'batch-hold 'hold-position '(1) 9 #f #f #f)
+                     (tactical-command-batch 'main-army 'viewport-box #f 'batch-hold 'hold-position '(1) 0 #f #f #f))])
+      (check-exn exn:fail? (lambda () (assert-disjoint-squad-commands! #f (list bad)))))
     (check-equal? (orders #:order 16) move)
     ;; A routine rally through the enemy must not cancel an existing
     ;; volley. A retreat or a route away from the enemy still takes it.

@@ -275,6 +275,12 @@
     (unless (tactical-command-batch-requires-viewport? b)
       (unless (or (and (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-move))
                        (zero? (tactical-command-batch-target-tag b)))
+                  (and (eq? (tactical-command-batch-kind b) 'batch-hold)
+                       (eq? (tactical-command-batch-ability-sym b) 'hold-position)
+                       (eq? (tactical-command-batch-selection-mode b) 'control-group)
+                       (zero? (tactical-command-batch-target-tag b))
+                       (not (tactical-command-batch-target-x b))
+                       (not (tactical-command-batch-target-y b)))
                   (eq? (tactical-command-batch-kind b) 'batch-ability-no-target))
         (error 'assert-disjoint-squad-commands!
                "illegal off-screen targeted command ~a in squad ~a"

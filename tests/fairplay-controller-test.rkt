@@ -5223,6 +5223,35 @@
     (check-equal? (hash-ref (hash-ref aud-b6 'metrics) 'short_dwell_violations) 0)
     (check-equal? (hash-ref (hash-ref aud-b6 'metrics) 'offscreen_viewport_violations) 0))
 
+  (test-case "An offscreen Hold can only reach the Marines already on a control group"
+    (define profile (make-pro-fairplay-profile 'Terran))
+    (define tags '(1 2 3 4 5 6))
+    (define fp
+      (build-frame-perception
+       200 (cons (hash 'id 7 'type 'siege-tank-sieged 'x 94.0 'y 72.0 'hp 175 'max-hp 175)
+                 (for/list ([t tags])
+                   (hash 'id t 'type 'marine 'x (+ 96.0 t) 'y 72.0 'hp 45 'max-hp 45)))
+       '() '() '() #:race 'Terran))
+    (define intent
+      (tactical-batch->intent-cmd
+       (tactical-command-batch 'reinforce-staging 'control-group #f 'batch-hold 'hold-position
+                               tags 0 #f #f #f)))
+    (define (issue members expected-events)
+      (define ctrl (make-human-attention-controller #:profile profile #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+      (when members (attention-controller-bind-control-group! ctrl 1 members))
+      (define result (step-human-attention-controller! ctrl fp 200 (list intent)))
+      (check-false (fairplay-step-result-wire-camera-action result))
+      (check-equal? (fairplay-telemetry-total-replay-apm-events (fairplay-step-result-telemetry result))
+                    expected-events)
+      (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands result))])
+        (list (fairplay-unit-cmd-ability-id cmd) (fairplay-unit-cmd-target-kind cmd)
+              (fairplay-unit-cmd-unit-tags cmd))))
+    (check-equal? (issue #f 0) '())
+    ;; One recall and one Hold, with the sixth Marine still unselected.
+    (check-equal? (issue '(1 2 3 4 5) 2) '((18 none (1 2 3 4 5))))
+    ;; Tab cannot restrict Hold. Isolate the Marines by portrait first.
+    (check-equal? (issue '(1 2 3 4 5 7) 3) '((18 none (1 2 3 4 5)))))
+
   (test-case "Wave 39 (d): Bound-CG off-screen mode-unroot & Prism-phase hotkeys (390, 2560, 2110, 2097, 1528, 1530) at 0 SPM"
     (for ([ab-id '(390 1528 1530 2097 2110 2560)])
       (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id))

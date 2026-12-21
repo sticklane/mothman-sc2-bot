@@ -4760,38 +4760,76 @@
          (and (not (memq (uh-sym u) '(siege-tank siege-tank-sieged)))
               (standoff-shot? fp u #f ally-upgrades #:toward (cons qx qy))))))
 
-;; A deployed gun stays behind when its control group gets a Move.
-;; Let the moving screen fire if the rally crosses a hostile ground line
-;; while the screen is still within supporting range.
+;; A deployed gun stays behind when its group moves. Let its escort
+;; fire on a crossing, or wait for the enemy to enter the gun's range.
+(define (screen-action fp u qx qy upgrades #:closing-only? [closing-only? #f])
+  (define profile (lookup-sim-unit-profile 'siege-tank-sieged))
+  (define radius (sim-unit-profile-gnd-range profile))
+  (define-values (x y) (uh-xy u qx qy))
+  (define escort (lookup-sim-unit-profile (uh-mode-sym u)))
+  (define reach (effective-weapon-range escort #f upgrades))
+  (define distance (dist2d x y qx qy))
+  (define gun
+    (and (fl> reach 1.5) (fl> distance SIM-ENGAGE-HORIZON-TILES) ; physics: ranged escort
+         (fp-grid-nearest
+          (frame-perception-ally-all-grid fp) x y radius
+          #:pred (lambda (g)
+                   (and (eq? (fp-entry-sym g) 'siege-tank-sieged)
+                        (not (memv (hash-ref (fp-entry-unit g) 'order-ability-id 0)
+                                   '(388 390)))))))) ; physics: mode change
+  (define enemy
+    (and gun
+         (fp-grid-nearest
+          (frame-perception-enemy-all-grid fp) x y radius
+          #:pred (lambda (e)
+                   (define ex (fp-entry-x e))
+                   (define ey (fp-entry-y e))
+                   (and (not (fp-entry-air? e)) (live-weapon-contact? e)
+                        (unit-can-hit-ground? (fp-entry-unit e))
+                        (can-unit-attack-entry? u e x y)
+                        (fl< (dist2d ex ey qx qy) distance)
+                        (fl<= (point-segment-dist-sq ex ey x y qx qy) (fl* reach reach)))))))
+  (and enemy
+       (let* ([ex (fp-entry-x enemy)] [ey (fp-entry-y enemy)]
+              [dx (fl- ex (fp-entry-x gun))] [dy (fl- ey (fp-entry-y gun))]
+              [foe (lookup-sim-unit-profile (uh-mode-sym (fp-entry-unit enemy)))]
+              [ux (fl- x ex)] [uy (fl- y ey)]
+              [gap2 (fl+ (fl* ux ux) (fl* uy uy))]
+              [motion (hash-ref (frame-perception-enemy-motion fp) (fp-entry-tag enemy) #f)]
+              [approach (and motion (<= (fp-motion-loops motion) ONSCREEN-MICRO-BEAT-FRAMES)
+                             (fl+ (fl* ux (fp-motion-dx motion)) (fl* uy (fp-motion-dy motion))))])
+         (cond
+           ;; Do not wait while the opponent leaves or fires unanswered.
+           [(or (and closing-only? (not (and approach (fl> approach 0.0))))
+                (and approach (fl< approach 0.0))
+                (and (weapon-in-reach? foe (uh-sym u) #f gap2 (current-ground-range foe) (current-air-range foe))
+                     (not (weapon-in-reach? escort (fp-entry-sym enemy) #f gap2 reach
+                                            (effective-weapon-range escort #t upgrades)))))
+            'follow]
+           [(or (weapon-in-reach? profile (fp-entry-sym enemy) #f
+                                  (fl+ (fl* dx dx) (fl* dy dy)) radius 0.0)
+                (not (zero? (hash-ref (fp-entry-unit gun) 'order-ability-id 0)))) 'fire]
+           [else 'wait]))))
+
 (define (screen-crossing? fp wing qx qy upgrades)
-  (define radius (sim-unit-profile-gnd-range (lookup-sim-unit-profile 'siege-tank-sieged)))
   (define units (for/list ([t (in-list wing)]) (fp-ally-unit-by-tag fp t)))
   (and (for/and ([u (in-list units)])
          (and u (not (uh-flying? u)) (not (unarmed-caster? u))
               (memv (hash-ref u 'order-ability-id 0) '(16 3794)))) ; physics: Move
-       (for/or ([u (in-list units)])
-         (define-values (x y) (uh-xy u qx qy))
-         (define reach (effective-weapon-range (lookup-sim-unit-profile (uh-mode-sym u)) #f upgrades))
-         (and (fl> reach 1.5) ; physics: ranged escort
-              (fl> (dist2d x y qx qy) SIM-ENGAGE-HORIZON-TILES)
-              (fp-grid-ormap-within
-               (frame-perception-ally-all-grid fp) x y radius
-               (lambda (gun d2)
-                 (and (eq? (fp-entry-sym gun) 'siege-tank-sieged)
-                      (not (memv (hash-ref (fp-entry-unit gun) 'order-ability-id 0)
-                                 '(388 390)))))) ; physics: mode change
-              (fp-grid-ormap-within
-               (frame-perception-enemy-all-grid fp) x y radius
-               (lambda (e d2)
-                 (define ex (fp-entry-x e))
-                 (define ey (fp-entry-y e))
-                 (and (not (fp-entry-air? e)) (live-weapon-contact? e)
-                      (not (fp-entry-hallucination? e))
-                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
-                      (unit-can-hit-ground? (fp-entry-unit e))
-                      (can-unit-attack-entry? u e x y)
-                      (fl< (dist2d ex ey qx qy) (dist2d x y qx qy))
-                      (fl<= (point-segment-dist-sq ex ey x y qx qy) (fl* reach reach)))))))))
+       (for/or ([u (in-list units)]) (screen-action fp u qx qy upgrades))))
+
+;; Use the confirmed order age. A stationary opponent cannot stall the
+;; rally longer than the time to cross the local engagement area.
+(define (keep-screen? fp ledger u click upgrades)
+  (define order (and (in-progress-order-ledger? ledger)
+                     (order-ledger-unit-active-order ledger (uh-tag u))))
+  (and order (eq? (tracked-order-kind order) 'hold-position)
+       (let ([age (- (frame-perception-frame fp) (tracked-order-issued-frame order))]
+             [speed (sim-unit-profile-speed (lookup-sim-unit-profile (uh-mode-sym u)))])
+         (and (>= age 0) (fl> speed 0.0)
+              (memq (screen-action fp u (car click) (cdr click) upgrades
+                                   #:closing-only? (>= (* age speed) (* SC2-FASTER-FPS SIM-ENGAGE-HORIZON-TILES)))
+                    '(fire wait))))))
 
 ;; A shared minimap order can cover multiple contacts. Include only
 ;; wings that would independently take this same shot on this route.
@@ -4812,7 +4850,7 @@
              wing))
          (and (pair? ready) (append* ready)))))
 
-(define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades #:rally? [rally? #f])
+(define (field-click-tags fp oledger nav-meta sid eff-tags click ally-upgrades #:rally? [rally? #f])
   ;; Keep the support counted by a local forecast with its shooters.
   ;; A move already in progress cannot be stopped just by omitting a click.
   (define plans (field-plans nav-meta sid))
@@ -4825,6 +4863,10 @@
        (for ([t (in-list eff-tags)])
          (define plan (hash-ref local t #f))
          (define u (and plan (fp-ally-unit-by-tag fp t)))
+         (when (and u rally? (eqv? (hash-ref u 'order-ability-id 0) 18) ; physics: Hold Position
+                    (keep-screen? fp oledger u click ally-upgrades))
+           (hash-set! participating t plan)
+           (hash-set! holding plan #t))
          (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack
            (define-values (x y) (uh-xy u -999.0 -999.0))
            ;; A routine regroup can take the line out of the fight even
@@ -5402,7 +5444,7 @@
               (cons qx qy)))
         (define selected
           (if early-wipe-disengage-off? eff-tags
-              (field-click-tags fp nav-meta sid eff-tags click ally-upgrades
+              (field-click-tags fp oledger nav-meta sid eff-tags click ally-upgrades
                                 #:rally? (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
                                               (not movement-required?) (not urgent-retreat-off?)
                                               (not cohort-retreat-off?)))))
@@ -5435,6 +5477,14 @@
                                      (cdr intercept) 0
                                      (quantize-minimap (fp-entry-x (car intercept)))
                                      (quantize-minimap (fp-entry-y (car intercept))) #f)]
+            [(and firing-wing
+                  (for/and ([t (in-list firing-wing)])
+                    (define u (fp-ally-unit-by-tag fp t))
+                    (and (memv (hash-ref u 'order-ability-id 0) '(16 3794)) ; physics: Move
+                         (not (unit-already-moving-within-3.5t? u qx qy))
+                         (eq? (screen-action fp u qx qy ally-upgrades) 'wait))))
+             (tactical-command-batch sid 'control-group #f 'batch-hold 'hold-position
+                                     firing-wing 0 #f #f #f)]
             [firing-wing
              (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
                                      firing-wing 0 qx qy #f)]
@@ -5460,9 +5510,11 @@
                (batch-redundant-in-ledger? oledger fp batch frame))
            '()]
           [else
-           (set-squad-record-last-offscreen-frame! sq frame)
-           (set-squad-record-last-offscreen-x! sq (tactical-command-batch-target-x batch))
-           (set-squad-record-last-offscreen-y! sq (tactical-command-batch-target-y batch))
+           ;; Hold uses a hotkey, so the last minimap click stays valid.
+           (unless (eq? (tactical-command-batch-kind batch) 'batch-hold)
+             (set-squad-record-last-offscreen-frame! sq frame)
+             (set-squad-record-last-offscreen-x! sq (tactical-command-batch-target-x batch))
+             (set-squad-record-last-offscreen-y! sq (tactical-command-batch-target-y batch)))
            ;; Queue 1..2 distinct shift-queued follow-up waypoints (queue? = #t on T+4f, T+8f) for recon-scout / harass-prong-a!
            (when (and (memq sid '(recon-scout harass-prong-a))
                       (eq? kind 'batch-move)
@@ -6934,7 +6986,7 @@
           (define click-tags
             (if early-wipe-disengage-arg? selected
                 (withdrawal-selection
-                 (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades
+                 (field-click-tags fp oledger nav-meta sid selected (cons qx qy) ally-upgrades
                                    #:rally? (and regroup? (eq? sid 'reinforce-staging))))))
           (define firing-wing
             (and regroup? (eq? sid 'reinforce-staging)
@@ -6999,7 +7051,7 @@
             ;; During minimap cooldown the short viewport step still
             ;; serves the distant objective. Check the full destination.
             (define moving-tags
-              (field-click-tags fp nav-meta sid tags (cons tx ty) ally-upgrades
+              (field-click-tags fp oledger nav-meta sid tags (cons tx ty) ally-upgrades
                                 #:rally? (and regroup? (eq? sid 'reinforce-staging)
                                               (not early-wipe-disengage-arg?))))
             (define step-tags
