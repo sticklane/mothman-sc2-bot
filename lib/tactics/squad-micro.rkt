@@ -4656,6 +4656,41 @@
                              (or pending? awaiting?))))))
          (>= (count following? tags) (* REDUNDANT-BATCH-QUORUM (length tags))))))
 
+(define (artillery-retreat-tags fp sv tags tx ty)
+  ;; A turn that opens space for one wing can send the other through
+  ;; the gun. Only split a withdrawal when some walkers can already
+  ;; move away and others would cross the gun's perpendicular plane.
+  (define cx (squad-view-centroid-x sv))
+  (define cy (squad-view-centroid-y sv))
+  (define gun
+    (and fp (pair? tags) (pair? (cdr tags))
+         (fp-grid-nearest
+          (frame-perception-enemy-all-grid fp) cx cy 13.0 ; physics: sieged tank ground range
+          #:pred (lambda (e)
+                   (and (not (fp-entry-hallucination? e))
+                        (let ([r (sim-unit-profile-gnd-range (lookup-sim-unit-profile (fp-entry-sym e)))])
+                          (and (fl>= r 9.0) ; physics: artillery threshold used by the retreat planner
+                               (fl<= (dist2d cx cy (fp-entry-x e) (fp-entry-y e)) r))))))))
+  (cond
+    [(not gun) tags]
+    [else
+     (define gx (fp-entry-x gun))
+     (define gy (fp-entry-y gun))
+     (define opening? #f)
+     (define (same-side? tag)
+       (define u (fp-ally-unit-by-tag fp tag))
+       (cond
+         [(or (not u) (uh-flying? u)) #t]
+         [else
+          (define-values (x y) (uh-xy u cx cy))
+          (define dx (fl- x gx))
+          (define dy (fl- y gy))
+          (when (fl> (fl+ (fl* dx (fl- tx x)) (fl* dy (fl- ty y))) 0.0)
+            (set! opening? #t))
+          (fl>= (fl+ (fl* dx (fl- tx gx)) (fl* dy (fl- ty gy))) 0.0)]))
+     (define kept (filter same-side? tags))
+     (if opening? kept tags)]))
+
 ;; A minimap move can pick up aircraft outside the camera. A ground
 ;; withdrawal must not reverse a flyer's escape from local anti-air fire.
 (define (compatible-retreat? ability-st fp tag frame tx ty)
@@ -5545,8 +5580,12 @@
                                      click-tags 0 qx qy #f)]
             [else
              (and click (pair? click-tags)
-                  (tactical-command-batch sid 'control-group #f kind ab-sym click-tags 0
-                                          (car (or local-step click)) (cdr (or local-step click)) #f))]))
+                  (let* ([point (or local-step click)]
+                         [moving (if urgent-retreat-off?
+                                     (artillery-retreat-tags fp sv click-tags (car point) (cdr point))
+                                     click-tags)])
+                    (tactical-command-batch sid 'control-group #f kind ab-sym moving 0
+                                            (car point) (cdr point) #f)))]))
         (cond
           [(or (not batch)
                (straggler-batch-suppressed? fp sid (tactical-command-batch-kind batch)
@@ -6908,7 +6947,7 @@
             (lambda (u) (or (unit-can-hit-air? u) (unit-can-hit-ground? u)))]
            [(uh-flying? target) unit-can-hit-air?]
            [else unit-can-hit-ground?]))
-       (define btags
+       (define eligible
          (filter (lambda (t)
                    (and (tag-owned-by-squad? t b-sid)
                         (not (hash-has-key? acted-tags t))
@@ -6921,6 +6960,11 @@
                             (let ([u (fp-ally-unit-by-tag fp t)])
                               (and u (compatible-weapon? u))))))
                  raw-btags))
+       (define btags
+         (if (eq? (tactical-command-batch-ability-sym b) 'urgent-retreat)
+             (artillery-retreat-tags fp sv eligible (tactical-command-batch-target-x b)
+                                     (tactical-command-batch-target-y b))
+             eligible))
        (define eff-b
          (if (= (length btags) (length raw-btags))
              b
@@ -10345,9 +10389,14 @@
                             req-art-standoff))
                   (define ex (fp-entry-x clearance-source))
                   (define ey (fp-entry-y clearance-source))
-                  (let* ([dx (fl- scx ex)]
-                         [dy (fl- scy ey)]
-                         [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                  ;; A surround can put the centroid directly on the gun.
+                  ;; Use the retreat anchor to break the tie.
+                  (define centered? (and (fl= scx ex) (fl= scy ey)))
+                  (let* ([dx (fl- (if centered? anchor-x scx) ex)]
+                         [dy (fl- (if centered? anchor-y scy) ey)]
+                         [d (if (and (fl= dx 0.0) (fl= dy 0.0))
+                                1.0
+                                (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
                          [rtx (clamp-playable (fl+ ex (fl* (fl+ req-art-standoff 1.5) (fl/ dx d))))] ; physics: +1.5t minimap-quantization cushion
                          [rty (clamp-playable (fl+ ey (fl* (fl+ req-art-standoff 1.5) (fl/ dy d))))]) ; physics: +1.5t minimap-quantization cushion
                     (values rtx rty))]

@@ -1194,6 +1194,27 @@
      (check-equal? (sort (append-map tactical-command-batch-unit-tags retreat) <)
                    (range 1 13)))
 
+   (test-case "An artillery exit cannot drag the far wing across the gun"
+     (define (orders cam direction gun-x)
+       (retreat-orders cam (list (mk-unit 91002 'colossus gun-x 88.0))
+                       #:anchor (cons (+ 76.0 (* direction 44.0)) 88.0)
+                       #:type 'marine
+                       #:prepare (lambda (u)
+                                   (hash-set u 'x (if (odd? (hash-ref u 'tag)) 70.0 82.0)))))
+     (for* ([cam '(#t #f)] [direction '(-1.0 1.0)])
+       (define split (orders cam direction 76.0))
+       (check-equal? (map tactical-command-batch-kind split) '(batch-move))
+       (define move (car split))
+       (check-true (> (* direction (- (tactical-command-batch-target-x move) 76.0)) 0.0))
+       (define left? (< (tactical-command-batch-target-x move) 76.0))
+       (check-equal? (sort (tactical-command-batch-unit-tags move) <)
+                     (for/list ([tag (in-range 68101 68113)] #:when (eq? (odd? tag) left?)) tag))
+       (define near-center (car (orders cam direction (- 76.0 (* direction 0.25)))))
+       (check-true (> (* direction (- (tactical-command-batch-target-x near-center) 76.0)) 6.0))
+       (check-equal? (length (tactical-command-batch-unit-tags near-center)) 6)
+       (define together (orders cam direction (- 76.0 (* direction 9.0))))
+       (check-equal? (length (tactical-command-batch-unit-tags (car together))) 12)))
+
    (test-case "A retreat under artillery fire needs a walkable exit"
      (define (orders walk #:flying? [flying? #f] #:ready [ready 12]
                      #:enemy-x [enemy-x 80.0] #:order [order 0])
