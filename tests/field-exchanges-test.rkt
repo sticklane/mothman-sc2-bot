@@ -25,12 +25,14 @@
 ;; Two wings on the same control group, off camera. Only the first
 ;; Marine on the left is in range when the others are behind him.
 (define (orders right-foes #:left [left 63.0] #:order [order 0]
+                #:death-frame [death-frame #f] #:ordered [ordered 0]
                 #:reload-target [target #f]
                 #:attack-point [point #f]
                 #:support [support 60.0] #:budget [budget 1])
   (define front (first (units 1 1 60.0 'marine 45.0 order)))
   (define army (append (list (if target
                                 (hash-set* front 'engaged-target-tag target
+                                           'order-target-id ordered
                                            'order-target-x (and point (car point))
                                            'order-target-y (and point (cdr point))
                                            'weapon-cooldown-frames 10.0)
@@ -43,9 +45,14 @@
   (define intent (make-default-macro-tactical-intent
                   #:primary-objective-xy '(155.0 . 151.0)
                   #:defend-bases-xy '((35.0 . 25.0)) #:harass-enabled? #f))
+  (define model (make-opponent-world-model 'Zerg))
+  (when death-frame
+    (step-opponent-world-model! model (hasheq 'frame death-frame 'our-race 'Terran
+                                              'enemy-race 'Zerg 'enemy-units enemy
+                                              'dead-unit-tags '(999))))
   (define result
     (step-tactics-engine!
-     (make-tactics-engine-state) fp (make-opponent-world-model 'Zerg) intent
+     (make-tactics-engine-state) fp model intent
      (make-default-fairplay-tactical-budget
       #:frame 3000 #:cam-x 35.0 #:cam-y 25.0 #:max-offscreen-batches budget)))
   (for/list ([b (in-list (tactics-step-result-command-batches result))])
@@ -71,6 +78,14 @@
     (check-equal? (reload 0) all "No target or attack point to protect")
     (check-equal? (reload 150) all "The engaged enemy is at the other front")
     (check-equal? (reload 999) all "Lost sight of the engaged enemy")
+    (define (retarget frame ordered [gap 63.0])
+      (orders 14 #:order 23 #:support 56.0 #:left gap #:reload-target 999
+              #:ordered ordered #:death-frame frame))
+    (check-equal? (retarget 3000 999) withdraw "A second target is in range on the kill frame")
+    (check-equal? (retarget 3000 0) withdraw)
+    (check-equal? (retarget 2996 999) all "No stale kill reports")
+    (check-equal? (retarget 3000 150) all "Respect a different explicit target")
+    (check-equal? (retarget 3000 999 66.5) (reload 999 23 66.5))
     (check-equal? (reload 100 23 66.5) '((batch-attack-pos 1 2 3 4 5 10 11 12 13 14))
                   "The target has left Marine range, so the group can join the other attack")
     (check-equal? (reload 100 16) all "A Move order will continue carrying the wing away"))
@@ -284,6 +299,7 @@
       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
       (hash-set! (squad-registry-tether-map reg) 0
                  (hasheq 'cohort-retreat-latched? latched?
+                         'local-kill? (lambda (tag) (eqv? tag 999))
                          'cohort-retreat-sids (if latched? (list sid) '())
                          'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
                                                           (values t (if (< t 10) left right)))))))
@@ -331,6 +347,9 @@
       (check-equal? (volley sym edge #:winning? #f) leave)
       (check-equal? (volley sym edge #:emergency? #t) leave)
       (check-equal? (volley sym edge #:target 110) leave)
+      (check-equal? (volley sym edge #:target 999) '() "Retain fire through a confirmed kill")
+      (check-equal? (volley sym edge #:target 999 #:winning? #f) leave)
+      (check-equal? (volley sym edge #:target 999 #:emergency? #t) leave)
       (check-equal? (volley sym 3.0) leave "Still kite when the target stays in range"))
     (check-equal? (withdraw 51.7) '())
     (check-equal? (withdraw #f) leave)

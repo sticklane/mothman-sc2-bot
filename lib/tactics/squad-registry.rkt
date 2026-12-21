@@ -9312,6 +9312,7 @@
                             'home-breach-cluster-count (length breach-clusters)
                             'reinforcement-link #f
                             'field-fights field-fights
+                            'local-kill? local-kill?
                             'unsafe-crossing? unsafe-crossing?
                             'breached-mineral-lines
                             (for/list ([cl (in-list breach-clusters)]

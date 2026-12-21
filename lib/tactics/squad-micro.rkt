@@ -4903,6 +4903,7 @@
              (define crossing (and rally? (not (uh-flying? u)) click))
              (when (and (not (hash-has-key? holding plan))
                         (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t
+                                        #:local-kill? (hash-ref nav-meta 'local-kill? #f)
                                         #:forecast plan #:toward crossing))
                (hash-set! holding plan #t))))))
      (if (zero? (hash-count holding)) eff-tags
@@ -6626,10 +6627,18 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
+;; An attack can still name a target on its death frame. Allow the
+;; next visible target in range only when the kill was reported.
+(define (finished-target? u tag local-kill?)
+  (and local-kill? (exact-positive-integer? tag)
+       (let ([ordered (hash-ref u 'order-target-id 0)])
+         (or (eqv? ordered 0) (eqv? ordered tag)))
+       (local-kill? tag)))
+
 ;; The camera may leave before the next volley. Preserve an active
 ;; attack on the last ranged opponent when a shared kite step would
 ;; put the entire group out of reach in a favorable exchange.
-(define (keep-field-volley? units enemies kx ky upgrades)
+(define (keep-field-volley? units enemies kx ky upgrades local-kill?)
   (and (pair? enemies) (null? (cdr enemies))
        (let ([e (car enemies)])
          (and (not (melee-enemy-entry? e))
@@ -6641,7 +6650,8 @@
                 (define (in-reach? x y)
                   (weapon-in-reach? p (fp-entry-sym e) (fp-entry-air? e)
                                     (+ (sqr (- x (fp-entry-x e))) (sqr (- y (fp-entry-y e)))) g a))
-                (and (eqv? (hash-ref u 'engaged-target-tag #f) (fp-entry-tag e))
+                (define engaged (hash-ref u 'engaged-target-tag #f))
+                (and (or (eqv? engaged (fp-entry-tag e)) (finished-target? u engaged local-kill?))
                      (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack
                      (in-reach? x y) (not (in-reach? kx ky))))))))
 
@@ -6678,6 +6688,7 @@
               (closing-into-range? fp ee p x y g a)))))
 
 (define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f]
+                        #:local-kill? [local-kill? #f]
                         #:forecast [forecast #f]
                         #:toward [toward #f]
                         #:departing? [departing? #f])
@@ -6695,6 +6706,7 @@
          (eqv? (hash-ref u 'order-target-id 0) 0)
          (real? (hash-ref u 'order-target-x #f))
          (real? (hash-ref u 'order-target-y #f))))
+  (define retarget? (finished-target? u engaged local-kill?))
   (and (or ready? (exact-positive-integer? engaged) reloading-point?)
        (let-values ([(x y) (uh-xy u -999.0 -999.0)])
          (define p (lookup-sim-unit-profile (uh-mode-sym u)))
@@ -6713,7 +6725,7 @@
           (frame-perception-enemy-all-grid fp) x y
           (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
-            (and (or ready? reloading-point? (= engaged (fp-entry-tag ee)))
+            (and (or ready? reloading-point? retarget? (= engaged (fp-entry-tag ee)))
                  (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
@@ -6724,7 +6736,7 @@
                                    (fl+ reach-g approach) reach-g)
                                reach-a)])
                    (or (and shot? (if forecast (force forecast) (not toward)))
-                       (and toward (not reloading-point?)
+                       (and toward (not reloading-point?) (not retarget?)
                             (or (not forecast) (fl> reach-g 1.5)) ; physics: a ranged line can wait for a shot
                             (not (fp-entry-air? ee)) (unit-can-hit-ground? (fp-entry-unit ee))
                             (fl> (fl+ (fl* (fl- (fp-entry-x ee) x) (fl- (car toward) x))
@@ -9310,7 +9322,8 @@
                          (memq (uh-sym u) '(stalker adept immortal)))
                        (battery-kite-waypoint fp enemy-entries mcx mcy kx ky SHARED-KITE-STEP-TILES))))
             (unless (and holding-field? (not step) (fl= kx kx0) (fl= ky ky0)
-                         (keep-field-volley? final-cooling-units enemy-entries kx ky ally-upgrades))
+                         (keep-field-volley? final-cooling-units enemy-entries kx ky ally-upgrades
+                                             (hash-ref nav-meta 'local-kill? #f)))
               (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
                                (if step (car step) kx) (if step (cdr step) ky)))]))
 
@@ -10108,7 +10121,8 @@
                                  p (fp-entry-sym raider) #t
                                  (+ (sqr (- (fp-entry-x raider) x)) (sqr (- (fp-entry-y raider) y)))
                                  0.0 (fl+ (effective-weapon-range p #t ally-upgrades) step)))))
-                    (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t)))
+                    (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t
+                                    #:local-kill? (hash-ref nav-meta 'local-kill? #f))))
               (force plan)))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
