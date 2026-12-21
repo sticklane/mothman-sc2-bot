@@ -1687,6 +1687,10 @@
   (define (source-visit it ax ay)
     (and fp-live-units?
          (or (set-member? construction-abilities (intent-cmd-ability-id it))
+             ;; Resuming a halted structure also needs a selected builder.
+             (and (eq? (intent-cmd-source it) 'macro-build)
+                  (= (intent-cmd-ability-id it) 1) ; physics: SMART
+                  (eq? (intent-cmd-target-kind it) 'unit))
              (= (intent-cmd-ability-id it) 3678)) ; physics: land a lifted building
          (for/or ([t (in-list (intent-cmd-unit-tags it))]
                   #:unless (set-member? pre-bound t))
