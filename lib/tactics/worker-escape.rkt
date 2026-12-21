@@ -80,6 +80,21 @@
   (define (near? h x y)
     (<= (distance x y (hash-ref h 'x) (hash-ref h 'y)) SC2-BASE-RESOURCE-RADIUS))
   (define breach-radius 16.0) ; physics: mineral defense breach perimeter
+  ;; A local shelter can come under fire after the original evacuation
+  ;; has finished. Recheck idle workers even without a pending return.
+  (define (weapon-at x y)
+    (define (in-range? e)
+      (define sym (fp-entry-sym e))
+      (and (armed? e)
+           (not (hash-ref (fp-entry-unit e) 'snapshot? #f))
+           (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+           (let* ([weapon (sc2-unit-combat-stats sym)]
+                  [edge (- (distance x y (fp-entry-x e) (fp-entry-y e))
+                           (hash-ref weapon 'radius) (unit-collision-radius 'drone))])
+             (and (<= edge (hash-ref weapon 'ground-range))
+                  ;; physics: a deployed tank cannot shoot inside two tiles.
+                  (or (not (eq? sym 'siege-tank-sieged)) (>= edge 2.0))))))
+    (fp-grid-nearest grid x y breach-radius #:include-bldgs? #f #:pred in-range?))
   (define (transfer-threat w ab x y tx ty)
     (define (nearby? e leaving?)
       ;; Long-range weapons can fire before the normal perimeter gives
@@ -170,11 +185,16 @@
            nearby))
     ;; Keep a coordinated evacuation together until a live hazard
     ;; crosses its route. A launcher alone only warns stragglers.
-    (define threat
+    (define urgent
       (or caster (and (not hit) (not next) (worker-nova-threat fp w))
           (and (not hit) (not next) (transfer-threat w ab x y tx ty))
           (and (hash-has-key? returning tag) (or moving? (eqv? ab 0))
-               (fp-grid-nearest grid x y breach-radius #:pred armed?)))) ; physics: mineral defense breach perimeter
+               (fp-grid-nearest grid x y breach-radius #:pred armed?))))
+    (define threat
+      (or urgent
+          (and (eqv? ab 0) (not hit) (not next) (not (raid-pending? tag))
+               (not (for/or ([h (in-list halls)]) (near? h x y)))
+               (weapon-at x y))))
     (when (or threat hit)
       (define hx (if hit (vector-ref hit 0) (fp-entry-x threat)))
       (define hy (if hit (vector-ref hit 1) (fp-entry-y threat)))
@@ -189,10 +209,12 @@
               (outward? (coordinate (car next)) (coordinate (cdr next)))) (void)]
         [else
          (define flight (and hit (> (vector-length hit) 5) (vector-ref hit 5)))
-         (hash-update! groups (list hx hy flight) (lambda (ws) (cons w ws)) null)])))
+         (hash-update! groups (list hx hy flight (not (or urgent hit)))
+                       (lambda (ws) (cons w ws)) null)])))
   (for ([(key ws) (in-hash groups)])
     (define center (cons (first key) (second key)))
     (define flight (third key))
+    (define shelter? (fourth key))
     (define-values (cx cy) (worker-group-origin home ws))
     ;; Between overlapping projections, a radial step toward either end
     ;; crosses another circle. Try leaving perpendicular to the path first.
@@ -203,14 +225,20 @@
     ;; steps and the other flank before abandoning a blocked direction.
     ;; Use the same legal point before and after camera fixation.
     (define (options sign)
-      (for*/list ([turn (in-list (if flight '(2 1 0 -2 -1 3 -3 4) '(1 0 2 -1 -2 3 -3 4)))]
-                  [r (in-list (list (* 4.0 blast) (* 3.0 blast) (* 2.0 blast)))]
+      ;; A short dodge can leave a stopped worker under the same gun.
+      ;; Prefer a shared outward move, checking the rounded endpoint too.
+      (for*/list ([turn (in-list (cond [flight '(2 1 0 -2 -1 3 -3 4)]
+                                       [shelter? '(0 1 -1 2 -2)]
+                                       [else '(1 0 2 -1 -2 3 -3 4)]))]
+                  [r (in-list (if shelter? (list SC2-BASE-RESOURCE-RADIUS stride)
+                                  (list (* 4.0 blast) (* 3.0 blast) (* 2.0 blast))))]
                   #:do [(define a (+ angle (* sign turn (/ pi 4))))
                         (define px (coordinate (+ cx (* r (cos a)))))
                         (define py (coordinate (+ cy (* r (sin a)))))]
                   #:when (and (sc2-grid-pathable? grids px py)
                               (or (not home) (rational? (home px py)))
-                              (not (worker-route-hazard effects px py px py))))
+                              (not (worker-route-hazard effects px py px py))
+                              (not (and shelter? (weapon-at px py)))))
         (cons px py)))
     (define left (options 1))
     (define right (options -1))

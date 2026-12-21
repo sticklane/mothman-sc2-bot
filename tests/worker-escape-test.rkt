@@ -25,6 +25,55 @@
   (worker-escapes (build-frame-perception 11000 ws null enemies null #:race 'Zerg)
                   path ws circles (hasheqv) (lambda (w) #t) proposed))
 
+(test-case "Only exposed idle workers need a new shelter"
+  (define w (unit 111 'drone 80.0 40.0))
+  (define tank (unit 901 'siege-tank-sieged 91.5 40.0))
+  (define ws (list w))
+  (define foes (list tank))
+  (define fp (build-frame-perception 11000 ws null foes null #:race 'Zerg))
+  (define (free? _) #t)
+  (for ([other (list (hash-set tank 'snapshot? #t) (hash-set tank 'display-type 2)
+                     (hash-set tank 'x 96.0) (hash-set tank 'x 81.5)
+                     (unit 902 'phoenix 82.0 40.0))])
+    (check-true (hash-empty? (plan ws (list other) null))))
+  (check-true (hash-empty? (plan (list (move w 70.0 40.0)) foes null)))
+  (check-true (hash-empty? (plan ws foes null #:proposed (hasheqv 111 (cons 70.0 40.0)))))
+  (check-true (hash-empty? (worker-escapes fp #f ws null (hasheqv) free? (hasheqv)
+                                           #:raid-pending? free?)))
+  (check-true (hash-empty? (worker-escapes fp #f ws null (hasheqv) free? (hasheqv)
+                                           #:halls (list (unit 500 'hatchery 75.0 40.0)))))
+  (check-true (pair? (hash-ref (plan ws (list (unit 902 'marine 84.0 40.0)) null) 111)))
+  (define pt (hash-ref (plan ws foes null) 111))
+  (check-true (< (car pt) 77.0)))
+
+(for ([camera-y '(18.0 68.0)])
+  (test-case (format "Revisit a depleted base under siege from camera y=~a" camera-y)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define probes
+      (for/list ([id (in-range 100 115)])
+        (unit id 'probe (+ 135.0 (* 0.5 (modulo id 3))) (+ 23.5 (* 0.4 (modulo id 5))))))
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Terran 'base-x 124.5 'base-y 15.5
+            'natural-x 99.5 'natural-y 42.5 'enemy-x 15.5 'enemy-y 120.5
+            'map-width 140 'map-height 136 'minerals 4 'gas 2 'supply-used 32 'supply-cap 64
+            'ally-units probes 'ally-buildings (list (unit 200 'nexus 124.5 15.5)
+                                                     (unit 201 'nexus 126.5 68.5))))
+    (define (step f enemies)
+      (define out (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units enemies)
+                                          #:skip-sexp-roundtrip? #t))
+      (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
+    (step 23316 null)
+    (reset-human-attention-controller! (rt-attention-controller rt)
+                                       #:initial-cam-x 126.0 #:initial-cam-y camera-y)
+    (define seen (mutable-seteqv))
+    (for* ([f (in-range 23320 23368 4)]
+           [cmd (in-list (step f (list (unit 300 'siege-tank-sieged 135.0 35.0))))]
+           #:when (= 16 (fairplay-unit-cmd-ability-id cmd))
+           [tag (in-list (fairplay-unit-cmd-unit-tags cmd))] #:when (<= 100 tag 114))
+      (check-true (< (fairplay-unit-cmd-target-y cmd) 21.0))
+      (set-add! seen tag))
+    (check-equal? (set-count seen) (length probes))))
+
 (test-case "Both squads and workers remember Bile until impact, independent of ownership"
   (define m (make-impact-memory))
   (define own (hash 'x 83.0 'y 40.0 'type 'corrosive-bile 'alliance 1))
