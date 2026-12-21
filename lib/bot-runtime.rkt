@@ -5417,11 +5417,13 @@
                                            #:initial-cam-x icx
                                            #:initial-cam-y icy
                                            #:sync-wire-cam? (or arena-reset-triggered? skip-bo?))
-    ;; Bind pre-existing completed structures into CG 4..8 so mid-game snapshot tests
-    ;; (e.g. frame 12000 with 5 ready Hatcheries) start with existing bases/facilities bound.
+    ;; A starting snapshot grants vision of our remote bases, but a new
+    ;; shortcut can only include buildings in the opening view.
     (define (ready-bldg-rec? b)
       (and (hash? b)
            (> (hash-ref b 'id 0) 0)
+           (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
+           (fp2:in-fairplay-viewport? icx icy (hash-ref b 'x) (hash-ref b 'y))
            (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)))
     (define th-tags
       (for/list ([b (in-list (frame-perception-ally-ths step-fp))] #:when (ready-bldg-rec? b))

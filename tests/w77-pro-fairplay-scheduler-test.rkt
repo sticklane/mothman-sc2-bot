@@ -112,8 +112,9 @@
      (define army-return-f #f)
      (define rec '())
 
+     (define builder (hash 'id 10201 'type 'probe 'x 33.0 'y 34.0))
      (for ([frame (in-range 4 160 4)])
-       (define fp (build-frame-perception frame stalkers nexuses '() '() #:race 'Protoss))
+       (define fp (build-frame-perception frame (cons builder stalkers) nexuses '() '() #:race 'Protoss))
        (define active-fight? (>= frame 60))
        (define army-bid
          (list (make-camera-bid #:region-id 'main-army #:focus-x 110.0 #:focus-y 110.0

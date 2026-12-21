@@ -2581,6 +2581,22 @@ and short steps inside the viewport. Emergency disengagement still takes
 priority. Use `--separate-retreats` to also try the offscreen rule on
 reinforcements. Omitting a new Move cannot stop an old one.
 
+The bot can evaluate all known friendly units while looking elsewhere.
+Selection and targeting have separate requirements. For example, a
+bound group can move via the minimap, but a worker placing a building
+needs a view of the site. If the worker is unbound and far away, the
+bot first visits the worker and binds it. A mixed group can supply a
+particular unit type. The simulation tracks membership and does not
+record individual Tab presses.
+
+Check `selection.counts` for each capture. Each actor counts once per
+command. The trace records its position and modeled groups when the
+order was issued. `remote_bound` includes commands during camera travel.
+Check `selection.review` for remote actors without a binding, including
+larvae reachable through a bound Hatchery. A missing position is counted
+separately. These are reconstructed selections. Verify the command stream
+with `--recorded` before interpreting a live game.
+
 Measure camera service and order changes separately. Compare
 `first_fixation` and `longest_gap_samples` per site with the accepted
 orders before and after a jump. A fast camera visit can still end with
@@ -2639,15 +2655,18 @@ do
 done
 ```
 
-The default `region` policy tracks waiting time by camera label. With
+Omit the flag to use the snapshot's own policy. Check `field_scheduling`
+in the output before comparing builds. Older builds used `region`, which
+tracks waiting time by camera label. With
 `units`, each member keeps its own wait while its field keeps asking from
 offscreen. The longest continuing wait determines the group's bonus.
 An arrival starts at zero even if it takes the previous group's hotkey.
-The `handoff` policy adds an early exit to another field once fixation and
+The current default `handoff` adds an early exit to another field once fixation and
 the post-action delay have elapsed, no work is deferred and the current
 step has no viewport order here. The normal crisis and movement limits
-still apply. Neither experiment has shown a reliable improvement in live
-drills. Compare proposed and sent orders on the exact frame of the jump.
+still apply. The handoff reduced the longest waits in the four- and
+five-front drills. Total holds were unchanged across the matched drills.
+Compare proposed and sent orders on the exact frame of the jump.
 
 Compare `longest_gap_samples` with direct attacks on the local enemy and
 commands shared across starting groups. A single camera turn can serve

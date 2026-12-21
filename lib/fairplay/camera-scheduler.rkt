@@ -76,10 +76,10 @@
 (struct build-preview-bid camera-bid () #:transparent)
 (struct field-camera-bid camera-bid (unit-tags) #:transparent)
 
-;; Offline comparisons vary one scheduler decision at a time. Keep the
-;; standard region queue until the live drills show consistent transfer.
+;; Waits follow the units across camera label changes. A completed field
+;; visit may yield once its pending work and post-action delay are clear.
 (define current-field-scheduling
-  (make-parameter 'region
+  (make-parameter 'handoff
                   (lambda (policy)
                     (unless (memq policy '(region units handoff))
                       (raise-argument-error 'current-field-scheduling

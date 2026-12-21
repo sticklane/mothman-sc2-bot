@@ -7,6 +7,53 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/plan/worker-saturation-policy.rkt")
 
+(test-case "A legal target never selects an unbound offscreen actor"
+  (define (unit tag type x)
+    (hasheq 'id tag 'type type 'x x 'y 32.0 'hp 45.0 'hp-max 45.0))
+  (define fp
+    (build-frame-perception
+     600 (list (unit 1 'marine 92.0) (unit 2 'marine 94.0)
+               (unit 3 'marauder 96.0))
+     '() (list (unit 100 'stalker 34.0)) '() #:race 'Terran))
+  (define (send tags ability kind target-x)
+    (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    ;; The bound Marine and Marauder share a hotkey. A remote Marine
+    ;; in the same squad has never been selected.
+    (attention-controller-bind-control-group! ctrl 1 '(1 3))
+    (define step
+      (step-human-attention-controller!
+       ctrl fp 600
+       (list (make-intent-cmd #:source 'tactical-squad #:priority 1
+                              #:squad-or-group-id 'main-army #:unit-tags tags
+                              #:ability-id ability #:target-kind kind
+                              #:target-unit-tag (if (eq? kind 'unit) 100 0)
+                              #:target-x target-x #:target-y 32.0))))
+    (sort (append-map fairplay-unit-cmd-unit-tags
+                      (fairplay-step-result-wire-unit-commands step)) <))
+  (check-equal? (send '(1 2) 16 'point 75.0) '(1))
+  (check-equal? (send '(2) 16 'point 34.0) '())
+  (check-equal? (send '(1 2 3) 23 'unit 34.0) '(1 3))
+  (check-equal? (send '(3) 23 'unit 34.0) '(3)))
+
+(test-case "A bound worker can use the current view without a return trip"
+  (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+  (define fp
+    (build-frame-perception
+     600 (list (hasheq 'id 11 'type 'scv 'x 90.0 'y 90.0)
+               (hasheq 'id 12 'type 'scv 'x 90.0 'y 90.0 'order-ability-id 16
+                       'order-target-x 33.0 'order-target-y 32.0))
+     '() '() '() #:race 'Terran))
+  (attention-controller-bind-control-group! ctrl 9 '(11))
+  (define result
+    (step-human-attention-controller!
+     ctrl fp 600
+     (list (sat-cmd->intent-cmd
+            (sat-directive 'harvest-gather '(11 12) 808 #t 'gas-refill)
+            33.0 32.0 #:base-id 'base-1))))
+  (check-false (fairplay-step-result-wire-camera-action result))
+  (check-equal? (append-map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands result))
+                '(11)))
+
 ;; A mined-out main is in view during home defense. The receiving mineral
 ;; line is a full camera jump away. Alternate between the two combat bids
 ;; for a minute before saturation asks to move the stranded workers.

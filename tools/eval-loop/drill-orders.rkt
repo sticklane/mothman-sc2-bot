@@ -48,9 +48,14 @@
   (define rt (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race))
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
   (define trace '())
+  (define actors (make-hasheqv))
   (define (observe frame x y ready? intents explicit orders sync tours result)
     (when (>= frame since)
       (define fb (fairplay-step-result-feedback result))
+      (define groups (attention-feedback-bound-control-group-tags fb))
+      (define selected
+        (remove-duplicates
+         (append-map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands result))))
       (define row
         (hasheq 'tick frame 'command_view (list x y)
                 'viewport (list (attention-feedback-viewport-w fb) (attention-feedback-viewport-h fb))
@@ -62,6 +67,14 @@
                 'camera_after (list (attention-feedback-cam-x fb) (attention-feedback-cam-y fb))
                 'dwell_remaining (attention-feedback-dwell-remaining-loops fb)
                 'proposals (map proposal intents)
+                'actors
+                (for/list ([tag (in-list selected)])
+                  (define u (hash-ref actors tag #f))
+                  (define pos (and u (sc2-unit-pos u)))
+                  (hasheq 'tag tag 'type (and u (sc2-unit-unit-type u))
+                          'xy (and pos (list (sc2-point3d-x pos) (sc2-point3d-y pos)))
+                          'groups (sort (for/list ([(slot tags) (in-hash groups)] #:when (memv tag tags))
+                                          slot) <)))
                 'commands (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands result))])
                             (hash-set (command cmd) 'queued (fairplay-unit-cmd-queue? cmd)))))
       (set! trace (cons row trace))))
@@ -86,6 +99,10 @@
                        [units (filter (lambda (u) (not (= 4 (sc2-unit-alliance u))))
                                       (sc2-observation-units raw))])
           raw))
+    (when (and since (>= tick since))
+      (set! actors (for/hasheqv ([u (in-list (sc2-observation-units obs))]
+                                 #:when (= (sc2-unit-alliance u) 1))
+                     (values (sc2-unit-tag u) u))))
     (define result
       (if proxy?
           (step-live-bot-runtime!
@@ -108,13 +125,15 @@
 (module+ main
   (define plan (read-json))
   (define race (string->symbol (hash-ref plan 'race)))
-  (define policy (string->symbol (hash-ref plan 'field_scheduling "region")))
+  ;; Follow the captured build unless this is an explicit comparison.
+  (define requested (hash-ref plan 'field_scheduling #f))
   (define scheduling
     (dynamic-require scheduler 'current-field-scheduling
                      (lambda ()
-                       (unless (eq? policy 'region)
+                       (when (and requested (not (equal? requested "region")))
                          (error 'drill-orders "snapshot does not support per-unit scheduling"))
                        (make-parameter 'region))))
+  (define policy (if requested (string->symbol requested) (scheduling)))
   (define separate? (hash-ref plan 'separate_retreats #f))
   (define retreats
     (if separate?
@@ -126,8 +145,10 @@
                    [retreats separate?]
                    [scheduling policy])
       (for/list ([game (in-list (hash-ref plan 'games))])
-        (run game race (hash-ref plan 'include_setup_deaths #f)
-             (hash-ref plan 'allow_macro #f)
-             (hash-ref plan 'attention_since #f)))))
+        (define since (hash-ref plan 'attention_since #f))
+        (define result
+          (run game race (hash-ref plan 'include_setup_deaths #f)
+               (hash-ref plan 'allow_macro #f) since))
+        (if since (hash-set result 'field_scheduling (symbol->string policy)) result))))
   (write-json results)
   (newline))

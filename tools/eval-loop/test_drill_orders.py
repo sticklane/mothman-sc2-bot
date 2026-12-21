@@ -16,6 +16,7 @@ from drill_orders import (
     main,
     plan,
     recorded_window,
+    selection_summary,
     shared_moves,
     site_attention,
     stage,
@@ -23,6 +24,30 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_selection_checks_each_actor_in_the_command_view(self):
+        frame = {
+            "tick": 100,
+            "command_view": [32, 32],
+            "camera_after": [90, 32],
+            "viewport": [24, 18],
+            "fixated": True,
+            "actors": [
+                {"tag": 1, "xy": [32, 32], "groups": []},
+                {"tag": 2, "xy": [90, 32], "groups": [0]},
+                {"tag": 3, "xy": [90, 32], "groups": []},
+                {"tag": 4, "xy": False, "groups": []},
+            ],
+            "commands": [{"ability": 16, "units": [1, 2, 3, 4]}],
+        }
+        summary = selection_summary([frame])
+        self.assertEqual(
+            summary["counts"],
+            {"in_view": 1, "remote_bound": 1, "remote_unbound": 1, "missing": 1},
+        )
+        self.assertEqual([a["tag"] for a in summary["review"]], [3])
+        frame["fixated"] = False
+        self.assertEqual(selection_summary([frame])["counts"]["remote_unbound"], 2)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -150,7 +175,14 @@ class DrillOrders(unittest.TestCase):
             "12",
             "--macro",
         ]
-        rows = [{"frames": [{"tick": t, "proposals": []} for t in (8, 12)]}]
+        frame = {
+            "proposals": [],
+            "commands": [],
+            "actors": [],
+            "command_view": [0, 0],
+            "viewport": [24, 18],
+        }
+        rows = [{"frames": [dict(frame, tick=t) for t in (8, 12)]}]
         out = io.StringIO()
         with (
             patch("sys.argv", args),
@@ -165,6 +197,7 @@ class DrillOrders(unittest.TestCase):
             self.assertEqual(snapshot, Path("snapshot"))
             self.assertEqual(inputs["games"][0]["ticks"], [4, 8, 12])
             self.assertEqual(inputs["attention_since"], 8)
+            self.assertNotIn("field_scheduling", inputs)
             self.assertTrue(inputs["allow_macro"])
             self.assertFalse(inputs["include_setup_deaths"])
             rows[0]["frames"].pop()

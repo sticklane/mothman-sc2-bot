@@ -696,7 +696,7 @@
       (check-false (BotActionReject? (parse-bot-action-sexp a))))
 
     ;; 4. Synthetic frame-0 warmup -> midgame (frame 12000) snapshot jump re-centers camera,
-    ;;    binds all 5 ready Hatcheries in CG 4, and produces 0 BotActionRejects!
+    ;;    leaves remote Hatcheries unbound and produces 0 BotActionRejects.
     (define rt-snap (make-live-bot-runtime #:race 'Zerg))
     (void (step-live-bot-runtime! rt-snap (hash 'frame 0 'race 'Zerg 'base-x 32.0 'base-y 32.0)))
     (define res-snap
@@ -731,7 +731,8 @@
     (define fb-snap (fairplay-step-result-feedback (hash-ref res-snap 'fairplay-step-result)))
     (check-true (attention-feedback-fixation-ready? fb-snap))
     (check-true (< (abs (- (attention-feedback-cam-x fb-snap) 96.75)) 4.0))
-    (check-equal? (length (hash-ref (attention-feedback-bound-control-group-tags fb-snap) 4 '())) 5)
+    ;; The opening camera is on the Roaches, away from all five Hatcheries.
+    (check-equal? (hash-ref (attention-feedback-bound-control-group-tags fb-snap) 4 '()) '())
     (for ([a (in-list (hash-ref res-snap 'actions '()))])
       (check-false (BotActionReject? (parse-bot-action-sexp a))))
 
@@ -2141,8 +2142,12 @@
     (define fp-battle
       (build-frame-perception
        2000
-       (for/list ([i (in-range 12)])
-         (hash 'id (+ 9101 i) 'type 'roach 'x 110.0 'y 110.0 'hp 145 'max-hp 145))
+       (append
+        (for/list ([i (in-range 12)])
+          (hash 'id (+ 9101 i) 'type 'roach 'x 110.0 'y 110.0 'hp 145 'max-hp 145))
+        (list (hash 'id 9401 'type 'queen 'x 33.0 'y 32.0 'energy 50.0))
+        (for/list ([t '(9301 9302 9303 9304)])
+          (hash 'id t 'type 'drone 'x (if (< t 9303) 32.0 62.0) 'y (if (< t 9303) 32.0 48.0))))
        (list (hash 'id 9001 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0)
              (hash 'id 9002 'type 'hatchery 'x 62.0 'y 48.0 'build-progress 1.0)
              (hash 'id 9003 'type 'hatchery 'x 32.0 'y 76.0 'build-progress 1.0))
@@ -3084,9 +3089,7 @@
     ;; Idle SCV 44199 at (96.0, 76.0) after both Proxy Barracks completed:
     ;; 1) Released from `rt-cheese-proxy-worker-tags`
     ;; 2) Enrolled into `'v2-returning-worker-ht` and sent home via coarse `MOVE (16)` (no cross-map `HARVEST_GATHER`!)
-    (define r-px1
-      (step-live-bot-runtime!
-       rt-px
+    (define px-obs
        (hash 'frame 2160
              'race 'Terran 'enemy-race 'Protoss
              'minerals 100 'gas 50 'supply-used 18 'supply-cap 23
@@ -3094,10 +3097,18 @@
              'ally-buildings (list main-cc main-dep proxy-rax-1 proxy-rax-2)
              'ally-units (cons (hash 'id 44199 'type 'scv 'x 96.0 'y 76.0 'hp 45 'max-hp 45 'order-ability-id 0)
                                home-scvs)
-             'mineral-patches mps-main)))
+             'mineral-patches mps-main))
+    (define r-px1 (step-live-bot-runtime! rt-px px-obs))
     (check-false (set-member? (rt-cheese-proxy-worker-tags rt-px) 44199)
                  "Finished idle proxy SCV 44199 must be released from rt-cheese-proxy-worker-tags once proxy Barracks are placed")
-    (define px1-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-px1 'fairplay-step-result)))
+    (define first-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-px1 'fairplay-step-result)))
+    (check-false (memv 44199 (append-map fairplay-unit-cmd-unit-tags first-cmds)))
+    (define px1-cmds
+      (append-map
+       (lambda (frame)
+         (define r (step-live-bot-runtime! rt-px (hash-set px-obs 'frame frame)))
+         (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+       (range 2164 2260 4)))
     (check-true (and (ormap (lambda (c)
                               (and (= (fairplay-unit-cmd-ability-id c) 16)
                                    (memv 44199 (fairplay-unit-cmd-unit-tags c))))
@@ -3324,7 +3335,7 @@
       (for/list ([i (in-range 3)])
         (hash 'id (+ 62201 i) 'type 'larva 'x (+ 34.0 (* 0.3 i)) 'y 73.0 'hp 25 'max-hp 25)))
     (define rallied-overlord? #f)
-    (for ([f (in-range 20000 20048 4)])
+    (for ([f (in-range 20000 20128 4)])
       (define res-zls
         (step-live-bot-runtime!
          rt-zls
@@ -4026,8 +4037,11 @@
       (define fp-ec
         (build-frame-perception
          frame
-         (for/list ([i (in-range 10)])
-           (hash 'id (+ 94101 i) 'type 'stalker 'x 96.0 'y 96.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+         (append
+          (for/list ([i (in-range 10)])
+            (hash 'id (+ 94101 i) 'type 'stalker 'x 96.0 'y 96.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+          (for/list ([b bldgs-ec] [tag (in-naturals 94201)])
+            (hash 'id tag 'type 'probe 'x (hash-ref b 'x) 'y (hash-ref b 'y))))
          bldgs-ec
          (list (hash 'id 94901 'type 'siege-tank-sieged 'x 111.0 'y 96.0 'hp 175 'max-hp 175))
          '() #:race 'Protoss))
@@ -5175,14 +5189,20 @@
             'ally-units (for/list ([i (in-range 12)])
                           (hash 'id (+ 87830 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))))
     (define land1-xy #f)
-    (for ([f '(4768 4772 4776)] #:unless land1-xy)
+    (define visited-first? #f)
+    (for ([f (in-range 4768 4868 4)] #:unless land1-xy)
       (define r (step-live-bot-runtime! rt-dup (mk-dup-obs f 0 #f)))
+      (define fb (fairplay-step-result-feedback (hash-ref r 'fairplay-step-result)))
+      (when (and (attention-feedback-fixation-ready? fb)
+                 (in-fairplay-viewport? (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 98.0 96.0))
+        (set! visited-first? #t))
       (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
         (when (and (= (fairplay-unit-cmd-ability-id c) 3678) (memv 87810 (fairplay-unit-cmd-unit-tags c)))
           (set! land1-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true visited-first?)
     (check-true (pair? land1-xy))
     (define land2-xy #f)
-    (for ([f '(4784 4788 4792)] #:unless land2-xy)
+    (for ([f (in-range 4872 4972 4)] #:unless land2-xy)
       (define r (step-live-bot-runtime! rt-dup (mk-dup-obs f 1 #t))) ; 87810 has order-count=1 in flight!
       (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
         (when (and (= (fairplay-unit-cmd-ability-id c) 3678) (memv 87811 (fairplay-unit-cmd-unit-tags c)))
@@ -5457,7 +5477,7 @@
             'ally-units (for/list ([i (in-range 6)])
                           (hash 'id (+ 89810 i) 'type 'marine 'x 80.0 'y (+ 80.0 (* 0.4 i)) 'hp 45 'max-hp 45))))
     (define saw-creep-scan-1oc? #f)
-    (for ([f '(9800 9808 9816 9824)])
+    (for ([f (in-range 9800 9900 4)])
       (define r-cs (step-live-bot-runtime! rt-cs-blk (hash-set cs-obs-1oc 'frame f)))
       (when (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 399))
                    (fairplay-step-result-wire-unit-commands (hash-ref r-cs 'fairplay-step-result)))
@@ -5471,8 +5491,14 @@
                                        (hash 'id 89802 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 80.0 'build-progress 1.0)
                                        (hash 'id 89803 'type 'orbital-command 'x 32.0 'y 60.0 'hp 1500 'max-hp 1500 'energy 70.0 'build-progress 1.0))))
     (define saw-creep-scan? #f)
-    (for ([f '(9800 9808 9816 9824)])
+    (for ([f (in-range 9800 9900 4)])
       (define r-cs (step-live-bot-runtime! rt-cs (hash-set cs-obs-3oc 'frame f)))
+      (define result (hash-ref r-cs 'fairplay-step-result))
+      (define groups (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback result)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands result))]
+            #:when (= (fairplay-unit-cmd-ability-id cmd) 399))
+        (for ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+          (check-not-false (memv tag (hash-ref groups 4 '())))))
       (when (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 399))
                    (fairplay-step-result-wire-unit-commands (hash-ref r-cs 'fairplay-step-result)))
         (set! saw-creep-scan? #t)))
@@ -5561,7 +5587,7 @@
                                   (hash 'id 94502 'type 'hatchery 'x 54.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))))
     (define saw-211? #f)
     (define saw-3673? #f)
-    (for ([f (in-range 4000 4064 4)])
+    (for ([f (in-range 4000 4280 4)])
       (define r (step-live-bot-runtime! rt-zr (hash-set zr-obs 'frame f)))
       (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
         (when (= (fairplay-unit-cmd-ability-id cmd) 211) (set! saw-211? #t))

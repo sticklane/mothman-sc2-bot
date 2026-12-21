@@ -1514,24 +1514,6 @@
        (memv (intent-cmd-ability-id it) '(166 295 298 1183 3666)) ; physics: SC2 HARVEST_GATHER ability IDs
        #t))
 
-(define (worker-already-walking-toward? e ax ay)
-  (define u (cond [(fp-entry? e) (fp-entry-unit e)] [(hash? e) e] [else #f]))
-  (and (hash? u)
-       (let* ([ords (hash-ref u 'orders '())]
-              [ord0 (and (pair? ords) (hash? (car ords)) (car ords))]
-              [top-ab (hash-ref u 'order-ability-id 0)] ; physics: 0 null ability sentinel
-              [ab (if (> top-ab 0) ; physics: positive SC2 ability-id
-                      top-ab
-                      (if ord0 (hash-ref ord0 'ability-id (hash-ref ord0 'ability_id 0)) 0))] ; physics: 0 null ability sentinel
-              [ox (or (hash-ref u 'order-target-x #f)
-                      (and ord0 (hash-ref ord0 'target-x (hash-ref ord0 'tx #f))))]
-              [oy (or (hash-ref u 'order-target-y #f)
-                      (and ord0 (hash-ref ord0 'target-y (hash-ref ord0 'ty #f))))])
-         (and (= ab 16) ; physics: SC2 AbilityId.MOVE = 16
-              (real? ox)
-              (real? oy)
-              (<= (fairplay-dist2d ox oy ax ay) 10.0))))) ; physics: <=10.0t walking destination match radius
-
 (define (resolve-per-base-econ-region fp ax ay raw-reg)
   (cond
     [(and (frame-perception? fp)
@@ -1561,6 +1543,8 @@
 (define air-defense-build-ids
   (for/list ([sym '(spore-crawler missile-turret photon-cannon)])
     (hash-ref BUILD-ABILITY-BY-SYM sym)))
+
+(define construction-abilities (list->seteqv (hash-values BUILD-ABILITY-BY-SYM)))
 
 ;; Share the same wait and cooldown across worker visits. A miner about
 ;; to build can still be gathering. Only a gather request requires idle
@@ -1601,7 +1585,7 @@
                     (or staged (in-fairplay-viewport? ax ay ux uy 23.0 15.0)) ; physics: worker selection inset
                     (if gather? staged-idle-transfer-bid delayed-defense-bid)))))))
 
-(define (resolve-harvest-camera-bid-xy fp fp-live-units? staged-ht frame it ax ay)
+(define (resolve-harvest-camera-bid-xy fp fp-live-units? bound it ax ay)
   (cond
     [(or (not fp-live-units?)
          (not (harvest-gather-intent? it))
@@ -1612,12 +1596,13 @@
      (define co-mid-pt #f)
      (define has-direct-coscreen? #f)
      (define has-unpos-tag? #f)
-     (define has-ready-staged? #f)
+     (define has-bound? #f)
      (define far-unstaged-pts '())
      (for ([t (in-list (intent-cmd-unit-tags it))])
        (define e (hash-ref ally-bt t #f))
        (cond
          [(not e) (set! has-unpos-tag? #t)]
+         [(set-member? bound t) (set! has-bound? #t)]
          [else
           (define-values (ux uy uok?) (fp-rec-xy e))
           (cond
@@ -1627,13 +1612,10 @@
             [(and (<= (abs (- ux ax)) 22.0) (<= (abs (- uy ay)) 14.0)) ; physics: <=22.0x14.0t co-screen via midpoint viewport
              (unless co-mid-pt
                (set! co-mid-pt (cons (* 0.5 (+ ux ax)) (* 0.5 (+ uy ay)))))] ; physics: geometric midpoint between worker and patch
-            [(or (worker-staged-for-xfer? staged-ht t frame)
-                 (worker-already-walking-toward? e ax ay))
-             (set! has-ready-staged? #t)]
             [else
              (set! far-unstaged-pts (cons (cons ux uy) far-unstaged-pts))])]))
      (cond
-       [(or has-direct-coscreen? has-unpos-tag? has-ready-staged?) (values ax ay #t)]
+       [(or has-direct-coscreen? has-unpos-tag? has-bound?) (values ax ay #t)]
        [co-mid-pt (values (car co-mid-pt) (cdr co-mid-pt) #t)]
        [(pair? far-unstaged-pts)
         (define pt0 (car (reverse far-unstaged-pts)))
@@ -1693,9 +1675,36 @@
   (define current-workers (make-hasheqv))
   (hash-set! CTRL-WORKER-WAITS ctrl current-workers)
   (for ([k (in-list (hash-keys staged-xfer-ht))])
-    (define sf (hash-ref staged-xfer-ht k -1000)) ; governor-param: -1000 unseen sentinel
-    (when (or (< frame sf) (> (- frame sf) STAGED-XFER-EXPIRE-LOOPS))
+    (unless (worker-staged-for-xfer? staged-xfer-ht k frame)
       (hash-remove! staged-xfer-ht k)))
+  ;; A builder and the placement point may require two different visits.
+  ;; Bind the worker at the source before requesting the placement view.
+  (define pre-bound
+    (for*/seteqv ([tags (in-hash-values (selection-batcher-control-groups-hash sb))]
+                  [t (in-list tags)]) t))
+  (define (source-visit it ax ay)
+    (and fp-live-units?
+         (or (set-member? construction-abilities (intent-cmd-ability-id it))
+             (= (intent-cmd-ability-id it) 3678)) ; physics: land a lifted building
+         (for/or ([t (in-list (intent-cmd-unit-tags it))]
+                  #:unless (set-member? pre-bound t))
+           (define u (hash-ref (frame-perception-ally-by-tag fp) t #f))
+           (define-values (x y ok?) (fp-rec-xy u))
+           (define slot
+             (case (fp-rec-sym u)
+               [(scv probe drone) 9] ; governor-param: worker hotkey
+               [(barracks-flying) 5] ; governor-param: infantry production
+               [(factory-flying) 6] ; governor-param: vehicle production
+               [(starport-flying) 7] ; governor-param: air production
+               [(command-center-flying orbital-command-flying) 4] ; governor-param: town halls
+               [else #f]))
+           (and ok? slot
+                (not (in-fairplay-viewport? ax ay x y 23.0 15.0)) ; physics: co-screen actor and target
+                (cond
+                  [(and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y 23.0 15.0)) ; physics: viewport inset
+                   (selection-batcher-bind-group! sb slot (list t) #:append? #t)
+                   #f]
+                  [else (cons x y)])))))
   (define intent-bids
     (for/fold ([acc '()]) ([it (in-list intents)])
       (define loc (effective-intent-locality it))
@@ -1704,10 +1713,12 @@
         [(eq? loc 'viewport-screen)
          (define-values (ax0 ay0 has-xy0?)
            (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+         (define source (and has-xy0? (source-visit it ax0 ay0)))
          (define-values (ax ay has-xy?)
-           (if has-xy0?
-               (resolve-harvest-camera-bid-xy fp fp-live-units? staged-xfer-ht frame it ax0 ay0)
-               (values ax0 ay0 #f)))
+           (cond [source (values (car source) (cdr source) #t)]
+                 [has-xy0?
+                  (resolve-harvest-camera-bid-xy fp fp-live-units? pre-bound it ax0 ay0)]
+                 [else (values ax0 ay0 #f)]))
          (if has-xy?
              (let* ([prio (intent-cmd-priority it)]
                     [raw-reg (intent-cmd-squad-or-group-id it)]
@@ -1770,6 +1781,22 @@
                                (= prio 0) ; governor-param: P0 urgent crisis flag
                                bid-dwell)
                      acc))
+             acc)]
+        [(and (eq? loc 'minimap-coarse) fp-live-units?
+              (not (for/or ([t (in-list (intent-cmd-unit-tags it))])
+                     (set-member? pre-bound t))))
+         ;; A minimap click needs the actor in view only for selection.
+         ;; Keep the destination offscreen and let the normal scheduler
+         ;; decide when this group can be picked up.
+         (define actor
+           (for/or ([t (in-list (intent-cmd-unit-tags it))])
+             (define u (hash-ref (frame-perception-ally-by-tag fp) t #f))
+             (define-values (x y ok?) (fp-rec-xy u))
+             (and ok? (cons x y))))
+         (if (and actor (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 (car actor) (cdr actor)))))
+             (cons (camera-bid (intent-cmd-squad-or-group-id it) (car actor) (cdr actor)
+                               (priority->camera-salience (intent-cmd-priority it))
+                               (zero? (intent-cmd-priority it)) routine-dwell) acc)
              acc)]
         [else acc])))
 
@@ -1869,36 +1896,25 @@
         (set-add s2 t))))
   (define post-ally-bt
     (and fp-live-units? (frame-perception-ally-by-tag fp)))
-  (define post-cg4-coords
-    (if fp-live-units?
-        (for/fold ([acc '()]) ([htag (in-list (hash-ref post-cgs-ht 4 '()))]) ; governor-param: CG 4 TownHalls
-          (define hu (hash-ref post-ally-bt htag #f))
-          (define-values (hx hy hok?) (fp-rec-xy hu))
-          (if hok? (cons (cons hx hy) acc) acc))
-        '()))
   (define (fp-phantom-in-transit-tag? t)
     (and fp-live-units?
          (let* ([e (hash-ref post-ally-bt t #f)]
                 [u (cond [(fp-entry? e) (fp-entry-unit e)] [(hash? e) e] [else #f])])
            (and (hash? u) (eq? (hash-ref u 'in-transit? #f) #t)))))
-  (define (tag-admissible-global-hotkey? it t)
-    (void it)
-    (and (not (fp-phantom-in-transit-tag? t))
-         (or (not fp-live-units?)
-             (set-member? post-bound-tags-set t)
-             (and (pair? post-cg4-coords)
-                  (let ([u (hash-ref post-ally-bt t #f)])
-                    (and (hash? u)
-                         (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'larva)
-                         (let-values ([(lx ly lok?) (fp-rec-xy u)])
-                           (and lok?
-                                (for/or ([hxy (in-list post-cg4-coords)])
-                                  (<= (fairplay-dist2d lx ly (car hxy) (cdr hxy)) 7.5))))))) ; physics: SC2 Hatchery larva spawn ring radius
-             (and fix-now?
-                  (let ([e (hash-ref post-ally-bt t #f)])
-                    (and e
-                         (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                           (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0))))))))) ; physics: 0.5t quantization-safe 24x16 viewport inset
+  ;; The target determines where to click. It never grants selection of
+  ;; the actor. Bound groups may be mixed, with a type selected by Tab.
+  (define (selectable? t)
+    (or (not fp-live-units?)
+        (and (not (fp-phantom-in-transit-tag? t))
+             (or (set-member? post-bound-tags-set t)
+                 (and fix-now?
+                      (let-values ([(x y ok?) (fp-rec-xy (hash-ref post-ally-bt t #f))])
+                        (and ok? (in-fairplay-viewport? eff-cam-x eff-cam-y x y 23.0 15.0)))))))) ; physics: viewport inset
+  (define (global-selectable? t)
+    (or (selectable? t)
+        ;; Larva can be selected via a bound Hatchery.
+        (and (not (fp-phantom-in-transit-tag? t))
+             (larva-at-cg4-hatchery? (list t)))))
 
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
@@ -1920,7 +1936,7 @@
          ;; single newly finished unbound facility or rallied unit never poisons the bound batch!
          (define tags (intent-cmd-unit-tags it))
          (define-values (admissible-tags unbound-offscreen-tags)
-           (partition (lambda (t) (tag-admissible-global-hotkey? it t)) tags))
+           (partition global-selectable? tags))
          (when (pair? admissible-tags)
            (set! locality-admitted
                  (cons (if (null? unbound-offscreen-tags)
@@ -1932,22 +1948,8 @@
 
         [(minimap-coarse)
          (define is-rally-workers-pt? (= (intent-cmd-ability-id it) 3690)) ; physics: 3690 RALLY_WORKERS
-         (define needs-actor-sel-check?
-           (or is-rally-workers-pt?
-               (eq? (intent-cmd-squad-or-group-id it) 'crawler-reposition)))
          (define-values (mc-tags mc-withheld)
-           (if (and needs-actor-sel-check? fp-live-units?)
-               (partition
-                (lambda (t)
-                  (and (not (fp-phantom-in-transit-tag? t))
-                       (or (set-member? post-bound-tags-set t)
-                           (and fix-now?
-                                (let ([e (hash-ref post-ally-bt t #f)])
-                                  (and e
-                                       (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                                         (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0))))))))) ; physics: 0.5t quantization-safe 24x16 inset
-                (intent-cmd-unit-tags it))
-               (values (filter (lambda (t) (not (fp-phantom-in-transit-tag? t))) (intent-cmd-unit-tags it)) '())))
+           (partition selectable? (intent-cmd-unit-tags it)))
          (when (pair? mc-withheld)
            (set! offscreen-withheld (add1 offscreen-withheld)))
          (when (pair? mc-tags)
@@ -2005,31 +2007,8 @@
                          (> (intent-cmd-target-unit-tag it) 0))
                     (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay FAIRPLAY-VIEWPORT-WIDTH 16.0) ; physics: 24x16 playable combat unit-click viewport excluding HUD bevel
                     (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay))))
-         (define remote-th-cast?
-           (and (memv (intent-cmd-ability-id it) '(171 255 399 3755 3757 4126)) ; physics: MULE 171, SupplyDrop 255, Scan 399, Chrono 3755, MassRecall 3757, EnergyRecharge 4126
-                #t))
-         (define actor-sel-check?
-           (or remote-th-cast?
-               is-gather-it?
-               (eq? (intent-cmd-target-kind it) 'none))) ; physics: remote TH casts, gather, and NoTarget abilities require bound CG or on-screen actor
          (define-values (vp-tags vp-actor-withheld)
-           (if (and in-vp? actor-sel-check? fp-live-units?)
-               (partition
-                (lambda (t)
-                  (and (not (fp-phantom-in-transit-tag? t))
-                       (or (set-member? post-bound-tags-set t)
-                           (let ([e (hash-ref post-ally-bt t #f)])
-                             (if (not e)
-                                 is-gather-it?
-                                 (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                                   (if (not uok?)
-                                       is-gather-it?
-                                       (or (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0) ; physics: 0.5t quantization-safe 24x16 inset
-                                           (and is-gather-it?
-                                                (or (worker-staged-for-xfer? staged-xfer-ht t frame)
-                                                    (worker-already-walking-toward? e ax ay)))))))))))
-                (intent-cmd-unit-tags it))
-               (values (filter (lambda (t) (not (fp-phantom-in-transit-tag? t))) (intent-cmd-unit-tags it)) '())))
+           (partition selectable? (intent-cmd-unit-tags it)))
          (define stage-xfer-tags
            (if (and (not in-vp?)
                     is-gather-it?
@@ -2042,19 +2021,21 @@
                (filter
                 (lambda (t)
                   (and (not (fp-phantom-in-transit-tag? t))
-                       (not (worker-staged-for-xfer? staged-xfer-ht t frame))
+                       (not (set-member? post-bound-tags-set t))
                        (let ([e (hash-ref post-ally-bt t #f)])
                          (and e
                               (let-values ([(ux uy uok?) (fp-rec-xy e)])
                                 (and uok?
                                      (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0) ; physics: 23x15 on-screen source worker inset
-                                     (or (> (abs (- ux ax)) 22.0) (> (abs (- uy ay)) 14.0)) ; physics: cross-screen transfer span
-                                     (not (worker-already-walking-toward? e ax ay))))))))
+                                     (or (> (abs (- ux ax)) 22.0) (> (abs (- uy ay)) 14.0)))))))) ; physics: cross-screen transfer span
                 (intent-cmd-unit-tags it))
                '()))
          (cond
            [(pair? stage-xfer-tags)
             (set! offscreen-withheld (add1 offscreen-withheld))
+            ;; This source visit selects the workers before the camera
+            ;; travels to the mineral line. Preserve existing scout tags.
+            (selection-batcher-bind-group! sb 9 stage-xfer-tags #:append? #t) ; governor-param: worker hotkey
             (for ([st (in-list stage-xfer-tags)])
               (hash-set! staged-xfer-ht st frame))]
            [(not in-vp?)

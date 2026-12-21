@@ -162,6 +162,37 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
     return rows
 
 
+def selection_summary(frames):
+    """Count actors per command using the controller's view at issue time."""
+    counts = Counter()
+    unresolved = []
+    for frame in frames:
+        cx, cy = frame["command_view"]
+        w, h = frame["viewport"]
+        actors = {a["tag"]: a for a in frame["actors"]}
+        for cmd in frame["commands"]:
+            for tag in cmd["units"]:
+                actor = actors[tag]
+                xy = actor["xy"]
+                if not xy:
+                    counts["missing"] += 1
+                elif (
+                    frame["fixated"]
+                    and abs(xy[0] - cx) <= w / 2
+                    and abs(xy[1] - cy) <= h / 2
+                ):
+                    counts["in_view"] += 1
+                elif actor["groups"]:
+                    counts["remote_bound"] += 1
+                else:
+                    # Larva selection via a bound Hatchery needs separate review.
+                    counts["remote_unbound"] += 1
+                    unresolved.append(
+                        dict(tick=frame["tick"], ability=cmd["ability"], **actor)
+                    )
+    return {"counts": dict(counts), "review": unresolved}
+
+
 def site_attention(frames, game, result):
     """Measure access to each objective independently of its squad name."""
     if game["side"] != 1 or game["start"] != result["start_loop"]:
@@ -443,8 +474,7 @@ def main():
     trace.add_argument(
         "--field-scheduling",
         choices=("region", "units", "handoff"),
-        default="region",
-        help="compare the standard queue with per-unit waits or early handoffs",
+        help="override the snapshot's camera scheduling policy for comparison",
     )
     trace.add_argument(
         "--sites",
@@ -502,7 +532,8 @@ def main():
         if args.since not in inputs["games"][0]["ticks"]:
             trace.error("--since must be a captured step through --until")
         inputs.update(attention_since=args.since, include_setup_deaths=mode)
-        inputs["field_scheduling"] = args.field_scheduling
+        if args.field_scheduling:
+            inputs["field_scheduling"] = args.field_scheduling
         inputs["separate_retreats"] = args.separate_retreats
         if args.sites:
             results = {
@@ -515,11 +546,11 @@ def main():
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
+            row["selection"] = selection_summary(row["frames"])
             if args.recorded:
                 row["recorded"] = compare_recorded(game, row["frames"])
             if args.attack_history:
                 row["attack_history"] = list(attack_history(game, row["frames"]))
-            row["field_scheduling"] = args.field_scheduling
             row["separate_retreats"] = args.separate_retreats
             if args.sites:
                 key = Path(game["path"]).name
