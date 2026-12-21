@@ -3219,3 +3219,27 @@ damage in the replay. Use short live drills to measure outcomes with a
 nearby start and another opponent response.
 
 In four Hydralisk openings, changing Shroud placement changed commands on the first playable loop in all four. Three attempts to change anti-air targeting left both losing openings unchanged through loop 240. The best of those attempts won three of eight live drills against four for the baseline. We kept the existing targeting policy.
+
+## Pick the next matchup to investigate
+
+Open Training priorities by bot and opponent race in the local ladder panel.
+The production replay refresh saves matchup-priorities.json alongside
+coverage.json. It matches external results since each upload to the
+opponent's competition 38 history. It reconstructs pregame ratings in
+result order and checks opponent identity, result and equal opposite
+rating changes. Failed refreshes do not feed the next plan.
+
+Synthetic Elo uses a single added draw against the average opponent.
+Rank by the sum of scores expected at 1700 minus actual game points,
+with half a point per draw. This counts how often we play a matchup
+and how strongly those opponents played on the ladder. The gap measures
+the past sample. It cannot predict how many points a fix will recover.
+
+An asterisk means removing a single opponent can change the choice.
+For each profile with all three matchups and a stable positive priority,
+count its gap toward that matchup. Split Random by rolled race here.
+The planner adds at most one unresolved drill with at least three games.
+It alternates the largest eligible gap with the other eligible matchups.
+This is shared tactical practice. The drill does not test an opening or
+prove a profile improved. If every existing drill passes, inspect losses
+and narrow wins for a missing decision before expanding the catalog.

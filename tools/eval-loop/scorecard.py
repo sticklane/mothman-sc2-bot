@@ -282,6 +282,13 @@ def latest_report(root, target):
     latest = standings(root)
     if not latest:
         return None
+    from matchup_priorities import TARGET, current, panel
+
+    priorities = ""
+    if "source" in latest and target == TARGET:
+        snapshot = replay_snapshot(root.resolve().parent.parent)
+        if snapshot and snapshot[0].isoformat() == latest["at"]:
+            priorities = panel(current(snapshot))
     bots = latest["bots"]
     ratings = {b["name"]: b["elo"] for b in bots}
     matrix = []
@@ -336,6 +343,7 @@ def latest_report(root, target):
     <table><thead><tr><th>Race</th><th>Standard v1</th><th>Standard v2</th><th>Cheese</th></tr></thead>
     <tbody>{"".join(matrix)}</tbody></table>
     {recent_summary(root, latest)}
+    {priorities}
     {history}
     <p>{source}. These ratings belong to deployed bots. Local test games do not change them.</p>
     <details><summary>All {len(bots)} active bots</summary>

@@ -58,6 +58,8 @@ FILES = (
     "test_situation_exposure.py",
     "decision_review.html",
     "test_decisions.py",
+    "matchup_priorities.py",
+    "test_matchup_priorities.py",
     "performance.py",
     "performance.html",
     "test_performance.py",

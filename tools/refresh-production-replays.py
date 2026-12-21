@@ -503,3 +503,14 @@ if __name__ == "__main__":
     with (root / ".refresh.lock").open("a") as lock, requests.Session() as session:
         fcntl.flock(lock, fcntl.LOCK_EX)
         refresh(session, root, args.since)
+        if root == DEFAULT_ROOT:
+            # The optional training report must never block production review.
+            try:
+                import matchup_priorities
+
+                matchup_priorities.refresh(root, session, write_json)
+            except Exception as error:  # noqa: BLE001 - preserve replay review on ratings errors
+                print(
+                    f"Matchup priorities unavailable: {type(error).__name__}",
+                    file=sys.stderr,
+                )

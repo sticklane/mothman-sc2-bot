@@ -1,0 +1,326 @@
+"""Rank external matchups by the score missing against a 1700 benchmark."""
+
+import base64
+import json
+from collections import defaultdict
+from datetime import datetime, timedelta
+from statistics import mean
+from string import Template
+
+TARGET = 1700
+POINTS = {"win": 1, "loss": 0, "tie": 0.5}
+INVERSE = {"win": "LOSS", "loss": "WIN", "tie": "TIE"}
+
+
+def expected(elo, opponent):
+    return 1 / (1 + 10 ** ((opponent - elo) / 400))
+
+
+def estimate(rows):
+    # The same one-draw regularization as performance.html keeps sweeps finite.
+    ratings = [g["elo"] for g in rows]
+    score = sum(POINTS[g["result"]] for g in rows)
+    gap = sum(expected(TARGET, e) for e in ratings) - score
+    ratings.append(mean(ratings))
+    lo, hi = min(ratings) - 5000, max(ratings) + 5000
+    for _ in range(42):
+        mid = (lo + hi) / 2
+        if sum(expected(mid, e) for e in ratings) > score + 0.5:
+            hi = mid
+        else:
+            lo = mid
+    return {"elo": round(mid), "games": len(rows), "gap": gap}
+
+
+def rank(rows):
+    groups = defaultdict(list)
+    contributions = defaultdict(lambda: defaultdict(float))
+    for g in rows:
+        race = g["mu"][2]
+        groups[race].append(g)
+        contributions[g["opp"]][race] += (
+            expected(TARGET, g["elo"]) - POINTS[g["result"]]
+        )
+    cells = {k: estimate(v) for k, v in groups.items()}
+    order = sorted(cells, key=lambda k: (-cells[k]["gap"], k))
+    # A lead is fragile if omitting any one opponent changes or erases it.
+    alternatives = set()
+    if order:
+        for omit in contributions.values():
+            residual = {k: v["gap"] - omit[k] for k, v in cells.items()}
+            best = max(residual.values())
+            if best <= 0:
+                alternatives.add("none")
+            else:
+                alternatives.update(
+                    k for k, v in residual.items() if best - v < 1e-9 and k != order[0]
+                )
+    for cell in cells.values():
+        cell["gap"] = round(cell["gap"], 3)
+    return {"order": order, "cells": cells, "alternatives": sorted(alternatives)}
+
+
+def priorities(games):
+    by_entry = defaultdict(list)
+    for g in games:
+        if g["after_upload"]:
+            key = g["bot"]
+            by_entry[key].append(g)
+            if key.startswith("Mothman-X"):
+                by_entry[key + "/" + g["mu"][0]].append(g)
+    return {key: rank(rows) for key, rows in sorted(by_entry.items())}
+
+
+def pregame(pages):
+    """Walk a complete competition history backward in result order."""
+    rating = None
+    events = {}
+    for page in pages:
+        current = next(
+            row["node"]["elo"]
+            for row in page["competitionParticipations"]["edges"]
+            if row["node"]["competition"]["databaseId"] == 38
+        )
+        if rating is not None and rating != current:
+            raise ValueError("Opponent rating changed during pagination")
+        rating = current
+        for edge in page["matchParticipations"]["edges"]:
+            row = edge["node"]
+            if row["eloChange"] is None:
+                continue
+            match = row["match"]
+            mid = match["databaseId"]
+            if mid in events:
+                raise ValueError("Overlapping rating pages")
+            events[mid] = (
+                datetime.fromisoformat(match["result"]["created"]),
+                row["eloChange"],
+                row["result"],
+            )
+    if not pages or pages[-1]["matchParticipations"]["pageInfo"]["hasNextPage"]:
+        raise ValueError("Incomplete rating history")
+    earlier = {}
+    for mid, (_, delta, result) in sorted(
+        events.items(), key=lambda item: item[1][0], reverse=True
+    ):
+        rating -= delta
+        earlier[mid] = (rating, delta, result)
+    return earlier
+
+
+def relay(kind, number):
+    return base64.b64encode(f"{kind}Type:{number}".encode()).decode()
+
+
+def query(session, selection):
+    reply = session.get(
+        "https://aiarena.net/graphql/",
+        params={"query": "{" + selection + "}"},
+        timeout=30,
+    )
+    reply.raise_for_status()
+    payload = reply.json()
+    if payload.get("errors"):
+        raise ValueError("Incomplete AI Arena ratings response")
+    return payload["data"]
+
+
+def lookup(session, missing):
+    """Request only opponents with new results, using the exact match participants."""
+    if not missing:
+        return {}
+    first = {g["opp"]: g for g in missing}
+    names = list(first)
+    ids = {}
+    for pos in range(0, len(names), 20):
+        batch = names[pos : pos + 20]
+        fields = (
+            "...on MatchType{databaseId participant1{id name} participant2{id name}}"
+        )
+        data = query(
+            session,
+            " ".join(
+                f'm{i}:node(id:"{relay("Match", first[n]["id"])}"){{{fields}}}'
+                for i, n in enumerate(batch)
+            ),
+        )
+        for i, n in enumerate(batch):
+            match = data[f"m{i}"]
+            bots = {
+                match[k]["name"]: match[k]["id"]
+                for k in ("participant1", "participant2")
+            }
+            if match["databaseId"] != first[n]["id"] or bots.keys() != {
+                n,
+                first[n]["bot"],
+            }:
+                raise ValueError("Mismatched match participants")
+            ids[n] = bots[n]
+    # Include games already in progress at the start of the missing window.
+    since = (
+        min(datetime.fromisoformat(g["at"]) for g in missing) - timedelta(days=1)
+    ).isoformat()
+    pages = defaultdict(list)
+    for offset in range(0, 2000, 100):
+        if not names:
+            break
+        fields = Template("""...on BotType{name competitionParticipations(first:10){edges{node{elo competition{databaseId}}}}
+        matchParticipations(first:100,offset:$offset,competitionId:"$comp",matchStartedAfter:"$since"){
+          pageInfo{hasNextPage} edges{node{result eloChange match{databaseId result{created}}}}}}""").substitute(
+            offset=offset,
+            comp=relay("Competition", 38),
+            since=since,
+        )
+        more = []
+        for pos in range(0, len(names), 5):
+            batch = names[pos : pos + 5]
+            data = query(
+                session,
+                " ".join(
+                    f"b{i}:node(id:{json.dumps(ids[n])}){{{fields}}}"
+                    for i, n in enumerate(batch)
+                ),
+            )
+            for i, n in enumerate(batch):
+                bot = data[f"b{i}"]
+                if bot["name"] != n:
+                    raise ValueError("Wrong opponent rating history")
+                pages[n].append(bot)
+                if bot["matchParticipations"]["pageInfo"]["hasNextPage"]:
+                    more.append(n)
+        names = more
+    return {n: pregame(p) for n, p in pages.items()}
+
+
+def join(session, games, cache):
+    found = {}
+    missing = []
+    for g in games:
+        if not g["after_upload"]:
+            continue
+        existing = cache.get(str(g["id"]), {})
+        if (
+            type(existing.get("elo")) is int
+            and existing["elo"] > 0
+            and all(existing.get(k) == v for k, v in g.items())
+        ):
+            found[str(g["id"])] = existing
+        else:
+            missing.append(g)
+    records = lookup(session, missing)
+    for g in missing:
+        elo, delta, result = records[g["opp"]][g["id"]]
+        if (
+            type(elo) is not int
+            or elo <= 0
+            or delta != -g["delta"]
+            or result != INVERSE[g["result"]]
+        ):
+            raise ValueError("Conflicting opponent evidence")
+        found[str(g["id"])] = dict(g, elo=elo)
+    return found
+
+
+def refresh(root, session, write):
+    from games import document
+    from performance import recent
+    from scorecard import replay_snapshot
+
+    snapshot = replay_snapshot(root.parent)
+    if not snapshot or snapshot[1].parent != root:
+        return
+    data = recent(snapshot)
+    if not data:
+        return
+    path = root / "matchup-priorities.json"
+    games = join(session, data["games"], document(path).get("games", {}))
+    report = {
+        "at": data["at"],
+        "target": TARGET,
+        "uploads": data["uploads"],
+        "games": games,
+        "entries": priorities(games.values()),
+    }
+    write(path, report)
+    print(f"Matchup priorities from {len(games)} rated external games")
+
+
+def current(snapshot):
+    from games import document
+
+    if not snapshot:
+        return {}
+    at, path, bots, _ = snapshot
+    report = document(path.with_name("matchup-priorities.json"))
+    if (
+        report.get("at") != at.isoformat()
+        or report.get("target") != TARGET
+        or report.get("uploads") != {b["name"]: b["updated"] for b in bots}
+    ):
+        return {}
+    return report.get("entries", {})
+
+
+def supplement(entries, items, candidates, block=0):
+    """Choose one unresolved drill in a stable top matchup. Never pool Random twice."""
+    weights = defaultdict(float)
+    for key, row in entries.items():
+        race = key.split("/")[-1] if "/" in key else key[8:9]
+        if race not in ("P", "T", "Z") or row["alternatives"] or len(row["order"]) != 3:
+            continue
+        rival = row["order"][0]
+        cell = row["cells"][rival]
+        if cell["gap"] > 0:
+            weights[race + "v" + rival] += cell["gap"]
+    due = defaultdict(list)
+    for key in candidates:
+        item = items.get(key, {})
+        history = item.get("practice_history", {})
+        weight = weights.get(item.get("match"), 0)
+        if weight and item.get("games", 0) >= 3 and history.get("retest"):
+            due[item["match"]].append((history["last"], key))
+    if due:
+        # Give the largest deficit every other slot and rotate the others.
+        matches = sorted(due, key=lambda m: (-weights[m], m))
+        i = 1 + block // 2 % (len(matches) - 1) if block % 2 and len(matches) > 1 else 0
+        match = matches[i]
+        _, key = min(due[match])
+        return key, round(weights[match], 3)
+    return None
+
+
+def panel(entries):
+    from html import escape
+
+    if not entries:
+        return ""
+    rows = []
+    for name, record in entries.items():
+        cells = record["cells"]
+        order = record["order"]
+        if not order:
+            continue
+        first = order[0]
+        gap = cells[first]["gap"]
+        label = "vs " + first if gap > 0 else "On target"
+        if len(order) < 3:
+            label = "Partial"
+        elif record["alternatives"] and gap > 0:
+            label += " *"
+        scores = "".join(
+            f"<td>{cells[r]['elo']} ({cells[r]['games']})</td>"
+            if r in cells
+            else "<td></td>"
+            for r in "PTZ"
+        )
+        rows.append(
+            f"<tr><th>{escape(name[8:])}</th>{scores}<td>{escape(label)}</td><td>{max(0, gap):.1f}</td></tr>"
+        )
+    return (
+        """<details><summary>Training priorities by bot and opponent race</summary>
+    <p>Synthetic Elo (games) since each upload. First priority has the largest gap in game points between actual results and a 1700 player facing those opponents. A draw counts as half a point. * The choice changes or disappears when one opponent is removed. X/P means Random rolled Protoss.</p>
+    <div style="overflow-x:auto"><table><thead><tr><th>Bot</th><th>vs P</th><th>vs T</th><th>vs Z</th><th>First</th><th>Points short</th></tr></thead>
+    <tbody>"""
+        + "".join(rows)
+        + "</tbody></table></div></details>"
+    )

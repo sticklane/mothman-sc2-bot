@@ -134,11 +134,19 @@ def plan(repo, arena, changes, block, policy, incidents):
     for sid, job in previous_losses(arena / "eval-loop/runtime/runs", ids):
         add(sid, "recheck/" + job)
     review_path = arena / "eval-loop/runtime/play/decisions/practice.json"
-    evidence = (
-        add_practice(picks, ids, read(review_path), block)
-        if review_path.is_file()
-        else {}
-    )
+    items = read(review_path) if review_path.is_file() else {}
+    evidence = add_practice(picks, ids, items, block)
+    if items:
+        from matchup_priorities import current, supplement
+        from scorecard import replay_snapshot
+
+        snapshot = replay_snapshot(arena)
+        priority = supplement(current(snapshot), items, ids - picks.keys(), block)
+        if priority:
+            key, points = priority
+            item = items[key]
+            add(key, f"priority/{item['match']}/{points}")
+            evidence[key] = dict(item, priority_at=snapshot[0].isoformat())
     roster = {r["name"]: r for r in read(arena / "bots/roster.json")}
     maps = {p.stem: p for p in (arena / "maps").glob("*.SC2Map")}
     held = policy["confirmation_opponents"]
