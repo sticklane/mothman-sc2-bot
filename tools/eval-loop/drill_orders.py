@@ -446,8 +446,30 @@ def site_attention(frames, game, result, *, all_groups=False):
 
 def site_weapons(frames, game, result):
     """Observed local cooldown rises by current form of the starting units."""
+    return site_activity(frames, game, result)[0]
+
+
+def move_change(unit, cmd):
+    """Compare a point Move with the current order, before SC2 processes it."""
+    if not unit.orders:
+        return None
+    prior = unit.orders[0]
+    if prior.ability_id in (23, 3674):
+        return "attack"
+    if prior.ability_id != 16 or not prior.HasField("target_world_space_pos"):
+        return None
+    old = prior.target_world_space_pos
+    x, y = unit.pos.x, unit.pos.y
+    if (old.x - x) * (cmd["x"] - x) + (old.y - y) * (cmd["y"] - y) < 0:
+        return "reverse"
+    return None
+
+
+def site_activity(frames, game, result):
+    """Use the same local observation window for firing and order changes."""
     fights = result["concurrent"]["fights"]
     sites = [{} for _ in fights]
+    moves = [[] for _ in fights]
     owner = {
         tag: i for i, fight in enumerate(fights) for tag in fight["starting_tags"][0]
     }
@@ -458,6 +480,7 @@ def site_weapons(frames, game, result):
         if elapsed < 0:
             continue
         current = {}
+        present = {}
         local = [Counter() for _ in fights]
         rising = Counter()
         for unit in observation(game, tick).observation.raw_data.units:
@@ -474,6 +497,7 @@ def site_weapons(frames, game, result):
             # Match the arena's 12-tile local weapon window.
             if math.dist((unit.pos.x, unit.pos.y), fight["site"]) > 12:
                 continue
+            present[unit.tag] = unit
             local[i][kind] += 1
             row = sites[i].setdefault(
                 kind, {"samples": 0, "rises": 0, "first": None, "last": None}
@@ -487,8 +511,28 @@ def site_weapons(frames, game, result):
             row["last"] = elapsed
             if row["first"] is None:
                 row["first"] = {"loop": elapsed, "present": dict(local[i])}
+        for cmd in frame.get("commands", ()):
+            if (
+                cmd["queued"]
+                or cmd["target"]
+                or cmd["ability"] != 16
+                or cmd["x"] is None
+                or cmd["y"] is None
+            ):
+                continue
+            changes = {}
+            for tag in sorted(set(cmd["units"]).intersection(present)):
+                reason = move_change(present[tag], cmd)
+                if reason:
+                    changes.setdefault(owner[tag], {}).setdefault(reason, []).append(
+                        tag
+                    )
+            for i, affected in changes.items():
+                moves[i].append(
+                    {"loop": elapsed, "to": [cmd["x"], cmd["y"]], **affected}
+                )
         previous = current
-    return sites
+    return sites, moves
 
 
 def shared_moves(frames, result, *, regroup=False):
@@ -802,9 +846,19 @@ def main():
                     row["frames"], game, result, all_groups=args.all_groups
                 )
                 if args.recorded:
-                    weapons = site_weapons(row["frames"], game, result)
-                    for site, observed in zip(row["sites"], weapons, strict=True):
+                    actual = {
+                        f["tick"]: f["commands"] for f in row["recorded"]["frames"]
+                    }
+                    samples = (
+                        {"tick": f["tick"], "commands": actual.get(f["tick"], ())}
+                        for f in row["frames"]
+                    )
+                    weapons, moves = site_activity(samples, game, result)
+                    for site, observed, changes in zip(
+                        row["sites"], weapons, moves, strict=True
+                    ):
                         site["observed_weapons"] = observed
+                        site["recorded_move_changes"] = changes
                 for stream in [row, row["recorded"]] if args.recorded else [row]:
                     stream["shared_moves"] = list(
                         shared_moves(stream["frames"], result)

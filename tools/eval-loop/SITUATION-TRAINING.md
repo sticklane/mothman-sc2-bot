@@ -2677,6 +2677,51 @@ a transport or died. Check the tracked losses before attributing it.
 Replaying a different controller on those inputs changes proposed
 orders. The recorded cooldowns remain those of the original game.
 
+The same report gives `recorded_move_changes` for each site. It compares
+each unqueued point Move in the recording with the first order on each
+local unit just before the request. The `attack` list includes Attack
+and Attack-Move. The `reverse` list means the new point is more than
+90 degrees from the pending Move destination as seen from that unit.
+A shared click can appear at several sites. Check the following
+observation for acceptance, actual travel and shots. An emergency
+withdrawal can legitimately replace an attack.
+
+### Did the retreat open space for the tank?
+
+Use the same Acropolis duel command with `siege_support_fights.json`
+and a fresh output directory. Both starts put the siege line at site
+three, alongside an infantry fight, a Banshee raid and mining.
+
+```sh
+mkdir -p "$checks"
+printf '%s\n' '{"tv-tank-control":[142.5,33.5],"tv-tank-cyclones":[142.5,33.5]}' > "$checks/starts.json"
+```
+
+The third site uses the rounded tracker positions from Oliveira's side
+against Clem at IEM Katowice 2024 on Solaris, loop 12480, patch 5.0.12.
+Within 13 tiles of Oliveira's tank at (77, 68), the sample shows seven
+Marines against eight and a sieged tank on each side. Expanding to
+26 tiles adds a ninth opposing Marine and three Cyclones. Both drills
+keep the ninth Marine. Only the second keeps the Cyclones. The offsets
+are relative to (84, 68). SC2 separates overlapping spawns, so compare
+actual positions before scoring.
+
+This is a test of supporting units. The other fights are synthetic.
+The arena omits the Auto-Turret recorded 38 loops earlier, original
+terrain, workers at the fight and prior damage. The pro tracker
+records nine SCV losses on Oliveira's side within 13 tiles of the tank
+over the next 112 loops. Those losses matter when interpreting a
+retreat. The drill cannot measure whether the workers escaped.
+
+Follow each wing through camera changes. Check the distance from the
+nearest visible attacker before and after each Move, how many Marines
+were still covering the tank at its next shot, and whether an Unsiege
+order arrived before the next volley. For a routine rally, check if
+the enemy was moving into range before the next micro step. For an
+actual retreat, check whether the waypoint led through the enemy line
+or pulled another fight onto the same path. Compare commands on the
+same observations before attributing a change in wins to the planner.
+
 ### Did the fight start before anyone could select the squad?
 
 To give the bot time to select units, use the same formations with two

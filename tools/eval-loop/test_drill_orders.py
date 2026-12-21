@@ -19,6 +19,7 @@ from drill_orders import (
     recorded_window,
     selection_summary,
     shared_moves,
+    site_activity,
     site_attention,
     site_weapons,
     stage,
@@ -26,6 +27,68 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_move_changes_follow_orders_at_each_site(self):
+        from types import SimpleNamespace as NS
+
+        def unit(tag, x, ability, dx=0):
+            order = NS(
+                ability_id=ability,
+                target_world_space_pos=NS(x=x + dx, y=20),
+                HasField=lambda _: dx != 0,
+            )
+            return NS(
+                tag=tag,
+                unit_type=48,
+                alliance=1,
+                pos=NS(x=x, y=20),
+                weapon_cooldown=0,
+                orders=[order],
+            )
+
+        units = [
+            unit(1, 20, 23),
+            unit(2, 20, 16, -5),
+            unit(3, 20, 16, 4),
+            unit(4, 90, 16, 4),
+            unit(5, 40, 23),
+            unit(6, 20, 16),
+        ]
+        obs = NS(observation=NS(raw_data=NS(units=units)))
+        move = {
+            "ability": 16,
+            "target": 0,
+            "x": 50,
+            "y": 20,
+            "units": [1, 2, 3, 4, 5, 6],
+            "queued": False,
+        }
+        frames = [
+            {
+                "tick": 100,
+                "commands": [
+                    dict(move, queued=True),
+                    dict(move, target=1),
+                    dict(move, x=None),
+                    move,
+                ],
+            },
+            {"tick": 104, "commands": [move]},
+        ]
+        fights = [
+            {"site": [20, 20], "starting_tags": [[1, 2, 3, 5, 6]], "end_loop": 4},
+            {"site": [90, 20], "starting_tags": [[4]]},
+        ]
+        with patch("drill_orders.observation", return_value=obs):
+            _, (a, b) = site_activity(
+                frames, {"start": 100}, {"concurrent": {"fights": fights}}
+            )
+        self.assertEqual(
+            a, [{"loop": 0, "to": [50, 20], "attack": [1], "reverse": [2]}]
+        )
+        self.assertEqual(
+            b, [{"loop": t, "to": [50, 20], "reverse": [4]} for t in (0, 4)]
+        )
+
     def test_site_weapons_follow_modes_and_count_only_present_escorts(self):
         from types import SimpleNamespace as NS
 

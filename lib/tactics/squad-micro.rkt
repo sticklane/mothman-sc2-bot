@@ -4536,9 +4536,11 @@
                            (cons (fp-entry-x ee) (fp-entry-y ee)))))])
          (and cloak-air-xy (cons spore-pts cloak-air-xy)))))
 
-(define (ground-retreat-step fp sv tx ty snap)
-  (and fp (eq? (squad-view-id sv) 'main-army)
-       (eq? (squad-view-state sv) 'retreat)
+(define (ground-retreat-step fp sv nav-meta tx ty snap)
+  (define sid (squad-view-id sv))
+  (and fp (eq? (squad-view-state sv) 'retreat)
+       (or (eq? sid 'main-army)
+           (and (eq? sid 'reinforce-staging) (not (independent-fields nav-meta sid))))
        (for/or ([t (in-list (squad-view-unit-tags sv))])
          (define u (fp-ally-unit-by-tag fp t))
          (and u (not (uh-flying? u)) (not (mobile-move-excluded-unit? u))))
@@ -4693,7 +4695,7 @@
 ;; Do not send several unrelated groups via one contact's detour.
 (define (field-retreat-step fp sv nav-meta tags tx ty [snap quantize-minimap])
   (define sid (squad-view-id sv))
-  (and fp (pair? tags) (eq? sid 'main-army) (eq? (squad-view-state sv) 'retreat)
+  (and fp (pair? tags) (memq sid '(main-army reinforce-staging)) (eq? (squad-view-state sv) 'retreat)
        (let* ([fields (independent-fields nav-meta sid)]
               [field (and fields (hash-ref fields (car tags) #f))])
          (and field
@@ -4766,7 +4768,7 @@
                 wing)])
          (and (pair? ready) (append* ready)))))
 
-(define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
+(define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades #:rally? [rally? #f])
   ;; Keep the support counted by a local forecast with its shooters.
   ;; A move already in progress cannot be stopped just by omitting a click.
   (define plans (field-plans nav-meta sid))
@@ -4781,11 +4783,17 @@
          (define u (and plan (fp-ally-unit-by-tag fp t)))
          (when (and u (memv (hash-ref u 'order-ability-id 0) '(0 23 3674))) ; physics: idle or attack
            (define-values (x y) (uh-xy u -999.0 -999.0))
-           (when (fl> (dist2d x y (car click) (cdr click)) SIM-ENGAGE-HORIZON-TILES)
+           ;; A routine regroup can take the line out of the fight even
+           ;; when the destination is inside the simulation radius.
+           (when (fl> (dist2d x y (car click) (cdr click))
+                      (if rally? VIEWPORT-EDGE-STEP-TILES SIM-ENGAGE-HORIZON-TILES))
              (hash-set! participating t plan)
+             ;; A losing forecast is a reason to withdraw. Marching through
+             ;; the firing line would cancel a shot without opening distance.
+             (define crossing (and rally? (not (uh-flying? u)) click))
              (when (and (not (hash-has-key? holding plan))
-                        (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t)
-                        (force plan))
+                        (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t
+                                        #:forecast plan #:toward crossing))
                (hash-set! holding plan #t))))))
      (if (zero? (hash-count holding)) eff-tags
          (for/list ([t (in-list eff-tags)]
@@ -5090,7 +5098,7 @@
           (clamp-target-to-structure-pts raw-tx raw-ty own-bldg-pts-off 15.8)] ; physics: 15.8t + <=2.12t grid snap <= 18.0t own structures
          [else
           (values raw-tx raw-ty)]))
-     (define detour (ground-retreat-step fp sv clamped-tx clamped-ty quantize-minimap))
+     (define detour (ground-retreat-step fp sv nav-meta clamped-tx clamped-ty quantize-minimap))
      (define qx0 (if detour (car detour) (quantize-minimap clamped-tx)))
      (define qy0 (if detour (cdr detour) (quantize-minimap clamped-ty)))
      (define-values (qx qy)
@@ -5353,7 +5361,10 @@
               (cons qx qy)))
         (define selected
           (if early-wipe-disengage-off? eff-tags
-              (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)))
+              (field-click-tags fp nav-meta sid eff-tags click ally-upgrades
+                                #:rally? (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
+                                              (not movement-required?) (not urgent-retreat-off?)
+                                              (not cohort-retreat-off?)))))
         ;; A squad-wide retreat can interrupt several independent fights.
         ;; Preserve a favorable contact's orders when the click also
         ;; includes another fight. Explicit disengagement still wins.
@@ -6477,7 +6488,18 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
+;; An idle line can acquire a closing enemy before the next micro step.
+;; Recheck on each observation. Never issue a shot on projected range.
+(define (closing-into-range? fp ee p x y reach-g reach-a)
+  (define motion (hash-ref (frame-perception-enemy-motion fp) (fp-entry-tag ee) #f))
+  (and motion (<= (fp-motion-loops motion) ONSCREEN-MICRO-BEAT-FRAMES)
+       (let* ([scale (/ ONSCREEN-MICRO-BEAT-FRAMES (fp-motion-loops motion))]
+              [dx (+ (- (fp-entry-x ee) x) (* scale (fp-motion-dx motion)))]
+              [dy (+ (- (fp-entry-y ee) y) (* scale (fp-motion-dy motion)))])
+         (weapon-in-reach? p (fp-entry-sym ee) #f (+ (* dx dx) (* dy dy)) reach-g reach-a))))
+
 (define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f]
+                        #:forecast [forecast #f]
                         #:toward [toward #f]
                         #:departing? [departing? #f])
   (define ready? (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))
@@ -6506,19 +6528,24 @@
           (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
             (and (or ready? (= engaged (fp-entry-tag ee)))
-                 (or (not toward)
-                     (and (not (fp-entry-air? ee)) (unit-can-hit-ground? (fp-entry-unit ee))
-                          (fl> (fl+ (fl* (fl- (fp-entry-x ee) x) (fl- (car toward) x))
-                                    (fl* (fl- (fp-entry-y ee) y) (fl- (cdr toward) y)))
-                               0.0)))
                  (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
-                 (weapon-in-reach? p (fp-entry-sym ee) (fp-entry-air? ee) d2
-                                   (if (and (fl> approach 0.0) (or departing? (melee-enemy-entry? ee)))
-                                       (fl+ reach-g approach) reach-g)
-                                   reach-a)))))))
+                 (let ([shot? (weapon-in-reach?
+                               p (fp-entry-sym ee) (fp-entry-air? ee) d2
+                               (if (and (fl> approach 0.0) (or departing? (melee-enemy-entry? ee)))
+                                   (fl+ reach-g approach) reach-g)
+                               reach-a)])
+                   (or (and shot? (if forecast (force forecast) (not toward)))
+                       (and toward (or (not forecast) (fl> reach-g 1.5)) ; physics: a ranged line can wait for a shot
+                            (not (fp-entry-air? ee)) (unit-can-hit-ground? (fp-entry-unit ee))
+                            (fl> (fl+ (fl* (fl- (fp-entry-x ee) x) (fl- (car toward) x))
+                                      (fl* (fl- (fp-entry-y ee) y) (fl- (cdr toward) y)))
+                                 0.0)
+                            (or shot?
+                                (and forecast ready? (zero? (hash-ref u 'order-ability-id 0))
+                                     (closing-into-range? fp ee p x y reach-g reach-a))))))))))))
 
 (define (ground-spotted? ally-grid enemies)
   (for/or ([ee (in-list enemies)])
@@ -6733,7 +6760,8 @@
             (fl<= y (fl+ vcy hh))))
 
      (define (try-emit-point! raw-kind0 raw-ab-sym0 raw-tags raw-tx raw-ty
-                              #:regroup? [regroup? #f] #:withdraw? [withdraw? #f])
+                              #:regroup? [regroup? #f] #:withdraw? [withdraw? #f]
+                              #:local-route? [local-route? #f])
        (define (withdrawal-selection selected)
          (if (and withdraw? (eq? sid 'main-army) (not early-wipe-disengage-arg?))
              (retreat-tags nav-meta sid selected)
@@ -6806,7 +6834,7 @@
           (define qy (quantize-minimap eff-ty))
           ;; A minimap order can reach other contacts that also need to retreat.
           (define cg-tags
-            (if (and (= (length raw-tags) (length vis-units))
+            (if (and (not local-route?) (= (length raw-tags) (length vis-units))
                      ;; The escort point belongs only to the selected Medivacs.
                      (not (eq? ab-sym 'scan-move))
                      (not (and (eq? kind 'batch-attack-pos) (outside-intercept? qx qy))))
@@ -6835,7 +6863,8 @@
           (define click-tags
             (if early-wipe-disengage-arg? selected
                 (withdrawal-selection
-                 (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))))
+                 (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades
+                                   #:rally? (and regroup? (eq? sid 'reinforce-staging))))))
           (define firing-wing
             (and regroup? (eq? sid 'reinforce-staging)
                  (not early-wipe-disengage-arg?) (not force-reinf-move?)
@@ -6899,7 +6928,9 @@
             ;; During minimap cooldown the short viewport step still
             ;; serves the distant objective. Check the full destination.
             (define moving-tags
-              (field-click-tags fp nav-meta sid tags (cons tx ty) ally-upgrades))
+              (field-click-tags fp nav-meta sid tags (cons tx ty) ally-upgrades
+                                #:rally? (and regroup? (eq? sid 'reinforce-staging)
+                                              (not early-wipe-disengage-arg?))))
             (define step-tags
               (if (eq? kind 'batch-attack-pos)
                   (filter (lambda (t)
@@ -9889,10 +9920,14 @@
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally
           (define anchor-x (clamp-playable (squad-record-anchor-x sq)))
           (define anchor-y (clamp-playable (squad-record-anchor-y sq)))
+          ;; A turn around this contact can land just outside the camera.
+          ;; A minimap click there must not pull in the other contacts.
+          (define local-turn
+            (field-retreat-step fp sv nav-meta (map uh-tag rem-units)
+                                anchor-x anchor-y clamp-playable))
           (define detour
-            (or (field-retreat-step fp sv nav-meta (map uh-tag rem-units)
-                                    anchor-x anchor-y clamp-playable)
-                (ground-retreat-step fp sv anchor-x anchor-y clamp-playable)))
+            (or local-turn
+                (ground-retreat-step fp sv nav-meta anchor-x anchor-y clamp-playable)))
           (define raw-tx (if detour (car detour) anchor-x))
           (define raw-ty (if detour (cdr detour) anchor-y))
           (define bio-melee-retreat?
@@ -10308,7 +10343,8 @@
                 ;; W52-P0-3 & W68-P0-2: Emit pure zero-fire unified batch-move pullback FIRST so mobile survivors escape as ONE group!
                 (when (pair? retreat-movers)
                   (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move)
-                                   (map uh-tag retreat-movers) tx ty #:withdraw? field-withdrawal?))
+                                   (map uh-tag retreat-movers) tx ty #:withdraw? field-withdrawal?
+                                   #:local-route? local-turn))
                 (when (and (> rem 0) (pair? retreat-shooters))
                   (emit-ready-attack-batches! retreat-shooters))]
                [else
@@ -10318,7 +10354,7 @@
                       (emit-ready-attack-batches! retreat-shooters)))
                 (when (and (> rem 0) (pair? retreat-movers))
                   (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty
-                                   #:withdraw? field-withdrawal?))])])]
+                                   #:withdraw? field-withdrawal? #:local-route? local-turn))])])]
 
          [(commit)
           (define enemy-hashes-c (map fp-entry-unit enemy-entries))

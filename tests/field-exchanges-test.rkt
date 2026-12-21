@@ -264,12 +264,20 @@
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
     ;; The other contact at x=125 pulls the army midpoint to x=85.
     ;; Only the left wing at x=45 needs to turn around the Stalkers.
-    (for ([camera '(#f 45.0 135.5)])
+    (for* ([sid '(main-army reinforce-staging)]
+           [camera '(#f 45.0 135.5)]
+           #:unless (and (eq? sid 'reinforce-staging) (equal? camera 135.5)))
+      ;; Off camera the whole reinforcement group may still need a single
+      ;; order. Only a group at one contact can take its local detour.
+      (define split? (or (eq? sid 'main-army) (and camera #t)))
       (define (destination blockers)
         (define move #f)
-        (check-equal? (depart #f #t #:other-gap 6.5 #:sid 'main-army #:latched? #t
+        (check-equal? (depart #f split? #:other-gap 6.5
+                              #:sid sid #:latched? #t
                               #:camera camera #:crossing blockers #:report (lambda (b) (set! move b)))
-                      '((batch-move 1 2 3 4 5)))
+                      (if (and split? (eq? sid 'reinforce-staging) (null? blockers))
+                          '((batch-move 1 2 3 4 5 10 11 12 13 14))
+                          '((batch-move 1 2 3 4 5))))
         (cons (tactical-command-batch-target-x move) (tactical-command-batch-target-y move)))
       (define clear (destination '()))
       (define blocked (destination (units 4 100 50.0 'stalker 80.0)))
@@ -433,7 +441,9 @@
 (module+ test
   (test-case "A routine rally through a firing line lets the deploying tank's escort shoot"
     (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup]
-                    #:second-tank? [second? #f])
+                    #:second-tank? [second? #f] #:escort [escort 16]
+                    #:previous-x [old-x #f] #:elapsed [elapsed 4] #:rally [rally 150.0]
+                    #:home? [home? #f])
       (define sid 'reinforce-staging)
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -446,7 +456,7 @@
                          (hasheq sid (delay (for/hasheqv ([t tags])
                                               (values t (if (< t 10) left right)))))))
       (set-squad-record-state! sq state)
-      (set-squad-record-anchor-x! sq 150.0)
+      (set-squad-record-anchor-x! sq rally)
       (set-squad-record-anchor-y! sq 81.0)
       (define abilities (make-squad-ability-state))
       ;; One hotkey attempt eight loops ago. Only the observation can
@@ -455,14 +465,19 @@
       (when second? (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 14 336))
       (define fp
         (build-frame-perception
-         344 (append (units 5 1 45.0 'marine 45.0 16)
+         344 (append (units 5 1 45.0 'marine 45.0 escort)
                      (units 1 6 43.0 'siege-tank 175.0 mode)
                      (units 4 10 112.0 'marine 45.0 16)
                      (if second? (units 1 14 110.0 'siege-tank 175.0 388)
                          (units 1 14 112.0 'marine 45.0 16)))
-         '() (append (units 5 100 x 'marine 45.0)
+         (if home? (units 1 200 39.0 'command-center 1500.0) '())
+         (append (units 5 100 x 'marine 45.0)
                      (units 5 110 116.0 'marine 45.0))
-         '() #:race 'Terran))
+         '() #:race 'Terran
+         #:previous (and old-x
+                         (build-frame-perception
+                          (- 344 elapsed) '() '() (units 5 100 old-x 'marine 45.0)
+                          '() #:race 'Terran))))
       (for/list ([b (in-list
                      (step-squad-micro!
                       reg abilities fp
@@ -480,6 +495,28 @@
                   '((batch-attack-pos 10 11 12 13 14)))
     (define move '((batch-move 1 2 3 4 5 6 10 11 12 13 14)))
     (check-equal? (orders #:order 16) move)
+    ;; A routine rally through the enemy must not cancel an existing
+    ;; volley. A retreat or a route away from the enemy still takes it.
+    (check-equal? (orders #:escort 23 #:order 23) '((batch-move 10 11 12 13 14)))
+    (check-equal? (orders #:escort 23 #:order 23 #:enemy 40.0) move)
+    (check-equal? (orders #:escort 23 #:order 23 #:enemy 57.0) move)
+    (check-equal? (orders #:escort 23 #:order 23 #:state 'retreat) move)
+    (define (waiting old-x [elapsed 4])
+      (orders #:escort 0 #:order 0 #:enemy 51.6 #:previous-x old-x #:elapsed elapsed))
+    (check-equal? (waiting 52.2) '((batch-move 10 11 12 13 14)))
+    (check-equal? (waiting 51.1) move)
+    (check-equal? (waiting 51.6) move)
+    (check-equal? (waiting 52.2 20) move)
+    (check-equal? (waiting #f) move)
+    (check-equal? (orders #:escort 0 #:order 0 #:enemy 51.6 #:previous-x 52.2 #:rally 69.0)
+                  '((batch-move 10 11 12 13 14)))
+    ;; At home the short waypoint stays in place. In the field, the
+    ;; muster guard moves that same waypoint away from the enemy.
+    (check-equal? (orders #:escort 0 #:order 0 #:enemy 51.6 #:previous-x 52.2
+                          #:rally 48.0 #:home? #t) move)
+    (check-equal? (orders #:escort 0 #:order 0 #:enemy 51.6 #:previous-x 52.2 #:rally 48.0)
+                  '((batch-move 10 11 12 13 14)))
+    (check-equal? (orders #:escort 0 #:order 0 #:enemy 51.6 #:previous-x 51.1 #:rally 69.0) move)
     (check-equal? (orders #:enemy 40.0) move)
     (check-equal? (orders #:enemy 54.0) move)
     (check-equal? (orders #:state 'retreat) move))
