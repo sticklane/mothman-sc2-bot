@@ -2634,6 +2634,34 @@ removes those units. This experiment is off by default. Check the
 first changed command separately from the first change in estimated
 input count. A cheaper selection can let the next Move interrupt fire.
 
+### Did the fight start before anyone could select the squad?
+
+Run `attention` with `--sites "$checks/result.json" --all-groups --recorded`
+and start the trace at release. Check that the reconstructed commands
+match the recording. Read each entry in `sites` in game loops from release.
+
+* `first_proposal` shows the first request involving any starting unit at
+  this site. `first_command` shows the first order issued to any of them.
+  Compare the tags and ability before treating the gap as a delay. In one
+  four-fight drill the bot proposed Move for ten units at release and gave
+  seven Marines Stim at loop 44. The Move may never have gone out.
+* `first_binding` lists the first observed hotkeys and which starting units
+  they cover. It requires `--all-groups`. The roster is sampled after the
+  step. A key present in the first sample may have been set earlier.
+  `first_fixation` tracks the objective center. A unit can move away from it.
+* `first_remote_bound_command` lists the bound actors at this site outside
+  the usable view and the selection needed for the full order. Inspect
+  `commands_with_remote_members` for subsequent orders as well. A shared
+  order can appear at several sites. Use `selection.remote_by_ability`
+  for game totals, including production and commands after fights end.
+
+These fields describe the requested trace window. Site tracking ends at
+concession. A null first event means it was never observed in that window.
+A `whole_type` match describes group membership. Check the ability before
+inferring that Tab could leave the rest of the group selected. For instance,
+ability 560 trains a Marine, while 16 moves the selected units. Neither
+the action trace nor the roster records physical key presses.
+
 ## Did another task interrupt the fight?
 
 When an isolated drill improves but the same fight gets worse alongside other

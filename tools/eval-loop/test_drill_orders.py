@@ -89,6 +89,10 @@ class DrillOrders(unittest.TestCase):
         summary = selection_summary([frame])
         self.assertEqual(summary["estimated_events"], 12)
         self.assertEqual(
+            summary["remote_by_ability"],
+            {"16": summary["commands_with_remote_members"]},
+        )
+        self.assertEqual(
             summary["commands_with_remote_members"],
             {
                 "whole_type": 1,
@@ -120,6 +124,7 @@ class DrillOrders(unittest.TestCase):
             {"in_view": 1, "remote_bound": 1, "remote_unbound": 1, "missing": 1},
         )
         self.assertEqual([a["tag"] for a in summary["review"]], [3])
+        self.assertEqual(summary["remote_by_ability"], {})
         frame["fixated"] = False
         self.assertEqual(selection_summary([frame])["counts"]["remote_unbound"], 2)
 
@@ -173,6 +178,10 @@ class DrillOrders(unittest.TestCase):
         ]
         a, b = site_attention(frames, game, result)
         self.assertEqual((a["samples"], b["samples"]), (2, 3))
+        self.assertNotIn("first_binding", b)
+        self.assertIsNone(a["first_proposal"])
+        self.assertEqual(a["first_command"], {"loop": 0, "ability": 16, "units": [1]})
+        self.assertEqual(b["first_command"], {"loop": 0, "ability": 16, "units": [3]})
         self.assertEqual((a["shared_commands"], b["shared_commands"]), (1, 2))
         frames[0]["commands"] = [shared]
         frames[2]["commands"].extend(
@@ -196,6 +205,49 @@ class DrillOrders(unittest.TestCase):
         fights[1]["starting_tags"][0].append(1)
         with self.assertRaises(ValueError):
             site_attention(frames, game, result)
+
+    def test_site_selection_and_first_order_can_precede_camera_visit(self):
+        game = {"start": 80, "side": 1}
+        fight = {"site": [60, 0], "starting_tags": [[1, 2], [10]], "end_loop": 12}
+        result = {"start_loop": 80, "concurrent": {"valid": True, "fights": [fight]}}
+        move = {"ability": 16, "units": [1, 2], "source": "urgent-retreat"}
+        stim = {"ability": 380, "units": [2]}
+        frame = {
+            "command_view": [0, 0],
+            "viewport": [24, 18],
+            "fixated": True,
+            "commands": [],
+            "roster": [{"slot": 4, "members": [[9, 21]]}],
+        }
+        mixed = [{"slot": 8, "members": [[2, 48], [3, 51]]}]
+        actors = [{"tag": 2, "xy": [60, 0], "groups": [8]}]
+        frames = [
+            dict(frame, tick=76, proposals=[move], commands=[stim]),
+            dict(frame, tick=80, proposals=[dict(move, units=[9]), move], roster=mixed),
+            dict(frame, tick=84, commands=[stim], roster=mixed, actors=actors),
+            dict(frame, tick=88, command_view=[60, 0]),
+            dict(frame, tick=92, commands=[stim], roster=mixed),
+        ]
+        (site,) = site_attention(frames, game, result, all_groups=True)
+        self.assertEqual(site["first_proposal"], dict(move, loop=0))
+        self.assertEqual(
+            site["first_binding"], {"loop": 0, "slots": [{"slot": 8, "units": [2]}]}
+        )
+        self.assertEqual(site["first_command"], dict(stim, loop=4))
+        self.assertEqual(
+            site["first_remote_bound_command"], dict(stim, loop=4, shape="whole_type")
+        )
+        self.assertEqual(site["commands_with_remote_members"], {"whole_type": 1})
+        frames[1]["commands"] = [{"ability": 16, "units": [2, 3]}]
+        frames[1]["actors"] = actors
+        (shared,) = site_attention(frames, game, result)
+        self.assertEqual(
+            shared["commands_with_remote_members"], {"whole_group": 1, "whole_type": 1}
+        )
+        self.assertEqual(site["first_fixation"], 8)
+        (late,) = site_attention(frames[3:], game, result, all_groups=True)
+        self.assertIsNone(late["first_binding"])
+        self.assertIsNone(late["first_command"])
 
     def test_moving_view_tracks_relabels_only_for_continuing_units(self):
         game = {"start": 8, "side": 1}

@@ -183,43 +183,47 @@ def recall_shape(tags, roster):
     return "partial_group"
 
 
+def actor_access(frame, actor):
+    xy = actor["xy"]
+    if not xy:
+        return "missing"
+    cx, cy = frame["command_view"]
+    w, h = frame["viewport"]
+    if frame["fixated"] and abs(xy[0] - cx) <= w / 2 and abs(xy[1] - cy) <= h / 2:
+        return "in_view"
+    return "remote_bound" if actor["groups"] else "remote_unbound"
+
+
 def selection_summary(frames):
     """Count actors per command using the controller's view at issue time."""
     counts = Counter()
     recalls = Counter()
+    by_ability = {}
     unresolved = []
     for frame in frames:
-        cx, cy = frame["command_view"]
-        w, h = frame["viewport"]
         actors = {a["tag"]: a for a in frame["actors"]}
         for cmd in frame["commands"]:
             remote = False
             for tag in cmd["units"]:
                 actor = actors[tag]
-                xy = actor["xy"]
-                if not xy:
-                    counts["missing"] += 1
-                elif (
-                    frame["fixated"]
-                    and abs(xy[0] - cx) <= w / 2
-                    and abs(xy[1] - cy) <= h / 2
-                ):
-                    counts["in_view"] += 1
-                elif actor["groups"]:
-                    counts["remote_bound"] += 1
+                access = actor_access(frame, actor)
+                counts[access] += 1
+                if access == "remote_bound":
                     remote = True
-                else:
+                elif access == "remote_unbound":
                     # Larva selection via a bound Hatchery needs separate review.
-                    counts["remote_unbound"] += 1
                     unresolved.append(
                         dict(tick=frame["tick"], ability=cmd["ability"], **actor)
                     )
             if remote and "roster" in frame:
-                recalls[recall_shape(set(cmd["units"]), frame["roster"])] += 1
+                shape = recall_shape(set(cmd["units"]), frame["roster"])
+                recalls[shape] += 1
+                by_ability.setdefault(str(cmd["ability"]), Counter())[shape] += 1
     return {
         "counts": dict(counts),
         "review": unresolved,
         "commands_with_remote_members": dict(recalls),
+        "remote_by_ability": by_ability,
         "estimated_events": sum(f["estimated_events"] for f in frames)
         if all("estimated_events" in f for f in frames)
         else None,
@@ -278,7 +282,7 @@ def gather_waits(frames):
         yield dict(row, status="pending")
 
 
-def site_attention(frames, game, result):
+def site_attention(frames, game, result, *, all_groups=False):
     """Measure access to each objective independently of its squad name."""
     if game["side"] != 1 or game["start"] != result["start_loop"]:
         raise ValueError("site attribution needs player one and matching release")
@@ -299,11 +303,35 @@ def site_attention(frames, game, result):
         previous = {}
         field_samples = relabels = longest_unseen = 0
         local = []
+        first_proposal = first_command = first_binding = None
+        first_remote = None
+        recalls = Counter()
         for f in frames:
             elapsed = f["tick"] - game["start"]
             if elapsed < 0 or (end is not None and elapsed >= end):
                 continue
             ticks.append(elapsed)
+            if first_proposal is None:
+                for proposal in f.get("proposals", ()):
+                    members = groups[i].intersection(proposal["units"])
+                    if members:
+                        first_proposal = {
+                            "loop": elapsed,
+                            "source": proposal["source"],
+                            "ability": proposal["ability"],
+                            "units": sorted(members),
+                        }
+                        break
+            # The ordinary roster omits keys unrelated to issued commands.
+            # Complete rosters describe membership after this step's actions.
+            if all_groups and first_binding is None:
+                slots = [
+                    {"slot": g["slot"], "units": sorted(members)}
+                    for g in f["roster"]
+                    if (members := groups[i].intersection(dict(g["members"])))
+                ]
+                if slots:
+                    first_binding = {"loop": elapsed, "slots": slots}
             cx, cy = f["command_view"]
             w, h = f["viewport"]
             if tracks_bids:
@@ -330,9 +358,32 @@ def site_attention(frames, game, result):
             else:
                 waiting += 1
                 longest = max(longest, waiting)
+            remote = {
+                a["tag"]
+                for a in f.get("actors", ())
+                if a["tag"] in groups[i] and actor_access(f, a) == "remote_bound"
+            }
             for cmd in f["commands"]:
                 if groups[i].isdisjoint(cmd["units"]):
                     continue
+                if not remote.isdisjoint(cmd["units"]) and "roster" in f:
+                    # Price/selection applies to the entire order, even if
+                    # only one member belongs to this fight.
+                    shape = recall_shape(set(cmd["units"]), f["roster"])
+                    recalls[shape] += 1
+                    if first_remote is None:
+                        first_remote = {
+                            "loop": elapsed,
+                            "ability": cmd["ability"],
+                            "units": sorted(remote.intersection(cmd["units"])),
+                            "shape": shape,
+                        }
+                if first_command is None:
+                    first_command = {
+                        "loop": elapsed,
+                        "ability": cmd["ability"],
+                        "units": sorted(groups[i].intersection(cmd["units"])),
+                    }
                 shared += any(
                     j != i and not tags.isdisjoint(cmd["units"])
                     for j, tags in enumerate(groups)
@@ -347,6 +398,11 @@ def site_attention(frames, game, result):
                 "last_sample": ticks[-1] if ticks else None,
                 "fixated_samples": len(visits),
                 "first_fixation": visits[0] if visits else None,
+                "first_proposal": first_proposal,
+                "first_command": first_command,
+                "first_remote_bound_command": first_remote,
+                "commands_with_remote_members": dict(recalls),
+                **({"first_binding": first_binding} if all_groups else {}),
                 "longest_gap_samples": longest,
                 "field_request_samples": field_samples if tracks_bids else None,
                 "field_relabels": relabels if tracks_bids else None,
@@ -666,7 +722,9 @@ def main():
                 result = results.get(key.removesuffix("-1"))
                 if not result or key != result["fight_replay_sha256"] + "-1":
                     raise ValueError(f"no matching player one replay for {key}")
-                row["sites"] = site_attention(row["frames"], game, result)
+                row["sites"] = site_attention(
+                    row["frames"], game, result, all_groups=args.all_groups
+                )
                 for stream in [row, row["recorded"]] if args.recorded else [row]:
                     stream["shared_moves"] = list(
                         shared_moves(stream["frames"], result)
