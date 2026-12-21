@@ -19,6 +19,12 @@ WEAPON_FIELDS = (
     "enemy_shooters",
     "ours_first_reset",
     "enemy_first_reset",
+    "ours_hp_drop",
+    "enemy_hp_drop",
+    "ours_first_hp_drop",
+    "enemy_first_hp_drop",
+    "ours_late_hp_drop",
+    "enemy_late_hp_drop",
 )
 RECOVERY_FIELDS = (
     "withdraw_order",

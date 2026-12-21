@@ -154,6 +154,63 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
     return rows
 
 
+def site_attention(frames, game, result):
+    """Measure access to each objective independently of its squad name."""
+    if game["side"] != 1 or game["start"] != result["start_loop"]:
+        raise ValueError("site attribution needs player one and matching release")
+    drill = result["concurrent"]
+    if not drill["valid"] or not drill["fights"]:
+        raise ValueError("invalid concurrent drill")
+    groups = [set(f["starting_tags"][0]) for f in drill["fights"]]
+    if not all(groups) or len(set.union(*groups)) != sum(map(len, groups)):
+        raise ValueError("missing or overlapping site membership")
+    sites = []
+    for i, fight in enumerate(drill["fights"]):
+        x, y = fight["site"]
+        end = fight.get("end_loop")
+        ticks = []
+        visits = []
+        waiting = longest = shared = 0
+        local = []
+        for f in frames:
+            elapsed = f["tick"] - game["start"]
+            if elapsed < 0 or (end is not None and elapsed >= end):
+                continue
+            ticks.append(elapsed)
+            cx, cy = f["command_view"]
+            w, h = f["viewport"]
+            if f["fixated"] and abs(x - cx) <= w / 2 and abs(y - cy) <= h / 2:
+                visits.append(elapsed)
+                waiting = 0
+            else:
+                waiting += 1
+                longest = max(longest, waiting)
+            for cmd in f["commands"]:
+                if groups[i].isdisjoint(cmd["units"]):
+                    continue
+                shared += any(
+                    j != i and not tags.isdisjoint(cmd["units"])
+                    for j, tags in enumerate(groups)
+                )
+                if cmd["ability"] == 23 and cmd["target"] in fight["starting_tags"][1]:
+                    local.append(elapsed)
+        sites.append(
+            {
+                "site": i + 1,
+                "samples": len(ticks),
+                "first_sample": ticks[0] if ticks else None,
+                "last_sample": ticks[-1] if ticks else None,
+                "fixated_samples": len(visits),
+                "first_fixation": visits[0] if visits else None,
+                "longest_gap_samples": longest,
+                "shared_commands": shared,
+                "direct_attacks_on_local_enemy": len(local),
+                "first_direct_attack": local[0] if local else None,
+            }
+        )
+    return sites
+
+
 def attack_summary(frames):
     """Count squad proposals once, even if the controller split the command."""
     total = matched = 0
@@ -206,6 +263,11 @@ def main():
         "attention", help="trace competing camera requests and orders"
     )
     trace.add_argument("snapshot", type=Path)
+    trace.add_argument(
+        "--sites",
+        type=Path,
+        help="arena result JSON for the captured concurrent drills",
+    )
     trace.add_argument("--since", required=True, type=int, help="first loop to report")
     trace.add_argument("--include-setup-deaths", action="store_true")
     check.add_argument(
@@ -249,12 +311,23 @@ def main():
         if args.since not in inputs["games"][0]["ticks"]:
             trace.error("--since must be a captured step through --until")
         inputs.update(attention_since=args.since, include_setup_deaths=mode)
+        if args.sites:
+            results = {
+                r["fight_replay_sha256"]: r
+                for r in json.loads(args.sites.read_text())["scenarios"]
+            }
         rows = run(args.snapshot, inputs)
         for game, row in zip(inputs["games"], rows, strict=True):
             expected = [t for t in game["ticks"] if t >= args.since]
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
+            if args.sites:
+                key = Path(game["path"]).name
+                result = results.get(key.removesuffix("-1"))
+                if not result or key != result["fight_replay_sha256"] + "-1":
+                    raise ValueError(f"no matching player one replay for {key}")
+                row["sites"] = site_attention(row["frames"], game, result)
         print(json.dumps(rows, indent=2))
         return
     with ThreadPoolExecutor(max_workers=2) as pool:

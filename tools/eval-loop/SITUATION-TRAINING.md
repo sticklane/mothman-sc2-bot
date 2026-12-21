@@ -2496,6 +2496,31 @@ at least one proposed unit got the same attack on the same target in that step.
 went when fixation was lost. Treat those counts as leads. Duplicate orders
 can be suppressed even if the camera stays still.
 
+For simultaneous drills, add `--sites "$run/result.json"` to the attention
+command and set `--since` to the release loop. Use the player one capture
+with the same replay SHA. Compare both builds on that capture first.
+The `sites` array follows the original groups even if control groups change.
+It counts samples after release and before each site's recorded result,
+within the requested window. Times are loops since release. A missing first
+fixation means the objective center never appeared in a fixated command
+view in those samples. A moving army can leave the objective. Check its
+orders and later casualties separately.
+
+Compare `longest_gap_samples` with direct attacks on the local enemy and
+commands shared across starting groups. A single camera turn can serve
+several units. Two distant contacts under one hotkey need separate visits.
+The scheduler still has one camera, fixation delay, dwell and action limits.
+Check whether a withdrawal at one fight cancels a favorable exchange at
+another. Keep the local forecast and the shared retreat decision separate.
+
+In the fight report, `enemy_hp_drop` and `ours_hp_drop` sum decreases in health
+plus shields on each side through the local result. The `late_hp_drop` fields
+continue from that point to the end of observation. Compare equal windows.
+These values can reveal damage during a retreat even with zero weapon resets.
+They omit disappearing units' final hits and damage healed between samples.
+They do not identify the attacker. Check replay deaths and ability evidence
+before crediting a tactic. Older runs leave these columns empty.
+
 1. Check `proposals` for the squad, unit tags and intended target. A proposal
    already accounts for the view available to the squad. If it picked a
    different target, check whether the preferred one was visible and in view.

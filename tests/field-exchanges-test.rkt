@@ -2,6 +2,14 @@
 
 (require rackunit
          racket/list
+         racket/promise
+         "../lib/tactics/order-ledger.rkt"
+         "../lib/tactics/squad-micro.rkt"
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/squad-abilities.rkt"
+         "../lib/fairplay/camera-scheduler.rkt"
+         (only-in "../lib/fairplay/human-attention-controller.rkt"
+                  salience-req->camera-bid make-pro-fairplay-profile)
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/tactics-engine.rkt"
          "../lib/tactics/tactics-types.rkt"
@@ -168,7 +176,7 @@
 ;; The camera sees the northern bio group, whose control group also
 ;; includes a southern wing already marching to the regroup point.
 (define (regroup march #:gap [gap 6.0] #:foes [foes 4] #:cooldown [cooldown 0.0]
-                 #:offscreen? [offscreen? #f])
+                 #:offscreen? [offscreen? #f] #:requests [requests void])
   (define (group n start x y sym hp [shield 0.0])
     (for/list ([u (in-list (units n start x sym hp))] [i (in-naturals)])
       (define soldier (hash-set* u 'y (+ y (* i 0.7)) 'shield shield 'max-shield shield))
@@ -198,12 +206,71 @@
       #:frame 336 #:cam-x (if offscreen? 33.5 132.0) #:cam-y (if offscreen? 138.5 146.0)
       #:focused-squad-id 'reinforce-staging
       #:max-onscreen-batches 1 #:max-offscreen-batches (if offscreen? 2 0))))
+  (requests (tactics-step-result-camera-requests result))
   (for/list ([b (in-list (tactics-step-result-command-batches result))])
     (list (tactical-command-batch-kind b)
           (sort (tactical-command-batch-unit-tags b) <)
           (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))))
 
 (module+ test
+  (test-case "A retreat only cancels the exchange when the withdrawing army is local"
+    (define (visit main-x keep? [latched 'main-army])
+      (define reg (make-squad-registry))
+      (define sid 'reinforce-staging)
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define tags '(1 2 3 4 5 10 11 12 13 14))
+      (define left (delay keep?))
+      ;; A shared withdrawal must spare the wing still winning its fight.
+      (define right (delay #t))
+      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+      (hash-set! (squad-registry-tag-owner reg) 20 'main-army)
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hasheq 'cohort-retreat-latched? #t 'cohort-retreat-sids (list latched)
+                         'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
+                                                          (values t (if (< t 10) left right)))))))
+      (set-squad-record-state! sq 'retreat)
+      (set-squad-record-anchor-x! sq 34.0)
+      (set-squad-record-anchor-y! sq 130.0)
+      (define fp
+        (build-frame-perception
+         344 (append (units 5 1 45.0 'marine 45.0) (units 5 10 125.0 'marine 45.0)
+                     (units 1 20 main-x 'marine 45.0))
+         '() (append (units 1 100 49.0 'stalker 80.0) (units 5 110 129.0 'stalker 80.0))
+         '() #:race 'Terran))
+      (define batches
+        (step-squad-micro!
+         reg (make-squad-ability-state) fp
+         (list (squad-view sid 'retreat tags #f 85.0 80.0 10.0 #f))
+         (make-default-fairplay-tactical-budget
+          #:frame 344 #:cam-x 46.0 #:cam-y 80.0 #:focused-squad-id sid
+          #:max-onscreen-batches 1 #:max-offscreen-batches 0)
+         (make-order-ledger)))
+      (for ([b batches])
+        (check-true (andmap (lambda (tag) (< tag 10)) (tactical-command-batch-unit-tags b))))
+      (for/list ([b batches] #:when (eq? (tactical-command-batch-kind b) 'batch-attack-unit))
+        (cons (tactical-command-batch-target-tag b) (sort (tactical-command-batch-unit-tags b) <))))
+    (check-equal? (visit 110.0 #t) '((100 1 2 3 4 5)))
+    (check-equal? (visit 51.0 #t) '())
+    (check-equal? (visit 110.0 #f) '())
+    (check-equal? (visit 110.0 #t 'reinforce-staging) '()))
+
+  (test-case "Two distant wings on one control group each get a camera turn"
+    (define profile (make-pro-fairplay-profile 'Terran))
+    (define sched (make-camera-scheduler #:initial-x 33.5 #:initial-y 138.5))
+    (define seen (make-hash))
+    (regroup #f #:offscreen? #t
+             #:requests
+             (lambda (requests)
+               (define bids (map salience-req->camera-bid requests))
+               (for ([frame (in-range 336 481 4)])
+                 (step-camera-scheduler! sched profile frame bids)
+                 (when (camera-scheduler-fixation-ready? sched profile frame)
+                   (for ([site '((36 26) (132 146) (73 93))])
+                     (when (and (<= (abs (- (car site) (camera-scheduler-cam-x sched))) 12)
+                                (<= (abs (- (cadr site) (camera-scheduler-cam-y sched))) 9))
+                       (hash-set! seen site #t)))))))
+    (check-equal? (hash-count seen) 3))
+
   (test-case "A camera visit elsewhere lets one marching wing fire on a repeat regroup"
     (define rally '(39.0 . 135.0))
     (define move (list (list 'batch-move '(30 31 32 33 34 35) rally)))

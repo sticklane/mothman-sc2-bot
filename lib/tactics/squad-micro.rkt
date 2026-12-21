@@ -554,8 +554,8 @@
      (unless (= frame *squad-focus-xy-memo-frame*)
        (set! *squad-focus-xy-memo-frame* frame)
        (hash-clear! *squad-focus-xy-memo-ht*))
-     (define sid (squad-view-id sv))
-     (define cached (and sid (hash-ref *squad-focus-xy-memo-ht* sid #f)))
+     ;; A control group can have more than one local view in a frame.
+     (define cached (hash-ref *squad-focus-xy-memo-ht* sv #f))
      (if cached
          (values (car cached) (cdr cached))
          (let ()
@@ -659,8 +659,7 @@
              (if (not vx)
                  (values mx my)
                  (squad-coframe-battle-casters e-grid squad-units (not (not avx)) vx vy ex ey)))
-           (when sid
-             (hash-set! *squad-focus-xy-memo-ht* sid (cons rx ry)))
+           (hash-set! *squad-focus-xy-memo-ht* sv (cons rx ry))
            (values rx ry)))]))
 
 (define (squad-coframe-battle-casters e-grid squad-units armed-contact? vx vy ex ey)
@@ -809,6 +808,36 @@
                           (and (fl<= d2 36.0) ; physics: six-tile worker melee approach
                                (or (fp-entry-bldg? ally)
                                    (memq (fp-entry-sym ally) '(scv probe drone))))))))))))
+
+;; The registry assigns one shared forecast to the tags at each separate
+;; contact. Keep their camera wait times independent of the control group.
+;; A camera visit must not force the forecast or change ownership.
+(define (field-camera-requests fp nav-meta sv x y reqs)
+  (define plans (field-plans nav-meta (squad-view-id sv)))
+  (define local (and plans (force plans)))
+  (cond
+    [(or (not local) (zero? (hash-count local))) reqs]
+    [else
+     (define groups (make-hasheq))
+     (for ([tag (in-list (squad-view-unit-tags sv))])
+       (define plan (hash-ref local tag #f))
+       (when (and plan (fp-ally-unit-by-tag fp tag))
+         (hash-update! groups plan (lambda (tags) (cons tag tags)) '())))
+     (for/fold ([out reqs]) ([tags (in-hash-values groups)] #:when (pair? (cdr tags)))
+       (define-values (sx sy)
+         (for/fold ([sx 0.0] [sy 0.0]) ([tag (in-list tags)])
+           (define-values (ux uy) (uh-xy (fp-ally-unit-by-tag fp tag) x y))
+           (values (fl+ sx ux) (fl+ sy uy))))
+       (define n (exact->inexact (length tags)))
+       (define cx (fl/ sx n))
+       (define cy (fl/ sy n))
+       (cond
+         [(fl<= (dist2d cx cy x y) SIM-ENGAGE-HORIZON-TILES) out]
+         [else
+          (define wing (struct-copy squad-view sv [unit-tags tags] [centroid-x cx] [centroid-y cy]))
+          (define-values (wx wy) (squad-focus-xy fp wing))
+          (define region (string->symbol (format "field-~a" (apply min tags))))
+          (cons (camera-salience-request region wx wy 1.08 #t 28) out)]))])) ; governor-param: ordinary battle priority and dwell
 
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
                                        #:defense-recall-state [recall-st ability-st]
@@ -1116,7 +1145,9 @@
                (begin
                  (when (and (eq? sid 'reinforce-staging) (not live-contact-crisis?))
                    (hash-set! stranded-cam-last-ht 'reinforce-peacetime-cam frame))
-                 (cons (camera-salience-request sid req-x req-y salience crisis? dwell) reqs))))
+                 (field-camera-requests
+                  fp nav-meta sv req-x req-y
+                  (cons (camera-salience-request sid req-x req-y salience crisis? dwell) reqs)))))
          (if stranded-siege-xy
              (cons (camera-salience-request
                     'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
@@ -9659,6 +9690,18 @@
                 (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                                    (cdr intercept) (fp-entry-tag foe) #f #f #f)))))
           (when (and (> rem 0) (pair? rem-units))
+       ;; A second contact can put the parent squad in retreat. Honor the
+       ;; local exchange only while this wing already has a shot.
+       (define (hold-field? units)
+         (define plans (field-plans nav-meta sid))
+         (define local (and plans (force plans)))
+         (define plan (and local (hash-ref local (uh-tag (car units)) #f)))
+         (and plan
+              (for/and ([u (in-list units)]) (eq? plan (hash-ref local (uh-tag u) #f)))
+              (for/or ([p (in-hash-values local)]) (not (eq? p plan)))
+              (for/or ([u (in-list units)])
+                (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t))
+              (force plan)))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
          [(regroup)
@@ -9740,6 +9783,18 @@
                      (or (fl< (sim-verdict-trade-ratio ret-verdict-pre) 0.65) ; governor-param: <0.65x losing frontal charge vs artillery forces unified cohort retreat
                          (fl< (sim-verdict-surviving-value-frac ret-verdict-pre) 0.35))))) ; governor-param: <35% survival vs artillery forces unified cohort retreat
           (cond
+            [(and (not early-wipe-disengage-latched?) (not retreating-from-artillery?)
+                  (null? hazards) (pair? enemy-entries) (hold-field? rem-units)
+                  (or (not cohort-retreat-on?)
+                      ;; A retreat at another fight cannot cancel this exchange.
+                      (and owner-lookup
+                           (let ([sids (hash-ref nav-meta 'cohort-retreat-sids '())])
+                             (and (pair? sids) (not (memq sid sids))
+                                  (not (fp-grid-ormap-within
+                                        (frame-perception-ally-all-grid fp)
+                                        scx scy SIM-ENGAGE-HORIZON-TILES
+                                        (lambda (ae _) (memq (owner-lookup (fp-entry-tag ae)) sids)))))))))
+             (emit-stutter-engage! rem-units)]
             [(and has-anchored-siege?
                   (not early-wipe-disengage-latched?)
                   (not cohort-retreat-on?)

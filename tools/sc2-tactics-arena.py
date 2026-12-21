@@ -2365,6 +2365,10 @@ class ConcurrentFights:
                     local.extend(workers)
                 for u in local:
                     self.cooldowns[u.tag] = u.weapon_cooldown
+                    self.previous[u.tag] = u.health + u.shield
+                row[side + "_hp_drop"] = 0.0
+                row[side + "_first_hp_drop"] = None
+                row[side + "_late_hp_drop"] = 0.0
                 row[side + "_resets"] = 0
                 row[side + "_shooters"] = 0
                 row[side + "_first_reset"] = None
@@ -2492,7 +2496,17 @@ class ConcurrentFights:
                 self.macro.setdefault("first_worker_missing", elapsed)
         hp = {tag: u.health + u.shield for tag, u in live.items()}
         for i, ((own, enemy), row) in enumerate(zip(self.teams, self.rows)):
-            if row["result"] != "unresolved":
+            # Lock On and spells can hurt a group without a weapon reset.
+            # Count visible health plus shield drops between samples. A missing
+            # tag is not a damage measurement. Replay tracking scores deaths.
+            late = row["result"] != "unresolved"
+            for side, tags in (("ours", own), ("enemy", enemy)):
+                drop = sum(max(0, self.previous[t] - hp[t]) for t in tags
+                           if t in hp and t in self.previous)
+                row[side + ("_late_hp_drop" if late else "_hp_drop")] += drop
+                if drop and not late and row[side + "_first_hp_drop"] is None:
+                    row[side + "_first_hp_drop"] = elapsed
+            if late:
                 continue
             if any(hp.get(t, 0) < self.previous.get(t, 0) for t in own | enemy):
                 if row["first_damage"] is None:

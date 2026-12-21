@@ -8,7 +8,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from drill_orders import attack_summary, compare, main, plan, recorded_window, stage
+from drill_orders import (
+    attack_summary,
+    compare,
+    main,
+    plan,
+    recorded_window,
+    site_attention,
+    stage,
+)
 
 
 class DrillOrders(unittest.TestCase):
@@ -21,6 +29,41 @@ class DrillOrders(unittest.TestCase):
         self.folder = root / "capture"
         stage(self.folder, self.replay, "Terran", 2, 8, 4, 16)
         self.inputs = plan(self.folder, None, "Terran", 4, 12)
+
+    def test_site_access_and_shared_commands_end_at_concession(self):
+        game = {"start": 8, "side": 1}
+        fights = [
+            {"site": [0, 0], "starting_tags": [[1, 2], [10]], "end_loop": 8},
+            {"site": [60, 0], "starting_tags": [[3], [11]]},
+        ]
+        result = {"start_loop": 8, "concurrent": {"valid": True, "fights": fights}}
+        frame = {
+            "command_view": [0, 0],
+            "camera_after": [60, 0],
+            "viewport": [24, 18],
+            "fixated": False,
+            "commands": [],
+        }
+        shared = {"ability": 16, "units": [1, 3], "target": 0}
+        shot = {"ability": 23, "units": [3], "target": 11}
+        frames = [
+            dict(frame, tick=4),
+            dict(frame, tick=8, commands=[shared]),
+            dict(frame, tick=12, fixated=True, command_view=[60, 0], commands=[shot]),
+            dict(frame, tick=16, fixated=True, commands=[shared]),
+        ]
+        a, b = site_attention(frames, game, result)
+        self.assertEqual((a["samples"], b["samples"]), (2, 3))
+        self.assertEqual((a["shared_commands"], b["shared_commands"]), (1, 2))
+        self.assertIsNone(a["first_fixation"])
+        self.assertEqual(b["first_fixation"], 4)
+        self.assertEqual(b["first_direct_attack"], 4)
+        self.assertEqual((a["longest_gap_samples"], b["longest_gap_samples"]), (2, 1))
+        with self.assertRaises(ValueError):
+            site_attention(frames, dict(game, side=2), result)
+        fights[1]["starting_tags"][0].append(1)
+        with self.assertRaises(ValueError):
+            site_attention(frames, game, result)
 
     def test_jump_counts_only_unmatched_direct_attack_proposals(self):
         attack = {

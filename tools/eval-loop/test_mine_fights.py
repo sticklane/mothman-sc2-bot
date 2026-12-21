@@ -378,6 +378,28 @@ class ConcurrentTests(unittest.TestCase):
         self.trial.observe(self.ours, [], NS(game_loop=125))
         self.assertEqual(report["fights"][1]["result"], "loss")
 
+    def test_damage_without_a_weapon_reset_and_after_concession(self):
+        self.enemy[0].shield = 8
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=104))
+        self.enemy[0].shield = 0
+        self.enemy[0].health -= 3
+        self.ours[0].pos.x = 90
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=108))
+        self.enemy[0].health -= 7
+        self.ours[0].health -= 4
+        self.trial.observe(self.ours, self.enemy, NS(game_loop=112))
+        self.trial.observe(self.ours, [], NS(game_loop=116))
+        a, b = self.trial.rows
+        self.assertEqual(a["reason"], "position conceded")
+        self.assertEqual(a["ours_resets"], 0)
+        self.assertEqual(a["enemy_first_hp_drop"], 8)
+        self.assertEqual(a["enemy_hp_drop"], 11)
+        self.assertEqual(a["enemy_late_hp_drop"], 7)
+        self.assertEqual(a["ours_late_hp_drop"], 4)
+        self.assertIsNone(a["ours_first_hp_drop"])
+        self.assertEqual(b["ours_hp_drop"], 0)
+        self.assertEqual(b["enemy_hp_drop"], 0)
+
     def test_partial_spawn_and_nonoverlapping_damage(self):
         self.ours[0].health -= 1
         self.trial.observe(self.ours, self.enemy, NS(game_loop=104))
