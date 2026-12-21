@@ -528,7 +528,8 @@
     (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup]
                     #:second-tank? [second? #f] #:escort [escort 16]
                     #:previous-x [old-x #f] #:elapsed [elapsed 4] #:rally [rally 150.0]
-                    #:home? [home? #f])
+                    #:home? [home? #f] #:gun-x [gun-x #f] #:packing? [packing? #f]
+                    #:single? [single? #f] #:report [report void])
       (define sid 'reinforce-staging)
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -538,7 +539,7 @@
       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
       (hash-set! (squad-registry-tether-map reg) 0
                  (hasheq 'field-fights
-                         (hasheq sid (delay (for/hasheqv ([t tags])
+                         (hasheq sid (delay (for/hasheqv ([t tags] #:when (or (not single?) (< t 10)))
                                               (values t (if (< t 10) left right)))))))
       (set-squad-record-state! sq state)
       (set-squad-record-anchor-x! sq rally)
@@ -551,7 +552,9 @@
       (define fp
         (build-frame-perception
          344 (append (units 5 1 45.0 'marine 45.0 escort)
-                     (units 1 6 43.0 'siege-tank 175.0 mode)
+                     (if gun-x (units 1 6 45.0 'marine 45.0 escort)
+                         (units 1 6 43.0 'siege-tank 175.0 mode))
+                     (if gun-x (units 1 20 gun-x 'siege-tank-sieged 175.0 (if packing? 390 0)) '())
                      (units 4 10 112.0 'marine 45.0 16)
                      (if second? (units 1 14 110.0 'siege-tank 175.0 388)
                          (units 1 14 112.0 'marine 45.0 16)))
@@ -571,6 +574,7 @@
                        #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:focused-squad-id sid
                        #:max-onscreen-batches 0 #:max-offscreen-batches 1)
                       (make-order-ledger)))])
+        (report b)
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
     (check-equal? (orders) '((batch-attack-pos 1 2 3 4 5 6)))
     ;; One minimap click can cover both deployments, or just the second.
@@ -579,6 +583,21 @@
     (check-equal? (orders #:second-tank? #t #:enemy 40.0)
                   '((batch-attack-pos 10 11 12 13 14)))
     (define move '((batch-move 1 2 3 4 5 6 10 11 12 13 14)))
+    ;; A deployed tank is outside the moving selection. The first wing
+    ;; sees the pursuers before its own rifles can reach them.
+    (define screen '((batch-attack-pos 1 2 3 4 5 6)))
+    (define (target b)
+      (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+    (define waypoint #f)
+    (check-equal? (orders #:gun-x 25.0 #:enemy 54.0
+                          #:report (lambda (b) (set! waypoint (target b)))) move)
+    (for ([single? '(#f #t)])
+      (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:single? single?
+                            #:report (lambda (b) (check-equal? (target b) waypoint))) screen))
+    (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:packing? #t) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 36.0) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:state 'retreat) move)
+    (check-equal? (orders #:gun-x 40.0 #:enemy 54.0 #:escort 0) move)
     (check-equal? (orders #:order 16) move)
     ;; A routine rally through the enemy must not cancel an existing
     ;; volley. A retreat or a route away from the enemy still takes it.

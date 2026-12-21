@@ -4760,19 +4760,56 @@
          (and (not (memq (uh-sym u) '(siege-tank siege-tank-sieged)))
               (standoff-shot? fp u #f ally-upgrades #:toward (cons qx qy))))))
 
+;; A deployed gun stays behind when its control group gets a Move.
+;; Let the moving screen fire if the rally crosses a hostile ground line
+;; while the screen is still within supporting range.
+(define (screen-crossing? fp wing qx qy upgrades)
+  (define radius (sim-unit-profile-gnd-range (lookup-sim-unit-profile 'siege-tank-sieged)))
+  (define units (for/list ([t (in-list wing)]) (fp-ally-unit-by-tag fp t)))
+  (and (for/and ([u (in-list units)])
+         (and u (not (uh-flying? u)) (not (unarmed-caster? u))
+              (memv (hash-ref u 'order-ability-id 0) '(16 3794)))) ; physics: Move
+       (for/or ([u (in-list units)])
+         (define-values (x y) (uh-xy u qx qy))
+         (define reach (effective-weapon-range (lookup-sim-unit-profile (uh-mode-sym u)) #f upgrades))
+         (and (fl> reach 1.5) ; physics: ranged escort
+              (fl> (dist2d x y qx qy) SIM-ENGAGE-HORIZON-TILES)
+              (fp-grid-ormap-within
+               (frame-perception-ally-all-grid fp) x y radius
+               (lambda (gun d2)
+                 (and (eq? (fp-entry-sym gun) 'siege-tank-sieged)
+                      (not (memv (hash-ref (fp-entry-unit gun) 'order-ability-id 0)
+                                 '(388 390)))))) ; physics: mode change
+              (fp-grid-ormap-within
+               (frame-perception-enemy-all-grid fp) x y radius
+               (lambda (e d2)
+                 (define ex (fp-entry-x e))
+                 (define ey (fp-entry-y e))
+                 (and (not (fp-entry-air? e)) (live-weapon-contact? e)
+                      (not (fp-entry-hallucination? e))
+                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                      (unit-can-hit-ground? (fp-entry-unit e))
+                      (can-unit-attack-entry? u e x y)
+                      (fl< (dist2d ex ey qx qy) (dist2d x y qx qy))
+                      (fl<= (point-segment-dist-sq ex ey x y qx qy) (fl* reach reach)))))))))
+
 ;; A shared minimap order can cover multiple contacts. Include only
 ;; wings that would independently take this same shot on this route.
 (define (marching-fields fp nav-meta sid tags qx qy ally-upgrades #:muster? [muster? #f])
-  (define fields (independent-fields nav-meta sid))
+  (define plans (field-plans nav-meta sid))
+  (define fields (and plans (force plans)))
   (and fields
-       (let ([ready
-              (for/list ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
-                         #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
-                                     (or (and (not muster?)
-                                              (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades))
-                                         (and (hash-ref fields (car wing) #f)
-                                              (screen-deployment? fp wing qx qy ally-upgrades)))))
-                wing)])
+       (let ([independent? (independent-fields nav-meta sid)])
+         (define ready
+           (for/list ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
+                      #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
+                                  (hash-ref fields (car wing) #f)
+                                  (or (and independent?
+                                           (or (and (not muster?)
+                                                    (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades))
+                                               (screen-deployment? fp wing qx qy ally-upgrades)))
+                                      (screen-crossing? fp wing qx qy ally-upgrades))))
+             wing))
          (and (pair? ready) (append* ready)))))
 
 (define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades #:rally? [rally? #f])
