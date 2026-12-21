@@ -59,3 +59,22 @@
   (check-equal? (issued 15000 'lurker) '())
   (check-equal? (issued ready 'lurker) '())
   (check-equal? (issued (+ ready 4) 'lurker-burrowed) '(1)))
+
+(test-case "a deployed gun covers a scouting screen until the firing lane is clear"
+  (define (release? x idle state)
+    (define gun (hash-set (unit 1 'siege-tank-sieged 92.0) 'sieged-idle-frames idle))
+    (define army (list gun (unit 2 'marine x)))
+    (define fp (build-frame-perception 15000 army '() '() '() #:race 'Terran))
+    (define view (squad-view 'reinforce-staging state '(1 2) #f 95.0 45.0 6.0 #f))
+    (define budget
+      (make-default-fairplay-tactical-budget #:frame 15000 #:cam-x 94.0 #:cam-y 45.0
+                                            #:focused-squad-id 'reinforce-staging
+                                            #:camera-fixated? #t #:max-onscreen-batches 4))
+    (for/or ([b (in-list (step-squad-micro! (make-squad-registry) (make-squad-ability-state)
+                                            fp (list view) budget (make-order-ledger)))])
+      (and (eq? (tactical-command-batch-ability-sym b) 'unsiege)
+           (equal? (tactical-command-batch-unit-tags b) '(1)))))
+  (check-false (release? 94.0 0 'regroup))
+  (check-true (release? 98.0 0 'regroup))
+  (check-true (release? 94.0 SIEGE-LEAPFROG-OOR-MIN-FRAMES 'regroup))
+  (check-true (release? 94.0 0 'retreat)))

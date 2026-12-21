@@ -5170,9 +5170,17 @@
          (define (tank-non-emerg-unsiege-ok? tid ux uy)
            ;; W52-P0-3: Strict 403f (18s) minimum siege dwell before ANY non-emergency unsiege
            ;; whenever any enemy combat unit (visible OR OWM-remembered within 15s) is <=22.0t!
-           (or (not (enemy-combat-within-22t-or-mem15? mode-last-ht fp frame ux uy
-                                                       known-enemy-pts owm-enemy-staleness-sec))
-               (tank-siege-403f-dwell-ok? mode-last-ht #f tid frame)))
+           (and (or (not (enemy-combat-within-22t-or-mem15? mode-last-ht fp frame ux uy
+                                                            known-enemy-pts owm-enemy-staleness-sec))
+                    (tank-siege-403f-dwell-ok? mode-last-ht #f tid frame))
+                ;; Let the local screen scout past the edge of cannon range
+                ;; before packing up a gun with no recent firing history.
+                (or (eq? sstate 'retreat)
+                    (>= (tank-blind-nofire-frames (fp-ally-unit-by-tag fp tid))
+                        SIEGE-LEAPFROG-OOR-MIN-FRAMES)
+                    (not (fp-grid-ormap-within
+                          ally-all-g ux uy 4.0 ; physics: 13t siege range less 9t Marine sight
+                          (lambda (ae _d2) (memq (fp-entry-sym ae) '(marine marauder))))))))
          (define total-sq-tanks (length all-squad-tanks))
          (define sieged-sq-tanks
            (for/fold ([c 0]) ([tu (in-list all-squad-tanks)])

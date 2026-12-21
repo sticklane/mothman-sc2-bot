@@ -2703,6 +2703,37 @@ movement can trigger contact earlier. Check whether the Marines leave
 cover while the tank transforms. Compare changes within each start because
 both spacing and delay vary across starts.
 
+To distinguish a slow push from a failed defense when the attack arrives
+immediately, run a second set with the same armies and positions. Keep the
+original starts and IDs in the first set. Use the following files in a
+separate output directory for each build and repeat.
+
+```sh
+python3 - "$checks" <<'PY'
+import json, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+plan = json.loads((out / "held.json").read_text())
+for case in plan["scenarios"]:
+    delay = 16 if case["id"] in ("screen-5-112", "screen-5-144") else 56
+    case["id"] = f"early-{case['id']}"
+    for site, fight in enumerate(case["fights"], 1):
+        fight["source"]["drill_id"] = f"{case['id']}-site-{site}"
+        if site in (1, 3):
+            fight["source"]["advance_after"] = delay
+(out / "early.json").write_text(json.dumps(plan))
+starts = {s["id"]: [142.5, 33.5] for s in plan["scenarios"]}
+(out / "early-starts.json").write_text(json.dumps(starts))
+PY
+```
+
+Report the number of whole games won alongside results for each site.
+Five fights share the same orders and camera budget. Compare each replay
+with a repeat of the same build before assigning a loss to the scheduler.
+Look for a rally that separates the infantry from the tank. If they pull
+back, check for lost sight followed by another forward Move.
+
 With `attention --recorded --sites`, each site's `observed_weapons`
 summarizes the original player observations through the selected
 window, before the site ends. Keys are SC2 unit type IDs. Compare
