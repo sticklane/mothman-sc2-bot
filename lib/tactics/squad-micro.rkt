@@ -2141,8 +2141,12 @@
        (memq (fp-entry-sym ee) '(widow-mine widow-mine-burrowed)))
      (define (transport? ee)
        (hash-ref MICRO-WEAPONLESS-TRANSPORT-SYMS (fp-entry-sym ee) #f))
+     (define mobile-artillery?
+       (and any-ally-ground-target?
+            (for/or ([ee (in-list enemy-entries)]) (eq? (fp-entry-sym ee) 'siege-tank))))
      (define check-approach?
-       (for/or ([ee (in-list enemy-entries)]) (or (mine? ee) (transport? ee))))
+       (or mobile-artillery?
+           (for/or ([ee (in-list enemy-entries)]) (or (mine? ee) (transport? ee)))))
      (define ready-vecs
        (for/list ([au (in-list ready-units)])
          (when (and (hash? au)
@@ -2258,6 +2262,9 @@
      (define guard-shots 0)
      (define guard-score -1e9)
      (define approach-shots #f)
+     (define screen #f)
+     (define screen-time +inf.0)
+     (define tank-time #f)
      (define chosen
      (for/fold ([best-entry #f] [best-score -1e9] #:result best-entry)
                ([ee (in-list enemy-entries)]
@@ -2389,6 +2396,13 @@
                     (if is-submun? 1.0 (flmax 0.18 ehp-frac)))) ; physics: 1 / max(0.18, ehp_frac) hyperbolic finish-off urgency
              (define mean-close-sec
                (fl/ sum-close-sec (exact->inexact capable-cnt)))
+             ;; A direct order on a mobile tank can walk the whole group
+             ;; through a firing line before anyone gets a shot.
+             (when (and mobile-artillery? threatens-ground? (not (fp-entry-bldg? ee))
+                        (not (eq? prof-sym 'siege-tank))
+                        (fl< mean-close-sec screen-time))
+               (set! screen ee)
+               (set! screen-time mean-close-sec))
              (define close-pen
                (fl* -50.0 mean-close-sec)) ; physics: smooth closing-time penalty (max(0, dist - eff_rng) / speed)
              ;; Only weapons that can target this enemy contribute to the volley.
@@ -2452,6 +2466,8 @@
              (cond
                [(or (fl> sc best-score)
                     (and (fl= sc best-score) (prefer-active? ee best-entry)))
+                (set! tank-time (and mobile-artillery? (eq? prof-sym 'siege-tank)
+                                     (zero? shots) mean-close-sec))
                 ;; Keep transport focus when any shooter can fire or we see cargo.
                 (set! approach-shots
                       (and (or (and mine-target? (< shots (* FOCUS-FIRE-IN-RANGE-QUORUM capable-cnt)))
@@ -2459,7 +2475,10 @@
                            shots))
                 (values ee sc)]
                [else (values best-entry best-score)])])])))
-     (if (and approach-shots (> guard-shots approach-shots)) guard chosen)))]))
+     (cond
+       [(and approach-shots (> guard-shots approach-shots)) guard]
+       [(and tank-time (fl< screen-time tank-time)) screen]
+       [else chosen])))]))
 
 (define (ground-aa-covers-air-target? ally target)
   (define sym (fp-entry-sym ally))
@@ -4717,15 +4736,33 @@
                          #:departing? departing?))
        (force plan)))
 
+;; A deploying tank cannot follow a rally. If the route runs into
+;; ground fire, let its escort shoot on the way through.
+(define (screen-deployment? fp wing qx qy ally-upgrades)
+  (define units (for/list ([t (in-list wing)]) (fp-ally-unit-by-tag fp t)))
+  (and (for/and ([u (in-list units)])
+         (and u (not (uh-flying? u)) (not (unarmed-caster? u))
+              (let-values ([(x y) (uh-xy u qx qy)])
+                (fl> (dist2d x y qx qy) SIM-ENGAGE-HORIZON-TILES))))
+       (for/or ([u (in-list units)])
+         (and (memq (uh-sym u) '(siege-tank siege-tank-sieged))
+              (eqv? (hash-ref u 'order-ability-id 0) 388))) ; sc2-constant: Siege Mode
+       (for/or ([u (in-list units)])
+         (and (not (memq (uh-sym u) '(siege-tank siege-tank-sieged)))
+              (standoff-shot? fp u #f ally-upgrades #:toward (cons qx qy))))))
+
 ;; A repeated rally can include several fights on one key. Spend the
 ;; click on a marching group with a favorable shot. Leave the orders
 ;; at the remaining contacts alone until their own turn.
-(define (marching-field fp nav-meta sid tags qx qy ally-upgrades)
+(define (marching-field fp nav-meta sid tags qx qy ally-upgrades #:muster? [muster? #f])
   (define fields (independent-fields nav-meta sid))
   (and fields
        (for/first ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
                    #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
-                               (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades)))
+                               (or (and (not muster?)
+                                        (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades))
+                                   (and (hash-ref fields (car wing) #f)
+                                        (screen-deployment? fp wing qx qy ally-upgrades)))))
          wing)))
 
 (define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
@@ -5138,7 +5175,12 @@
                      (not (raider-in-worker-range? fp (uh-sym u) ux uy
                                                    (squad-record-objective-x sq)
                                                    (squad-record-objective-y sq))))))))
-     (define local-move-only?
+     ;; The centroid can be in empty terrain between distant fights.
+     ;; Keep the muster unless the local escort must cross enemy fire.
+     (define distant-muster?
+       (and (or offbase-reinf-muster-guard? offbase-main-drip-muster?)
+            (not offbase-muster-point-blank?)))
+     (define movement-required?
        (or all-unarmed-or-pure-caster?
            leave-front?
            queen-recall-off
@@ -5152,12 +5194,11 @@
            (and tank-standoff-off #t)
            (and harass-flank-wp #t)
            (and (eq? sid 'reinforce-staging) (< (length tags) 4)) ; pro-data: <4-tag high-supply reinforce dispatches via Move
-           (and (or offbase-reinf-muster-guard? offbase-main-drip-muster?)
-                (not offbase-muster-point-blank?)) ; physics: regroup at muster via batch-move instead of streaming A-move into enemy fire
            (and convoy-pace-off (vector-ref convoy-pace-off 4) (not home-def-enemy-22t?))
            (eq? sid 'recon-scout)
            (and choke-door-tag (= (length tags) 1) (= (car tags) choke-door-tag)
                 (not home-def-enemy-22t?))))
+     (define local-move-only? (or distant-muster? movement-required?))
      (define move-only-constraint? (or cohort-retreat-off? local-move-only?))
      (define force-pure-move? (or urgent-retreat-off? move-only-constraint?))
      (define winning-sweep-off-active?
@@ -5328,8 +5369,10 @@
                (field-retreat-step fp sv nav-meta click-tags clamped-tx clamped-ty)))
         (define firing-wing
           (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
-               (eq? kind 'batch-move) (not force-pure-move?) (not early-wipe-disengage-off?)
-               click (marching-field fp nav-meta sid click-tags qx qy ally-upgrades)))
+               (eq? kind 'batch-move) (not movement-required?) (not early-wipe-disengage-off?)
+               (not urgent-retreat-off?) (not cohort-retreat-off?)
+               click (marching-field fp nav-meta sid click-tags qx qy ally-upgrades
+                                     #:muster? distant-muster?)))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -6434,6 +6477,7 @@
            (values (reverse batches-rev) hazard-acted)])])]))
 
 (define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f]
+                        #:toward [toward #f]
                         #:departing? [departing? #f])
   (define ready? (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))
   ;; A shared Move would cancel a favorable exchange when the whole
@@ -6461,6 +6505,11 @@
           (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
             (and (or ready? (= engaged (fp-entry-tag ee)))
+                 (or (not toward)
+                     (and (not (fp-entry-air? ee)) (unit-can-hit-ground? (fp-entry-unit ee))
+                          (fl> (fl+ (fl* (fl- (fp-entry-x ee) x) (fl- (car toward) x))
+                                    (fl* (fl- (fp-entry-y ee) y) (fl- (cdr toward) y)))
+                               0.0)))
                  (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)

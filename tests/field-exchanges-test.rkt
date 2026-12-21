@@ -431,6 +431,50 @@
     (check-equal? (regroup rally #:foes 14) move)))
 
 (module+ test
+  (test-case "A routine rally through a firing line lets the deploying tank's escort shoot"
+    (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup])
+      (define sid 'reinforce-staging)
+      (define reg (make-squad-registry))
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define tags '(1 2 3 4 5 6 10 11 12 13 14))
+      (define left (delay #f))
+      (define right (delay #f))
+      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hasheq 'field-fights
+                         (hasheq sid (delay (for/hasheqv ([t tags])
+                                              (values t (if (< t 10) left right)))))))
+      (set-squad-record-state! sq state)
+      (set-squad-record-anchor-x! sq 150.0)
+      (set-squad-record-anchor-y! sq 81.0)
+      (define abilities (make-squad-ability-state))
+      ;; One hotkey attempt eight loops ago. Only the observation can
+      ;; establish that the tank is actually deploying.
+      (hash-set! (squad-ability-state-mode-last-frame-ht abilities) 6 336)
+      (define fp
+        (build-frame-perception
+         344 (append (units 5 1 45.0 'marine 45.0 16)
+                     (units 1 6 43.0 'siege-tank 175.0 mode)
+                     (units 5 10 112.0 'marine 45.0 16))
+         '() (append (units 5 100 x 'marine 45.0)
+                     (units 5 110 116.0 'marine 45.0))
+         '() #:race 'Terran))
+      (for/list ([b (in-list
+                     (step-squad-micro!
+                      reg abilities fp
+                      (list (squad-view sid state tags #f 76.0 80.0 10.0 #f))
+                      (make-default-fairplay-tactical-budget
+                       #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:focused-squad-id sid
+                       #:max-onscreen-batches 0 #:max-offscreen-batches 1)
+                      (make-order-ledger)))])
+        (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
+    (check-equal? (orders) '((batch-attack-pos 1 2 3 4 5 6)))
+    (define move '((batch-move 1 2 3 4 5 6 10 11 12 13 14)))
+    (check-equal? (orders #:order 16) move)
+    (check-equal? (orders #:enemy 40.0) move)
+    (check-equal? (orders #:enemy 54.0) move)
+    (check-equal? (orders #:state 'retreat) move))
+
   (test-case "A marching wing can return fire at the same rally point with the camera at home"
     (define rally '(39.0 . 135.0))
     (define main '(batch-move (1 2 3 4 5 6 7 8 9 10) (39.0 . 135.0)))

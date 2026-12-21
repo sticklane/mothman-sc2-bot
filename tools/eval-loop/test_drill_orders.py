@@ -20,11 +20,53 @@ from drill_orders import (
     selection_summary,
     shared_moves,
     site_attention,
+    site_weapons,
     stage,
 )
 
 
 class DrillOrders(unittest.TestCase):
+    def test_site_weapons_follow_modes_and_count_only_present_escorts(self):
+        from types import SimpleNamespace as NS
+
+        def unit(tag, kind, cd, x=20):
+            return NS(
+                alliance=1,
+                tag=tag,
+                unit_type=kind,
+                weapon_cooldown=cd,
+                pos=NS(x=x, y=20),
+            )
+
+        def sample(*units):
+            return NS(observation=NS(raw_data=NS(units=units)))
+
+        frames = [{"tick": t} for t in range(100, 121, 4)]
+        fights = [
+            {"site": [20, 20], "starting_tags": [[1, 2, 3]], "end_loop": 20},
+            {"site": [20, 20], "starting_tags": [[4]]},
+        ]
+        samples = [
+            sample(unit(1, 33, 8), unit(2, 48, 0), unit(3, 48, 0)),
+            sample(unit(1, 32, 12), unit(2, 48, 10), unit(3, 48, 10)),
+            sample(unit(1, 32, 0), unit(3, 48, 6), unit(4, 48, 0)),
+            sample(
+                unit(1, 32, 42), unit(2, 48, 14), unit(3, 48, 13, 33), unit(4, 48, 8)
+            ),
+            sample(unit(1, 32, 38), unit(2, 48, 10)),
+            sample(unit(1, 32, 44)),
+        ]
+        with patch("drill_orders.observation", side_effect=samples):
+            a, b = site_weapons(
+                frames, {"start": 100}, {"concurrent": {"fights": fights}}
+            )
+        self.assertEqual(a["33"]["rises"], 0)
+        self.assertEqual(a["32"]["rises"], 1)
+        self.assertEqual(a["32"]["first"], {"loop": 12, "present": {"32": 1, "48": 1}})
+        self.assertEqual(a["48"]["rises"], 2)
+        self.assertEqual(a["48"]["last"], 4)
+        self.assertEqual(b["48"]["rises"], 1)
+
     def test_gather_tracks_partial_orders_retargets_and_unfinished_work(self):
         def frame(tick, tags, patch, sent=(), fixated=True):
             return {

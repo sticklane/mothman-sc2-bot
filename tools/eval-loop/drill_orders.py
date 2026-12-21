@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import shutil
 import struct
 import subprocess
@@ -443,6 +444,53 @@ def site_attention(frames, game, result, *, all_groups=False):
     return sites
 
 
+def site_weapons(frames, game, result):
+    """Observed local cooldown rises by current form of the starting units."""
+    fights = result["concurrent"]["fights"]
+    sites = [{} for _ in fights]
+    owner = {
+        tag: i for i, fight in enumerate(fights) for tag in fight["starting_tags"][0]
+    }
+    previous = {}
+    for frame in frames:
+        tick = frame["tick"]
+        elapsed = tick - game["start"]
+        if elapsed < 0:
+            continue
+        current = {}
+        local = [Counter() for _ in fights]
+        rising = Counter()
+        for unit in observation(game, tick).observation.raw_data.units:
+            if unit.alliance != 1 or unit.tag not in owner:
+                continue
+            i = owner[unit.tag]
+            fight = fights[i]
+            end = fight.get("end_loop")
+            if end is not None and elapsed >= end:
+                continue
+            kind = str(unit.unit_type)
+            key = (unit.tag, kind)
+            current[key] = unit.weapon_cooldown
+            # Match the arena's 12-tile local weapon window.
+            if math.dist((unit.pos.x, unit.pos.y), fight["site"]) > 12:
+                continue
+            local[i][kind] += 1
+            row = sites[i].setdefault(
+                kind, {"samples": 0, "rises": 0, "first": None, "last": None}
+            )
+            row["samples"] += 1
+            if key in previous and current[key] > previous[key]:
+                rising[i, kind] += 1
+        for (i, kind), count in rising.items():
+            row = sites[i][kind]
+            row["rises"] += count
+            row["last"] = elapsed
+            if row["first"] is None:
+                row["first"] = {"loop": elapsed, "present": dict(local[i])}
+        previous = current
+    return sites
+
+
 def shared_moves(frames, result, *, regroup=False):
     """Find moves across active sites, or between active and finished sites."""
     groups = [
@@ -753,6 +801,10 @@ def main():
                 row["sites"] = site_attention(
                     row["frames"], game, result, all_groups=args.all_groups
                 )
+                if args.recorded:
+                    weapons = site_weapons(row["frames"], game, result)
+                    for site, observed in zip(row["sites"], weapons, strict=True):
+                        site["observed_weapons"] = observed
                 for stream in [row, row["recorded"]] if args.recorded else [row]:
                     stream["shared_moves"] = list(
                         shared_moves(stream["frames"], result)

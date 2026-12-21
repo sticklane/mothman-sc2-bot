@@ -2659,6 +2659,19 @@ other groups' orders, shots, deaths and mining over the same window.
 Repeat the unchanged build to measure variation. Score the escorted
 case separately and check whether the tank push still wins.
 
+With `attention --recorded --sites`, each site's `observed_weapons`
+summarizes the original player observations through the selected
+window, before the site ends. Keys are SC2 unit type IDs. Compare
+Marine (48) cooldown rises and the Marines present at the first
+sieged tank (32) rise. Mobile tanks (33) have their own row. A rise
+requires consecutive observations of the same tag and form. It shows
+weapon activity and cannot establish which enemy took damage.
+Counts include only starting units within 12 tiles of their own site
+at the observation. A missing escort could have moved away, boarded
+a transport or died. Check the tracked losses before attributing it.
+Replaying a different controller on those inputs changes proposed
+orders. The recorded cooldowns remain those of the original game.
+
 ### Did the fight start before anyone could select the squad?
 
 To give the bot time to select units, use the same formations with two

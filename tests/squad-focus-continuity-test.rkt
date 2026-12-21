@@ -96,6 +96,24 @@
           (sort (fairplay-unit-cmd-unit-tags cmd) <))))
 
 (module+ test
+  (test-case "Take an earlier shot at the screen before chasing a mobile tank"
+    (define (target tank-x guard-x #:hidden? [hidden? #f] #:reverse? [reverse? #f])
+      (define allies
+        (for/list ([t (in-range 1 6)]) (combatant t 'marine 75.0 (+ 88.0 (* 0.2 t)))))
+      (define enemies
+        (list (combatant 100 'siege-tank tank-x 88.0)
+              (hash-set (combatant 101 'marine guard-x 88.0) 'cloak (if hidden? 1 0))))
+      (define fp (build-frame-perception 24 allies '() enemies '() #:race 'Terran))
+      (define entries (fp-grid-query-radius (frame-perception-enemy-all-grid fp) 75.0 88.0 30.0))
+      (fp-entry-tag (select-squad-focus-enemy allies (if reverse? (reverse entries) entries)
+                                              75.0 88.0)))
+    (for ([rev? '(#f #t)])
+      (check-equal? (target 84.0 81.5 #:reverse? rev?) 101)
+      (check-equal? (target 84.0 80.0 #:reverse? rev?) 101)
+      (check-equal? (target 80.0 79.0 #:reverse? rev?) 100)
+      (check-equal? (target 84.0 85.0 #:reverse? rev?) 100)
+      (check-equal? (target 84.0 81.5 #:hidden? #t #:reverse? rev?) 100)))
+
   (test-case "The Corruptors fire on the front Viking without sending the Vipers"
     (for ([rev? '(#f #t)])
       (check-equal? (first-volley rev?) (list 112 (range 1 11)))))
