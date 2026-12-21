@@ -1273,6 +1273,42 @@
    ;; --------------------------------------------------------------------------
    ;; 7. Wave 44 Lane 3: Mixed Convoy Pacing, Supply-Quantum Reinforce, Caster/Home Leash & 24x18 Camera
    ;; --------------------------------------------------------------------------
+   (test-case "A paced march clears the end of a cliff before crossing it"
+     (define (march x y walk [extra '()])
+       (define fp
+         (build-frame-perception 4800
+           (list* (mk-unit 801 'stalker x y) (mk-unit 802 'zealot (+ x 1.0) y) extra)
+           '() '() '() #:race 'Protoss #:map-grids (hash 'pathing-ref walk)))
+       (compute-convoy-anchor-paced-target fp 'main-army 'commit
+                                           (append '(801 802) (map (lambda (u) (hash-ref u 'id)) extra))
+                                           36.0 80.0 172.0 80.0))
+     (define (clear x y) #t)
+     (check-equal? (march 128.0 80.0 clear) (march 128.0 80.0 #f))
+     (define second-anchor (list (mk-unit 803 'stalker 128.0 81.0)))
+     (define (rock x y) (not (and (= x 124) (<= y 84))))
+     (check-not-equal? (march 128.0 80.0 rock) (march 128.0 80.0 clear))
+     (check-equal? (march 128.0 80.0 rock second-anchor)
+                   (march 128.0 80.0 clear second-anchor))
+     ;; Only the snapped minimap click at (120,81) is blocked.
+     (define (islet x y) (not (and (= x 120) (= y 81))))
+     (check-not-equal? (march 128.0 80.0 islet) (march 128.0 80.0 clear))
+     (for ([side '(-1 1)])
+       ;; The straight click is walkable but the line to it crosses rock.
+       (define (walk x y) (not (and (<= 123 x 125) (<= (* side (- y 80)) 4))))
+       (define end
+         (for/fold ([p '(128.0 . 80.0)]) ([_ (in-range 4)] #:break (< (car p) 120.0))
+           (define v (march (car p) (cdr p) walk))
+           (check-not-false v)
+           (define x (vector-ref v 0))
+           (define y (vector-ref v 1))
+           (check-true (<= (sqrt (+ (sqr (- x (car p))) (sqr (- y (cdr p))))) 9.0))
+           (for ([n (in-range 1 21)])
+             (define f (/ n 20.0))
+             (check-true (walk (exact-floor (+ (car p) (* f (- x (car p)))))
+                               (exact-floor (+ (cdr p) (* f (- y (cdr p))))))))
+           (cons x y)))
+       (check-true (< (car end) 120.0))))
+
    (test-case "W44-7a: Mixed air/ground convoy anchors on ground core, ignores unarmed structures, & requires anchor/45% contact release"
      (define gnd-core
        (append (for/list ([i (in-range 8)]) (mk-unit (+ 14001 i) 'roach 70.0 (+ 79.0 (* 0.25 i))))

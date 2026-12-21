@@ -1,13 +1,13 @@
 #lang racket/base
 
 (require racket/math
-         (only-in "../sc2-pathing.rkt" grid-cell-positive?)
+         (only-in "../sc2-pathing.rkt" grid-cell-positive? compute-bfs-distance-grid bfs-distance-at)
          racket/flonum
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
 (provide covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
-         artillery-exit
+         artillery-exit ground-march-step
          OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
 
 (define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
@@ -141,6 +141,44 @@
     (define ix (exact-floor (+ x (* dx t))))
     (define iy (exact-floor (+ y (* dy t))))
     (and (>= ix 0) (>= iy 0) (grid-cell-positive? (walk ix iy)))))
+
+(define march-fields (make-weak-hasheq))
+
+;; The wire adapter shares a static pathing accessor for the match.
+;; Keep only its most recent objective. A moving local goal can alternate
+;; between two ramps as units bunch up against a cliff.
+(define (march-field walk tx ty)
+  (define x (exact-floor tx))
+  (define y (exact-floor ty))
+  (define last (hash-ref march-fields walk #f))
+  (cond
+    [(and last (= x (vector-ref last 0)) (= y (vector-ref last 1))) (vector-ref last 2)]
+    [else
+     (define size (add1 (exact-ceiling SC2-MAP-SAFE-MAX-COORD)))
+     (define field (compute-bfs-distance-grid size size walk x y))
+     (hash-set! march-fields walk (vector x y field))
+     field]))
+
+;; Keep an unobstructed march unchanged. For a blocked step, choose a
+;; walkable line inside the leash that shortens the ground trip.
+(define (ground-march-step walk x y tx ty px py)
+  (define leash 9.0) ; physics: convoy leash after minimap rounding
+  (define (cells a)
+    (in-range (quantize-minimap (- a leash))
+              (add1 (min (+ a leash) SC2-MAP-SAFE-MAX-COORD))
+              OFFSCREEN-MINIMAP-GRID-TILES))
+  (and walk
+       (not (and (walkable-segment? walk x y (- px x) (- py y))
+                 (walkable-segment? walk x y (- (quantize-minimap px) x)
+                                            (- (quantize-minimap py) y))))
+       (let ([field (march-field walk tx ty)])
+         (for*/fold ([best #f] [score (bfs-distance-at field x y)] #:result best)
+                    ([a (cells x)] [b (cells y)]
+                     #:when (<= (+ (sqr (- a x)) (sqr (- b y))) (sqr leash)))
+           (define left (bfs-distance-at field a b))
+           (if (and (< left score) (walkable-segment? walk x y (- a x) (- b y)))
+               (values (cons a b) left)
+               (values best score))))))
 
 ;; A clearance point beyond a cliff can leave the infantry running in
 ;; place under fire. Try a local step that opens space from the gun and

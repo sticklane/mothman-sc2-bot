@@ -4303,7 +4303,17 @@
            (define step (flmin d 6.8)) ; physics: 6.8t lead (+ <=2.12t grid snap = <=8.92t <= 9.0t anchor leash)
            (define px (if (fl<= d 0.01) anc-x (clamp-playable (fl+ anc-x (fl* step (fl/ dx d))))))
            (define py (if (fl<= d 0.01) anc-y (clamp-playable (fl+ anc-y (fl* step (fl/ dy d))))))
-           (vector px py anc-x anc-y overextended?)])])]))
+           ;; Route an escort from its actual ground anchor. A formation
+           ;; median can sit in a wall or on the wrong side of a ramp.
+           (define route
+             (and (eq? st 'commit) (eq? sid 'main-army)
+                  speed-tier-fallback? (null? (cdr anchors))
+                  (not (armed-convoy-threat-in-18t? anc-x anc-y))
+                  (ground-march-step (frame-perception-pathing-ref fp)
+                                     anc-x anc-y raw-tx raw-ty px py)))
+           (if (and route (not (armed-convoy-threat-in-18t? (car route) (cdr route))))
+               (vector (car route) (cdr route) anc-x anc-y overextended?)
+               (vector px py anc-x anc-y overextended?))])])]))
 
 (define (tags-combat-supply fp tags)
   (if (not (frame-perception? fp))
