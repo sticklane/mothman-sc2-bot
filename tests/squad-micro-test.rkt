@@ -600,7 +600,7 @@
        (for/list ([i (in-range 8)])
          (mk-unit (+ 100 i) 'hydralisk 74.0 (+ 86.25 (* i 0.5)) #:z 8.0)))
      (define (commands state foes [spotters '()] #:force [army hydras]
-                       #:standoff? [standoff? #f] #:budget [cap 2] #:upgrades [upgs '()])
+                       #:standoff? [standoff? #f] #:wipe? [wipe? #f] #:budget [cap 2] #:upgrades [upgs '()])
        (define reg (make-squad-registry))
        (define tags (map (lambda (u) (hash-ref u 'tag)) army))
        (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
@@ -610,8 +610,11 @@
        (set-squad-record-objective-x! sq 82.0)
        (set-squad-record-objective-y! sq 88.0)
        (define fp (build-frame-perception 9000 (append army spotters) '() foes '() #:race 'Zerg))
-       (define verdict (sim-verdict 0.0 0.0 1.0 0.5 0.1 (if standoff? 16.5 9.0)
-                                    #f (if standoff? 'standoff 'commit) 0))
+       (define verdict
+         (if wipe?
+             (sim-verdict -1100.0 0.0 0.12 0.0 0.47 19.0 #f 'standoff 0)
+             (sim-verdict 0.0 0.0 1.0 0.5 0.1 (if standoff? 16.5 9.0)
+                          #f (if standoff? 'standoff 'commit) 0)))
        (set-squad-record-verdict! sq verdict)
        (set-squad-record-anchor-x! sq 58.0)
        (set-squad-record-anchor-y! sq 88.0)
@@ -643,6 +646,15 @@
        (sort (append-map tactical-command-batch-unit-tags
                          (filter (lambda (b) (eq? (tactical-command-batch-kind b) kind)) bs)) <))
      (define upgraded '(grooved-spines))
+     ;; A passing Interceptor should not pin the whole muster when
+     ;; waiting would wipe it out and the fleet is beyond reach.
+     (define cloud (list (mk-unit 736 'interceptor 75.0 88.0 #:flying? #t)))
+     (define (fleet-orders wipe? carrier-x)
+       (commands 'stage (cons (mk-unit 737 'carrier carrier-x 88.0 #:flying? #t) cloud)
+                 #:wipe? wipe? #:standoff? #t))
+     (check-equal? (tags-of 'batch-move (fleet-orders #t 84.0)) (range 100 108))
+     (check-equal? (tags-of 'batch-hold (fleet-orders #t 78.0)) (range 100 108))
+     (check-equal? (tags-of 'batch-hold (fleet-orders #f 84.0)) (range 100 108))
      (define mixed (staging 75.0 upgraded))
      (check-equal? (tags-of 'batch-hold mixed) '(100 101 102 103))
      (check-equal? (tags-of 'batch-move mixed) '(104 105 106 107))
@@ -1113,6 +1125,21 @@
      (for ([b retreat]) (check-equal? (tactical-command-batch-kind b) 'batch-move))
      (check-equal? (sort (append-map tactical-command-batch-unit-tags retreat) <)
                    (range 1 13)))
+
+   (test-case "Passing Interceptors do not rotate the escape from the artillery line"
+     (define (exit-x side ship-x cam)
+       (define squad
+         (retreat-orders cam
+                         (list (mk-unit 91001 'interceptor 76.0 (+ 88.0 side) #:flying? #t)
+                               (mk-unit 91002 'tempest ship-x 88.0 #:flying? #t))
+                         #:anchor (if (> ship-x 76.0) '(32.0 . 88.0) '(120.0 . 88.0))
+                         #:ready 12 #:type 'hydralisk))
+       (check-equal? (map tactical-command-batch-kind squad) '(batch-move))
+       (check-equal? (length (tactical-command-batch-unit-tags (car squad))) 12)
+       (tactical-command-batch-target-x (car squad)))
+     (for* ([side '(-2.0 2.0)] [cam '(#t #f)])
+       (check-true (< (exit-x side 85.0 cam) 76.0))
+       (check-true (> (exit-x side 67.0 cam) 76.0))))
 
    (test-case "Losing ground squads can return fire without walking toward the pursuit"
      (define (pullback ready foes #:forced? [forced? #f] #:budget [budget 4])

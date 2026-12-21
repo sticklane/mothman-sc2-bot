@@ -9656,13 +9656,27 @@
           (define ret-verdict-pre (squad-record-verdict sq))
           (define ret-has-home-base-pre?
             (and (frame-perception? fp) (pair? (frame-perception-ally-ths fp))))
-          (define retreating-from-artillery?
-            (for/or ([ee (in-list enemy-entries)])
+          ;; A passing Interceptor can cross the squad between clicks. Use
+          ;; the firing line for clearance instead of reversing direction
+          ;; with the projectile or summon nearest to the squad center.
+          (define nearest-artillery
+            (for/fold ([best #f] [distance +inf.0] #:result best)
+                      ([ee (in-list enemy-entries)])
               (define es (fp-entry-sym ee))
               (define ep (lookup-sim-unit-profile es))
-              (or (memq es '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
-                  (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
-                        9.0)))) ; physics: >= 9.0t artillery/Lurker/Liberator shell zone requires full step-out past standoff-r
+              (define d (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)))
+              (if (and (fl< d distance) (not (fp-entry-hallucination? ee))
+                       (or (memq es '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
+                           (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
+                                 9.0))) ; physics: artillery weapon range in tiles
+                  (values ee d)
+                  (values best distance))))
+          (define retreating-from-artillery? (and nearest-artillery #t))
+          (define clearance-source
+            (if (and nearest-artillery near-enemy-e
+                     (hash-ref MICRO-SPAWNED-SUBMUNITION-SYMS (fp-entry-sym near-enemy-e) #f))
+                nearest-artillery
+                near-enemy-e))
           (define cohort-retreat-on?
             (or early-wipe-disengage-latched?
                 (and (hash? nav-meta)
@@ -9770,10 +9784,11 @@
                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
                     (values (clamp-playable (fl+ scx (fl* SHARED-KITE-STEP-TILES (fl/ dx d))))
                             (clamp-playable (fl+ scy (fl* SHARED-KITE-STEP-TILES (fl/ dy d))))))]
-                 [(and (pair? enemy-entries)
-                       retreating-from-artillery?
-                       (fl< (dist2d scx scy ex ey) req-art-standoff))
-                  ;; Step directly outside max_enemy_weapon_range + 4.5..5.0t (>=18.5t vs Tempests, >=15.5t vs Tanks, >=12.5t vs Lurkers)
+                 [(and retreating-from-artillery?
+                       (fl< (dist2d scx scy (fp-entry-x clearance-source) (fp-entry-y clearance-source))
+                            req-art-standoff))
+                  (define ex (fp-entry-x clearance-source))
+                  (define ey (fp-entry-y clearance-source))
                   (let* ([dx (fl- scx ex)]
                          [dy (fl- scy ey)]
                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
@@ -10489,7 +10504,18 @@
              ;; without chasing when a target moves out of reach.
              (define-values (escorts pool px py)
                (partition-onscreen-escort-prisms rem-units))
-             (define contacts (list->seteq enemy-entries))
+             ;; When waiting would lose the army, an Interceptor in
+             ;; range cannot justify stopping short of the muster point.
+             ;; Keep shots at reachable ships and their escorts.
+             (define disengaging?
+               (and (eq? sid 'main-army) (sim-verdict-avoidable-wipe? v)
+                    (for/or ([e (in-list enemy-entries)])
+                      (and (eq? (fp-entry-sym e) 'carrier)
+                           (not (fp-entry-hallucination? e))))))
+             (define contacts
+               (for/seteq ([e (in-list enemy-entries)]
+                           #:unless (and disengaging? (eq? (fp-entry-sym e) 'interceptor)))
+                 e))
              (define (has-shot? u) (standoff-shot? fp u contacts ally-upgrades))
              (define-values (ready moving) (partition has-shot? pool))
              (define split? (or (null? moving) (> rem 1)))
