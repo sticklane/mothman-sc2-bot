@@ -3389,6 +3389,82 @@
   ;;       radius, effect-id) across decode-effect-bytes & runtime obs hashes
   ;; ===========================================================================
 
+  (test-case "A mixed hotkey can address a type but cannot pick half its Marines for free"
+    (define fp
+      (build-frame-perception
+       100 (for/list ([tag (in-range 1 7)])
+             (hasheq 'id tag 'type (if (< tag 5) 'marine 'marauder)
+                     'x 80.0 'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (define (run tags groups #:visible? [visible? #f] #:cap [cap 540.0])
+      (define sb (make-selection-batcher))
+      (for ([members (in-list groups)] [k (in-naturals)])
+        (selection-batcher-bind-group! sb k members))
+      (define issued
+        (step-selection-batcher!
+         sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap cap) fp 100
+         (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'home-defense
+                                #:unit-tags tags #:ability-id 16 #:target-kind 'point
+                                #:target-x 95.0 #:target-y 80.0))
+         #:in-view? (lambda (_) visible?)))
+      (list (map fairplay-unit-cmd-unit-tags issued) (selection-batcher-total-apm-events sb)))
+    (define packed '((1 2 3 4 5 6)))
+    (check-equal? (run '(1 2 3 4 5 6) packed) '(((1 2 3 4 5 6)) 2))
+    (check-equal? (run '(1 2 3 4) packed) '(((1 2 3 4)) 3))
+    (check-equal? (run '(1 2 5 6) packed) '(((1 2 5 6)) 4))
+    (check-equal? (run '(1 2 5 6) packed #:visible? #t) '(((1 2 5 6)) 2))
+    (check-equal? (run '(1 2 5 6) packed #:cap 3.0) '(() 0))
+    (check-equal? (run '(1 2 5 6) '((1 2 5) (2 5 6))) '(((1 2 5 6)) 3))
+    (check-equal? (run '(1 2 5 6) '((1 2 3 4 5 6) (1 2) (5 6))) '(((1 2 5 6)) 3))
+    (check-equal? (run '(1 2 5 6) '((1 2 5 6) (1 2 3 4 5 6))) '(((1 2 5 6)) 2)))
+
+  (test-case "A mixed production key trains from the requested type while the camera stays at the fight"
+    (define ctrl (make-human-attention-controller #:initial-cam-x 100.0 #:initial-cam-y 100.0))
+    (define fp
+      (build-frame-perception
+       100 '() (list (hasheq 'id 1 'type 'barracks 'x 30.0 'y 30.0 'build-progress 1.0)
+                     (hasheq 'id 2 'type 'factory 'x 35.0 'y 30.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (attention-controller-bind-control-group! ctrl 5 '(1 2))
+    (define step
+      (step-human-attention-controller!
+       ctrl fp 100
+       (macro-order->intent-cmds
+        (macro-order 'train-batch 'marine 1 'barracks 'auto #f #f 'T1-core 'bio-prod) '(1))
+       (list (camera-bid 'main-army 100.0 100.0 1.0 #t 24))))
+    (check-false (fairplay-step-result-wire-camera-action step))
+    (check-equal? (map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands step))
+                  '((1)))
+    (check-equal? (fairplay-telemetry-total-replay-apm-events (fairplay-step-result-telemetry step)) 3))
+
+  (test-case "A spare key remembers a visible wing until a producer needs it"
+    (define sb (make-selection-batcher))
+    (define tags (range 1 9))
+    (selection-batcher-bind-group! sb 1 tags)
+    (define fp
+      (build-frame-perception
+       100 (for/list ([tag tags])
+             (hasheq 'id tag 'type 'marine 'x (if (< tag 5) 30.0 80.0)
+                     'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (define (issue frame units visible? x)
+      (map fairplay-unit-cmd-unit-tags
+           (step-selection-batcher!
+            sb (make-pro-fairplay-profile 'Terran) fp frame
+            (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'main-army
+                                   #:unit-tags units #:ability-id 16 #:target-kind 'point
+                                   #:target-x x #:target-y 80.0))
+            #:in-view? visible?)))
+    (check-equal? (issue 100 '(1 2 3 4) (lambda (t) (< t 5)) 40.0) '((1 2 3 4)))
+    (check-equal? (selection-batcher-total-apm-events sb) 3)
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 8) '(1 2 3 4))
+    (check-equal? (issue 132 tags (lambda (_) #f) 62.0) (list tags))
+    (check-equal? (issue 164 '(1 2 3 4) (lambda (_) #f) 50.0) '((1 2 3 4)))
+    (check-equal? (selection-batcher-total-apm-events sb) 7)
+    (selection-batcher-bind-group! sb 8 '(90))
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 8) '(90))
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 1) tags))
+
   (test-case "A shared click must not reverse a fighter's Move"
     (define (issued x n ability group)
       (define units

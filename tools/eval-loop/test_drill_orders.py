@@ -24,6 +24,38 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_remote_commands_distinguish_a_type_from_a_subset(self):
+        frame = {
+            "command_view": [0, 0],
+            "viewport": [24, 18],
+            "fixated": True,
+            "actors": [
+                {"tag": i, "xy": [90, 32], "groups": [1 if i < 4 else 2]}
+                for i in range(1, 5)
+            ],
+            "roster": [
+                {"slot": 1, "members": [[1, 48], [2, 48], [3, 51]]},
+                {"slot": 2, "members": [[4, 48]]},
+            ],
+            "estimated_events": 12,
+            "commands": [
+                {"ability": 16, "units": tags}
+                for tags in ([1, 2], [1], [1, 2, 3], [1, 4], [1, 2, 3, 4])
+            ],
+        }
+        summary = selection_summary([frame])
+        self.assertEqual(summary["estimated_events"], 12)
+        self.assertEqual(
+            summary["commands_with_remote_members"],
+            {
+                "whole_type": 1,
+                "partial_group": 1,
+                "whole_group": 1,
+                "combined_groups": 1,
+                "no_single_group": 1,
+            },
+        )
+
     def test_selection_checks_each_actor_in_the_command_view(self):
         frame = {
             "tick": 100,

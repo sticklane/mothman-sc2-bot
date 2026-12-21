@@ -49,7 +49,11 @@
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
   (define trace '())
   (define actors (make-hasheqv))
+  (define last-events 0)
   (define (observe frame x y ready? intents explicit orders sync tours result)
+    (define total (fairplay-telemetry-total-replay-apm-events (fairplay-step-result-telemetry result)))
+    (define step-events (- total last-events))
+    (set! last-events total)
     (when (>= frame since)
       (define fb (fairplay-step-result-feedback result))
       (define groups (attention-feedback-bound-control-group-tags fb))
@@ -60,6 +64,7 @@
         (hasheq 'tick frame 'command_view (list x y)
                 'viewport (list (attention-feedback-viewport-w fb) (attention-feedback-viewport-h fb))
                 'fixated ready? 'tracks_field_bids (and field? #t)
+                'estimated_events step-events
                 'bids (hasheq 'explicit (map bid explicit) 'orders (map bid orders)
                               'sync (map bid sync) 'tour (map bid tours))
                 'moved (and (fairplay-step-result-wire-camera-action result) #t)
@@ -67,6 +72,16 @@
                 'camera_after (list (attention-feedback-cam-x fb) (attention-feedback-cam-y fb))
                 'dwell_remaining (attention-feedback-dwell-remaining-loops fb)
                 'proposals (map proposal intents)
+                ;; Include the uncommanded members too. A tag's presence on a
+                ;; hotkey alone cannot distinguish a recall from a partial pick.
+                'roster
+                (for/list ([slot (in-list (sort (hash-keys groups) <))]
+                           #:when (ormap (lambda (tag) (memv tag selected)) (hash-ref groups slot)))
+                  (hasheq 'slot slot
+                          'members
+                          (for/list ([tag (in-list (hash-ref groups slot))])
+                            (define u (hash-ref actors tag #f))
+                            (list tag (and u (sc2-unit-unit-type u))))))
                 'actors
                 (for/list ([tag (in-list selected)])
                   (define u (hash-ref actors tag #f))

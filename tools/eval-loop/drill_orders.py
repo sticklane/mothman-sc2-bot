@@ -162,15 +162,38 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
     return rows
 
 
+def recall_shape(tags, roster):
+    """Describe membership only. A type match doesn't imply Tab isolates a Move."""
+    groups = [dict(g["members"]) for g in roster]
+    covering = [g for g in groups if tags <= g.keys()]
+    if any(tags == g.keys() for g in covering):
+        return "whole_group"
+    if tags == set().union(*(g.keys() for g in groups if g.keys() <= tags)):
+        return "combined_groups"
+    if not covering:
+        return "no_single_group"
+    for group in covering:
+        kinds = {group[t] for t in tags}
+        if (
+            len(kinds) == 1
+            and all(group.values())
+            and tags == {t for t, kind in group.items() if kind in kinds}
+        ):
+            return "whole_type"
+    return "partial_group"
+
+
 def selection_summary(frames):
     """Count actors per command using the controller's view at issue time."""
     counts = Counter()
+    recalls = Counter()
     unresolved = []
     for frame in frames:
         cx, cy = frame["command_view"]
         w, h = frame["viewport"]
         actors = {a["tag"]: a for a in frame["actors"]}
         for cmd in frame["commands"]:
+            remote = False
             for tag in cmd["units"]:
                 actor = actors[tag]
                 xy = actor["xy"]
@@ -184,13 +207,23 @@ def selection_summary(frames):
                     counts["in_view"] += 1
                 elif actor["groups"]:
                     counts["remote_bound"] += 1
+                    remote = True
                 else:
                     # Larva selection via a bound Hatchery needs separate review.
                     counts["remote_unbound"] += 1
                     unresolved.append(
                         dict(tick=frame["tick"], ability=cmd["ability"], **actor)
                     )
-    return {"counts": dict(counts), "review": unresolved}
+            if remote and "roster" in frame:
+                recalls[recall_shape(set(cmd["units"]), frame["roster"])] += 1
+    return {
+        "counts": dict(counts),
+        "review": unresolved,
+        "commands_with_remote_members": dict(recalls),
+        "estimated_events": sum(f["estimated_events"] for f in frames)
+        if all("estimated_events" in f for f in frames)
+        else None,
+    }
 
 
 def site_attention(frames, game, result):

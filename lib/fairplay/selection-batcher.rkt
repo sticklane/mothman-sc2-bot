@@ -8,8 +8,8 @@
 ;;   1. Mandatory multi-unit squad/box command batching (`unit_tags[]` unioned
 ;;      into 1 packet per squad/target, or at most 2 spatial wing sub-boxes on
 ;;      active splash splits; exact 2-tag Templar pairs for Archon morph 1766).
-;;   2. Exact Blizzard SC2 replay APM & EPM accounting (1 event when reusing
-;;      active-selection-tags; 2 events when switching selection).
+;;   2. Estimate selection changes and commands separately, including the
+;;      extra inputs to address part of an off-screen control group.
 ;;   3. Hard rolling 60-second APM (`<= 380`), 5-second burst APM (`<= 460`),
 ;;      and rolling 60-second EPM (`<= 320`) caps.
 ;;   4. Pre-budget order-diff & 16-loop EPM deduplication (0 APM wasted on spam).
@@ -102,6 +102,7 @@
 
 (struct selection-batcher
   (active-selection-tags
+   wing-keys                   ;; spare hotkey -> parent army or defense group
    control-groups              ;; 10-element vector of sorted tag lists (0..9)
    apm-event-log               ;; list of (cons frame cost) within 1344 loops
    epm-event-log               ;; list of frame within 1344 loops
@@ -136,6 +137,7 @@
 (define (make-selection-batcher)
   (selection-batcher
    '()
+   (make-hasheqv)
    (make-vector 10 '()) ; physics: SC2 10 control groups 0..9
    '()
    '()
@@ -167,6 +169,7 @@
 
 (define (reset-selection-batcher! sb)
   (set-selection-batcher-active-selection-tags! sb '())
+  (hash-clear! (selection-batcher-wing-keys sb))
   (for ([i (in-range 10)]) ; physics: clear control groups 0..9
     (vector-set! (selection-batcher-control-groups sb) i '()))
   (set-selection-batcher-apm-event-log! sb '())
@@ -267,6 +270,11 @@
   (when (and (exact-integer? idx) (<= 0 idx 9)) ; physics: SC2 control groups 0..9
     (define cgs (selection-batcher-control-groups sb))
     (define clean-tags (canonical-sorted-tags tags))
+    ;; A regular binding always reclaims its key from a temporary wing.
+    (define wings (selection-batcher-wing-keys sb))
+    (when (and (hash-has-key? wings idx) (or (pair? clean-tags) (not append?)))
+      (hash-remove! wings idx)
+      (vector-set! cgs idx '()))
     (define steal-slots
       (cond
         [(list? steal-from-cgs) steal-from-cgs]
@@ -1706,10 +1714,97 @@
                           (<= (fairplay-dist2d tx ty (car bp) (cdr bp)) 14.0)) ; physics: <=14.0t built-in-place own TH (<15.0t FP-4a bound)
                         in-place-th-pts)))))
 
+;; Price the selection that leads to a raw command. A type-specific ability
+;; can use subgroup focus (Tab). For Move or Attack, use the portrait panel
+;; to isolate that type instead. Neither operation picks an arbitrary subset
+;; of Marines. Count extra Shift-clicks for unwanted members of a kept type.
+;; Cache each union of the ten hotkeys once per step, including overlaps.
+(define (make-remote-selection-cost sb fp in-view?)
+  (define groups (selection-batcher-control-groups sb))
+  (define by-tag (frame-perception-ally-by-tag fp))
+  (define (kind tag) (rec-sym (hash-ref by-tag tag #f)))
+  (define slots (make-hasheqv))
+  (for ([(members slot) (in-indexed (in-vector groups))])
+    (for ([tag (in-list members)])
+      (hash-update! slots tag (lambda (s) (cons slot s)) '())))
+  (define unions (make-hash))
+  (define (counts tags)
+    (define c (make-hash))
+    (for ([tag (in-list tags)]) (hash-update! c (kind tag) add1 0))
+    c)
+  (define (union-counts keys)
+    (hash-ref! unions keys
+      (lambda ()
+        (counts (set->list
+                 (for*/seteqv ([k (in-list keys)] [tag (in-list (vector-ref groups k))])
+                   tag))))))
+  (lambda (tags)
+    (define remote
+      (for/list ([t (in-list tags)] #:when (and (hash-has-key? slots t) (not (in-view? t)))) t))
+    (cond
+      [(null? remote) 1] ; local selection or a special route such as Larvae
+      [else
+       (define common
+         (for/list ([k (in-list (hash-ref slots (car remote)))]
+                    #:when (for/and ([t (in-list remote)]) (memv k (hash-ref slots t))))
+           (list k)))
+       (define (cost keys)
+         (define all (union-counts keys))
+         (define inside
+           (filter (lambda (t) (ormap (lambda (k) (memv k keys)) (hash-ref slots t '()))) tags))
+         (define kept (counts inside))
+         (define other-types (- (hash-count all) (hash-count kept)))
+         (define edits
+           (cond
+             [(and (null? (cdr inside)) (or (positive? other-types)
+                                             (> (hash-ref all (kind (car inside))) 1))) 1]
+             [else
+              (+ (if (= (hash-count kept) 1) (min 1 other-types) other-types)
+                 (for/sum ([(type n) (in-hash kept)]) (- (hash-ref all type) n)))]))
+         ;; Shift-add any visible actors outside the recalled groups.
+         (+ (length keys) edits (if (= (length tags) (length inside)) 0 1)))
+       ;; Shift-recalling two saved wings may be cheaper than removing
+       ;; every unrelated Marine from their shared army key.
+       (define combined
+         (sort (remove-duplicates
+                (for/list ([t (in-list remote)]) (car (hash-ref slots t)))) <))
+       (apply min (map cost (if (member combined common) common (cons combined common))))])))
+
+;; Keep the full army on its usual key. If it spans several views, save a
+;; local selection on a vacant non-stealing hotkey. A real producer, caster
+;; or detector takes the slot back as soon as it binds. Never borrow a
+;; populated key, or add a remote member to the box.
+(define (save-visible-wing! sb in-view? room live-combat-cnt)
+  (define cgs (selection-batcher-control-groups sb))
+  (define wings (selection-batcher-wing-keys sb))
+  (define active (selection-batcher-active-selection-tags sb))
+  (define key
+    (for/first ([k (in-list '(8 7 6 5))] #:when (null? (vector-ref cgs k))) k)) ; governor-param: non-stealing slots
+  (and key (pair? active) (in-view? (car active))
+       (for/or ([parent (in-list '(1 3))]) ; governor-param: army and home defense
+         (define members (vector-ref cgs parent))
+         (and (memv (car active) members)
+              (let* ([box (filter in-view? members)]
+                     [cost (if (equal? box active) 1 2)]) ; physics: optional box + hotkey
+                (and (<= cost room) (pair? box) (pair? (cdr box))
+                     (or (< (length box) (length members))
+                         ;; The first front visited may still be the entire
+                         ;; army key. Keep its hotkey as the others join.
+                         (and (= parent 1) (< (length box) live-combat-cnt)))
+                     (let ([visible (list->seteqv box)])
+                       (for/and ([k (in-hash-keys wings)])
+                         (not (ormap (lambda (tag) (set-member? visible tag)) (vector-ref cgs k)))))
+                     (begin
+                       (hash-set! wings key parent)
+                       (vector-set! cgs key box)
+                       (set-selection-batcher-active-selection-tags! sb box)
+                       cost)))))))
+
 ;; Main selection-batcher step: filters illegal harvest/decel tricks, coalesces into
 ;; multi-unit batches, deduplicates against live orders & 16-loop EPM window, and
 ;; admits batches strictly inside rolling 60s APM/EPM and 5s burst budgets.
-(define (step-selection-batcher! sb profile fp frame locality-admitted-intents)
+(define (step-selection-batcher! sb profile fp frame locality-admitted-intents
+                                 #:in-view? [in-view? #f])
   ;; Rewind safety
   (when (and (pair? (selection-batcher-apm-event-log sb))
              (< frame (caar (selection-batcher-apm-event-log sb))))
@@ -1717,6 +1812,7 @@
 
   (prune-budget-windows! sb frame)
   (sync-first-scout-tags! sb fp)
+  (define selection-cost #f)
   (define live-combat-cnt (live-combat-army-count fp))
 
   ;; Track move/build intents happening in this very step so same-step queued Move->Gather/Build is blocked
@@ -2079,7 +2175,7 @@
               [else (> (length (fairplay-unit-cmd-unit-tags ca))
                        (length (fairplay-unit-cmd-unit-tags cb)))]))))
 
-  ;; 5. Exact SC2 Replay Event Pricing, FP-8b Batch Size / Straggler Guard & Budget Admission
+  ;; 5. Estimated event costs, FP-8b batch size guard and budget admission
   (define apm-cap (fairplay-profile-rolling-60s-apm-cap profile))
   (define epm-cap (fairplay-profile-rolling-60s-epm-cap profile))
   (define max-5s-events
@@ -2227,7 +2323,13 @@
 
     (when straggler-admissible?
       (define same-sel? (equal? tags (selection-batcher-active-selection-tags sb)))
-      (define apm-cost (if same-sel? 1 2)) ; physics: 1 SCmdEvent + optional 1 SSelectionDeltaEvent
+      (define apm-cost
+        (cond [same-sel? 1]
+              [(and in-view? (frame-perception? fp))
+               (unless selection-cost
+                 (set! selection-cost (make-remote-selection-cost sb fp in-view?)))
+               (add1 (selection-cost tags))]
+              [else 2]))
       (define epm-cost 1)
       (define burst-ok? (<= (+ apm-5s apm-cost) max-5s-events))
       (define is-gather-wire-cmd?
@@ -2328,6 +2430,16 @@
          (set-selection-batcher-budget-deferred-count!
           sb (add1 (selection-batcher-budget-deferred-count sb)))])))
 
+  (when (and (pair? admitted) in-view?)
+    (define extra
+      (save-visible-wing! sb in-view? (min (- apm-cap apm-60s) (- max-5s-events apm-5s))
+                          live-combat-cnt))
+    (when extra
+      (set! apm-60s (+ apm-60s extra))
+      (set-selection-batcher-apm-event-log!
+       sb (cons (cons frame extra) (selection-batcher-apm-event-log sb)))
+      (set-selection-batcher-total-replay-apm-events!
+       sb (+ extra (selection-batcher-total-replay-apm-events sb)))))
   (when (> apm-60s (selection-batcher-rolling-60s-apm-peak sb))
     (set-selection-batcher-rolling-60s-apm-peak! sb apm-60s))
   (when (> epm-60s (selection-batcher-rolling-60s-epm-peak sb))

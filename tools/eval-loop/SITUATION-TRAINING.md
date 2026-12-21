@@ -2586,8 +2586,16 @@ Selection and targeting have separate requirements. For example, a
 bound group can move via the minimap, but a worker placing a building
 needs a view of the site. If the worker is unbound and far away, the
 bot first visits the worker and binds it. A mixed group can supply a
-particular unit type. The simulation tracks membership and does not
-record individual Tab presses.
+particular unit type. The controller models a type focus for abilities
+and a portrait selection for movement. Picking some Marines from a
+larger group of Marines can require additional portrait clicks. The
+controller estimates these inputs against the action budget. It does
+not observe individual Tab presses or simulate their exact timing.
+
+When the army spans fronts, the controller can save a visible part of
+the army or home defense on an empty key from 5 through 8. The original
+group stays intact. Regular bindings reclaim those keys. The controller
+compares a single recall and portrait edits with combining saved groups.
 
 Check `selection.counts` for each capture. Each actor counts once per
 command. The trace records its position and modeled groups when the
@@ -2596,6 +2604,15 @@ Check `selection.review` for remote actors without a binding, including
 larvae reachable through a bound Hatchery. A missing position is counted
 separately. These are reconstructed selections. Verify the command stream
 with `--recorded` before interpreting a live game.
+
+Use `selection.commands_with_remote_members` to count commands once
+even if they affect many actors. Check how many match one whole group,
+a union of whole groups or one complete type. Review partial selections
+against the frame's `roster`, which includes uncommanded group members.
+These counts describe possible selections, including groups that were
+already active. They do not count actual key presses. Compare
+`selection.estimated_events` over identical observation windows and
+check for missed production, worker transfers and delayed withdrawals.
 
 Measure camera service and order changes separately. Compare
 `first_fixation` and `longest_gap_samples` per site with the accepted

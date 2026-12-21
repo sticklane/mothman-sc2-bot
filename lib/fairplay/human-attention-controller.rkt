@@ -1903,13 +1903,14 @@
            (and (hash? u) (eq? (hash-ref u 'in-transit? #f) #t)))))
   ;; The target determines where to click. It never grants selection of
   ;; the actor. Bound groups may be mixed, with a type selected by Tab.
+  (define (in-command-view? t)
+    (and fix-now?
+         (let-values ([(x y ok?) (fp-rec-xy (hash-ref post-ally-bt t #f))])
+           (and ok? (in-fairplay-viewport? eff-cam-x eff-cam-y x y 23.0 15.0))))) ; physics: viewport inset
   (define (selectable? t)
     (or (not fp-live-units?)
         (and (not (fp-phantom-in-transit-tag? t))
-             (or (set-member? post-bound-tags-set t)
-                 (and fix-now?
-                      (let-values ([(x y ok?) (fp-rec-xy (hash-ref post-ally-bt t #f))])
-                        (and ok? (in-fairplay-viewport? eff-cam-x eff-cam-y x y 23.0 15.0)))))))) ; physics: viewport inset
+             (or (set-member? post-bound-tags-set t) (in-command-view? t)))))
   (define (global-selectable? t)
     (or (selectable? t)
         ;; Larva can be selected via a bound Hatchery.
@@ -2084,7 +2085,8 @@
   ;; 6. Coalesce into squad/box batches & enforce rolling 60s APM/EPM + 5s burst caps
   (define pre-budget-deferred (selection-batcher-budget-deferred sb))
   (define wire-cmds
-    (step-selection-batcher! sb prof fp frame (reverse locality-admitted)))
+    (step-selection-batcher! sb prof fp frame (reverse locality-admitted)
+                             #:in-view? (and fp-live-units? in-command-view?)))
   (define step-budget-deferred?
     (> (selection-batcher-budget-deferred sb) pre-budget-deferred))
   (define newly-bound-onscreen?
