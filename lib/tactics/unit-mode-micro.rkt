@@ -1256,8 +1256,8 @@
      (hash-set! tbl tag (mode-switch-rec current-frame cur-mode))]))
 
 (: sync-unit-mode-tracker-post!
-   (-> unit-mode-tracker (Listof Any) (Listof Any) Integer (Listof Integer) Boolean Void))
-(define (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory?)
+   (-> unit-mode-tracker (Listof Any) (Listof Any) Integer (Listof Integer) Boolean Any Void))
+(define (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory? fp)
   ;; Always record visible enemy combat air & Colossi into 90s fog memory (`VIKING-AIR-MEMORY-TTL-FRAMES`).
   ;; Dead air/Colossus tags are cleared immediately via `unit-mode-tracker-prune-dead!`; living enemies
   ;; stepping into fog stay remembered for 90.0s (2016f) unless pruned on death or frame reset.
@@ -1290,26 +1290,23 @@
          (for/or : Boolean ([(_ rec) (in-hash cy-tbl)])
            (> (cyclone-lock-rec-active-target-tag rec) 0))))
   (when has-active-lock?
-    (define alive-enemy-by-tag : (HashTable Integer Any)
-      (for/hasheqv : (HashTable Integer Any)
-                   ([e (in-list enemy-units)]
-                    #:when (and (u-alive? e) (> (u-tag e) 0)))
-        (values (u-tag e) e)))
-    (define ally-by-tag : (HashTable Integer Any)
-      (for/hasheqv : (HashTable Integer Any)
-                   ([a (in-list ally-units)]
-                    #:when (and (u-alive? a) (> (u-tag a) 0)))
-        (values (u-tag a) a)))
+    ;; The active squad may omit a firing Cyclone or be on another front.
+    ;; Resolve both ends of its tether against the current observation.
+    (define (lookup [units : (Listof Any)] [tag : Integer]) : Any
+      (cond [(null? units) #f]
+            [(= (u-tag (car units)) tag) (car units)]
+            [else (lookup (cdr units) tag)]))
     (for ([(ctag rec) (in-hash cy-tbl)])
       (define tgt (cyclone-lock-rec-active-target-tag rec))
       (when (> tgt 0)
         (define age (- current-frame (cyclone-lock-rec-lock-start-frame rec)))
-        (define cy (hash-ref ally-by-tag ctag (lambda () #f)))
-        (define en (hash-ref alive-enemy-by-tag tgt (lambda () #f)))
+        (define cy (if (frame-perception? fp) (fp-ally-unit-by-tag fp ctag) (lookup ally-units ctag)))
+        (define en (if (frame-perception? fp) (fp-enemy-unit-by-tag fp tgt) (lookup enemy-units tgt)))
         (define broken?
           (or (>= age CYCLONE-LOCK-ON-CHANNEL-FRAMES)
-              (not cy)
-              (not en)
+              (not (and cy (u-alive? cy)))
+              (not (and en (u-alive? en)))
+              (memv ctag dead-tags) (memv tgt dead-tags)
               (> (dist-2d (u-x cy) (u-y cy) (u-x en) (u-y en))
                  (+ CYCLONE-TETHER-BREAK-RANGE 0.25))))
         (when broken?
@@ -1318,10 +1315,11 @@
 
 ;; Synchronizes Thor, Hellion/Hellbat, and Viking mode entries against current observations.
 (: sync-unit-mode-tracker! (->* (unit-mode-tracker (Listof Any) (Listof Any) Integer)
-                                (#:dead-tags (Listof Integer) #:track-air-memory? Boolean)
+                                (#:dead-tags (Listof Integer) #:track-air-memory? Boolean #:perception Any)
                                 Void))
 (define (sync-unit-mode-tracker! tr ally-units enemy-units current-frame
                                  #:dead-tags [dead-tags '()]
+                                 #:perception [fp #f]
                                  #:track-air-memory? [track-air-memory? #f])
   (for ([a (in-list ally-units)])
     (define ut (exact-unit-type a))
@@ -1352,7 +1350,7 @@
                                      (eq? (dyn-hash-ref a 'burrowed #f) #t))
                                  'burrowed
                                  'mobile))]))))
-  (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory?))
+  (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory? fp))
 
 ;; =============================================================================
 ;; 1. Thor Cannon Mode Management (`52` <-> `691`)
@@ -5100,7 +5098,7 @@
          (values ts hs vs cs ms wms tks libs ffs (or arm? (and (eq? armory-arg 'auto) (u-completed? a))))]
         [else
          (values ts hs vs cs ms wms tks libs ffs arm?)])))
-  (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory?)
+  (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory? fp)
   (define thor-dirs
     (if (null? thors-rev)
         '()

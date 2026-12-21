@@ -89,7 +89,41 @@ def run(repo, inputs):
     return json.loads(result.stdout)
 
 
-def compare(inputs, baseline, candidate, setup_deaths="neither"):
+def recorded_window(game, tick):
+    """Orders in the following observation, independent of either reconstruction."""
+    following = next((t for t in game["ticks"] if t > tick), None)
+    if following is None:
+        return None
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    path = Path(game["path"]) / f"{following}.pb"
+    response = sc.Response.FromString(path.read_bytes()).observation
+    obs = response.observation
+    if obs.game_loop != following or obs.player_common.player_id != game["side"]:
+        raise ValueError(f"wrong clock or player in {path}")
+    commands = []
+    for action in response.actions:
+        if not tick < action.game_loop <= following:
+            continue
+        if not action.action_raw.HasField("unit_command"):
+            continue
+        cmd = action.action_raw.unit_command
+        point = cmd.target_world_space_pos
+        commands.append(
+            {
+                "loop": action.game_loop,
+                "units": sorted(cmd.unit_tags),
+                "ability": cmd.ability_id,
+                "target": cmd.target_unit_tag,
+                "x": point.x if cmd.HasField("target_world_space_pos") else None,
+                "y": point.y if cmd.HasField("target_world_space_pos") else None,
+                "queued": cmd.queue_command,
+            }
+        )
+    return {"through": following, "commands": commands}
+
+
+def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False):
     rows = []
     for game, a, b in zip(inputs["games"], baseline, candidate, strict=True):
         changes = [
@@ -97,6 +131,9 @@ def compare(inputs, baseline, candidate, setup_deaths="neither"):
             for tick, left, right in zip(game["ticks"], a, b, strict=True)
             if tick >= game["start"] and left != right
         ]
+        if changes and recorded:
+            first = changes[0]
+            first["recorded"] = recorded_window(game, first["tick"])
         rows.append(
             {
                 "name": game["name"],
@@ -130,6 +167,11 @@ def main():
     check = sub.add_parser("compare", help="reconstruct orders from saved observations")
     check.add_argument("baseline", type=Path)
     check.add_argument("candidate", type=Path)
+    check.add_argument(
+        "--recorded",
+        action="store_true",
+        help="show actual replay commands in the step after the first difference",
+    )
     check.add_argument(
         "--macro", action="store_true", help="enable build orders for economy drills"
     )
@@ -173,7 +215,7 @@ def main():
                 dict(inputs, include_setup_deaths=mode == "both"),
             ),
         )
-    print(json.dumps(compare(inputs, left, right, mode), indent=2))
+    print(json.dumps(compare(inputs, left, right, mode, args.recorded), indent=2))
 
 
 if __name__ == "__main__":

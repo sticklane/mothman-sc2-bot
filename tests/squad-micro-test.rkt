@@ -178,6 +178,73 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Planning on another front does not end a visible Cyclone tether"
+     (define cy (mk-unit 11 'cyclone 100 100))
+     (define foe (mk-unit 31 'stalker 105 100))
+     (define mine (mk-unit 12 'widow-mine 35 30))
+     (define (target #:enemy [enemy foe] #:dead [dead '()] #:mine? [mine? #f])
+       (define tr (make-unit-mode-tracker))
+       (step-unit-mode-micro! (list cy) (list foe) #:tracker tr #:current-frame 352)
+       (define fp (build-frame-perception 356 (list cy mine) '()
+                                          (if enemy (list enemy) '()) '() #:race 'Terran))
+       (if mine?
+           (sync-unit-mode-tracker! tr (list mine) '() 356 #:perception fp #:dead-tags dead)
+           (step-unit-mode-micro! '() '() #:tracker tr #:current-frame 356
+                                  #:perception fp #:dead-tags dead))
+       (define-values (tag _age _cd) (unit-mode-tracker-cyclone-lock-state tr 11 356))
+       tag)
+     (check-equal? (target) 31)
+     (check-equal? (target #:mine? #t) 31)
+     (check-equal? (target #:enemy #f) 0)
+     (check-equal? (target #:dead '(11)) 0)
+     (check-equal? (target #:dead '(31)) 0)
+     (check-equal? (target #:enemy (mk-unit 31 'stalker 120 100)) 0))
+
+   (test-case "A Cyclone with confirmed Lock On moves with regrouping Marines"
+     (define (trial #:buff [buff '(lock-on)] #:target [target 31]
+                    #:cast? [cast? #t] #:issued? [issued? #f])
+       (define reg (make-squad-registry))
+       (define st (make-squad-ability-state))
+       (define ledger (make-order-ledger))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'regroup)
+       (set-squad-record-anchor-x! sq 40.0)
+       (set-squad-record-anchor-y! sq 100.0)
+       (define cyc (mk-unit 11 'cyclone 100 100))
+       (define foe (hash-set (mk-unit 31 'stalker 105 100) 'buffs buff))
+       (when cast?
+         (step-unit-mode-micro! (list cyc) (list (hash-set foe 'buffs '()))
+                                #:tracker (squad-ability-state-mode-tracker st)
+                                #:current-frame 352))
+       (when issued? (order-ledger-record-issued! ledger 356 '(move 11 42.0 100.0)))
+       (define army
+         (cons (hash-set* cyc 'order-ability-id 23 'order-target-id target
+                          'engaged-target-tag target 'weapon-cooldown 0.59
+                          'weapon-cooldown-frames 13.2)
+               (for/list ([id (in-range 12 20)]) (mk-unit id 'marine 99 (+ 96 (- id 12))))))
+       (define tags (map (lambda (u) (hash-ref u 'id)) army))
+       (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define fp (build-frame-perception 356 army (list (mk-bldg 9 'command-center 40 100))
+                                          (list foe) '() #:race 'Terran))
+       (define orders
+         (step-squad-micro!
+          reg st fp (list (squad-view 'main-army 'regroup tags #f 100.0 100.0 10.0 #f))
+          (make-default-fairplay-tactical-budget
+           #:frame 356 #:cam-x 100.0 #:cam-y 100.0 #:camera-fixated? #t
+           #:focused-squad-id 'main-army #:max-onscreen-batches 1)
+          ledger))
+       (for/or ([b orders])
+         (and (eq? (tactical-command-batch-kind b) 'batch-move)
+              (< (tactical-command-batch-target-x b) 99.0)
+              (memv 12 (tactical-command-batch-unit-tags b))
+              (memv 11 (tactical-command-batch-unit-tags b)) #t)))
+     (check-true (trial))
+     (check-true (trial #:buff '(116)))
+     (check-false (trial #:buff '()))
+     (check-false (trial #:target 32))
+     (check-false (trial #:cast? #f))
+     (check-false (trial #:issued? #t)))
+
    (test-case "Retreat Blink checks the shared landing after grouping Stalkers"
      (define army (list (mk-unit 11 'stalker 100 99 #:z 12)
                         (mk-unit 12 'stalker 100 101 #:z 12)))

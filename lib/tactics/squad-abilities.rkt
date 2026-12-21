@@ -716,10 +716,27 @@
       (spellcaster-channel-protected? u)
       (unit-active-channel-or-approach-cast? u oledger mode-ht frame)))
 
-(define (cooling-artillery-backswing-only? st oledger u frame)
+(define (firing-on-lock? st fp u frame)
+  ;; Lock On keeps firing during movement. Match the observed attack and
+  ;; buff to this caster, since another Cyclone can lock the same enemy.
+  (and (eq? (uh-sym u) 'cyclone)
+       (eqv? (hash-ref u 'order-ability-id 0) 23)
+       (let-values ([(target _age _cd)
+                     (unit-mode-tracker-cyclone-lock-state
+                      (squad-ability-state-mode-tracker st) (uh-tag u) frame)])
+         (and (positive? target)
+              (eqv? target (hash-ref u 'order-target-id 0))
+              (let ([enemy (fp-enemy-unit-by-tag fp target)])
+                (and enemy (eqv? (hash-ref enemy 'display-type 1) 1)
+                     (fp-cyclone-lock-active? enemy)))))))
+
+(define (mobile-backswing-only? st oledger u frame fp sstate)
   (and (hash? u)
-       (memq (uh-sym u) '(colossus tempest))
-       (fl> (uh-weapon-cd-frames u) 8.0) ; physics: >8.0f post-shot artillery cooldown allows rear-leash retreat
+       (or (and (memq (uh-sym u) '(colossus tempest))
+                (fl> (uh-weapon-cd-frames u) 8.0)) ; physics: post-shot artillery cooldown
+           (and (memq sstate '(regroup retreat))
+                (fl> (uh-weapon-cd-frames u) 0.0)
+                (firing-on-lock? st fp u frame)))
        (not (unit-channel-only-locked? st oledger u frame))
        (not (and (in-progress-order-ledger? oledger)
                  (order-ledger-unit-in-attack-swing?
@@ -3666,7 +3683,7 @@
                        (cons u acc))
                 (begin (hash-set! acted-tags t #t) acc))]
            [else
-            (unless (cooling-artillery-backswing-only? st oledger u frame)
+            (unless (mobile-backswing-only? st oledger u frame fp sstate)
               (hash-set! acted-tags t #t))
             acc])]
         [else
@@ -5386,7 +5403,7 @@
        (when (pair? wm-lib-pool)
          (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
          (define m-trk (squad-ability-state-mode-tracker st))
-         (sync-unit-mode-tracker! m-trk wm-lib-pool enemy-units frame)
+         (sync-unit-mode-tracker! m-trk wm-lib-pool enemy-units frame #:perception fp)
          (define wm-allies (append onscreen-units ally-bldgs))
          (define wm-rem-pts
            (collect-remembered-enemy-combat-pts mode-last-ht frame known-enemy-pts owm-enemy-staleness-sec))

@@ -2,12 +2,13 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from drill_orders import compare, main, plan, stage
+from drill_orders import compare, main, plan, recorded_window, stage
 
 
 class DrillOrders(unittest.TestCase):
@@ -55,6 +56,44 @@ class DrillOrders(unittest.TestCase):
         (row,) = compare(self.inputs, a, a)
         self.assertEqual(row["changed"], 0)
         self.assertIsNone(row["first"])
+
+    def test_recorded_orders_use_next_step_and_distinguish_missing_window(self):
+        a = [[[], [], []]]
+        b = [[[], [1], []]]
+        empty = {"through": 12, "commands": []}
+        with patch("drill_orders.recorded_window", return_value=empty) as read:
+            (row,) = compare(self.inputs, a, b, recorded=True)
+            read.assert_called_once_with(self.inputs["games"][0], 8)
+            self.assertEqual(row["first"]["recorded"], empty)
+        (row,) = compare(self.inputs, a, [[[], [], [1]]], recorded=True)
+        self.assertIsNone(row["first"]["recorded"])
+
+    def test_recorded_commands_exclude_old_actions_and_camera_moves(self):
+        with patch.dict(os.environ, PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION="python"):
+            try:
+                from s2clientprotocol import sc2api_pb2 as sc
+            except ImportError:
+                self.skipTest("requires the arena replay libraries")
+        game = self.inputs["games"][0]
+        response = sc.Response()
+        obs = response.observation
+        obs.observation.game_loop = 12
+        obs.observation.player_common.player_id = 2
+        obs.actions.add(game_loop=10).action_raw.camera_move.center_world_space.x = 20
+        for tick in (8, 9, 12):
+            cmd = obs.actions.add(game_loop=tick).action_raw.unit_command
+            cmd.unit_tags.extend([23, 11])
+            cmd.ability_id = 16
+            cmd.target_world_space_pos.x = 39
+        folder = Path(game["path"])
+        folder.mkdir(exist_ok=True)
+        (folder / "12.pb").write_bytes(response.SerializeToString())
+        commands = recorded_window(game, 8)["commands"]
+        self.assertEqual([c["loop"] for c in commands], [9, 12])
+        self.assertEqual(commands[0]["units"], [11, 23])
+        self.assertEqual(commands[0]["x"], 39)
+        with self.assertRaises(ValueError):
+            recorded_window(dict(game, side=1), 8)
 
     def test_setup_deaths_are_opt_in_and_scoped_to_requested_builds(self):
         def orders(repo, inputs):
