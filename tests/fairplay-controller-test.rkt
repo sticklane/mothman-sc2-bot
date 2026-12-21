@@ -3465,6 +3465,37 @@
     (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 8) '(90))
     (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 1) tags))
 
+  (test-case "Tab between complete Stim subgroups and save the visible selection"
+    (define (run marines marauders cap)
+      (define sb (make-selection-batcher))
+      (define fp
+        (build-frame-perception
+         100 (for/list ([tag (in-range 1 9)])
+               (hasheq 'id tag 'type (if (< tag 5) 'marine 'marauder)
+                       'x (if (< tag 7) 30.0 80.0) 'y 80.0 'hp 45 'max-hp 45))
+         '() '() '() #:race 'Terran))
+      (selection-batcher-bind-group! sb 0 (range 1 9))
+      (define (stim tags ability)
+        (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'reinforce-staging
+                         #:unit-tags tags #:ability-id ability #:target-kind 'none))
+      (define cmds
+        (step-selection-batcher!
+         sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap cap) fp 100
+         (list (stim marines 380) (stim marauders 253))
+         #:in-view? (lambda (tag) (< tag 7))))
+      (check-equal? (for/hash ([cmd (in-list cmds)])
+                      (values (fairplay-unit-cmd-ability-id cmd) (fairplay-unit-cmd-unit-tags cmd)))
+                    (hash 380 marines 253 marauders))
+      (list (selection-batcher-total-apm-events sb)
+            (hash-ref (selection-batcher-control-groups-hash sb) 8 '())))
+    (check-equal? (run '(1 2 3 4) '(5 6) 5.0) '(5 (1 2 3 4 5 6)))
+    (check-equal? (run '(1 2 3 4) '(5 6) 4.0) '(4 ()))
+    ;; Matching the union alone is insufficient if the type assignments differ.
+    (check-equal? (run '(1 2 3 5) '(4 6) 5.0) '(4 ()))
+    ;; A wounded Marine left out of Stim needs a fresh box to join the key.
+    (check-equal? (run '(1 2 3) '(5 6) 5.0) '(4 ()))
+    (check-equal? (run '(1 2 3) '(5 6) 6.0) '(6 (1 2 3 4 5 6))))
+
   (test-case "Recall two saved reinforcement groups without moving a third fight"
     (define sb (make-selection-batcher))
     (define tags (range 1 13))

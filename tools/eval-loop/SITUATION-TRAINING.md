@@ -2646,6 +2646,16 @@ The controller compares a single recall and portrait edits with combining
 saved groups. Count the actions spent saving each group as well as the
 actions spent recalling it.
 
+For example, suppose four Marines and two Marauders at one fight all
+need Stim. A box selection, one Stim press per type and Tab cost four
+inputs. Saving the selection on a spare key costs a fifth. The bot sends
+two type-specific orders to SC2. If a wounded Marine skips Stim, saving
+all six requires a fresh box. Compare `event_budget_before` and
+`event_budget_after` in each frame to see how many estimated inputs
+remain for other fights or a worker transfer. Replay both versions on
+the same observations to find the first changed order. Use live drills
+to check whether a delayed order is retried.
+
 Check `selection.counts` for each capture. Each actor counts once per
 command. The trace records its position and modeled groups when the
 order was issued. `remote_bound` includes commands during camera travel.

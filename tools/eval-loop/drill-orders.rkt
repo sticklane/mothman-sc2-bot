@@ -56,6 +56,9 @@
     (set! last-events total)
     (when (>= frame since)
       (define fb (fairplay-step-result-feedback result))
+      ;; The feedback snapshot follows admission. Each charged event
+      ;; consumes one slot in both the burst and sustained windows.
+      (define remaining (attention-feedback-apm-step-budget-events fb))
       (define groups (attention-feedback-bound-control-group-tags fb))
       (define selected
         (remove-duplicates
@@ -65,6 +68,8 @@
                 'viewport (list (attention-feedback-viewport-w fb) (attention-feedback-viewport-h fb))
                 'fixated ready? 'tracks_field_bids (and field? #t)
                 'estimated_events step-events
+                'event_budget_before (+ remaining step-events)
+                'event_budget_after remaining
                 'bids (hasheq 'explicit (map bid explicit) 'orders (map bid orders)
                               'sync (map bid sync) 'tour (map bid tours))
                 'moved (and (fairplay-step-result-wire-camera-action result) #t)

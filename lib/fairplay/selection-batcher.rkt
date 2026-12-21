@@ -1770,11 +1770,35 @@
                 (for/list ([t (in-list remote)]) (car (hash-ref slots t)))) <))
        (apply min (map cost (if (member combined common) common (cons combined common))))])))
 
+;; The wire needs separate Stim orders for Marines and Marauders. When
+;; both groups paid for a fresh selection, those four events also cover
+;; a box, two ability presses and Tab. Keep the box for the hotkey only
+;; if the orders covered every visible member exactly once.
+(define (stim-box? sb fp admitted box)
+  (define costs (selection-batcher-apm-event-log sb))
+  (define (stim-type cmd)
+    (case (fairplay-unit-cmd-ability-id cmd)
+      [(380) 'marine] ; sc2-constant: Marine Stim
+      [(253) 'marauder] ; sc2-constant: Marauder Stim
+      [else #f]))
+  (and (pair? (cdr admitted)) (frame-perception? fp)
+       (let* ([a (car admitted)] [b (cadr admitted)]
+              [type-a (stim-type a)] [type-b (stim-type b)])
+         (and type-a type-b (not (eq? type-a type-b))
+              (= (cdar costs) 2) (= (cdadr costs) 2) ; physics: selection and ability
+              (equal? box (sort (append (fairplay-unit-cmd-unit-tags a)
+                                        (fairplay-unit-cmd-unit-tags b)) <))
+              (for/and ([cmd (in-list (list a b))])
+                (and (eq? (fairplay-unit-cmd-target-kind cmd) 'none)
+                     (not (fairplay-unit-cmd-queue? cmd))
+                     (for/and ([t (in-list (fairplay-unit-cmd-unit-tags cmd))])
+                       (eq? (rec-sym (fp-ally-unit-by-tag fp t)) (stim-type cmd)))))))))
+
 ;; Keep the full army on its usual key. If it spans several views, save a
 ;; local selection on a vacant non-stealing hotkey. A real producer, caster
 ;; or detector takes the slot back as soon as it binds. Never borrow a
 ;; populated key, or add a remote member to the box.
-(define (save-visible-wing! sb in-view? room live-combat-cnt)
+(define (save-visible-wing! sb in-view? room live-combat-cnt fp admitted)
   (define cgs (selection-batcher-control-groups sb))
   (define wings (selection-batcher-wing-keys sb))
   (define active (selection-batcher-active-selection-tags sb))
@@ -1785,7 +1809,8 @@
          (define members (vector-ref cgs parent))
          (and (memv (car active) members)
               (let* ([box (filter in-view? members)]
-                     [cost (if (equal? box active) 1 2)]) ; physics: optional box + hotkey
+                     [cost (if (or (equal? box active) (stim-box? sb fp admitted box))
+                               1 2)]) ; physics: optional box + hotkey
                 (and (<= cost room) (pair? box) (pair? (cdr box))
                      (or (< (length box) (length members))
                          ;; The first front visited may still be the entire
@@ -2433,7 +2458,7 @@
   (when (and (pair? admitted) in-view?)
     (define extra
       (save-visible-wing! sb in-view? (min (- apm-cap apm-60s) (- max-5s-events apm-5s))
-                          live-combat-cnt))
+                          live-combat-cnt fp admitted))
     (when extra
       (set! apm-60s (+ apm-60s extra))
       (set-selection-batcher-apm-event-log!
