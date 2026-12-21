@@ -2656,6 +2656,22 @@ remain for other fights or a worker transfer. Replay both versions on
 the same observations to find the first changed order. Use live drills
 to check whether a delayed order is retried.
 
+Use `gather_waits` to follow a worker across consecutive saturation
+requests. Each row starts at the first observed proposal. `wait_loops`
+ends at the last observed proposal, including the frame when a matching
+gather was sent. `withdrawn` means the request disappeared and `pending`
+means the trace ended. Neither counts as a completed transfer. A change
+of patch increments `retargets`. The controller still requires a stable
+target for its overdue worker priority. `empty_view_ticks` lists frames
+when the camera had settled on the proposed destination with no estimated
+inputs left. It does not establish whether the worker was selectable.
+
+The scheduler keeps an unaffordable destination waiting. It can jump
+early when inputs will expire by fixation. When a retreat is pending or
+an urgent local fight needs a different view, the gather must fit the
+current budget to compete. A visit to select a distant worker can still
+proceed. Check the actual command and whether the worker resumed mining.
+
 Check `selection.counts` for each capture. Each actor counts once per
 command. The trace records its position and modeled groups when the
 order was issued. `remote_bound` includes commands during camera travel.

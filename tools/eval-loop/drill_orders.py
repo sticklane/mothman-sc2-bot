@@ -226,6 +226,58 @@ def selection_summary(frames):
     }
 
 
+def gather_waits(frames):
+    """Follow each worker through consecutive gather proposals in the trace."""
+    pending = {}
+    gather_ids = {166, 295, 298, 1183, 3666}
+    for f in frames:
+        tick = f["tick"]
+        sent = {
+            (tag, cmd["target"])
+            for cmd in f["commands"]
+            if cmd["ability"] in gather_ids
+            for tag in cmd["units"]
+        }
+        requests = {}
+        for p in f["proposals"]:
+            if p["source"] != "macro-sat" or p["ability"] not in gather_ids:
+                continue
+            for tag in p["units"]:
+                # Prefer the admitted target if proposals overlap.
+                if tag not in requests or (tag, p["target"]) in sent:
+                    requests[tag] = p
+        for tag in sorted(pending.keys() - requests.keys()):
+            yield dict(pending.pop(tag), status="withdrawn")
+        for tag, proposal in requests.items():
+            target = proposal["target"]
+            if tag not in pending:
+                pending[tag] = {
+                    "worker": tag,
+                    "first": tick,
+                    "target": target,
+                    "retargets": 0,
+                    "empty_view_ticks": [],
+                }
+            row = pending[tag]
+            row["last"] = tick
+            row["wait_loops"] = tick - row["first"]
+            if target != row["target"]:
+                row["retargets"] += 1
+                row["target"] = target
+            if (tag, target) in sent:
+                yield dict(pending.pop(tag), status="sent")
+            elif f["fixated"] and f.get("event_budget_before") == 0:
+                cx, cy = f["command_view"]
+                w, h = f["viewport"]
+                if (
+                    abs(proposal["x"] - cx) <= w / 2
+                    and abs(proposal["y"] - cy) <= h / 2
+                ):
+                    row["empty_view_ticks"].append(tick)
+    for row in pending.values():
+        yield dict(row, status="pending")
+
+
 def site_attention(frames, game, result):
     """Measure access to each objective independently of its squad name."""
     if game["side"] != 1 or game["start"] != result["start_loop"]:
@@ -590,6 +642,7 @@ def main():
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
             row["selection"] = selection_summary(row["frames"])
+            row["gather_waits"] = list(gather_waits(row["frames"]))
             if args.recorded:
                 row["recorded"] = compare_recorded(game, row["frames"])
             if args.attack_history:

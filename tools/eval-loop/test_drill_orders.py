@@ -13,6 +13,7 @@ from drill_orders import (
     attack_summary,
     compare,
     compare_recorded,
+    gather_waits,
     main,
     plan,
     recorded_window,
@@ -24,6 +25,48 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_gather_tracks_partial_orders_retargets_and_unfinished_work(self):
+        def frame(tick, tags, patch, sent=(), fixated=True):
+            return {
+                "tick": tick,
+                "fixated": fixated,
+                "command_view": [10, 20],
+                "viewport": [24, 18],
+                "event_budget_before": 2 if sent else 0,
+                "proposals": [
+                    {
+                        "source": "macro-sat",
+                        "ability": 3666,
+                        "units": tags,
+                        "target": patch,
+                        "x": 11,
+                        "y": 21,
+                    }
+                ],
+                "commands": [{"ability": 295, "units": sent, "target": patch}],
+            }
+
+        rows = list(
+            gather_waits(
+                [
+                    frame(4, [1, 2], 50, fixated=False),
+                    frame(8, [1, 2], 50),
+                    frame(12, [1, 2], 51, [2]),
+                    frame(16, [], 51),
+                    frame(20, [1], 51),
+                ]
+            )
+        )
+        self.assertEqual(
+            [(r["worker"], r["status"], r["wait_loops"]) for r in rows],
+            [(2, "sent", 8), (1, "withdrawn", 8), (1, "pending", 0)],
+        )
+        self.assertEqual(rows[0]["empty_view_ticks"], [8])
+        self.assertEqual(rows[0]["retargets"], 1)
+        overlap = frame(4, [1], 50, [1])
+        overlap["proposals"].extend(frame(4, [1], 51)["proposals"])
+        self.assertEqual(next(gather_waits([overlap]))["status"], "sent")
+
     def test_remote_commands_distinguish_a_type_from_a_subset(self):
         frame = {
             "command_view": [0, 0],

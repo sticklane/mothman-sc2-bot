@@ -41,6 +41,7 @@
          selection-batcher-rolling-60s-apm
          selection-batcher-rolling-60s-epm
          selection-batcher-step-budget-events
+         selection-batcher-can-order-at?
          selection-batcher-minimap-ready?
          selection-batcher-mark-minimap-used!
          selection-batcher-mark-minimap-queue-used!
@@ -614,7 +615,13 @@
   (exact->inexact (length kept-epm)))
 
 (define (selection-batcher-step-budget-events sb profile frame)
-  (define apm-now (selection-batcher-rolling-60s-apm sb frame))
+  ;; Read only. A forecast at camera fixation must never expire inputs
+  ;; that still count against orders sent on the current frame.
+  (define cutoff (- frame FAIRPLAY-LOOPS-PER-MIN))
+  (define apm-now
+    (for/sum ([p (in-list (selection-batcher-apm-event-log sb))]
+              #:when (> (car p) cutoff))
+      (cdr p)))
   (define ev-5s (selection-batcher-rolling-5s-events sb frame))
   (define max-5s
     (inexact->exact
@@ -624,6 +631,17 @@
   (define rem-60s (max 0 (inexact->exact (floor (- (fairplay-profile-rolling-60s-apm-cap profile) apm-now)))))
   (define rem-5s (max 0 (- max-5s ev-5s)))
   (min rem-60s rem-5s))
+
+;; Best case if no other commands intervene. Admission still checks
+;; the actual selection, both action windows and EPM at dispatch.
+(define (selection-batcher-can-order-at? sb profile frame tags)
+  (define cutoff (- frame FAIRPLAY-LOOPS-PER-MIN))
+  (define cost
+    (if (equal? (sort tags <) (selection-batcher-active-selection-tags sb))
+        1 2)) ; physics: order alone or selection plus order
+  (and (>= (selection-batcher-step-budget-events sb profile frame) cost)
+       (<= (add1 (count (lambda (f) (> f cutoff)) (selection-batcher-epm-event-log sb)))
+           (fairplay-profile-rolling-60s-epm-cap profile))))
 
 (define (nuke-evac-minimap-group? group-id)
   (and (symbol? group-id)

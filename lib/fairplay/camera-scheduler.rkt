@@ -24,6 +24,7 @@
          current-field-scheduling
          build-preview-bid
          staged-idle-transfer-bid
+         budget-wait-bid
          delayed-defense-bid
          make-camera-scheduler
          reset-camera-scheduler!
@@ -73,6 +74,7 @@
 (struct delayed-worker-bid camera-bid () #:transparent)
 (struct staged-idle-transfer-bid delayed-worker-bid () #:transparent)
 (struct delayed-defense-bid delayed-worker-bid () #:transparent)
+(struct budget-wait-bid camera-bid () #:transparent)
 (struct build-preview-bid camera-bid () #:transparent)
 (struct field-camera-bid camera-bid (unit-tags) #:transparent)
 
@@ -905,7 +907,9 @@
               (not (camera-bid-urgent-crisis? eff-bid)))
          #f]
         [else (> eff-sal (camera-bid-salience prev))]))
-    (when replace-prev?
+    ;; Keep the offscreen wait above. An unaffordable order cannot win
+    ;; the view or displace another task at the same base.
+    (when (and replace-prev? (not (budget-wait-bid? b)))
       (hash-set! by-reg reg eff-bid)
       (if (and cur-overdue? is-producer-sync-bid?)
           (hash-set! producer-sync-regs reg #t)

@@ -54,6 +54,61 @@
   (check-equal? (append-map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands result))
                 '(11)))
 
+(test-case "Travel to a mineral line when the next gather will fit at fixation"
+  (define fp
+    (build-frame-perception
+     600 (list (hasheq 'id 11 'type 'scv 'x 32.0 'y 32.0)
+               (hasheq 'id 12 'type 'scv 'x 90.0 'y 90.0)
+               (hasheq 'id 13 'type 'marine 'x 33.0 'y 32.0))
+     '() '() '() #:race 'Terran))
+  (define (gather tag x base)
+    (sat-cmd->intent-cmd
+     (sat-directive 'harvest-gather (list tag) (+ 800 tag) #t 'gas-refill)
+     x x #:base-id base))
+  (define remote (gather 12 90.0 'base-2))
+  (define retreat
+    (make-intent-cmd #:source 'urgent-retreat #:priority 1
+                     #:squad-or-group-id 'main-army #:unit-tags '(13)
+                     #:ability-id 16 #:target-kind 'point #:target-x 28.0 #:target-y 32.0))
+  (define (check-window profile duration [competing #f])
+    (define ctrl (make-human-attention-controller #:profile profile))
+    (define (step age requests)
+      (step-human-attention-controller! ctrl fp (+ 600 age) requests))
+    (define (sent r)
+      (append-map fairplay-unit-cmd-unit-tags (fairplay-step-result-wire-unit-commands r)))
+    (check-equal? (sent (step 0 (list (gather 11 32.0 'base-1)))) '(11))
+    (for ([age (in-range 4 (- duration 4) 4)])
+      (define pending (step age (list remote)))
+      (check-false (fairplay-step-result-wire-camera-action pending))
+      (check-equal? (sent pending) '()))
+    (define requests (if (eq? competing 'retreat) (list remote retreat) (list remote)))
+    (define jump
+      (step-human-attention-controller!
+       ctrl fp (+ 600 (- duration 4)) requests
+       (if (eq? competing 'fight)
+           (list (field-camera-bid 'field-1 140.0 50.0 1.08 #t 28 '(21 22)))
+           '())))
+    (check-equal? (sent jump) '())
+    (cond
+      [(eq? competing 'fight)
+       (check-equal? (attention-feedback-cam-x (fairplay-step-result-feedback jump)) 140.0)]
+      [(eq? competing 'retreat)
+       (check-false (fairplay-step-result-wire-camera-action jump))
+       (check-equal? (sent (step duration requests)) '(13))]
+      [else
+       (check-not-false (fairplay-step-result-wire-camera-action jump))
+       (check-equal? (sent (step duration (list remote))) '(12))]))
+  ;; Leave enough room for the order alone, but not a fresh selection.
+  (check-window (make-pro-fairplay-profile 'Terran #:rolling-5s-burst-apm-cap 36.0)
+                FAIRPLAY-LOOPS-PER-5S)
+  (check-window (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap 3.0)
+                FAIRPLAY-LOOPS-PER-MIN)
+  (check-window (make-pro-fairplay-profile 'Terran #:rolling-60s-epm-cap 1.0)
+                FAIRPLAY-LOOPS-PER-MIN)
+  (for ([competing '(retreat fight)])
+    (check-window (make-pro-fairplay-profile 'Terran #:rolling-5s-burst-apm-cap 36.0)
+                  FAIRPLAY-LOOPS-PER-5S competing)))
+
 ;; A mined-out main is in view during home defense. The receiving mineral
 ;; line is a full camera jump away. Alternate between the two combat bids
 ;; for a minute before saturation asks to move the stranded workers.

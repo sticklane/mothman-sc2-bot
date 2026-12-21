@@ -1705,6 +1705,16 @@
                    (selection-batcher-bind-group! sb slot (list t) #:append? #t)
                    #f]
                   [else (cons x y)])))))
+  ;; A retreat or another local fight waiting for the camera gets first
+  ;; use of expiring inputs. Otherwise travel while the budget recovers.
+  (define gather-frame
+    (if (or (for/or ([it (in-list intents)]) (eq? (intent-cmd-source it) 'urgent-retreat))
+            (for/or ([bid (in-list explicit-cam-bids)])
+              (and (field-camera-bid? bid) (camera-bid-urgent-crisis? bid)
+                   (not (in-fairplay-viewport? cam-x0 cam-y0
+                                               (camera-bid-focus-x bid) (camera-bid-focus-y bid))))))
+        frame
+        (+ frame (fairplay-profile-post-jump-fixation-loops prof))))
   (define intent-bids
     (for/fold ([acc '()]) ([it (in-list intents)])
       (define loc (effective-intent-locality it))
@@ -1773,10 +1783,20 @@
                        [(= prio 0) ; governor-param: emergency P0 crisis glance dwell
                         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS]
                        [else routine-dwell])])
+               (define delayed
+                 (and fp-live-units?
+                      (delayed-worker-visit fp staged-xfer-ht previous-workers current-workers frame it ax ay)))
+               ;; A source visit can still bind distant workers. Only
+               ;; defer a destination visit. Keep tracking the request.
                (define make-bid
-                 (or (and fp-live-units?
-                          (delayed-worker-visit fp staged-xfer-ht previous-workers current-workers frame it ax ay))
-                     camera-bid))
+                 (cond
+                   [(and (eq? src 'macro-sat) (positive? prio)
+                         (harvest-gather-intent? it)
+                         (not (in-fairplay-viewport? cam-x0 cam-y0 ax ay))
+                         (in-fairplay-viewport? ax ay ax0 ay0)
+                         (not (selection-batcher-can-order-at? sb prof gather-frame (intent-cmd-unit-tags it))))
+                    budget-wait-bid]
+                   [else (or delayed camera-bid)]))
                (cons (make-bid reg ax ay bid-sal
                                (= prio 0) ; governor-param: P0 urgent crisis flag
                                bid-dwell)
