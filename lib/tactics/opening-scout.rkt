@@ -25,6 +25,8 @@
   (define stalled?
     (and (< health 1.0)
          (memv (hash-ref w 'order-ability-id 0) '(0 23 3674)))) ; physics: idle or fighting instead of moving
+  (define cruising?
+    (and (>= health 1.0) (eqv? (hash-ref w 'order-ability-id 0) 16))) ; physics: Move
   (define-values (contact? closing)
     (for/fold ([contact? #f] [closing 0])
               ([e (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) x y 6.0))] ; physics: inside worker sight
@@ -32,8 +34,15 @@
                            (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
       (define dx (- x (fp-entry-x e)))
       (define dy (- y (fp-entry-y e)))
-      (values (or contact? (and stalled? (<= (+ (* dx dx) (* dy dy)) 4.0))) ; physics: contact and one worker behind
-              (if (worker-closing? fp e x y) (add1 closing) closing))))
+      (define close? (<= (+ (* dx dx) (* dy dy)) 4.0)) ; physics: contact and one worker behind
+      ;; A worker hauling resources across the route can look like a
+      ;; pursuer. Keep counting it at contact or if the scout is in trouble.
+      (define miner?
+        (and cruising? (not close?)
+             (or (hash-ref (fp-entry-unit e) 'carrying-minerals? #f)
+                 (hash-ref (fp-entry-unit e) 'carrying-vespene? #f))))
+      (values (or contact? (and stalled? close?))
+              (if (and (not miner?) (worker-closing? fp e x y)) (add1 closing) closing))))
   (or contact? (>= closing 2))) ; physics: two converging workers can pinch the scout
 
 (define (scout-return? fp w frame posture steps saw-main?)
