@@ -9412,11 +9412,25 @@
               (fl>= (dist2d mvx mvy pocket-x pocket-y) CONVOY-ACTIVE-COMMIT-MERGE-DIST)
               (not (point-in-own-territory? pocket-x pocket-y base-pts))))
        (define can-stage? (or clear-rear-approach? (not convoy-corridor-blocked?)))
+       ;; A wave produced ahead of the advancing army would cross it
+       ;; twice on the way to the rear pocket. Meet on the near side
+       ;; while both groups and the approach are clear.
+       (define forward-approach?
+         (and (eq? sid 'reinforce-staging)
+              (eq? main-cur-order 'commit) (pair? main-ents-now)
+              (not (or home-breach? skirmish-mode? main-inner-home-def?
+                       main-engaged-now? main-cohort-retreat-now? convoy-corridor-blocked?))
+              (fl>= releasable-sup sq-wave-min-sup)
+              (fl<= sp80 cohere-r)
+              (fl< (dist2d cx cy (car obj-xy) (cdr obj-xy))
+                   (dist2d mvx mvy (car obj-xy) (cdr obj-xy)))
+              (not (fp-active-enemy-combat-within? fp cx cy CONVOY-INTERDICT-RADIUS))))
        (define convoy-link-xy
-         (and clear-rear-approach? convoy-staged-at-rear-pocket?
-              (eq? (squad-record-state sq) 'stage)
-              (fl<= (dist2d cx cy mvx mvy)
-                    (fl+ CONVOY-REAR-STAGING-OFFSET-TILES 3.0)) ; physics: one minimap cell around the staging point
+         (and (or forward-approach?
+                  (and clear-rear-approach? convoy-staged-at-rear-pocket?
+                       (eq? (squad-record-state sq) 'stage)
+                       (fl<= (dist2d cx cy mvx mvy)
+                             (fl+ CONVOY-REAR-STAGING-OFFSET-TILES 3.0)))) ; physics: one minimap cell around the staging point
               (let* ([dx (fl- cx mvx)] [dy (fl- cy mvy)]
                      [d (flmax OFFBASE-REINF-MERGE-RADIUS (dist2d cx cy mvx mvy))]
                      [scale (fl/ OFFBASE-REINF-MERGE-RADIUS d)]

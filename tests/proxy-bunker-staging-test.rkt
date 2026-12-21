@@ -1,6 +1,8 @@
 #lang racket/base
 (require racket/list rackunit
          "../lib/bot-runtime.rkt"
+         (only-in "../lib/fairplay/human-attention-controller.rkt"
+                  attention-controller-bind-control-group! current-attention-observer)
          "../lib/fairplay/fairplay-types.rkt")
 
 (define (record tag type x y hp [bp 1.0])
@@ -8,7 +10,8 @@
 
 ;; The lead Marine is at the enemy expansion. Two new Marines spawn
 ;; before the Bunker finishes, with less than a full convoy available.
-(define (sample threat #:contact [contact 2864] #:bunker? [bunker? #t] #:lifted? [lifted? #f])
+(define (sample threat #:contact [contact 2864] #:bunker? [bunker? #t] #:lifted? [lifted? #f]
+                #:grouped? [grouped? #t])
   (define rax (if lifted? 'barracks-flying 'barracks))
   (define rt (make-live-bot-runtime #:race 'Terran #:bot-name 'Mothman-TC #:cheese-mode? #t #:cheese-profile 'tvz-proxy-2rax-bunker))
   (define workers (for/list ([i (in-range 17)])
@@ -16,7 +19,7 @@
                                       (if (>= i 15) 115.0 (+ 30.0 (* 0.4 i))) 45)
                               'order-ability-id (if (>= i 15) 324 295))))
   (define orders (make-hash))
-  (for ([f (in-range 1960 2900 4)])
+  (for ([f (in-range 1960 (if grouped? 2900 2936) 4)])
     (define n (count (lambda (t) (>= f t)) '(2408 2796 2812)))
     (define (progress a b) (max 0.0 (min 1.0 (/ (- f a) (- b a)))))
     (define raiders
@@ -44,6 +47,11 @@
                              (for/list ([i (in-range 2)])
                                (record (+ 600 i) 'zergling (+ (case threat [(home) 142.0] [(route) 53.0] [else 31.0]) i)
                                        (case threat [(home) 36.0] [(route) 104.0] [else 110.5]) 35)))))
+    ;; Exact first-beat checks model an existing selection. The separate
+    ;; ungrouped runs below require a real camera visit before selection.
+    (when (and grouped? (memv f '(2796 2812)))
+      (attention-controller-bind-control-group!
+       (rt-attention-controller rt) 0 (if (= f 2796) '(201) '(201 202)) #:append? #f))
     (define out (step-live-bot-runtime! rt obs))
     (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
     (for* ([c (in-list cmds)] [tag (in-list (fairplay-unit-cmd-unit-tags c))]
@@ -89,3 +97,30 @@
   (define orders (sample 'home #:bunker? #f))
   (check-true (< 55.0 (hash-ref orders '(2796 . 201)) 80.0))
   (check-true (> (hash-ref orders '(2864 . 201)) 120.0)))
+
+(test-case "Fresh Marines need a camera visit and follow the latest order after selection"
+  (for ([threat '(expansion home route route quiet expansion home)]
+        [contact '(2864 2864 2864 2880 2864 2864 2864)]
+        [bunker? '(#t #t #t #t #f #f #f)]
+        [lifted? '(#f #f #f #f #f #t #f)])
+    (define seen (make-hasheqv))
+    (define (observe f x y ready? . details)
+      (for ([tag '(201 202)] [born '(2796 2812)] [uy '(97.0 96.0)])
+        (when (and ready? (>= f born) (in-fairplay-viewport? x y 65.0 uy))
+          (hash-ref! seen tag f))))
+    (define orders
+      (parameterize ([current-attention-observer observe])
+        (sample threat #:contact contact #:bunker? bunker? #:lifted? lifted? #:grouped? #f)))
+    (for ([tag '(201 202)])
+      (define delivered? #f)
+      (for ([(key x) (in-hash orders)] #:when (= tag (cdr key)))
+        (define f (car key))
+        (check-true (<= (hash-ref seen tag +inf.0) f))
+        (when (>= f contact)
+          (case threat
+            [(home) (check-true (> x 120.0))]
+            [(route) (check-true (> x 60.0))]
+            [(quiet) (check-true (< 55.0 x 80.0))]
+            [(expansion) (check-true (if lifted? (> x 60.0) (< x 55.0)))])
+          (when (or (not lifted?) (> x 120.0)) (set! delivered? #t))))
+      (check-true delivered? (format "no response for ~a in ~a at ~a" tag threat contact)))))

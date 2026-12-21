@@ -209,6 +209,39 @@
 ;; -----------------------------------------------------------------------------
 ;; 2. P0 Block >16t Merges Into Active 'commit & Cohesive 20..26t Rear Convoy
 ;; -----------------------------------------------------------------------------
+(test-case "A forward reinforcement joins the approaching vanguard from its own side"
+  (define nexus (list (mk-bldg 'nexus 142.5 33.5)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'cheese-commit #:timing-attack-ready? #t #:harass-enabled? #f
+     #:primary-objective-xy '(33.5 . 138.5)
+     #:defend-bases-xy '((142.5 . 33.5))))
+  (define escort (mk-many 'stalker 2 92.0 84.0 1.0))
+  (define ray (mk-unit 'void-ray 85.0 128.0))
+  (define (meet enemies)
+    (define reg (make-squad-registry))
+    (define (step tick additions)
+      (define fp
+        (build-frame-perception tick (append escort additions) nexus enemies '()
+                                #:supply-used (if (null? additions) 26 30)
+                                #:supply-cap 39 #:race 'Protoss))
+      (define-values (views _nd _hb) (step-squad-registry! reg fp #f intent))
+      (void))
+    (step 4960 '())
+    (step 4988 (list ray))
+    (define sq (hash-ref (squad-registry-squads reg) 'reinforce-staging))
+    (check-equal? (squad-registry-owner-of reg (hash-ref ray 'id)) 'reinforce-staging)
+    (define x (squad-record-anchor-x sq))
+    (define y (squad-record-anchor-y sq))
+    (when (null? enemies)
+      (check-equal? (squad-record-state sq) 'stage)
+      (check-true (< (dist2d x y 92.0 84.0) CONVOY-LINK-DIST-TILES))
+      (step 5112 (list (hash-set* ray 'x x 'y y)))
+      (check-equal? (squad-registry-owner-of reg (hash-ref ray 'id)) 'main-army))
+    y)
+  (check-true (> (meet '()) 84.0))
+  (check-true (< (meet (mk-many 'marine 4 89.0 109.0 1.0)) 84.0)))
+
 (test-case "W40-2: Active commit blocks >16t mid-map merges (even at 174 sup) & stages convoy 20..26t behind front"
   (define nexuses-6
     (for/list ([bidx (in-range 6)])

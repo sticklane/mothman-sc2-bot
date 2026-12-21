@@ -952,6 +952,7 @@
 (define CTRL-LAST-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-STAGED-XFER-WORKERS-HT (make-weak-hasheq))
 (define CTRL-WORKER-WAITS (make-weak-hasheq))
+(define CTRL-PENDING-SELECTIONS (make-weak-hasheq))
 (struct worker-visit-wait (request since last) #:transparent)
 
 (define (ctrl-staged-xfer-ht ctrl)
@@ -1008,6 +1009,7 @@
   (hash-remove! CTRL-LAST-EMITTED-SIGS-HT ctrl)
   (hash-remove! CTRL-STAGED-XFER-WORKERS-HT ctrl)
   (hash-remove! CTRL-WORKER-WAITS ctrl)
+  (hash-remove! CTRL-PENDING-SELECTIONS ctrl)
   (reset-camera-scheduler! sched #:initial-x cam-x #:initial-y cam-y #:sync-wire-cam? sync-wire?)
   (reset-selection-batcher! sb)
   (set-attention-controller-offscreen-queued-count! ctrl 0) ; physics: 0 initial offscreen queue
@@ -1715,6 +1717,7 @@
                                                (camera-bid-focus-x bid) (camera-bid-focus-y bid))))))
         frame
         (+ frame (fairplay-profile-post-jump-fixation-loops prof))))
+  (define requests '())
   (define intent-bids
     (for/fold ([acc '()]) ([it (in-list intents)])
       (define loc (effective-intent-locality it))
@@ -1814,16 +1817,46 @@
              (define-values (x y ok?) (fp-rec-xy u))
              (and ok? (cons x y))))
          (if (and actor (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 (car actor) (cdr actor)))))
-             (cons (camera-bid (intent-cmd-squad-or-group-id it) (car actor) (cdr actor)
-                               (priority->camera-salience (intent-cmd-priority it))
-                               (zero? (intent-cmd-priority it)) routine-dwell) acc)
+             (let ([tags (intent-cmd-unit-tags it)])
+               ;; Retain only a selection that one camera visit can make.
+               ;; Scattered wings already compete for separate visits.
+               (when (and (eq? (intent-cmd-source it) 'tactical-squad)
+                          (for/and ([t (in-list tags)])
+                            (define-values (x y ok?)
+                              (fp-rec-xy (hash-ref (frame-perception-ally-by-tag fp) t #f)))
+                            (and ok? (in-fairplay-viewport? (car actor) (cdr actor) x y))))
+                 (set! requests (cons (car tags) requests)))
+               (cons (camera-bid (intent-cmd-squad-or-group-id it) (car actor) (cdr actor)
+                                 (priority->camera-salience (intent-cmd-priority it))
+                                 (zero? (intent-cmd-priority it)) routine-dwell) acc))
              acc)]
         [else acc])))
 
-  (define unbound-sync-bids
+  (define macro-sync-bids
     (synthesize-unbound-macro-sync-bids
      sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-hatchery? intents
      (attention-feedback-spm-rolling-60s (attention-controller-last-feedback ctrl))))
+  ;; Squad orders are intermittent. Keep the selection request between
+  ;; orders, following each actor until seen or bound. Never replay a
+  ;; destination from an earlier step.
+  (define waiting (hash-ref CTRL-PENDING-SELECTIONS ctrl '()))
+  (define pending
+    (if fp-live-units? (remove-duplicates (append waiting (reverse requests)) eqv?) '()))
+  (define selection-xy #f)
+  (define remaining
+    (for/list ([t (in-list pending)]
+               #:unless (set-member? pre-bound t)
+               #:do [(define-values (x y ok?)
+                       (fp-rec-xy (hash-ref (frame-perception-ally-by-tag fp) t #f)))]
+               #:when (and ok? (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y)))))
+      (unless selection-xy (set! selection-xy (cons x y)))
+      t))
+  (hash-set! CTRL-PENDING-SELECTIONS ctrl remaining)
+  (define unbound-sync-bids
+    (if (and selection-xy (null? macro-sync-bids))
+        (list (camera-bid 'unbound-macro-sync (car selection-xy) (cdr selection-xy)
+                          UNBOUND-MACRO-SYNC-SALIENCE #f UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS))
+        macro-sync-bids))
 
   ;; A guard at home can already receive minimap orders while its
   ;; reinforcement is still unselectable. Use the squad's existing
