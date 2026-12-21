@@ -1154,22 +1154,43 @@
      #:primary-objective-xy '(150.0 . 150.0)
      #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
   ;; 1a. Outnumbered 16-sup vanguard (4 Immortals @(132,132)) vs 24-sup Marauders @(144,144) pulls back for 8-sup rear Immortals!
-  (define reg-pb (make-squad-registry))
   (define vg-16 (mk-many 'immortal 4 132.0 132.0 1.2))
   (define e-24 (mk-many 'marauder 12 144.0 144.0 1.8))
-  (step-squad-registry! reg-pb
-                        (build-frame-perception 14000 (append vg-16 (mk-many 'immortal 5 131.0 131.0 1.2)) ths-2 '() '()
-                                                #:supply-used 76 #:supply-cap 114 #:race 'Protoss)
-                        #f intent-p)
-  (define rear-8 (mk-many 'immortal 2 56.0 34.0 0.8)) ; 8.0 sup >= min(14.0, 0.35 * 16.0 = 5.6), < old 20.0 cliff!
-  (define-values (sv-pb _ndpb _hbpb)
-    (step-squad-registry! reg-pb
-                          (build-frame-perception 14080 (append vg-16 rear-8) ths-2 e-24 '()
-                                                  #:supply-used 64 #:supply-cap 114 #:race 'Protoss)
-                          #f intent-p))
-  (define mv-pb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) sv-pb))
-  (check-equal? (squad-view-state mv-pb) 'regroup
-                "Outnumbered 16-sup vanguard pulls back commit -> regroup to link up with 8-sup (<20) rear Immortals")
+  (define (linkup rear cam)
+    (define reg (make-squad-registry))
+    (step-squad-registry! reg
+                          (build-frame-perception 14000 (append vg-16 (mk-many 'immortal 5 131.0 131.0 1.2))
+                                                  ths-2 '() '() #:supply-used 76 #:supply-cap 114 #:race 'Protoss)
+                          #f intent-p)
+    (define fp (build-frame-perception 14080 (append vg-16 rear) ths-2 e-24 '()
+                                       #:supply-used 64 #:supply-cap 114 #:race 'Protoss))
+    (define-values (views _nd _hb) (step-squad-registry! reg fp #f intent-p))
+    (define main (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) views))
+    (check-equal? (squad-view-state main) 'regroup
+                  "An outnumbered vanguard still withdraws when its rear wave is split")
+    (define budget
+      (make-default-fairplay-tactical-budget #:frame 14080 #:cam-x cam #:cam-y cam
+                                            #:assigned-control-groups (hasheq 'main-army 1)))
+    (define orders
+      (step-squad-micro! reg (make-squad-ability-state) fp views budget (make-order-ledger)))
+    (define move
+      (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                              (eq? (tactical-command-batch-kind b) 'batch-move)))
+             orders))
+    (check-not-false move)
+    (list (tactical-command-batch-target-x move) (tactical-command-batch-target-y move)))
+  (define rear-8 (mk-many 'immortal 2 56.0 34.0 0.8))
+  (check-true (< (cadr (linkup rear-8 132.0)) 40.0) "Link up with the eight-supply rear wave")
+  ;; Same center and total supply. One Immortal alone cannot cover the meeting point.
+  (define together (list (mk-unit 'immortal 49.0 60.0) (mk-unit 'immortal 51.0 60.0)))
+  (define apart (list (hash-set (car together) 'y 36.0) (hash-set (cadr together) 'y 84.0)))
+  (for ([cam '(32.0 132.0)])
+    (check-true (< (cadr (linkup apart cam)) 40.0) "Fall back toward the natural")
+    (check-true (< (cadr (linkup (cons (mk-unit 'immortal 50.0 60.0) apart) cam)) 40.0)
+                "Do not count stragglers on either route")
+    (define target (linkup together cam))
+    (check-true (< (dist2d (car target) (cadr target) 50.0 60.0) 3.0)
+                "Meet the wave once it has arrived"))
   ;; 1b. Pre-8:30 (frame=8000 < 11424) vs >=2-base enemy with >90s production staleness blocks <44-sup blind cross-map commit!
   (define owm-stale (make-opponent-world-model 'Terran))
   (hash-set! (opponent-world-model-known-bldgs owm-stale) 77001

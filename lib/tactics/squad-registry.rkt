@@ -4878,6 +4878,10 @@
 
   ;; Centroid and P80 spread can hide an isolated straggler. Check each
   ;; arrival at a breach and when forming or joining a vanguard.
+  (define (combat-supply group)
+    (for/fold ([s 0.0]) ([ee (in-list group)]
+                         #:unless (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f))
+      (fl+ s (flmax 0.5 (fp-entry-sup ee))))) ; physics: minimum unit supply quantum
   (define (arrived? ee x y [radius CONVOY-ACTIVE-COMMIT-MERGE-DIST])
     (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) x y) radius))
 
@@ -7224,10 +7228,7 @@
        [split-forward-vanguard-only?
         ;; Only the units that can join count toward a viable wave.
         (define ready (filter (lambda (ee) (arrived? ee rvgx0 rvgy0)) reinf-entries0))
-        (define ready-sup
-          (for/fold ([s 0.0]) ([ee (in-list ready)]
-                               #:unless (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f))
-            (fl+ s (flmax 0.5 (fp-entry-sup ee)))))
+        (define ready-sup (combat-supply ready))
         (when (fl>= ready-sup CONVOY-MIN-SUPPLY)
           (for ([ee (in-list ready)])
             (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
@@ -13348,6 +13349,14 @@
          (and (>= (count (lambda (ee) (eq? (fp-entry-sym ee) 'siege-tank-sieged)) ents) 3) ; physics: >=3 sieged Tanks form an anchored leapfrog line
               (fl>= sim-trade-ratio 1.15) ; governor-param: winning visible front trade holds Tank line instead of pulling leapfrog Tanks home
               (fl>= local-vanguard-sup (flmax 12.0 local-vis-enemy-threat-sup))))
+       ;; A staging group can span several fights. Its center may be empty.
+       ;; Count only combatants that have reached the proposed meeting point.
+       (define (reinforcements-at-center?)
+         (fl>= (combat-supply (filter (lambda (ee)
+                                        (and (not (unit-staging-hold? ee))
+                                             (arrived? ee rcx-now rcy-now)))
+                                      reinf-ents-now))
+               reinf-pullback-sup-floor))
        (define vanguard-pullback-to-reinforce?
          (and (eq? sid 'main-army)
               can-retreat-here?
@@ -13363,7 +13372,8 @@
                   (and (fl< sim-trade-ratio 0.85) ; governor-param: <0.85x losing sim trade while outnumbered outside own territory
                        (fl< local-vanguard-sup local-enemy-threat-sup)))))
        (define regroup-linkup-xy
-         (if (and (pair? reinf-ents-now)
+         (if (and vanguard-pullback-to-reinforce?
+                  (reinforcements-at-center?)
                   (not (fp-active-enemy-combat-within? fp rcx-now rcy-now 22.0))) ; physics: 22.0t enemy-clear reinforcement rendezvous
              (cons rcx-now rcy-now)
              stage-anchor))
