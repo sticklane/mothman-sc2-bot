@@ -3243,3 +3243,35 @@ It alternates the largest eligible gap with the other eligible matchups.
 This is shared tactical practice. The drill does not test an opening or
 prove a profile improved. If every existing drill passes, inspect losses
 and narrow wins for a missing decision before expanding the catalog.
+
+### Compare tactical decisions within a fight
+
+Run from the repo root. Reuse the interaction index from [the catalog comparison](#compare-the-drill-catalog-with-local-fights-in-pro-replays) as `out`. Use a separate gallery directory to select one recorded run per drill without changing published clips. To review a specific published gallery use its original local index, which retains paths to the recordings.
+
+```bash
+arena=$HOME/sc2-local-arena
+export PYTHONPATH="$PWD/tools/eval-loop:$arena/pylibs"
+study=$(mktemp -d "$arena/eval-loop/runtime/checks/choices.XXXXXX")
+python3 -B tools/eval-loop/drill_gallery.py index --root "$study/gallery"
+python3 -B tools/eval-loop/drill_choices.py "$study" --gallery "$study/gallery" \
+  --play "$arena/eval-loop/runtime/play" --index "$out" --jobs 4
+python3 -B tools/eval-loop/upgrade_pairs.py "$study/probes"
+```
+
+An optional `--events` directory can supply decoded tracker and game event arrays in gzip files named by replay SHA-256. Missing files fall back to the source replay for supported builds. The local recording digest must match the gallery. Look in `review.json` under `sources` for excluded games and command coverage. Unsupported builds stay unknown.
+
+Start with `review.md` and use `windows.csv` to find the clip, front and loop. Each CSV line covers one window and pro patch, or a window without peers. Count a local decision once across patches. The gallery mixes historical versions. Compare current builds on fresh paired runs.
+
+* The opening uses the first 90 loops of each fight. Later windows follow original unit tags at recorded tracker samples. A resolved front stops contributing. Partial windows and missing selections cannot trigger review. This misses some short contacts, reinforcements and movement between samples.
+* A peer needs the same matchup and objective class, all local unit types and a count overlap of at least two thirds on each side. Check requested upgrades, then match the applied presence or absence of Charge, Blink, Stim and Storm for the relevant units. Exclude the original source game when identified. Keep one vote per game within each patch. Check unresolved fronts against single or multiple pro contacts and require nearest enemy distance within four tiles for the tighter comparison. A simultaneous contact need not be an active firefight.
+* Look at `peers[].comparison` for credited deaths with and without each observed order or tracker product. Zero credited deaths can accompany severe damage. Peer selection can start from a death. There is no random assignment. A difference at 80 percent agreement across five or more games is a prompt for review. No automatic reward follows.
+* The order evidence distinguishes attacks, moves toward or away from the starting enemy center, and approaches after an enemy move away. Two actors ordered at the same target give a focus signal. A ranged attack, move and attack sequence can indicate kiting. Read weapon resets and damage before judging timing. A worker mineral click followed by a redirect can indicate mineral walking. The hold command link on pro builds is tentative. Angular spread around the enemy is only a formation clue. Neither the optimal concave nor intent follows from it.
+* Seven named spell products can identify a creator in the tracker. Other casts and pro availability can be unknown. New duel reports sample SC2 abilities every 16 loops by actor, with position, energy and cooldown. The command log preserves tags, target, queue state and response. An offer still needs a legal target and a tactical reason. One accepted group order may have several actors. Specific and generic IDs can differ, as with Stalker Blink and generic Blink. Check individual IDs before treating a combined receipt as success.
+
+For a suspected mistake use `probes/manifest.json` to select one pair. Run `off.json` and `on.json` as separate arena catalogs with the same scenario ID, seed, map, start file, bot and opponent. These probes only remove existing research and omit the original scripted receipt requirement. They stay outside the regular catalog. Compare the two raw arena reports with the following command.
+
+```bash
+python3 -B tools/eval-loop/upgrade_pairs.py "$study/probes" --results "$off_report" "$on_report"
+```
+
+Check `pairs.json` for setup differences, the first recorded unit states, start loop and ability responses. Matching seeds can still produce different starting states. Repeat identical arms to measure drift. To test a tactical choice, keep technology fixed and vary the decision on the same observation. Check target, survival, objective progress and the next exchange before using the example for learning. Recheck successful changes against other enemy responses and simultaneous fights.

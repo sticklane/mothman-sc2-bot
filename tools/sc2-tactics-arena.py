@@ -674,6 +674,38 @@ class OrderEvidence:
     cloak_setup: dict | None = None
     detector_orders: Counter = field(default_factory=Counter)
 
+    ability_windows: list = field(default_factory=list)
+    command_log: list = field(default_factory=list)
+
+    async def sample_choices(self, obs, rpc, ws, protocol):
+        """Read the local game's ability list before the bot gets this observation.
+
+        A ready actor still needs a legal target and a reason to cast. Missing
+        query rows stay unknown. Group identical ability sets to limit report size.
+        """
+        tick = obs.game_loop
+        if self.ability_windows and tick - self.ability_windows[-1]["loop"] < 16:
+            return
+        actors = {u.tag: u for u in obs.raw_data.units if u.alliance == 1}
+        if not actors:
+            return
+        req = protocol.Request()
+        for tag in actors:
+            req.query.abilities.add(unit_tag=tag)
+        response = await rpc(ws, req)
+        available = {r.unit_tag: tuple(sorted(a.ability_id for a in r.abilities))
+                     for r in response.query.abilities if r.unit_tag in actors}
+        groups = {}
+        for tag, u in actors.items():
+            group = groups.setdefault((u.unit_type, available.get(tag)), [])
+            group.append([tag, round(u.pos.x, 2), round(u.pos.y, 2),
+                          round(u.energy, 1), round(u.weapon_cooldown, 1)])
+        self.ability_windows.append({
+            "loop": tick,
+            "groups": [{"type": kind, "available": ids, "actors": units}
+                       for (kind, ids), units in groups.items()],
+        })
+
     def expect_cloak(self, loop, roster, units):
         self.cloak_start = loop
         self.cloak_tags = {u.tag: u.unit_type for u in units if u.alliance == 1 and u.unit_type in (50, 55)}
@@ -805,6 +837,15 @@ class OrderEvidence:
                 state["concurrent"].command(cmd, self.observation.game_loop, state.get("shroud_id", 4111))
             key = (ability, code)
             kind = cmd.WhichOneof("target")
+            if self.ability_windows and self.observation is not None:
+                target = None
+                if kind == "target_unit_tag":
+                    target = cmd.target_unit_tag
+                elif kind == "target_world_space_pos":
+                    pos = cmd.target_world_space_pos
+                    target = [round(pos.x, 2), round(pos.y, 2)]
+                self.command_log.append([self.observation.game_loop, cmd.ability_id, code,
+                                         list(cmd.unit_tags), target, bool(cmd.queue_command)])
             blink = cmd.ability_id in (1442, 3687) and kind == "target_world_space_pos"
             if key in self.samples and kind != "target_unit_tag" and not blink:
                 continue
@@ -878,6 +919,8 @@ class OrderEvidence:
             for (ability, unit_type, result), n in self.unit_targets.items()
         ]
         return {"p1_order_samples": list(self.samples.values()),
+                **({"p1_ability_windows": self.ability_windows, "p1_command_log": self.command_log}
+                   if self.ability_windows else {}),
                 "p1_unit_targets": targets,
                 **({"cloak_setup": self.cloak_setup,
                     "detector_attack_orders": dict(self.detector_orders)} if self.cloak_setup is not None else {}),
@@ -10677,6 +10720,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if "contact_types" in dstate:
                                         observe_drill_contact(dstate, resp.observation.observation)
 
+                                if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting" and not dstate["done"].is_set():
+                                    await dstate["order_evidence"].sample_choices(
+                                        resp.observation.observation, rpc, sc2_ws, sc2api_pb2
+                                    )
                                 payload = resp.SerializeToString()
                                 if capture is not None:
                                     capture.record(resp, payload)

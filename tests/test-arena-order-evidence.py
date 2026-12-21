@@ -155,6 +155,27 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         raw = NS(units=[caster, target], player=NS(upgrade_ids=[12]))
         self.ev = arena.OrderEvidence(NS(game_loop=37, raw_data=raw))
 
+    async def test_sample_owned_abilities_and_log_rejections(self):
+        obs = self.ev.observation
+        obs.raw_data.units[0].weapon_cooldown = 2
+        obs.raw_data.units.append(NS(tag=32, alliance=1, unit_type=56, pos=NS(x=1, y=2),
+                                     energy=0, weapon_cooldown=0))
+        sent = []
+        protocol = NS(Request=lambda: NS(query=NS(abilities=NS(add=lambda unit_tag: sent.append(unit_tag)))))
+
+        async def rpc(ws, request):
+            return NS(query=NS(abilities=[NS(unit_tag=31, abilities=[NS(ability_id=3753)])]))
+
+        for tick in (37, 41, 53):
+            obs.game_loop = tick
+            await self.ev.sample_choices(obs, rpc, None, protocol)
+        self.assertEqual(sent, [31, 32, 31, 32])
+        self.ev.record(self.state, [order(3753, 31)], [88])
+        report = self.ev.report()
+        groups = report["p1_ability_windows"][0]["groups"]
+        self.assertEqual([g["available"] for g in groups], [(3753,), None])
+        self.assertEqual(report["p1_command_log"], [[53, 3753, 88, [31], 92, False]])
+
     def test_partial_response_does_not_assign_results_or_award_spell(self):
         self.ev.record(self.state, [order(3747, 31), order(23, 3, 4)], [1])
         self.assertEqual(self.ev.report()["p1_ability_unconfirmed"], {"3747": 1, "23": 2})

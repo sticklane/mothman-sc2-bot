@@ -1,0 +1,226 @@
+import unittest
+
+from choice_contacts import arc, consequences, evidence
+from drill_choices import availability, compatible, later_samples, review
+from upgrade_pairs import compare_pair, pairs
+
+
+class ChoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.ours = {1: ("marine", 0, 0), 2: ("marine", 1, 0), 3: ("scv", 2, 0)}
+        self.foes = {4: ("zealot", 6, 0)}
+        self.events = [
+            (1, 1, [1, 2], "target", 4, None),
+            (2, 2, [4], "move", None, (12, 0)),
+            (3, 1, [1], "move", None, (5, 0)),
+            (4, 1, [1], "attack", None, (6, 0)),
+            (5, 1, [3], "mineral", 7, None),
+            (6, 1, [3], "move", None, (-4, 2)),
+            (7, 1, [2], "hold", None, None),
+        ]
+        self.d = {
+            "side": 1,
+            "match": "TvP",
+            "role": "field",
+            "parallel": True,
+            "window": 90,
+            "source": "excluded",
+            "own": {"marine": 2, "scv": 1},
+            "enemy": {"zealot": 1},
+            "own_ids": [15],
+            "enemy_ids": [],
+            "own_upgrades": ["Stim"],
+            "enemy_upgrades": [],
+            "noncombat": False,
+            "evidence": evidence(self.ours, self.foes, self.events, 1),
+        }
+        self.scene = {
+            "t": 10,
+            "xy": [1, 2],
+            "side": 1,
+            "own": self.d["own"],
+            "enemy": self.d["enemy"],
+            "upgrades": ["Stimpack"],
+            "opposing": [],
+            "parallel": 2,
+            "patch": "old",
+            "year": 2024,
+            "evidence": {"actions": [], "arc": None, "selected": 1, "gap": 5},
+            "after": {"products": [], "deaths": [0, 1]},
+        }
+
+    def test_actors_and_targets(self):
+        self.assertEqual(
+            set(self.d["evidence"]["actions"]),
+            {
+                "approach_order",
+                "attack_order",
+                "pursuit_order",
+                "focus_order",
+                "attack_move_attack",
+                "hold_link",
+                "withdraw_order",
+                "mineral_redirect",
+            },
+        )
+        self.assertIsNone(evidence(self.ours, self.foes, None, 1))
+        events = [(1, 1, [8], "hold", None, None), (2, 1, [1, 2], "target", 9, None)]
+        self.assertEqual(evidence(self.ours, self.foes, events, 1)["selected"], 0)
+        self.assertIsNone(arc([(1, 0)], [(0, 1)]))
+        self.assertEqual(arc([(1, 0), (0, 1), (-1, 0)], [(0, 0)]), 180)
+
+    def test_no_pooled_attack_cycle_or_focus_from_one_actor(self):
+        events = [
+            (1, 1, [1], "target", 4, None),
+            (2, 1, [2], "move", None, (5, 0)),
+            (3, 1, [1], "target", 4, None),
+        ]
+        self.assertEqual(
+            evidence(self.ours, self.foes, events, 1)["actions"],
+            ["approach_order", "attack_order"],
+        )
+
+    def test_follow_tags_and_ignore_other_front(self):
+        effects = [
+            (4, "kill", 1, 1, 7, 1, 1, None),
+            (5, "kill", 1, 1, 4, 80, 80, None),
+            (6, "product", 1, 2, 6, 2, 2, "ForceField"),
+            (90, "kill", 2, 4, 1, 0, 0, None),
+        ]
+        self.assertEqual(
+            consequences(effects, 0, 1, self.ours, self.foes),
+            {"deaths": [0, 1], "products": [1526]},
+        )
+        pts = {
+            100: {1: (1, "marine", 0, 0), 4: (2, "zealot", 6, 0), 8: (1, "scv", 0, 1)}
+        }
+        (row,) = later_samples(
+            self.d, pts, self.events, effects, (self.ours, self.foes), 0, 190
+        )
+        self.assertEqual(row["own"], {"marine": 1})
+        self.assertFalse(
+            list(
+                later_samples(
+                    self.d, pts, self.events, effects, (self.ours, self.foes), 0, 189
+                )
+            )
+        )
+
+    def test_tech_both_sides(self):
+        self.assertTrue(compatible(self.d, self.scene))
+        self.assertFalse(compatible(self.d, dict(self.scene, opposing=["Charge"])))
+        self.assertFalse(compatible(dict(self.d, enemy_ids=None), self.scene))
+        self.assertFalse(
+            compatible(dict(self.d, own_ids=[], own_upgrades=[]), self.scene)
+        )
+        self.assertTrue(
+            compatible(
+                dict(self.d, enemy_ids=[86]), dict(self.scene, opposing=["Charge"])
+            )
+        )
+
+    def test_patch_and_game_support(self):
+        scenes = [
+            dict(self.scene, key=k) for k in ["excluded", "a", "a", "b", "c", "d", "e"]
+        ]
+        scenes.extend(
+            [
+                dict(self.scene, key="f", parallel=1),
+                dict(self.scene, key="g", patch="new"),
+                dict(
+                    self.scene, key="h", evidence=dict(self.scene["evidence"], gap=18)
+                ),
+            ]
+        )
+        idx = {("TvP", "field"): scenes}
+        new, old = review(self.d, idx)["peers"]
+        self.assertEqual(
+            (new["games"], old["games"], old["same_concurrency"], old["aligned"]),
+            (1, 7, 6, 5),
+        )
+        self.assertTrue(old["review"])
+        self.assertFalse(new["review"])
+        unknown = review(dict(self.d, evidence=None), idx)
+        self.assertFalse(unknown["comparable"])
+        self.assertFalse(any(p["review"] for p in unknown["peers"]))
+
+    def test_single_tech_pair_preserves_other_side(self):
+        r = {
+            "id": "mixed",
+            "p1_units": [["zealot", 1]],
+            "p2_units": [["marine", 2]],
+            "p1_upgrades": ["Charge", "Blink"],
+            "p2_upgrades": ["Stim"],
+            "expected_abilities": [5],
+        }
+        a, b = pairs([r])
+        self.assertEqual(a[0]["uid"], 86)
+        self.assertEqual(a[1]["p1_upgrades"], ["Blink"])
+        self.assertEqual(a[1]["p2_upgrades"], ["Stim"])
+        self.assertEqual(b[1]["p1_upgrades"], ["Charge", "Blink"])
+        self.assertEqual(b[1]["p2_upgrades"], [])
+        self.assertNotIn("expected_abilities", a[2])
+        self.assertEqual(r["expected_abilities"], [5])
+
+    def test_orders_after_resolution_do_not_count(self):
+        row = {
+            "start_loop": 10,
+            "end_loop": 50,
+            "p1_ability_windows": [
+                {"loop": 22, "groups": [{"actors": [[3]], "available": [11]}]}
+            ],
+            "p1_command_log": [[25, 11, 1, [3], None, False]],
+        }
+        result = availability(row, {"starting_tags": [[3]], "end_loop": 13})
+        self.assertTrue(result["offers"])
+        self.assertFalse(result["receipts"])
+
+    def test_wrong_upgrade_and_clock_drift_are_separate(self):
+        arm = {
+            "duel_seed": 1,
+            "p1_start_xy": [0, 2],
+            "arena_cx": 2,
+            "arena_cy": 3,
+            "p1_start_types": {"zealot": 2},
+            "p2_start_types": {"roach": 1},
+            "applied_p1_upgrade_ids": [],
+            "applied_p2_upgrade_ids": [],
+            "winner": "Draw",
+            "start_loop": 10,
+            "end_reason": "max_loops",
+        }
+        pair = {"uid": 86, "side": "p1"}
+        result = compare_pair(
+            pair, arm, dict(arm, applied_p1_upgrade_ids=[86], start_loop=12)
+        )
+        self.assertFalse(result["mismatch"])
+        self.assertFalse(result["same_start_loop"])
+        self.assertIsNone(result["same_first_snapshot"])
+        self.assertEqual(
+            compare_pair(pair, arm, arm)["mismatch"], ["applied_p1_upgrade_ids"]
+        )
+
+    def test_readiness_and_receipts(self):
+        row = {
+            "start_loop": 10,
+            "end_loop": 24,
+            "p1_ability_windows": [
+                {
+                    "loop": 10,
+                    "groups": [
+                        {"available": [1, 11], "actors": [[3], [5]]},
+                        {"available": None, "actors": [[4]]},
+                    ],
+                }
+            ],
+            "p1_command_log": [
+                [12, 11, 88, [3], None, False],
+                [13, 11, 1, [5], None, False],
+            ],
+        }
+        self.assertIsNone(availability(row, {"starting_tags": []}))
+        self.assertIsNone(availability({}))
+        result = availability(row, {"starting_tags": [[3, 4]]})
+        self.assertEqual(result["offers"]["11"], [10, 1])
+        self.assertEqual(result["missing"], 1)
+        self.assertEqual(result["receipts"], {"11": {"88": 1}})
