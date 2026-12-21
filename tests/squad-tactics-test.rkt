@@ -215,6 +215,52 @@
      (check-equal? (length escape) 1)
      (check-true (< (caar escape) 55.0)))
 
+   (test-case "Late Nova steering checks the reachable blast, even on the first camera visit"
+     (define (steer left miners enemies buildings #:continue? [continue? #f])
+       (define ball
+         (hash-set* (mk-unit 1250 'disruptor-phased 60.0 60.0 #:hp 1 #:order-ab (if continue? 16 0))
+                    'unit_type 733 'remaining-frames left
+                    'order-target-x (and continue? 60.0) 'order-target-y (and continue? 65.0)))
+       (define dis (mk-unit 1251 'disruptor 61.0 66.0))
+       (define fp (build-frame-perception 8000 (list* ball dis miners) buildings enemies '() #:race 'Protoss))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame 8000 #:cam-x 60.0 #:cam-y 60.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+       (define-values (bs _)
+         (step-squad-abilities! (make-squad-ability-state) fp
+                                (squad-view 'main-army 'commit '(1251) #f 60.0 60.0 3.0 #f)
+                                budget (make-order-ledger) #:max-batches 3))
+       (define b (findf (lambda (b) (member 1250 (tactical-command-batch-unit-tags b))) bs))
+       (if continue? (check-false b) (check-not-false b))
+       (define dx (if b (- (tactical-command-batch-target-x b) 60.0) 0.0))
+       (define dy (if b (- (tactical-command-batch-target-y b) 60.0) 5.0))
+       (define f (min 1.0 (/ (* (sub1 left) (/ 5.95 22.4)) (max 0.01 (sqrt (+ (sqr dx) (sqr dy)))))))
+       (values (+ 60.0 (* f dx)) (+ 60.0 (* f dy))))
+     (define workers
+       (cons (mk-unit 3010 'probe 61.2 59.0)
+             (for/list ([i (in-range 8)])
+               (mk-unit (+ 3000 i) 'probe 57.5 (+ 59.6 (* 0.1 i))))))
+     (define enemies
+       (for/list ([i (in-range 5)])
+         (mk-unit (+ 4000 i) 'hydralisk (+ 57.0 (* 0.3 i)) 56.0)))
+     (define-values (x y) (steer 8 workers enemies '()))
+     (for ([u workers])
+       (check-true (> (d2 x y (hash-ref u 'x) (hash-ref u 'y)) 2.2)))
+     ;; A clear existing order needs no new click.
+     (define-values (_cx _cy) (steer 8 workers enemies '() #:continue? #t))
+     ;; The same escape cannot go straight through a building footprint.
+     (define bx (+ x (- x 60.0)))
+     (define by (+ y (- y 60.0)))
+     (define-values (dx dy) (steer 8 workers enemies (list (mk-bldg 2000 'nexus bx by))))
+     (check-true (> (d2 dx dy bx by) 2.9))
+     ;; A lone exposed worker does not justify abandoning a profitable hit.
+     (define-values (px py)
+       (steer 16 (list (mk-unit 3011 'probe 57.6 56.0)) enemies '()))
+     (check-true (< (d2 px py 57.6 56.0) 1.5))
+     ;; With time to reach the enemy, the blast can clear the mineral line.
+     (define-values (ax ay) (steer 40 workers enemies '()))
+     (check-true (< (d2 ax ay 57.6 56.0) 1.0)))
+
    (test-case "Split across a tracked Nova path even when facing is constant or the centers coincide"
      (define troops
        (for/list ([i (in-range 8)])

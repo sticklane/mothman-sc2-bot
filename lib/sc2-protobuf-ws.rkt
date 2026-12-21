@@ -2108,7 +2108,8 @@
    passengers
    cargo-space-taken
    cargo-space-max
-   rally-targets)
+   rally-targets
+   buff-duration-remain)
   #:constructor-name raw-sc2-unit
   #:transparent)
 
@@ -2126,7 +2127,7 @@
                    is-hallucination is-powered is-active orders add-on-tag buff-ids
                    assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
                    attack-upgrade-level armor-upgrade-level shield-upgrade-level
-                   '() 0 0 '())] ; physics: default empty cargo and rally_targets
+                   '() 0 0 '() 0)] ; physics: default empty cargo, rally_targets and buff timer
     [(display-type alliance tag unit-type owner pos facing radius build-progress
       cloak is-selected is-on-screen is-blip health health-max shield shield-max
       energy energy-max mineral-contents vespene-contents is-flying is-burrowed
@@ -2140,7 +2141,7 @@
                    is-hallucination is-powered is-active orders add-on-tag buff-ids
                    assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
                    attack-upgrade-level armor-upgrade-level shield-upgrade-level
-                   passengers cargo-space-taken cargo-space-max '())]
+                   passengers cargo-space-taken cargo-space-max '() 0)]
     [(display-type alliance tag unit-type owner pos facing radius build-progress
       cloak is-selected is-on-screen is-blip health health-max shield shield-max
       energy energy-max mineral-contents vespene-contents is-flying is-burrowed
@@ -2154,7 +2155,7 @@
                    is-hallucination is-powered is-active orders add-on-tag buff-ids
                    assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
                    attack-upgrade-level armor-upgrade-level shield-upgrade-level
-                   passengers cargo-space-taken cargo-space-max rally-targets)]))
+                   passengers cargo-space-taken cargo-space-max rally-targets 0)]))
 
 (begin-for-syntax
   (struct sc2-unit-tx (info)
@@ -3176,6 +3177,7 @@
   (define f-attack-upgrade-level #f)
   (define f-armor-upgrade-level #f)
   (define f-shield-upgrade-level #f)
+  (define f-buff-duration-remain #f)
   (define rev-rally-targets '())
   (let loop ([pos start])
     (when (< pos end)
@@ -3211,7 +3213,8 @@
            [(39) (unless f-is-active (set! f-is-active v))]
            [(40) (unless f-attack-upgrade-level (set! f-attack-upgrade-level v))]
            [(41) (unless f-armor-upgrade-level (set! f-armor-upgrade-level v))]
-           [(42) (unless f-shield-upgrade-level (set! f-shield-upgrade-level v))])
+           [(42) (unless f-shield-upgrade-level (set! f-shield-upgrade-level v))]
+           [(43) (unless f-buff-duration-remain (set! f-buff-duration-remain v))])
          (loop pos2)]
         [(2)
          (define-values (len pos-len) (decode-varint bstr next-pos end))
@@ -3293,7 +3296,8 @@
    (if (null? rev-passengers) '() (reverse rev-passengers))
    (or f-cargo-space-taken 0)
    (or f-cargo-space-max 0)
-   (if (null? rev-rally-targets) '() (reverse rev-rally-targets))))
+   (if (null? rev-rally-targets) '() (reverse rev-rally-targets))
+   (or f-buff-duration-remain 0)))
 
 (define (fallback-effect-radius sym)
   (sc2-live-effect-radius
@@ -6391,7 +6395,8 @@
        (define eff-cargo-taken
          (max (sc2-unit-cargo-space-taken u) (length raw-pax)))
        (define raw-wcd (sc2-unit-weapon-cooldown u))
-       (hasheq 'id (sc2-unit-tag u)
+       (define record
+         (hasheq 'id (sc2-unit-tag u)
                'type utype-sym
                'build-progress (sc2-unit-build-progress u)
                'x (sc2-point3d-x p)
@@ -6431,7 +6436,13 @@
                'order-target-y (and (any-point? ord0-pos) (any-point-y ord0-pos))
                'order-progress (if ord0 (sc2-unit-order-progress ord0) 0.0)
                'has-build-order? (not (not build-target-sym))
-               'build-target build-target-sym)))
+               'build-target build-target-sym))
+       ;; The Nova's own timer survives gaps in camera coverage. Leave the
+       ;; key absent when unavailable so the tactical tracker can estimate it.
+       (define left (sc2-unit-buff-duration-remain u))
+       (if (and (eq? utype-sym 'disruptor-phased) (positive? left))
+           (hash-set record 'remaining-frames left)
+           record)))
 
   ;; Convert ally buildings (plus in-transit worker build orders across ALL queued worker orders
   ;; so buildings aren't spammed while the worker finishes a mineral return or walks to the site;

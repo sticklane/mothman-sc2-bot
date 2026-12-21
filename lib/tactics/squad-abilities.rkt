@@ -1440,6 +1440,91 @@
      (and (not (grid-blocks? (frame-perception-ally-all-grid fp)))
           (not (grid-blocks? (frame-perception-enemy-all-grid fp))))]))
 
+;; Once there is less than a blast diameter of travel left, a safe click
+;; beyond the mineral line can still detonate among the workers. Check the
+;; final viewport command, including steering orders intended as escapes.
+(define (nova-landing-order fp ball x y tx ty clamp)
+  (define left (hash-ref ball 'remaining-frames #f))
+  ;; The timer reaches zero on the explosion loop, with no further movement.
+  (define reach (and (exact-positive-integer? left) (* (sub1 left) DISRUPTOR-NOVA-SPEED-PER-FRAME)))
+  (define radius DISRUPTOR-NOVA-FF-CHECK-RADIUS)
+  (define ground (frame-perception-ally-ground-grid fp))
+  (define (miner? e)
+    (and (or (fp-entry-true-worker? e) (memq (fp-entry-sym e) '(mule drone-burrowed)))
+         (ground-nova-vulnerable-unit? (fp-entry-unit e))))
+  (cond
+    [(and reach (zero? reach)) (values #f #f)]
+    [(or (not reach) (> reach (* 2.0 radius))
+         (not (fp-grid-nearest ground x y (+ reach radius) #:pred miner?)))
+     (values tx ty)]
+    [else
+     (define walk (frame-perception-pathing-ref fp))
+     (define (landing ax ay)
+       (define d (dist2d x y ax ay))
+       (define f (if (> d reach) (/ reach d) 1.0))
+       (values (+ x (* f (- ax x))) (+ y (* f (- ay y)))))
+     (define (clear? px py)
+       ;; SC2 can route around a Nexus in the opposite direction to the click.
+       (define steps (max 1 (exact-ceiling (/ (dist2d x y px py) 0.5)))) ; physics: half-tile path samples
+       (for/and ([i (in-range 1 (add1 steps))])
+         (define sx (+ x (* (/ i steps) (- px x))))
+         (define sy (+ y (* (/ i steps) (- py y))))
+         (and (or (not walk) (grid-cell-positive? (walk (exact-floor sx) (exact-floor sy))))
+              (bypass-point-clear-of-structures? fp sx sy))))
+     (define-values (px py) (landing tx ty))
+     (define direct? (clear? px py))
+     (cond
+       [(and direct? (not (fp-grid-nearest ground px py radius #:pred miner?)))
+        (values tx ty)]
+       [else
+        ;; Preserve profitable trades using the same impact score as casting.
+        ;; Compare only nearby ground units. A tie favors fewer allies in the
+        ;; safety margin, then continuing a Move without spending a command.
+        (define (nearby grid)
+          (map fp-entry-unit
+               (fp-grid-query-radius grid x y (+ reach radius 0.25) ; physics: ally splash margin
+                                     #:include-bldgs? #f)))
+        (define allies (nearby ground))
+        (define enemies (nearby (frame-perception-enemy-ground-grid fp)))
+        (define (impact ax ay)
+          (nova-impact-score-net-score (score-purification-nova-impact ax ay enemies allies)))
+        (define (exposure ax ay)
+          (fp-grid-count-within ground ax ay radius #:pred miner?))
+        (define bx tx)
+        (define by ty)
+        (define original-risk (exposure px py))
+        (define risk original-risk)
+        ;; A detour makes a predicted hit uncertain. Don't replace it with
+        ;; a known losing trade just to get an unobstructed flight.
+        (define score (if direct? (impact px py) (min 0.0 (impact px py))))
+        (define (try! ax ay keep?)
+          (define-values (ex ey) (landing ax ay))
+          (when (clear? ex ey)
+            (define cost (exposure ex ey))
+            (define net (impact ex ey))
+            ;; A shorter route past the army can run into a second group of
+            ;; miners. Require a profitable hit before exposing more of them.
+            (when (and (or (<= cost original-risk) (> net 0.0))
+                       (or (> net score)
+                           (and (= net score)
+                                (or (< cost risk)
+                                    (and (= cost risk) (or keep? (not direct?)))))))
+              (set! direct? #t)
+              (set! risk cost)
+              (set! score net)
+              (set! bx (and (not keep?) ax))
+              (set! by (and (not keep?) ay)))))
+        (define ox (hash-ref ball 'order-target-x #f))
+        (define oy (hash-ref ball 'order-target-y #f))
+        (when (and (eqv? (hash-ref ball 'order-ability-id 0) 16) ; physics: SC2 Move
+                   (real? ox) (real? oy))
+          (try! (to-fl ox x) (to-fl oy y) #t))
+        (for ([i (in-range 16)]) ; physics: sample the reachable circle every 22.5 degrees
+          (define angle (* i (/ pi 8.0)))
+          (define-values (ax ay) (clamp (+ x (* reach (cos angle))) (+ y (* reach (sin angle)))))
+          (try! ax ay #f))
+        (values bx by)])]))
+
 (define KINEMATIC-ROT-CYCLE '(1 5 2 4 3)) ; physics: rot-idx * pi/3 -> +60, -60, +120, -120, 180 deg
 
 (define (next-kinematic-rot-idx used-rot)
@@ -6166,10 +6251,12 @@
                               (or (fl<= (dist2d mtx mty raw-tx raw-ty) 0.35) ; physics: target already inside viewport clamp
                                   (fl< (dist2d mtx mty raw-tx raw-ty)
                                        (fl- (dist2d nx0 ny0 raw-tx raw-ty) 0.25)))) ; physics: clamped point strictly advances >=0.25t toward target
-                     (emit-batch!
-                      (tactical-command-batch 'nova-ball 'single-caster #t
-                                              'batch-move 'move
-                                              (list uid) 0 mtx mty #f)))]
+                     (define-values (mx my) (nova-landing-order fp u0 nx0 ny0 mtx mty clamp-d-vp))
+                     (when (and mx (point-in-budget-viewport? budget mx my))
+                       (emit-batch!
+                        (tactical-command-batch 'nova-ball 'single-caster #t
+                                                'batch-move 'move
+                                                (list uid) 0 mx my #f))))]
                   [(and u0 (point-in-budget-viewport? budget mtx mty)
                         (eq? head 'move) (eq? (uh-sym u0) 'disruptor))
                    (set! disruptor-caster-kite-rev (cons (list uid mtx mty) disruptor-caster-kite-rev))]

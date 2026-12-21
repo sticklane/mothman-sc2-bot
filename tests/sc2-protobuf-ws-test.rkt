@@ -295,6 +295,24 @@
    (encode-submessage-field 10 resp-obs-bytes)
    (encode-int32 99 status)))
 
+;; A camera can pick up a Nova late in flight. Preserve its actual timer
+;; without mistaking another unit's temporary buff for a projectile lifetime.
+(define (nova-clock-records)
+  (define (timed tag type left)
+    (bytes-append (encode-synthetic-unit tag type 1 32.0 32.0 100.0 0.0)
+                  (if left (encode-int32 43 left) #"")))
+  (define response
+    (decode-sc2-response
+     (encode-synthetic-observation-response
+      224 350 100 16 22
+      (list (timed 1 733 8) (timed 2 733 40) (timed 3 733 #f)
+            (timed 4 733 0) (timed 5 84 8)))))
+  (define h (sc2-observation->runtime-obs-hash (sc2-response-observation response)
+                                              #:configured-race 'Protoss))
+  (for/hasheqv ([u (in-list (hash-ref h 'ally-units))])
+    (values (hash-ref u 'id) (hash-ref u 'remaining-frames #f))))
+(check-eqv "nova-remaining-frames" (nova-clock-records) (hasheqv 1 8 2 40 3 #f 4 #f 5 #f))
+
 (define synth-units
   (list
    (encode-synthetic-unit 100 86 1 32.0 32.0 1500.0 0.0 12 16) ;; Hatchery
