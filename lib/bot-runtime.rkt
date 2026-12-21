@@ -3373,17 +3373,16 @@
 ;; expansion cluster (`<= 14.0t`, such as Zerg macro Hatcheries or Terran in-main CCs).
 (define (grounded-townhall-hash? b)
   (and (hash? b)
+       (let ([raw-t (unit-type-sym b)])
+         (and (not (memq raw-t '(command-center-flying orbital-command-flying)))
+              (memq (fast-canonical-structure-sym raw-t)
+                    '(command-center orbital-command planetary-fortress nexus hatchery lair hive))))
        (not (eq? (hash-ref b 'flying #f) #t))
        (not (eq? (hash-ref b 'flying? #f) #t))
        (not (eq? (hash-ref b 'is-flying #f) #t))
        (not (eq? (hash-ref b 'is-hallucination #f) #t))
        (not (eq? (hash-ref b 'hallucination #f) #t))
-       (not (eq? (hash-ref b 'hallucination? #f) #t))
-       (let ([raw-t (unit-type-sym b)])
-         (and (not (memq raw-t '(command-center-flying orbital-command-flying)))
-              (not (not (memq (fast-canonical-structure-sym raw-t)
-                              '(command-center orbital-command planetary-fortress
-                                nexus hatchery lair hive))))))))
+       (not (eq? (hash-ref b 'hallucination? #f) #t))))
 
 (define (extract-pad-coord-pair p)
   (cond
@@ -17925,34 +17924,25 @@
          (and b-owm-sum (opponent-world-summary-believed-total-army-supply b-owm-sum)))
        (define hexp-post-log
          (bayesian-strategic-priors-hidden-expand-posterior bayes-priors))
+       (define-values (wp sb _our-supply _enemy-supply _trade)
+         (compute-calibrated-advantage-breakdown
+          obs
+          #:own-bases log-own-base-cnt
+          #:enemy-bases log-est-enemy-bases
+          #:owm-enemy-workers owm-en-workers-log
+          #:owm-enemy-army-val owm-en-val-log
+          #:owm-enemy-army-sup owm-en-sup-log
+          #:owm-enemy-bases log-est-enemy-bases
+          #:hidden-expand-posterior hexp-post-log
+          #:mstate mmstate))
        (define win-prob-est
-         (let ([wp (compute-calibrated-win-prob
-                    obs
-                    #:own-bases log-own-base-cnt
-                    #:enemy-bases log-est-enemy-bases
-                    #:owm-enemy-workers owm-en-workers-log
-                    #:owm-enemy-army-val owm-en-val-log
-                    #:owm-enemy-army-sup owm-en-sup-log
-                    #:owm-enemy-bases log-est-enemy-bases
-                    #:hidden-expand-posterior hexp-post-log
-                    #:mstate mmstate)])
-           (if (and (real? wp) (rational? wp))
-               (max 0.0 (min 1.0 (exact->inexact wp))) ; physics: [0.0, 1.0] probability bounds
-               (max 0.0 (min 1.0 (/ 1.0 (+ 1.0 (exp (* -0.025 (safe-finite-real fap-score 0.0)))))))))) ; governor-param: logistic FAP fallback
+         (if (and (real? wp) (rational? wp))
+             (max 0.0 (min 1.0 (exact->inexact wp)))
+             (max 0.0 (min 1.0 (/ 1.0 (+ 1.0 (exp (* -0.025 (safe-finite-real fap-score 0.0))))))))) ; governor-param: logistic FAP fallback
        (define snowball-adv
-         (let ([sb (compute-calibrated-snowball-adv
-                    obs
-                    #:own-bases log-own-base-cnt
-                    #:enemy-bases log-est-enemy-bases
-                    #:owm-enemy-workers owm-en-workers-log
-                    #:owm-enemy-army-val owm-en-val-log
-                    #:owm-enemy-army-sup owm-en-sup-log
-                    #:owm-enemy-bases log-est-enemy-bases
-                    #:hidden-expand-posterior hexp-post-log
-                    #:mstate mmstate)])
-           (if (and (real? sb) (rational? sb))
-               (exact->inexact sb)
-               (/ (lanchester-snowball-advantage self-army-val enemy-army-val) 20.0)))) ; physics: normalized Lanchester snowball fallback
+         (if (and (real? sb) (rational? sb))
+             (exact->inexact sb)
+             (/ (lanchester-snowball-advantage self-army-val enemy-army-val) 20.0))) ; physics: normalized Lanchester snowball fallback
        (define prio-sum (hash-ref telemetry0 'priority-summary (hash)))
        (define escrow-blocked-ids
          (for/list ([d (in-list (hash-ref prio-sum 'decisions '()))]

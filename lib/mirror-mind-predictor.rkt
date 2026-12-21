@@ -143,6 +143,7 @@
          counter-unit-for-race
          attribute-counter-unit-for-enemy
          archetype-signature-unit
+         compute-calibrated-advantage-breakdown
          compute-calibrated-win-prob
          compute-calibrated-snowball-adv)
 
@@ -3339,12 +3340,6 @@
            (and (not (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
                 (zero? (sc2-supply-cost sym 1))))))
 
-(define (mirror-combat-unit-entry? u)
-  (define sym (unit-type-sym u))
-  (and (symbol? sym)
-       (not (eq? sym 'unknown))
-       (not (mirror-building-or-noncombat-sym? sym))))
-
 (define (mirror-canonical-unit-sym sym)
   (case sym
     [(voidray) 'void-ray]
@@ -5607,37 +5602,37 @@
   (define e- (exp (- cx)))
   (/ (- e+ e-) (+ e+ e-)))
 
-(define (mirror-extract-combat-supply-and-value raw-units raw-counts-ht)
-  (define unit-list (safe-hash-list raw-units))
+;; The caller already filtered the observations. Resolve each raw type once
+;; per army. A later observation may use a different live cost overlay.
+(define (mirror-extract-combat-supply-and-value unit-list raw-counts-ht)
+  (define (weights sym)
+    (and (symbol? sym)
+         (not (mirror-building-or-noncombat-sym? sym))
+         (let* ([cs (mirror-canonical-unit-sym sym)]
+                [cost (unit-resource-cost cs)]
+                [ling? (eq? cs 'zergling)])
+           (cons (if ling? 0.5 (exact->inexact (sc2-supply-cost cs 1)))
+                 (+ (if ling? 25.0 (exact->inexact (car cost))) (* 1.25 (cdr cost)))))))
+  (define total-sup 0.0)
+  (define total-val 0.0)
+  (define (add! pair cnt)
+    (set! total-sup (+ total-sup (* cnt (car pair))))
+    (set! total-val (+ total-val (* cnt (cdr pair)))))
   (cond
-    [(not (null? unit-list))
-     (define total-sup 0.0)
-     (define total-val 0.0)
+    [(pair? unit-list)
+     (define by-type (make-hasheq))
      (for ([u (in-list unit-list)])
-       (when (mirror-combat-unit-entry? u)
-         (define cs (mirror-canonical-unit-sym (unit-type-sym u)))
-         (define cnt (max 1 (safe-int (if (hash? u) (hash-ref u 'count 1) 1) 1)))
-         (define sup (* cnt (if (eq? cs 'zergling) 0.5 (exact->inexact (sc2-supply-cost cs 1)))))
-         (define mcost (if (eq? cs 'zergling) 25.0 (exact->inexact (mirror-unit-min-cost cs))))
-         (define gcost (exact->inexact (mirror-unit-gas-cost cs)))
-         (set! total-sup (+ total-sup sup))
-         (set! total-val (+ total-val (* cnt (+ mcost (* 1.25 gcost)))))))
+       (define sym (unit-type-sym u))
+       (define pair
+         (hash-ref! by-type sym (lambda () (and (not (eq? sym 'unknown)) (weights sym)))))
+       (when pair (add! pair (max 1 (safe-int (hash-ref u 'count 1) 1)))))
      (values total-sup total-val)]
     [(hash? raw-counts-ht)
-     (define total-sup 0.0)
-     (define total-val 0.0)
-     (for ([(k v) (in-hash raw-counts-ht)])
-       (when (and (symbol? k) (number? v) (> v 0) (not (mirror-building-or-noncombat-sym? k)))
-         (define cs (mirror-canonical-unit-sym k))
-         (define cnt (exact->inexact v))
-         (define sup (* cnt (if (eq? cs 'zergling) 0.5 (exact->inexact (sc2-supply-cost cs 1)))))
-         (define mcost (if (eq? cs 'zergling) 25.0 (exact->inexact (mirror-unit-min-cost cs))))
-         (define gcost (exact->inexact (mirror-unit-gas-cost cs)))
-         (set! total-sup (+ total-sup sup))
-         (set! total-val (+ total-val (* cnt (+ mcost (* 1.25 gcost)))))))
+     (for ([(k v) (in-hash raw-counts-ht)] #:when (and (symbol? k) (number? v) (> v 0)))
+       (define pair (weights k))
+       (when pair (add! pair (exact->inexact v))))
      (values total-sup total-val)]
-    [else
-     (values #f #f)]))
+    [else (values #f #f)]))
 
 (define (finite-nonneg-real->fl v)
   (and (real? v)
@@ -6075,6 +6070,8 @@
   (define strat-hyp (action-lens-reading-inferred-intent reading))
   (set-mirror-mind-state-strategic-hypothesis! mstate strat-hyp)
   (define tech-obs (mirror-mind-state-last-tech-observation mstate))
+  (define-values (win-prob snowball-adv _our-supply _enemy-supply _trade)
+    (compute-calibrated-advantage-breakdown raw-obs #:mstate mstate))
   (define opp-signals-ht
     (hasheq 'mirror-recommended-min-bases rec-min-bases
             'mirror-macro-verdict macro-verdict
@@ -6083,8 +6080,8 @@
             'mirror-enemy-upgrade-advantage (enemy-tech-observation-enemy-upgrade-advantage tech-obs)
             'mirror-trust-mode (mirror-mind-state-trust-mode mstate)
             'mirror-strategy strat-hyp
-            'win-prob (compute-calibrated-win-prob raw-obs #:mstate mstate)
-            'snowball-adv (compute-calibrated-snowball-adv raw-obs #:mstate mstate)))
+            'win-prob win-prob
+            'snowball-adv snowball-adv))
   (hash-set! MIRROR-MIND-SIGNALS-HT-TABLE mstate opp-signals-ht)
   (list (list 'mirror-macro-directive
               macro-verdict

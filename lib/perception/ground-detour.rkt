@@ -56,11 +56,20 @@
         (define seeds (approach tx ty radius))
         (and (pair? seeds)
              (let-values ([(dist fill!) (make-distance-sweep w h walk seeds)])
-               ;; Bound the number of destination fields per map.
-               (when (>= (hash-count fields) 32) (hash-clear! fields))
-               (lambda (x y)
+               ;; Once the sweep settles a start, every downhill step is
+               ;; settled too. Reuse only those bends, never a safety verdict.
+               (define routes (make-hasheqv))
+               (define (distance x y)
                  (fill! (index x y))
-                 dist))))))
+                 (dist x y))
+               (define (route x y)
+                 (hash-ref! routes (index x y)
+                   (lambda ()
+                     (when (>= (hash-count routes) 128) (hash-clear! routes))
+                     (fill! (index x y))
+                     (trace-turns dist x y (free? tx ty)))))
+               (when (>= (hash-count fields) 32) (hash-clear! fields))
+               (cons distance route))))))
   (define (next dist x y)
     (define d (dist x y))
     (for/or ([delta (in-list '((1 . 1) (1 . -1) (-1 . 1) (-1 . -1)
@@ -74,6 +83,19 @@
            delta)))
   (define (in-bounds? x y) (and (<= 0 x) (< x w) (<= 0 y) (< y h)))
   (define (center i j) (cons (+ i 0.5) (+ j 0.5)))
+  (define (trace-turns dist x y open-end?)
+    (let loop ([i x] [j y] [last #f] [turns '()])
+      (define dir (next dist i j))
+      (cond
+        [(not dir)
+         (if (zero? (dist i j))
+             (reverse (if open-end? turns (cons (center i j) turns)))
+             'unreachable)]
+        [else
+         (loop (+ i (car dir)) (+ j (cdr dir)) dir
+               (if (and last (not (equal? dir last)))
+                   (cons (center i j) turns)
+                   turns))])))
   (lambda (sx sy dx dy hall? gas-end)
     (define x (tile sx))
     (define y (tile sy))
@@ -100,25 +122,15 @@
                             ([k (in-list (approach x y (radius x y 'source)))])
                     (define i (remainder k w))
                     (define j (quotient k w))
-                    (define d ((query i j) i j))
+                    (define d ((car query) i j))
                     (if (< d cost) (values (cons i j) d) (values best cost))))))
        (cond
          [(not start) 'unreachable]
          [else
-          (define dist (query (car start) (cdr start)))
-          (let loop ([i (car start)] [j (cdr start)] [last #f]
-                     [turns (if (free? x y) '() (list (center (car start) (cdr start))))])
-            (define dir (next dist i j))
-            (cond
-              [(not dir)
-               (if (zero? (dist i j))
-                   (reverse (if (free? tx ty) turns (cons (center i j) turns)))
-                   'unreachable)]
-              [else
-               (loop (+ i (car dir)) (+ j (cdr dir)) dir
-                     (if (and last (not (equal? dir last)))
-                         (cons (center i j) turns)
-                         turns))]))])])))
+          (define bends ((cdr query) (car start) (cdr start)))
+          (if (or (eq? bends 'unreachable) (free? x y))
+              bends
+              (cons (center (car start) (cdr start)) bends))])])))
 
 ;; No grid or a clear ray needs only a direct segment. A known grid
 ;; without a connected approach cannot certify that segment.
