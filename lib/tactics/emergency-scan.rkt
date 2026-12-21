@@ -1,10 +1,11 @@
 #lang racket/base
 
-(require (only-in "../sc2-common.rkt" unit-type-sym)
+(require (only-in racket/math exact-floor)
+         (only-in "../sc2-common.rkt" unit-type-sym)
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide emergency-scan? spine-scan-point record-reveal-scan!)
+(provide siege-sight-points emergency-scan? spine-scan-point record-reveal-scan!)
 
 ;; A burrowed Lurker can be absent from the unit list while its attack
 ;; remains visible. A spine is an impact location, not a known unit position.
@@ -88,3 +89,51 @@
              (near? tx ty x y 14.0) ; physics: existing scan reveal envelope
              (not (for/or ([d (in-list (frame-perception-ally-detectors fp))] #:when (hash? d))
                     (near? x y (hash-ref d 'x #f) (hash-ref d 'y #f) 10.5))))))) ; physics: detector sight minus edge margin
+
+;; A ground unit may still be listed as visible after its tile goes foggy.
+;; Let a closer ground force establish sight while it is still in front.
+(define (screen-ahead? fp x y ex ey)
+  (fp-grid-ormap-within
+   (frame-perception-ally-ground-grid fp) ex ey
+   (sqrt (+ (* (- ex x) (- ex x)) (* (- ey y) (- ey y))))
+   (lambda (ally _)
+     (and (fp-entry-combat? ally) (fp-entry-ready-ally? ally)
+          (not (eq? (fp-entry-sym ally) 'siege-tank-sieged))))
+   #:include-bldgs? #f))
+
+(define (blocked-shot fp vis gun)
+  (define z (fp-unit-ground-z gun))
+  (define x (hash-ref gun 'x #f))
+  (define y (hash-ref gun 'y #f))
+  (and z (rational? x) (rational? y)
+       (not (or (hash-ref gun 'hallucination? #f) (hash-ref gun 'is-hallucination #f)
+                (hash-ref gun 'hallucination #f)))
+       (let/ec clear-shot
+         (define enemies (frame-perception-enemy-ground-grid fp))
+         (for/fold ([point #f])
+                   ([e (in-list (fp-grid-query-radius enemies x y 13.0))] ; physics: sieged weapon range
+                    #:when (and (fp-entry-combat? e) (not (fp-entry-hallucination? e))))
+           (define u (fp-entry-unit e))
+           (define ex (fp-entry-x e))
+           (define ey (fp-entry-y e))
+           (define ez (fp-unit-ground-z u))
+           (define tile (vis (exact-floor ex) (exact-floor ey)))
+           (cond
+             [(or (not (eqv? (hash-ref u 'display-type #f) 1)) ; sc2-constant: Visible
+                  (near? x y ex ey 2.0)) point] ; physics: minimum siege range
+             [(eqv? tile 2) (clear-shot #f)] ; sc2-constant: visible tile
+             [(and (not point) (eqv? tile 1) ez (>= (- ez z) 1.5) ; physics: fogged elevated surface
+                   (not (screen-ahead? fp x y ex ey)))
+              (cons ex ey)]
+             [else point])))))
+
+;; Keep separate fronts available to the existing camera and scan selector.
+(define (siege-sight-points fp)
+  (define vis (frame-perception-visibility-ref fp))
+  (if (and vis (positive? (fp-ally-count fp 'siege-tank-sieged)))
+      (for/fold ([points '()] #:result (reverse points))
+                ([gun (in-list (frame-perception-ally-combat-units fp))]
+                 #:when (eq? (unit-type-sym gun) 'siege-tank-sieged))
+        (define pt (blocked-shot fp vis gun))
+        (if (and pt (not (member pt points))) (cons pt points) points))
+      '()))

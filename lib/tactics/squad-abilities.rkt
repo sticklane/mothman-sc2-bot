@@ -26,7 +26,7 @@
          (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq
                   lookup-sim-unit-profile effective-weapon-range weapon-in-reach?)
          "depot-gate.rkt"
-         (only-in "emergency-scan.rkt" spine-scan-point)
+         (only-in "emergency-scan.rkt" spine-scan-point siege-sight-points)
          "concave-positioning.rkt"
          "pro-spellcaster-micro.rkt"
          "unit-mode-micro.rkt"
@@ -4133,7 +4133,9 @@
                                        (not (enemy-hash-live-visible? eu)))
                                   (cons (cons (fp-entry-x ee) (fp-entry-y ee)) acc)
                                   acc))
-                            (filter (lambda (p) (and (pair? p) (real? (car p)) (real? (cdr p)))) cliff-siege-pts))])
+                            (filter (lambda (p) (and (pair? p) (real? (car p)) (real? (cdr p)))) cliff-siege-pts)
+                            (if (fl>= oc-en 100.0) ; physics: retain one emergency scan
+                                (siege-sight-points fp) '()))])
                       (for/or ([pt (in-list cs-pts)])
                         (define sx0 (to-fl (car pt) cam-x))
                         (define sy0 (to-fl (cdr pt) cam-y))
