@@ -828,6 +828,18 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(solo["id"], row["id"] + "-alone")
         self.assertEqual(isolated_drill(dict(row, solo_id="opening"))["id"], "opening")
         self.assertTrue(solo["allow_macro"])
+        third = isolated_drill(row, 3)
+        self.assertEqual(third["id"], row["id"] + "-alone-3")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.json"
+            path.write_text(json.dumps([third, row]))
+            control, full = arena.load_scenarios(path)
+        self.assertEqual(control.placement_prefix, full.fights[:2])
+        self.assertEqual(control.fights, full.fights[2:])
+        self.assertEqual(full.placement_prefix, [])
+        self.assertTrue(control.allow_macro)
+        with self.assertRaises(ValueError):
+            isolated_drill(row, 4)
         self.assertFalse(compose(arena, drills, groups, 4, 1)[0])
         (pair,) = compose(arena, drills, {}, 2, 1, picks=["b"])[0]
         self.assertEqual(pair["fights"][0]["source"]["drill_id"], "b")
@@ -1013,6 +1025,23 @@ class ConcurrentTests(unittest.TestCase):
         self.assertEqual(first["first_cast_minus_damage"], -4)
         self.assertIsNone(second["first_cast_minus_damage"])
         control = run(isolated_drill(row))
+        later = isolated_drill(row, 2)
+        single = dict(
+            full,
+            id=later["id"],
+            concurrent={
+                **full["concurrent"],
+                "fights": full["concurrent"]["fights"][1:],
+            },
+        )
+        (paired,) = compare([row], [single], [full], alone=True, alone_site=2)
+        self.assertEqual(paired["site"], 2)
+        self.assertFalse(paired["excluded"])
+        self.assertEqual(paired["prior_result"], second["result"])
+        (wrong,) = compare(
+            [row], [dict(single, start_loop=104)], [full], alone=True, alone_site=2
+        )
+        self.assertEqual(wrong["excluded"], "start_loop")
         (matched,) = compare([row], [control], [full], alone=True)
         self.assertFalse(matched["excluded"])
         self.assertEqual(matched["prior_first_cast_loop"], 4)

@@ -1855,6 +1855,7 @@ class SkirmishSpec:
     non_combat_params: dict[str, Any] = field(default_factory=dict)  # rubric thresholds / wave timings / goal offsets
     allow_macro: bool = False            # Explicit economy exercises only
     fights: list[tuple] = field(default_factory=list)
+    placement_prefix: list[tuple] = field(default_factory=list)
     home_workers: bool = False  # Same workers for the macro-off control
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
     focus_check: dict[str, Any] | None = None
@@ -3697,7 +3698,18 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
         pre_s = bool(sc.get("pre_sieged", False))
         p1_u = _parse_unit_entries(sc.get("p1_units") or [], sid, "p1_units", p1_pre_b, pre_s)
         p2_u = _parse_unit_entries(sc.get("p2_units") or [], sid, "p2_units", p2_pre_b, pre_s)
-        fights = parse_fights(sc)
+        # Reserve the earlier sites without spawning their armies. The terrain
+        # search depends on each preceding formation, including wide offsets.
+        prefix = sc.get("placement_prefix", [])
+        if not isinstance(prefix, list) or (prefix and len(sc.get("fights", [])) != 1):
+            raise ValueError("placement prefix requires one isolated fight")
+        if prefix:
+            layout = parse_fights({**sc, "fights": prefix + sc["fights"]})
+            if layout[0][0].get("objective") == "protect_workers":
+                raise ValueError("an open field control cannot replace a worker raid")
+            fights = layout[-1:]
+        else:
+            fights = parse_fights(sc)
         if fights:
             p1_u = [entry for _, own, _ in fights for entry in own]
             p2_u = [entry for _, _, enemy in fights for entry in enemy]
@@ -3768,6 +3780,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             turret_cover=str(sc.get("turret_cover", "")),
             focus_check=sc.get("focus_check"),
             fights=fights,
+            placement_prefix=layout[:-1] if prefix else [],
             home_workers=bool((fights and (sc.get("home_workers") or sc.get("allow_macro")))
                               or ((sc.get("p2_raid_secondary") or sc.get("p2_breach")) and sc.get("home_workers"))),
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
@@ -9670,7 +9683,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 home = dstate["p1_main_mineral_site"]
                                                 if not home:
                                                     raise ValueError("no home mineral line for defense")
-                                            sites = fight_sites(an, len(scen.fights), home, formations=scen.fights)
+                                            layout = scen.placement_prefix + scen.fights
+                                            sites = fight_sites(an, len(layout), home, formations=layout)[len(scen.placement_prefix):]
                                             dstate["concurrent"] = ConcurrentFights(scen, sites)
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)

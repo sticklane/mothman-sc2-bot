@@ -213,6 +213,41 @@
           (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))))
 
 (module+ test
+  (test-case "An offscreen retreat can leave a distant wing firing on its way home"
+    (define (depart favorable? separate? [gap 6.5])
+      (define reg (make-squad-registry))
+      (define sid 'reinforce-staging)
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define tags (if separate? '(1 2 3 4 5 10 11 12 13 14) '(1 2 3 4 5)))
+      (define left (delay favorable?))
+      (define right (delay #t))
+      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hasheq 'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
+                                                          (values t (if (< t 10) left right)))))))
+      (set-squad-record-state! sq 'retreat)
+      (set-squad-record-anchor-x! sq 34.0)
+      (set-squad-record-anchor-y! sq 130.0)
+      (define fp
+        (build-frame-perception
+         344 (append (units 5 1 45.0 'marine 45.0) (units (if separate? 5 0) 10 125.0 'marine 45.0))
+         '() (append (units 1 100 (+ 45.0 gap) 'stalker 80.0)
+                     (units (if separate? 5 0) 110 129.0 'stalker 80.0))
+         '() #:race 'Terran))
+      (for/list ([b (in-list
+                     (step-squad-micro!
+                      reg (make-squad-ability-state) fp
+                      (list (squad-view sid 'retreat tags #f (if separate? 85.0 45.0) 80.0 10.0 #f))
+                      (make-default-fairplay-tactical-budget
+                       #:frame 344 #:cam-x 34.0 #:cam-y 130.0 #:focused-squad-id sid
+                       #:max-onscreen-batches 0 #:max-offscreen-batches 1)
+                      (make-order-ledger)))])
+        (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
+    (check-equal? (depart #t #t) '((batch-attack-pos 1 2 3 4 5)))
+    (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5)))
+    (check-equal? (depart #f #t) '((batch-move 1 2 3 4 5)))
+    (check-equal? (depart #t #t 10.0) '((batch-move 1 2 3 4 5))))
+
   (test-case "A retreat only cancels the exchange when the withdrawing army is local"
     (define (visit main-x keep? [latched 'main-army])
       (define reg (make-squad-registry))

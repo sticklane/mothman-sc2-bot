@@ -4638,11 +4638,14 @@
 ;; Keep the route, but allow return fire if the wing is starting
 ;; beside a favorable fight or has come into range on that route.
 (define (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades
-                       #:departing? [departing? #f])
+                       #:departing? [departing? #f]
+                       #:require-other? [require-other? #f])
   (define plans (field-plans nav-meta sid))
   (define local (and plans (force plans)))
   (define plan (and local (hash-ref local (car click-tags) #f)))
   (and plan
+       (or (not require-other?)
+           (for/or ([p (in-hash-values local)]) (not (eq? p plan))))
        (for/and ([t (in-list click-tags)])
          (define u (fp-ally-unit-by-tag fp t))
          (and u (eq? plan (hash-ref local t #f))
@@ -5068,14 +5071,13 @@
                      (not (raider-in-worker-range? fp (uh-sym u) ux uy
                                                    (squad-record-objective-x sq)
                                                    (squad-record-objective-y sq))))))))
-     (define force-pure-move?
+     (define move-only-constraint?
        (or all-unarmed-or-pure-caster?
            leave-front?
            queen-recall-off
            (and screen-off (null? (tower-screen-contacts screen-off)))
            approaching-miners?
            reinforce-holds-sub75-ht?
-           urgent-retreat-off?
            cohort-retreat-off?
            outer-wave-muster-off?
            defensive-muster-move-only?
@@ -5090,6 +5092,7 @@
            (eq? sid 'recon-scout)
            (and choke-door-tag (= (length tags) 1) (= (car tags) choke-door-tag)
                 (not home-def-enemy-22t?))))
+     (define force-pure-move? (or urgent-retreat-off? move-only-constraint?))
      (define winning-sweep-off-active?
        (and (eq? st 'commit)
             (memq sid '(main-army harass-prong-a harass-prong-b))
@@ -5249,10 +5252,13 @@
                                      (cdr intercept) 0
                                      (quantize-minimap (fp-entry-x (car intercept)))
                                      (quantize-minimap (fp-entry-y (car intercept))) #f)]
-            [(and (eq? sid 'reinforce-staging) (eq? st 'regroup)
-                  (eq? kind 'batch-move) (not force-pure-move?) (not early-wipe-disengage-off?)
+            ;; A retreat inherited from another contact should still let an
+            ;; idle wing return fire along its route to the shared anchor.
+            [(and (eq? sid 'reinforce-staging) (memq st '(regroup retreat))
+                  (eq? kind 'batch-move) (not move-only-constraint?) (not early-wipe-disengage-off?)
                   click (pair? click-tags)
-                  (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades #:departing? #t))
+                  (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades
+                                 #:departing? #t #:require-other? urgent-retreat-off?))
              (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
                                      click-tags 0 qx qy #f)]
             [else

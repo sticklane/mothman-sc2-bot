@@ -396,7 +396,7 @@ def swap_pairs(catalog, games, swapped):
         }
 
 
-def compare(catalog, baseline, candidate, *, alone=False):
+def compare(catalog, baseline, candidate, *, alone=False, alone_site=1):
     for arm in (baseline, candidate):
         revisions = {s.get("revision") for s in arm}
         if len(revisions) != 1 or not all(revisions):
@@ -407,8 +407,12 @@ def compare(catalog, baseline, candidate, *, alone=False):
 
         if baseline[0]["revision"] != candidate[0]["revision"]:
             raise ValueError("isolated controls require the same bot revision")
+        if alone_site != 1 and any(s.get("source") != "mixed-drills" for s in catalog):
+            raise ValueError("later site controls require mixed drills")
         plan = [
-            isolated_drill(s) if s.get("source") == "mixed-drills" else isolated_raid(s)
+            isolated_drill(s, alone_site)
+            if s.get("source") == "mixed-drills"
+            else isolated_raid(s)
             for s in catalog
         ]
         names = {single["id"]: full["id"] for single, full in zip(plan, catalog)}
@@ -422,15 +426,18 @@ def compare(catalog, baseline, candidate, *, alone=False):
     rejected = {}
     for sid, game in trials.items():
         if alone:
-            # The intervention is the extra battle. Compare the first site in both arms.
+            # The solo result has one group at the selected full lobby site.
             report = game["concurrent"]
-            game = {**game, "concurrent": {**report, "fights": report["fights"][:1]}}
+            game = {
+                **game,
+                "concurrent": {**report, "fights": [report["fights"][alone_site - 1]]},
+            }
         rejected[sid] = mismatch(controls[sid], game)
     for row in rows:
         sid = row["exercise"]
-        if alone and row["site"] != 1:
+        if alone and row["site"] != alone_site:
             continue
-        prior = old[sid, row["site"]]
+        prior = old[sid, 1 if alone else row["site"]]
         yield {
             **row,
             "comparison": "alone vs concurrent" if alone else "baseline vs candidate",
@@ -558,7 +565,14 @@ if __name__ == "__main__":
         "--alone",
         nargs="+",
         type=Path,
-        help="isolated first drill or worker raid reports for the same revision",
+        help="isolated drill or worker raid reports for the same revision",
+    )
+    parser.add_argument(
+        "--alone-site",
+        type=int,
+        choices=range(1, 6),
+        default=1,
+        help="site in the concurrent lobby played by the isolated bot",
     )
     choice.add_argument(
         "--baseline",
@@ -593,6 +607,8 @@ if __name__ == "__main__":
     if args.at_loop and (not args.follow or min(args.at_loop) < 0):
         parser.error("--at-loop requires --follow and nonnegative loop numbers")
     checkpoints = sorted(set(args.at_loop))
+    if args.alone_site != 1 and not args.alone:
+        parser.error("--alone-site requires --alone")
     if args.repeat and not args.baseline:
         parser.error("--repeat requires --baseline")
     if args.repeat and {p.resolve() for p in args.repeat} & {
@@ -640,7 +656,15 @@ if __name__ == "__main__":
                 dict(Counter(r["repeat_win_delta"] for r in rows if not r["excluded"])),
             )
         else:
-            rows = list(compare(catalog, baseline, games, alone=bool(args.alone)))
+            rows = list(
+                compare(
+                    catalog,
+                    baseline,
+                    games,
+                    alone=bool(args.alone),
+                    alone_site=args.alone_site,
+                )
+            )
         print(
             "Matched site win changes",
             dict(Counter(r["win_delta"] for r in rows if not r["excluded"])),
@@ -648,7 +672,11 @@ if __name__ == "__main__":
         print(
             "Excluded exercises",
             dict(
-                Counter(r["excluded"] for r in rows if r["site"] == 1 and r["excluded"])
+                Counter(
+                    r["excluded"]
+                    for r in rows
+                    if r["site"] == args.alone_site and r["excluded"]
+                )
             ),
         )
         abilities = [r for r in rows if not r["excluded"] and r["expected_abilities"]]

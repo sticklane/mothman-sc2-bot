@@ -1421,6 +1421,25 @@ python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/pres
 
 Repeat `--pick` to name more drills. Remaining spots take contacts from distinct pro replays of the same matchup. Without picks, the generator groups compatible original drills first. It uses each at most once per catalog. Change the seed to vary partners. Keep the generated catalogs with the results because the replay pool grows. Use `--open-field` to filter out pro contacts near bases. Each composite is a new test. Its open ground, upgrades and simultaneous opponents can differ from the source replay.
 
+If a later fight fails, run that site alone at its original coordinates. For open-field mixed drills, the runner reserves earlier formations during terrain selection and spawns only the chosen fight. Keep the same bot, map, seed, start, upgrades and economy. This example uses the third fight in the preceding exercise.
+
+```bash
+python3 -B tools/eval-loop/mix_drills.py "$raid_dir/third.json" --catalog "$raid_dir/both.json" --isolate 3
+python3 -B - "$raid_dir" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+games = json.loads((d / "both-results.json").read_text())["scenarios"]
+starts = {s["id"] + "-alone-3": s["p1_start_xy"] for s in games}
+(d / "third-starts.json").write_text(json.dumps(starts))
+PY
+run_raid_drills third --start-file "$raid_dir/third-starts.json"
+python3 -B tools/eval-loop/fight_report.py "$raid_dir/both.json" "$raid_dir/third.csv" \
+  "$raid_dir/both-results.json" --alone "$raid_dir/third-results.json" --alone-site 3 --follow
+```
+
+Check `excluded` before counting wins and `matched_tracking` before comparing trades. A solo win and a concurrent loss warrant tracing the first command that diverged. Check whether the camera arrived, whether the proposed order went through and whether a command for another fight interrupted it. Cooldown resets indicate weapon activity. They cannot tell you which target took damage.
+
 For a busier version of the Ravager exercise, add `--min-pro-units 3 --pro-value-ratio 2`. Each added fight needs three or more units per side, and the more expensive force can cost at most twice as much as its opponent. The original drill stays unchanged. Check how many units fired at each site, the first local order, the first Bile order and the trade before retreat. The default still includes small harassment contacts. If too few separate replays qualify, reduce the number of sites.
 
 To run older drills only, use this generation command in a fresh directory and follow the same run and reporting steps.

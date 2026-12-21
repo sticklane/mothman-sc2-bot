@@ -245,9 +245,21 @@ def compose(
     return rows, blocked
 
 
-def isolated_drill(row):
-    if len(row["fights"]) < 2 or not row["fights"][0]["source"].get("drill_id"):
+def isolated_drill(row, site=1):
+    if len(row.get("fights", [])) < 2 or not row["fights"][0]["source"].get("drill_id"):
         raise ValueError("expected an original drill with additional fights")
+    if not 1 <= site <= len(row["fights"]):
+        raise ValueError(f"{row['id']} has no site {site}")
+    if site != 1:
+        if row["fights"][0]["source"].get("objective") == "protect_workers":
+            raise ValueError("use an open field exercise for later site controls")
+        return {
+            **row,
+            "id": f"{row['id']}-alone-{site}",
+            "placement_prefix": row["fights"][: site - 1],
+            "fights": [row["fights"][site - 1]],
+            "description": f"Play only fight {site} at its original location.",
+        }
     return {
         **row,
         "id": row.get("solo_id", row["id"] + "-alone"),
@@ -301,10 +313,27 @@ def main():
         type=Path,
         help="also write a catalog playing the first drill alone",
     )
+    p.add_argument(
+        "--isolate",
+        type=int,
+        choices=range(1, 6),
+        help="play only this site from an existing mixed --catalog",
+    )
     args = p.parse_args()
     if args.controls and args.controls.resolve() == args.output.resolve():
         p.error("use separate files for controls and exercises")
     archive = json.loads(args.catalog.read_text())["scenarios"]
+    if args.isolate:
+        if args.controls or args.output.resolve() == args.catalog.resolve():
+            p.error("write isolated exercises to a separate output")
+        try:
+            rows = [isolated_drill(row, args.isolate) for row in archive]
+        except ValueError as e:
+            p.error(str(e))
+        args.output.write_text(
+            json.dumps({"schema_version": 3, "scenarios": rows}, indent=2) + "\n"
+        )
+        return
     groups = (
         {}
         if args.legacy_only
