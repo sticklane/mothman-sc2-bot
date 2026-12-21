@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fight_history import Replay
 from fight_outcomes import follow, outcomes
-from fight_report import exchange_summary
+from fight_report import exchange_summary, trade_at_loops
 
 
 class OutcomeTests(unittest.TestCase):
@@ -58,6 +58,35 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(second["enemy_tracked_value_lost"], 0)
         self.assertEqual(self.fronts[0]["result"], "loss")
 
+    def test_trade_reverses_within_one_replay(self):
+        self.fronts[0].update(ours_start=50.0, enemy_start=25.0)
+        self.replay.deaths = {1: 100, 2: 32}
+        first, _ = outcomes(self.game, self.replay)
+        row = {**first, **self.fronts[0]}
+        ticks = (0, 11, 12, 80, 81)
+        trade_at_loops(row, ("",), ticks)
+        (summary,) = exchange_summary([row], ("",), ticks)
+        for record in (row, summary):
+            self.assertEqual(record["trade_at_0"], 0)
+            self.assertEqual(record["trade_at_11"], 0)
+            self.assertEqual(record["trade_at_12"], 25)
+            self.assertEqual(record["trade_at_80"], -25)
+            self.assertNotIn("trade_at_81", record)
+        self.assertEqual(summary["net_trade"], -25)
+
+    def test_checkpoints_keep_baseline_repeat_and_candidate_separate(self):
+        for front in self.fronts:
+            front.update(ours_start=50.0, enemy_start=25.0)
+        prefixes = ("prior_", "repeat_", "")
+        row = {"matched_tracking": True}
+        for p, losses in zip(prefixes, ({1: 55}, {2: 55}, {}), strict=True):
+            self.replay.deaths = losses
+            first, _ = outcomes(self.game, self.replay)
+            row.update({p + k: v for k, v in {**first, **self.fronts[0]}.items()})
+        trade_at_loops(row, prefixes, [35])
+        totals = exchange_summary([row], prefixes, [35])
+        self.assertEqual([s["trade_at_35"] for s in totals], [-50, 25, 0])
+
     def test_unknown_or_changed_prices_leave_counts_intact(self):
         self.fronts[0].update(ours_start=75.0, enemy_start=25.0)
         self.replay.births[2] = (18, 2, "unknown", 42, 20)
@@ -90,6 +119,10 @@ class OutcomeTests(unittest.TestCase):
             dict(row, tracked_trade=None),
         ]
         old, new = exchange_summary(rows, ("prior_", ""))
+        for excluded in rows[1:]:
+            trade_at_loops(excluded, ("prior_", ""), [10])
+            self.assertNotIn("trade_at_10", excluded)
+            self.assertNotIn("prior_trade_at_10", excluded)
         self.assertEqual(old["profitable_concessions"], 1)
         self.assertEqual(new["wins_at_a_loss"], 1)
         self.assertEqual((old["net_trade"], new["net_trade"]), (25, -50))

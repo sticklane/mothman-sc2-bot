@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from fight_outcomes import FIELDS as OUTCOME_FIELDS
-from fight_outcomes import follow
+from fight_outcomes import arena_values, follow
 
 CAST_TIMES = ("first_ability_loops", "first_cast_loop", "first_cast_minus_damage")
 WEAPON_FIELDS = (
@@ -482,15 +482,33 @@ def with_repeat(catalog, baseline, candidate, repeat):
         }
 
 
-def exchange_summary(sites, prefixes):
+def comparable_trade(row, prefixes):
+    return (
+        not row.get("excluded")
+        and row.get("matched_tracking", len(prefixes) == 1)
+        and all(row.get(p + "tracked_trade") is not None for p in prefixes)
+    )
+
+
+def trade_at_loops(row, prefixes, loops):
+    """Read several checkpoints from the same fight, including deaths on the boundary."""
+    if not loops or not comparable_trade(row, prefixes):
+        return
+    prices = arena_values()
+    for p in prefixes:
+        events = json.loads(row[p + "death_events"])
+        for tick in loops:
+            if tick <= row[p + "tracking_loops"]:
+                row[f"{p}trade_at_{tick}"] = sum(
+                    prices[e["starting_unit"]] * (1 if e["side"] == "enemy" else -1)
+                    for e in events
+                    if e["loop"] <= tick
+                )
+
+
+def exchange_summary(sites, prefixes, loops=()):
     """Compare only fully priced groups observed for the same duration."""
-    priced = [
-        r
-        for r in sites
-        if not r.get("excluded")
-        and r.get("matched_tracking", len(prefixes) == 1)
-        and all(r.get(p + "tracked_trade") is not None for p in prefixes)
-    ]
+    priced = [r for r in sites if comparable_trade(r, prefixes)]
     for p in prefixes:
         if not priced:
             yield {"group": p.rstrip("_") or "current", "sites": 0}
@@ -498,6 +516,11 @@ def exchange_summary(sites, prefixes):
         yield {
             "group": p.rstrip("_") or "current",
             "sites": len(priced),
+            **{
+                f"trade_at_{tick}": sum(r[f"{p}trade_at_{tick}"] for r in priced)
+                for tick in loops
+                if all(f"{p}trade_at_{tick}" in r for r in priced)
+            },
             "net_trade": sum(r[p + "tracked_trade"] for r in priced),
             "after_result": sum(r[p + "late_trade"] for r in priced),
             "wins_at_a_loss": sum(
@@ -544,7 +567,17 @@ if __name__ == "__main__":
         action="store_true",
         help="count starting units lost and credited kills through the end of each saved replay",
     )
+    parser.add_argument(
+        "--at-loop",
+        action="append",
+        type=int,
+        default=[],
+        help="with --follow, also score trades this many loops after release (repeatable)",
+    )
     args = parser.parse_args()
+    if args.at_loop and (not args.follow or min(args.at_loop) < 0):
+        parser.error("--at-loop requires --follow and nonnegative loop numbers")
+    checkpoints = sorted(set(args.at_loop))
     if args.repeat and not args.baseline:
         parser.error("--repeat requires --baseline")
     if args.repeat and {p.resolve() for p in args.repeat} & {
@@ -681,6 +714,7 @@ if __name__ == "__main__":
                 row["matched_tracking"] = not row.get("excluded") and all(
                     w == row["tracking_loops"] for w in other_windows
                 )
+            trade_at_loops(row, prefixes, checkpoints)
     with args.output.open("w", newline="") as dst:
         writer = csv.DictWriter(
             dst, fieldnames=list(dict.fromkeys(k for row in rows for k in row))
@@ -704,7 +738,7 @@ if __name__ == "__main__":
                 "friendly fire deaths",
                 sum(r["our_friendly_fire_deaths"] for r in sites),
             )
-            for stats in exchange_summary(sites, prefixes):
+            for stats in exchange_summary(sites, prefixes, checkpoints):
                 print("Starting groups at exercise end", stats)
             defenses = [r for r in sites if r["objective"] == "protect_workers"]
             if defenses:
