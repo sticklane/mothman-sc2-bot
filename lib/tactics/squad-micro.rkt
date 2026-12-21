@@ -4717,6 +4717,17 @@
                          #:departing? departing?))
        (force plan)))
 
+;; A repeated rally can include several fights on one key. Spend the
+;; click on a marching group with a favorable shot. Leave the orders
+;; at the remaining contacts alone until their own turn.
+(define (marching-field fp nav-meta sid tags qx qy ally-upgrades)
+  (define fields (independent-fields nav-meta sid))
+  (and fields
+       (for/first ([wing (in-list (group-by (lambda (t) (hash-ref fields t #f)) tags))]
+                   #:when (and (>= (length wing) 4) ; pro-data: full reinforcement cohort
+                               (regroup-fire? fp nav-meta sid wing qx qy ally-upgrades)))
+         wing)))
+
 (define (field-click-tags fp nav-meta sid eff-tags click ally-upgrades)
   ;; Keep the support counted by a local forecast with its shooters.
   ;; A move already in progress cannot be stopped just by omitting a click.
@@ -5315,6 +5326,10 @@
                (not local-move-only?) (not early-wipe-disengage-off?)
                (eq? kind 'batch-move)
                (field-retreat-step fp sv nav-meta click-tags clamped-tx clamped-ty)))
+        (define firing-wing
+          (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
+               (eq? kind 'batch-move) (not force-pure-move?) (not early-wipe-disengage-off?)
+               click (marching-field fp nav-meta sid click-tags qx qy ally-upgrades)))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -5324,6 +5339,9 @@
                                      (cdr intercept) 0
                                      (quantize-minimap (fp-entry-x (car intercept)))
                                      (quantize-minimap (fp-entry-y (car intercept))) #f)]
+            [firing-wing
+             (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
+                                     firing-wing 0 qx qy #f)]
             ;; A retreat inherited from another contact should still let an
             ;; idle wing return fire along its route to the shared anchor.
             [(and (eq? sid 'reinforce-staging) (memq st '(regroup retreat))
@@ -6768,20 +6786,22 @@
             (if early-wipe-disengage-arg? selected
                 (withdrawal-selection
                  (field-click-tags fp nav-meta sid selected (cons qx qy) ally-upgrades))))
-          (define fire?
+          (define firing-wing
             (and regroup? (eq? sid 'reinforce-staging)
                  (not early-wipe-disengage-arg?) (not force-reinf-move?)
                  (pair? click-tags)
-                 (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades)))
+                 (or (and (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades) click-tags)
+                     (and (not withdraw?)
+                          (marching-field fp nav-meta sid click-tags qx qy ally-upgrades)))))
           (define local-step
             (and withdraw? (not early-wipe-disengage-arg?) (eq? kind 'batch-move)
                  (field-retreat-step fp sv nav-meta click-tags qx qy)))
           (define dest-x (if local-step (car local-step) qx))
           (define dest-y (if local-step (cdr local-step) qy))
           (define b (tactical-command-batch sid 'control-group #f
-                                            (if fire? 'batch-attack-pos kind)
-                                            (if fire? 'attack ab-sym)
-                                            click-tags 0 dest-x dest-y #f))
+                                            (if firing-wing 'batch-attack-pos kind)
+                                            (if firing-wing 'attack ab-sym)
+                                            (or firing-wing click-tags) 0 dest-x dest-y #f))
           (when (and (pair? click-tags)
                      (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
                      (not (batch-redundant-in-ledger? oledger fp b frame)))

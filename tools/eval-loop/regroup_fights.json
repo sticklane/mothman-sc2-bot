@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "scenarios": [
+    {
+      "id": "packed-mixed-3",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Five Marines and a mobile tank at each site. Air harassment, infantry and a mirror siege push arrive while the bot manages workers.",
+      "source": "mixed-drills",
+      "category": "regression",
+      "allow_macro": true,
+      "home_workers": true,
+      "max_loops": 360,
+      "fights": [
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["marine", 1, 7, -3], ["marine", 1, 7, -2], ["marine", 1, 7, -1], ["marine", 1, 7, 0], ["marine", 1, 7, 1], ["marine", 1, 7, 2], ["marine", 1, 7, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-mixed-3-site-1", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["banshee", 1, 7, 0]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-mixed-3-site-2", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["marine", 1, 7, -3], ["marine", 1, 7, -2], ["marine", 1, 7, -1], ["marine", 1, 7, 0], ["marine", 1, 7, 1], ["marine", 1, 7, 2], ["marine", 1, 7, 3], ["siege-tank", 1, 9, 0]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-mixed-3-site-3", "fingerprint": "synthetic"}
+        }
+      ],
+      "p1_upgrades": [],
+      "p2_upgrades": []
+    },
+    {
+      "id": "secured-4",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Test a Banshee with a Marine escort during multiple infantry fights.",
+      "source": "mixed-drills",
+      "category": "regression",
+      "allow_macro": true,
+      "home_workers": true,
+      "max_loops": 360,
+      "fights": [
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["marine", 1, 7, -3], ["marine", 1, 7, -2], ["marine", 1, 7, -1], ["marine", 1, 7, 0], ["marine", 1, 7, 1], ["marine", 1, 7, 2], ["marine", 1, 7, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "secured-4-site-1", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["banshee", 1, 7, 0], ["marine", 1, 7, 1]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "secured-4-site-2", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["marine", 1, 7, -3], ["marine", 1, 7, -2], ["marine", 1, 7, -1], ["marine", 1, 7, 0], ["marine", 1, 7, 1], ["marine", 1, 7, 2], ["marine", 1, 7, 3], ["siege-tank", 1, 9, 0]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "secured-4-site-3", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -7, -2], ["marine", 1, -7, -1], ["marine", 1, -7, 0], ["marine", 1, -7, 1], ["marine", 1, -7, 2], ["siege-tank", 1, -9, 0]],
+          "p2_units": [["marine", 1, 7, -3], ["marine", 1, 7, -2], ["marine", 1, 7, -1], ["marine", 1, 7, 0], ["marine", 1, 7, 1], ["marine", 1, 7, 2], ["marine", 1, 7, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "secured-4-site-4", "fingerprint": "synthetic"}
+        }
+      ],
+      "p1_upgrades": [],
+      "p2_upgrades": []
+    },
+    {
+      "id": "packed-nearby-5",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Five Marines and a mobile tank at each site. Air harassment, infantry and a mirror siege push arrive while the bot manages workers.",
+      "source": "mixed-drills",
+      "category": "regression",
+      "allow_macro": true,
+      "home_workers": true,
+      "max_loops": 360,
+      "fights": [
+        {
+          "p1_units": [["marine", 1, -6, -2], ["marine", 1, -6, -1], ["marine", 1, -6, 0], ["marine", 1, -6, 1], ["marine", 1, -6, 2], ["siege-tank", 1, -8, 0]],
+          "p2_units": [["marine", 1, 6, -3], ["marine", 1, 6, -2], ["marine", 1, 6, -1], ["marine", 1, 6, 0], ["marine", 1, 6, 1], ["marine", 1, 6, 2], ["marine", 1, 6, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-nearby-5-site-1", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -6, -2], ["marine", 1, -6, -1], ["marine", 1, -6, 0], ["marine", 1, -6, 1], ["marine", 1, -6, 2], ["siege-tank", 1, -8, 0]],
+          "p2_units": [["banshee", 1, 6, 0]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-nearby-5-site-2", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -6, -2], ["marine", 1, -6, -1], ["marine", 1, -6, 0], ["marine", 1, -6, 1], ["marine", 1, -6, 2], ["siege-tank", 1, -8, 0]],
+          "p2_units": [["marine", 1, 6, -3], ["marine", 1, 6, -2], ["marine", 1, 6, -1], ["marine", 1, 6, 0], ["marine", 1, 6, 1], ["marine", 1, 6, 2], ["marine", 1, 6, 3], ["siege-tank", 1, 8, 0]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-nearby-5-site-3", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -6, -2], ["marine", 1, -6, -1], ["marine", 1, -6, 0], ["marine", 1, -6, 1], ["marine", 1, -6, 2], ["siege-tank", 1, -8, 0]],
+          "p2_units": [["marine", 1, 6, -3], ["marine", 1, 6, -2], ["marine", 1, 6, -1], ["marine", 1, 6, 0], ["marine", 1, 6, 1], ["marine", 1, 6, 2], ["marine", 1, 6, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-nearby-5-site-4", "fingerprint": "synthetic"}
+        },
+        {
+          "p1_units": [["marine", 1, -6, -2], ["marine", 1, -6, -1], ["marine", 1, -6, 0], ["marine", 1, -6, 1], ["marine", 1, -6, 2], ["siege-tank", 1, -8, 0]],
+          "p2_units": [["marine", 1, 6, -3], ["marine", 1, 6, -2], ["marine", 1, 6, -1], ["marine", 1, 6, 0], ["marine", 1, 6, 1], ["marine", 1, 6, 2], ["marine", 1, 6, 3]],
+          "source": {"advance_after": 48, "formation": "staggered", "drill_id": "packed-nearby-5-site-5", "fingerprint": "synthetic"}
+        }
+      ],
+      "p1_upgrades": [],
+      "p2_upgrades": []
+    }
+  ]
+}

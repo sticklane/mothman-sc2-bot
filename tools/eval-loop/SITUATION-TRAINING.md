@@ -2634,6 +2634,31 @@ removes those units. This experiment is off by default. Check the
 first changed command separately from the first change in estimated
 input count. A cheaper selection can let the next Move interrupt fire.
 
+### Can a marching group shoot while the camera is busy?
+
+Run the production command above with the following start file and
+replace `production_fights.json` with `regroup_fights.json`. Use an empty
+directory for each snapshot.
+
+```sh
+mkdir -p "$checks"
+printf '%s\n' '{"packed-mixed-3":[142.5,33.5],"secured-4":[142.5,33.5],"packed-nearby-5":[142.5,33.5]}' > "$checks/starts.json"
+```
+
+These synthetic drills put five Marines and a mobile tank at each
+site. The second site faces a Banshee, with a Marine escort in the
+four-site drill. Site three faces a tank push. Check the roster before
+the first shot. Recall and Tab can switch the tanks into siege mode
+while keeping the group selected. A Marine-only Move needs a portrait
+selection. A cheaper selection alone need not change the issued order.
+
+Compare the first repeated rally with the camera elsewhere. When the
+local forecast favors fighting and a weapon is ready in range, look
+for Attack-Move to the same point from just that group. Check the
+other groups' orders, shots, deaths and mining over the same window.
+Repeat the unchanged build to measure variation. Score the escorted
+case separately and check whether the tank push still wins.
+
 ### Did the fight start before anyone could select the squad?
 
 To give the bot time to select units, use the same formations with two

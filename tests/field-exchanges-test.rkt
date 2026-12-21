@@ -431,6 +431,19 @@
     (check-equal? (regroup rally #:foes 14) move)))
 
 (module+ test
+  (test-case "A marching wing can return fire at the same rally point with the camera at home"
+    (define rally '(39.0 . 135.0))
+    (define main '(batch-move (1 2 3 4 5 6 7 8 9 10) (39.0 . 135.0)))
+    (define move (list main (list 'batch-move '(30 31 32 33 34 35) rally)))
+    (define (march #:target [target rally] #:gap [gap 6.0] #:foes [foes 4] #:cooldown [cd 0.0])
+      (regroup target #:offscreen? #t #:gap gap #:foes foes #:cooldown cd))
+    (check-equal? (march)
+                  (list main (list 'batch-attack-pos '(30 31 32 33 34 35) rally)))
+    (check-equal? (march #:gap 10.0) move)
+    (check-equal? (march #:foes 14) move)
+    (check-equal? (march #:cooldown 9.0) move)
+    (check-equal? (march #:target '(142.5 . 33.5)) move))
+
   (test-case "An idle wing about to enter range can shoot while regrouping off camera"
     (define (depart gap foes)
       (regroup #f #:gap gap #:foes foes #:offscreen? #t))
