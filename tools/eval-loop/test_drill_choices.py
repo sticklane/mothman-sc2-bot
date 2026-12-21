@@ -1,6 +1,10 @@
+import csv
+import tempfile
 import unittest
+from pathlib import Path
 
 from choice_contacts import arc, consequences, evidence
+from choice_report import ability_rows, matched_report, matched_windows
 from drill_choices import (
     availability,
     compatible,
@@ -150,6 +154,75 @@ class ChoiceTests(unittest.TestCase):
         unknown = review(dict(self.d, evidence=None), idx)
         self.assertFalse(unknown["comparable"])
         self.assertFalse(any(p["review"] for p in unknown["peers"]))
+
+    def test_matched_exchanges_weight_windows_and_filter_partial_evidence(self):
+        local = dict(
+            self.d,
+            start_verified=True,
+            after=self.scene["after"],
+            key="local",
+            name="test",
+            front=1,
+            tick=100,
+            active_fronts=2,
+            outcome="loss",
+        )
+        a = dict(
+            self.scene,
+            key="a",
+            evidence=dict(self.scene["evidence"], actions=["attack_order"]),
+        )
+        b = dict(self.scene, key="b")
+        far = dict(self.scene, key="far", evidence=dict(self.scene["evidence"], gap=40))
+
+        def sample(*scenes):
+            return dict(local, **review(local, {("TvP", "field"): scenes}))
+
+        first = sample(a, b, far)
+        other = dict(sample(b), tick=200, phase="later", unlocated=[{}, {}])
+        for missing in [None, [None, None], [{"marine": 1}, {}]]:
+            self.assertFalse(list(matched_windows([dict(other, unlocated=missing)])))
+        with tempfile.TemporaryDirectory() as folder:
+            lines = matched_report(
+                Path(folder), [first, other, dict(first, start_verified=False)]
+            )
+            self.assertIn("| old | 2 | 2 | attack_order | 100.0% | 25.0% |", lines)
+            with (Path(folder) / "exchanges.csv").open() as stream:
+                records = list(csv.DictReader(stream))
+        self.assertEqual([float(r["weight"]) for r in records], [0.5, 0.5, 1.0])
+        self.assertEqual([r["game"] for r in records], ["a", "b", "b"])
+
+    def test_offer_order_and_receipt_stay_separate(self):
+        row = {
+            "key": "clip",
+            "name": "test",
+            "front": None,
+            "outcome": "win",
+            "expected": {"ids": [1442, 3687], "accepted": {"3687": 1}},
+        }
+        old = list(ability_rows([row]))
+        self.assertIsNone(old[1]["offered_samples"])
+        self.assertIsNone(old[1]["orders"])
+        self.assertEqual(old[1]["script_accepted"], 1)
+        row["availability"] = {
+            "actor_samples": 2,
+            "missing": 1,
+            "offers": {"1442": [100, 2]},
+            "receipts": {"3687": {"1": 1, "unknown": 1}, "23": {"83": 1}},
+        }
+        attack, specific, generic = ability_rows([row])
+        self.assertFalse(attack["expected"])
+        self.assertEqual((attack["orders"], attack["accepted"]), (1, 0))
+        self.assertEqual((specific["offered_samples"], specific["orders"]), (2, 0))
+        self.assertEqual(
+            (
+                generic["offered_samples"],
+                generic["orders"],
+                generic["accepted"],
+                generic["unknown_response"],
+            ),
+            (0, 2, 1, 1),
+        )
 
     def test_delayed_observation_cannot_label_an_earlier_order(self):
         snap = {

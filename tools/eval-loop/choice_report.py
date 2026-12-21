@@ -1,9 +1,140 @@
 """Write a drill review queue. Retain unsupported windows and the original verdict."""
 
 import csv
-from collections import Counter
+from collections import Counter, defaultdict
+from statistics import mean
 
 from choice_contacts import TECH, WINDOW
+
+
+def matched_windows(rows):
+    """Each local window gets one vote per pro patch, regardless of peer count."""
+    for r in rows:
+        if not r["comparable"] or not r["start_verified"] or not r["after"]:
+            continue
+        if r.get("phase") == "later":
+            missing = r.get("unlocated")
+            if not missing or len(missing) != 2 or any(u != {} for u in missing):
+                continue
+        for p in r["peers"]:
+            peers = [e for e in p["examples"] if e["aligned"]]
+            if peers:
+                yield r, p["patch"], peers
+
+
+def exchange_rows(groups):
+    for patch, pairs in groups.items():
+        for r, peers in pairs:
+            local = r["evidence"]
+            for e in peers:
+                pro = e["decisions"]
+                yield {
+                    "clip": r["key"],
+                    "drill": r["name"],
+                    "front": r["front"] or 1,
+                    "loop": r["tick"],
+                    "match": r["match"],
+                    "role": r["role"],
+                    "phase": r.get("phase", "start"),
+                    "active_fronts": r["active_fronts"],
+                    "outcome": r["outcome"],
+                    "patch": patch,
+                    "game": e["game"],
+                    "side": e["side"],
+                    "tick": e["tick"],
+                    "xy": e["xy"],
+                    "weight": 1 / len(peers),
+                    "our_orders": " ".join(local["actions"]),
+                    "pro_orders": " ".join(pro["actions"]),
+                    "our_products": " ".join(map(str, r["after"]["products"])),
+                    "pro_products": " ".join(map(str, e["after"]["products"])),
+                    "our_arc": local["arc"],
+                    "pro_arc": pro["arc"],
+                    "our_losses": r["after"]["deaths"][0],
+                    "their_losses": r["after"]["deaths"][1],
+                    "pro_losses": e["after"]["deaths"][0],
+                    "pro_enemy_losses": e["after"]["deaths"][1],
+                }
+
+
+def write_csv(path, data):
+    with path.open("w", newline="") as f:
+        for i, row in enumerate(data):
+            if not i:
+                writer = csv.DictWriter(f, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)
+
+
+def matched_report(out, rows):
+    groups = defaultdict(list)
+    for r, patch, peers in matched_windows(rows):
+        groups[patch].append((r, peers))
+    write_csv(out / "exchanges.csv", exchange_rows(groups))
+    lines = [
+        "",
+        "## Orders in comparable fights",
+        "",
+        "Each window has a recorded start loop and no known missing survivors locally. Both sides of the comparison have readable orders. Each window counts once per patch. We average the share of matching pro games showing each order within a window, then average across windows. Clips and games can recur. Rates describe recorded orders across mixed bot versions. They cannot establish which action was best.",
+        "",
+        "See exchanges.csv for the matching pro moments, angular spread, spell products and credited deaths during the same four seconds. Blank angles lack enough positions. An empty list of spell products leaves other abilities unknown.",
+        "",
+        "| Patch | Windows | Pro games | Order | Bot | Pro |",
+        "|---|---:|---:|---|---:|---:|",
+    ]
+    for patch, pairs in sorted(groups.items()):
+        games = {e["game"] for _, peers in pairs for e in peers}
+        for action in (
+            "attack_order",
+            "withdraw_order",
+            "approach_order",
+            "pursuit_order",
+            "focus_order",
+            "attack_move_attack",
+            "hold_link",
+            "mineral_redirect",
+        ):
+            bot = mean(action in r["evidence"]["actions"] for r, _ in pairs)
+            pro = mean(
+                mean(action in e["decisions"]["actions"] for e in peers)
+                for _, peers in pairs
+            )
+            lines.append(
+                f"| {patch} | {len(pairs)} | {len(games)} | {action} | {bot:.1%} | {pro:.1%} |"
+            )
+    return lines
+
+
+def ability_rows(rows):
+    """One row per starting front and exact ability ID. Preserve unknown samples."""
+    for r in rows:
+        spec = r["expected"] or {}
+        expected = {str(k) for k in spec.get("ids", [])}
+        accepted = {str(k): v for k, v in (spec.get("accepted") or {}).items()}
+        data = r.get("availability") or {}
+        offers = data.get("offers", {})
+        receipts = data.get("receipts", {})
+        for key in sorted(expected | offers.keys() | receipts.keys(), key=int):
+            first, count = offers.get(key, (None, 0))
+            responses = receipts.get(key, {})
+            yield {
+                "clip": r["key"],
+                "drill": r["name"],
+                "front": r["front"] or 1,
+                "outcome": r["outcome"],
+                "ability": key,
+                "expected": key in expected,
+                "script_accepted": accepted.get(key),
+                "actor_samples": data.get("actor_samples"),
+                "missing": data.get("missing"),
+                "first_offer_loop": first,
+                "offered_samples": count if data.get("actor_samples") else None,
+                "orders": sum(responses.values()) if "receipts" in data else None,
+                "accepted": responses.get("1", 0) if "receipts" in data else None,
+                "unknown_response": responses.get("unknown", 0)
+                if "receipts" in data
+                else None,
+            }
 
 
 def coverage(rows):
@@ -100,16 +231,21 @@ def inventory(rows):
         lines.append(
             f"* {label} with expected abilities {len(checks)} of {len(group)}. {wins} wins missed the receipt check. {losses} losses passed it."
         )
+    sampled = sum(
+        bool((r.get("availability") or {}).get("actor_samples")) for r in rows
+    )
+    lines.extend(
+        [
+            "",
+            f"SC2 sampled available abilities on {sampled} of {len(rows)} fronts. See abilities.csv for each expected, offered or issued ID. Blank samples mean unknown. A zero means no offer was observed in the samples. A successful response alone cannot establish an effective cast.",
+        ]
+    )
     return lines
 
 
 def write_report(out, rows, later):
-    with (out / "windows.csv").open("w", newline="") as f:
-        for i, row in enumerate(records(rows + later)):
-            if not i:
-                writer = csv.DictWriter(f, fieldnames=list(row))
-                writer.writeheader()
-            writer.writerow(row)
+    write_csv(out / "windows.csv", records(rows + later))
+    write_csv(out / "abilities.csv", ability_rows(rows))
     lines = [
         "# Tactical decision review",
         "",
@@ -169,5 +305,6 @@ def write_report(out, rows, later):
             f"* {name} ({len(readable)} windows) "
             + ", ".join(f"{k} {v}" for k, v in actions.most_common())
         )
+    lines.extend(matched_report(out, rows + later))
     lines.extend(inventory(rows))
     (out / "review.md").write_text("\n".join(lines) + "\n")
