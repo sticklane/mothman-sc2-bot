@@ -676,6 +676,22 @@ class OrderEvidence:
 
     ability_windows: list = field(default_factory=list)
     command_log: list = field(default_factory=list)
+    target_views: list = field(default_factory=list)
+
+    @staticmethod
+    def tile_visibility(raw, pos):
+        """Read the target center in the ordering player's current map."""
+        grid = getattr(getattr(raw, "map_state", None), "visibility", None)
+        if grid is None or grid.bits_per_pixel != 8:
+            return None
+        width, height = grid.size.x, grid.size.y
+        x, y = math.floor(pos.x), math.floor(pos.y)
+        if not (0 <= x < width and 0 <= y < height):
+            return None
+        pixels = grid.data
+        if len(pixels) != width * height:
+            return None
+        return pixels[y * width + x]
 
     async def sample_choices(self, obs, rpc, ws, protocol):
         """Read the local game's ability list before the bot gets this observation.
@@ -861,6 +877,15 @@ class OrderEvidence:
                 # A missing target or partial response must stay unattributed.
                 target = units.get(cmd.target_unit_tag)
                 target_type = target.unit_type if target is not None else None
+                if self.ability_windows and target is not None:
+                    self.target_views.append({
+                        "command": len(self.command_log) - 1,
+                        "type": target_type, "alliance": target.alliance,
+                        "display": target.display_type,
+                        "tile": self.tile_visibility(obs.raw_data, target.pos),
+                        "on_screen": getattr(target, "is_on_screen", None),
+                        "point": [round(target.pos.x, 2), round(target.pos.y, 2)],
+                    })
                 self.unit_targets[cmd.ability_id, target_type, code] += count
                 if (code == 1 and cmd.ability_id in (23, 3674) and target_type in DETECTOR_IDS
                         and target.alliance == 4 and target.display_type == 1):
@@ -919,7 +944,8 @@ class OrderEvidence:
             for (ability, unit_type, result), n in self.unit_targets.items()
         ]
         return {"p1_order_samples": list(self.samples.values()),
-                **({"p1_ability_windows": self.ability_windows, "p1_command_log": self.command_log}
+                **({"p1_ability_windows": self.ability_windows, "p1_command_log": self.command_log,
+                    "p1_target_views": self.target_views}
                    if self.ability_windows else {}),
                 "p1_unit_targets": targets,
                 **({"cloak_setup": self.cloak_setup,

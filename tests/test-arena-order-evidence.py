@@ -170,11 +170,20 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
             obs.game_loop = tick
             await self.ev.sample_choices(obs, rpc, None, protocol)
         self.assertEqual(sent, [31, 32, 31, 32])
+        pixels = bytearray(6 * 7)
+        pixels[5 * 6 + 4] = 1
+        obs.raw_data.map_state = NS(visibility=NS(bits_per_pixel=8, size=NS(x=6, y=7), data=bytes(pixels)))
         self.ev.record(self.state, [order(3753, 31)], [88])
         report = self.ev.report()
         groups = report["p1_ability_windows"][0]["groups"]
         self.assertEqual([g["available"] for g in groups], [(3753,), None])
         self.assertEqual(report["p1_command_log"], [[53, 3753, 88, [31], 92, False]])
+
+        view, = report["p1_target_views"]
+        self.assertEqual((view["command"], view["display"], view["tile"]), (0, 1, 1))
+        self.assertIsNone(self.ev.tile_visibility(obs.raw_data, NS(x=-0.5, y=0)))
+        obs.raw_data.map_state.visibility.data = b""
+        self.assertIsNone(self.ev.tile_visibility(obs.raw_data, NS(x=4, y=5)))
 
     def test_partial_response_does_not_assign_results_or_award_spell(self):
         self.ev.record(self.state, [order(3747, 31), order(23, 3, 4)], [1])

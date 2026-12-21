@@ -174,12 +174,34 @@ def availability(row, fight=None):
             for ability_id in g["available"]:
                 offered[ability_id].add(w["loop"])
     issued = defaultdict(Counter)
-    for tick, ability_id, result, actors, *_ in row.get("p1_command_log", []):
+    targets = {v["command"]: v for v in row.get("p1_target_views", [])}
+    targeting = Counter()
+    for index, (tick, ability_id, result, actors, *_) in enumerate(
+        row.get("p1_command_log", [])
+    ):
         if row["start_loop"] <= tick <= end and (
             tags is None or tags.intersection(actors)
         ):
             issued[ability_id][str(result) if result is not None else "unknown"] += 1
+            view = targets.get(index)
+            if view and view["alliance"] == 4:
+                targeting[
+                    ability_id, view["display"], view["tile"], view["on_screen"], result
+                ] += 1
     return {
+        "enemy_targets": [
+            {
+                "ability": a,
+                "display": d,
+                "tile": t,
+                "on_screen": on,
+                "response": r,
+                "orders": n,
+            }
+            for (a, d, t, on, r), n in targeting.items()
+        ]
+        if "p1_target_views" in row
+        else None,
         "actor_samples": known,
         "missing": unknown,
         "offers": {str(k): [min(v), len(v)] for k, v in offered.items()},

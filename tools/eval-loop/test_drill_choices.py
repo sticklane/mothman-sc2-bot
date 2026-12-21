@@ -273,3 +273,12 @@ class ChoiceTests(unittest.TestCase):
         self.assertEqual(result["offers"]["11"], [10, 1])
         self.assertEqual(result["missing"], 1)
         self.assertEqual(result["receipts"], {"11": {"88": 1}})
+        self.assertIsNone(result["enemy_targets"])
+        row["p1_target_views"] = [
+            {"command": i, "alliance": 4, "display": 1, "tile": 1, "on_screen": True}
+            for i in (0, 1)
+        ]
+        (first,) = availability(row, {"starting_tags": [[3]]})["enemy_targets"]
+        self.assertEqual(
+            (first["tile"], first["response"], first["orders"]), (1, 88, 1)
+        )
