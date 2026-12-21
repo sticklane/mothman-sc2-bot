@@ -1463,16 +1463,22 @@
        (define d (dist2d x y ax ay))
        (define f (if (> d reach) (/ reach d) 1.0))
        (values (+ x (* f (- ax x))) (+ y (* f (- ay y)))))
-     (define (clear? px py)
-       ;; SC2 can route around a Nexus in the opposite direction to the click.
+     (define (trace-flight ax ay)
+       (define-values (px py) (landing ax ay))
+       ;; SC2 may detour to either side of a structure. Estimate exposure
+       ;; at the last clear point instead of inside an unreachable footprint.
        (define steps (max 1 (exact-ceiling (/ (dist2d x y px py) 0.5)))) ; physics: half-tile path samples
-       (for/and ([i (in-range 1 (add1 steps))])
-         (define sx (+ x (* (/ i steps) (- px x))))
-         (define sy (+ y (* (/ i steps) (- py y))))
-         (and (or (not walk) (grid-cell-positive? (walk (exact-floor sx) (exact-floor sy))))
-              (bypass-point-clear-of-structures? fp sx sy))))
-     (define-values (px py) (landing tx ty))
-     (define direct? (clear? px py))
+       (let loop ([i 1] [last-x x] [last-y y])
+         (define f (/ i steps))
+         (define sx (+ x (* f (- px x))))
+         (define sy (+ y (* f (- py y))))
+         (cond
+           [(or (and walk (not (grid-cell-positive? (walk (exact-floor sx) (exact-floor sy)))))
+                (not (bypass-point-clear-of-structures? fp sx sy)))
+            (values last-x last-y #f)]
+           [(= i steps) (values px py #t)]
+           [else (loop (add1 i) sx sy)])))
+     (define-values (px py direct?) (trace-flight tx ty))
      (cond
        [(and direct? (not (fp-grid-nearest ground px py radius #:pred miner?)))
         (values tx ty)]
@@ -1498,8 +1504,8 @@
         ;; a known losing trade just to get an unobstructed flight.
         (define score (if direct? (impact px py) (min 0.0 (impact px py))))
         (define (try! ax ay keep?)
-          (define-values (ex ey) (landing ax ay))
-          (when (clear? ex ey)
+          (define-values (ex ey clear?) (trace-flight ax ay))
+          (when clear?
             (define cost (exposure ex ey))
             (define net (impact ex ey))
             ;; A shorter route past the army can run into a second group of

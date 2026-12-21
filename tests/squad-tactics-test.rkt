@@ -253,6 +253,18 @@
      (define by (+ y (- y 60.0)))
      (define-values (dx dy) (steer 8 workers enemies (list (mk-bldg 2000 'nexus bx by))))
      (check-true (> (d2 dx dy bx by) 2.9))
+     ;; A packed evacuation has no risk-free direction. A nominally empty
+     ;; landing inside the Nexus would still strand the Nova among miners.
+     (define evacuation
+       (append (for/list ([i (in-range 10)])
+                 (mk-unit (+ 3200 i) 'probe 60.0 (+ 59.5 (* 0.1 i))))
+               (for/list ([i (in-range 9)])
+                 (define a (* (+ i 2) (/ pi 6)))
+                 (mk-unit (+ 3300 i) 'probe (+ 60.0 (* 2.8 (cos a))) (+ 60.0 (* 2.8 (sin a)))))))
+     (define-values (ex ey)
+       (steer 12 evacuation (list (mk-unit 4100 'roach 68.0 60.0))
+              (list (mk-bldg 2010 'nexus 64.0 60.0))))
+     (check-true (> (d2 ex ey 64.0 60.0) 2.9))
      ;; A lone exposed worker does not justify abandoning a profitable hit.
      (define-values (px py)
        (steer 16 (list (mk-unit 3011 'probe 57.6 56.0)) enemies '()))
