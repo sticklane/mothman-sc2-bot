@@ -1825,14 +1825,41 @@
      sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-hatchery? intents
      (attention-feedback-spm-rolling-60s (attention-controller-last-feedback ctrl))))
 
+  ;; A guard at home can already receive minimap orders while its
+  ;; reinforcement is still unselectable. Use the squad's existing
+  ;; camera visit to pick up that unit. The usual fixation, binding
+  ;; and order checks still apply after the jump.
+  (define defense-source
+    (and fp-live-units?
+         (for/or ([it (in-list intents)])
+           (and (eq? (intent-cmd-squad-or-group-id it) 'home-defense)
+                (= (intent-cmd-ability-id it) 23) ; sc2-constant: attack
+                (not (intent-cmd-queue? it))
+                (eq? (effective-intent-locality it) 'minimap-coarse)
+                (for/or ([t (in-list (intent-cmd-unit-tags it))]) (set-member? pre-bound t))
+                (for/or ([t (in-list (intent-cmd-unit-tags it))]
+                         #:unless (set-member? pre-bound t))
+                  (define-values (x y ok?)
+                    (fp-rec-xy (hash-ref (frame-perception-ally-by-tag fp) t #f)))
+                  (and ok? (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y)))
+                       (cons x y)))))))
+  (define defense-bids
+    (if defense-source
+        (for/list ([bid (in-list explicit-cam-bids)])
+          (if (and (eq? (camera-bid-region-id bid) 'home-defense)
+                   (camera-bid-urgent-crisis? bid)
+                   (not (field-camera-bid? bid)))
+              (struct-copy camera-bid bid [focus-x (car defense-source)] [focus-y (cdr defense-source)])
+              bid))
+        explicit-cam-bids))
   (define normalized-explicit-bids
     (let-values ([(pbind-bids other-bids)
                   (partition (lambda (b)
                                (and (camera-bid? b)
                                     (eq? (camera-bid-region-id b) 'producer-bind-glance)))
-                             explicit-cam-bids)])
+                             defense-bids)])
       (cond
-        [(null? pbind-bids) explicit-cam-bids]
+        [(null? pbind-bids) defense-bids]
         [else
          (define sorted-pb (sort pbind-bids > #:key camera-bid-salience))
          (define b0 (car sorted-pb))

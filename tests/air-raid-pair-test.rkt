@@ -55,6 +55,29 @@
   (and (member 268 tags) (member 270 tags) (= ability 23)
        (or (= target 272) (and (< x 42) (> y 143)))))
 
+(test-case "Visit the missing Stalker before its first off-screen intercept"
+  (define selected? #f)
+  (define saw-partial? #f)
+  (define (observe frame x y fix? intents explicit orders sync tour result)
+    (when (>= frame 4980)
+      (define groups
+        (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback result)))
+      (define defense (hash-ref groups 3 '()))
+      (when (and (memv 270 defense) (not (memv 268 defense)))
+        (set! saw-partial? #t))
+      (when (and fix? (in-fairplay-viewport? x y 93.0 97.0))
+        (set! selected? #t))
+      (unless selected?
+        (check-false (memv 268 defense))
+        (for ([c (in-list (fairplay-step-result-wire-unit-commands result))])
+          (check-false (memv 268 (fairplay-unit-cmd-unit-tags c)))))))
+  (define commands
+    (parameterize ([current-attention-observer observe])
+      (trial 37.0 44 139 'clear)))
+  (check-true saw-partial?)
+  (check-true selected?)
+  (check-true (ormap intercept? commands)))
+
 (for* ([cam '(37.0 92.0)] [mode '(main natural both banshee)])
   (test-case (format "The air defense pair reaches the wire with camera ~a and ~a" cam mode)
     (define commands (trial cam 44 139 mode))

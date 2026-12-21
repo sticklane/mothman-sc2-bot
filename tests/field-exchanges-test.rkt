@@ -439,6 +439,70 @@
     (check-equal? (regroup rally #:foes 14) move)))
 
 (module+ test
+  (test-case "Only the assigned wall guard needs the periodic door check"
+    (define (visit? frame door [order 0])
+      (define fp (build-frame-perception frame (units 1 157 45.0 'zealot 100.0 order)
+                                         '() '() '() #:race 'Protoss))
+      (define guard (squad-view 'home-defense 'stage '(157) #f 45.0 80.0 2.0 #f))
+      (for/or ([r (compute-squad-camera-requests fp (list guard) #f
+                                                #:nav-meta (hasheq 'choke-door-tag door))])
+        (eq? (camera-salience-request-squad-id r) 'home-defense)))
+    (check-false (visit? 440 #f))
+    (check-false (visit? 444 158))
+    (check-true (visit? 448 157))
+    (check-false (visit? 452 157))
+    (check-true (visit? 540 157))
+    (check-false (visit? 632 157 18)))
+
+  (test-case "A reinforcement rally lets a visible escort close a short gap to a lone raider"
+    (define (issue #:gap [gap 6.7] #:commit? [commit? #t] #:cooldown [cd 0.0]
+                   #:withdraw? [withdraw? #f] #:camera [camera 48.0]
+                   #:air [air 'banshee] #:cloak [cloak 0] #:mixed? [mixed? #f])
+      (define sid 'reinforce-staging)
+      (define reg (make-squad-registry))
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define tags '(1 2 3 4 5 6 10 11 12 13 14))
+      (define left (delay commit?))
+      (define right (delay #f))
+      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hasheq 'cohort-retreat-sids (if withdraw? (list sid) '())
+                         'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
+                                                          (values t (if (< t 10) left right)))))))
+      (set-squad-record-state! sq 'regroup)
+      (set-squad-record-anchor-x! sq 45.0)
+      (set-squad-record-anchor-y! sq 74.0)
+      (define fp
+        (build-frame-perception
+         344 (append (for/list ([u (units 5 1 45.0 'marine 45.0)])
+                       (hash-set u 'weapon-cooldown-frames cd))
+                     (units 1 6 43.0 'siege-tank 175.0)
+                     (units 5 10 112.0 'marine 45.0))
+         '() (append (list (hash-set* (car (units 1 100 (+ 45.0 gap) air 140.0))
+                                      'flying? #t 'cloak cloak))
+                     (if mixed? (units 1 101 49.0 'marine 45.0) '())
+                     (units 5 110 116.0 'marine 45.0))
+         '() #:race 'Terran))
+      (for/list ([b (in-list
+                     (step-squad-micro!
+                      reg (make-squad-ability-state) fp
+                      (list (squad-view sid 'regroup tags #f 76.0 80.0 10.0 #f))
+                      (make-default-fairplay-tactical-budget
+                       #:frame 344 #:cam-x camera #:cam-y 80.0 #:focused-squad-id sid
+                       #:max-onscreen-batches 1 #:max-offscreen-batches 0)
+                      (make-order-ledger)))]
+                 #:when (eq? (tactical-command-batch-kind b) 'batch-attack-unit))
+        (cons (tactical-command-batch-target-tag b) (sort (tactical-command-batch-unit-tags b) <))))
+    (check-equal? (issue) '((100 1 2 3 4 5)))
+    (check-equal? (issue #:gap 9.0) '())
+    (check-equal? (issue #:commit? #f) '())
+    (check-equal? (issue #:withdraw? #t) '())
+    (check-equal? (issue #:cooldown 12.0) '())
+    (check-equal? (issue #:air 'overlord) '())
+    (check-equal? (issue #:camera 36.0) '())
+    (check-equal? (issue #:cloak 1) '())
+    (check-equal? (issue #:mixed? #t) '()))
+
   (test-case "A routine rally through a firing line lets the deploying tank's escort shoot"
     (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup]
                     #:second-tank? [second? #f] #:escort [escort 16]

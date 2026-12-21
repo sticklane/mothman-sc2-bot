@@ -717,7 +717,8 @@
          (let-values ([(ux uy) (uh-xy u cx cy)])
            (point-in-budget-viewport? budget ux uy)))))
 
-(define stranded-cam-last-ht (make-hasheqv))
+;; Door checks use a fresh (role . tag) pair on every observation.
+(define stranded-cam-last-ht (make-hash))
 (define stranded-cam-pending-ht (make-hasheqv))
 (define stranded-cam-known-xy #f)
 (define stranded-cam-last-global-frame -9999) ; governor-param: -9999 initial frame sentinel
@@ -912,7 +913,7 @@
          (define du (fp-ally-unit-by-tag fp dt))
          (define-values (dx0 dy0) (if du (uh-xy du (squad-view-centroid-x sv) (squad-view-centroid-y sv))
                                       (values (squad-view-centroid-x sv) (squad-view-centroid-y sv))))
-         (if (and du
+         (if (and du (or (not (hash? nav-meta)) (eqv? dt (hash-ref nav-meta 'choke-door-tag #f)))
                   (not (equal? (hash-ref du 'order-ability-id 0) 18)) ; physics: SC2 18 HOLD_POSITION
                   (>= (- frame (hash-ref stranded-cam-last-ht (cons 'choke-door dt) -9999)) 90)) ; pro-data: 90f door check cd
              (begin
@@ -4670,6 +4671,12 @@
        (not (eq? (sim-verdict-recommended-action verdict) 'commit))
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 
+(define (cohort-withdrawing? nav-meta sid)
+  (and (hash? nav-meta)
+       (or (eq? (hash-ref nav-meta 'cohort-retreat-latched? #f) #t)
+           (let ([cs (hash-ref nav-meta 'cohort-retreat-sids '())])
+             (and (list? cs) (not (not (memq sid cs))))))))
+
 (define (field-plans nav-meta sid)
   (define fields (and (hash? nav-meta) (hash-ref nav-meta 'field-fights #f)))
   (and fields (hash-ref fields sid #f)))
@@ -4841,10 +4848,7 @@
     (and (eq? st 'retreat)
          (memq sid '(main-army home-defense))
          (or early-wipe-disengage-off?
-             (and (hash? nav-meta)
-                  (or (eq? (hash-ref nav-meta 'cohort-retreat-latched? #f) #t)
-                      (let ([cs (hash-ref nav-meta 'cohort-retreat-sids '())])
-                        (and (list? cs) (not (not (memq sid cs)))))))
+             (cohort-withdrawing? nav-meta sid)
              (and v-off-pre
                   (or (fl< (sim-verdict-trade-ratio v-off-pre) 0.65) ; governor-param: <0.65x losing frontal charge triggers unified cohort retreat
                       (fl< (sim-verdict-surviving-value-frac v-off-pre) 0.35)))))) ; governor-param: <35% survival triggers unified cohort retreat
@@ -6826,6 +6830,14 @@
             (try-emit!
              (tactical-command-batch sid 'viewport-box #t kind ab-sym local-tags 0 eff-tx eff-ty #f)))]
          [(or (= (squad-record-last-offscreen-frame sq) frame)
+              ;; A camera visit can make the missing defender selectable
+              ;; after the first intercept failed. Retry the same minimap
+              ;; order while idle. The controller prices committed clicks.
+              (and defending-breach? (eq? kind 'batch-attack-pos)
+                   (not (outside-intercept? eff-tx eff-ty))
+                   (fl= (quantize-minimap eff-tx) (squad-record-last-offscreen-x sq))
+                   (fl= (quantize-minimap eff-ty) (squad-record-last-offscreen-y sq))
+                   (for/or ([t (in-list tags)]) (not (unit-busy-in-fp? fp t))))
               (>= (- frame (squad-record-last-offscreen-frame sq))
                   (if (eq? ab-sym 'urgent-retreat)
                       OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES
@@ -9888,9 +9900,10 @@
                 (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                                    (cdr intercept) (fp-entry-tag foe) #f #f #f)))))
           (when (and (> rem 0) (pair? rem-units))
-       ;; A second contact can put the parent squad in retreat. Honor the
-       ;; local exchange only while this wing already has a shot.
-       (define (hold-field? units)
+       ;; A second contact can put the parent squad in retreat. Require
+       ;; an immediate shot to interrupt a withdrawal. During an ordinary
+       ;; rally a ground escort can step into range of a visible raider.
+       (define (hold-field? units [raider #f])
          (define plans (field-plans nav-meta sid))
          (define local (and plans (force plans)))
          (define plan (and local (hash-ref local (uh-tag (car units)) #f)))
@@ -9898,7 +9911,19 @@
               (for/and ([u (in-list units)]) (eq? plan (hash-ref local (uh-tag u) #f)))
               (for/or ([p (in-hash-values local)]) (not (eq? p plan)))
               (for/or ([u (in-list units)])
-                (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t))
+                (if raider
+                    (and (not (uh-flying? u))
+                         (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+                         (let-values ([(x y) (uh-xy u scx scy)])
+                           (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+                           (define step (fl* (sim-unit-profile-speed p)
+                                             (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS)))
+                           (and (can-unit-attack-entry? u raider x y)
+                                (weapon-in-reach?
+                                 p (fp-entry-sym raider) #t
+                                 (+ (sqr (- (fp-entry-x raider) x)) (sqr (- (fp-entry-y raider) y)))
+                                 0.0 (fl+ (effective-weapon-range p #t ally-upgrades) step)))))
+                    (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t)))
               (force plan)))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
@@ -9913,8 +9938,21 @@
                                                 #:nav-meta nav-meta))
           (define tx (if convoy-pace-r (vector-ref convoy-pace-r 0) base-tx))
           (define ty (if convoy-pace-r (vector-ref convoy-pace-r 1) base-ty))
-          (try-emit-point! 'batch-move 'move (map uh-tag rem-units) tx ty
-                           #:regroup? (not convoy-pace-r))]
+          (define raider
+            (and (eq? sid 'reinforce-staging) (not convoy-pace-r)
+                 (not early-wipe-disengage-arg?) (not (cohort-withdrawing? nav-meta sid)) (null? hazards)
+                 (pair? enemy-entries) (null? (cdr enemy-entries))
+                 (let ([e (car enemy-entries)])
+                   (and (fp-entry-air? e) (live-weapon-contact? e)
+                        (unit-can-hit-ground? (fp-entry-unit e))
+                        (positive? (fp-entry-tag e))
+                        (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                        (hold-field? rem-units e) e))))
+          (if raider
+              (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                                 (map uh-tag rem-units) (fp-entry-tag raider) #f #f #f))
+              (try-emit-point! 'batch-move 'move (map uh-tag rem-units) tx ty
+                               #:regroup? (not convoy-pace-r)))]
 
          [(retreat)
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally
@@ -9989,10 +10027,7 @@
                 near-enemy-e))
           (define cohort-retreat-on?
             (or early-wipe-disengage-latched?
-                (and (hash? nav-meta)
-                     (or (eq? (hash-ref nav-meta 'cohort-retreat-latched? #f) #t)
-                         (let ([cs (hash-ref nav-meta 'cohort-retreat-sids '())])
-                           (and (list? cs) (not (not (memq sid cs)))))))
+                (cohort-withdrawing? nav-meta sid)
                 (and ret-has-home-base-pre?
                      retreating-from-artillery?
                      ret-verdict-pre
