@@ -153,11 +153,12 @@
 (module+ test
   (test-case "A free reinforcement group can rally without pulling the last group out of combat"
     (define main '(batch-attack-unit 1 2 3 4 5 6 7))
-    (check-equal? (separate-orders 2 1 #:rally 4)
-                  (list main '(batch-move 14 15 16 17)))
-    (for ([foes '(0 14)])
-      (check-not-false (member '(batch-move 10 11 12 13 14 15 16 17)
-                               (separate-orders 2 foes #:rally 4)))))
+    (for ([survivors '((14 15) (14 15 16) (14 15 16 17))])
+      (define (orders-for foes) (separate-orders 2 foes #:rally (length survivors)))
+      (check-equal? (orders-for 1) (list main (cons 'batch-move survivors)))
+      (for ([foes '(0 14)])
+        (check-not-false (member (append '(batch-move 10 11 12 13) survivors)
+                                 (orders-for foes))))))
 
   (test-case "A retreat stays a Move even when the wing could fire en route"
     (define b (last (separate-orders 2 0 #:raw? #t)))
@@ -271,7 +272,7 @@
                     #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
                     #:camera [camera #f] #:emergency? [emergency? #f]
                     #:crossing [crossing #f] #:report [report void]
-                    #:lead [lead #f] #:previous [previous #f])
+                    #:lead [lead #f] #:previous [previous #f] #:wing [shooters #f])
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
       (when emergency?
@@ -289,7 +290,7 @@
       (set-squad-record-state! sq 'retreat)
       (set-squad-record-anchor-x! sq (if crossing 105.0 34.0))
       (set-squad-record-anchor-y! sq (if crossing 80.0 130.0))
-      (define wing (units 5 1 45.0 'marine 45.0))
+      (define wing (or shooters (units 5 1 45.0 'marine 45.0)))
       (define fp
         (build-frame-perception
          344 (append (if lead (cons lead (cdr wing)) wing)
@@ -317,6 +318,20 @@
               #:crossing (units 5 100 51.2 'marine 45.0)
               #:previous (and old-x (units 5 100 old-x 'marine 45.0))))
     (define leave '((batch-move 1 2 3 4 5)))
+    (define (volley sym gap #:target [target 100] #:winning? [winning? #t]
+                    #:emergency? [emergency? #f])
+      (define shooters
+        (for/list ([u (units 5 1 45.0 sym 80.0 23)])
+          (hash-set* u 'order-target-id target 'engaged-target-tag target
+                     'weapon-cooldown-frames 12.0)))
+      (depart winning? #t gap #:camera 45.0 #:wing shooters #:emergency? emergency?
+              #:crossing (units 1 100 (+ 45.0 gap) sym 80.0)))
+    (for ([sym '(marine hydralisk)] [edge '(5.3 5.7)])
+      (check-equal? (volley sym edge) '() "Keep firing across a camera handoff")
+      (check-equal? (volley sym edge #:winning? #f) leave)
+      (check-equal? (volley sym edge #:emergency? #t) leave)
+      (check-equal? (volley sym edge #:target 110) leave)
+      (check-equal? (volley sym 3.0) leave "Still kite when the target stays in range"))
     (check-equal? (withdraw 51.7) '())
     (check-equal? (withdraw #f) leave)
     (check-equal? (withdraw 51.2) leave)

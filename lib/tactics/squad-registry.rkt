@@ -4113,7 +4113,9 @@
         (cond
           [(and (pair? tags) (contact? e))
            (set! sites (cons (cons e tags) sites))]
-          [(and reinforcements? (>= (length tags) 4)) ; pro-data: full reinforcement cohort
+          ;; A pair of survivors can still pull another fight home on
+          ;; the shared key. A lone straggler is not a rally group.
+          [(and reinforcements? (pair? tags) (pair? (cdr tags)))
            (set! rally-groups (cons e rally-groups))]))
       (for ([site (in-list sites)])
         (define anchor (car site))

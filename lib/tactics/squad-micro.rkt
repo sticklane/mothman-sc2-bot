@@ -6626,6 +6626,25 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
+;; The camera may leave before the next volley. Preserve an active
+;; attack on the last ranged opponent when a shared kite step would
+;; put the entire group out of reach in a favorable exchange.
+(define (keep-field-volley? units enemies kx ky upgrades)
+  (and (pair? enemies) (null? (cdr enemies))
+       (let ([e (car enemies)])
+         (and (not (melee-enemy-entry? e))
+              (for/and ([u (in-list units)])
+                (define-values (x y) (uh-xy u kx ky))
+                (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+                (define g (effective-weapon-range p #f upgrades))
+                (define a (effective-weapon-range p #t upgrades))
+                (define (in-reach? x y)
+                  (weapon-in-reach? p (fp-entry-sym e) (fp-entry-air? e)
+                                    (+ (sqr (- x (fp-entry-x e))) (sqr (- y (fp-entry-y e)))) g a))
+                (and (eqv? (hash-ref u 'engaged-target-tag #f) (fp-entry-tag e))
+                     (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack
+                     (in-reach? x y) (not (in-reach? kx ky))))))))
+
 ;; An idle line can acquire a closing enemy before the next micro step.
 ;; Recheck on each observation. Never issue a shot on projected range.
 (define (closing-into-range? fp ee p x y reach-g reach-a)
@@ -8137,7 +8156,7 @@
                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag core-u) ex ey)])]))))
 
      ;; Shared two-cohort stutter-step + inward siege/capital dive + caster/artillery rear-leash emitter for active combat
-     (define (emit-stutter-engage! raw-pool [pos-ctx-arg #f])
+     (define (emit-stutter-engage! raw-pool [pos-ctx-arg #f] #:holding-field? [holding-field? #f])
        ;; W65-P0-1 (#5187372/#5187373/#5187628):
        ;; 1) Detect known/suspected burrowed Widow Mines or Lurkers (visible, recently seen, or OWM)
        ;;    and collect ALL mobile detectors (observer/overseer/raven) for forward escort!
@@ -9290,8 +9309,10 @@
                        (for/and ([u (in-list final-cooling-units)])
                          (memq (uh-sym u) '(stalker adept immortal)))
                        (battery-kite-waypoint fp enemy-entries mcx mcy kx ky SHARED-KITE-STEP-TILES))))
-            (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
-                             (if step (car step) kx) (if step (cdr step) ky))]))
+            (unless (and holding-field? (not step) (fl= kx kx0) (fl= ky ky0)
+                         (keep-field-volley? final-cooling-units enemy-entries kx ky ally-upgrades))
+              (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
+                               (if step (car step) kx) (if step (cdr step) ky)))]))
 
        (when (and (> rem 0) (pair? unloaded-escort-prisms))
          (define non-prism-pool
@@ -10209,7 +10230,7 @@
                                         (frame-perception-ally-all-grid fp)
                                         scx scy SIM-ENGAGE-HORIZON-TILES
                                         (lambda (ae _) (memq (owner-lookup (fp-entry-tag ae)) sids)))))))))
-             (emit-stutter-engage! rem-units)]
+             (emit-stutter-engage! rem-units #:holding-field? #t)]
             [(and has-anchored-siege?
                   (not early-wipe-disengage-latched?)
                   (not cohort-retreat-on?)
