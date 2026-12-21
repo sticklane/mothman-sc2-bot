@@ -146,6 +146,7 @@
       (for/list ([id (in-range 300 310)])
         (hash 'id id 'type 'zergling 'x 33.0 'y (+ 37.5 (* 0.5 (- id 300))) 'hp 35)))
     (define walking (make-hasheqv))
+    (define departed (make-hasheqv))
     (define saved (make-hasheqv))
     (for ([f (in-range 7000 7316 4)])
       (define workers
@@ -153,7 +154,13 @@
           (define dest (hash-ref walking id #f))
           (define patch (hash-ref saved id #f))
           (hash 'id id 'type 'probe 'hp 20 'shield 20 'max-hp 20 'max-shield 20
-                'x (if (and patch (= f 7312)) 75.0 36.0) 'y (+ 37.25 (* 0.5 (- id 100)))
+                'x (cond [(and patch (= f 7312)) 75.0]
+                         [(and dest (or (eq? mode 'jam) (and (eq? mode 'partial) (even? id))))
+                          ;; Move about one worker speed, then jam at the ramp or keep going.
+                          (min (if (eq? mode 'jam) 42.0 70.0)
+                               (+ 36.0 (* 0.15 (- f (hash-ref departed id)))))]
+                         [else 36.0])
+                'y (+ 37.25 (* 0.5 (- id 100)))
                 'order-ability-id (cond [patch 298] [dest 16] [else 3666])
                 'order-target-x (and dest (car dest)) 'order-target-y (and dest (cdr dest))
                 'order-target-id (or patch (if dest 0 8000)))))
@@ -167,7 +174,11 @@
               'enemy-x 140.0 'enemy-y 140.0 'natural-x 70.0 'natural-y 40.0
               'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
               'expansion-pads '((40.0 . 40.0) (70.0 . 40.0))
-              'ally-buildings bases 'mineral-patches minerals 'ally-units workers 'enemy-units enemies))
+              'ally-buildings bases
+              ;; Live observations can reorder the same patches after a click.
+              'mineral-patches (if (and (eq? mode 'jam) (positive? (hash-count saved)))
+                                   (reverse minerals) minerals)
+              'ally-units workers 'enemy-units enemies))
       (define result (step-live-bot-runtime! rt obs))
       (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))]
              [id (in-list (fairplay-unit-cmd-unit-tags cmd))]
@@ -177,11 +188,15 @@
            (check-false (hash-has-key? saved id) "Do not interrupt the mineral walk")
            (define x (fairplay-unit-cmd-target-x cmd))
            (when (< (abs (- x 70)) 3)
+             (hash-ref! departed id f)
              (hash-set! walking id (cons x (fairplay-unit-cmd-target-y cmd))))]
           [(3666)
            (define patch (fairplay-unit-cmd-target-unit-tag cmd))
            (when (<= 9000 patch 9007)
              (check-true (hash-has-key? walking id))
+             (when (eq? mode 'partial) (check-true (odd? id)))
+             (when (eq? mode 'jam)
+               (check-true (> (- f (hash-ref departed id)) 48) "Wait for the moving group to stall"))
              (check-false (hash-has-key? saved id))
              (check-true (< f 7312))
              (hash-set! saved id patch))])))
@@ -191,6 +206,8 @@
     (check-true (positive? (hash-count walking)))
     (hash-count saved))
   (check-equal? (exercise-retry 'clear) 12)
+  (check-equal? (exercise-retry 'partial) 6)
+  (check-equal? (exercise-retry 'jam) 12)
   (check-equal? (exercise-retry 'blocked) 0)
   (check-equal? (exercise-retry 'depleted) 0))
 

@@ -2090,6 +2090,9 @@
                     (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay))))
          (define-values (vp-tags vp-actor-withheld)
            (partition selectable? (intent-cmd-unit-tags it)))
+         ;; A remote gather needs the same source selection whether it
+         ;; comes from saturation or a tactical mineral walk. Otherwise
+         ;; the camera keeps visiting the unbound workers indefinitely.
          (define stage-xfer-tags
            (if (and (not in-vp?)
                     is-gather-it?
@@ -2097,14 +2100,13 @@
                     fix-now?
                     has-xy?
                     (> frame 0) ; physics: >0 loop guard against frame-0 worker splits
-                    (eq? (intent-cmd-source it) 'macro-sat)
                     (not (intent-cmd-queue? it)))
                (filter
                 (lambda (t)
                   (and (not (fp-phantom-in-transit-tag? t))
                        (not (set-member? post-bound-tags-set t))
                        (let ([e (hash-ref post-ally-bt t #f)])
-                         (and e
+                         (and (memq (fp-rec-sym e) '(scv probe drone))
                               (let-values ([(ux uy uok?) (fp-rec-xy e)])
                                 (and uok?
                                      (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0) ; physics: 23x15 on-screen source worker inset

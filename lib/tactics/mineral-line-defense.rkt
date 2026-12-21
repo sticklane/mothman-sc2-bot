@@ -126,6 +126,7 @@
   #:transparent)
 
 (struct escape-attempt (order origin previous) #:transparent)
+(struct crossing-sample (order x y frame) #:transparent)
 
 (struct worker-rush-surround-result
   (injured-pull-wset         ;; mutable-seteqv of injured pulled-back defender worker tags
@@ -325,6 +326,7 @@
     (hash-remove! l2s 'v2-raid-evac-last-frame)
     (hash-remove! l2s 'v2-raid-prev-worker-pos-ht)
     (hash-remove! l2s 'raid-move-origins)
+    (hash-remove! l2s 'raid-crossings)
     (hash-remove! l2s 'v2-recent-worker-death-sites)
     (hash-remove! l2s 'v2-mine-quarantine-ht)
     (hash-remove! l2s 'v2-recent-dropship-near-th-ht)
@@ -1148,6 +1150,21 @@
   ;; must come from admitted moves. A change of position or raid drops
   ;; the history, so a worker can use a clear route again after moving.
   (define attempts (hash-ref! raid-evac-l2s 'raid-move-origins make-hasheqv))
+  ;; A worker can leave its origin and then get pinned at the exit.
+  ;; Carry the sample forward only while following the same issued move.
+  (define previous-crossings (hash-ref raid-evac-l2s 'raid-crossings #hasheqv()))
+  (define crossings (make-hasheqv))
+  (hash-set! raid-evac-l2s 'raid-crossings crossings)
+  (define (pinned? wid order x y w)
+    (define prior (hash-ref previous-crossings wid #f))
+    (define sample
+      (if (and prior (eq? order (crossing-sample-order prior))
+               (<= (dist2d x y (crossing-sample-x prior) (crossing-sample-y prior))
+                   (* 2.0 (unit-collision-radius (canon-unit-sym w))))) ; physics: one worker diameter
+          prior
+          (crossing-sample order x y frame)))
+    (hash-set! crossings wid sample)
+    (>= (- frame (crossing-sample-frame sample)) (SC2-SECONDS->FRAMES worker-retry-sec)))
   (define (at-origin? w attempt)
     (define origin (escape-attempt-origin attempt))
     (<= (dist2d (hash-ref w 'x) (hash-ref w 'y) (vector-ref origin 0) (vector-ref origin 1))
@@ -2834,13 +2851,21 @@
              (hash-remove! rel-def-ht wid)))
          ;; A MOVE can stall in a crowd. Retry toward the same base with
          ;; a mineral walk only after a confirmed MOVE and a clear route.
-         (define walk-tags '())
-         (define walk-patch
-           (delay
-             (and (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) (vector-ref bmeta 6))
-                  (for/first ([mp (in-list (hash-ref patches-by-hall dst-xy '()))]
-                              #:when (usable-patch? mp dx-tgt dy-tgt))
-                    mp))))
+         (define walk-batches (make-hasheq))
+         (define melee? (delay (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) (vector-ref bmeta 6))))
+         (define walk-targets (make-hash))
+         ;; Observation order changes during a camera visit. Prefer the
+         ;; near side of the line with a stable tie break.
+         (define (walk-patch hall)
+           (hash-ref! walk-targets hall
+             (lambda ()
+               (for/fold ([best #f] [cost +inf.0] #:result best)
+                         ([mp (in-list (hash-ref patches-by-hall hall '()))]
+                          #:when (usable-patch? mp (car hall) (cdr hall)))
+                 (define d (dist2d thx thy (hash-ref mp 'x) (hash-ref mp 'y)))
+                 (if (or (< d cost) (and (= d cost) (< (hash-ref mp 'id) (hash-ref best 'id))))
+                     (values mp d)
+                     (values best cost))))))
          (define clear-halls
            (delay (for/list ([th (in-list (safer-adj-ths-for tid thx thy))])
                     (cons (hash-ref th 'x) (hash-ref th 'y)))))
@@ -2881,6 +2906,7 @@
                 ;; A confirmed move into new fire cannot wait for the
                 ;; normal group retry, even when the new shelter is near.
                 (define active (and (not clearing?) (active-destination w tid)))
+                (define stalled-crossing? (and active in-danger-zone? (pinned? wid wv wx wy w)))
                 (define cut-off?
                   (and active in-danger-zone?
                        (route-exposed? wx wy (hash-ref w 'order-target-x) (hash-ref w 'order-target-y)
@@ -2915,7 +2941,7 @@
                                   (clear? x y))
                              (and (not (clear? dx-tgt dy-tgt)) (safe-exit? x y clear?))))))
                 (define due-cmd?
-                  (and retry? in-danger-zone? (not crossing?)
+                  (and retry? in-danger-zone? (or (not crossing?) stalled-crossing?)
                        ;; A nearby idle worker has arrived. A miner with an
                        ;; active shuttle can still walk back into the raid.
                        (or cut-off? (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
@@ -2955,23 +2981,31 @@
                                (and (zero? w-ab) nearby?))
                        (set! sheltered (cons w sheltered))))
                    (when due-cmd?
-                     (define patch (and (>= eff-cf 0) (force walk-patch)))
-                     (define (toward-patch?)
-                       (define x (hash-ref w 'order-target-x #f))
-                       (define y (hash-ref w 'order-target-y #f))
-                       (and (real? x) (real? y)
-                            (<= (dist2d x y (hash-ref patch 'x) (hash-ref patch 'y))
-                                10.0))) ; physics: walking transfer target tolerance
+                     ;; A gather changes the worker's collision behavior.
+                     ;; Keep its actual patch while the route is safe, even
+                     ;; if the group has since picked a different shelter.
+                     (define hall
+                       (and (>= eff-cf 0) (>= (vector-length wv) 4)
+                            (cons (vector-ref wv 2) (vector-ref wv 3))))
+                     (define patch
+                       (and hall (member hall (force clear-halls))
+                            (cond
+                              ;; A clear patch does not make an exposed MOVE safe.
+                              [(and active (not cut-off?) (force melee?)) (walk-patch hall)]
+                              [(memv w-ab '(166 295 298 1183 3666))
+                               (define target (hash-ref w 'order-target-id #f))
+                               (for/first ([mp (in-list (hash-ref patches-by-hall hall '()))]
+                                           #:when (and (eqv? target (hash-ref mp 'id #f))
+                                                       (usable-patch? mp (car hall) (cdr hall))))
+                                 mp)]
+                              [else #f])))
                      (cond
-                       [(and patch (or (= w-ab 16) (memv w-ab '(166 295 298 1183 3666)))
-                             (not (route-exposed? wx wy (hash-ref patch 'x) (hash-ref patch 'y)))
-                             (if (= w-ab 16) (toward-patch?)
-                                 (eqv? (hash-ref w 'order-target-id #f) (hash-ref patch 'id))))
-                        (when (= w-ab 16) (set! walk-tags (cons wid walk-tags)))]
-                       [else (set! due-ws (cons w due-ws))]))])])))
+                       [(and patch (not (route-exposed? wx wy (hash-ref patch 'x) (hash-ref patch 'y))))
+                        (when stalled-crossing?
+                          (hash-update! walk-batches patch (lambda (tags) (cons wid tags)) null))]
+                       [(not crossing?) (set! due-ws (cons w due-ws))]))])])))
 
-         (when (pair? walk-tags)
-           (define mp (force walk-patch))
+         (for ([(mp walk-tags) (in-hash walk-batches)])
            (set! out-intents
                  (cons (make-mld-intent
                         #:source 'macro-scout #:priority 0

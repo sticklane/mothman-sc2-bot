@@ -35,6 +35,54 @@
   (check-equal? (send '(1 2 3) 23 'unit 34.0) '(1 3))
   (check-equal? (send '(3) 23 'unit 34.0) '(3)))
 
+(test-case "A tactical mineral walk selects workers before visiting the remote patch"
+  (define (worker tag x)
+    (hasheq 'id tag 'type 'scv 'x x 'y 32.0 'order-ability-id 16))
+  (define fp
+    (build-frame-perception 600 (list (worker 11 32.0) (worker 12 33.0)
+                                      (worker 13 134.0) (worker 14 42.0))
+                            null null null #:race 'Terran))
+  (define order
+    (make-intent-cmd #:source 'macro-scout #:priority 0 #:squad-or-group-id 'evacuation
+                     #:unit-tags '(11 12 13) #:ability-id 3666 #:target-kind 'unit
+                     #:target-unit-tag 801 #:target-x 90.0 #:target-y 32.0))
+  (define (controller)
+    (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl 9 '(14))
+    ctrl)
+  (define (selected r)
+    (sort (hash-ref (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback r))
+                    9 null) <))
+  (define ctrl (controller))
+  (define first-step (step-human-attention-controller! ctrl fp 600 (list order)))
+  (check-equal? (selected first-step) '(11 12 14))
+  (check-equal? (fairplay-step-result-wire-unit-commands first-step) null)
+  (define visits null)
+  (define sent
+    (parameterize ([current-attention-observer
+                    (lambda (frame x y fixed? intents explicit bids sync tour r)
+                      (when (pair? (fairplay-step-result-wire-unit-commands r))
+                        (check-true fixed?)
+                        (check-true (in-fairplay-viewport? x y 90.0 32.0)))
+                      (when (fairplay-step-result-wire-camera-action r)
+                        (set! visits (cons frame visits))))])
+      (for/or ([f (in-range 604 700 4)])
+        (define r (step-human-attention-controller! ctrl fp f (list order)))
+        (define cmds (fairplay-step-result-wire-unit-commands r))
+        (and (pair? cmds) (cons f cmds)))))
+  (check-not-false sent)
+  (check-true (< (last visits) (car sent)))
+  (check-equal? (sort (append-map fairplay-unit-cmd-unit-tags (cdr sent)) <) '(11 12))
+  (check-equal? (fairplay-unit-cmd-target-unit-tag (cadr sent)) 801)
+  ;; A withdrawn or queued request cannot complete a stale transfer.
+  (define fresh (controller))
+  (define queued (struct-copy intent-cmd order [queue? #t]))
+  (check-equal? (selected (step-human-attention-controller! fresh fp 600 (list queued))) '(14))
+  (step-human-attention-controller! fresh fp 604 (list order))
+  (for ([f (in-range 608 680 4)])
+    (check-equal? (fairplay-step-result-wire-unit-commands
+                   (step-human-attention-controller! fresh fp f null)) null)))
+
 (test-case "A bound worker can use the current view without a return trip"
   (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
   (define fp
