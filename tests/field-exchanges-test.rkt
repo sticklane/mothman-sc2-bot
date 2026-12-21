@@ -17,8 +17,13 @@
 ;; Two wings on the same control group, off camera. Only the first
 ;; Marine on the left is in range when the others are behind him.
 (define (orders right-foes #:left [left 63.0] #:order [order 0]
+                #:reload-target [target #f]
                 #:support [support 60.0] #:budget [budget 1])
-  (define army (append (units 1 1 60.0 'marine 45.0 order)
+  (define front (first (units 1 1 60.0 'marine 45.0 order)))
+  (define army (append (list (if target
+                                (hash-set* front 'engaged-target-tag target
+                                           'weapon-cooldown-frames 10.0)
+                                front))
                        (units 4 2 support 'marine 45.0 order)
                        (units 5 10 127.0 'marine 45.0)))
   (define enemy (append (units 1 100 left 'zergling 35.0)
@@ -37,6 +42,17 @@
           (sort (tactical-command-batch-unit-tags b) <))))
 
 (module+ test
+  (test-case "A winning wing keeps an active attack through reload while its target stays in reach"
+    (define withdraw '((batch-move 10 11 12 13 14)))
+    (define all '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    (define (reload target [order 23] [left 63.0])
+      (orders 14 #:order order #:support 56.0 #:left left #:reload-target target))
+    (check-equal? (reload 100) withdraw)
+    (check-equal? (reload 150) all "The engaged enemy is at the other front")
+    (check-equal? (reload 999) all "Lost sight of the engaged enemy")
+    (check-equal? (reload 100 23 66.5) '((batch-attack-pos 1 2 3 4 5 10 11 12 13 14))
+                  "The target has left Marine range, so the group can join the other attack")
+    (check-equal? (reload 100 16) all "A Move order will continue carrying the wing away"))
   (test-case "Idle support stays with a winning shooter when the distant wing withdraws"
     (check-equal? (orders 14 #:support 56.0) '((batch-move 10 11 12 13 14)))
     (check-equal? (orders 14 #:budget 0) '()))

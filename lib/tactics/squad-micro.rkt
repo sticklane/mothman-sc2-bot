@@ -4619,7 +4619,7 @@
            (when (fl> (dist2d x y (car click) (cdr click)) SIM-ENGAGE-HORIZON-TILES)
              (hash-set! participating t plan)
              (when (and (not (hash-has-key? holding plan))
-                        (standoff-shot? fp u #f ally-upgrades #:closing-melee? #t)
+                        (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t)
                         (force plan))
                (hash-set! holding plan #t))))))
      (if (zero? (hash-count holding)) eff-tags
@@ -6273,8 +6273,15 @@
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
            (values (reverse batches-rev) hazard-acted)])])]))
 
-(define (standoff-shot? fp u contacts ally-upgrades #:closing-melee? [closing? #f])
-  (and (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)
+(define (standoff-shot? fp u contacts ally-upgrades #:field-exchange? [field? #f])
+  (define ready? (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES))
+  ;; A shared Move would cancel a favorable exchange when the whole
+  ;; group reloads together. Only protect an ongoing attack in reach.
+  (define engaged
+    (and field? (not ready?)
+         (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack or generic attack
+         (hash-ref u 'engaged-target-tag #f)))
+  (and (or ready? (exact-positive-integer? engaged))
        (let-values ([(x y) (uh-xy u -999.0 -999.0)])
          (define p (lookup-sim-unit-profile (uh-mode-sym u)))
          (define reach-g (effective-weapon-range p #f ally-upgrades))
@@ -6284,14 +6291,15 @@
          ;; allow one micro beat to close on a visible melee opponent.
          ;; Actual shots and windups still require current weapon reach.
          (define approach
-           (if (and closing? (not (uh-flying? u)) (fl> reach-g 0.0) (fl<= reach-g 1.5))
+           (if (and field? ready? (not (uh-flying? u)) (fl> reach-g 0.0) (fl<= reach-g 1.5))
                (fl* (sim-unit-profile-speed p) (/ ONSCREEN-MICRO-BEAT-FRAMES SC2-FASTER-FPS))
                0.0))
          (fp-grid-ormap-within
           (frame-perception-enemy-all-grid fp) x y
           (fl+ (fl+ r (flmax (fl+ reach-g approach) reach-a)) 3.0) ; physics: include large target radii
           (lambda (ee d2)
-            (and (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
+            (and (or ready? (= engaged (fp-entry-tag ee)))
+                 (if contacts (set-member? contacts ee) (and (fp-entry-combat? ee) (live-weapon-contact? ee)))
                  (not (fp-entry-hallucination? ee))
                  (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
                  (can-unit-attack-entry? u ee x y)
