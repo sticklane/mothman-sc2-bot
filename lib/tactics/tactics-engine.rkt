@@ -318,7 +318,8 @@
   (define ab (tactical-command-batch-ability-sym b))
   (case (tactical-command-batch-kind b)
     [(batch-move) (if (eq? ab 'patrol) 17 16)] ; physics: SC2 17 PATROL, 16 MOVE
-    [(batch-attack-pos batch-attack-unit) 23]  ; physics: SC2 23 ATTACK
+    [(batch-attack-pos) (if (eq? ab 'scan-move) 19 23)] ; physics: Scan Move or Attack
+    [(batch-attack-unit) 23]  ; physics: SC2 23 ATTACK
     [(batch-hold) 18]                          ; physics: SC2 18 HOLD_POSITION
     [else #f]))
 

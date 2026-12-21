@@ -892,7 +892,8 @@
        (> tag 0)
        (or (eqv? ability-id 16)
            (eqv? ability-id 23)
-           (memq ability-id '(move kite retreat attack attack-unit attack-pos)))
+           ;; A Medivac's Scan Move is recorded as a point attack.
+           (memq ability-id '(move kite retreat attack attack-unit attack-pos scan-move)))
        (let ([want-ab (if (or (eqv? ability-id 16)
                               (memq ability-id '(move kite retreat)))
                           16

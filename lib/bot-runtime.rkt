@@ -3950,7 +3950,7 @@
     (define ty (fp2:fairplay-unit-cmd-target-y cmd))
     (define ttag (fp2:fairplay-unit-cmd-target-unit-tag cmd))
     (cond
-      [(and (or (= ab-id 23) (= ab-id 3674)) (eq? kind 'point)) ; physics: SC2 ATTACK point
+      [(and (memv ab-id '(19 23 3674)) (eq? kind 'point)) ; physics: Scan Move or Attack point
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'attack-pos u tx ty) unit-acts-rev)))]
       [(and (or (= ab-id 23) (= ab-id 3674)) (eq? kind 'unit)) ; physics: SC2 ATTACK unit

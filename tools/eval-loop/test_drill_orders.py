@@ -12,6 +12,7 @@ from drill_orders import (
     attack_history,
     attack_summary,
     compare,
+    compare_recorded,
     main,
     plan,
     recorded_window,
@@ -187,6 +188,51 @@ class DrillOrders(unittest.TestCase):
         self.assertTrue((self.folder / "observe_workers.py").is_file())
         with self.assertRaises(FileExistsError):
             stage(self.folder, self.replay, "Terran", 2, 8, 4, 16)
+
+    def test_live_capture_includes_loop_zero_and_counts_requests_once(self):
+        manifest = self.folder / "contacts.json"
+        data = json.loads(manifest.read_text())
+        row = data["games"][0]
+        row.update(source="duel-proxy", allow_macro=True)
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            plan(self.folder, None, "Terran", 4, 12)
+        row["wire_ticks"].insert(0, 0)
+        manifest.write_text(json.dumps(data))
+        game = plan(self.folder, None, "Terran", 4, 12)["games"][0]
+        self.assertEqual(game["ticks"], [0, 4, 8, 12])
+        self.assertTrue(game["proxy_macro"])
+        d = Path(game["path"])
+        d.mkdir()
+        cmd = {
+            "ability": 23,
+            "units": [4, 3],
+            "target": 7,
+            "x": 0,
+            "y": 0,
+            "queued": False,
+        }
+        point = dict(cmd, target=0, x=1.3, y=0.5)
+        (d / "sent.json").write_text(
+            json.dumps({"8": [dict(cmd, result=2)], "12": [point]})
+        )
+        frames = [
+            {"tick": 4, "commands": [cmd]},
+            {"tick": 8, "commands": [dict(cmd, units=[3, 4], x=10, y=12), cmd]},
+            {"tick": 12, "commands": [dict(point, x=1.2999999523162842)]},
+        ]
+        result = compare_recorded(game, frames)
+        self.assertEqual(result["different_ticks"], [8])
+        self.assertEqual(result["matched"], 2)
+        self.assertEqual(result["reconstructed"], 3)
+        self.assertEqual(result["recorded"], 2)
+        self.assertEqual(result["frames"][0]["commands"][0]["result"], 2)
+
+    def test_replay_agreement_does_not_treat_missing_next_observation_as_empty(self):
+        game = self.inputs["games"][0]
+        result = compare_recorded(game, [{"tick": 12, "commands": []}])
+        self.assertEqual(result["missing_ticks"], [12])
+        self.assertEqual(result["frames"], [])
 
     def test_reject_missing_history_and_incorrect_race(self):
         with self.assertRaises(ValueError):

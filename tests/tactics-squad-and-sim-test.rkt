@@ -11,8 +11,10 @@
          racket/list
          racket/math
          (only-in "../lib/fairplay/fairplay-types.rkt"
-                  make-pro-fairplay-profile fairplay-unit-cmd-ability-id fairplay-unit-cmd-unit-tags)
-         (only-in "../lib/fairplay/human-attention-controller.rkt" tactical-batch->intent-cmd)
+                  make-pro-fairplay-profile fairplay-unit-cmd-ability-id fairplay-unit-cmd-unit-tags
+                  intent-cmd-ability-id)
+         (only-in "../lib/fairplay/human-attention-controller.rkt"
+                  tactical-batch->intent-cmd classify-ability-locality)
          (only-in "../lib/fairplay/selection-batcher.rkt" make-selection-batcher step-selection-batcher!)
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
@@ -2751,10 +2753,28 @@
   (define med-mv
     (findf (lambda (b)
              (and (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
-                  (eq? (tactical-command-batch-ability-sym b) 'attack)
+                  (eq? (tactical-command-batch-ability-sym b) 'scan-move)
                   (memv 46099 (tactical-command-batch-unit-tags b))))
            (tactics-step-result-command-batches res-med)))
   (check-not-false med-mv "Unloaded Medivac receives rear bio Scan-Move tether (batch-attack-pos)")
+  (check-equal? (intent-cmd-ability-id (tactical-batch->intent-cmd med-mv)) 19)
+  (check-equal? (classify-ability-locality 19 'point) 'minimap-coarse)
+  (check-equal? (classify-ability-locality 19 'unit) 'viewport-screen)
+  (define escort-ledger (make-order-ledger))
+  (define (same-escort?)
+    (order-ledger-redundant-p2-reissue?
+     escort-ledger 46099 'scan-move 0
+     (tactical-command-batch-target-x med-mv) (tactical-command-batch-target-y med-mv) 1404))
+  (record-batches-in-order-ledger! escort-ledger (list med-mv) 1400
+                                   #:emitted-sigs (hash (cons 46099 23) #t))
+  (check-false (same-escort?))
+  (record-batches-in-order-ledger! escort-ledger (list med-mv) 1400
+                                   #:emitted-sigs (hash (cons 46099 19) #t))
+  (check-true (same-escort?))
+  (check-equal?
+   (intent-cmd-ability-id
+    (tactical-batch->intent-cmd (struct-copy tactical-command-batch med-mv [ability-sym 'attack])))
+   23)
   (check-true (< (tactical-command-batch-target-x med-mv) 77.0))
 
   ;; 4. Melee anti-cliff-Reaper hold (#381 #16): 8 Zerglings (z=8.0) vs 3 cliff Reapers (z=10.0) hold perimeter (0 attack!)
@@ -3568,6 +3588,7 @@
               (format "Overseer target-x (~a) must NEVER exceed front_ally + 0.5t (80.5)" (tactical-command-batch-target-x ovsr-b)))
   (check-false (memv 87102 (tactical-command-batch-unit-tags ovsr-b)) "Medivac must NEVER join near-stealth detector tags")
   (check-not-false med-b "Escort Medivac receives rear Scan-Move tether")
+  (check-equal? (intent-cmd-ability-id (tactical-batch->intent-cmd med-b)) 19)
   (check-equal? (tactical-command-batch-kind med-b) 'batch-attack-pos)
   (check-true (<= 76.5 (tactical-command-batch-target-x med-b) 77.5) "Medivac escorts 2.5..3.5t behind front ground cluster")
   (check-not-false rav-b "Non-casting energized Raven pulls back -2.0t behind main-army")

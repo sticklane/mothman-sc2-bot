@@ -42,6 +42,7 @@
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
+  (define proxy? (hash-has-key? game 'proxy_macro))
   (define info (sc2-response-game-info (response (build-path dir "info.pb"))))
   (random-seed 0)
   (define rt (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race))
@@ -77,7 +78,7 @@
                  (= side (sc2-player-common-player-id (sc2-observation-player-common raw))))
       (error 'drill-orders "wrong clock or player at ~a in ~a" tick dir))
     (define obs
-      (if (< tick start)
+      (if (and (not proxy?) (< tick start))
           (struct-copy sc2-observation raw
                        [dead-unit-tags (if include-setup-deaths?
                                            (sc2-observation-dead-unit-tags raw)
@@ -85,9 +86,16 @@
                        [units (filter (lambda (u) (not (= 4 (sc2-unit-alliance u))))
                                       (sc2-observation-units raw))])
           raw))
-    (define input (sc2-observation->runtime-obs-hash
-                   obs #:game-info info #:our-player-id side #:configured-race race))
-    (define result (step-live-bot-runtime! rt input))
+    (define result
+      (if proxy?
+          (step-live-bot-runtime!
+           rt (sc2-observation->runtime-obs-hash
+               obs #:game-info info #:our-player-id side #:configured-race race
+               #:defer-expansions? (zero? tick))
+           #:skip-sexp-roundtrip? #t)
+          (step-live-bot-runtime!
+           rt (sc2-observation->runtime-obs-hash
+               obs #:game-info info #:our-player-id side #:configured-race race))))
     (map command (fairplay-step-result-wire-unit-commands
                   (hash-ref result 'fairplay-step-result))))
   (cond

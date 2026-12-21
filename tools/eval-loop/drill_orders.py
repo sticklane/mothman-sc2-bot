@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import struct
 import subprocess
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -48,10 +49,11 @@ def plan(root, data, race, step, until):
         if row.get("race", race) != race:
             raise ValueError("race differs from staged drill")
         start = row["start"]
+        proxy = row.get("source") == "duel-proxy"
         ticks = [t for t in row["wire_ticks"] if t <= until]
         if (
             not ticks
-            or ticks != list(range(step, until + 1, step))
+            or ticks != list(range(0 if proxy else step, until + 1, step))
             or start not in ticks
         ):
             raise ValueError(
@@ -68,6 +70,7 @@ def plan(root, data, race, step, until):
                 "side": row["side"],
                 "start": start,
                 "ticks": ticks,
+                **({"proxy_macro": row["allow_macro"]} if proxy else {}),
             }
         )
     if not games:
@@ -262,6 +265,57 @@ def shared_moves(frames, result):
                 yield {"tick": frame["tick"], "sites": sites, "command": cmd}
 
 
+def compare_recorded(game, frames):
+    """Compare the reconstructed output with the proxy or subsequent observation."""
+    sent = None
+    if "proxy_macro" in game:
+        sent = json.loads((Path(game["path"]) / "sent.json").read_text())
+
+    def signature(cmd):
+        return (
+            cmd["ability"],
+            tuple(sorted(cmd["units"])),
+            cmd["target"],
+            # Unit-target requests omit the bot's cached target position.
+            None if cmd["target"] else struct.pack("<ff", cmd["x"] or 0, cmd["y"] or 0),
+            cmd["queued"],
+        )
+
+    matched = reconstructed = recorded = 0
+    missing = []
+    differences = []
+    actual = []
+    for frame in frames:
+        tick = frame["tick"]
+        if tick < game["start"]:
+            continue
+        if sent is None:
+            window = recorded_window(game, tick)
+            if window is None:
+                missing.append(tick)
+                continue
+            commands = window["commands"]
+        else:
+            commands = sent.get(str(tick), [])
+        actual.append({"tick": tick, "commands": commands})
+        a = Counter(map(signature, frame["commands"]))
+        b = Counter(map(signature, commands))
+        matched += sum((a & b).values())
+        reconstructed += len(frame["commands"])
+        recorded += len(commands)
+        if a != b:
+            differences.append(tick)
+    return {
+        "source": "proxy_requests" if sent is not None else "observed_actions",
+        "matched": matched,
+        "reconstructed": reconstructed,
+        "recorded": recorded,
+        "missing_ticks": missing,
+        "different_ticks": differences,
+        "frames": actual,
+    }
+
+
 def attack_history(game, frames):
     """Compare reconstructed decisions with original observations at that tick."""
     attacks, moves = {}, {}
@@ -372,6 +426,11 @@ def main():
     )
     trace.add_argument("snapshot", type=Path)
     trace.add_argument(
+        "--recorded",
+        action="store_true",
+        help="compare reconstructed orders with proxy requests or observed actions",
+    )
+    trace.add_argument(
         "--separate-retreats",
         action="store_true",
         help="test preserving favorable contacts during a shared withdrawal",
@@ -430,7 +489,15 @@ def main():
         return
     inputs = plan(args.capture, args.data, args.race, args.step, args.until)
     inputs["allow_macro"] = args.macro
+    for game in inputs["games"]:
+        if "proxy_macro" in game and game["proxy_macro"] != args.macro:
+            p.error("use the same --macro setting as the live duel")
     mode = args.include_setup_deaths
+    if any("proxy_macro" in g for g in inputs["games"]) and mode not in (
+        False,
+        "neither",
+    ):
+        p.error("the live proxy already filtered setup deaths")
     if args.action == "attention":
         if args.since not in inputs["games"][0]["ticks"]:
             trace.error("--since must be a captured step through --until")
@@ -448,6 +515,8 @@ def main():
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
+            if args.recorded:
+                row["recorded"] = compare_recorded(game, row["frames"])
             if args.attack_history:
                 row["attack_history"] = list(attack_history(game, row["frames"]))
             row["field_scheduling"] = args.field_scheduling
@@ -459,6 +528,11 @@ def main():
                     raise ValueError(f"no matching player one replay for {key}")
                 row["sites"] = site_attention(row["frames"], game, result)
                 row["shared_moves"] = list(shared_moves(row["frames"], result))
+                if args.recorded:
+                    actual = row["recorded"]
+                    actual["shared_moves"] = list(
+                        shared_moves(actual["frames"], result)
+                    )
         print(json.dumps(rows, indent=2))
         return
     with ThreadPoolExecutor(max_workers=2) as pool:

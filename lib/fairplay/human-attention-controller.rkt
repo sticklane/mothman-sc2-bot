@@ -417,7 +417,7 @@
 
 (define MINIMAP-COARSE-POINT-IDS
   (list->seteqv
-   '(16 17 23 3674 3690 3794 3795))) ; physics: Move/Patrol/Attack-Move/RallyWorkers TargetPoint minimap IDs
+   '(16 17 19 23 3674 3690 3794 3795))) ; physics: Move/Patrol/Attack-Move/RallyWorkers TargetPoint minimap IDs
 
 ;; Maps `(ability-id, target-kind)` to its mandatory human locality class:
 ;;   - 'global-hotkey   : bound CG 4..8 NoTarget train/morph/research + bound CG NoTarget mode/buff hotkeys
@@ -767,7 +767,7 @@
                          #:priority prio
                          #:squad-or-group-id (tactical-command-batch-squad-id batch)
                          #:unit-tags tags
-                         #:ability-id 23 ; physics: SC2 ATTACK
+                         #:ability-id (if (eq? asym 'scan-move) 19 23) ; physics: Scan Move or Attack
                          #:target-kind 'point
                          #:target-x tx
                          #:target-y ty

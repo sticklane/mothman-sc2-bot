@@ -2521,6 +2521,41 @@ starting conditions. Vary the local decision, group selection and camera
 policy separately. Check time to useful action, missed shots, casualties
 and mining for every location. A faster first view alone is inconclusive.
 
+## Check a decision against the live duel
+
+For a local duel, add `--capture-inputs --save-replays-dir "$checks/replays"`
+to the tactics arena command. The arena runs one exercise per game and
+saves the player one observations delivered to the bot from loop zero,
+including the proxy's setup filters. It also saves unit commands sent
+to SC2 with the corresponding response codes. Each final scenario row's
+`duel_inputs` names its directory under the replay directory. Capture
+adds disk I/O, so use separate runs for latency measurements.
+
+Reconstruct the **original snapshot first**. Use its actual race,
+step size, macro setting and a window inside its captured game. For a
+concurrent Terran exercise with mining released at loop 308, use
+
+```sh
+python3 tools/eval-loop/drill_orders.py attention "$snapshot" "$capture" \
+  --race Terran --macro --since 308 --until 784 --recorded \
+  --sites "$checks/result.json" > "$checks/verified.json"
+```
+
+Check `recorded.source`, `different_ticks` and `missing_ticks`. Matching
+requires the same action, units, target and queue flag in the same step.
+The comparison preserves duplicates and ignores order within the step.
+For `proxy_requests`, inspect each command's `result` in `recorded.frames`.
+SC2 reports success as 1. A missing result is unknown. Even success
+does not establish damage or healing. Check the following observations.
+
+For older replay captures, `--recorded` uses `observed_actions` in the
+next observation. This can miss rejected commands. It needs the Python
+SC2 protocol package. The last step may lack a following observation.
+Reconstructed decisions can diverge even for the original bot. Compare
+`recorded.shared_moves` with the reconstructed `shared_moves` before
+attributing a problem to group selection. A new decision in a replay
+requires a fresh live drill to measure its consequences.
+
 ## Did another task interrupt the fight?
 
 When an isolated drill improves but the same fight gets worse alongside other

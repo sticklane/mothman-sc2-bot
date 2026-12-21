@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
@@ -19,6 +20,33 @@ def order(ability, *tags):
              WhichOneof=lambda _: "target_unit_tag", target_unit_tag=92)
     raw = NS(HasField=lambda _: True, unit_command=cmd)
     return NS(HasField=lambda _: True, action_raw=raw)
+
+
+class TestDuelInputs(unittest.TestCase):
+    def test_capture_records_proxy_payload_and_preserves_action_indices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            capture = arena.DuelInputs(Path(folder) / "practice.SC2Replay")
+            for kind in ("game_info", "data", "observation"):
+                capture.record(NS(HasField=lambda key: key == kind,
+                                  observation=NS(observation=NS(game_loop=0))), b"setup")
+            frame = NS(HasField=lambda key: key == "observation",
+                       observation=NS(observation=NS(game_loop=4)))
+            capture.record(frame, b"filtered")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                capture.record(frame, b"second copy")
+            camera = NS(action_raw=NS(HasField=lambda _: False))
+            move = order(16, 42)
+            move.action_raw.unit_command.target_world_space_pos = NS(x=0, y=0)
+            capture.receipt([camera, move, move], [1, 2])
+            capture.receipt([move], [1])
+            name = capture.finish(b"replay", "Terran", dict(id="exercise", start_loop=4), True)
+            root = Path(folder) / name
+            game, = json.loads((root / "contacts.json").read_text())["games"]
+            self.assertEqual(game["wire_ticks"], [0, 4])
+            self.assertTrue(game["allow_macro"])
+            self.assertEqual((root / game["mid"] / "4.pb").read_bytes(), b"filtered")
+            sent = json.loads((root / game["mid"] / "sent.json").read_text())
+            self.assertEqual([c["result"] for c in sent["4"]], [2, None, 1])
 
 
 class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):

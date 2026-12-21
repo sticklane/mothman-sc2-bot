@@ -7633,7 +7633,7 @@
                                (not (eq? dreason 'escape-anti-air))
                                (fl<= (+ (to-fl (hash-ref tr-u 'cargo-space-taken 0) 0.0)
                                         (if (pair? (hash-ref tr-u 'passengers #f)) 1.0 0.0))
-                                     0.0))) ; physics: 0-cargo escort Medivac uses 1b Scan-Move (Attack 23) auto-heal tether
+                                     0.0))) ; physics: 0-cargo escort Medivac uses 1b Scan-Move (19) auto-heal tether
                      (not (and (eq? (uh-sym tr-u) 'medivac)
                                (eq? dreason 'cliff-ladder-approach)
                                parent-view
@@ -8130,7 +8130,7 @@
              (set! unacted-medivac-tags (remove spot-tag unacted-medivac-tags =))
              (set! mobile-det-tags (remove spot-tag mobile-det-tags =))))))
 
-     ;; 1b. Parent-Squad Escort: Medivac Scan-Move (`Attack 23`), Raven `-2.0t` Standby & Clamped `near-stealth` Detector
+     ;; 1b. Parent-Squad Escort: Medivac Scan-Move (19), Raven `-2.0t` Standby & Clamped `near-stealth` Detector
      (when (and parent-view
                 (or (pair? unacted-medivac-tags)
                     (pair? unacted-prism-tags)
@@ -8166,7 +8166,7 @@
                                 (or (fl>= (dist2d ux uy etx ety) DETECTOR-LEASH-DEADBAND-TILES)
                                     (fl> (fl+ (fl* (fl- ux fcx) ux0) (fl* (fl- uy fcy) uy0)) 0.5))))) ; physics: pull back Medivac >0.5t ahead of bio
                      (reverse unacted-medivac-tags)))
-           (try-emit-det-pos! 'batch-attack-pos 'attack lag-meds etx ety
+           (try-emit-det-pos! 'batch-attack-pos 'scan-move lag-meds etx ety
                               #:pcx pcx #:pcy pcy #:escort-role 'transport-medivac)))
        (define (escort-prisms!)
          (when (pair? unacted-prism-tags)

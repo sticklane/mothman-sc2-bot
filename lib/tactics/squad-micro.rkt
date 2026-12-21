@@ -6659,7 +6659,10 @@
                            (>= total-combat-cnt 8)))) ; pro-data: >=4 FP-8b cohort guard converts sub-4 remainder to Move
              'batch-move
              raw-kind))
-       (define ab-sym (if (eq? kind 'batch-attack-pos) 'attack (if (eq? raw-kind 'batch-attack-pos) 'move raw-ab-sym)))
+       (define ab-sym
+         (cond [(eq? kind 'batch-attack-pos) (if (eq? raw-ab-sym 'scan-move) 'scan-move 'attack)]
+               [(eq? raw-kind 'batch-attack-pos) 'move]
+               [else raw-ab-sym]))
        (define tags (if (eq? kind 'batch-attack-pos) non-unarmed-tags (mobile-point-tags fp base-tags)))
        (define-values (move-x move-y)
          (if (memq ab-sym '(move urgent-retreat))
@@ -6692,6 +6695,8 @@
           ;; Full control-group minimap click issues to all unacted mobile members of the squad
           (define cg-tags
             (if (and (= (length raw-tags) (length vis-units))
+                     ;; The escort point belongs only to the selected Medivacs.
+                     (not (eq? ab-sym 'scan-move))
                      (not (and (eq? kind 'batch-attack-pos) (outside-intercept? qx qy))))
                 (filter (lambda (t)
                           (define u0 (and fp (fp-ally-unit-by-tag fp t)))
@@ -8997,7 +9002,7 @@
                  (values (fl/ bsx bn) (fl/ bsy bn)))))
          (define mtx (clamp-playable (fl- bcx (fl* MEDIVAC-ESCORT-REAR-TILES fux)))) ; physics: 3.0t rear Scan-Move tether behind bio
          (define mty (clamp-playable (fl- bcy (fl* MEDIVAC-ESCORT-REAR-TILES fuy))))
-         (try-emit-point! 'batch-attack-pos 'attack (map uh-tag unloaded-medivac-units) mtx mty)))
+         (try-emit-point! 'batch-attack-pos 'scan-move (map uh-tag unloaded-medivac-units) mtx mty)))
 
        ;; W57-P1-4 & W65-P0-1: All-Race Mobile Detector Escort (observer / overseer / raven)
        ;; Normal mode: keep 4.0t rear escort pocket away from enemy AA.

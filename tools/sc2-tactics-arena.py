@@ -597,6 +597,63 @@ def attach_squad_events(rounds: list[dict[str, Any]], side: str, path: Path) -> 
             owner[key].append(event)
 
 
+class DuelInputs:
+    """Save the exact player-one responses after the duel proxy filters them."""
+
+    def __init__(self, replay):
+        replay = Path(replay)
+        self.temp = tempfile.TemporaryDirectory(prefix=replay.stem + ".partial-", dir=replay.parent)
+        self.root = Path(self.temp.name)
+        self.frames = self.root / "frames"
+        self.frames.mkdir()
+        self.ticks = []
+        self.sent = {}
+
+    def receipt(self, actions, results):
+        for i, action in enumerate(actions):
+            if not action.action_raw.HasField("unit_command"):
+                continue
+            cmd = action.action_raw.unit_command
+            point = cmd.target_world_space_pos
+            self.sent.setdefault(self.ticks[-1], []).append(dict(
+                ability=cmd.ability_id, units=sorted(cmd.unit_tags), queued=cmd.queue_command,
+                target=cmd.target_unit_tag, x=point.x, y=point.y,
+                result=results[i] if i < len(results) else None,
+            ))
+
+    def record(self, response, payload):
+        if response.HasField("observation"):
+            tick = response.observation.observation.game_loop
+            if self.ticks and tick <= self.ticks[-1]:
+                raise ValueError("duplicate or reversed player observation")
+            self.ticks.append(tick)
+            name = str(tick)
+        elif response.HasField("game_info"):
+            name = "info"
+        elif response.HasField("data"):
+            name = "data"
+        else:
+            return
+        (self.frames / (name + ".pb")).write_bytes(payload)
+
+    def finish(self, replay_bytes, race, scenario, macro):
+        if scenario["start_loop"] not in self.ticks or not all(
+            (self.frames / f"{name}.pb").is_file() for name in ("data", "info")
+        ):
+            raise ValueError("incomplete duel observation capture")
+        sha = hashlib.sha256(replay_bytes).hexdigest()
+        game = dict(mid=sha + "-1", sha=sha, name=scenario["id"], side=1, race=race,
+                    start=scenario["start_loop"], wire_ticks=self.ticks,
+                    source="duel-proxy", allow_macro=macro)
+        (self.frames / "sent.json").write_text(json.dumps(self.sent))
+        self.frames.rename(self.root / game["mid"])
+        (self.root / "contacts.json").write_text(json.dumps({"games": [game]}))
+        dest = self.root.with_name(self.root.name.replace(".partial-", ".inputs-", 1))
+        self.root.rename(dest)
+        self.temp.cleanup()
+        return dest.name
+
+
 @dataclass
 class OrderEvidence:
     """Keep one wire example per ability and result in the current round."""
@@ -4736,6 +4793,8 @@ def run_single_container(
             inner_cmd.extend(["--suite", args.suite])
     if replay_host_path is not None:
         inner_cmd.extend(["--save-replay-path", f"/out-replays/{replay_host_path.name}"])
+        if getattr(args, "capture_inputs", False):
+            inner_cmd.append("--capture-inputs")
     if stream_in_container:
         inner_cmd.extend(["--stream-jsonl", stream_in_container])
     shard_cnt_arg = int(getattr(args, "shard_count", 1) or 1)
@@ -5217,7 +5276,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
     elif args.mode == "duel":
         # Prior rounds can change cooldowns and the game clock even with equal upgrades.
         paired = getattr(args, "duel_seed", None) is not None
-        batch_size = 1 if paired else MAX_SCENARIOS_PER_BATCH
+        batch_size = 1 if paired or getattr(args, "capture_inputs", False) else MAX_SCENARIOS_PER_BATCH
         args.paired_starts = {}
         if getattr(args, "start_file", ""):
             args.paired_starts = json.loads(Path(args.start_file).read_text())
@@ -8442,6 +8501,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             dstate["scen_idx"] += 1
                             dstate["phase"] = "done"
 
+                    capture = DuelInputs(args.save_replay_path) if args.capture_inputs else None
+
                     async def duel_ws_handler(http_req: web.Request) -> web.WebSocketResponse:
                         bot_ws = web.WebSocketResponse(max_msg_size=128 * 1024 * 1024)
                         await bot_ws.prepare(http_req)
@@ -8516,6 +8577,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if req.HasField("data") and resp.HasField("data") and req.data.upgrade_id:
                                     dstate["research_catalog"] = research_catalog(resp.data)
                                 if req.HasField("action"):
+                                    if capture is not None:
+                                        capture.receipt(req.action.actions, resp.action.result)
                                     if "opening_trial" in dstate:
                                         dstate["opening_trial"].receipt(resp.action.result)
                                     await dstate["order_evidence"].observe_results(
@@ -10515,7 +10578,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     if "contact_types" in dstate:
                                         observe_drill_contact(dstate, resp.observation.observation)
 
-                                await bot_ws.send_bytes(resp.SerializeToString())
+                                payload = resp.SerializeToString()
+                                if capture is not None:
+                                    capture.record(resp, payload)
+                                await bot_ws.send_bytes(payload)
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
                                     dstate["order_evidence"].observe(resp.observation.observation)
                                     if "opening_trial" in dstate:
@@ -10665,6 +10731,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         rp.parent.mkdir(parents=True, exist_ok=True)
                         rp.write_bytes(save_resp.save_replay.data)
                         replay_bytes = len(save_resp.save_replay.data)
+                        if capture is not None and dstate["results"]:
+                            game, = dstate["results"]
+                            game["duel_inputs"] = capture.finish(
+                                save_resp.save_replay.data, our_race, game, batch_allow_macro
+                            )
 
                     res = dstate["results"]
                     # The compact progress stream precedes log closure. Persist
@@ -10875,10 +10946,15 @@ def main() -> int:
     parser.add_argument("--shard-count", type=int, default=1, help="Total shard count for deterministic interleaved scenario sharding (default: 1)")
     parser.add_argument("--stream-jsonl", default="", help="Optional JSONL path to append and flush one compact record per completed scenario")
     parser.add_argument("--save-replay-path", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--capture-inputs", action="store_true",
+                        help="Save player one inputs beside each replay for drill_orders.py")
     parser.add_argument("--rev-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--commit-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--rev-label", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.capture_inputs and (args.mode != "duel" or not (
+            args.save_replay_path if args.in_container else args.save_replays_dir)):
+        parser.error("--capture-inputs requires duel mode and --save-replays-dir")
     if args.duel_seed is not None and (args.mode != "duel" or not 0 < args.duel_seed < 2**32):
         parser.error("--duel-seed requires a duel and a positive uint32")
     if args.opening_trial and (not args.duel_seed or args.opponent != "dummy" or not args.scenario_ids):
