@@ -107,6 +107,25 @@ class GalleryTests(TestCase):
         ]
         self.assertEqual(gallery.focus({"fronts": fights}), 2)
 
+    def test_views_keep_original_key_and_cover_each_position_once(self):
+        for n in range(6):
+            fronts = [
+                {"xy": [i, 40], "first": i, "last": 90, "result": "win"}
+                for i in range(n)
+            ]
+            if n:
+                fronts[-1]["result"] = "loss"
+            row = {"key": "f" * 24, "fronts": fronts}
+            extra = list(gallery.additional_views(row))
+            self.assertEqual(len(extra), max(0, n - 1))
+            self.assertEqual([v["view"] for v in extra], list(range(n - 1)))
+            self.assertEqual(
+                [v["key"] for v in extra],
+                [row["key"] + "-" + str(i) for i in range(1, n)],
+            )
+            self.assertNotIn("view", row)
+            self.assertEqual(row["key"], "f" * 24)
+
     def test_upgrade_and_resume_require_contiguous_full_rate_media(self):
         row = {"start": 0, "end": 696}
         done = self.root / "fight.json"
@@ -124,6 +143,9 @@ class GalleryTests(TestCase):
             self.assertFalse(gallery.full_rate(done, row))
         gallery.save(done, valid)
         self.assertTrue(gallery.full_rate(done, row))
+        gallery.save(done, valid | {"site": 1})
+        self.assertTrue(gallery.full_rate(done, row | {"view": 1}))
+        self.assertFalse(gallery.full_rate(done, row | {"view": 0}))
 
     def test_long_clip_keeps_native_clock_and_focus(self):
         import sys
@@ -157,7 +179,18 @@ class GalleryTests(TestCase):
             patch("builtins.print"),
         ):
             gallery.render_one(self.root, row)
-        (call,) = calls
+            row["fronts"] = [
+                {"xy": [i, 40], "first": i, "last": 90, "result": "win"}
+                for i in range(5)
+            ]
+            for view in [row, *gallery.additional_views(row)]:
+                gallery.render_one(self.root, view)
+        call, *angles = calls
+        self.assertEqual([a["focus_hint"] for a in angles], [(i, 40) for i in range(5)])
+        self.assertEqual(len({a["out_webp"] for a in angles}), 5)
+        for a in angles:
+            for field in ("fps", "num_frames", "step", "replay_path", "start_loop"):
+                self.assertEqual(a[field], call[field])
         self.assertEqual(
             (call["step"], call["fps"], call["num_frames"]), (1, 22.4, 2240)
         )

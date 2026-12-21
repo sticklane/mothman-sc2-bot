@@ -65,6 +65,26 @@ select{appearance:none;padding-right:26px!important;background-image:linear-grad
  #browse{display:block;text-align:center;padding:12px;font-size:16px;border:1px solid #577283;background:#192a33;border-radius:8px}
  #tip{margin:0;padding:8px 0}#notes{margin-top:10px}
 }
+#player.multiple{max-width:none}
+#fronts{padding:9px;align-items:center;justify-content:center}
+#fronts:empty,.tile[hidden],.waiting:empty{display:none}
+#fronts button{font-size:14px;min-width:38px;padding:7px 10px}
+#fronts [aria-pressed=true]{color:var(--green);border-color:var(--green);background:#1d342a}
+#screen.grid{aspect-ratio:auto;max-height:none}
+#tiles{height:100%}
+.grid #tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;height:auto}
+.tile{position:relative;display:block;width:100%;height:100%;padding:0;border:0;background:#060c10;overflow:hidden}
+.grid .tile{height:auto;aspect-ratio:4/3}
+.tile:focus-visible,button.tile:hover{outline:2px solid var(--green);outline-offset:-2px}
+.viewTip{align-self:center;color:var(--sub);font-size:14px;padding:12px;line-height:1.4}
+#screen:not(.grid) .viewTip{display:none}
+#screen.grid .tile canvas{object-fit:contain}
+@media(min-width:1250px){.five .viewTip{font-size:14px}}
+.tile:disabled{opacity:1}
+.caption{display:flex;justify-content:space-between;align-items:center;gap:8px;position:absolute;top:0;left:0;padding:4px 8px;font-size:14px;background:#091319eb;border-radius:0 0 6px 0;color:var(--ink)}
+.waiting{position:absolute;inset:0;display:grid;place-items:center;font-size:14px;color:var(--sub);background:#111d25}
+@media(min-width:1250px){.grid #tiles.five{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:730px){.multiple .controls{padding:8px}.multiple .controls button{min-height:40px}#fronts{gap:5px;padding:6px 0}.grid #tiles{gap:3px}}
 </style>
 <header><div class="row"><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg><strong>Tactics film room</strong></div>
 <div class="row"><span id="counter" class="dim">Loading recordings…</span><a href="/comments.json" download="drill-comments.json">Export comments</a></div></header>
@@ -81,11 +101,11 @@ select{appearance:none;padding-right:26px!important;background-image:linear-grad
 <article>
 <div class="row"><span class="eyebrow good" id="group"></span><span class="label" id="match"></span><b id="reason"></b></div>
 <h1 id="title">Choose a drill</h1>
-<div id="player"><div id="screen"><canvas id="canvas" width="640" height="480"></canvas><div id="placeholder">Loading…</div></div>
+<div id="player"><div id="fronts"></div><div id="screen"><div id="tiles"></div><div id="placeholder">Loading…</div></div>
 <div class="controls"><input id="seek" aria-label="Game time" type="range" min="0" value="0" step="1">
 <div class="row space"><div class="row"><button id="play">Play</button><button id="back" title="Previous frame">−1</button><button id="next" title="Next frame">+1</button><span id="clock"></span></div>
 <select aria-label="Playback speed" id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div></div></div>
-<p id="desc"></p><div id="fronts"></div><div id="details" class="dim"></div>
+<p id="desc"></p><div id="details" class="dim"></div>
 <div class="row space actions"><div class="row"><a id="webp">WebP</a><a id="replay">SC2 replay</a></div><div class="row"><button id="prevClip">Previous</button><button id="nextClip">Next drill</button></div></div>
 </article>
 <section><div class="row space"><h2>Review notes</h2><small id="nCount"></small></div>
@@ -133,7 +153,7 @@ const title=g=>{if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
  const d=g.description.replace(/^Real SC2[^:]*: */,''); return (g.fronts.length ? pretty(g.name) : d.split(':')[0]).replace(/\s*\([PTZ]v[PTZ]\)$/,'')};
 const url=path=>fetch(path).then(r=>{if(!r.ok)throw Error(r.status);return r.json()});
 let all=[],ready={},notes=[],current,visible=[],decoder,frame=0,lastFrame=0,playing=false,timer,serial=0,shown=0,run=0;
-const ctx=$('canvas').getContext('2d'),drafts=new Map();
+const drafts=new Map();
 function comments(){return notes.filter(n=>n.clip===current?.key)}
 function list(){
  const q=$('search').value.toLowerCase().trim().split(/\s+/), mode=$('show').value, marked=new Set(notes.map(n=>n.clip));
@@ -161,80 +181,175 @@ function showNotes(){
  const ns=comments();text('nCount',ns.length+(ns.length===1?' comment':' comments'));
  for (const n of ns){
  const a=el('div','note'),t=el('button','time',fmt(n.loop));
- t.onclick=()=>{seek(Math.round((n.loop-ready[current.key].first)/ready[current.key].step));$('player').scrollIntoView({block:'center'})};
+ t.onclick=()=>{if(!decoder)return;const idx=Number(/^\[Front (\d+)\]/.exec(n.body)?.[1])-1;zoom(tracks.some(t=>t.decoder&&t.site===idx)?idx:null);seek(Math.round((n.loop-clock.first)/clock.step));$('player').scrollIntoView({block:'center'})};
  a.append(t,el('small','','  '+new Date(n.created*1000).toLocaleString()),el('p','',n.body));box.append(a)
  }
  if(!ns.length)box.append(el('p','dim','Pause on a decision and leave a note for the next iteration.'));
 }
-function pause(){clearTimeout(timer);playing=false;run++;text('play','Play')}
-function loop(){return Math.min(current.end,ready[current.key].first+frame*ready[current.key].step)}
-function stamp(){let t=loop();text('stamp',fmt(t));text('clock',fmt(t)+' / '+fmt(ready[current.key].last));$('seek').value=frame}
-async function draw(i){
- const id=++serial, d=decoder;
- if(!d)return;
- const result=await d.decode({frameIndex:i}).catch(()=>null);if(!result)return;
- if(id===serial && decoder===d){ctx.drawImage(result.image,0,0,640,480);frame=i;stamp();text('placeholder','')}
- result.image.close?.();
+function pause(){clearTimeout(timer);if(playing)serial++;playing=false;run++;text('play','Play')}
+let views={},tracks=[],selected=null,loader,clock,loading=false;
+const multi=()=>current?.fronts.length>1;
+const mediaPath=(key,meta)=>'/media/'+key+'.webp?v='+meta.bytes;
+const angleKey=(g,i,r)=>i===r.site?g.key:g.key+'-'+(i+1);
+function loop(){return Math.min(current.end,clock.first+frame*clock.step)}
+function stamp(){
+ $('draft').maxLength=selected===null?4000:3990;
+ text('stamp',fmt(loop())+(selected===null?'':' · Front '+(selected+1)));
+ text('clock',fmt(loop())+' / '+fmt(clock.first+lastFrame*clock.step));$('seek').value=frame
 }
-function seek(i){pause();draw(Math.max(0,Math.min(lastFrame,i)))}
+function zoom(site){
+ selected=site;
+ const split=multi();
+ $('screen').classList.toggle('grid',split&&site===null);
+ for(const t of tracks){
+  t.tile.hidden=site!==null&&site!==t.site;
+  t.tile.setAttribute('aria-pressed',String(site===t.site&&site!==null));
+ }
+ for(const b of $('fronts').children)b.setAttribute('aria-pressed',String(+b.dataset.index===(site??-1)));
+ const active=tracks.find(t=>t.decoder&&t.site===(site??clock.site))||tracks.find(t=>t.decoder);
+ if(active){
+  $('webp').href=mediaPath(active.key,active.meta||clock);
+  $('webp').download=current.name+(split?'-front-'+(active.site+1):'')+'.webp';
+  text('webp',split?'Front '+(active.site+1)+' WebP':'WebP');
+ }
+ stamp();
+}
+async function draw(i){
+ const id=++serial,visible=tracks.filter(t=>t.decoder&&!t.tile.hidden);
+ if(!visible.length)return;
+ const images=await Promise.all(visible.map(t=>t.decoder.decode({frameIndex:i}).catch(()=>null)));
+ try{
+  if(id!==serial)return;
+  if(images.some(x=>!x)){pause();text('placeholder','Playback interrupted. Reload this drill to retry.');return}
+  // Commit the whole set in one turn so slow decodes never split the clock.
+  images.forEach((x,n)=>visible[n].ctx.drawImage(x.image,0,0,640,480));
+  frame=i;stamp();text('placeholder','')
+ }finally{for(const x of images)x?.image.close?.()}
+}
+function seek(i){if(!decoder)return;pause();draw(Math.max(0,Math.min(lastFrame,i)))}
 function play(){
- if(!decoder)return;
+ if(!decoder||playing)return;
  playing=true;text('play','Pause');
  const order=++run;
+ const interval=()=>1000*clock.step/22.4/Number($('speed').value);
  async function tick(){
- if(!playing||order!==run)return;
- const start=performance.now();
- await draw(frame===lastFrame?0:frame+1);
- if(playing&&order===run)timer=setTimeout(tick,Math.max(0,1000*ready[current.key].step/22.4/Number($('speed').value)-(performance.now()-start)));
+  if(!playing||order!==run)return;
+  const start=performance.now();
+  await draw(frame===lastFrame?0:frame+1);
+  if(playing&&order===run)timer=setTimeout(tick,Math.max(0,interval()-(performance.now()-start)));
  }
- timer=setTimeout(tick,1000*ready[current.key].step/22.4/Number($('speed').value))
+ timer=setTimeout(tick,interval())
 }
-async function select(g,autoplay=true){
+function changeView(site){
+ if(!decoder||loading)return;
+ const resume=playing;
+ pause();zoom(site);draw(frame);
+ if(resume)play();
+}
+function track(g,i,signal){
+ const key=angleKey(g,i,clock),meta=key===g.key?clock:views[key];
+ const tile=el(multi()?'button':'div','tile'),canvas=el('canvas'),status=el('span','waiting');
+ canvas.width=640;canvas.height=480;
+ if(key===g.key)canvas.id='canvas';
+ tile.append(canvas,status);
+ let button;
+ if(multi()){
+  const name='Front '+(i+1),result=pretty(g.fronts[i].result);
+  const caption=el('span','caption');
+  caption.append(el('b','',name),el('span',result,result));
+  tile.append(caption);tile.disabled=true;tile.onclick=()=>changeView(selected===i?null:i);
+  tile.title=name+' · Tap to toggle full size';
+  button=el('button','',String(i+1));button.dataset.index=i;
+  button.setAttribute('aria-label','Watch '+name);button.disabled=true;
+  button.onclick=()=>changeView(i);$('fronts').append(button)
+ }
+ $('tiles').append(tile);
+ const t={key,site:i,meta,tile,ctx:canvas.getContext('2d')};
+ tracks.push(t);
+ if(!meta || (key!==g.key && clock.step!==1)){
+  status.textContent='Rendering';return Promise.resolve();
+ }
+ status.textContent='Loading…';
+ return fetch(mediaPath(key,meta),{signal}).then(async response=>{
+  if(!response.ok)throw Error('unavailable');
+  const data=await response.arrayBuffer();
+  if(signal.aborted)return;
+  if(data.byteLength!==meta.bytes||meta.first!==clock.first||meta.step!==clock.step)throw Error('wrong version');
+  t.decoder=framesFromWebp(data);
+  t.last=Math.min(t.decoder.tracks.selectedTrack.frameCount-1,Math.floor((meta.last-clock.first)/clock.step));
+  status.textContent='';tile.disabled=false;if(button)button.disabled=false;
+ }).catch(()=>{if(!signal.aborted)status.textContent='Unavailable'})
+}
+async function select(g,autoplay=true,resumeLoop){
  if(!g)return;
- if(current)drafts.set(current.key,{body:$('draft').value,frame});
- pause();serial++;decoder?.close();decoder=null;current=g;frame=0;
- const key=g.key,r=ready[key],base='/media/'+key;
+ if(current&&clock)drafts.set(current.key,{body:$('draft').value,loop:loop(),site:selected});
+ pause();serial++;loader?.abort();loader=new AbortController();
+ const {signal}=loader;
+ for(const t of tracks)t.decoder?.close();
+ tracks=[];decoder=null;current=g;frame=0;selected=null;loading=true;
+ const key=g.key,r=ready[key],base='/media/'+key;clock=r;
  history.replaceState(null,'','#'+key);
- const old=document.querySelector('.selected');old?.classList.remove('selected');
+ document.querySelector('.selected')?.classList.remove('selected');
  document.querySelector('[data-key="'+key+'"]')?.classList.add('selected');
  text('title',title(g));text('group',pretty(g.category));text('match',match(g));text('reason',g.result+' · '+pretty(g.reason));$('reason').className=g.result;
  text('desc',g.description+(g.fronts.length?' '+units(g.p1)+' vs '+units(g.p2):''));
- text('details',[g.name, g.map.replace('.SC2Map',''),g.rev, new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
- const strip=$('fronts');strip.replaceChildren();
- g.fronts.forEach((f,i)=>strip.append(el('span','front '+pretty(f.result),(i===r?.site?'On screen · ':'')+'Front '+(i+1)+' '+f.result)));
- $('webp').href=base+'.webp';$('webp').download=g.name+'.webp';$('webp').hidden=!r;
+ text('details',[g.name,g.map.replace('.SC2Map',''),g.rev,new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
+ $('fronts').replaceChildren();$('tiles').replaceChildren();
+ $('player').classList.toggle('multiple',multi());
+ $('screen').classList.toggle('grid',multi());
+ $('tiles').classList.toggle('five',g.fronts.length===5);
+ if(multi()){
+  const all=el('button','','All fronts');all.dataset.index=-1;all.onclick=()=>changeView(null);
+  $('fronts').append(all)
+ }
+ $('webp').hidden=!r;$('webp').href=base+'.webp';
  $('replay').href=base+'.SC2Replay';$('replay').download=g.name+'.SC2Replay';
- $('draft').value=drafts.get(key)?.body||'';text('message','');showNotes();text('stamp','—');text('clock','');
- text('placeholder',r?'Loading footage…':'Queued for native rendering. The original replay is available below.');
+ const draft=drafts.get(key);
+ $('draft').value=draft?.body||'';text('message','');showNotes();text('stamp','…');text('clock','');
+ text('placeholder',r?'':'Queued for rendering.');
  $('seek').value=0;
- for(const id of ['back','next','play','seek','draft','post'])$(id).disabled=true;
- document.querySelector('article').scrollTop=0;
- if(innerWidth<=730)document.querySelector('article').scrollIntoView();
- if(!r)return;
- try{
- const data=await (await fetch(base+'.webp')).arrayBuffer();if(current!==g)return;
- const d=framesFromWebp(data);decoder=d;
- if(current!==g)return;
- lastFrame=Math.min(d.tracks.selectedTrack.frameCount-1,Math.floor((r.last-r.first)/r.step));
- $('seek').max=lastFrame;let draft=drafts.get(key);
- await draw(draft?.body?draft.frame:0);
- if(current!==g)return;
- for(const id of ['back','next','play','seek','draft','post'])$(id).disabled=false;
+ const controls=['back','next','play','seek','draft','post'];
+ for(const id of controls)$(id).disabled=true;
+ if(resumeLoop===undefined){
+  document.querySelector('article').scrollTop=0;
+  if(innerWidth<=730)document.querySelector('article').scrollIntoView()
+ }
+ if(!r){loading=false;return}
+ const sites=multi()?g.fronts.map((_,i)=>i):[r.site];
+ const requests=sites.map(site=>track(g,site,signal));
+ if(multi()&&sites.length%2)$('tiles').append(el('span','viewTip','Tap a front to enlarge it. Tap again to see all fronts.'));
+ await Promise.all(requests);
+ if(signal.aborted)return;
+ loading=false;
+ const loaded=tracks.filter(t=>t.decoder);
+ decoder=loaded[0]?.decoder;
+ if(!decoder){text('placeholder','Could not load the footage. Try the WebP link below.');return}
+ lastFrame=Math.min(...loaded.map(t=>t.last));$('seek').max=lastFrame;
+ const start=resumeLoop??(draft?.body?draft.loop:r.first);
+ frame=Math.min(lastFrame,Math.max(0,Math.round((start-r.first)/r.step)));
+ const restore=draft?.body||resumeLoop!==undefined;
+ zoom(restore&&loaded.some(t=>t.site===draft?.site)?draft.site:null);
+ await draw(frame);
+ if(signal.aborted)return;
+ for(const id of controls)$(id).disabled=false;
  if(autoplay&&!draft?.body)play()
- }catch(e){if(current===g)text('placeholder','The clip could not load. Tap WebP below to open the animation.')}
 }
 async function sync(){
- const state=await url('/state'),previous=ready;ready=state.ready;notes=state.notes;
+ const state=await url('/state'),previous=ready,oldViews=views;ready=state.ready;views=state.views||{};notes=state.notes;
  const n=all.filter(g=>ready[g.key]).length;
  text('counter',n+' of '+all.length+' clips ready  ·  '+notes.length+' comments');
  if(shown!==n || $('show').value==='Commented'|| $('show').value==='Unreviewed'){list();shown=n}
- if(current && !previous[current.key]&&ready[current.key])select(current,false);
+ if(current && !loading && ready[current.key]){
+  const r=ready[current.key];
+  if(!previous[current.key])select(current,false);
+  else if(r.bytes!==clock.bytes||tracks.some(t=>!oldViews[t.key]&&views[t.key]))select(current,playing,loop())
+ }
  if(current)showNotes()
 }
 $('forms').onsubmit=async e=>{
  e.preventDefault();if(!$('draft').value.trim()||!current)return;
  const key=current.key;pause();$('post').disabled=true;
- try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:key,loop:loop(),text:$('draft').value})});
+ try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:key,loop:loop(),text:(selected===null?'':'[Front '+(selected+1)+'] ')+$('draft').value})});
  if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);
  if(current.key===key){$('draft').value='';text('message','Comment saved');showNotes()}
  list();text('counter',shown+' of '+all.length+' clips ready  ·  '+notes.length+' comments')
@@ -262,7 +377,7 @@ async function init(){
  for(const g of all)g.terms=[g.description,g.name,g.rev,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
  for(const id of ['race','category'])for(const opt of [...new Set(all.map(g=>g[id]))].sort())$(id).add(new Option(pretty(opt),opt));
  await sync();select(all.find(g=>g.key===location.hash.slice(1))||visible[0]||all[0]);
- setInterval(()=>sync().catch(()=>text('counter','Connection lost · retrying')),18000);
+ setInterval(()=>!document.hidden&&sync().catch(()=>text('counter','Connection lost · retrying')),18000);
 }
 init().catch(()=>text('placeholder','Could not open the local review library. Reload to retry.'));
 </script>

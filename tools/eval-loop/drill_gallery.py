@@ -1,4 +1,9 @@
-"""Index recorded tactical drills, render native WebPs and host a local review."""
+"""Index recorded tactical drills, render native WebPs and host a local review.
+
+Run render for all cameras, or views to backfill only the extra cameras.
+The primary WebP keeps the original clip key. Additional WebPs use the key
+plus a one-based front number, e.g. <key>-2.webp. All share one replay clock.
+"""
 
 import argparse
 import hashlib
@@ -351,6 +356,7 @@ def full_rate(done, row):
         size = done.with_suffix(".webp").stat().st_size
         return (
             meta["step"] == 1
+            and ("view" not in row or meta.get("site") == row["view"])
             and meta["first"] == first
             and row["end"] - 3 <= meta["last"] < row["end"]
             and meta["frames"] == meta["last"] - first + 1
@@ -406,6 +412,14 @@ def fit_webp(path, length):
         small.unlink(missing_ok=True)
 
 
+def additional_views(row):
+    """Preserve the original camera and its comment key."""
+    primary = focus(row)
+    for site in range(len(row["fronts"])):
+        if site != primary:
+            yield dict(row, key=f"{row['key']}-{site + 1}", view=site)
+
+
 def render_one(root, row):
     from PIL import Image
     from sc2_3d_renderer import render_replay_clip_sync
@@ -421,7 +435,7 @@ def render_one(root, row):
         replay = Path(row["replay"])
         if digest(replay) != row["sha"]:
             raise ValueError("replay changed since indexing")
-        site = focus(row)
+        site = row["view"] if "view" in row else focus(row)
         xy = row["fronts"][site]["xy"] if site is not None else row["center"]
         first = max(24, row["start"])
         frames = row["end"] - first
@@ -481,7 +495,7 @@ def render_one(root, row):
         poster.unlink(missing_ok=True)
 
 
-def render(root, jobs):
+def render(root, jobs, *, views_only=False):
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     (root / "media").mkdir(exist_ok=True)
     clips = json.loads((root / "index.json").read_text())["clips"]
@@ -493,8 +507,11 @@ def render(root, jobs):
         counts[group] += 1
         return counts[group], -row["recorded"]
 
+    ordered = sorted(clips, key=order)
+    extra = [view for row in ordered for view in additional_views(row)]
+    clips = extra if views_only else ordered + extra
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        list(pool.map(lambda r: render_one(root, r), sorted(clips, key=order)))
+        list(pool.map(lambda r: render_one(root, r), clips))
     failed = [
         r["name"]
         for r in clips
@@ -539,11 +556,17 @@ def handler(root):
     rows = {g["key"]: g for g in index["clips"]}
     media = root / "media"
 
-    def available():
+    views = {
+        view["key"]: view["view"]
+        for row in rows.values()
+        for view in additional_views(row)
+    }
+
+    def available(keys):
         return {
             f.stem: json.loads(f.read_text())
             for f in media.glob("*.json")
-            if f.stem in rows
+            if f.stem in keys
         }
 
     class Review(BaseHTTPRequestHandler):
@@ -590,11 +613,19 @@ def handler(root):
                     }
                 )
             if url == "/state":
-                return self.send({"ready": available(), "notes": notes(root)})
+                return self.send(
+                    {
+                        "ready": available(rows),
+                        "views": available(views),
+                        "notes": notes(root),
+                    }
+                )
             if url == "/comments.json":
                 return self.send(notes(root))
-            m = re.fullmatch(r"/media/([0-9a-f]{24})\.(webp|jpg|SC2Replay)", url)
-            if m and m[1] in rows:
+            m = re.fullmatch(
+                r"/media/([0-9a-f]{24}(?:-[1-9][0-9]*)?)\.(webp|jpg|SC2Replay)", url
+            )
+            if m and (m[1] in rows or (m[1] in views and m[2] != "SC2Replay")):
                 if m[2] == "SC2Replay":
                     f = Path(rows[m[1]]["replay"])
                     if f.is_file() and digest(f) == rows[m[1]]["sha"]:
@@ -633,15 +664,15 @@ def handler(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["index", "render", "serve"])
+    parser.add_argument("action", choices=["index", "render", "views", "serve"])
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--port", type=int, default=8794)
     args = parser.parse_args()
     if args.action == "index":
         inventory(RUNTIME, args.root)
-    elif args.action == "render":
-        render(args.root, args.jobs)
+    elif args.action in ("render", "views"):
+        render(args.root, args.jobs, views_only=args.action == "views")
     else:
         ThreadingHTTPServer(
             ("127.0.0.1", args.port), handler(args.root)
