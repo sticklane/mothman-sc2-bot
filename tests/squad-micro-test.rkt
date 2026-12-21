@@ -1309,6 +1309,47 @@
      (only-move (pullback 12 (cons (mk-unit 82000 'zergling 76.0 88.0) pursuers)))
      (only-move (pullback 12 (map (lambda (u) (hash-set u 'cloak 1)) pursuers))))
 
+   (test-case "A retreat across a cliff opens distance even when the pursuers are behind the squad"
+     (define (cliff x y) (if (<= 70 x 73) 0 1))
+     (define (clear x y) 1)
+     (for* ([cam '(#t #f)] [sym '(stalker marine)])
+       (define (escape threats walk)
+         (define bs (retreat-orders cam threats #:anchor '(54.0 . 87.0) #:type sym #:walk walk))
+         (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+         (define b (car bs))
+         (check-equal? (length (tactical-command-batch-unit-tags b)) 12)
+         (cons (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+       (define south (retreat-blockers 77.0 80.0 'hydralisk))
+       (define north (retreat-blockers 77.0 96.0 'hydralisk))
+       (define up (escape south cliff))
+       (define down (escape north cliff))
+       (check-true (and (>= (car up) 74.0) (> (cdr up) 88.0)))
+       (check-true (and (>= (car down) 74.0) (< (cdr down) 88.0)))
+       ;; Preserve the normal kite when melee has closed to within a step.
+       (define pressed (cons (mk-unit 78121 'zealot 79.0 86.0) south))
+       (check-equal? (escape pressed cliff) (escape pressed clear))
+       (check-equal? (escape (cons (mk-unit 78121 'zealot 79.0 76.0) south) cliff) up)
+       (define west (escape south clear))
+       (check-true (and (< (car west) 70.0) (<= 87.0 (cdr west) 88.0)))
+       (check-equal? (escape (take south 1) cliff) (escape (take south 1) clear))))
+
+   (test-case "A visible turn near the camera edge also clears the cliff after minimap rounding"
+     ;; The first opening ends just below a ledge. Its rounded click lands on the ledge.
+     (define (walk x y)
+       (if (or (and (<= 61 x 68) (>= y 60)) (and (= x 69) (>= y 78))) 0 1))
+     (define foes
+       (append (retreat-blockers 71.0 63.0 'hydralisk)
+               (list (mk-unit 78122 'hydralisk 68.8 65.2)
+                     (mk-unit 78121 'hydralisk 74.3 66.2))))
+     (for ([cam '(#t #f)])
+       (define bs (retreat-orders cam foes #:center '(69.5 . 70.2) #:anchor '(51.0 . 63.0)
+                                  #:walk walk #:type 'marine))
+       (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+       (define x (tactical-command-batch-target-x (car bs)))
+       (define y (tactical-command-batch-target-y (car bs)))
+       (check-equal? (walk (floor x) (floor y)) 1)
+       (check-true (and (>= x 69.0) (> y 70.2)))))
+
    (test-case "Main army sidesteps a blocked retreat with one move, including off camera"
      (define (move cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                    #:center [c '(76.0 . 88.0)] #:type [sym 'roach])

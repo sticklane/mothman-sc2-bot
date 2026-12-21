@@ -245,22 +245,38 @@
      (define stride2 (sqr stride))
      (define nearby (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                          x y (+ stride 10.0))) ; physics: step plus Lurker range
-     (define-values (foes blocked close all-melee? offset)
-       (for/fold ([foes '()] [blocked 0] [close 0] [all-melee? melee?] [offset lane-radius])
+     (define horizon (+ stride lane-radius))
+     (define-values (foes blocked close all-melee? offset ranged pressed?)
+       (for/fold ([foes '()] [blocked 0] [close 0] [all-melee? melee?] [offset lane-radius]
+                  [ranged 0] [pressed? #f])
                  ([e (in-list nearby)]
                   #:when (and (visible? e) (not (fp-entry-air? e))
                               (fp-entry-combat? e) (ground-threat? e)))
          (define p (cons (- (fp-entry-x e) x) (- (fp-entry-y e) y)))
+         (define d2 (+ (sqr (car p)) (sqr (cdr p))))
+         (define melee-unit? (and melee? (melee? e)))
          (define forward (ahead p ux uy))
          (define across (abs (- (* (car p) uy) (* (cdr p) ux))))
          (values (cons p foes)
                  (if (and (< 0.0 forward (+ stride lane-radius)) (<= across lane-radius))
                      (add1 blocked) blocked)
-                 (if (<= (+ (sqr (car p)) (sqr (cdr p))) stride2) (add1 close) close)
-                 (and all-melee? (melee? e))
-                 (if (positive? forward) (min offset across) offset))))
+                 (if (<= d2 stride2) (add1 close) close)
+                 (and all-melee? melee-unit?)
+                 (if (positive? forward) (min offset across) offset)
+                 (if (and (not melee-unit?) (<= d2 (sqr horizon))) (add1 ranged) ranged)
+                 (or pressed? (and melee-unit? (<= d2 stride2))))))
+     ;; A rally across a cliff can send ground units back through their
+     ;; pursuers even when the straight line points away from the fight.
+     (define walk (frame-perception-pathing-ref fp))
+     ;; Against melee inside one step, preserve the existing full-speed
+     ;; escape. A short turn lets the front rank catch the withdrawing line.
+     (define approach (min distance horizon))
+     (define cliff?
+       (and walk (not pressed?) (>= ranged group-size)
+            (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))
+            (not (walkable-segment? walk x y (* approach ux) (* approach uy)))))
      (and
-      (>= blocked group-size)
+      (or cliff? (>= blocked group-size))
       ;; Leave artillery and static-defense standoff to the siege logic.
       (not (for/or ([e (in-list nearby)])
              (and (visible? e)
@@ -272,13 +288,26 @@
         ;; Prefer a diagonal escape when blocked head on. Ease back toward
         ;; the tangent at the lane edge to avoid a sharp turn on the next step.
         (define goal (min (sqrt 0.5) (- 1.0 (sqr (/ offset lane-radius))))) ; geometry: 45 degrees
-        (for/fold ([best #f] [score -inf.0] #:result best)
-                  ([turn (in-list turns)]
-                   #:break (and best (or (not pursuit?) (>= score goal))))
-          (define px (snap (+ x (* stride (- (* ux (car turn)) (* uy (cdr turn)))))))
-          (define py (snap (+ y (* stride (+ (* uy (car turn)) (* ux (cdr turn)))))))
-          (define opening (opening-speed foes (- px x) (- py y) stride2 pursuit?))
-          (if (and opening (> opening (+ score 1e-9))) ; geometry: keep turn order on ties
+        ;; Rounding can skip the only opening next to a cliff. Try a
+        ;; shorter step before falling back to the distant rally.
+        (for*/fold ([best #f] [score -inf.0] #:result best)
+                   ([radius (in-list (if cliff? (list stride (* 0.5 stride)) (list stride)))]
+                    [turn (in-list (if cliff? kite-turns turns))]
+                    #:break (and best (or (not pursuit?) (>= score goal))))
+          (define px (snap (+ x (* radius (- (* ux (car turn)) (* uy (cdr turn)))))))
+          (define py (snap (+ y (* radius (+ (* uy (car turn)) (* ux (cdr turn)))))))
+          (define vx (- px x))
+          (define vy (- py y))
+          (define opening (opening-speed foes vx vy stride2 pursuit?))
+          ;; A turn outside the viewport can become a minimap click.
+          (define qx (quantize-minimap px))
+          (define qy (quantize-minimap py))
+          (if (and opening (> opening (+ score 1e-9)) ; geometry: keep turn order on ties
+                   (or (not cliff?)
+                       (and (walkable-segment? walk x y vx vy)
+                            (or (and (= px qx) (= py qy))
+                                (and (walkable-segment? walk x y (- qx x) (- qy y))
+                                     (opening-speed foes (- qx x) (- qy y) stride2 pursuit?))))))
               (values (cons px py) opening)
               (values best score))))))))
 
