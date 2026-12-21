@@ -2968,6 +2968,53 @@
                     interceptor medivac warp-prism warp-prism-phasing)))
        (sc2-enemy-unit-targetable? e)))
 
+(: shroud-center
+   (-> (Listof Any) (Listof Any) Float Float Float Float spell-claims Float Integer
+       (Values Boolean Float Float)))
+(define (shroud-center allies enemies ux uy reach radius claims claim-r frame)
+  (define (ground? [a : Any])
+    (and (not (uh-flying? a)) (unit-combat-relevant? a)))
+  ;; Find a cluster which needs protection now.
+  (define-values (found? x y count)
+    (for/fold ([ok? : Boolean #f] [bx : Float 0.0] [by : Float 0.0] [most : Integer 2])
+              ([a (in-list allies)]
+               #:when (and (hash? a) (ground? a) (<= (dist2 ux uy (uh-x a) (uh-y a)) reach)))
+      (define ax (uh-x a))
+      (define ay (uh-y a))
+      (define n (count-units-within allies ax ay radius ground?))
+      (if (and (> n most)
+               (not (spell-point-claimed? claims 'microbial-shroud ax ay claim-r frame)))
+          (values #t ax ay n)
+          (values ok? bx by most))))
+  ;; Split the distance between the current formation and the first
+  ;; firing position. Do not walk the caster forward or uncover most
+  ;; of the formation to reach it.
+  (cond
+    [(not found?) (values #f x y)]
+    [else
+     (define (proximity [u : Any]) (/ 1.0 (+ 1.0 (dist2 x y (uh-x u) (uh-y u)))))
+     (define-values (armed? gun _gun-score)
+       (best-unit-target x y radius allies
+                         (lambda ([a : Any]) (and (ground? a) (sc2-unit-can-attack-air? (uh-type a))))
+                         proximity))
+     (define-values (threat? ship _ship-score)
+       (best-unit-target x y 16.0 enemies enemy-air-capital-or-ranged? proximity))
+     (cond
+       [(and armed? threat?)
+        (define sym (uh-type gun))
+        (define range (+ (safe-fl (hash-ref (cached-unit-combat-stats sym) 'air-range (lambda () 0.0)) 0.0)
+                         (unit-collision-radius sym) (unit-collision-radius (uh-type ship))))
+        (define d (dist2 x y (uh-x ship) (uh-y ship)))
+        (define step (if (> d range) (/ (min radius (- d range)) (* 2.0 d)) 0.0))
+        (define px (+ x (* step (- (uh-x ship) x))))
+        (define py (+ y (* step (- (uh-y ship) y))))
+        (if (and (> step 0.0) (<= (dist2 ux uy px py) reach)
+                 (not (spell-point-claimed? claims 'microbial-shroud px py claim-r frame))
+                 (> (* 2 (count-units-within allies px py radius ground?)) count))
+            (values #t px py)
+            (values #t x y))]
+       [else (values #t x y)])]))
+
 ;; Loop 79 A3: Leaf-pure binary Anti-Carrier commitment helper matching `arena-minimax.rkt`
 ;; (`evaluate-carrier-engagement-mode`), gating Psi Storm / Parasitic Bomb / Fungal Growth
 ;; on dense Interceptor clouds (`>= 4`) strictly to `'interceptor-burn` mode!
@@ -3868,10 +3915,8 @@
                                      [ax (clamp-coord (+ ux (* step (/ dx d))))]
                                      [ay (clamp-coord (+ uy (* step (/ dy d))))])
                                 (spell-directive tag 'infestor 'move 'move 0 ax ay 'infestor-neural-approach)))))
-                  ;; 2. L59-P2 (`sc2-ab-z01` fix): Microbial Shroud (`4111`) vs `>= 3` air threats
-                  ;;    over `>= 3` friendly ground combat units PRIORITIZED above Fungal Growth when
-                  ;;    not deferring for Neural/Fungal opening split (`novel-116` safe!), so Infestors
-                  ;;    protect Hydralisks from Carriers/Tempests before spending energy on Fungal!
+                  ;; Protect the ground army before spending energy on Fungal,
+                  ;; unless the caster is reserved for a Neural opening.
                   (let ([shroud-rng (sc2-spell-cast-range 'microbial-shroud 9.0)]
                         [shroud-rad (sc2-spell-effect-radius 'microbial-shroud 3.5)]
                         [shroud-claim-r (sc2-spell-claim-radius 'microbial-shroud MICROBIAL-SHROUD-CLAIM-RADIUS)]
@@ -3879,32 +3924,18 @@
                         [fungal-rad (sc2-spell-effect-radius 'fungal-growth 2.25)]
                         [fungal-claim-r (sc2-spell-claim-radius 'fungal-growth FUNGAL-CLAIM-RADIUS)]
                         [fungal-en (sc2-spell-energy 'fungal-growth 75.0)])
+                    (define (try-shroud)
+                      (and eff-microbial-shroud-ok?
+                           (>= en microbial-shroud-energy)
+                           (>= (count-units-within enemy-units ux uy 16.0 enemy-air-capital-or-ranged?) 3)
+                           (let-values ([(ok? sx sy)
+                                         (shroud-center ally-units enemy-units ux uy shroud-rng shroud-rad
+                                                        claims shroud-claim-r current-frame)])
+                             (and ok?
+                                  (spell-claim-point?! claims 'microbial-shroud sx sy shroud-claim-r current-frame MICROBIAL-SHROUD-CLAIM-TTL)
+                                  (spell-directive tag 'infestor 'microbial-shroud 'point 0 sx sy 'infestor-microbial-shroud)))))
                     (or
-                     (and eff-microbial-shroud-ok?
-                          (not defer-second-neural-for-opening-fungal?)
-                          (not neural-ok?)
-                          (>= en microbial-shroud-energy)
-                          (>= (count-units-within enemy-units ux uy 16.0 enemy-air-capital-or-ranged?) 3)
-                          (let-values ([(ok? sx sy _cnt)
-                                        (for/fold ([f? : Boolean #f] [bx : Float 0.0] [by : Float 0.0] [bc : Integer 2])
-                                                  ([a (in-list ally-units)]
-                                                   #:when (and (hash? a)
-                                                               (not (uh-flying? a))
-                                                               (unit-combat-relevant? a)
-                                                               (<= (dist2 ux uy (uh-x a) (uh-y a)) shroud-rng)))
-                                          (define ax (uh-x a))
-                                          (define ay (uh-y a))
-                                          (define cnt
-                                            (count-units-within
-                                             ally-units ax ay shroud-rad
-                                             (lambda ([b : Any]) (and (not (uh-flying? b)) (unit-combat-relevant? b)))))
-                                          (if (and (> cnt bc)
-                                                   (not (spell-point-claimed? claims 'microbial-shroud ax ay shroud-claim-r current-frame)))
-                                              (values #t ax ay cnt)
-                                              (values f? bx by bc)))])
-                            (and ok?
-                                 (spell-claim-point?! claims 'microbial-shroud sx sy shroud-claim-r current-frame MICROBIAL-SHROUD-CLAIM-TTL)
-                                 (spell-directive tag 'infestor 'microbial-shroud 'point 0 sx sy 'infestor-microbial-shroud))))
+                     (and (not defer-second-neural-for-opening-fungal?) (not neural-ok?) (try-shroud))
                      ;; 3. Fungal Growth (`0.5`-tile velocity lead, live-hydrated cast range & radius)
                      ;;    Loop 79 A3: Allow scoring dense Interceptor clouds (`>= 4`) ONLY in `'interceptor-burn` mode!
                      (and (>= en fungal-en)
@@ -3940,30 +3971,7 @@
                                  (spell-claim-point?! claims 'fungal-growth fx fy fungal-claim-r current-frame FUNGAL-CLAIM-TTL)
                                  (spell-directive tag 'infestor 'fungal-growth 'point 0 fx fy 'infestor-fungal))))
                      ;; 3b. Microbial Shroud fallback when Neural IS researched and no Fungal target is in range
-                     (and eff-microbial-shroud-ok?
-                          neural-ok?
-                          (>= en microbial-shroud-energy)
-                          (>= (count-units-within enemy-units ux uy 16.0 enemy-air-capital-or-ranged?) 3)
-                          (let-values ([(ok? sx sy _cnt)
-                                        (for/fold ([f? : Boolean #f] [bx : Float 0.0] [by : Float 0.0] [bc : Integer 2])
-                                                  ([a (in-list ally-units)]
-                                                   #:when (and (hash? a)
-                                                               (not (uh-flying? a))
-                                                               (unit-combat-relevant? a)
-                                                               (<= (dist2 ux uy (uh-x a) (uh-y a)) shroud-rng)))
-                                          (define ax (uh-x a))
-                                          (define ay (uh-y a))
-                                          (define cnt
-                                            (count-units-within
-                                             ally-units ax ay shroud-rad
-                                             (lambda ([b : Any]) (and (not (uh-flying? b)) (unit-combat-relevant? b)))))
-                                          (if (and (> cnt bc)
-                                                   (not (spell-point-claimed? claims 'microbial-shroud ax ay shroud-claim-r current-frame)))
-                                              (values #t ax ay cnt)
-                                              (values f? bx by bc)))])
-                            (and ok?
-                                 (spell-claim-point?! claims 'microbial-shroud sx sy shroud-claim-r current-frame MICROBIAL-SHROUD-CLAIM-TTL)
-                                 (spell-directive tag 'infestor 'microbial-shroud 'point 0 sx sy 'infestor-microbial-shroud))))))
+                     (and neural-ok? (try-shroud))))
                   ;; 4. W68-P0-3: Cast-spent (<75e, non-channeling) immediate 5.0t rear standoff pullback
                   ;;    (falling back to 10.0t safe retreat if isolated) + ready Infestor 4.2t rear standoff leash
                   (and (< en 75.0) ; physics: <75.0e Infestor lacks Fungal/Shroud/Neural

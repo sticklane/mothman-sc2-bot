@@ -1418,6 +1418,55 @@
      (check-true (> (/ (apply + (map spell-directive-target-x d-rav4-mv)) (length d-rav4-mv)) 57.1)
                  "W56-P1-5B: Moving ranged clump Biles must lead forward along positive vx"))
 
+   (test-case "Shroud covers the approach to an air fight without making its caster walk"
+     (define (cast center enemy-x [kind 'hydralisk])
+       (define inf (mk-unit 'infestor 50.0 50.0 #:energy 120.0))
+       (define guards
+         (for/list ([y '(50.0 48.75 51.25 47.5 52.5)])
+           (mk-unit kind center y)))
+       (define enemies
+         (for/list ([y '(50.0 47.0 53.0)])
+           (mk-unit 'carrier enemy-x y #:flying? #t)))
+       (define orders
+         (plan-zerg-spellcaster-micro (cons inf guards) enemies
+                                      #:neural-parasite-researched? #f #:current-frame 600))
+       (define shroud (findf (lambda (d) (eq? 'microbial-shroud (spell-directive-ability d))) orders))
+       (check-not-false shroud)
+       (define x (spell-directive-target-x shroud))
+       (define y (spell-directive-target-y shroud))
+       (check-true (<= (dist2d 50.0 50.0 x y) (sc2-spell-cast-range 'microbial-shroud)))
+       (check-true (> (count (lambda (a)
+                               (<= (dist2d x y (hash-ref a 'x) (hash-ref a 'y))
+                                   (sc2-spell-effect-radius 'microbial-shroud))) guards)
+                      (/ (length guards) 2)))
+       x)
+     (check-true (> (cast 54.0 65.0) 54.0))
+     (check-true (< (cast 46.0 35.0) 46.0))
+     (check-equal? (cast 54.0 60.0) 54.0)
+     (check-equal? (cast 54.0 65.0 'roach) 54.0))
+
+   (test-case "Concurrent Shrouds follow the local fleet on opposite approaches"
+     (define allies
+       (append-map
+        (lambda (y)
+          (cons (mk-unit 'infestor 50.0 y #:energy 120.0)
+                (for/list ([dy '(0.0 -1.0 1.0 -2.0 2.0)])
+                  (mk-unit 'hydralisk 50.0 (+ y dy))))) '(50.0 80.0)))
+     (define ships
+       (append-map
+        (lambda (x y)
+          (for/list ([dy '(0.0 -2.5 2.5)])
+            (mk-unit 'carrier x (+ y dy) #:flying? #t))) '(65.0 35.0) '(50.0 80.0)))
+     (define orders
+       (plan-zerg-spellcaster-micro allies ships
+                                    #:neural-parasite-researched? #f #:current-frame 600))
+     (define clouds
+       (sort (filter (lambda (d) (eq? 'microbial-shroud (spell-directive-ability d))) orders)
+             < #:key spell-directive-target-y))
+     (check-equal? (length clouds) 2)
+     (check-true (> (spell-directive-target-x (first clouds)) 50.0))
+     (check-true (< (spell-directive-target-x (second clouds)) 50.0)))
+
    (test-case "W56-P1-5C: Ghost Snipe vs Zerg bio (Ultralisk/BroodLord/Lurker/Overseer) & Infestor NeuralParasite vs Capitals/Siege"
      ;; (a) Ghost >= 50e behind Marines casts Snipe on Ultralisk, BroodLord, Lurker (even with nearby Creep Tumor!)
      (define gh-55 (mk-unit 'ghost 60.0 60.0 #:id 802001 #:energy 55.0))
