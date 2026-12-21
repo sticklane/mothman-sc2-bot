@@ -118,6 +118,8 @@ class DrillOrders(unittest.TestCase):
                 tag=tag,
                 unit_type=48,
                 alliance=1,
+                health=45,
+                shield=0,
                 pos=NS(x=x, y=20),
                 weapon_cooldown=0,
                 orders=[order],
@@ -170,11 +172,14 @@ class DrillOrders(unittest.TestCase):
     def test_site_weapons_follow_modes_and_count_only_present_escorts(self):
         from types import SimpleNamespace as NS
 
-        def unit(tag, kind, cd, x=20):
+        def unit(tag, kind, cd, x=20, hp=45, shield=0, order=16):
             return NS(
                 alliance=1,
                 tag=tag,
                 unit_type=kind,
+                health=hp,
+                shield=shield,
+                orders=[NS(ability_id=order)] if order else [],
                 weapon_cooldown=cd,
                 pos=NS(x=x, y=20),
             )
@@ -188,11 +193,18 @@ class DrillOrders(unittest.TestCase):
             {"site": [20, 20], "starting_tags": [[4]]},
         ]
         samples = [
-            sample(unit(1, 33, 8), unit(2, 48, 0), unit(3, 48, 0)),
-            sample(unit(1, 32, 12), unit(2, 48, 10), unit(3, 48, 10)),
+            sample(
+                unit(1, 33, 8, hp=100),
+                unit(2, 48, 0),
+                unit(3, 48, 0, shield=3, order=0),
+            ),
+            sample(unit(1, 32, 12), unit(2, 48, 10, hp=39), unit(3, 48, 10, order=23)),
             sample(unit(1, 32, 0), unit(3, 48, 6), unit(4, 48, 0)),
             sample(
-                unit(1, 32, 42), unit(2, 48, 14), unit(3, 48, 13, 33), unit(4, 48, 8)
+                unit(1, 32, 42),
+                unit(2, 48, 14, hp=20),
+                unit(3, 48, 13, 33),
+                unit(4, 48, 8),
             ),
             sample(unit(1, 32, 38), unit(2, 48, 10)),
             sample(unit(1, 32, 44)),
@@ -206,6 +218,29 @@ class DrillOrders(unittest.TestCase):
         self.assertEqual(a["32"]["first"], {"loop": 12, "present": {"32": 1, "48": 1}})
         self.assertEqual(a["48"]["rises"], 2)
         self.assertEqual(a["48"]["last"], 4)
+        self.assertIsNone(a["32"]["first_damage"])
+        self.assertEqual(
+            a["48"]["first_damage"],
+            {
+                "loop": 4,
+                "actors": [
+                    {
+                        "tag": 2,
+                        "drop": 6,
+                        "prior_order": 16,
+                        "order": 16,
+                        "prior_cooldown": 0,
+                    },
+                    {
+                        "tag": 3,
+                        "drop": 3,
+                        "prior_order": None,
+                        "order": 23,
+                        "prior_cooldown": 0,
+                    },
+                ],
+            },
+        )
         self.assertEqual(b["48"]["rises"], 1)
 
     def test_gather_tracks_partial_orders_retargets_and_unfinished_work(self):

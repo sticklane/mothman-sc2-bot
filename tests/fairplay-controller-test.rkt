@@ -3512,6 +3512,50 @@
     (check-equal? (run 220 8.0 '(5 6 7 8) 16) '((5 6 7 8)))
     (check-equal? (run 260 9.0 (range 1 9) 16) '()))
 
+  (test-case "Three production types share the last key without displacing a third fight"
+    (define sb (make-selection-batcher))
+    (define army (range 1 17))
+    (define fp
+      (build-frame-perception
+       100 (for/list ([t army])
+             (hasheq 'id t 'type 'marine 'x (+ 30.0 (* 40.0 (quotient (sub1 t) 4)))
+                     'y 80.0 'hp 45 'max-hp 45))
+       (for/list ([t '(21 22 23 24)] [type '(barracks factory starport factory)])
+         (hasheq 'id t 'type type 'x (if (= t 24) 90.0 30.0) 'y 30.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define (move tags x)
+      (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'main-army
+                       #:unit-tags tags #:ability-id 16 #:target-kind 'point
+                       #:target-x x #:target-y 80.0))
+    (selection-batcher-bind-group! sb 1 army)
+    (selection-batcher-bind-group! sb 5 '(21))
+    (for ([start '(1 5 9)] [frame '(100 132 164)])
+      (define wing (range start (+ start 4)))
+      (step-selection-batcher!
+       sb (make-pro-fairplay-profile 'Terran) fp frame (list (move wing 40.0))
+       #:in-view? (lambda (t) (memv t wing))))
+    (selection-batcher-sync-onscreen-groups! sb fp 30.0 30.0 #f)
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 5) '(21))
+    (selection-batcher-sync-onscreen-groups! sb fp 30.0 30.0 #t)
+    (define groups (selection-batcher-control-groups-hash sb))
+    (check-equal? (hash-ref groups 5) '(21 22 23))
+    (check-equal? (hash-ref groups 6) '(9 10 11 12))
+    (check-equal? (hash-ref groups 7) '(5 6 7 8))
+    (check-equal? (hash-ref groups 8) '(1 2 3 4))
+    (define before (selection-batcher-total-apm-events sb))
+    (define (remote frame budget cmd)
+      (map fairplay-unit-cmd-unit-tags
+           (step-selection-batcher!
+            sb (make-pro-fairplay-profile 'Terran #:rolling-60s-apm-cap (+ before budget))
+            fp frame (list cmd) #:in-view? (lambda (_) #f))))
+    ;; Recall, isolate the Factory by portrait, train, then recall the wing and move.
+    (define train (make-intent-cmd #:source 'train-batch #:unit-tags '(22)
+                                   #:ability-id 614 #:target-kind 'none))
+    (check-equal? (remote 196 2.0 train) '())
+    (check-equal? (remote 216 3.0 train) '((22)))
+    (check-equal? (remote 236 5.0 (move '(9 10 11 12) 118.0)) '((9 10 11 12)))
+    (check-equal? (- (selection-batcher-total-apm-events sb) before) 5))
+
   (test-case "Mode switches keep a mixed selection only for a complete two-type Tab"
     (define (follow-up race kind ability actors #:third? [third? #f])
       (define sb (make-selection-batcher))

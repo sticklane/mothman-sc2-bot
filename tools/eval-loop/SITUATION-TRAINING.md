@@ -2634,6 +2634,17 @@ removes those units. This experiment is off by default. Check the
 first changed command separately from the first change in estimated
 input count. A cheaper selection can let the next Move interrupt fire.
 
+When a production building comes into view and its usual key holds a
+fight group, check whether it joined an existing production key. The
+bot prefers the same type, then a two-type group, then a vacant
+production key. With all three keys occupied it can pack a third type.
+For a complete two-type group, budget a Tab to switch abilities. For
+three types, budget a portrait click to isolate the producer. A shared
+Move still applies to the full selection unless the bot pays to narrow
+it. Check the next army order too. The controller test in
+`tests/fairplay-controller-test.rkt` forces three simultaneous saved
+groups even when a particular SC2 recording never fills those slots.
+
 ### Can a marching group shoot while the camera is busy?
 
 Run the production command above with the following start file and
@@ -2746,6 +2757,20 @@ at the observation. A missing escort could have moved away, boarded
 a transport or died. Check the tracked losses before attributing it.
 Replaying a different controller on those inputs changes proposed
 orders. The recorded cooldowns remain those of the original game.
+
+Compare `first_damage.loop` with `first.loop` for each unit type. The
+former marks the first observed drop in combined health and shields.
+Its `actors` list gives each affected tag, the net drop, the prior
+weapon cooldown and the orders before and after the drop. For example,
+Marine orders of 16 in both observations indicate a Move on either side
+of the damage. Check for a later cooldown rise before concluding that
+the Marines never fired. The same symptom can occur in a win.
+
+Both samples must show the same unit and form inside the local window.
+A null `first_damage` means no qualifying drop was observed. An instant
+kill, a change of form or a unit leaving the site can hide damage.
+These observations alone cannot identify the attacker or separate
+multiple hits, healing and friendly fire.
 
 With `--sites` and `--recorded`, check each site's `order_comparison`.
 It counts compared, missing and changed ticks until that fight ends and

@@ -515,25 +515,27 @@
             (selection-batcher-bind-group! sb cg-idx onscreen-tags #:append? #t))))
       ;; CG 4: TownHalls
       (bind-entries! (frame-perception-ally-ths fp) 4)
-      ;; Keep a saved wing when another production key has room for a
-      ;; second type. Never mix an army into the production selection.
+      ;; Prefer a one-Tab production group. With all keys occupied,
+      ;; isolate a third type by portrait instead of evicting a wing.
       (define (producer-slot slot t sym)
         (define (members k) (vector-ref cgs k))
         (define production-keys '(5 6 7)) ; governor-param: normal production keys
-        (define (fits? k)
+        (define (type-count k)
           (define types
             (cons sym (for/list ([tag (in-list (members k))])
                         (normalize-unit-sym (rec-sym (fp-ally-unit-by-tag fp tag))))))
-          (and (andmap packable-producer? types)
-               (<= (length (remove-duplicates types)) 2))) ; physics: one Tab
+          (and (pair? (members k))
+               (not (hash-has-key? (selection-batcher-wing-keys sb) k))
+               (andmap packable-producer? types)
+               (length (remove-duplicates types))))
         (or (for/first ([k (in-list production-keys)] #:when (memv t (members k))) k)
             (and (hash-has-key? (selection-batcher-wing-keys sb) slot)
                  (pair? (members slot))
-                 (for/first ([k (in-list production-keys)]
-                             #:when (and (pair? (members k))
-                                         (not (hash-has-key? (selection-batcher-wing-keys sb) k))
-                                         (fits? k)))
-                   k))
+                 (packable-producer? sym)
+                 (let ([choices (for/list ([k (in-list production-keys)])
+                                  (cons (if (null? (members k)) 'free (type-count k)) k))])
+                   (for/or ([choice '(1 2 free 3)]) ; governor-param: prefer same type, Tab, free key, portrait
+                     (cond [(assv choice choices) => cdr] [else #f]))))
             slot))
       ;; CG 5..7: Production buildings partitioned by role
       (when (list? (frame-perception-ally-prod-bldgs fp))

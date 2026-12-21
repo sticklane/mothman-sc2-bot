@@ -498,6 +498,7 @@ def site_activity(frames, game, result):
         tag: i for i, fight in enumerate(fights) for tag in fight["starting_tags"][0]
     }
     previous = {}
+    previous_local = {}
     for frame in frames:
         tick = frame["tick"]
         elapsed = tick - game["start"]
@@ -524,9 +525,37 @@ def site_activity(frames, game, result):
             present[unit.tag] = unit
             local[i][kind] += 1
             row = sites[i].setdefault(
-                kind, {"samples": 0, "rises": 0, "first": None, "last": None}
+                kind,
+                {
+                    "samples": 0,
+                    "rises": 0,
+                    "first": None,
+                    "last": None,
+                    "first_damage": None,
+                },
             )
             row["samples"] += 1
+            prior = previous_local.get(unit.tag)
+            if prior is not None and prior.unit_type == unit.unit_type:
+                drop = (prior.health + prior.shield) - (unit.health + unit.shield)
+                if drop > 0:
+                    if row["first_damage"] is None:
+                        row["first_damage"] = {"loop": elapsed, "actors": []}
+                    event = row["first_damage"]
+                    if event["loop"] == elapsed:
+                        event["actors"].append(
+                            {
+                                "tag": unit.tag,
+                                "drop": drop,
+                                "prior_order": prior.orders[0].ability_id
+                                if prior.orders
+                                else None,
+                                "order": unit.orders[0].ability_id
+                                if unit.orders
+                                else None,
+                                "prior_cooldown": prior.weapon_cooldown,
+                            }
+                        )
             if key in previous and current[key] > previous[key]:
                 rising[i, kind] += 1
         for (i, kind), count in rising.items():
@@ -561,6 +590,7 @@ def site_activity(frames, game, result):
                     {"loop": elapsed, "to": [cmd["x"], cmd["y"]], **affected}
                 )
         previous = current
+        previous_local = present
     return sites, moves
 
 
