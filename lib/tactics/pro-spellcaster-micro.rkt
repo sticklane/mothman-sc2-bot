@@ -183,6 +183,7 @@
   (define (dyn-u-hallucination-flag u)
     (and (hash? u)
          (or (eq? (hash-ref u 'is-hallucination #f) #t)
+             (eq? (hash-ref u 'hallucination? #f) #t)
              (eq? (hash-ref u 'hallucination #f) #t))))
   ;; Returns 'undetected (cloak=1/4), 'detected (cloak=2), 'not-cloaked (cloak=3), or 'unknown
   (define (dyn-u-cloak-state u)
@@ -2019,6 +2020,52 @@
                       parasitic-bomb-dummy kd8-charge)))
        (or (uh-flying? u)
            (sc2-unit-can-attack-air? t))))
+
+(define MEDIVAC-HEAL-UNDER-FIRE : Float 4.2) ; physics: existing short heal scan under AA
+
+;; Accelerate an existing escape before a second volley or when separated
+;; from the wounded troops we are moving back to. A point beyond
+;; another gun is unsafe even if neither endpoint lies in its firing arc.
+(: medivac-escaping-fire? (-> Any (Listof Any) (Listof Any) Boolean))
+(define (medivac-escaping-fire? u allies enemies)
+  (define tx (dyn-hash-ref u 'order-target-x #f))
+  (define ty (dyn-hash-ref u 'order-target-y #f))
+  (define (injured? [a : Any]) : Boolean
+    (and (memq (uh-type a) '(marine marauder reaper ghost hellbat scv))
+         (not (uh-hallucination? a))
+         (< (uh-hp-ratio a) 1.0)))
+  (and (memv (dyn-hash-ref u 'order-ability-id 0) '(16 3794)) ; sc2-constant: Move
+       (real? tx) (real? ty)
+       (let* ([x (uh-x u)] [y (uh-y u)]
+              [dx (- (safe-fl tx x) x)] [dy (- (safe-fl ty y) y)]
+              [len2 (+ (* dx dx) (* dy dy))])
+         (and (> len2 0.0)
+              (or (< (uh-hp-ratio u) 1.0)
+                  (and (not (any-unit-within? allies x y MEDIVAC-HEAL-UNDER-FIRE injured?))
+                       (any-unit-within? allies (+ x dx) (+ y dy) MEDIVAC-HEAL-UNDER-FIRE injured?)))
+              (for/fold ([exposed? : Boolean #f] [clear? : Boolean #t]
+                         #:result (and exposed? clear?))
+                        ([e (in-list enemies)]
+                         #:break (not clear?)
+                         #:when (and (eqv? (dyn-hash-ref e 'display-type 1) 1)
+                                     (not (uh-snapshot? e)) (not (uh-hallucination? e))
+                                     (sc2-unit-can-attack-air? (uh-type e))
+                                     (>= (safe-fl (dyn-hash-ref e 'build-progress 1.0) 1.0) 1.0)
+                                     (not (eq? (dyn-hash-ref e 'powered?
+                                                             (dyn-hash-ref e 'is-powered #t)) #f))))
+                (define sym (uh-type e))
+                (define reach (+ (safe-fl (hash-ref (cached-unit-combat-stats sym) 'air-range
+                                                    (lambda () 0.0)) 0.0)
+                                 (unit-collision-radius sym) (unit-collision-radius 'medivac)))
+                (define ex (- (uh-x e) x))
+                (define ey (- (uh-y e) y))
+                (define dot (+ (* ex dx) (* ey dy)))
+                (define k (max 0.0 (min 1.0 (/ dot len2))))
+                (define inside? (<= (+ (* ex ex) (* ey ey)) (* reach reach)))
+                (values (or exposed? inside?)
+                        (if inside?
+                            (and (< dot 0.0) (> (dist2 (+ x dx) (+ y dy) (uh-x e) (uh-y e)) reach))
+                            (> (dist2 (* k dx) (* k dy) ex ey) reach))))))))
 
 (: enemy-detector-within? (-> (Listof Any) (Listof Any) Float Float Float Boolean))
 (define (enemy-detector-within? enemy-units enemy-bldgs cx cy radius)
@@ -5719,7 +5766,8 @@
               (or
                (and boost-ready?
                     (or (> cargo-cnt 0)
-                        (and (< hp-rat 0.45) danger-near?))
+                        (and (< hp-rat 0.45) danger-near?)
+                        (medivac-escaping-fire? u ally-units all-enemies))
                     (begin
                       (hash-set! (spell-claims-medivac-boost-ready-frame claims)
                                  tag
@@ -5772,7 +5820,7 @@
                        #f))
                  (or pull-dir
                      ;; W5-TAC-4: SC2 permits strictly 1 Medivac heal beam per target (`#:max-casters 1`)
-                     (let ([heal-scan-r : Float (if danger-near? 4.2 5.5)])
+                     (let ([heal-scan-r : Float (if danger-near? MEDIVAC-HEAL-UNDER-FIRE 5.5)])
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
                                       ux uy heal-scan-r ally-units

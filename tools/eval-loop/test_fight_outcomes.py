@@ -46,6 +46,14 @@ class OutcomeTests(unittest.TestCase):
         self.replay.deaths = {1: 100, 2: 32, 3: 101, 4: 75}
         self.replay.killers = {1: 4, 2: 1, 3: 4, 4: 1}
         first, second = outcomes(self.game, self.replay)
+        before, after = json.loads(first["death_events"])
+        self.assertEqual(
+            (before["loop"], before["side"], before["late"]), (12, "enemy", False)
+        )
+        self.assertEqual((after["loop"], after["tag"], after["late"]), (80, 1, True))
+        self.assertEqual((after["killer_site"], after["killer_side"]), (2, "enemy"))
+        self.assertEqual(after["starting_killer"], "zergling")
+        self.assertEqual(len(json.loads(second["death_events"])), 1)
         self.assertEqual(first["our_late_deaths"], 1)
         self.assertEqual(first["enemy_late_deaths"], 0)
         self.assertEqual(first["our_losses_to_other_sites"], 1)
@@ -57,6 +65,17 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(second["our_deaths"], 0)
         self.assertEqual(second["enemy_deaths"], 1)
         self.assertEqual(self.fronts[0]["result"], "loss")
+
+    def test_death_events_keep_starting_role_and_form_at_death(self):
+        self.replay.births[1] = (18, 1, "hellion", 40, 20)
+        self.replay.changes = [(30, 1, "hellbat"), (60, 1, "hellion")]
+        self.replay.deaths = {1: 40}
+        first, second = outcomes(self.game, self.replay)
+        (dead,) = json.loads(first["death_events"])
+        self.assertEqual((dead["starting_unit"], dead["unit"]), ("hellion", "hellbat"))
+        self.assertIsNone(dead["starting_killer"])
+        self.assertIsNone(dead["killer_site"])
+        self.assertEqual(json.loads(second["death_events"]), [])
 
     def test_worker_death_requires_a_death_event_in_worker_form(self):
         self.replay.births[1] = (18, 1, "drone", 40, 20)

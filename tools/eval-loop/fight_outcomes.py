@@ -12,6 +12,7 @@ FIELDS = (
     "tracking_loops",
     "loops_after_result",
     "our_deaths",
+    "death_events",
     "original_worker_deaths",
     "our_friendly_fire_deaths",
     "friendly_fire_events",
@@ -108,6 +109,7 @@ def outcomes(game, replay):
         if tag in tags and tick <= min(stop, replay.deaths.get(tag, stop)):
             forms[tag] = name
     counts = [Counter() for f in fronts]
+    deaths = [[] for f in fronts]
     friendly = [[] for f in fronts]
     losses = [Counter() for f in fronts]
     kills = [Counter() for f in fronts]
@@ -117,7 +119,8 @@ def outcomes(game, replay):
             continue
         label = "our" if side == 0 else "enemy"
         counts[i][label + "_deaths"] += 1
-        if death - start > fronts[i].get("end_loop", stop - start):
+        late = death - start > fronts[i].get("end_loop", stop - start)
+        if late:
             counts[i][label + "_late_deaths"] += 1
         if (
             side == 0
@@ -127,6 +130,19 @@ def outcomes(game, replay):
             counts[i]["original_worker_deaths"] += 1
         killer = replay.killers.get(victim)
         actor = tags.get(killer)
+        deaths[i].append(
+            {
+                "loop": death - start,
+                "late": late,
+                "side": label,
+                "tag": victim,
+                "starting_unit": replay.births[victim][2],
+                "unit": forms[victim],
+                "killer_site": actor[0] + 1 if actor else None,
+                "killer_side": ("our" if actor[1] == 0 else "enemy") if actor else None,
+                "starting_killer": replay.births[killer][2] if actor else None,
+            }
+        )
         if side == 0 and actor and actor[1] == side and killer != victim:
             # A subset of deaths without credit to an opposing starting group.
             counts[i]["our_friendly_fire_deaths"] += 1
@@ -152,6 +168,9 @@ def outcomes(game, replay):
     for i, (f, c) in enumerate(zip(fronts, counts, strict=True)):
         if not 0 <= f.get("end_loop", 0) <= stop - start:
             raise ValueError("site result outside exercise")
+        c["death_events"] = json.dumps(
+            sorted(deaths[i], key=lambda event: (event["loop"], event["tag"]))
+        )
         c["friendly_fire_events"] = json.dumps(
             sorted(friendly[i], key=lambda event: event["loop"])
         )

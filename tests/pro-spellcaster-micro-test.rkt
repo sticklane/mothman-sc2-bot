@@ -127,6 +127,39 @@
   (test-suite
    "Wave 41 Lane 4 Viper PBomb/Abduct/BCloud, Detector Tether, Nuke Scan/Keep-Out & 200/200 Staging"
 
+   (test-case "Afterburners accelerate an escape only when the whole flight clears fire"
+     (define ship (hash-set* (mk-unit 'medivac 80 80 #:energy 80 #:hp 130)
+                             'order-ability-id 16 'order-target-x 60.0 'order-target-y 80.0))
+     (define gun (mk-unit 'stalker 86 80))
+     (define (boost? u enemies [claims (make-spell-claims)] [frame 400] #:allies [allies '()])
+       (for/or ([d (in-list (step-pro-spellcaster-micro!
+                             (cons u allies) enemies #:claims claims #:current-frame frame))])
+         (eq? (spell-directive-ability d) 'medivac-boost)))
+     (define fresh (hash-set* ship 'hp 150.0 'health 150.0))
+     (define back (mk-unit 'marine 61 80 #:hp 28))
+     (check-false (boost? fresh (list gun)))
+     (check-true (boost? fresh (list gun) #:allies (list back)))
+     (check-false (boost? fresh (list gun) #:allies (list back (mk-unit 'marine 79 80 #:hp 27))))
+     (define claims (make-spell-claims))
+     (check-true (boost? ship (list gun) claims))
+     (check-false (boost? ship (list gun) claims 404))
+     (check-false (boost? (hash-set ship 'buffs '(89)) (list gun)))
+     (check-false (boost? (hash-set ship 'boost-ready? #f) (list gun)))
+     (check-false (boost? (hash-set ship 'order-ability-id 386) (list gun)))
+     (check-false (boost? (hash-set ship 'order-target-x 100.0) (list gun)))
+     (check-false (boost? (hash-set ship 'order-target-x 79.9) (list gun)))
+     (check-false (boost? ship (list (mk-unit 'stalker 89 80))))
+     (check-false (boost? ship (list (mk-unit 'immortal 85 80))))
+     (check-false (boost? ship (list (hash-set gun 'display-type 2))))
+     (check-false (boost? ship (list (hash-set gun 'hallucination? #t))))
+     (check-false (boost? ship (list (hash-set gun 'is-hallucination #t))))
+     (define cannon (mk-bldg 'photon-cannon 86 80))
+     (check-true (boost? ship (list cannon)))
+     (check-false (boost? ship (list (hash-set cannon 'powered? #f))))
+     (check-false (boost? ship (list (hash-set cannon 'build-progress 0.5))))
+     (check-false (boost? ship (list gun (mk-unit 'stalker 70 80))))
+     (check-true (boost? ship (list gun (mk-unit 'stalker 70 90)))))
+
    (test-case "A Stalker can retry after the observed cast loop and the full Blink cooldown"
      (define injured (mk-unit 'stalker 80 80 #:shield 0))
      (define fresh (mk-unit 'stalker 81 80 #:shield 0))
