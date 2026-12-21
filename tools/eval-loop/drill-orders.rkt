@@ -16,13 +16,13 @@
 
 (define (response path) (decode-sc2-response (file->bytes path)))
 
-(define (run game race include-setup-deaths?)
+(define (run game race include-setup-deaths? macro?)
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
   (define info (sc2-response-game-info (response (build-path dir "info.pb"))))
   (random-seed 0)
-  (define rt (make-live-bot-runtime #:skip-build-order? #t #:race race))
+  (define rt (make-live-bot-runtime #:skip-build-order? (not macro?) #:race race))
   (register-sc2-response-data! (sc2-response-data (response (hash-ref game 'data))))
   (for/list ([tick (in-list (hash-ref game 'ticks))])
     (define raw (sc2-response-observation
@@ -51,6 +51,7 @@
   (define results
     (parameterize ([current-output-port (current-error-port)])
       (for/list ([game (in-list (hash-ref plan 'games))])
-        (run game race (hash-ref plan 'include_setup_deaths #f)))))
+        (run game race (hash-ref plan 'include_setup_deaths #f)
+             (hash-ref plan 'allow_macro #f)))))
   (write-json results)
   (newline))

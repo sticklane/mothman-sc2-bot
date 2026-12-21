@@ -58,6 +58,7 @@ class DrillOrders(unittest.TestCase):
 
     def test_setup_deaths_are_opt_in_and_scoped_to_requested_builds(self):
         def orders(repo, inputs):
+            self.assertEqual(inputs["allow_macro"], mode == "baseline")
             include = inputs["include_setup_deaths"]
             return [[[int(include)]] * 3]
 
@@ -74,6 +75,8 @@ class DrillOrders(unittest.TestCase):
         ]
         for mode in ("neither", "baseline", "both"):
             args = [] if mode == "neither" else ["--include-setup-deaths", mode]
+            if mode == "baseline":
+                args.append("--macro")
             out = io.StringIO()
             with (
                 patch("sys.argv", argv + args),
@@ -83,6 +86,7 @@ class DrillOrders(unittest.TestCase):
                 main()
             (row,) = json.loads(out.getvalue())
             self.assertEqual(row["include_setup_deaths"], mode)
+            self.assertEqual(row["allow_macro"], mode == "baseline")
             if mode == "baseline":
                 self.assertEqual(
                     row["first"], {"tick": 8, "baseline": [1], "candidate": [0]}

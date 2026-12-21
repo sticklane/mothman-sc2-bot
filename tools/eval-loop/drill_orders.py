@@ -101,6 +101,7 @@ def compare(inputs, baseline, candidate, setup_deaths="neither"):
             {
                 "name": game["name"],
                 "include_setup_deaths": setup_deaths,
+                "allow_macro": inputs.get("allow_macro", False),
                 "start": game["start"],
                 "baseline_commands": sum(
                     len(cmds) for t, cmds in zip(game["ticks"], a) if t >= game["start"]
@@ -130,6 +131,9 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("candidate", type=Path)
     check.add_argument(
+        "--macro", action="store_true", help="enable build orders for economy drills"
+    )
+    check.add_argument(
         "--include-setup-deaths",
         choices=("neither", "baseline", "both"),
         default="neither",
@@ -158,6 +162,7 @@ def main():
         )
         return
     inputs = plan(args.capture, args.data, args.race, args.step, args.until)
+    inputs["allow_macro"] = args.macro
     mode = args.include_setup_deaths
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.map(
