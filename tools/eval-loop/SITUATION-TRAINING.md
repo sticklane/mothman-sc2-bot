@@ -2594,6 +2594,46 @@ and the other sites separately. A local win can coincide with a loss
 elsewhere. Count both perspectives of one pro contact only once when
 reporting replay coverage.
 
+## Does adding production displace a fight group?
+
+Use the two synthetic four-front starts below with a compiled snapshot
+and an empty output directory. Both start with eight SCVs. The arena
+adds supply and a Barracks after release, then a Factory and Starport
+while the bot is switching between fights. Both resource settings
+together use the SC2 debug bank. This isolates selection pressure and
+does not reproduce a build order or a normal resource curve.
+
+```sh
+arena="$HOME/sc2-local-arena"
+mkdir -p "$checks"
+printf '%s\n' '{"production-zerg":[142.5,33.5],"production-terran":[142.5,33.5]}' > "$checks/starts.json"
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$snapshot" \
+  --arena-dir "$arena" --maps-dir "$arena/maps" --map AcropolisAIE.SC2Map \
+  --mode duel --opponent dummy --suite all --race all --step-size 4 \
+  --scenarios tools/eval-loop/production_fights.json --workers 2 \
+  --duel-seed 1155284125 --start-file "$checks/starts.json" \
+  --capture-inputs --save-replays-dir "$checks/replays" --out "$checks/result.json"
+```
+
+Check `concurrent.valid` and each fight's starting positions first.
+Each `home_production` row gives the elapsed loop, structure type and
+offset from the starting town hall. SC2 can adjust its position.
+`concurrent.macro.structures` gives the actual tag and position, when
+the bot could first see it, and the first observed order, if any.
+`wait_loops` runs from first sight to first observed order. Check
+`ability` before calling that a training delay. In one run a Factory
+lifted instead. Compare the other fronts' losses, weapon cooldown
+resets, sites held and minerals collected through the same end loop.
+
+Run the attention comparison above with `--all-groups` to retain the
+entire roster even on steps without commands. Look at keys 5 through 8
+before and after the production visit. Repeat with `--preserve-wings`
+to let a parent army refresh its own hotkey without stripping units
+from its saved local group. Reassignment to a different squad still
+removes those units. This experiment is off by default. Check the
+first changed command separately from the first change in estimated
+input count. A cheaper selection can let the next Move interrupt fire.
+
 ## Did another task interrupt the fight?
 
 When an isolated drill improves but the same fight gets worse alongside other

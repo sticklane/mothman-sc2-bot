@@ -49,6 +49,48 @@ class TestDuelInputs(unittest.TestCase):
             self.assertEqual([c["result"] for c in sent["4"]], [2, None, 1])
 
 
+class TestHomeProduction(unittest.TestCase):
+    def setUp(self):
+        self.spec, other = arena.load_scenarios(
+            str(Path(arena.__file__).parent / "eval-loop" / "production_fights.json"))
+        self.assertEqual(arena.validate_scenarios([self.spec, other]), [])
+        self.spec.home_production = [[5, "factory", 5, 0]]
+        self.trial = arena.ConcurrentFights(self.spec, [])
+
+    def test_first_seen_and_order_use_actual_ticks_and_ignore_old_producers(self):
+        def unit(tag):
+            return NS(tag=tag, unit_type=27, alliance=1, pos=NS(x=15, y=10), orders=[])
+        old, new = unit(12), unit(23)
+        old.orders = [NS(ability_id=614)]
+        step = self.trial.production_arrivals
+        self.assertEqual(step(4, (10, 10), [old]), [])
+        self.assertEqual(step(8, (10, 10), [old]), [(27, 15, 10)])
+        self.assertEqual(step(12, (10, 10), [old, new]), [])
+        row, = self.trial.macro["structures"]
+        self.assertNotIn("first_order", row)
+        new.orders = [NS(ability_id=614)]
+        step(24, (10, 10), [old, new])
+        step(28, (10, 10), [old, new])
+        self.assertEqual((row["tag"], row["seen"], row["first_order"], row["wait_loops"]),
+                         (23, 12, 24, 12))
+        self.assertFalse(self.trial.errors)
+
+    def test_missing_structure_invalidates_run(self):
+        self.trial.production_arrivals(8, (10, 10), [])
+        self.trial.production_arrivals(12, (10, 10), [])
+        self.assertTrue(self.trial.errors)
+
+    def test_invalid_schedules(self):
+        for entry in ([0, "factory", 5, 0], [5, "stargate", 5, 0],
+                      [5, "factory", 0, 0], [5, "factory", float("nan"), 0],
+                      [5, "factory", 0], [480, "barracks", 0, 6]):
+            self.spec.home_production = [entry]
+            self.assertTrue(arena.validate_scenarios([self.spec]))
+        self.spec.home_production = [[60, "barracks", 0, 6]]
+        self.spec.allow_macro = False
+        self.assertTrue(arena.validate_scenarios([self.spec]))
+
+
 class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
     def test_shroud_uses_live_point_spell_and_only_credits_its_receipts(self):
         battery = NS(ability_id=4111, friendly_name="Effect ShieldBatteryRecharge", available=True, target=3)

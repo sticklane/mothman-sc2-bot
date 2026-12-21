@@ -38,7 +38,7 @@
           'target (intent-cmd-target-unit-tag i)
           'x (intent-cmd-target-x i) 'y (intent-cmd-target-y i)))
 
-(define (run game race include-setup-deaths? macro? since)
+(define (run game race include-setup-deaths? macro? since all-groups?)
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
@@ -81,7 +81,8 @@
                 ;; hotkey alone cannot distinguish a recall from a partial pick.
                 'roster
                 (for/list ([slot (in-list (sort (hash-keys groups) <))]
-                           #:when (ormap (lambda (tag) (memv tag selected)) (hash-ref groups slot)))
+                           #:when (or all-groups?
+                                      (ormap (lambda (tag) (memv tag selected)) (hash-ref groups slot))))
                   (hasheq 'slot slot
                           'members
                           (for/list ([tag (in-list (hash-ref groups slot))])
@@ -160,15 +161,22 @@
         (dynamic-require '(lib "tactics/squad-micro.rkt" "lib") 'current-separate-retreats?
                          (lambda () (error 'drill-orders "snapshot lacks separate retreats")))
         (make-parameter #f)))
+  (define preserve? (hash-ref plan 'preserve_wings #f))
+  (define wings
+    (if preserve?
+        (dynamic-require '(lib "fairplay/selection-batcher.rkt" "lib") 'current-preserve-wings?
+                         (lambda () (error 'drill-orders "snapshot lacks wing preservation")))
+        (make-parameter #f)))
   (define results
     (parameterize ([current-output-port (current-error-port)]
+                   [wings preserve?]
                    [retreats separate?]
                    [scheduling policy])
       (for/list ([game (in-list (hash-ref plan 'games))])
         (define since (hash-ref plan 'attention_since #f))
         (define result
           (run game race (hash-ref plan 'include_setup_deaths #f)
-               (hash-ref plan 'allow_macro #f) since))
+               (hash-ref plan 'allow_macro #f) since (hash-ref plan 'all_groups #f)))
         (if since (hash-set result 'field_scheduling (symbol->string policy)) result))))
   (write-json results)
   (newline))

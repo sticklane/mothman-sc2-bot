@@ -1929,6 +1929,7 @@ class SkirmishSpec:
     fights: list[tuple] = field(default_factory=list)
     placement_prefix: list[tuple] = field(default_factory=list)
     home_workers: bool = False  # Same workers for the macro-off control
+    home_production: list = field(default_factory=list)  # [elapsed loop, structure, dx, dy]
     turret_cover: str = ""               # opt in to checking Banshee positions at spawn
     focus_check: dict[str, Any] | None = None
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
@@ -2370,6 +2371,27 @@ def fight_sites(terrain, count, home=None, *, formations=()):
     return sites
 
 
+HOME_PRODUCTION = {
+    "Terran": {"supply-depot", "barracks", "factory", "starport"},
+    "Protoss": {"pylon", "gateway", "cybernetics-core", "robotics-facility", "stargate"},
+}
+
+
+def valid_home_production(s):
+    if not (isinstance(s.home_production, list) and s.fights and s.home_workers and s.allow_macro):
+        return False
+    for row in s.home_production:
+        if not isinstance(row, list) or len(row) != 4:
+            return False
+        loop, name, dx, dy = row
+        if (type(loop) is not int or not 0 < loop < s.max_loops or not isinstance(name, str)
+                or name not in HOME_PRODUCTION.get(s.our_race, ())
+                or any(type(n) not in (int, float) for n in (dx, dy))
+                or not 4 <= math.hypot(dx, dy) <= 20):
+            return False
+    return True
+
+
 class ConcurrentFights:
     """Score fixed starting groups using both players' own observations."""
 
@@ -2382,6 +2404,9 @@ class ConcurrentFights:
         self.errors = set()
         self.peak = 0
         self.macro = {"accepted": []} if spec.home_workers else {}
+        self.arrivals = sorted(getattr(spec, "home_production", ()), key=lambda r: r[0])
+        if self.arrivals:
+            self.macro["structures"] = []
         self.raid = worker_raid(spec)
         self.worker_count = spec.fights[0][0].get("worker_spawn", [None, 8])[1]
         self.withdraw_after = spec.fights[0][0].get("withdraw_after") if self.raid else None
@@ -2390,6 +2415,37 @@ class ConcurrentFights:
         self.fired = set()
         self.workers = set()
         self.start_loop = None
+
+    def production_arrivals(self, elapsed, home, units):
+        """Schedule once at the first step past the deadline. Track actual tags on later steps."""
+        rows = self.macro["structures"]
+        used = {row["tag"] for row in rows if "tag" in row}
+        own = {u.tag: u for u in units if u.alliance == 1}
+        for row in rows:
+            if "tag" not in row:
+                def distance(u):
+                    return math.dist(row["requested_xy"], (u.pos.x, u.pos.y))
+                u = min((u for u in own.values() if u.unit_type == UNIT_IDS[row["name"]]
+                         and u.tag not in used and u.tag not in row["existing"]),
+                        key=distance, default=None)
+                if u is None or distance(u) > 2:
+                    self.errors.add(f"missing scheduled {row['name']} near {row['requested_xy']}")
+                    continue
+                used.add(u.tag)
+                row.update(tag=u.tag, seen=elapsed, xy=[u.pos.x, u.pos.y])
+                del row["existing"]
+            u = own.get(row["tag"])
+            if u and u.orders and "first_order" not in row:
+                row.update(first_order=elapsed, ability=u.orders[0].ability_id,
+                           wait_loops=elapsed - row["seen"])
+        due = []
+        while self.arrivals and self.arrivals[0][0] <= elapsed:
+            loop, name, dx, dy = self.arrivals.pop(0)
+            x, y = home[0] + dx, home[1] + dy
+            rows.append(dict(name=name, requested_xy=[x, y], scheduled=loop, spawned=elapsed,
+                             existing=[u.tag for u in own.values() if u.unit_type == UNIT_IDS[name]]))
+            due.append((UNIT_IDS[name], x, y))
+        return due
 
     def nearest(self, u):
         p = (u.pos.x, u.pos.y)
@@ -2639,6 +2695,8 @@ class ConcurrentFights:
                 self.macro.setdefault("workers_at_combat_end", len(workers))
 
     def report(self, end_reason=None):
+        if self.arrivals or any("tag" not in row for row in self.macro.get("structures", ())):
+            self.errors.add("production schedule incomplete")
         if not self.rows:
             self.errors.add("no starting observations")
         rows = self.rows
@@ -3852,6 +3910,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             turret_cover=str(sc.get("turret_cover", "")),
             focus_check=sc.get("focus_check"),
             fights=fights,
+            home_production=sc.get("home_production", []),
             placement_prefix=layout[:-1] if prefix else [],
             home_workers=bool((fights and (sc.get("home_workers") or sc.get("allow_macro")))
                               or ((sc.get("p2_raid_secondary") or sc.get("p2_breach")) and sc.get("home_workers"))),
@@ -3937,6 +3996,9 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: invalid p2_worker_micro={s.p2_worker_micro!r}")
         if s.p2_worker_micro != "brawl" and not is_p2_worker_rush_spec(s):
             errs.append(f"{s.id}: p2_worker_micro={s.p2_worker_micro!r} requires a pure P2 worker rush")
+        if s.home_production != [] and not valid_home_production(s):
+            errs.append(f"{s.id}: home_production requires simultaneous macro fights and "
+                        "[loop, race structure, dx, dy] entries within 4 to 20 tiles of home")
         if s.p1_minerals < 0 or s.p1_minerals > 2000:
             errs.append(f"{s.id}: p1_minerals={s.p1_minerals} out of [0, 2000]")
         if s.p1_vespene < 0 or s.p1_vespene > 5000:
@@ -10262,6 +10324,17 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if dstate["p1_start_cnt"] > 0:
                                             p2_is_dummy = (opp_mode != "self")
                                             if scen.fights:
+                                                if scen.home_production:
+                                                    due = dstate["concurrent"].production_arrivals(
+                                                        gl - dstate["fight_start_loop"],
+                                                        dstate["p1_orig_th_pos"], obs.raw_data.units)
+                                                    if due:
+                                                        await rpc(sc2_ws, sc2api_pb2.Request(
+                                                            debug=sc2api_pb2.RequestDebug(debug=[
+                                                                debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                                    unit_type=uid, owner=1, quantity=1,
+                                                                    pos=common_pb2.Point2D(x=x, y=y)))
+                                                                for uid, x, y in due])))
                                                 if p2_obs_fresh:
                                                     dstate["concurrent"].observe(p1u, p2u, obs)
                                                 else:

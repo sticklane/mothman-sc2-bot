@@ -3459,6 +3459,11 @@
                               #:unit-tags wing #:ability-id 16 #:target-kind 'point
                               #:target-x 40.0 #:target-y 80.0))
        #:in-view? (lambda (t) (memv t wing))))
+    ;; The runtime refreshes visible army members with a steal list
+    ;; that includes the usual detector key, currently a saved wing.
+    (check-false (current-preserve-wings?))
+    (parameterize ([current-preserve-wings? #t])
+      (selection-batcher-bind-group! sb 1 '(5 6 7 8) #:steal-from-cgs '(0 1 2 3 7 9)))
     (selection-batcher-sync-onscreen-groups! sb fp 30.0 30.0 #t)
     (define groups (selection-batcher-control-groups-hash sb))
     (check-equal? (hash-ref groups 8) '(1 2 3 4))
@@ -3473,7 +3478,10 @@
                           #:ability-id ability #:target-kind 'none))
        #:in-view? (lambda (_) #f)))
     (check-equal? (map fairplay-unit-cmd-unit-tags issued) '((21) (22)))
-    (check-equal? (- (selection-batcher-total-apm-events sb) before) 5))
+    (check-equal? (- (selection-batcher-total-apm-events sb) before) 5)
+    (parameterize ([current-preserve-wings? #t])
+      (selection-batcher-bind-group! sb 3 '(5) #:steal-from-cgs '(0 1 2 3 7 9)))
+    (check-equal? (hash-ref (selection-batcher-control-groups-hash sb) 7) '(6 7 8)))
 
   (test-case "Switch Stim types on a recalled key and keep the full group selected"
     (define sb (make-selection-batcher))

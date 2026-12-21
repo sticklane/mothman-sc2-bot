@@ -1,0 +1,170 @@
+{
+  "schema_version": 3,
+  "scenarios": [
+    {
+      "id": "production-zerg",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Keep four squads fighting while adding two production buildings at home",
+      "source": "mixed-drills",
+      "category": "regression",
+      "allow_macro": true,
+      "home_workers": true,
+      "max_loops": 480,
+      "fights": [
+        {
+          "source": {
+            "drill_id": "screen-0-0",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["cyclone", 2, -4.0, 0.0],
+            ["marine", 8, -4.8, 0.0]
+          ],
+          "p2_units": [
+            ["ravager", 2, 5.3, 0.0],
+            ["roach", 5, 1.4, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-0-1",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 4, -2.5, -1],
+            ["marine", 3, -2.5, 1]
+          ],
+          "p2_units": [
+            ["zergling", 10, 2.0, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-0-2",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 2, -3.7, -1],
+            ["marine", 4, -3.7, 1]
+          ],
+          "p2_units": [
+            ["zergling", 10, 2.0, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-0-3",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 1, -1.5, -1],
+            ["marine", 8, -1.5, 1]
+          ],
+          "p2_units": [
+            ["zergling", 10, 2.0, 0.0]
+          ]
+        }
+      ],
+      "p1_upgrades": ["CombatShield", "Stim"],
+      "p2_upgrades": [],
+      "p1_minerals": 500,
+      "p1_vespene": 200,
+      "home_production": [
+        [4, "barracks", -5, 3],
+        [4, "supply-depot", -9.5, 7.5],
+        [4, "supply-depot", -6.5, 7.5],
+        [4, "supply-depot", -3.5, 7.5],
+        [4, "supply-depot", -0.5, 7.5],
+        [4, "supply-depot", 2.5, 7.5],
+        [4, "supply-depot", 5.5, 7.5],
+        [4, "supply-depot", 8.5, 7.5],
+        [60, "factory", 0, 5],
+        [60, "starport", 5, 5]
+      ]
+    },
+    {
+      "id": "production-terran",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Keep four squads fighting while adding two production buildings at home",
+      "source": "mixed-drills",
+      "category": "regression",
+      "allow_macro": true,
+      "home_workers": true,
+      "max_loops": 480,
+      "fights": [
+        {
+          "source": {
+            "drill_id": "screen-1-0",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["cyclone", 2, -4.0, 0.0],
+            ["marine", 8, -4.8, 0.0]
+          ],
+          "p2_units": [
+            ["thor", 1, 5.3, 0.0],
+            ["marauder", 5, 1.4, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-1-1",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 4, -2.5, -1],
+            ["marine", 3, -2.5, 1]
+          ],
+          "p2_units": [
+            ["marine", 6, 2.0, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-1-2",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 2, -3.7, -1],
+            ["marine", 4, -3.7, 1]
+          ],
+          "p2_units": [
+            ["marine", 6, 2.0, 0.0]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "screen-1-3",
+            "fingerprint": "synthetic"
+          },
+          "p1_units": [
+            ["marauder", 1, -1.5, -1],
+            ["marine", 8, -1.5, 1]
+          ],
+          "p2_units": [
+            ["marine", 6, 2.0, 0.0]
+          ]
+        }
+      ],
+      "p1_upgrades": ["CombatShield", "Stim"],
+      "p2_upgrades": [],
+      "p1_minerals": 500,
+      "p1_vespene": 200,
+      "home_production": [
+        [4, "barracks", -5, 3],
+        [4, "supply-depot", -9.5, 7.5],
+        [4, "supply-depot", -6.5, 7.5],
+        [4, "supply-depot", -3.5, 7.5],
+        [4, "supply-depot", -0.5, 7.5],
+        [4, "supply-depot", 2.5, 7.5],
+        [4, "supply-depot", 5.5, 7.5],
+        [4, "supply-depot", 8.5, 7.5],
+        [60, "factory", 0, 5],
+        [60, "starport", 5, 5]
+      ]
+    }
+  ],
+  "notes": "Synthetic four-front selection exercise on AcropolisAIE. The debug bank removes resource pressure. Record the observed queue times and supply before attributing delays to attention."
+}

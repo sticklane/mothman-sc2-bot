@@ -552,9 +552,19 @@ def main():
     )
     trace.add_argument("snapshot", type=Path)
     trace.add_argument(
+        "--all-groups",
+        action="store_true",
+        help="include every bound group even on frames without commands",
+    )
+    trace.add_argument(
         "--recorded",
         action="store_true",
         help="compare reconstructed orders with proxy requests or observed actions",
+    )
+    trace.add_argument(
+        "--preserve-wings",
+        action="store_true",
+        help="keep saved subgroups when their parent squad refreshes its hotkey",
     )
     trace.add_argument(
         "--separate-retreats",
@@ -630,6 +640,8 @@ def main():
         if args.field_scheduling:
             inputs["field_scheduling"] = args.field_scheduling
         inputs["separate_retreats"] = args.separate_retreats
+        inputs["all_groups"] = args.all_groups
+        inputs["preserve_wings"] = args.preserve_wings
         if args.sites:
             results = {
                 r["fight_replay_sha256"]: r
@@ -648,6 +660,7 @@ def main():
             if args.attack_history:
                 row["attack_history"] = list(attack_history(game, row["frames"]))
             row["separate_retreats"] = args.separate_retreats
+            row["preserve_wings"] = args.preserve_wings
             if args.sites:
                 key = Path(game["path"]).name
                 result = results.get(key.removesuffix("-1"))

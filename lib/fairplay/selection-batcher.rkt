@@ -28,6 +28,7 @@
          "../sc2-game-constants.rkt")
 
 (provide selection-batcher?
+         current-preserve-wings?
          make-selection-batcher
          reset-selection-batcher!
          SQUAD-CG-SLOTS
@@ -268,6 +269,10 @@
   (define p (assq role-sym SQUAD-CG-SLOTS))
   (if p (cdr p) fallback))
 
+;; Replay experiment. Saving the inputs changed which later orders fit
+;; the budget and increased losses in the initial paired SC2 drills.
+(define current-preserve-wings? (make-parameter #f))
+
 (define (selection-batcher-bind-group! sb idx tags
                                        #:append? [append? #t]
                                        #:steal-from-cgs [steal-from-cgs '()])
@@ -289,7 +294,12 @@
       (for ([other-idx (in-list steal-slots)]
             #:when (and (exact-integer? other-idx)
                         (<= 0 other-idx 9) ; physics: SC2 control groups 0..9
-                        (not (= other-idx idx))))
+                        (not (= other-idx idx))
+                        ;; Refreshing a parent squad must leave its own
+                        ;; saved selection intact. Another squad may
+                        ;; still steal units that really change roles.
+                        (not (and (current-preserve-wings?)
+                                  (equal? (hash-ref wings other-idx #f) idx)))))
         (vector-set! cgs other-idx
                      (filter (lambda (t) (not (set-member? steal-set t)))
                              (vector-ref cgs other-idx)))))
