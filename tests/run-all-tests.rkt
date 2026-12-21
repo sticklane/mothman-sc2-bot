@@ -94,6 +94,7 @@
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"
     "recent-contact-test.rkt"
+    "local-combat-loss-test.rkt"
     "mineral-melee-breach-test.rkt"
     "worker-target-test.rkt"
     "mineral-evac-route-test.rkt"

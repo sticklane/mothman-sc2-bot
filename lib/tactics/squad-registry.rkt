@@ -4135,6 +4135,11 @@
                               #:effects [effects #f])
   (define frame (frame-perception-frame fp))
   (define owm-ctx (extract-owm-tactical-context owm frame))
+  ;; The global kill total includes battles elsewhere. Only a reported
+  ;; death of a local enemy belongs in this squad's exchange.
+  (define (local-kill? tag)
+    (and (owm-reported-death? owm frame tag)
+         (not (fp-enemy-unit-by-tag fp tag))))
   (define bilat-ht (extract-tactical-bilateral-attrition owm bilateral-attrition))
   (define bilat-own-w-lost (to-fl (hash-ref bilat-ht 'own-workers-lost 0.0) 0.0))
   (define bilat-enemy-w-killed (to-fl (hash-ref bilat-ht 'enemy-workers-killed 0.0) 0.0))
@@ -10670,11 +10675,9 @@
                     [prev4-ally (if (vector? prev4) (vector-ref prev4 0) #f)]
                     [prev4-enemy (if (vector? prev4) (vector-ref prev4 1) #f)]
                     [prev4-events (if (vector? prev4) (vector-ref prev4 2) '())]
-                    [prev4-bek (if (vector? prev4) (vector-ref prev4 3) bilat-enemy-army-killed)]
-                    [prev4-contact? (and (vector? prev4) (>= (vector-length prev4) 5) (eq? (vector-ref prev4 4) #t))]
+                    [prev4-contact? (and (vector? prev4) (>= (vector-length prev4) 4) (eq? (vector-ref prev4 3) #t))]
                     [cur4-ally (make-hasheqv)]
                     [cur4-enemy (make-hasheqv)]
-                    [cur4-all-vis-e (make-hasheqv)]
                     [eg-4s (frame-perception-enemy-all-grid fp)])
                (for ([ae (in-list ents)])
                  (define asym (fp-entry-sym ae))
@@ -10688,11 +10691,6 @@
                    (define uh (fp-entry-unit ae))
                    (define efrac (clamp-fl (fl/ (fp-unit-total-hp uh mhp msh) mehp) 0.0 1.0))
                    (hash-set! cur4-ally (fp-entry-tag ae) (vector uval efrac mehp asym))))
-               (let ([ev-4s (spatial-grid-entries eg-4s)])
-                 (for ([i (in-range (spatial-grid-count eg-4s))])
-                   (define ee (vector-ref ev-4s i))
-                   (when (not (fp-entry-bldg? ee))
-                     (hash-set! cur4-all-vis-e (fp-entry-tag ee) #t))))
                (for ([ee (in-list (fp-grid-query-radius eg-4s cx cy 26.0))]) ; physics: 26.0t local enemy attrition scan
                  (when (and (not (fp-entry-bldg? ee))
                             (fp-entry-combat? ee)
@@ -10745,14 +10743,12 @@
                                  [cvec
                                   (define df (flmax 0.0 (fl- pfrac (vector-ref cvec 1))))
                                   (values de (fl+ se (fl* eval0 df)))]
-                                 [(and (not (hash-has-key? cur4-all-vis-e etag))
+                                 [(and (local-kill? etag)
                                        (fl<= (dist2d (vector-ref erec 2) (vector-ref erec 3) cx cy) 24.0)) ; physics: <=24.0t visible kill attribution
                                   (values (fl+ de (fl* eval0 pfrac)) se)]
                                  [else (values de se)]))
                              (values 0.0 0.0)))
-                       (define bilat-el
-                         (if bilat-present? (flmax 0.0 (fl- bilat-enemy-army-killed prev4-bek)) 0.0))
-                       (values al0 nsl0 dc0 (fl+ surv-dmg-el (flmax tag-dead-el bilat-el))))
+                       (values al0 nsl0 dc0 (fl+ surv-dmg-el tag-dead-el)))
                      (values 0.0 0.0 0 0.0)))
                (define ev4-next
                  (filter (lambda (ev)
@@ -10770,11 +10766,11 @@
                       (> (* 2 (for/sum ([tag (in-list (frame-perception-shrouded-tags fp))]
                                         #:when (hash-has-key? cur4-ally tag)) 1))
                          (hash-count cur4-ally))
-                      (or (and (vector? prev4) (> (vector-length prev4) 5)
-                               prev4-contact? (vector-ref prev4 5))
+                      (or (and (vector? prev4) (> (vector-length prev4) 4)
+                               prev4-contact? (vector-ref prev4 4))
                           frame)))
                (hash-set! v-sweep-ht trk4-k
-                          (vector cur4-ally cur4-enemy ev4-next bilat-enemy-army-killed in-contact-4s? covered-since))
+                          (vector cur4-ally cur4-enemy ev4-next in-contact-4s? covered-since))
                (for/fold ([sal 0.0] [sns 0.0] [sdc 0] [sel 0.0])
                          ([ev (in-list ev4-next)]
                           #:when (or (not covered-since) (> (vector-ref ev 0) covered-since)))
@@ -11875,8 +11871,7 @@
                     [prev-enemy-ht (if (vector? prev-trk) (vector-ref prev-trk 1) #f)]
                     [prev-events (if (vector? prev-trk) (vector-ref prev-trk 2) '())]
                     [prev-vhist (if (vector? prev-trk) (vector-ref prev-trk 3) '())]
-                    [prev-bilat-ek (if (vector? prev-trk) (vector-ref prev-trk 4) bilat-enemy-army-killed)]
-                    [prev-in-fight? (and (vector? prev-trk) (>= (vector-length prev-trk) 6) (eq? (vector-ref prev-trk 5) #t))]
+                    [prev-in-fight? (and (vector? prev-trk) (>= (vector-length prev-trk) 5) (eq? (vector-ref prev-trk 4) #t))]
                     [cur-ally-ht (make-hasheqv)]
                     [cur-combat-val
                      (for/fold ([cv 0.0]) ([ae (in-list ents)])
@@ -11888,13 +11883,7 @@
                              (hash-set! cur-ally-ht (fp-entry-tag ae) uval)
                              (fl+ cv uval))))]
                     [eg-6s (frame-perception-enemy-all-grid fp)]
-                    [cur-all-vis-e (make-hasheqv)]
                     [cur-enemy-ht (make-hasheqv)])
-               (let ([ev-6s (spatial-grid-entries eg-6s)])
-                 (for ([i (in-range (spatial-grid-count eg-6s))])
-                   (define ee (vector-ref ev-6s i))
-                   (when (not (fp-entry-bldg? ee))
-                     (hash-set! cur-all-vis-e (fp-entry-tag ee) #t))))
                (for ([ee (in-list (fp-grid-query-radius eg-6s cx cy 26.0))]) ; physics: 26.0t local combat enemy tracking radius
                  (when (and (not (fp-entry-bldg? ee))
                             (fp-entry-combat? ee)
@@ -11915,13 +11904,12 @@
                                   (if (not (fp-ally-unit-by-tag fp utag)) (fl+ s uval) s))]
                             [tag-ek (if (hash? prev-enemy-ht)
                                         (for/fold ([s 0.0]) ([(etag erec) (in-hash prev-enemy-ht)])
-                                          (if (and (not (hash-has-key? cur-all-vis-e etag))
+                                          (if (and (local-kill? etag)
                                                    (fl<= (dist2d (vector-ref erec 1) (vector-ref erec 2) cx cy) 24.0)) ; physics: <=24.0t visible combat kill radius
                                               (fl+ s (vector-ref erec 0))
                                               s))
-                                        0.0)]
-                            [bilat-ek (if bilat-present? (flmax 0.0 (fl- bilat-enemy-army-killed prev-bilat-ek)) 0.0)])
-                       (values ml (flmax tag-ek bilat-ek)))
+                                        0.0)])
+                       (values ml tag-ek))
                      (values 0.0 0.0)))
                (define events-pruned
                  (filter (lambda (ev)
@@ -11971,7 +11959,6 @@
                                   cur-enemy-ht
                                   (if newly-triggered? '() events-pruned)
                                   vhist-pruned
-                                  bilat-enemy-army-killed
                                   in-fight-6s?))
                (and (not last-th-existential-breach?)
                     (<= frame (hash-ref v-sweep-ht latch-k -9999))))))

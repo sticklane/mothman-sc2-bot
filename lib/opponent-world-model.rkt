@@ -122,6 +122,7 @@
          owm-recent-unit-peak-count
          owm-hidden-siege-tanks
          owm-recent-hidden-contacts
+         owm-reported-death?
          owm-tech-posterior-entropy
          owm-offensive-map-pin?
          owm-scenario-weights
@@ -383,6 +384,11 @@
     [(opponent-world-model? x) (hash-ref owm-l86-ring-state-table x #f)]
     [(opponent-world-summary? x) (hash-ref owm-summary-l86-ring-state-table x #f)]
     [else #f]))
+
+(define (owm-reported-death? model frame tag)
+  (define st (owm-l86-ring-state model))
+  (and st (equal? frame (hash-ref st 'frame #f))
+       (set-member? (hash-ref st 'reported-deaths (seteqv)) tag)))
 
 (define (owm-recent-hidden-contacts model frame)
   (define st (owm-l86-ring-state model))
@@ -1268,6 +1274,22 @@
          (let ([pidx (+ ix (* (if yflip? (- h 1 iy) iy) w))])
            (if (< pidx (bytes-length data)) (bytes-ref data pidx) 0))
          0)]))
+
+;; A unit can cross the edge of sight while its previous tile is still
+;; visible. Check only the adjacent cells it could enter by this frame.
+(define (contact-cleared? grid x y travel)
+  (define ix (exact-floor x))
+  (define iy (exact-floor y))
+  (and (= 2 (sc2-image-grid-vis-ref grid ix iy))
+       (or (not (positive? travel))
+           (let ([v (struct->vector grid)])
+             (for*/and ([tx (in-range (max 0 (sub1 ix)) (min (vector-ref v 2) (+ ix 2)))]
+                        [ty (in-range (max 0 (sub1 iy)) (min (vector-ref v 3) (+ iy 2)))]
+                        #:unless (and (= tx ix) (= ty iy)))
+               (define dx (max 0.0 (- tx x) (- x (add1 tx))))
+               (define dy (max 0.0 (- ty y) (- y (add1 ty))))
+               (or (> (+ (* dx dx) (* dy dy)) (* travel travel))
+                   (= 2 (sc2-image-grid-vis-ref grid tx ty))))))))
 
 (define (step-opponent-world-model! owm raw-obs)
   (define obs (if (hash? raw-obs) raw-obs (hash)))
@@ -3073,15 +3095,15 @@
     (for/fold ([contacts '()]) ([(tag pair) (in-hash combat-sightings)])
       (define u (cdr pair))
       (define age (- frame (car pair)))
+      (define known (hash-ref known-units tag #f))
+      (define travel
+        (and known (/ (* age (tracked-enemy-unit-speed-tps known)) 22.4))) ; physics: loops per second
       (cond
         [(zero? age) contacts]
-        [(or (not (hash-has-key? known-units tag))
-             (> (* age (tracked-enemy-unit-speed-tps (hash-ref known-units tag)))
-                (* CONTACT-DEPTH 22.4)) ; physics: 22.4 game loops per second
+        [(or (not known)
+             (> travel CONTACT-DEPTH)
              (and obs-vis-grid
-                  (= 2 (sc2-image-grid-vis-ref obs-vis-grid
-                                                (exact-floor (hash-ref u 'x))
-                                                (exact-floor (hash-ref u 'y))))
+                  (contact-cleared? obs-vis-grid (hash-ref u 'x) (hash-ref u 'y) travel)
                   ;; Ordinary vision cannot rule out a unit that just cloaked.
                   (or (not (mobile-cloak-attacker? (unit-type-sym u)))
                       (revealed? (hash-ref u 'x) (hash-ref u 'y)))))
@@ -5902,6 +5924,7 @@
     (and third-pad (eq? (pad-belief-entry-state third-pad) 'unscouted) #t))
 
   (hash-set! ring-st 'frame frame)
+  (hash-set! ring-st 'reported-deaths dead-tags-this-step)
   (hash-set! ring-st 'enemy-race erace)
   (hash-set! ring-st 'our-race our-race-obs)
   (hash-set! ring-st 'min-rate-per-min final-est-min-rate)
@@ -5948,6 +5971,7 @@
   (define ring-snapshot-ht
     (hasheq 'frame frame
             'hidden-contacts hidden-contacts
+            'reported-deaths dead-tags-this-step
             'enemy-race erace
             'our-race our-race-obs
             'ring-pads

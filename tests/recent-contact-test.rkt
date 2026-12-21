@@ -9,11 +9,11 @@
   (hasheq 'id tag 'type type 'hp 100.0 'shield 50.0
           'x x 'y y 'z 8.0 'build-progress 1.0))
 
-(define (observe! model frame units #:clear? [clear? #f] #:dead [dead '()])
+(define (observe! model frame units #:clear? [clear? #f] #:dead [dead '()] #:cells [cells #f])
   (void (step-opponent-world-model!
          model (hasheq 'frame frame 'enemy-race 'Protoss 'our-race 'Protoss
                        'enemy-units units 'dead-unit-tags dead
-                       'visibility-grid (sc2-image-grid 8 200 200 (make-bytes 40000 (if clear? 2 1)) #f #t)))))
+                       'visibility-grid (sc2-image-grid 8 200 200 (or cells (make-bytes 40000 (if clear? 2 1))) #f #t)))))
 
 (define screen (unit 1 86.0 98.0))
 (define (support x [y 102.0])
@@ -27,8 +27,8 @@
   (make-default-macro-tactical-intent
    #:primary-objective-xy '(36.0 . 160.0)
    #:defend-bases-xy '((124.0 . 48.0) (90.0 . 76.0))))
-(define (step! engine model frame enemies #:clear? [clear? #f])
-  (observe! model frame enemies #:clear? clear?)
+(define (step! engine model frame enemies #:clear? [clear? #f] #:cells [cells #f])
+  (observe! model frame enemies #:clear? clear? #:cells cells)
   (define fp (build-frame-perception frame army halls enemies '()
                                      #:race 'Protoss #:supply-used 80 #:supply-cap 100))
   (define result
@@ -165,3 +165,46 @@
   (observe! model 124 (list (unit 3 84.0 100.0)))
   (observe! model 8 '())
   (check-equal? (owm-recent-hidden-contacts model 8) '()))
+
+(test-case "At the edge of sight, a ship can move into the next fogged cell"
+  (define model (make-opponent-world-model 'Protoss))
+  (define carrier (hash-set (unit 8 71.8 67.02 'carrier) 'flying #t))
+  (define (lost! x y)
+    (define cells (make-bytes 40000 2))
+    (bytes-set! cells (+ x (* 200 y)) 1)
+    (observe! model 104 '() #:cells cells)
+    (owm-recent-hidden-contacts model 104))
+  (observe! model 100 (list carrier))
+  (check-equal? (lost! 71 66) (list carrier))
+  (observe! model 108 (list carrier))
+  (check-equal? (owm-recent-hidden-contacts model 108) '())
+  (observe! model 100 (list carrier))
+  (check-equal? (lost! 70 67) '())
+  (observe! model 108 '())
+  (check-equal? (owm-recent-hidden-contacts model 108) '()))
+
+(test-case "Reported deaths belong only to the frame that reported them"
+  (define model (make-opponent-world-model 'Protoss))
+  (observe! model 100 (list screen))
+  (observe! model 104 '() #:dead '(1))
+  (define snapshot (opponent-world-model-last-summary model))
+  (check-true (owm-reported-death? model 104 1))
+  (check-false (owm-reported-death? model 104 2))
+  (observe! model 108 '())
+  (check-false (owm-reported-death? model 108 1))
+  (check-true (owm-reported-death? snapshot 104 1))
+  (check-false (owm-reported-death? snapshot 108 1)))
+
+(test-case "A wave one step from fog still backs up the visible attacker"
+  (define engine (make-tactics-engine-state))
+  (define model (make-opponent-world-model 'Protoss))
+  (define wave (for/list ([u (support 86.0)]) (hash-set u 'x 86.0)))
+  (define cells (make-bytes 40000 2))
+  (for ([y (in-range 102 108)]) (bytes-set! cells (+ 85 (* 200 y)) 1))
+  (step! engine model 11040 (cons screen wave))
+  (define partial (step! engine model 11044 (list screen) #:cells cells))
+  (check-equal? (length (owm-recent-hidden-contacts model 11044)) 12)
+  (check-equal? (caddr partial) '(batch-move))
+  (define clear (step! engine model 11048 (list screen) #:clear? #t))
+  (check-equal? (owm-recent-hidden-contacts model 11048) '())
+  (check-equal? (caddr clear) '(batch-attack-unit)))
