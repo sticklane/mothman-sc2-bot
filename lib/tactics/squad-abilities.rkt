@@ -1201,6 +1201,43 @@
        (let ([oab (hash-ref u 'order-ability-id 0)])
          (not (not (memv oab '(395 396 397 913 914 915 1408 1409 1410 3669 3670)))))))
 
+;; KD8 took about 32 loops to detonate in replay 5210072. Ranged
+;; attackers often stop to fire. Lead closing melee only, keeping
+;; the projected blast clear of the current friendly ground line.
+(define kd8-delay 32) ; physics: observed detonation delay
+(define kd8-radius 2.0) ; physics: KD8 blast radius
+(define (kd8-allies-near? fp x y)
+  (fp-grid-ormap-within
+   (frame-perception-ally-all-grid fp) x y
+   (+ kd8-radius 2.0) ; physics: allow for large ground unit radii
+   (lambda (a d2)
+     (and (not (fp-entry-air? a)) (not (fp-entry-bldg? a))
+          (<= d2 (sqr (+ kd8-radius (unit-collision-radius (fp-entry-sym a)))))))))
+(define (kd8-intercept fp ee ux uy)
+  (define x (fp-entry-x ee))
+  (define y (fp-entry-y ee))
+  (define motion (hash-ref (frame-perception-enemy-motion fp) (fp-entry-tag ee) #f))
+  (cond
+    [(and motion (sc2-unit-can-attack-ground? (fp-entry-sym ee))
+          (<= (hash-ref (sc2-unit-combat-stats (fp-entry-sym ee)) 'ground-range)
+              1.8)) ; physics: same melee reach as ground-melee-bucket?
+     (define dx (fp-motion-dx motion))
+     (define dy (fp-motion-dy motion))
+     (define closing (+ (* (- ux x) dx) (* (- uy y) dy)))
+     (define travel (sqrt (+ (sqr dx) (sqr dy))))
+     ;; Leave room for the two units to meet outside the blast.
+     (define room (- (dist2d ux uy x y) kd8-radius (unit-collision-radius 'reaper)
+                     (unit-collision-radius (fp-entry-sym ee))))
+     (cond
+       [(and (positive? closing) (positive? room))
+        (define scale (min (/ kd8-delay (fp-motion-loops motion))
+                           (/ closing (sqr travel)) (/ room travel)))
+        (define px (+ x (* scale dx)))
+        (define py (+ y (* scale dy)))
+        (if (kd8-allies-near? fp px py) (values x y) (values px py))]
+       [else (values x y)])]
+    [else (values x y)]))
+
 ;; Match the simulator's edge-to-edge siege dead zone in both directions.
 (define (ground-weapon-reaches? attacker target d2)
   (define radii (+ (unit-collision-radius attacker) (unit-collision-radius target)))
@@ -6281,8 +6318,10 @@
                                     (fp-entry-hallucination? ee) (eq? (fp-entry-sym ee) 'kd8-charge)))
                 (define x (fp-entry-x ee))
                 (define y (fp-entry-y ee))
-                (define-values (kx ky) (clamp-vp-pt x y))
+                (define-values (px py) (kd8-intercept fp ee ux uy))
+                (define-values (kx ky) (clamp-vp-pt px py))
                 (and (point-in-budget-viewport? budget x y)
+                     (point-in-budget-viewport? budget px py)
                      (fl<= (dist2d ux uy x y) 5.5) ; physics: 5.0t throw range + 0.5t pursuit lead
                      (not (spell-point-claimed? claims 'kd8-charge kx ky spacing frame))
                      (emit-batch!
@@ -6290,7 +6329,7 @@
                                               'cast-point 'kd8-charge
                                               (list uid) 0 kx ky #f))
                      (begin
-                       (spell-claim-point?! claims 'kd8-charge kx ky spacing frame 32) ; physics: observed 32-loop lifetime
+                       (spell-claim-point?! claims 'kd8-charge kx ky spacing frame kd8-delay)
                        (hash-set! mode-ht-sp (cons uid 'kd8-charge) frame)
                        #t)))]
              ;; Carrier Build Interceptors (1042) when minerals >= 15 and not on cooldown

@@ -174,6 +174,38 @@
      (define forward (find-order 'adept-phase-shift (orders 'commit)))
      (check-true (> (tactical-command-batch-target-x forward) 80.0)))
 
+   (test-case "KD8 leads a closing target using consecutive visible positions"
+     (define (aim prev-x x #:dy [dy 0.0] #:elapsed [elapsed 4] #:visible? [visible? #t]
+                  #:enemy [enemy 'zergling] #:friends [friends null])
+       (define casters (cons (mk-wm-unit 91 'reaper 80 80) friends))
+       (define previous
+         (build-frame-perception
+          (- 2000 elapsed) casters null
+          (list (hash-set (mk-wm-unit 93 enemy prev-x (- 80.0 dy))
+                          'display-type (if visible? 1 2)))
+          null #:race 'Terran))
+       (define fp
+         (build-frame-perception 2000 casters null (list (mk-wm-unit 93 enemy x 80))
+                                 null #:race 'Terran #:previous previous))
+       (define-values (bs _)
+         (step-squad-abilities!
+          (make-squad-ability-state) fp (squad-view 'main-army 'commit '(91) #f 80.0 80.0 20.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame 2000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 1)
+          (make-order-ledger) #:max-batches 1))
+       (for/first ([b (in-list bs)] #:when (eq? (tactical-command-batch-ability-sym b) 'kd8-charge))
+         (list (tactical-command-batch-target-x b) (tactical-command-batch-target-y b))))
+     (check-equal? (aim 85.25 85) '(83.0 80.0))
+     (check-equal? (aim 85.5 85 #:elapsed 8) '(83.0 80.0))
+     (check-equal? (aim 85.125 85 #:dy 0.125) '(84.0 81.0))
+     (check-equal? (aim 83 82) '(82.0 80.0))
+     (check-true (< 82.375 (car (aim 86 85)) 83.5))
+     (check-equal? (aim 85.25 85 #:enemy 'marine) '(85.0 80.0))
+     (check-equal? (aim 85.25 85 #:friends (list (mk-wm-unit 92 'marine 82 80))) '(85.0 80.0))
+     (check-equal? (aim 84 85) '(85.0 80.0))
+     (check-equal? (aim 85.5 85 #:visible? #f) '(85.0 80.0))
+     (check-false (aim 86.5 86)))
+
    (test-case "Reapers share pending KD8 locations and keep unused casts available"
      (define reapers (list (mk-wm-unit 91 'reaper 80 80) (mk-wm-unit 92 'reaper 80 81)))
      (define near (mk-wm-unit 93 'marine 84 80))
