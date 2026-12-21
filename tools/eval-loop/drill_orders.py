@@ -165,12 +165,15 @@ def site_attention(frames, game, result):
     if not all(groups) or len(set.union(*groups)) != sum(map(len, groups)):
         raise ValueError("missing or overlapping site membership")
     sites = []
+    tracks_bids = bool(frames) and all(f.get("tracks_field_bids") for f in frames)
     for i, fight in enumerate(drill["fights"]):
         x, y = fight["site"]
         end = fight.get("end_loop")
         ticks = []
         visits = []
         waiting = longest = shared = 0
+        previous = {}
+        field_samples = relabels = longest_unseen = 0
         local = []
         for f in frames:
             elapsed = f["tick"] - game["start"]
@@ -179,6 +182,24 @@ def site_attention(frames, game, result):
             ticks.append(elapsed)
             cx, cy = f["command_view"]
             w, h = f["viewport"]
+            if tracks_bids:
+                current = {}
+                changed = False
+                for bid in f["bids"]["explicit"]:
+                    for tag in groups[i].intersection(bid.get("units", ())):
+                        old, gap = previous.get(tag, (bid["region"], 0))
+                        changed |= old != bid["region"]
+                        visible = (
+                            f["fixated"]
+                            and abs(bid["x"] - cx) <= w / 2
+                            and abs(bid["y"] - cy) <= h / 2
+                        )
+                        gap = 0 if visible else gap + 1
+                        current[tag] = (bid["region"], gap)
+                        longest_unseen = max(longest_unseen, gap)
+                relabels += changed
+                field_samples += bool(current)
+                previous = current
             if f["fixated"] and abs(x - cx) <= w / 2 and abs(y - cy) <= h / 2:
                 visits.append(elapsed)
                 waiting = 0
@@ -203,6 +224,9 @@ def site_attention(frames, game, result):
                 "fixated_samples": len(visits),
                 "first_fixation": visits[0] if visits else None,
                 "longest_gap_samples": longest,
+                "field_request_samples": field_samples if tracks_bids else None,
+                "field_relabels": relabels if tracks_bids else None,
+                "longest_unseen_field_samples": longest_unseen if tracks_bids else None,
                 "shared_commands": shared,
                 "direct_attacks_on_local_enemy": len(local),
                 "first_direct_attack": local[0] if local else None,
@@ -264,6 +288,12 @@ def main():
     )
     trace.add_argument("snapshot", type=Path)
     trace.add_argument(
+        "--field-scheduling",
+        choices=("region", "units", "handoff"),
+        default="region",
+        help="compare the standard queue with per-unit waits or early handoffs",
+    )
+    trace.add_argument(
         "--sites",
         type=Path,
         help="arena result JSON for the captured concurrent drills",
@@ -311,6 +341,7 @@ def main():
         if args.since not in inputs["games"][0]["ticks"]:
             trace.error("--since must be a captured step through --until")
         inputs.update(attention_since=args.since, include_setup_deaths=mode)
+        inputs["field_scheduling"] = args.field_scheduling
         if args.sites:
             results = {
                 r["fight_replay_sha256"]: r
@@ -322,6 +353,7 @@ def main():
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
             row["summary"] = attack_summary(row["frames"])
+            row["field_scheduling"] = args.field_scheduling
             if args.sites:
                 key = Path(game["path"]).name
                 result = results.get(key.removesuffix("-1"))

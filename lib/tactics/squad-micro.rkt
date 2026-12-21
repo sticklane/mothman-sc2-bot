@@ -823,21 +823,34 @@
        (define plan (hash-ref local tag #f))
        (when (and plan (fp-ally-unit-by-tag fp tag))
          (hash-update! groups plan (lambda (tags) (cons tag tags)) '())))
-     (for/fold ([out reqs]) ([tags (in-hash-values groups)] #:when (pair? (cdr tags)))
-       (define-values (sx sy)
-         (for/fold ([sx 0.0] [sy 0.0]) ([tag (in-list tags)])
-           (define-values (ux uy) (uh-xy (fp-ally-unit-by-tag fp tag) x y))
-           (values (fl+ sx ux) (fl+ sy uy))))
-       (define n (exact->inexact (length tags)))
-       (define cx (fl/ sx n))
-       (define cy (fl/ sy n))
-       (cond
-         [(fl<= (dist2d cx cy x y) SIM-ENGAGE-HORIZON-TILES) out]
-         [else
-          (define wing (struct-copy squad-view sv [unit-tags tags] [centroid-x cx] [centroid-y cy]))
-          (define-values (wx wy) (squad-focus-xy fp wing))
-          (define region (string->symbol (format "field-~a" (apply min tags))))
-          (cons (camera-salience-request region wx wy 1.08 #t 28) out)]))])) ; governor-param: ordinary battle priority and dwell
+     (define primary (car reqs))
+     (define near-tags '())
+     (define others
+       (for/fold ([out '()]) ([tags (in-hash-values groups)] #:when (pair? (cdr tags)))
+         (define-values (sx sy)
+           (for/fold ([sx 0.0] [sy 0.0]) ([tag (in-list tags)])
+             (define-values (ux uy) (uh-xy (fp-ally-unit-by-tag fp tag) x y))
+             (values (fl+ sx ux) (fl+ sy uy))))
+         (define n (exact->inexact (length tags)))
+         (define cx (fl/ sx n))
+         (define cy (fl/ sy n))
+         (cond
+           [(fl<= (dist2d cx cy x y) SIM-ENGAGE-HORIZON-TILES)
+            (set! near-tags (append tags near-tags))
+            out]
+           [else
+            (define wing (struct-copy squad-view sv [unit-tags tags] [centroid-x cx] [centroid-y cy]))
+            (define-values (wx wy) (squad-focus-xy fp wing))
+            (define region (string->symbol (format "field-~a" (apply min tags))))
+            (cons (field-camera-request region wx wy 1.08 #t 28 tags) out)]))) ; governor-param: ordinary battle priority and dwell
+     (define primary-view
+       (if (null? near-tags) primary
+           (field-camera-request (squad-view-id sv) x y
+                                 (camera-salience-request-salience primary)
+                                 (camera-salience-request-urgent-crisis? primary)
+                                 (camera-salience-request-min-dwell-frames primary)
+                                 near-tags)))
+     (append others (cons primary-view (cdr reqs)))]))
 
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
                                        #:defense-recall-state [recall-st ability-st]

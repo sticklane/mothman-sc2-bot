@@ -20,6 +20,8 @@
          "fairplay-types.rkt")
 
 (provide camera-scheduler?
+         (struct-out field-camera-bid)
+         current-field-scheduling
          build-preview-bid
          staged-idle-transfer-bid
          delayed-defense-bid
@@ -72,6 +74,17 @@
 (struct staged-idle-transfer-bid delayed-worker-bid () #:transparent)
 (struct delayed-defense-bid delayed-worker-bid () #:transparent)
 (struct build-preview-bid camera-bid () #:transparent)
+(struct field-camera-bid camera-bid (unit-tags) #:transparent)
+
+;; Offline comparisons vary one scheduler decision at a time. Keep the
+;; standard region queue until the live drills show consistent transfer.
+(define current-field-scheduling
+  (make-parameter 'region
+                  (lambda (policy)
+                    (unless (memq policy '(region units handoff))
+                      (raise-argument-error 'current-field-scheduling
+                                            "(or/c 'region 'units 'handoff)" policy))
+                    policy)))
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -253,6 +266,7 @@
 (define SCHED-TOTAL-SPM-JUMPS-HT (make-weak-hasheq))
 (define SCHED-LAST-EVAC-JUMP-HT (make-weak-hasheq))
 (define SCHED-SCREEN-STATE-HT (make-weak-hasheq))
+(define SCHED-FIELD-WAITS (make-weak-hasheq))
 
 ;; Event-driven viewport task-completion tracker:
 ;; vector layout: #(entered-frame last-onscreen-work-frame fixated-zero-pending-since-frame)
@@ -278,7 +292,7 @@
              (vector entered-f last-work-f zero-pending-since-f))
   (void))
 
-(define (camera-scheduler-screen-task-complete? sched frame best-onscreen)
+(define (camera-scheduler-screen-task-complete? sched frame best-onscreen next viewport-orders)
   (define st (hash-ref SCHED-SCREEN-STATE-HT sched #f))
   (define entered-f (max 0 (camera-scheduler-last-jump-frame sched))) ; physics: 0 initial frame floor
   (and (vector? st)
@@ -286,6 +300,15 @@
        (>= (vector-ref st 2) entered-f)
        (>= (- frame (vector-ref st 1)) FAIRPLAY-POST-TASK-EXIT-LOOPS)
        (or (not best-onscreen)
+           ;; A continuing fight stays urgent between volleys. When this
+           ;; visit has no deferred work, let another field take its turn.
+           (and (field-camera-bid? best-onscreen) (field-camera-bid? next)
+                ;; Last step's empty queue can precede a new shot this step.
+                (not (for/or ([order (in-list viewport-orders)])
+                       (in-fairplay-viewport? (camera-scheduler-cam-x sched)
+                                             (camera-scheduler-cam-y sched)
+                                             (camera-bid-focus-x order)
+                                             (camera-bid-focus-y order)))))
            (and (not (camera-bid-urgent-crisis? best-onscreen))
                 (or (home-macro-or-base-region? (camera-bid-region-id best-onscreen))
                     (routine-macro-glance-region? (camera-bid-region-id best-onscreen)))))))
@@ -298,6 +321,7 @@
   (hash-remove! SCHED-TOTAL-SPM-JUMPS-HT sched)
   (hash-remove! SCHED-LAST-EVAC-JUMP-HT sched)
   (hash-remove! SCHED-SCREEN-STATE-HT sched)
+  (hash-remove! SCHED-FIELD-WAITS sched)
   (set-camera-scheduler-cam-x! sched (exact->inexact ix))
   (set-camera-scheduler-cam-y! sched (exact->inexact iy))
   (set-camera-scheduler-focused-region-id! sched reg)
@@ -461,6 +485,18 @@
   (set-camera-scheduler-offscreen-wait-since-ht! sched wait-ht)
   (define visited-ht (camera-scheduler-base-last-visited-ht sched))
   (define seen-offscreen (make-hasheq))
+  (define field-policy (current-field-scheduling))
+  ;; A field can switch from the parent squad's bid to a wing bid or
+  ;; lose its lowest tag. Keep elapsed wait only for units still asking
+  ;; offscreen. Splits preserve their own wait and arrivals start fresh.
+  (define prior-field (hash-ref SCHED-FIELD-WAITS sched #f))
+  (define next-field #f)
+  (define (field-wait-since b)
+    (unless next-field (set! next-field (make-hasheqv)))
+    (for/fold ([oldest frame]) ([tag (in-list (field-camera-bid-unit-tags b))])
+      (define since (if prior-field (min frame (hash-ref prior-field tag frame)) frame))
+      (hash-set! next-field tag since)
+      (min oldest since)))
   (define cx0 (camera-scheduler-cam-x sched))
   (define cy0 (camera-scheduler-cam-y sched))
   (define eff-last-th-dying?
@@ -626,6 +662,7 @@
   (for ([b (in-list bids)])
     (define reg (camera-bid-region-id b))
     (define wait-key (if (unbound-sync-region? reg) 'unbound-macro-sync reg))
+    (define by-unit? (and (not (eq? field-policy 'region)) (field-camera-bid? b)))
     (define bx (camera-bid-focus-x b))
     (define by (camera-bid-focus-y b))
     (define onscreen?
@@ -640,11 +677,14 @@
                (hash-remove! wait-ht lsk))))
          (values 0.0 0)]
         [else
-         (hash-set! seen-offscreen wait-key #t)
+         (unless by-unit? (hash-set! seen-offscreen wait-key #t))
          (let ([lsk (transient-wait-last-seen-key wait-key)])
            (when lsk
              (hash-set! wait-ht lsk frame)))
-         (define since (hash-ref! wait-ht wait-key (lambda () frame)))
+         (define since
+           (if by-unit?
+               (field-wait-since b)
+               (hash-ref! wait-ht wait-key (lambda () frame))))
          (define waited (max 0 (- frame since)))
          (values (min 0.55 (* 0.004 (exact->inexact waited))) ; governor-param: anti-starvation boost beats non-crisis hysteresis
                  waited)]))
@@ -838,8 +878,12 @@
         [overdue-macro? OVERDUE-MACRO-GLANCE-DWELL-LOOPS]
         [else (camera-bid-min-dwell-loops b)]))
     (define eff-bid
-      ((if worker-ready? delayed-worker-bid camera-bid)
-       reg bx by eff-sal eff-crisis? eff-dwell))
+      (cond
+        [(and by-unit? (eq? field-policy 'handoff))
+         (field-camera-bid reg bx by eff-sal eff-crisis? eff-dwell (field-camera-bid-unit-tags b))]
+        [else
+         ((if worker-ready? delayed-worker-bid camera-bid)
+          reg bx by eff-sal eff-crisis? eff-dwell)]))
     (define prev (hash-ref by-reg reg #f))
     (define prev-overdue? (hash-ref overdue-regs reg #f))
     (define cur-overdue? (and overdue-macro? #t))
@@ -872,6 +916,8 @@
       (if cur-overdue?
           (hash-set! overdue-regs reg #t)
           (hash-remove! overdue-regs reg))))
+  (cond [next-field (hash-set! SCHED-FIELD-WAITS sched next-field)]
+        [prior-field (hash-remove! SCHED-FIELD-WAITS sched)])
   ;; Clean stale wait entries for regions that no longer request camera, retaining
   ;; build/expand/warp regions across <24f transient mineral flickers.
   (for ([k (in-list (hash-keys wait-ht))])
@@ -934,6 +980,7 @@
 ;; Evaluates all camera bids for the current step and returns either `#f` or a
 ;; single `fairplay-camera-move`. Never violates rolling SPM or dwell locks.
 (define (step-camera-scheduler! sched profile frame all-bids
+                                #:viewport-orders [viewport-orders '()]
                                 #:last-townhall-dying? [last-townhall-dying? #f]
                                 #:onscreen-high-stakes-battle? [onscreen-high-stakes-battle-kw? #f])
   ;; Handle match/rewind resets cleanly
@@ -1137,7 +1184,8 @@
                  (not onscreen-high-stakes-hold?)
                  (not eff-last-th-dying?)
                  (>= dt-last-jump min-task-release-dwell)
-                 (camera-scheduler-screen-task-complete? sched frame best-onscreen)))
+                 (camera-scheduler-screen-task-complete? sched frame best-onscreen best-overall
+                                                         viewport-orders)))
           (define routine-dwell-done?
             (or timer-dwell-done? task-complete-release?))
           (define starved-unbound-sync-beats-crisis?

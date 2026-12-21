@@ -16,11 +16,18 @@
 
 (define (response path) (decode-sc2-response (file->bytes path)))
 
+;; Earlier snapshots have ordinary camera bids without group membership.
+(define scheduler '(lib "fairplay/camera-scheduler.rkt" "lib"))
+(define field? (dynamic-require scheduler 'field-camera-bid? (lambda () #f)))
+(define field-tags (and field? (dynamic-require scheduler 'field-camera-bid-unit-tags)))
+
 (define (bid b)
-  (hasheq 'region (symbol->string (camera-bid-region-id b))
-          'x (camera-bid-focus-x b) 'y (camera-bid-focus-y b)
-          'salience (camera-bid-salience b) 'urgent (camera-bid-urgent-crisis? b)
-          'dwell (camera-bid-min-dwell-loops b)))
+  (define row
+    (hasheq 'region (symbol->string (camera-bid-region-id b))
+            'x (camera-bid-focus-x b) 'y (camera-bid-focus-y b)
+            'salience (camera-bid-salience b) 'urgent (camera-bid-urgent-crisis? b)
+            'dwell (camera-bid-min-dwell-loops b)))
+  (if (and field? (field? b)) (hash-set row 'units (sort (field-tags b) <)) row))
 
 (define (proposal i)
   (hasheq 'source (symbol->string (intent-cmd-source i))
@@ -46,7 +53,7 @@
       (define row
         (hasheq 'tick frame 'command_view (list x y)
                 'viewport (list (attention-feedback-viewport-w fb) (attention-feedback-viewport-h fb))
-                'fixated ready?
+                'fixated ready? 'tracks_field_bids (and field? #t)
                 'bids (hasheq 'explicit (map bid explicit) 'orders (map bid orders)
                               'sync (map bid sync) 'tour (map bid tours))
                 'moved (and (fairplay-step-result-wire-camera-action result) #t)
@@ -92,8 +99,16 @@
 (module+ main
   (define plan (read-json))
   (define race (string->symbol (hash-ref plan 'race)))
+  (define policy (string->symbol (hash-ref plan 'field_scheduling "region")))
+  (define scheduling
+    (dynamic-require scheduler 'current-field-scheduling
+                     (lambda ()
+                       (unless (eq? policy 'region)
+                         (error 'drill-orders "snapshot does not support per-unit scheduling"))
+                       (make-parameter 'region))))
   (define results
-    (parameterize ([current-output-port (current-error-port)])
+    (parameterize ([current-output-port (current-error-port)]
+                   [scheduling policy])
       (for/list ([game (in-list (hash-ref plan 'games))])
         (run game race (hash-ref plan 'include_setup_deaths #f)
              (hash-ref plan 'allow_macro #f)

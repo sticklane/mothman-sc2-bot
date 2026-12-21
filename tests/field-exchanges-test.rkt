@@ -297,6 +297,8 @@
              #:requests
              (lambda (requests)
                (define bids (map salience-req->camera-bid requests))
+               (define members (append-map field-camera-bid-unit-tags (filter field-camera-bid? bids)))
+               (check-equal? (sort members <) '(11 12 13 14 15 16 17 30 31 32 33 34 35))
                (for ([frame (in-range 336 481 4)])
                  (step-camera-scheduler! sched profile frame bids)
                  (when (camera-scheduler-fixation-ready? sched profile frame)
@@ -305,6 +307,56 @@
                                 (<= (abs (- (cadr site) (camera-scheduler-cam-y sched))) 9))
                        (hash-set! seen site #t)))))))
     (check-equal? (hash-count seen) 3))
+
+  (test-case "Waiting follows the surviving units when the primary camera view changes"
+    (define profile (make-pro-fairplay-profile 'Terran))
+    (define (choose old-id new-id tags #:reset? [reset? #f] #:skip? [skip? #f])
+      (define sched (make-camera-scheduler #:initial-x 32.0 #:initial-y 32.0))
+      (define (wing id x tags salience)
+        (salience-req->camera-bid (field-camera-request id x 32.0 salience #t 28 tags)))
+      (define hold (salience-req->camera-bid (camera-salience-request 'home-defense 32.0 32.0 1.14 #t 28)))
+      (step-camera-scheduler! sched profile 100 (list hold (wing old-id 80.0 '(1 2 3) 1.08)))
+      (when reset? (reset-camera-scheduler! sched))
+      (when skip? (step-camera-scheduler! sched profile 112 (list hold)))
+      (step-camera-scheduler! sched profile 152
+                              (list (wing new-id 80.0 tags 1.08)
+                                    (wing 'other 135.0 '(10 11) 1.14)))
+      (camera-scheduler-focused-region-id sched))
+    (check-equal? (current-field-scheduling) 'region)
+    (check-equal? (choose 'reinforce-staging 'field-2 '(2 3 4)) 'other)
+    (parameterize ([current-field-scheduling 'units])
+      (check-equal? (choose 'reinforce-staging 'field-2 '(2 3 4)) 'field-2)
+      (check-equal? (choose 'field-1 'reinforce-staging '(2 3 4)) 'reinforce-staging)
+      (check-equal? (choose 'reinforce-staging 'reinforce-staging '(4 5 6)) 'other)
+      (check-equal? (choose 'field-1 'field-1 '(1 2) #:reset? #t) 'other)
+      (check-equal? (choose 'field-1 'field-1 '(1 2) #:skip? #t) 'other)))
+
+  (test-case "A completed field visit can yield to the next fight without a crisis override"
+    (define profile (make-pro-fairplay-profile 'Terran #:min-crisis-dwell-loops 28))
+    (define here (field-camera-bid 'field-1 80.0 32.0 1.08 #t 28 '(1 2)))
+    (define next (field-camera-bid 'field-3 135.0 32.0 1.24 #t 28 '(3 4)))
+    (define (visit #:pending? [pending? #f] #:ready? [ready? #t] #:jump [jump 108]
+                   #:orders [orders '()])
+      (define sched (make-camera-scheduler #:initial-x 32.0 #:initial-y 32.0))
+      (step-camera-scheduler! sched profile 100 (list here))
+      (check-equal? (camera-scheduler-focused-region-id sched) 'field-1)
+      (camera-scheduler-notify-screen-status! sched 104 #:fixated? ready?
+                                              #:has-pending-onscreen-work? pending?
+                                              #:did-onscreen-work? ready?)
+      (step-camera-scheduler! sched profile jump (append (list here next) orders)
+                              #:viewport-orders orders)
+      (camera-scheduler-focused-region-id sched))
+    (check-equal? (visit) 'field-1)
+    (parameterize ([current-field-scheduling 'units])
+      (check-equal? (visit) 'field-1))
+    (parameterize ([current-field-scheduling 'handoff])
+      (check-equal? (visit) 'field-3)
+      (check-equal? (visit #:pending? #t) 'field-1)
+      (define shot (salience-req->camera-bid (camera-salience-request 'main-army 84.0 32.0 0.62 #f 24)))
+      (check-equal? (visit #:orders (list shot)) 'field-1)
+      (check-equal? (visit #:orders (list next)) 'field-3)
+      (check-equal? (visit #:ready? #f) 'field-1)
+      (check-equal? (visit #:jump 107) 'field-1)))
 
   (test-case "A camera visit elsewhere lets one marching wing fire on a repeat regroup"
     (define rally '(39.0 . 135.0))

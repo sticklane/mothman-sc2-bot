@@ -59,11 +59,45 @@ class DrillOrders(unittest.TestCase):
         self.assertEqual(b["first_fixation"], 4)
         self.assertEqual(b["first_direct_attack"], 4)
         self.assertEqual((a["longest_gap_samples"], b["longest_gap_samples"]), (2, 1))
+        self.assertIsNone(a["field_relabels"])
         with self.assertRaises(ValueError):
             site_attention(frames, dict(game, side=2), result)
         fights[1]["starting_tags"][0].append(1)
         with self.assertRaises(ValueError):
             site_attention(frames, game, result)
+
+    def test_moving_view_tracks_relabels_only_for_continuing_units(self):
+        game = {"start": 8, "side": 1}
+        fight = {"site": [0, 0], "starting_tags": [[1, 2, 3], [10]], "end_loop": 24}
+        result = {"start_loop": 8, "concurrent": {"valid": True, "fights": [fight]}}
+
+        def sample(tick, name, tags, camera=0):
+            return {
+                "tick": tick,
+                "command_view": [camera, 0],
+                "viewport": [24, 18],
+                "fixated": True,
+                "commands": [],
+                "tracks_field_bids": True,
+                "bids": {
+                    "explicit": [{"region": name, "units": tags, "x": 60, "y": 0}]
+                },
+            }
+
+        frames = [
+            sample(8, "main-army", [1, 2]),
+            sample(12, "field-2", [2]),
+            sample(16, "main-army", [3]),
+            sample(20, "main-army", [3], 60),
+            sample(24, "field-2", [2, 3]),
+            sample(28, "main-army", [99]),
+            sample(32, "main-army", [2, 3]),
+        ]
+        (row,) = site_attention(frames, game, result)
+        self.assertEqual(row["field_request_samples"], 5)
+        self.assertEqual(row["field_relabels"], 2)
+        self.assertEqual(row["longest_unseen_field_samples"], 2)
+        self.assertEqual(row["longest_gap_samples"], 1)
 
     def test_jump_counts_only_unmatched_direct_attack_proposals(self):
         attack = {

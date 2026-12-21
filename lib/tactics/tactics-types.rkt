@@ -8,6 +8,7 @@
          (struct-out muster-intent) make-opening-intent
          (struct-out fairplay-tactical-budget)
          (struct-out camera-salience-request)
+         (struct-out field-camera-request)
          (struct-out sim-verdict)
          (struct-out squad-view)
          (struct-out tactical-command-batch)
@@ -58,6 +59,9 @@
    urgent-crisis?         ;; Boolean
    min-dwell-frames)      ;; Exact-Positive-Integer
   #:transparent)
+
+;; Keep the command owner separate from the units asking for camera time.
+(struct field-camera-request camera-salience-request (unit-tags) #:transparent)
 
 (struct sim-verdict
   (commit-net-delta        ;; Flonum

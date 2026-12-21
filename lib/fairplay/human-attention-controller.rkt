@@ -847,7 +847,10 @@
        [else #f])]))
 
 (define (salience-req->camera-bid req)
-  (camera-bid
+  ((if (field-camera-request? req)
+       (lambda (reg x y priority urgent? dwell)
+         (field-camera-bid reg x y priority urgent? dwell (field-camera-request-unit-tags req)))
+       camera-bid)
    (camera-salience-request-squad-id req)
    (exact->inexact (camera-salience-request-focus-x req))
    (exact->inexact (camera-salience-request-focus-y req))
@@ -1836,6 +1839,7 @@
   (define wire-cam
     (step-camera-scheduler! sched prof frame
                             (append normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)
+                            #:viewport-orders intent-bids
                             #:last-townhall-dying? last-th-dying?))
 
   ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).

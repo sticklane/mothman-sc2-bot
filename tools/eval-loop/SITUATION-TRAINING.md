@@ -2525,6 +2525,40 @@ fixation means the objective center never appeared in a fixated command
 view in those samples. A moving army can leave the objective. Check its
 orders and later casualties separately.
 
+For moving groups, inspect the units in each explicit field bid.
+`field_request_samples` counts samples with a bid for at least one original
+unit. `field_relabels` counts transitions where a continuing unit changed
+camera labels between adjacent samples. `longest_unseen_field_samples`
+counts the longest uninterrupted run for one original unit whose requested
+point was outside the fixated view. A missing bid breaks the run. This can
+include time spent waiting for fixation after a camera jump. The scheduler
+itself ages bids while offscreen. Older snapshots without membership
+report null for all three fields.
+
+The registry groups simultaneous contacts by local engagement. The camera
+request carries those units through the attention controller. Replay the
+same observations with each scheduler policy on a snapshot that supports
+the experiment. Keep the same release loop and macro setting throughout.
+
+```sh
+for policy in region units handoff
+do
+  python3 tools/eval-loop/drill_orders.py attention "$snapshot" "$capture" \
+    --race Terran --macro --since 308 --until 660 --sites "$run/result.json" \
+    --field-scheduling "$policy" > "$checks/attention-$policy.json"
+done
+```
+
+The default `region` policy tracks waiting time by camera label. With
+`units`, each member keeps its own wait while its field keeps asking from
+offscreen. The longest continuing wait determines the group's bonus.
+An arrival starts at zero even if it takes the previous group's hotkey.
+The `handoff` policy adds an early exit to another field once fixation and
+the post-action delay have elapsed, no work is deferred and the current
+step has no viewport order here. The normal crisis and movement limits
+still apply. Neither experiment has shown a reliable improvement in live
+drills. Compare proposed and sent orders on the exact frame of the jump.
+
 Compare `longest_gap_samples` with direct attacks on the local enemy and
 commands shared across starting groups. A single camera turn can serve
 several units. Two distant contacts under one hotkey need separate visits.
