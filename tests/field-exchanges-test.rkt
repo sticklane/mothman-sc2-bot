@@ -216,7 +216,8 @@
   (test-case "An offscreen retreat can leave a distant wing firing on its way home"
     (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0]
                     #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
-                    #:camera [camera #f] #:emergency? [emergency? #f])
+                    #:camera [camera #f] #:emergency? [emergency? #f]
+                    #:crossing [crossing #f] #:report [report void])
       (define reg (make-squad-registry))
       (define sq (hash-ref (squad-registry-squads reg) sid))
       (when emergency?
@@ -232,12 +233,12 @@
                          'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
                                                           (values t (if (< t 10) left right)))))))
       (set-squad-record-state! sq 'retreat)
-      (set-squad-record-anchor-x! sq 34.0)
-      (set-squad-record-anchor-y! sq 130.0)
+      (set-squad-record-anchor-x! sq (if crossing 105.0 34.0))
+      (set-squad-record-anchor-y! sq (if crossing 80.0 130.0))
       (define fp
         (build-frame-perception
          344 (append (units 5 1 45.0 'marine 45.0) (units (if separate? 5 0) 10 125.0 'marine 45.0))
-         '() (append (units 1 100 (+ 45.0 gap) 'stalker 80.0)
+         '() (append (or crossing (units 1 100 (+ 45.0 gap) 'stalker 80.0))
                      (units (if separate? 5 0) 110 (+ 125.0 other-gap) 'stalker 80.0))
          '() #:race 'Terran))
       (for/list ([b (in-list
@@ -249,7 +250,22 @@
                        #:focused-squad-id sid
                        #:max-onscreen-batches (if camera 1 0) #:max-offscreen-batches (if camera 0 1))
                       (make-order-ledger)))])
+        (report b)
         (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
+    ;; The other contact at x=125 pulls the army midpoint to x=85.
+    ;; Only the left wing at x=45 needs to turn around the Stalkers.
+    (for ([camera '(#f 45.0 135.5)])
+      (define (destination blockers)
+        (define move #f)
+        (check-equal? (depart #f #t #:other-gap 6.5 #:sid 'main-army #:latched? #t
+                              #:camera camera #:crossing blockers #:report (lambda (b) (set! move b)))
+                      '((batch-move 1 2 3 4 5)))
+        (cons (tactical-command-batch-target-x move) (tactical-command-batch-target-y move)))
+      (define clear (destination '()))
+      (define blocked (destination (units 4 100 50.0 'stalker 80.0)))
+      (check-true (> (car clear) 45.0))
+      (check-true (<= (car blocked) 45.0))
+      (check-true (> (abs (- (cdr blocked) 80.0)) 1.0)))
     (check-equal? (depart #t #t) '((batch-attack-pos 1 2 3 4 5)))
     (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t) '((batch-move 1 2 3 4 5)))

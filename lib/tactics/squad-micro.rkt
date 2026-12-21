@@ -4669,6 +4669,28 @@
         t)
       selected))
 
+;; A group order may outlive the local selection that proposed it.
+;; If only one contact remains after filtering, route from those units.
+;; Do not send several unrelated groups via one contact's detour.
+(define (field-retreat-step fp sv nav-meta tags tx ty [snap quantize-minimap])
+  (define sid (squad-view-id sv))
+  (and fp (pair? tags) (eq? sid 'main-army) (eq? (squad-view-state sv) 'retreat)
+       (let* ([fields (independent-fields nav-meta sid)]
+              [field (and fields (hash-ref fields (car tags) #f))])
+         (and field
+              (for/and ([t (in-list tags)]) (eq? field (hash-ref fields t #f)))
+              (let-values ([(sx sy n)
+                            (for/fold ([sx 0.0] [sy 0.0] [n 0.0]) ([t (in-list tags)])
+                              (define u (fp-ally-unit-by-tag fp t))
+                              (if (and u (not (uh-flying? u)) (not (mobile-move-excluded-unit? u)))
+                                  (let-values ([(x y) (uh-xy u (squad-view-centroid-x sv)
+                                                              (squad-view-centroid-y sv))])
+                                    (values (fl+ sx x) (fl+ sy y) (fl+ n 1.0)))
+                                  (values sx sy n)))])
+                (and (positive? n)
+                     (retreat-waypoint fp (fl/ sx n) (fl/ sy n) tx ty VIEWPORT-EDGE-STEP-TILES
+                                       snap melee-enemy-entry?)))))))
+
 ;; Keep the route, but allow return fire if the wing is starting
 ;; beside a favorable fight or has come into range on that route.
 (define (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades
@@ -5288,6 +5310,11 @@
                    (not local-move-only?) (eq? kind 'batch-move))
               (retreat-tags nav-meta sid selected)
               selected))
+        (define local-step
+          (and click urgent-retreat-off?
+               (not local-move-only?) (not early-wipe-disengage-off?)
+               (eq? kind 'batch-move)
+               (field-retreat-step fp sv nav-meta click-tags clamped-tx clamped-ty)))
         ;; Spend the sole minimap click on endangered units first.
         (define batch
           (cond
@@ -5308,7 +5335,8 @@
                                      click-tags 0 qx qy #f)]
             [else
              (and click (pair? click-tags)
-                  (tactical-command-batch sid 'control-group #f kind ab-sym click-tags 0 (car click) (cdr click) #f))]))
+                  (tactical-command-batch sid 'control-group #f kind ab-sym click-tags 0
+                                          (car (or local-step click)) (cdr (or local-step click)) #f))]))
         (cond
           [(or (not batch)
                (straggler-batch-suppressed? fp sid (tactical-command-batch-kind batch)
@@ -6745,16 +6773,21 @@
                  (not early-wipe-disengage-arg?) (not force-reinf-move?)
                  (pair? click-tags)
                  (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades)))
+          (define local-step
+            (and withdraw? (not early-wipe-disengage-arg?) (eq? kind 'batch-move)
+                 (field-retreat-step fp sv nav-meta click-tags qx qy)))
+          (define dest-x (if local-step (car local-step) qx))
+          (define dest-y (if local-step (cdr local-step) qy))
           (define b (tactical-command-batch sid 'control-group #f
                                             (if fire? 'batch-attack-pos kind)
                                             (if fire? 'attack ab-sym)
-                                            click-tags 0 qx qy #f))
+                                            click-tags 0 dest-x dest-y #f))
           (when (and (pair? click-tags)
                      (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
                      (not (batch-redundant-in-ledger? oledger fp b frame)))
             (set-squad-record-last-offscreen-frame! sq frame)
-            (set-squad-record-last-offscreen-x! sq qx)
-            (set-squad-record-last-offscreen-y! sq qy)
+            (set-squad-record-last-offscreen-x! sq dest-x)
+            (set-squad-record-last-offscreen-y! sq dest-y)
             (try-emit! b))]
          [else
           (define qx0 (quantize-minimap tx))
@@ -9786,7 +9819,10 @@
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally
           (define anchor-x (clamp-playable (squad-record-anchor-x sq)))
           (define anchor-y (clamp-playable (squad-record-anchor-y sq)))
-          (define detour (ground-retreat-step fp sv anchor-x anchor-y clamp-playable))
+          (define detour
+            (or (field-retreat-step fp sv nav-meta (map uh-tag rem-units)
+                                    anchor-x anchor-y clamp-playable)
+                (ground-retreat-step fp sv anchor-x anchor-y clamp-playable)))
           (define raw-tx (if detour (car detour) anchor-x))
           (define raw-ty (if detour (cdr detour) anchor-y))
           (define bio-melee-retreat?
