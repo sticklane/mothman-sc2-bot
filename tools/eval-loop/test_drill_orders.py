@@ -632,8 +632,8 @@ class DrillOrders(unittest.TestCase):
 
     def test_arrivals_stop_at_activity_or_missing_observation(self):
         def unit(tag, x=1, **changes):
-            fields = dict(tag=tag, unit_type=80, pos=SimpleNamespace(x=x, y=1),
-                          alliance=1, build_progress=1, orders=[], weapon_cooldown=0)
+            fields = {"tag": tag, "unit_type": 80, "pos": SimpleNamespace(x=x, y=1),
+                          "alliance": 1, "build_progress": 1, "orders": [], "weapon_cooldown": 0}
             return SimpleNamespace(**dict(fields, **changes))
 
         def frame(units, actions=()):
@@ -739,6 +739,31 @@ class DrillOrders(unittest.TestCase):
                 "commands": [dict(cmd, result=2)],
             },
         )
+
+        self.assertEqual(
+            diff["request_changes"],
+            [{"ability": 23, "change": "removed", "recorded_result": 2, "orders": 1},
+             {"ability": 23, "change": "unreproduced", "recorded_result": None, "orders": 1}],
+        )
+
+    def test_recorded_changes_keep_only_unambiguous_responses(self):
+        game = dict(self.inputs["games"][0], proxy_macro=False)
+        d = Path(game["path"])
+        d.mkdir(exist_ok=True)
+        spell = {"ability": 1036, "units": [3], "target": 0, "x": 4.0, "y": 5.0, "queued": False}
+        outside = dict(spell, units=[4])
+        masked = dict(spell, result=88)
+        ok = dict(outside, result=1)
+        (d / "sent.json").write_text(json.dumps({
+            "4": [masked], "8": [masked, ok], "12": [masked, dict(spell, result=1)],
+        }))
+        a = [[[spell], [spell, outside], [spell, spell]]]
+        b = [[[], [outside, dict(spell, queued=True)], [spell]]]
+        (row,) = compare({"games": [game]}, a, b, recorded=True)
+        summary = {(r["change"], r["recorded_result"]): r["orders"]
+                   for r in row["request_changes"]}
+        self.assertEqual(summary, {("kept", 1): 1, ("removed", 88): 1, ("added", None): 1,
+                                   ("kept", None): 1, ("removed", None): 1})
 
     def test_replay_agreement_does_not_treat_missing_next_observation_as_empty(self):
         game = self.inputs["games"][0]

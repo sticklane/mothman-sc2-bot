@@ -3212,6 +3212,8 @@ and capture at least one step beyond the decision. For a difference at
 loop 356 with step 4, inspect the commands recorded on loops 357 through
 360. An empty list means no unit command was recorded in that interval.
 A null window means the capture cutoff left no next observation.
+
+With a proxy capture, `request_changes` also compares orders over the full interval from release. A kept order has the same loop, actors, ability, target and queue flag. Changing the actor set of a group order removes one request and adds another. Read response codes only on reproduced baseline requests. An added order has no measured response. Ambiguous duplicates have a null code. Unreproduced requests indicate that the baseline missed part of the live stream. Check both accepted and rejected orders before running live trials. For example, a Recall fix should suppress commands to passengers while preserving legal casts outside the spell.
 Check the unit tags, targets and positions for the build that played the
 replay. If neither reconstruction matches, investigate the discrepancy
 before crediting the change. Check later movement, spell coverage and

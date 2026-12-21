@@ -2094,6 +2094,7 @@
       (when (hash? l2s)
         (hash-remove! l2s 'v2-last-nexus-recall-loop)
         (hash-remove! l2s 'v2-active-recall-stun-until-by-tag)
+        (hash-remove! l2s 'v2-confirm-recall)
         (hash-remove! l2s 'v2-watchtower-scouts-ht)
         (hash-remove! l2s 'v2-watchtower-move-frame-ht)
         (hash-remove! l2s 'v2-crawler-uproot-ht)))
@@ -4447,7 +4448,7 @@
                    (or (not caster-nx) (not nx-in-cg4?))))
             (define chosen-caster (if use-mothership? caster-ms caster-nx))
             (define chosen-ab-id (if use-mothership? 142 3757)) ; sc2-constant: 142 Mothership Recall, 3757 Nexus Recall
-            (define disc-rad (if (= chosen-ab-id 142) 6.5 2.5)) ; sc2-constant: 6.5t Mothership vs 2.5t Nexus Recall disc
+            (define disc-rad (recall-radius chosen-ab-id)) ; sc2-constant: 6.5t Mothership vs 2.5t Nexus Recall disc
             (define min-disc-sup
               (cond
                 [latch-active? 4.0] ; pro-data: >=4.0 disc supply floor while tot-sup>=6.0 during 12f transit latch
@@ -4470,7 +4471,7 @@
                                              ready-nxs)))]
                             [eff-caster-tag (if latched-caster-still-valid? lcaster0 (hash-ref chosen-caster 'id 0))] ; physics: 0 null tag
                             [eff-ab-id (if latched-caster-still-valid? lab0 chosen-ab-id)]
-                            [eff-rad (if (= eff-ab-id 142) 6.5 2.5)]) ; sc2-constant: 6.5t Mothership vs 2.5t Nexus disc
+                            [eff-rad (recall-radius eff-ab-id)]) ; sc2-constant: 6.5t Mothership vs 2.5t Nexus disc
                        (define-values (ct0 cs0 cv0) (v2-capture-recall-disc-at ltx0 lty0 main-units eff-rad))
                        (define-values (ftx fty ftags fsup fval)
                          (if (>= cs0 min-disc-sup)
@@ -5382,6 +5383,7 @@
           (hash-remove! l2s 'v2-fp8-combat-tot-cmds)
           (hash-remove! l2s 'v2-last-nexus-recall-loop)
           (hash-remove! l2s 'v2-active-recall-stun-until-by-tag)
+          (hash-remove! l2s 'v2-confirm-recall)
           (hash-remove! l2s 'v2-watchtower-scouts-ht)
           (hash-remove! l2s 'v2-watchtower-move-frame-ht)
           (hash-remove! l2s 'v2-crawler-uproot-ht)
@@ -15752,6 +15754,7 @@
                    #:target-x eff-tx #:target-y eff-ty)
                   macro-intents))))
 
+  (define recall-tags '())
   (define urgent-recall-intents '())
   (when (eq? race 'Protoss)
     (define main-sv-rec
@@ -15793,9 +15796,6 @@
              (findf (lambda (b) (and (hash? b) (= (hash-ref b 'id 0) rnx))) ally-bldgs))) ; physics: 0 null tag
       (define cam-rx (if unbound-nx-rec (exact->inexact (hash-ref unbound-nx-rec 'x rtx)) rtx))
       (define cam-ry (if unbound-nx-rec (exact->inexact (hash-ref unbound-nx-rec 'y rty)) rty))
-      (set! pending-recall-decision rdec)
-      (for ([ct (in-list (nexus-recall-decision-captured-tags rdec))])
-        (set-add! step-morphing-unit-tags ct))
       (set! macro-intents
             (filter-map (lambda (ic)
                           (define rem (remv rnx (fp2:intent-cmd-unit-tags ic)))
@@ -15813,6 +15813,8 @@
                  recall-caster-bound-or-vp?
                  (fp2:attention-feedback-fixation-ready? fb-pre)
                  (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y rtx rty))
+        (set! pending-recall-decision rdec)
+        (set! recall-tags (recall-passengers step-fp rdec v2-unit-sc2-radius))
         (set! urgent-recall-intents
               (list (fp2:make-intent-cmd
                      #:source 'macro-ability #:priority 0 #:squad-or-group-id 'strategic-recall
@@ -16650,6 +16652,7 @@
 
   (define recall-stun-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-active-recall-stun-until-by-tag (lambda () (make-hasheqv))))
+  (confirm-recall! (rt-l2-scratch rt) recall-stun-ht frame step-fp v2-unit-sc2-radius)
   (define all-intents
     (filter-intents-by-recall-stun
      (append urgent-recall-intents
@@ -16662,9 +16665,7 @@
              (filter-tactical-intents-nuke-keepout endgame-sweep-intents)
              (strip-nuke-evac-tags (reverse last-stand-intents)))
      recall-stun-ht frame
-     #:passengers (if (pair? urgent-recall-intents)
-                      (nexus-recall-decision-captured-tags pending-recall-decision)
-                      '())))
+     #:passengers recall-tags))
   (define main-army-combat-20t?
     (let ([msv (findf (lambda (sv) (eq? (t2:squad-view-id sv) 'main-army))
                       (t2:tactics-step-result-squad-views t-out))])
@@ -16956,8 +16957,7 @@
           (hash-set! (rt-l2-scratch rt) 'v2-last-mothership-recall-loop frame)
           (hash-set! (rt-l2-scratch rt) 'v2-last-nexus-recall-loop frame))
       (hash-remove! (rt-l2-scratch rt) 'v2-recall-camera-latch)
-      (for ([ctag (in-list (nexus-recall-decision-captured-tags pending-recall-decision))])
-        (hash-set! recall-stun-ht ctag (+ frame 108)))) ; sc2-constant: 108f shimmer + arrival stun guard
+      (start-recall! (rt-l2-scratch rt) recall-stun-ht frame pending-recall-decision recall-tags))
     (when (and (vector? pending-crawler-uproot)
                (fp2:emitted-cmd-sig-present? emitted-sigs (vector-ref pending-crawler-uproot 0) (vector-ref pending-crawler-uproot 1)))
       (hash-set! (rt-l2-scratch rt) 'v2-last-crawler-cast-frame frame)

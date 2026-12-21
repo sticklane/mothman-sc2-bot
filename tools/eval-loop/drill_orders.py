@@ -201,6 +201,40 @@ def recorded_window(game, tick):
     return {"through": following, "commands": commands}
 
 
+def request_changes(game, baseline, candidate):
+    """Attribute responses only to requests reproduced by the baseline."""
+    sent = json.loads((Path(game["path"]) / "sent.json").read_text())
+    counts = Counter()
+    for tick, left, right in zip(game["ticks"], baseline, candidate, strict=True):
+        if tick < game["start"]:
+            continue
+        actual = {}
+        for cmd in sent.get(str(tick), []):
+            actual.setdefault(command_signature(cmd), []).append(cmd.get("result"))
+        old = Counter(map(command_signature, left))
+        new = Counter(map(command_signature, right))
+        for sig in old.keys() | new.keys() | actual.keys():
+            results = actual.get(sig, [])
+            kept = min(old[sig], new[sig])
+            counts[sig[0], "added", None] += new[sig] - kept
+            counts[sig[0], "unreproduced", None] += max(0, len(results) - old[sig])
+            # Identical commands can receive different responses. With a
+            # partial match, assigning a specific response would be a guess.
+            if len(results) != old[sig] or (0 < kept < old[sig] and len(set(results)) > 1):
+                counts[sig[0], "kept", None] += kept
+                counts[sig[0], "removed", None] += old[sig] - kept
+            else:
+                for i, result in enumerate(results):
+                    counts[sig[0], "kept" if i < kept else "removed", result] += 1
+    return [
+        {"ability": ab, "change": change, "recorded_result": code, "orders": n}
+        for (ab, change, code), n in sorted(counts.items(), key=lambda kv: (
+            kv[0][0], kv[0][1], str(kv[0][2])
+        ))
+        if n
+    ]
+
+
 def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False):
     rows = []
     for game, a, b in zip(inputs["games"], baseline, candidate, strict=True):
@@ -228,6 +262,8 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
                 "first": changes[0] if changes else None,
             }
         )
+        if recorded and "proxy_macro" in game:
+            rows[-1]["request_changes"] = request_changes(game, a, b)
     return rows
 
 
