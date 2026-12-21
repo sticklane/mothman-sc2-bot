@@ -2292,7 +2292,7 @@
          (reaper-emergency? (terran-reaper-response input))))
   (define protoss-reaper-rush-inf?
     (protoss-early-reaper-rush-active?
-     race frame units en-reaper-cnt-inf en-rax-cnt-inf
+     race frame (standing-defender-counts input) en-reaper-cnt-inf en-rax-cnt-inf
      en-rax-tl-cnt-inf en-rax-rx-cnt-inf en-marauder-cnt-inf
      #:early-gas? (owm-early-two-rax-gas? owm)))
   (when (or terran-reaper-rush-inf? protoss-reaper-rush-inf?)
@@ -2302,7 +2302,8 @@
       (or (and terran-reaper-rush-inf?
                (reaper-blocked-request? rq))
           (and protoss-reaper-rush-inf?
-               (or (and (eq? rkind 'expand) (eq? rid 'nexus) (>= t-bases 1))
+               (or (and (eq? rkind 'expand) (eq? rid 'nexus)
+                        (reaper-nexus-held? input protoss-reaper-rush-inf? t-bases))
                    (and (not enemy-air-combat-or-tech-inf?)
                         (memq rid '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))))))
     (ledger-prune! ledger reaper-greed-req?))

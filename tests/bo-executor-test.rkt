@@ -32,6 +32,7 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/engine.rkt"
+         (only-in "../lib/macro/reaper-defense.rkt" reaper-nexus-held?)
          "../lib/macro/macro-types.rkt"
          "../lib/macro/tech-dag.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -2456,6 +2457,39 @@
      (hasheq 'worker 18 'gateway 1 'robotics-facility 1 'twilight-council 1 'townhall-any 0)
      (hasheq) (hasheq) #f fp-3rax-p owm-3rax-7r pvt-pb
      (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  ;; Pipeline counts can reach six while most of the defenders are
+  ;; still training. A queued unit cannot cover the mineral line.
+  (define training
+    (struct-copy macro-step-input inp-3rax-1gw
+                 [unit-counts (hasheq 'probe 24 'adept 2 'stalker 4)]
+                 [in-progress-etas-sec (hasheq 'adept 5.0 'stalker 9.0)]))
+  (check-false (reaper-nexus-held? training #t 0) "Allow a replacement for the last Nexus")
+  (check-true (reaper-nexus-held? training #t 1))
+  (define building-state (make-macro-engine-state))
+  (define building-out (step-macro-engine! building-state training))
+  (check-false (macro-engine-state-bo-handoff-active? building-state))
+  (for ([id '(observer blink nexus)])
+    (check-false (orders-have-sym? (macro-step-output-orders building-out) id)
+                 (symbol->string id)))
+  ;; The first expansion can resume while the last pair trains.
+  ;; Speculative tech and a third base still have to wait.
+  (define four-fp
+    (struct-copy frame-perception fp-3rax-p
+                 [ally-counts (hasheq 'probe 24 'stalker 3 'adept 1)]))
+  (define four (struct-copy macro-step-input training [perception four-fp]))
+  (define one-base (hash-set (macro-step-input-ready-bldg-counts four) 'nexus 1))
+  (define natural-state (make-macro-engine-state))
+  (define natural-out
+    (step-macro-engine! natural-state
+                        (struct-copy macro-step-input four
+                                     [ready-bldg-counts one-base]
+                                     [total-bldg-counts one-base])))
+  (check-true (macro-engine-state-bo-handoff-active? natural-state))
+  (check-false (orders-have-sym? (macro-step-output-orders natural-out) 'observer))
+  (define third-state (make-macro-engine-state))
+  (define third-out (step-macro-engine! third-state four))
+  (check-false (macro-engine-state-bo-handoff-active? third-state))
+  (check-false (orders-have-sym? (macro-step-output-orders third-out) 'nexus))
   (define out-3rax-1gw (step-macro-engine! st-3rax inp-3rax-1gw))
   (define ords-3rax (macro-step-output-orders out-3rax-1gw))
   (define resv-3rax (macro-step-output-reservations out-3rax-1gw))

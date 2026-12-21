@@ -1533,7 +1533,7 @@
          (reaper-emergency? (terran-reaper-response input))))
   (define protoss-reaper-rush-hold-we?
     (protoss-early-reaper-rush-active?
-     race frame (macro-step-input-unit-counts input)
+     race frame (standing-defender-counts input)
      e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we
      #:early-gas? (owm-early-two-rax-gas? owm)))
   ;; W52-P0-1A: Distinguish real confirmed early proxy/rush (>= 4.0 enemy combat supply near bases,
@@ -3272,7 +3272,7 @@
   (define expand-safe?
     (or mined-out-expand-safe?
         (and (not blind-air-cloak-3rd-hold?)
-             (not (and protoss-reaper-rush-hold-we? (>= t-bases 1))) ; physics: W65-P0-2 prioritize Stalker/Adept & Main Battery over greedy Nexus vs >= 3 early Reapers
+             (not (reaper-nexus-held? input protoss-reaper-rush-hold-we? t-bases)) ; physics: W65-P0-2 prioritize Stalker/Adept & Main Battery over greedy Nexus vs >= 3 early Reapers
              (not (and terran-reaper-rush-hold-we? (>= t-bases 2))) ; physics: W65-P0-2 stabilize >= 6 Marines + >= 4 Hellions (or Cyclone) before 3rd CC under 3-Rax Reaper
              (not (and post-collapse-bstar-clamp? (>= t-bases 3))) ; physics: never expand to 4th+ base with < 32 workers under active deficit
              (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
@@ -4496,7 +4496,8 @@
       (or (and terran-reaper-rush-hold-we?
                (reaper-blocked-request? rq))
           (and protoss-reaper-rush-hold-we?
-               (or (and (eq? rkind 'expand) (eq? rid 'nexus) (>= t-bases 1))
+               (or (and (eq? rkind 'expand) (eq? rid 'nexus)
+                        (reaper-nexus-held? input protoss-reaper-rush-hold-we? t-bases))
                    (and (not confirmed-air-we?)
                         (memq rid '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))))
           (and (memq rkind '(build morph-bldg))

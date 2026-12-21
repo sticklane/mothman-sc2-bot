@@ -2689,14 +2689,11 @@
            0)))
   (define protoss-reaper-rush-bo?
     (protoss-early-reaper-rush-active?
-     race frame (bo-eval-world-live-units world)
+     race frame (standing-defender-counts input)
      e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo
      #:early-gas? (owm-early-two-rax-gas? owm)))
   (define protoss-reaper-expand-blocked-bo?
-    (protoss-reaper-rush-expand-blocked?
-     race frame (bo-eval-world-live-units world)
-     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo
-     #:early-gas? (owm-early-two-rax-gas? owm)))
+    (reaper-nexus-held? input protoss-reaper-rush-bo? (bo-eval-world-total-bases world)))
 
   (define handoff-safety-valve?
     (and core-prereqs-ok?
@@ -2978,7 +2975,7 @@
                                          (max orig-rs b3-hold-max-sec)
                                          (if orig-mb (min orig-mb cap-b) cap-b)))
                       (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f b3-hold-max-sec cap-b))))])
-      (if (not protoss-reaper-rush-bo?)
+      (if (not protoss-reaper-expand-blocked-bo?)
           ho1
           (let ([cap-pr (max 1 (bo-eval-world-total-bases world))]
                 [rel-pr 360.0]) ; pro-data: <= 6:00 (360.0s) anti-Reaper expand cap release ceiling
@@ -3126,7 +3123,7 @@
       [eff-handoff? '()]
       [protoss-reaper-rush-bo?
        (filter (lambda (s)
-                 (and (not (eq? (bo-step-kind s) 'expand))
+                 (and (not (and protoss-reaper-expand-blocked-bo? (eq? (bo-step-kind s) 'expand)))
                       (not (protoss-reaper-rush-suppressed-sym?
                             (bo-step-target-sym s)
                             #:enemy-confirmed-air? enemy-confirmed-air-bo?
@@ -3205,9 +3202,9 @@
              (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Robo for Stalkers
          (= (+ e-marauder-bo (bo-ecnt 'siege-tank) (bo-ecnt 'siege-tank-sieged) (bo-ecnt 'cyclone)) 0))) ; physics: 0 armored Marauder/Mech threats
   (when (and defer-robo-vs-mass-reapers?
-             (not protoss-reaper-rush-bo?) ; physics: keep Protoss anti-Reaper hold active until >= 6 Stalkers/Adepts under >= 3 early Reapers
+             (not protoss-reaper-expand-blocked-bo?)
              core-prereqs-ok?
-             (>= (protoss-reaper-rush-ranged-count (bo-eval-world-live-units world))
+             (>= (protoss-reaper-rush-ranged-count (standing-defender-counts input))
                  PROTOSS-REAPER-EXPAND-MIN-RANGED)) ; pro-data: >= 4 live Stalkers/Adepts graduates reactive anti-Reaper opening to macro expand handoff
     (set-macro-engine-state-bo-handoff-active?! st #t))
   ;; W67-P0-1: Under active Protoss 3-Rax Mass Reaper rush (`protoss-reaper-rush-bo?`),
@@ -4324,7 +4321,7 @@
               (and defer-ftl-for-hellions?
                    (eq? raw-sym 'factory-techlab))
               (and protoss-reaper-rush-bo?
-                   (or (eq? (bo-step-kind step) 'expand)
+                   (or (and protoss-reaper-expand-blocked-bo? (eq? (bo-step-kind step) 'expand))
                        (protoss-reaper-rush-suppressed-sym?
                         raw-sym
                         #:enemy-confirmed-air? enemy-confirmed-air-bo?

@@ -6,9 +6,29 @@
          "../perception/frame-perception.rkt"
          (only-in "../sc2-game-constants.rkt" SC2-SECONDS->FRAMES))
 
-(provide terran-reaper-response
+(provide standing-defender-counts
+         reaper-nexus-held?
+         terran-reaper-response
          reaper-emergency?
          reaper-blocked-request?)
+
+;; Macro counts include paid training orders. Only units already on the
+;; map can cover a scout or defend the expansion. Simulations without a
+;; frame supply their own counts.
+(define (standing-defender-counts input)
+  (define fp (macro-step-input-perception input))
+  (if (frame-perception? fp)
+      (frame-perception-ally-counts fp)
+      (macro-step-input-unit-counts input)))
+
+;; Four fielded defenders let us save for the natural while the next
+;; pair trains. Keep later bases on hold until the rush is stabilized.
+(define (reaper-nexus-held? input rush? bases)
+  (and rush?
+       (positive? bases)
+       (or (> bases 1)
+           (< (protoss-reaper-rush-ranged-count (standing-defender-counts input))
+              PROTOSS-REAPER-EXPAND-MIN-RANGED))))
 
 ;; All Factory planning and ledger pruning consume the same decision.
 ;; A production tell can justify a first Hellion. Locking the Factory

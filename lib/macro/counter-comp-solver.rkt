@@ -32,6 +32,7 @@
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
+         (only-in "reaper-defense.rkt" standing-defender-counts)
          "corruptor-demand.rkt"
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values
@@ -6773,7 +6774,7 @@
             (< enemy-stealth-val-det 100.0) ; physics: preserve Observer if real stealth/burrow unit is confirmed
             (not (and (frame-perception? fp) (pair? (frame-perception-enemy-cloaked-or-burrowed fp))))
             (protoss-early-reaper-rush-active?
-             race (macro-step-input-frame input) units
+             race (macro-step-input-frame input) (standing-defender-counts input)
              (max (det-ecnt 'reaper) (owm-recent-unit-peak-count owm-det 'reaper))
              (owm-or-fp-enemy-count owm-det fp 'barracks)
              (owm-or-fp-enemy-count owm-det fp 'barracks-techlab)
