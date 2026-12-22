@@ -10281,9 +10281,8 @@
                 (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                                    (cdr intercept) (fp-entry-tag foe) #f #f #f)))))
           (when (and (> rem 0) (pair? rem-units))
-       ;; A second contact can put the parent squad in retreat. Require
-       ;; an immediate shot to interrupt a withdrawal. During an ordinary
-       ;; rally a ground escort can step into range of a visible raider.
+       ;; A separate fight can put the parent squad in retreat. A ground
+       ;; escort facing a lone raider may close one beat of distance.
        (define (hold-field? units [raider #f])
          (define plans (field-plans nav-meta sid))
          (define local (and plans (force plans)))
@@ -10307,6 +10306,18 @@
                     (standoff-shot? fp u #f ally-upgrades #:field-exchange? #t
                                     #:local-kill? (hash-ref nav-meta 'local-kill? #f))))
               (force plan)))
+       (define (escort-target)
+         (and (eq? sid 'reinforce-staging) (null? hazards)
+              (pair? enemy-entries) (null? (cdr enemy-entries))
+              (let ([e (car enemy-entries)])
+                (and (fp-entry-air? e) (live-weapon-contact? e)
+                     (unit-can-hit-ground? (fp-entry-unit e))
+                     (positive? (fp-entry-tag e))
+                     (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                     (hold-field? rem-units e) e))))
+       (define (fire-on-raider! e)
+         (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                            (map uh-tag rem-units) (fp-entry-tag e) #f #f #f)))
        (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
        (case eff-st
          [(regroup)
@@ -10321,18 +10332,10 @@
           (define tx (if convoy-pace-r (vector-ref convoy-pace-r 0) base-tx))
           (define ty (if convoy-pace-r (vector-ref convoy-pace-r 1) base-ty))
           (define raider
-            (and (eq? sid 'reinforce-staging) (not convoy-pace-r)
-                 (not early-wipe-disengage-arg?) (not (cohort-withdrawing? nav-meta sid)) (null? hazards)
-                 (pair? enemy-entries) (null? (cdr enemy-entries))
-                 (let ([e (car enemy-entries)])
-                   (and (fp-entry-air? e) (live-weapon-contact? e)
-                        (unit-can-hit-ground? (fp-entry-unit e))
-                        (positive? (fp-entry-tag e))
-                        (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
-                        (hold-field? rem-units e) e))))
+            (and (not convoy-pace-r) (not early-wipe-disengage-arg?)
+                 (not (cohort-withdrawing? nav-meta sid)) (escort-target)))
           (if raider
-              (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
-                                                 (map uh-tag rem-units) (fp-entry-tag raider) #f #f #f))
+              (fire-on-raider! raider)
               (try-emit-point! 'batch-move 'move (map uh-tag rem-units) tx ty
                                #:regroup? (not convoy-pace-r)))]
 
@@ -10415,19 +10418,19 @@
                      ret-verdict-pre
                      (or (fl< (sim-verdict-trade-ratio ret-verdict-pre) 0.65) ; governor-param: <0.65x losing frontal charge vs artillery forces unified cohort retreat
                          (fl< (sim-verdict-surviving-value-frac ret-verdict-pre) 0.35))))) ; governor-param: <35% survival vs artillery forces unified cohort retreat
+          (define (remote-withdrawal?)
+            (define sids (hash-ref nav-meta 'cohort-retreat-sids '()))
+            (and owner-lookup (pair? sids) (not (memq sid sids))
+                 (not (fp-grid-ormap-within
+                       (frame-perception-ally-all-grid fp)
+                       scx scy SIM-ENGAGE-HORIZON-TILES
+                       (lambda (ae _) (memq (owner-lookup (fp-entry-tag ae)) sids))))))
           (cond
-            [(and (not early-wipe-disengage-latched?) (not retreating-from-artillery?)
-                  (null? hazards) (pair? enemy-entries) (hold-field? rem-units)
-                  (or (not cohort-retreat-on?)
-                      ;; A retreat at another fight cannot cancel this exchange.
-                      (and owner-lookup
-                           (let ([sids (hash-ref nav-meta 'cohort-retreat-sids '())])
-                             (and (pair? sids) (not (memq sid sids))
-                                  (not (fp-grid-ormap-within
-                                        (frame-perception-ally-all-grid fp)
-                                        scx scy SIM-ENGAGE-HORIZON-TILES
-                                        (lambda (ae _) (memq (owner-lookup (fp-entry-tag ae)) sids)))))))))
+            [(and field-withdrawal? (pair? enemy-entries) (hold-field? rem-units)
+                  (or (not cohort-retreat-on?) (remote-withdrawal?)))
              (emit-stutter-engage! rem-units #:holding-field? #t)]
+            [(and field-withdrawal? cohort-retreat-on? (escort-target) (remote-withdrawal?))
+             (fire-on-raider! (car enemy-entries))]
             [(and has-anchored-siege?
                   (not early-wipe-disengage-latched?)
                   (not cohort-retreat-on?)

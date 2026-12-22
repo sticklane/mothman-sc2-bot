@@ -213,3 +213,32 @@ one Tank from a pair and retries the other on camera. The live runtime
 collects requests per frame. Standalone planning without that collector
 assumes the batches were issued. Issuance cannot confirm that SC2 accepted
 the command or that deployment was the best move.
+
+## A retreat at a different fight
+
+Five Marines and a Tank were defending against a Banshee when the main
+army withdrew elsewhere. At loop 184 the camera reached the escort.
+The local forecast favored fighting, but the Marines were just outside
+weapon range. The old controller moved all six away. On the same inputs
+the new controller targeted the Banshee with the five Marines.
+
+The escort can take one movement beat to reach a lone visible air
+attacker if the withdrawing squad is elsewhere. An evacuation, a local
+withdrawal or a losing forecast still takes priority. This rule uses
+the same range and weapon checks as the reinforcement rally.
+
+Run `racket tools/verification/check-escort.rkt` in a test snapshot.
+[Escort.lean](Escort.lean) models the choice to issue a targeted attack
+before the first volley. It proves that a remote retreat preserves the
+local decision and that nearby withdrawals, evacuation, lost vision
+or excess distance rule out this attack. The checker exercises all
+1,024 combinations of ten flags in a two-front Racket fixture. Only
+one combination permits the attack. It checks the target and all five
+attackers. The [regression test](../../tests/field-exchanges-test.rkt)
+also checks the six-unit Move during an evacuation or nearby withdrawal.
+
+This contract assumes independent contacts and no immediate shot,
+artillery or hazards. It checks a tactical batch. Camera admission,
+the duration of a chase after the order, and combat outcomes require
+separate evidence. In particular four Marines can lose to a full-health
+Banshee even when the local forecast recommends committing.

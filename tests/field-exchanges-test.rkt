@@ -570,6 +570,57 @@
     (check-equal? (regroup rally #:gap 10.0) move)
     (check-equal? (regroup rally #:foes 14) move)))
 
+(define (escort-orders #:gap [gap 6.7] #:commit? [commit? #t] #:cooldown [cd 0.0]
+                       #:withdraw? [withdraw? #f] #:camera [camera 48.0]
+                       #:mode [mode 'regroup] #:army-x [army-x 120.0]
+                       #:evacuate? [evacuate? #f] #:kind [kind 'batch-attack-unit]
+                       #:air [air 'banshee] #:cloak [cloak 0] #:other-x [other-x #f])
+  (define sid 'reinforce-staging)
+  (define reg (make-squad-registry))
+  (define sq (hash-ref (squad-registry-squads reg) sid))
+  (define tags '(1 2 3 4 5 6 10 11 12 13 14))
+  (define left (delay commit?))
+  (define right (delay #f))
+  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
+  (hash-set! (squad-registry-tag-owner reg) 20 'main-army)
+  (when evacuate?
+    (hash-set! (squad-registry-visited-sweep-pads reg)
+               (cons 'early-wipe-disengage-until sid) 360))
+  (hash-set! (squad-registry-tether-map reg) 0
+             (hasheq 'cohort-retreat-latched? (eq? mode 'retreat)
+                     'cohort-retreat-sids (cond [withdraw? (list sid)]
+                                                [(eq? mode 'retreat) '(main-army)]
+                                                [else '()])
+                     'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
+                                                      (values t (if (< t 10) left right)))))))
+  (set-squad-record-state! sq mode)
+  (set-squad-record-anchor-x! sq 45.0)
+  (set-squad-record-anchor-y! sq 74.0)
+  (define fp
+    (build-frame-perception
+     344 (append (for/list ([u (units 5 1 45.0 'marine 45.0)])
+                   (hash-set u 'weapon-cooldown-frames cd))
+                 (units 1 6 43.0 'siege-tank 175.0)
+                 (units 5 10 112.0 'marine 45.0)
+                 (units 1 20 army-x 'marine 45.0))
+     '() (append (list (hash-set* (car (units 1 100 (+ 45.0 gap) air 140.0))
+                                  'flying? #t 'cloak cloak))
+                 (if other-x (units 1 101 other-x 'marine 45.0) '())
+                 (units 5 110 116.0 'marine 45.0))
+     '() #:race 'Terran))
+  (for/list ([b (in-list
+                 (step-squad-micro!
+                  reg (make-squad-ability-state) fp
+                  (list (squad-view sid mode tags #f 76.0 80.0 10.0 #f))
+                  (make-default-fairplay-tactical-budget
+                   #:frame 344 #:cam-x camera #:cam-y 80.0 #:focused-squad-id sid
+                   #:max-onscreen-batches 1 #:max-offscreen-batches 0)
+                  (make-order-ledger)))]
+             #:when (eq? (tactical-command-batch-kind b) kind))
+    (cons (tactical-command-batch-target-tag b) (sort (tactical-command-batch-unit-tags b) <))))
+
+(module+ verification (provide escort-orders))
+
 (module+ test
   (test-case "Only the assigned wall guard needs the periodic door check"
     (define (visit? frame door [order 0])
@@ -586,46 +637,19 @@
     (check-true (visit? 540 157))
     (check-false (visit? 632 157 18)))
 
-  (test-case "A reinforcement rally lets a visible escort close a short gap to a lone raider"
-    (define (issue #:gap [gap 6.7] #:commit? [commit? #t] #:cooldown [cd 0.0]
-                   #:withdraw? [withdraw? #f] #:camera [camera 48.0]
-                   #:air [air 'banshee] #:cloak [cloak 0] #:mixed? [mixed? #f])
-      (define sid 'reinforce-staging)
-      (define reg (make-squad-registry))
-      (define sq (hash-ref (squad-registry-squads reg) sid))
-      (define tags '(1 2 3 4 5 6 10 11 12 13 14))
-      (define left (delay commit?))
-      (define right (delay #f))
-      (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t sid))
-      (hash-set! (squad-registry-tether-map reg) 0
-                 (hasheq 'cohort-retreat-sids (if withdraw? (list sid) '())
-                         'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
-                                                          (values t (if (< t 10) left right)))))))
-      (set-squad-record-state! sq 'regroup)
-      (set-squad-record-anchor-x! sq 45.0)
-      (set-squad-record-anchor-y! sq 74.0)
-      (define fp
-        (build-frame-perception
-         344 (append (for/list ([u (units 5 1 45.0 'marine 45.0)])
-                       (hash-set u 'weapon-cooldown-frames cd))
-                     (units 1 6 43.0 'siege-tank 175.0)
-                     (units 5 10 112.0 'marine 45.0))
-         '() (append (list (hash-set* (car (units 1 100 (+ 45.0 gap) air 140.0))
-                                      'flying? #t 'cloak cloak))
-                     (if mixed? (units 1 101 49.0 'marine 45.0) '())
-                     (units 5 110 116.0 'marine 45.0))
-         '() #:race 'Terran))
-      (for/list ([b (in-list
-                     (step-squad-micro!
-                      reg (make-squad-ability-state) fp
-                      (list (squad-view sid 'regroup tags #f 76.0 80.0 10.0 #f))
-                      (make-default-fairplay-tactical-budget
-                       #:frame 344 #:cam-x camera #:cam-y 80.0 #:focused-squad-id sid
-                       #:max-onscreen-batches 1 #:max-offscreen-batches 0)
-                      (make-order-ledger)))]
-                 #:when (eq? (tactical-command-batch-kind b) 'batch-attack-unit))
-        (cons (tactical-command-batch-target-tag b) (sort (tactical-command-batch-unit-tags b) <))))
+  (test-case "An escort can close a short gap during a rally or a separate withdrawal"
+    (define issue escort-orders)
     (check-equal? (issue) '((100 1 2 3 4 5)))
+    (check-equal? (issue #:mode 'retreat) '((100 1 2 3 4 5)))
+    (check-equal? (issue #:mode 'retreat #:army-x 49.0) '())
+    (check-equal? (issue #:mode 'retreat #:withdraw? #t) '())
+    (check-equal? (issue #:mode 'retreat #:evacuate? #t) '())
+    (check-equal? (issue #:mode 'retreat #:commit? #f) '())
+    (define leave '((1 2 3 4 5 6)))
+    (check-equal? (map cdr (issue #:mode 'retreat #:evacuate? #t #:kind 'batch-move)) leave)
+    (check-equal? (map cdr (issue #:mode 'retreat #:army-x 49.0 #:kind 'batch-move)) leave)
+    (check-equal? (issue #:mode 'retreat #:gap 9.0) '())
+    (check-equal? (issue #:mode 'retreat #:other-x 54.0) '())
     (check-equal? (issue #:gap 9.0) '())
     (check-equal? (issue #:commit? #f) '())
     (check-equal? (issue #:withdraw? #t) '())
@@ -633,7 +657,7 @@
     (check-equal? (issue #:air 'overlord) '())
     (check-equal? (issue #:camera 36.0) '())
     (check-equal? (issue #:cloak 1) '())
-    (check-equal? (issue #:mixed? #t) '()))
+    (check-equal? (issue #:other-x 49.0) '()))
 
   (test-case "A routine rally through a firing line lets the deploying tank's escort shoot"
     (define (orders #:enemy [x 50.0] #:order [mode 388] #:state [state 'regroup]
