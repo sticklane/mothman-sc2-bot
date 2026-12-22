@@ -131,6 +131,7 @@ def evidence(actors, foes, events, side):
     away_orders = []
     seen = set()
     blinks = []
+    attack_scope = {"local": 0, "shared": 0, "outside_target": 0}
     for tick, owner, tags, kind, target, point in events:
         if owner != side:
             if kind == "move" and any(
@@ -139,6 +140,17 @@ def evidence(actors, foes, events, side):
             ):
                 away_orders.append(tick)
             continue
+        if kind in ("attack", "target"):
+            # Count each command once. A point order can include units from
+            # several fights even if its destination is near this group.
+            count = sum(k in actors for k in tags)
+            if count:
+                if kind == "target" and target not in foes:
+                    attack_scope["outside_target"] += 1
+                elif count == len(tags):
+                    attack_scope["local"] += 1
+                else:
+                    attack_scope["shared"] += 1
         if kind == "blink":
             local = {k for k in tags if k in actors and actors[k][0] == "stalker"}
             if local:
@@ -201,6 +213,7 @@ def evidence(actors, foes, events, side):
     return {
         "actions": sorted(seen),
         "blink_orders": blinks,
+        "attack_scope": attack_scope,
         "selected": len(histories),
         "actors": len(actors),
         "arc": arc(ours, enemy),

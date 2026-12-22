@@ -141,6 +141,21 @@ class ChoiceTests(unittest.TestCase):
             ["approach_order", "attack_order"],
         )
 
+    def test_attack_scope_counts_commands_and_keeps_outside_targets_separate(self):
+        events = [
+            (1, 1, [1, 2], "target", 4, None),
+            (2, 1, [1, 9], "attack", None, (30, 0)),
+            (3, 1, [2, 9], "target", 4, None),
+            (4, 1, [9], "attack", None, (0, 0)),
+            (5, 2, [4], "target", 1, None),
+            (6, 1, [1, 2], "target", 8, None),
+        ]
+        result = evidence(self.ours, self.foes, events, 1)
+        self.assertEqual(result["attack_scope"], {"local": 1, "shared": 2, "outside_target": 1})
+        outside = evidence(self.ours, self.foes, events[-1:], 1)
+        self.assertNotIn("attack_order", outside["actions"])
+        self.assertEqual(outside["selected"], 0)
+
     def test_loss_credit_uses_the_starting_rosters(self):
         effects = [
             (2, "kill", 1, 4, 1, 0, 0, None),
@@ -256,6 +271,9 @@ class ChoiceTests(unittest.TestCase):
                 records = list(csv.DictReader(stream))
         self.assertEqual([float(r["weight"]) for r in records], [0.5, 0.5, 1.0])
         self.assertEqual([r["game"] for r in records], ["a", "b", "b"])
+        self.assertEqual(records[0]["our_attack_local"], "2")
+        self.assertEqual(records[0]["our_attack_shared"], "0")
+        self.assertEqual(records[0]["pro_attack_shared"], "")
 
     def test_report_separates_outside_support_and_eligible_blink_windows(self):
         after = {"deaths": [0, 1], "by_roster": [0, 0], "by_other": [0, 1],

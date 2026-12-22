@@ -83,6 +83,7 @@ def extract(directory, index):
                                     e["tick"],
                                     e["decisions"]["actions"],
                                     e["after"],
+                                    e["decisions"].get("attack_scope"),
                                 )
                                 for e in p["examples"]
                                 if e["aligned"]
@@ -161,7 +162,7 @@ def shared_orders(a, b, *, later=False):
                         (
                             set(w["actions"]),
                             p.get("blink_decoded", False),
-                            {tuple(e[:3]): set(e[3]) for e in p["examples"]},
+                            {tuple(e[:3]): e for e in p["examples"]},
                         ),
                     )
 
@@ -176,7 +177,17 @@ def shared_orders(a, b, *, later=False):
         for action in sorted(own ^ other):
             if action in BLINK_SIGNALS and not (own_blink and other_blink):
                 continue
-            votes = sum(action in base[k] for k in common)
+            votes = sum(action in base[k][3] for k in common)
+            shared_only = None
+            if action == "attack_order":
+                # Only the exact same game, side and tick enter the vote.
+                # Older caches did not retain selection scope.
+                rows = [table[k] for table in (base, peers) for k in common]
+                if all(len(e) > 5 and e[5] is not None for e in rows):
+                    shared_only = sum(
+                        bool(base[k][5]["shared"] and not base[k][5]["local"])
+                        for k in common
+                    )
             yield {
                 **({"tick": key[2]} if later else {}),
                 "front": key[0],
@@ -184,6 +195,7 @@ def shared_orders(a, b, *, later=False):
                 "games": len(common),
                 "action": action,
                 "pro_seen": votes,
+                "pro_shared_attack_only": shared_only,
                 "control": action in own,
                 "challenger": action in other,
             }
@@ -291,12 +303,12 @@ def report(roots, out, index, version):
     write_csv(
         out / "later-review.csv",
         later,
-        "bot id tick front patch games action pro_seen control challenger",
+        "bot id tick front patch games action pro_seen control challenger pro_shared_attack_only",
     )
     write_csv(
         out / "orders.csv",
         actions,
-        "bot id front patch games action pro_seen control challenger",
+        "bot id front patch games action pro_seen control challenger pro_shared_attack_only",
     )
     write(
         out / "progress.json", {"time": time.time(), "bots": stats, "comparisons": seen}
@@ -306,7 +318,7 @@ def report(roots, out, index, version):
         "",
         "Each row compares a bot with Mothman against the same scripted opponent. Better and worse count changes in the drill verdict. The same seed and spawn can still give different unit positions.",
         "",
-        "Pro windows count complete local decisions with at least three aligned games on one patch. orders.csv compares the same opening front and pro examples. The ungraded later-review.csv matches the same front, tick and pro examples, but positions can be missing and the battles can diverge. Closer and farther count differing opening actions that agree with or diverge from a pro majority, excluding ties. They do not establish optimal play.",
+        "Pro windows count complete local decisions with at least three aligned games on one patch. orders.csv compares the same opening front and pro examples. The ungraded later-review.csv matches the same front, tick and pro examples, but positions can be missing and the battles can diverge. Closer and farther count differing opening actions that agree with or diverge from a pro majority, excluding ties. They do not establish optimal play. For attack_order, pro_shared_attack_only counts the games in pro_seen where every counted attack also selected units outside this group. Blanks indicate other actions or unavailable selection data.",
         "",
         "| Bot | Finished / scheduled | Failed | No accepted orders | Paired | Better | Same | Worse | Pro windows / complete | Closer / farther |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",

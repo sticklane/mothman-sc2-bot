@@ -160,6 +160,20 @@ class LeagueTest(unittest.TestCase):
             [r["action"] for r in shared_orders(left, right)], ["move", "single_blink_order"]
         )
 
+    def test_shared_attack_votes_use_common_examples_only(self):
+        left, right = sample("move", "abcd"), sample("attack_order", "bcde")
+        for row in (left, right):
+            peer = row["windows"][0]["peers"][0]
+            peer["examples"] = [
+                (k, 1, 60, ["attack_order"], {}, {"local": int(k == "c"), "shared": 2})
+                for k, *_ in peer["examples"]
+            ]
+        attack, move = shared_orders(left, right)
+        self.assertEqual((attack["pro_seen"], attack["pro_shared_attack_only"]), (3, 2))
+        self.assertIsNone(move["pro_shared_attack_only"])
+        older = sample("move", "abcd")
+        self.assertIsNone(next(shared_orders(older, right))["pro_shared_attack_only"])
+
     def test_common_pro_actions(self):
         base = sample("move", "abcd")
         data = list(shared_orders(base, sample("attack", "bcde")))

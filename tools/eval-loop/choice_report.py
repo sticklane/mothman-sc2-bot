@@ -50,6 +50,11 @@ def exchange_rows(groups):
                     "weight": 1 / len(peers),
                     "our_orders": " ".join(local["actions"]),
                     "pro_orders": " ".join(pro["actions"]),
+                    **{
+                        f"{prefix}_attack_{scope}": ev.get("attack_scope", {}).get(scope)
+                        for prefix, ev in (("our", local), ("pro", pro))
+                        for scope in ("local", "shared", "outside_target")
+                    },
                     "our_products": " ".join(map(str, r["after"]["products"])),
                     "pro_products": " ".join(map(str, e["after"]["products"])),
                     "our_arc": local["arc"],
