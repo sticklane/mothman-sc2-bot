@@ -1614,6 +1614,26 @@
        (check-equal? (sort (squad-view-unit-tags ma-k) <) ma-tags-sorted1
                      (format "W69-P0-1: 'main-army membership 100%% stable at +~af" df)))
 
+     ;; Workers leaving the natural end the short pursuit there, even
+     ;; while the larger drop at the third still owns the intercept.
+     (define (secondary-risk meta)
+       (define marked (hash-ref meta 'secondary-raiders #hasheqv()))
+       (for/list ([z (in-list runby-nat)])
+         (hash-ref marked (hash-ref z 'id) #f)))
+     (check-equal? (secondary-risk tmeta-mp1) (make-list 4 'workers-exposed))
+     (define evacuated
+       (filter (lambda (u) (not (and (eq? (hash-ref u 'type) 'probe)
+                                     (< 44.0 (hash-ref u 'x) 64.0))))
+               all-ally-mp))
+     (define (advance frame enemies)
+       (step-squad-registry! reg-mp
+                             (build-frame-perception frame evacuated p-ths-3 enemies e-main-bldg
+                                                     #:supply-used 128 #:supply-cap 160 #:race 'Protoss)
+                             owm-mp intent-mp2)
+       (hash-ref (squad-registry-tether-map reg-mp) 0))
+     (check-equal? (secondary-risk (advance 10580 all-enemy-mp)) (make-list 4 'perimeter))
+     (check-equal? (secondary-risk (advance 10596 runby-nat)) (make-list 4 #f))
+
      ;; (c1) Negative guard: Existential >0.45x combined breach (>2520v vs 5600v main-army) recalls 'main-army cleanly!
      (define reg-ex (make-squad-registry))
      (for ([u (in-list main-all)])

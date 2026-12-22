@@ -460,6 +460,72 @@
      (check-equal? (trial (lambda (_x _y) 0) #:state state) '())
      (check-equal? (trial ledge #:state state #:frame 14004) adjusted))
 
+   (test-case "Guards protect exposed workers while reinforcements keep the assigned intercept"
+     (define (orders cam-y #:zealot [zx 44] #:tempest [ty 60] #:second [second 41]
+                     #:width [width +inf.0] #:budget [budget 1]
+                     #:race [race 'Zerg] #:swap? [swap? #f]
+                     #:risk [risk 'workers-exposed] #:upgrades [upgrades '()])
+       (define frame 6644)
+       (define reg (make-squad-registry))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (define-values (guard hall)
+         (case race
+           [(Zerg) (values 'hydralisk 'hatchery)]
+           [(Terran) (values 'marine 'command-center)]
+           [(Protoss) (values 'stalker 'nexus)]))
+       (define own (list (mk-unit 1 guard 40 40) (mk-unit 2 guard second 40)))
+       (for ([tag '(1 2)]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+       (hash-set! (squad-registry-tether-map reg) 0
+                  (hasheq 'base-x 40.0 'base-y 65.0 'nat-x 40.0 'nat-y 40.0
+                          'home-breach-cluster-count (if zx 2 1)
+                          'secondary-raiders (and zx (hasheqv 301 risk))))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 6200)
+       (set-squad-record-objective-x! sq 40.0)
+       (set-squad-record-objective-y! sq (exact->inexact ty))
+       (set-squad-record-anchor-x! sq 40.0)
+       (set-squad-record-anchor-y! sq 65.0)
+       (define fp
+         (build-frame-perception
+          frame own (list (mk-bldg 101 hall 40 65) (mk-bldg 102 hall 37 40))
+          (cons (mk-unit 302 (if swap? 'zealot 'tempest) 40 ty)
+                (if zx (list (mk-unit 301 (if swap? 'tempest 'zealot) zx 40)) '()))
+          '() #:race race))
+       (step-squad-micro!
+        reg (make-squad-ability-state) fp
+        (list (squad-view 'home-defense 'commit '(1 2) #f (* 0.5 (+ 40 second)) 40.0 9.0 #f))
+        (make-default-fairplay-tactical-budget
+         #:frame frame #:cam-x 40.0 #:cam-y cam-y #:viewport-w width #:viewport-h width
+         #:focused-squad-id 'home-defense #:max-onscreen-batches budget #:max-offscreen-batches 1)
+        (make-order-ledger) #:ally-upgrades upgrades))
+     (define (target bs)
+       (check-equal? (length bs) 1)
+       (check-equal? (sort (tactical-command-batch-unit-tags (car bs)) <) '(1 2))
+       (tactical-command-batch-target-tag (car bs)))
+     (for ([cam '(40.0 65.0)])
+       (for ([race '(Zerg Protoss Terran)])
+         (check-equal? (target (orders cam #:race race)) 301)
+         (check-equal? (target (orders cam #:race race #:risk 'perimeter)) 302))
+       (check-equal? (target (orders cam #:zealot #f)) 302)
+       (check-equal? (target (orders cam #:second 38)) 301)
+       (check-equal? (target (orders cam #:zealot 47.5)) 301)
+       (for ([swap? '(#f #t)])
+         (define split (orders cam #:second 34 #:budget 2 #:swap? swap?))
+         (check-equal? (for/list ([b (in-list split)])
+                         (cons (tactical-command-batch-target-tag b)
+                               (tactical-command-batch-unit-tags b)))
+                       '((301 1) (302 2))))
+       ;; With only one batch the assigned intercept keeps its order.
+       ;; The local guard stays free to finish its current attack.
+       (define limited (orders cam #:second 34))
+       (check-equal? (map tactical-command-batch-unit-tags limited) '((2)))
+       (check-equal? (map tactical-command-batch-target-tag limited) '(302))
+       (check-equal? (target (orders cam #:zealot 48.5 #:second 40)) 302)
+       (check-equal? (target (orders cam #:zealot 48.5 #:second 40 #:upgrades '(grooved-spines))) 301)
+       (check-equal? (target (orders cam #:zealot 50)) 302)
+       (check-equal? (target (orders cam #:tempest 44)) 302))
+     (check-equal? (target (orders 40.0 #:width 24.0)) 301))
+
    (test-case "A returning raider cannot take the defense group back to an enemy base"
      ;; One Hellion is near an enemy base. Four squad mates are home
      ;; with two Banshees. The registry assigned the home intercept.

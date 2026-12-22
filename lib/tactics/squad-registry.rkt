@@ -9878,7 +9878,10 @@
                                          [tag (in-value (if (fp-entry? he) (fp-entry-tag he)
                                                             (hash-ref he 'id 0)))]
                                          #:when (exact-positive-integer? tag))
-                            (values tag #t)))
+                            ;; A guard can close a short gap to protect miners.
+                            ;; Keep the tag after evacuation for intercept filtering.
+                            (values tag (if (positive? (home-breach-cluster-exposed-workers cl))
+                                            'workers-exposed 'perimeter))))
                     (hash-update! (squad-registry-tether-map reg) 0
                                   (lambda (meta) (hash-set meta 'secondary-raiders secondary-raiders))))
                   (cons (home-breach-cluster-cx best-cl)

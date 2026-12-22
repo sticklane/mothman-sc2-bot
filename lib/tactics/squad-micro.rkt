@@ -7443,6 +7443,20 @@
        (and range
             (let ([r (fl+ range 2.0)]) ; physics: weapon clearance
               (fl<= d2 (fl* r r)))))
+     ;; The group may close the usual short gap while protecting
+     ;; miners. Measure it from the current weapon and both bodies.
+     (define (guard-contact? u e)
+       (define-values (x y) (uh-xy u scx scy))
+       (and (can-unit-attack-entry? u e x y)
+            (let ([p (lookup-sim-unit-profile (uh-mode-sym u))]
+                  [d (dist2d x y (fp-entry-x e) (fp-entry-y e))])
+              (weapon-in-reach? p (fp-entry-sym e) (fp-entry-air? e)
+                                (sqr (max 0.0 (- d 2.0))) ; physics: intercept clearance
+                                (effective-weapon-range p #f ally-upgrades)
+                                (effective-weapon-range p #t ally-upgrades)))))
+     (define (miners-exposed? e)
+       (and secondary-raiders
+            (eq? (hash-ref secondary-raiders (fp-entry-tag e) #f) 'workers-exposed)))
      (define (intercept-contact? ee)
        (or (and (not (outside-intercept? (fp-entry-x ee) (fp-entry-y ee)))
                 (not (and secondary-raiders (hash-ref secondary-raiders (fp-entry-tag ee) #f))))
@@ -7454,7 +7468,10 @@
               16.0 ; physics: Tempest anti-air range plus weapon clearance
               (lambda (ae d2)
                 (when (and (hash-ref sv-tag-set (fp-entry-tag ae) #f)
-                           (or (in-contact? ae ee d2) (in-contact? ee ae d2)))
+                           (or (if (miners-exposed? ee)
+                                   (guard-contact? (fp-entry-unit ae) ee)
+                                   (in-contact? ae ee d2))
+                               (in-contact? ee ae d2)))
                   (set! contact? #t)
                   (hash-set! field-fighters (fp-entry-tag ae) #t)))
               #:include-bldgs? #f)
@@ -8204,11 +8221,50 @@
                   (let ([z (hash-ref (car core-u) 'z #f)])
                     (and (real? z)
                          (exposed-mineral-worker enemy-entries budget scx scy (exact->inexact z))))))
+           (define (focus contacts)
+             (select-squad-focus-enemy core-u contacts scx scy
+                                       #:nuke-points active-nuke-pts
+                                       #:harass-worker-priority? harass-worker-focus-on?))
+           ;; A valuable secondary raider can itself win the focus vote.
+           ;; Choose the intercept first so distant units do not follow it.
+           (define best (or ling-worker (focus enemy-entries)))
+           (define preferred
+             (if (and best (miners-exposed? best)
+                      (not (nuke-channel-ghost-entry? best active-nuke-pts)))
+                 (or (focus (filter-not (lambda (e) (hash-ref secondary-raiders (fp-entry-tag e) #f))
+                                        enemy-entries))
+                     best)
+                 best))
+           ;; Keep nearby defenders at the second line while workers are
+           ;; exposed. A reinforcement outside contact stays on the primary.
+           (define (local? u e)
+             (and (hash-ref field-fighters (uh-tag u) #f)
+                  (not (guard-contact? u preferred)) (guard-contact? u e)))
+           (define local-target
+             (and secondary-raiders preferred
+                  (not (nuke-channel-ghost-entry? preferred active-nuke-pts))
+                  (focus
+                   (for/list ([e (in-list enemy-entries)]
+                              #:when (and (miners-exposed? e)
+                                          (fp-entry-combat? e)
+                                          (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))
+                                          (for/or ([u (in-list core-u)]) (local? u e))))
+                     e))))
            (define normal-focus
-             (or ling-worker
-                 (select-squad-focus-enemy core-u enemy-entries scx scy
-                                           #:nuke-points active-nuke-pts
-                                           #:harass-worker-priority? harass-worker-focus-on?)))
+             (cond
+               [local-target
+                (define-values (guards others)
+                  (partition (lambda (u) (local? u local-target)) core-u))
+                (cond
+                  [(null? others) local-target]
+                  [else
+                   (when (> (- rem reserve-batches) 1)
+                     (try-emit!
+                      (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                              (map uh-tag guards) (fp-entry-tag local-target) #f #f #f)))
+                   (set! core-u others)
+                   preferred])]
+               [else preferred]))
            (define fe
              (if (and flame-center (memq normal-focus raid-miners))
                  (hellion-line-focus raid-miners normal-focus scx scy
