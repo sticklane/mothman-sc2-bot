@@ -180,6 +180,22 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Defenders keep firing when a worker is closer to the raider"
+     (define (retreat? worker-x #:order [order 23] #:second? [second? #f] #:sid [sid 'home-defense])
+       (define actions
+         (bio-orders '((marine 88 88) (marine 88 89))
+                     (if second? '((adept 93 88) (adept 90 86)) '((adept 93 88))) 10.0
+                     #:sid sid #:workers (list (mk-unit 81 'scv worker-x 89.0))
+                     #:bases (list (mk-bldg 82 'command-center 94.0 93.0))
+                     #:ally (lambda (u) (hash-set* u 'order-ability-id order
+                                                   'engaged-target-tag 301 'order-target-id 301))))
+       (for/or ([a (in-list actions)]) (eq? (tactical-command-batch-kind a) 'batch-move)))
+     (check-true (retreat? 80.0))
+     (check-false (retreat? 95.0))
+     (check-true (retreat? 95.0 #:order 16))
+     (check-true (retreat? 95.0 #:second? #t))
+     (check-true (retreat? 95.0 #:sid 'main-army)))
+
    (test-case "A passing shade cannot turn a kite step toward the attacking Adepts"
      (define (orders kind cd rear #:hall-x [hx 40.0] #:hall-y [hy 40.0])
        (define terran? (eq? kind 'marine))

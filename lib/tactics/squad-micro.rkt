@@ -8835,6 +8835,25 @@
                                    (<= d2 (sqr (+ reach (unit-collision-radius (fp-entry-sym a)))))))
                             #:include-bldgs? #f))
                 (values ee #t))))
+       ;; If the raider can already hit a closer worker, backing up
+       ;; gives it more time at the line. Other threats still count.
+       (define exposed-workers
+         (and (eq? sid 'home-defense) (null? hazards)
+              (pair? (frame-perception-ally-workers fp))
+              (for/hasheq ([ee (in-list enemy-entries)]
+                           #:unless (or (fp-entry-bldg? ee) (fp-entry-hallucination? ee))
+                           #:when (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+                           #:do [(define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                                 (define r (sim-unit-profile-gnd-range ep))]
+                           #:when (> r 1.5)
+                           #:do [(define w
+                                   (fp-grid-nearest (frame-perception-ally-ground-grid fp)
+                                                    (fp-entry-x ee) (fp-entry-y ee)
+                                                    (+ r (sim-unit-profile-radius ep)
+                                                       (unit-collision-radius 'scv)) ; physics: all three workers share this radius
+                                                    #:include-bldgs? #f #:pred fp-entry-true-worker?))]
+                           #:when w)
+                (values ee (dist2d (fp-entry-x w) (fp-entry-y w) (fp-entry-x ee) (fp-entry-y ee))))))
        (define bio-melee-kite-urgent?
          (melee-swarm-closing-on-bio? pool enemy-entries scx scy))
        (define max-enemy-gnd-rng
@@ -9141,9 +9160,15 @@
                        (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                        ;; A Queen cannot use her longer air weapon against a ground
                        ;; pursuer. Preserve the escape distance for unanswered fire.
-                       (define reach (or (attack-range-vs-visible mode profile ee ux uy) rng))
+                       (define weapon-reach (attack-range-vs-visible mode profile ee ux uy))
+                       (define reach (or weapon-reach rng))
                        (define outrange-margin (if u-stim-bio? 1.25 0.25)) ; physics: Stimmed Bio (4.725 tps) stutters vs 6t Stalkers/Marauders/Hydras, only holds vs >=7t artillery
                        (and (fl> e-rng 0.0) ; physics: only kite enemies that can actually attack this unit's domain
+                            (not (and exposed-workers weapon-reach (not u-fly?)
+                                      (fl< (hash-ref exposed-workers ee +inf.0) d)
+                                      (memv (hash-ref u 'order-ability-id 0) '(23 3674))
+                                      (fl<= d (fl+ reach (fl+ (sim-unit-profile-radius ep)
+                                                              (sim-unit-profile-radius profile))))))
                             (not (and covered-raiders (hash-ref covered-raiders ee #f)))
                             (if (fl> e-rng (fl+ reach outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= reach - 1.2t
                                 (fl<= d (flmax 2.2 (fl- reach 1.2)))
