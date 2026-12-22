@@ -284,7 +284,7 @@ function lossGrid(rows,pros,opt){
   const r=profile(p,true)
   if(r)pair[1].push(r)
  }
- const lines=[],cases=[],unmatched=[]
+ const lines=[],cases=[],unmatched=[],patterns=[]
  for(const name of names){
   const cells=[]
   for(let i=opt.start;i<opt.start+opt.count;i++){
@@ -314,14 +314,14 @@ function lossGrid(rows,pros,opt){
    }
    for(const pair of groups.values())for(const [ours,theirs] of split(pair)){
     function sample(list){
-     let count=0,weight=0,raw=0,hi=null
+     let count=0,weight=0,raw=0,hi=null,hits=0
      for(const {g,hit,built,bins} of list){
       count++
-      if(hit){weight+=hit.weight;raw+=hit.raw}
+      if(hit){hits++;weight+=hit.weight;raw+=hit.raw}
       const w=hit?.weight||0
       if(!hi||hi.weight<w)hi={g,built,bins,point:hit?.point,weight:w,raw:hit?.raw||0,tick:hit?.first??first}
      }
-     return {count,weight,raw,hi}
+     return {count,weight,raw,hi,hits}
     }
     const a=sample(ours)
     if(!a.count)continue
@@ -336,6 +336,11 @@ function lossGrid(rows,pros,opt){
     rawReference+=p.raw*a.count/p.count
     // Require an actual excess over the strongest same-window result.
     const high=opt.attack?p:a,low=opt.attack?a:p
+    const rateDiff=high.hits/high.count-low.hits/low.count
+    const support=Math.min(a.count,p.count)
+    if(name!=='?'&&rateDiff>0&&support>=5&&high.hits>=3){
+     patterns.push({name,i,bot:a,pro:p,rateDiff,rank:support*rateDiff})
+    }
     if(name!=='?'&&high.hi.weight>low.hi.weight){
      const example={name,i,first,delta:high.hi.weight-low.hi.weight,bot:a.hi,pro:p.hi,
       proMax:p.hi.raw,proN:p.count,botN:a.count,botMax:a.hi.raw}
@@ -352,7 +357,7 @@ function lossGrid(rows,pros,opt){
   if(cells.some(c=>c.mean||c.peer))lines.push({name,cells})
  }
  cases.sort((a,b)=>b.delta-a.delta)
- return {lines,cases,unmatched}
+ return {lines,cases,unmatched,patterns}
 }
 function mountLossChart(root,reference){
  const fmt=n=>n==null?'No match':n.toLocaleString('en-US',{maximumFractionDigits:2})
@@ -369,6 +374,7 @@ function mountLossChart(root,reference){
  '<div class="hist-nav"><button data-page="-1" aria-label="Earlier bins">Earlier</button> <strong></strong> <button data-page="1" aria-label="Later bins">Later</button></div>'+
  '<p class="hist-key"><b>■ Mothman</b> <b>■ Pro</b> <span></span></p>'+
  '<section class="hist-graph"></section><article class="hist-detail" aria-live="polite"></article>'+
+ '<h3>Recurring differences</h3><div class="hist-patterns"></div>'+
  '<h3 class="hist-title"></h3><div class="hist-cases"></div>'+
  '<details><summary>How the comparison works</summary><p>Each death counts once, by credited killer. The score is the raw amount multiplied by ½ raised to elapsed minutes divided by the half-life. At five minutes with a five-minute half-life, a 100-resource loss scores 50. This estimates urgency. It does not measure army or economy share.</p>'+
  '<p>Bars show means per perspective that reached the bin, including zeros. Pros face the same race and opposing opening as the filtered bots. For each bin we weight pro averages by our numbers in those groups. Unmatched strata are excluded from pairs. A dot in place of a pro bar means no match, and the bot bar then uses all eligible games. Only the bot side is filtered by outcome. Mirror games may supply two perspectives. The presence filter uses tracker starts, morphs or credited kills. Similar production requires recorded starts or morphs by bin end and compares counts in ranges of 1, 2–3, 4–7, 8–15 and so on. Opening units at game start are excluded from production. These counts cannot tell us how many survived or joined a particular fight. Patches can differ.</p>'+
@@ -453,6 +459,17 @@ function mountLossChart(root,reference){
   graph.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();inspect(e)}}
   details(lines.flatMap(l=>l.cells).sort((a,b)=>(b.gap??-Infinity)-(a.gap??-Infinity))[0])
   root.querySelector('.hist-title').textContent=attack?'Where pros did more damage':'Where our losses exceeded the pro sample'
+  const repeated=grid.patterns.filter(c=>!$('type').value||c.name===$('type').value)
+    .sort((a,b)=>b.rank-a.rank)
+  const rate=s=>s.hits+' / '+s.count+' ('+fmt(100*s.hits/s.count)+'%)'
+  root.querySelector('.hist-patterns').innerHTML=repeated.length?
+   '<p>How often did this attacker '+(o.metric==='workers'?'kill a worker':'score a priced kill')+' in the window? Each perspective counts once. The table requires at least five perspectives per group and three occurrences on the higher side. It ranks the percentage gap times the smaller sample size. Time weighting affects the bars and individual examples only.</p>'+
+   table(['Attacker and time','Matchup and opposing opening','Mothman','Pro','Difference','Raw totals · us / pro'],repeated.slice(0,10).map(c=>{
+    const b=c.bot.hi.g,band=2**Math.floor(Math.log2(c.bot.hi.built))
+    const size=o.sizeMatch?'<br>'+band+(band>1?' to '+(2*band-1):'')+' produced':''
+    return [unitName(c.name)+'<br>'+span(c.i),esc(b.matchup)+' · '+esc(b.opening)+size,rate(c.bot),rate(c.pro),
+     fmt(100*c.rateDiff)+' percentage points',fmt(c.bot.raw)+' / '+fmt(c.pro.raw)]
+   })):'No recurring shortfall with enough examples for these filters.'
   const sampled=cases.sort((a,b)=>Number(b.proN>=3)-Number(a.proN>=3)||b.delta-a.delta)
   function others(r,c,pro){
    const other=[...r.bins].filter(([n,b])=>n!==c.name&&n!=='?'&&b.has(c.i))
