@@ -144,7 +144,7 @@
                     #:budget [budget 3] #:race [race 'Terran]
                     #:sid [sid 'main-army] #:verdict [v #f] #:anchor [ax #f]
                     #:workers [workers '()] #:bases [bases '()] #:off? [off? #f]
-                    #:ally [prepare-ally values])
+                    #:ally [prepare-ally values] #:enemy-bases [enemy-bases '()])
   (define frame 3400)
   (define army
     (for/list ([p allies] [i (in-naturals 1)])
@@ -167,7 +167,7 @@
   (define (avg get) (exact->inexact (/ (apply + (map get allies)) (length allies))))
   (define x (avg cadr))
   (define y (avg caddr))
-  (define fp (build-frame-perception frame (append army workers) bases foes '() #:race race))
+  (define fp (build-frame-perception frame (append army workers) bases foes enemy-bases #:race race))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
    (list (squad-view sid state tags #f x y (exact->inexact (length tags)) v))
@@ -215,11 +215,11 @@
      (check-equal? (cover-orders 7.5 101.0 #:state 'commit) group))
 
    (test-case "An Oracle raid can leave home with Pulsar Beam off"
-     (define (advance? sid energy foes)
+     (define (advance? sid energy foes [towers '()])
        (define orders
          (bio-orders '((oracle 40 40) (oracle 41 40)) foes 0.0
                      #:ally (lambda (u) (hash-set u 'energy energy))
-                     #:sid sid #:race 'Protoss))
+                     #:sid sid #:race 'Protoss #:enemy-bases towers))
        (for/or ([b (in-list orders)])
          (and (eq? (tactical-command-batch-kind b) 'batch-move)
               (equal? (sort (tactical-command-batch-unit-tags b) <) '(1 2))
@@ -227,7 +227,10 @@
      (for ([sid '(harass-prong-a harass-prong-b)])
        (check-true (advance? sid 50.0 '()))
        (check-false (advance? sid 0.0 '()))
-       (check-false (advance? sid 50.0 '((queen 43 44))))))
+       (check-false (advance? sid 50.0 '((queen 43 44))))
+       ;; The same tower can be behind the flight or across its path.
+       (check-true (advance? sid 50.0 '() (list (mk-bldg 502 'spore-crawler 23.0 40.0))))
+       (check-false (advance? sid 50.0 '() (list (mk-bldg 502 'spore-crawler 53.0 53.0))))))
 
    (test-case "Defenders keep firing when a worker is closer to the raider"
      (define (retreat? worker-x #:order [order 23] #:second? [second? #f] #:sid [sid 'home-defense])
@@ -518,6 +521,19 @@
        (check-equal? (tactical-command-batch-unit-tags (car orders)) '(1)))
      (define cleared (trial 'visible 86.0 59.0 #:clusters 0))
      (check-equal? (tactical-command-batch-target-y (car cleared)) 51.0))
+
+   (test-case "A remembered weapon cannot receive a unit attack"
+     (define marine (mk-unit 1 'marine 40 40))
+     (define tower (mk-bldg 301 'photon-cannon 44 40))
+     (define (target b [foes '()])
+       (define fp (build-frame-perception 3400 (list marine) '() foes (list b)))
+       (define contacts (fp-grid-query-radius (frame-perception-enemy-all-grid fp) 40.0 40.0 12.0))
+       (define choice (select-squad-focus-enemy (list marine) contacts 40.0 40.0))
+       (and choice (fp-entry-tag choice)))
+     (check-equal? (target tower) 301)
+     (for ([fog (list (hash-set tower 'snapshot? #t) (hash-set tower 'display-type 2))])
+       (check-false (target fog))
+       (check-equal? (target fog (list (mk-unit 302 'probe 44 41))) 302)))
 
    (test-case "Focus uses the current weapon before and after deployment"
      (define (focus sym target #:burrowed? [burrowed? #f])

@@ -2216,11 +2216,15 @@
   (define middle (argmin (lambda (e) (dist2d mx my (fp-entry-x e) (fp-entry-y e))) miners))
   (argmax coverage (list focus (argmin distance miners) middle)))
 
-(define (select-squad-focus-enemy ready-units enemy-entries scx scy
+(define (select-squad-focus-enemy ready-units contacts scx scy
                                   #:allow-creep-tumors? [allow-creep-tumors-arg 'auto]
                                   #:nuke-points [nuke-points '()]
                                   #:effects [effects '()]
                                   #:harass-worker-priority? [harass-worker-priority? #f])
+  ;; Remembered defenses still constrain movement. Their snapshot tags
+  ;; cannot receive a focused attack or displace a visible target.
+  (define enemy-entries
+    (if (andmap live-weapon-contact? contacts) contacts (filter live-weapon-contact? contacts)))
   (cond
     [(or (null? ready-units) (null? enemy-entries)) #f]
     [else
@@ -7434,6 +7438,20 @@
             #:include-bldgs? #f)))
      (define th-18t-leash-active?
        (and (pair? own-bldg-pts-on) (fp-threatened-townhall-18t-leash? fp)))
+     ;; Keep the same local threat set during transit and after the
+     ;; beam comes on. A static defense behind another mineral line
+     ;; matters only if an aircraft or its approach enters the guard radius.
+     (define oracle-flight?
+       (and (eq? st 'commit) (memq sid '(harass-prong-a harass-prong-b))
+            (for/and ([u (in-list vis-units)]) (eq? (uh-sym u) 'oracle))))
+     (define (other-line-defense? e)
+       (and oracle-flight? (fp-entry-bldg? e) (unit-can-hit-air? (fp-entry-unit e))
+            (for/and ([u (in-list vis-units)])
+              (define-values (x y) (uh-xy u scx scy))
+              (fl> (point-segment-dist-sq (fp-entry-x e) (fp-entry-y e) x y
+                                          (squad-record-objective-x sq)
+                                          (squad-record-objective-y sq))
+                   (fl* HARASS-RETREAT-ENTER-DIST HARASS-RETREAT-ENTER-DIST)))))
      (define base-real-enemy-entries
        (filter (lambda (ee)
                  (define uh (fp-entry-unit ee))
@@ -7449,6 +7467,7 @@
                       ;; A remembered structure cannot displace a live intercept.
                       (or (not (or defending-breach? (fp-entry-air? ee))) (live-weapon-contact? ee))
                       (intercept-contact? ee)
+                      (not (other-line-defense? ee))
                       (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
                       (not (eqv? (and (hash? uh) (hash-ref uh 'cloak 0)) 1))
                       (or (not (entry-is-creep-tumor? ee))

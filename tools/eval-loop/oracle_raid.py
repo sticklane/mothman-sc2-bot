@@ -1,7 +1,7 @@
 """Run a live Oracle raid alongside a Zergling attack on our natural.
 
 Use the same frozen bot and player observation path for all conditions.
-Both sides mine. Unit production and construction are excluded. Opposing
+Both sides mine. The bot can build and produce during the raid. Opposing
 Queens and spores defend in place. Only the Zerglings receive an attack order.
 """
 import argparse
@@ -25,7 +25,13 @@ def summarize(rows):
     def first(key):
         return next((round(r["age"] / 22.4, 2) for r in rows if r[key]), None)
 
+    # A replacement Probe can hide a casualty in the net worker count.
+    seen = set().union(*(r["probe_tags"] for r in rows))
+    # Probes inside Assimilators temporarily vanish from the unit list.
+    dead = set().union(*(r["dead_tags"] for r in rows))
     return {
+        "probes_added": len(seen.difference(start["probe_tags"])),
+        "commands_sent": sum(len(r["all_orders"]) for r in rows),
         "first_oracle_order_seconds": first("orders"),
         "arrival_seconds": first("at_line"),
         "seconds_near_drones": round(sum(b["age"] - a["age"] for a, b in zip(rows, rows[1:])
@@ -34,7 +40,7 @@ def summarize(rows):
                                           if r["drones"] < start["drones"]), None),
         "beam_order_seconds": first("beam"),
         "drones_lost": start["drones"] - end["drones"],
-        "probes_lost": start["probes"] - end["probes"],
+        "probes_lost": len(seen.intersection(dead)),
         "oracles_left": len(end["oracles"]),
         "guards_left": end["guards"],
         "lings_left": end["lings"],
@@ -161,9 +167,10 @@ def play(p, z, pool, root, args):
             drones = [u for u in theirs if u.unit_type == 104]
             lings = [u.tag for u in theirs if u.unit_type == 105]
             if age == 0:
+                guards = {u.tag for u in ours if u.unit_type in (73, 311)}
                 if sum(u.unit_type == 82 for u in ours) != int(args.scout):
                     raise RuntimeError("missing scout")
-                if sum(u.unit_type in (73, 311) for u in ours) != 3:
+                if len(guards) != 3:
                     raise RuntimeError("missing home defenders")
                 if (len(oracles), len(lings), sum(u.unit_type == 126 for u in theirs),
                     sum(u.unit_type == 99 for u in theirs)) != (args.oracles, args.lings, args.queens, int(args.spore)):
@@ -171,19 +178,18 @@ def play(p, z, pool, root, args):
             if age == args.delay:
                 if lings and issue(z, [dict(ability=23, units=lings, x=natural[0], y=natural[1])]):
                     raise RuntimeError("raid order failed")
-            active = {u.tag for u in ours if u.unit_type in (495, 73, 311)}
             oracle_tags = {u.tag for u in oracles}
-            orders = []
-            if age < args.horizon:
-                for cmd in decide(response, FRAME + age, ["p"])["p"]:
-                    if active.intersection(cmd["units"]) or cmd["ability"] in (1, 16, 23, 3666, 3667):
-                        orders.append(cmd)
+            # The governor has already charged these commands. Dropping a
+            # build here would cause repeated orders and starve later fights.
+            orders = decide(response, FRAME + age, ["p"])["p"] if age < args.horizon else []
             rejected = issue(p, orders)
             air = [cmd for cmd in orders if oracle_tags.intersection(cmd["units"])]
             rows.append(dict(
                 age=age, drones=len(drones),
                 near_drone=any(math.dist(xy(u), xy(w)) <= 4 for u in oracles for w in drones),
-                probes=sum(u.unit_type == 84 for u in ours), guards=len(active - oracle_tags),
+                dead_tags=list(response.observation.observation.raw_data.event.dead_units),
+                probe_tags=sorted(u.tag for u in ours if u.unit_type == 84),
+                guards=sum(u.tag in guards for u in ours), all_orders=orders,
                 lings=len(lings), oracles=[[*xy(u), u.health, u.shield, u.energy] for u in oracles],
                 at_line=any(math.dist(xy(u), patch) <= 4 for u in oracles for line in lines for patch in line),
                 beam=any(cmd["ability"] == 2375 for cmd in air), orders=air, rejected=rejected))
@@ -242,7 +248,7 @@ def main():
         cmd.append("--spore")
     result = json.loads(subprocess.check_output(cmd, text=True, timeout=360))
     result["build"] = str(build)
-    result["settings"] = dict(seed=args.seed, lings=args.lings, queens=args.queens,
+    result["settings"] = dict(macro=True, seed=args.seed, lings=args.lings, queens=args.queens,
                               oracles=args.oracles, spore=args.spore, horizon=args.horizon, delay=args.delay, scout=args.scout)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result))

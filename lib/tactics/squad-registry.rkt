@@ -9759,6 +9759,11 @@
        (define assigned-intercept? #f)
        (define defended-line #f)
        (define secondary-raiders #hasheqv())
+       (define oracle-site
+         (and (eq? sid 'harass-prong-a) (not air-hunter-prong-target-xy)
+              (pair? ents)
+              (for/and ([e (in-list ents)]) (eq? (fp-entry-sym e) 'oracle))
+              (oracle-raid-destination fp owm global-eths home-xy cx cy v-sweep-ht frame)))
        (define squad-obj
          (cond
            [raid-base raid-base]
@@ -9852,10 +9857,7 @@
               [else stage-anchor])]
            [(and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
             air-hunter-prong-target-xy]
-           [(and (eq? sid 'harass-prong-a) (pair? ents)
-                 (for/and ([e (in-list ents)]) (eq? (fp-entry-sym e) 'oracle))
-                 (oracle-raid-destination fp owm global-eths home-xy cx cy v-sweep-ht frame))
-            => values]
+           [oracle-site oracle-site]
            [(and (eq? sid 'harass-prong-b)
                  (if air-hunter-prong-target-xy (or outer-exp-1 outer-exp-2) outer-exp-2))
             (define hb-raw (if air-hunter-prong-target-xy (or outer-exp-1 outer-exp-2) outer-exp-2))
@@ -10069,6 +10071,13 @@
               raw-best-clus))
        (define-values (eval-x eval-y near-armed-e)
          (cond
+           ;; A tower at another base can be the nearest contact. It
+           ;; should trigger avoidance without becoming the destination.
+           [(and oracle-site near-e (fp-entry-bldg? near-e)
+                 (fl> (dist2d (fp-entry-x near-e) (fp-entry-y near-e)
+                              (car oracle-site) (cdr oracle-site))
+                      HARASS-RETREAT-ENTER-DIST))
+            (values (car oracle-site) (cdr oracle-site) #f)]
            [(and harass-pre-worker-focus? harass-vis-worker-xy)
             (values (car harass-vis-worker-xy) (cdr harass-vis-worker-xy) #f)]
            [(and harass-pre-worker-focus? raid-base)
