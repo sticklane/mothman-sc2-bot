@@ -294,6 +294,49 @@
                    (and (eq? 'batch-attack-pos (tactical-command-batch-kind b))
                         (< (tactical-command-batch-target-x b) 130)))))
 
+   (test-case "Returning defenders keep the approaching raid ahead of a remembered building"
+     (define intent
+       (make-default-macro-tactical-intent
+        #:harass-enabled? #f
+        #:primary-objective-xy '(110.0 . 30.0)
+        #:defend-bases-xy '((20.0 . 116.0))))
+     (define sites (list (mk-bldg 'nexus 20 116) (mk-bldg 'gateway 29 104)))
+     (define allies (list* (mk-unit 'stalker 94 42) (mk-unit 'zealot 93 44)
+                           (mk-many 'probe 16 16 118 3.0)))
+     (define old (hash-set* (mk-bldg 'supply-depot 102 32) 'display-type 2 'snapshot? #t))
+     ;; Watch the defenders, the base, or an unrelated part of the map.
+     (define away '(60.0 . 75.0))
+     (for* ([camera (in-list (list '(94.0 . 42.0) '(20.0 . 116.0) away))]
+            [raid (in-list '((reaper 35 100) (hellion 32 103)))])
+       (define state (make-tactics-engine-state))
+       (define owm (make-opponent-world-model 'Terran))
+       (define wave (mk-many (first raid) 2 (second raid) (third raid) 1.0))
+       (define (orders f foes)
+         (define res
+           (step-tactics-engine!
+            state (build-frame-perception f allies sites foes (list old) #:race 'Protoss
+                                          #:supply-used 20 #:supply-cap 32)
+            owm intent
+            (make-default-fairplay-tactical-budget
+             #:frame f #:cam-x (car camera) #:cam-y (cdr camera)
+             #:assigned-control-groups (hasheq 'main-army 1 'home-defense 2))))
+         (filter (lambda (b) (eq? 'home-defense (tactical-command-batch-squad-id b)))
+                 (tactics-step-result-command-batches res)))
+       (for ([f (in-range 4500 4580 4)])
+         (check-equal? (orders f '()) '()))
+       (define batches (append-map (lambda (f) (orders f wave)) (range 4580 4624 4)))
+       (define reg (tactics-engine-state-registry state))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (check-true (pair? batches) (format "~a ~a" camera raid))
+       (check-true (< (d2 (squad-record-objective-x sq) (squad-record-objective-y sq)
+                          (second raid) (third raid)) 4.0))
+       (for ([b (in-list batches)])
+         (when (equal? camera away)
+           (check-eq? (tactical-command-batch-selection-mode b) 'control-group)
+           (check-false (tactical-command-batch-requires-viewport? b)))
+         (check-true (< (tactical-command-batch-target-x b) 94.0))
+         (check-true (> (tactical-command-batch-target-y b) 42.0)))))
+
    (test-case "A nearer raider cannot divert a mineral line intercept when the camera moves"
      (define intent
        (make-default-macro-tactical-intent

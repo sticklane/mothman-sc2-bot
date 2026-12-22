@@ -9718,6 +9718,7 @@
               (not (fp-active-enemy-combat-within? fp (car covered-natural) (cdr covered-natural) 18.0)) ; physics: rear muster clearance
               covered-natural))
        (define rear-muster-anchor (or covered-rear shared-rear-muster-anchor))
+       (define assigned-intercept? #f)
        (define defended-line #f)
        (define secondary-raiders #hasheqv())
        (define squad-obj
@@ -9743,6 +9744,7 @@
                    cl))
                (cond
                  [best-cl
+                  (set! assigned-intercept? #t)
                   (when (home-breach-cluster-in-mineral-line? best-cl)
                     (set! defended-line (home-breach-cluster-base-xy best-cl)))
                   ;; Carry this frame's assignment through both command paths.
@@ -9891,6 +9893,9 @@
        ;; Their centroid must not send the local guard back to that fight.
        (define raw-near-e
          (and nearest-contact
+              ;; Returning defenders can pass a remembered enemy structure.
+              ;; Only live local contacts can interrupt their intercept.
+              (not (and assigned-intercept? (entry-is-fog-snapshot? nearest-contact)))
               (not (hash-ref secondary-raiders (fp-entry-tag nearest-contact) #f))
               (or (not defended-line)
                   (fl<= (dist2d (fp-entry-x nearest-contact) (fp-entry-y nearest-contact)
@@ -9992,7 +9997,7 @@
          (and is-harass-prong?
               (within-worker-focus-limit? (fl/ harass-pre-def-val (flmax 1.0 squad-est-val)))))
        (define raw-best-clus
-         (and (not defended-line)
+         (and (not assigned-intercept?)
               (not is-harass-prong?)
               (not (eq? sid 'reinforce-staging))
               (not near-e)
