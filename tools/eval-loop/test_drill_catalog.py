@@ -41,6 +41,17 @@ class CatalogTest(TestCase):
         sources.start()
         self.addCleanup(sources.stop)
 
+    def test_mining_counts_include_implicit_bases_and_keep_rushing_workers_separate(self):
+        arena = dc.arena_module()
+        drill = scenario("miners", description="Line", scoring_mode="mineral-defense",
+                         p1_units=[["probe", 12, 0, 0]], p2_units=[["zergling", 6, 9, 0]])
+        file = self.tools / "workers.json"
+        save(file, drill, dict(drill, id="rush", p2_units=[["drone", 8, 9, 0]]),
+             dict(drill, id="control", scoring_mode="combat"))
+        cases = arena.load_scenarios(str(file))
+        self.assertEqual(dc.worker_starts(arena, cases),
+                         {"all_mining": 1, "mixed": 1, "no_mining": 1})
+
     def test_prefer_repo_and_keep_recorded_map(self):
         save(self.run / "fronts.json", scenario("clash", max_loops=80))
         data = dc.build(self.runtime, self.tools)

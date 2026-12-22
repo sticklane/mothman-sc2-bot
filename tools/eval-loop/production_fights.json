@@ -15,6 +15,7 @@
         {
           "source": {
             "drill_id": "screen-0-0",
+            "worker_spawn": ["scv", 16, -4, 0],
             "fingerprint": "synthetic"
           },
           "p1_units": [
@@ -97,6 +98,7 @@
         {
           "source": {
             "drill_id": "screen-1-0",
+            "worker_spawn": ["scv", 16, -4, 0],
             "fingerprint": "synthetic"
           },
           "p1_units": [

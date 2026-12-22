@@ -2083,6 +2083,7 @@ class SkirmishSpec:
     p2_breach: list | None = None  # [run, fight or attack, homeward dx, dy] from the wall
     p2_raid_secondary: str = ""  # second pack targets the nearest structure of this type
     p2_raid_target: str = ""  # visible structure to attack until intercepted
+    p2_worker_exit: dict | None = None  # after release, move groups to arena offsets
     p2_feint_loops: int | None = None  # zero runs the direct attack control
     p2_natural_withdraw: list[int] | None = None  # [leave, return) relative to fight start
     two_base_setup_loop: int = 0
@@ -2275,6 +2276,94 @@ class FocusEvidence:
         }
 
 
+def mining_line_start(obs, hall_pos, expected):
+    """Check the owning player's actual mineral line at release, before retreat orders."""
+    if not hall_pos:
+        return None
+    raw = obs.raw_data.units
+    def local(u):
+        return math.hypot(u.pos.x - hall_pos[0], u.pos.y - hall_pos[1]) <= 12
+    patches = {u.tag for u in raw if u.unit_type in MINERAL_IDS and u.mineral_contents and local(u)}
+    gas = [u for u in raw if u.unit_type in GEYSER_IDS and local(u)]
+    halls = {u.tag for u in raw if u.unit_type in TOWNHALL_IDS and u.alliance == 1 and local(u)}
+    workers = [u for u in raw if u.unit_type in WORKER_IDS and u.alliance == 1 and local(u)]
+    active = [w for w in workers if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS]
+    # Cargo returns can omit the target tag. Verify the cargo buff as well as the order.
+    mining = [w for w in active if w.orders[0].target_unit_tag in patches or
+              CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)]
+    return dict(loop=int(obs.game_loop), hall=list(hall_pos), halls=len(halls), patches=len(patches),
+                geysers=len(gas), expected=expected, workers=len(workers), harvesting=len(active),
+                mining=len(mining), carrying=sum(bool(CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids))
+                                                for w in workers),
+                standard=len(halls) == 1 and len(patches) == 8 and len(gas) == 2,
+                all_mining=len(mining) == len(workers) == expected > 0)
+
+
+def valid_worker_exit(s):
+    spec = s.p2_worker_exit
+    if not isinstance(spec, dict) or set(spec) != {"after", "targets", "resume"}:
+        return False
+    after, targets = spec["after"], spec["targets"]
+    workers = sum(n for name, n, *_ in s.p2_units if UNIT_IDS.get(name) in WORKER_IDS)
+    return (s.use_p2_main_base and s.scoring_mode == "worker-runby" and s.p2_worker_micro == "brawl"
+            and not (s.p2_breach or s.p2_raid_target or s.p2_raid_secondary
+                     or s.p2_feint_loops is not None or s.replay_origin)
+            and type(after) is int and type(spec["resume"]) is int and 0 <= after < spec["resume"] < s.max_loops
+            and isinstance(targets, list) and 1 <= len(targets) <= workers
+            and all(isinstance(xy, list) and len(xy) == 2
+                    and all(type(x) in (int, float) and abs(x) <= 16 for x in xy) for xy in targets)
+            and len(set(map(tuple, targets))) == len(targets))
+
+
+def worker_exit_orders(state, elapsed, workers, site):
+    """Send one move per group. Measure travel from subsequent owner observations."""
+    if elapsed < state["after"]:
+        return []
+    if elapsed >= state["resume"]:
+        state.setdefault("released", elapsed)
+        # Do not credit a worker that was still harvesting when the pull was requested.
+        moved = {tag for group in state.get("groups", []) for tag in group["moved"]}
+        state["mining_again"] = sum(
+            1 for u in workers if u.tag in moved and u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS)
+        return []
+    if "sent" not in state:
+        state["sent"] = elapsed
+        # Divide the line along the direction with the widest target spread.
+        targets = state["targets"]
+        axis = max((0, 1), key=lambda i: max(t[i] for t in targets) - min(t[i] for t in targets))
+        along = (site.ux, site.uy) if axis == 0 else (site.px, site.py)
+        units = sorted(workers, key=lambda u: (u.pos.x * along[0] + u.pos.y * along[1], u.tag))
+        groups = []
+        for i, (dx, dy) in enumerate(sorted(targets, key=lambda t: t[axis])):
+            part = units[i * len(units) // len(targets):(i + 1) * len(units) // len(targets)]
+            x = site.cx + dx * site.ux + dy * site.px
+            y = site.cy + dx * site.uy + dy * site.py
+            groups.append(dict(target=[x, y], tags=[u.tag for u in part],
+                               distance=[math.hypot(u.pos.x - x, u.pos.y - y) for u in part],
+                               moved=[], result=None))
+        state["groups"] = groups
+        return [g for g in groups if g["tags"]]
+    if elapsed > state["sent"]:
+        live = {u.tag: u for u in workers}
+        for g in state["groups"]:
+            x, y = g["target"]
+            for tag, start in zip(g["tags"], g["distance"]):
+                u = live.get(tag)
+                if u and tag not in g["moved"] and math.hypot(u.pos.x - x, u.pos.y - y) <= start - 0.5:
+                    g["moved"].append(tag)
+                    g.setdefault("first_motion", elapsed)
+    return []
+
+
+def worker_exit_report(state, step):
+    groups = state.get("groups", [])
+    # A command receipt proves neither movement nor survival. Keep all attempts.
+    confirmed = (len(groups) == len(state["targets"])
+                 and state["after"] <= state["sent"] <= state["after"] + step
+                 and all(g["result"] == 1 and g["moved"] for g in groups))
+    return dict(state, confirmed=confirmed)
+
+
 def start_feint(scen, site, ours, theirs, upgraded, dummy, catalog=None):
     """Capture the setup before the first scripted order, independently of the outcome."""
     home = (site.cx, site.cy)
@@ -2351,9 +2440,9 @@ def home_worker_spawn(fights, race):
 
 
 def warmup_workers(scenario):
-    # The breach economy lives at home, outside the ramp formation. Spawning
-    # here sets warmup_spawned_p1_workers so the combat spawn skips these tags.
-    if scenario.breach_mining:
+    # A parallel fight can have a home economy outside its combat rosters.
+    # Keep the explicit idle-worker breach control available.
+    if scenario.breach_mining or (scenario.home_workers and not scenario.p2_breach):
         return [home_worker_spawn(scenario.fights, scenario.our_race)]
     if scenario.use_main_base or worker_raid(scenario):
         return scenario.p1_units
@@ -2379,7 +2468,7 @@ def mining_spawn_loop(scenario, ready_loop):
 def mining_warmup_loops(scenario):
     # Paired raids need active Gather orders before the first cargo return
     # can redistribute workers. Keep the original single-line bank timing.
-    if scenario.paired_mining or scenario.p1_natural_units or worker_raid(scenario) or scenario.breach_mining:
+    if scenario.paired_mining or scenario.p1_natural_units or worker_raid(scenario) or scenario.breach_mining or scenario.home_workers:
         return 8
     return 40 if scenario.p1_minerals > 0 else 48
 
@@ -2465,7 +2554,8 @@ def parse_fights(sc):
         if "worker_spawn" in group.get("source", {}):
             spawn = group["source"]["worker_spawn"]
             worker = {"Terran": "scv", "Protoss": "probe", "Zerg": "drone"}.get(sc.get("our_race"))
-            if (not home or not legacy or not worker or not isinstance(spawn, list)
+            production = index == 0 and sc.get("home_production") and sc.get("allow_macro")
+            if (not (home or production) or not legacy or not worker or not isinstance(spawn, list)
                     or len(spawn) != 4 or spawn[0] != worker or type(spawn[1]) is not int
                     or not 1 <= spawn[1] <= 16
                     or any(type(v) not in (int, float) for v in spawn[2:])
@@ -2594,7 +2684,7 @@ class ConcurrentFights:
         self.workers = set()
         self.start_loop = None
 
-    def production_arrivals(self, elapsed, home, units):
+    def production_arrivals(self, elapsed, home, units, site=None):
         """Schedule once at the first step past the deadline. Track actual tags on later steps."""
         rows = self.macro["structures"]
         used = {row["tag"] for row in rows if "tag" in row}
@@ -2619,6 +2709,13 @@ class ConcurrentFights:
         due = []
         while self.arrivals and self.arrivals[0][0] <= elapsed:
             loop, name, dx, dy = self.arrivals.pop(0)
+            # Face the production rows away from the mineral line. Rotate by
+            # quarter turns to preserve the SC2 building placement grid.
+            if site:
+                if abs(site.ux) > abs(site.uy):
+                    dx, dy = (dy, -dx) if site.ux > 0 else (-dy, dx)
+                elif site.uy < 0:
+                    dx, dy = -dx, -dy
             x, y = home[0] + dx, home[1] + dy
             rows.append(dict(name=name, requested_xy=[x, y], scheduled=loop, spawned=elapsed,
                              existing=[u.tag for u in own.values() if u.unit_type == UNIT_IDS[name]]))
@@ -4103,6 +4200,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             start_like=sc.get("start_like", ""),
             paired_mining=sc.get("paired_mining", False),
             scout_depot=sc.get("scout_depot", False),
+            p2_worker_exit=sc.get("p2_worker_exit"),
             p2_natural_withdraw=sc.get("p2_natural_withdraw"),
             two_base_setup_loop=sc.get("two_base_setup_loop", 0),
             p2_hall_focus_loops=sc.get("p2_hall_focus_loops"),
@@ -4117,7 +4215,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
             p1_reinforce_loop=sc.get("p1_reinforce_loop"),
             breach_arrivals=sc.get("breach_arrivals", []),
-            breach_mining=sc.get("breach_mining", False),
+            breach_mining=sc.get("breach_mining", bool(sc.get("p2_breach") and sc.get("home_workers"))),
             breach_hold=sc.get("breach_hold", False),
             breach_anchor=sc.get("breach_anchor"),
             replay_origin=sc.get("replay_origin"),
@@ -4177,6 +4275,8 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             ur = UPGRADE_SPECS[u][0]
             if ur != s.enemy_race:
                 errs.append(f"{s.id}: p2_upgrade {u!r} ({ur}) mismatches enemy_race={s.enemy_race!r}")
+        if s.p2_worker_exit is not None and not valid_worker_exit(s):
+            errs.append(f"{s.id}: p2_worker_exit needs a mining runby, workers, ordered departure and resume loops and distinct targets")
         if s.p2_worker_micro not in VALID_P2_WORKER_MICROS:
             errs.append(f"{s.id}: invalid p2_worker_micro={s.p2_worker_micro!r}")
         if s.p2_worker_micro != "brawl" and not is_p2_worker_rush_spec(s):
@@ -4766,6 +4866,12 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "raid_orders" in rec:
         payload["raid_orders"] = rec["raid_orders"]
+    if "mining_line" in rec:
+        payload["mining_line"] = rec["mining_line"]
+        if "enemy_minerals_gathered" in rec:
+            payload["enemy_minerals_gathered"] = rec["enemy_minerals_gathered"]
+    if "worker_exit" in rec:
+        payload["worker_exit"] = rec["worker_exit"]
     if "p2_feint_loops" in rec:
         for key in ("p2_feint_loops", "feint_setup", "feint_valid", "feint"):
             payload[key] = rec.get(key)
@@ -4831,6 +4937,7 @@ def _needs_isolated_batch(s: SkirmishSpec) -> bool:
         or s.p1_vespene > 0
         or s.p1_starter_buildings
         or s.p2_worker_micro != "brawl"
+        or s.p2_worker_exit is not None
         or s.fights
         or s.focus_check is not None
         or s.p1_natural_units
@@ -5525,6 +5632,13 @@ def run_host_driver(args: argparse.Namespace) -> int:
         s for s in matched_specs
         if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
     ]
+    exits = [s for s in matched_specs if s.p2_worker_exit is not None]
+    if exits:
+        if args.mode != "duel" or opp_mode != "dummy":
+            raise ValueError("worker exits require --mode duel --opponent dummy")
+        errors = validate_scenarios(exits)
+        if errors:
+            raise ValueError(errors[0])
     fixed = [s for s in matched_specs if s.replay_origin is not None]
     if fixed:
         errors = validate_scenarios(matched_specs)
@@ -7692,6 +7806,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     )
                                 )
                             ]
+                            if scen_hk.use_p2_main_base and not dstate["p1_start_cnt"]:
+                                expected = sum(n for name, n, *_ in scen_hk.p2_units if UNIT_IDS[name] in WORKER_IDS)
+                                dstate["p2_line"] = mining_line_start(obs, dstate["p2_orig_th_pos"], expected)
                             dstate["p2_own_units_loop"] = int(obs.game_loop)
                             setup = dstate.get("carrier_setup")
                             if setup and not setup.playable.is_set():
@@ -7900,6 +8017,22 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         en_targets = en_workers
                                 acts_p2: list[Any] = []
                                 scripted_move = False
+                                exit_groups = []
+                                if scen_p2.p2_worker_exit is not None and duel_playable(dstate):
+                                    elapsed = int(obs.game_loop) - dstate["fight_start_loop"]
+                                    exit_state = dstate.setdefault("worker_exit", dict(scen_p2.p2_worker_exit))
+                                    workers = [u for u in my_u if u.unit_type in WORKER_IDS]
+                                    exit_groups = worker_exit_orders(
+                                        exit_state, elapsed, workers, dstate["p2_main_mineral_site"])
+                                    # Default focus fire stays active for defenders only after the pull.
+                                    if "sent" in exit_state and "released" not in exit_state:
+                                        my_u = [u for u in my_u if u.unit_type not in WORKER_IDS]
+                                    for group in exit_groups:
+                                        x, y = group["target"]
+                                        cmd = raw_pb2.ActionRawUnitCommand(
+                                            ability_id=16, unit_tags=group["tags"],
+                                            target_world_space_pos=common_pb2.Point2D(x=x, y=y))
+                                        acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=cmd)))
                                 if scen_p2.fights:
                                     trial = dstate["concurrent"]
                                     if trial.raid:
@@ -8056,20 +8189,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     continue
                                 if scen_p2.use_p2_main_base:
                                     mtags_rb = list(dstate["p2_main_mineral_tags"])
-                                    for i_w, wu in enumerate(my_u):
-                                        if wu.unit_type in WORKER_IDS:
-                                            p2_mining_worker_tags.add(wu.tag)
-                                            if mtags_rb and not any(o.ability_id in MINING_ORDER_ABILITY_IDS for o in wu.orders):
-                                                acts_p2.append(sc2api_pb2.Action(
-                                                    action_raw=raw_pb2.ActionRaw(
-                                                        unit_command=raw_pb2.ActionRawUnitCommand(
-                                                            ability_id=3666,
-                                                            target_unit_tag=mtags_rb[(i_w // 2) % len(mtags_rb)],
-                                                            unit_tags=[wu.tag],
-                                                        )
+                                    for i_w, wu in enumerate(u for u in my_u if u.unit_type in WORKER_IDS):
+                                        p2_mining_worker_tags.add(wu.tag)
+                                        if mtags_rb and not any(o.ability_id in MINING_ORDER_ABILITY_IDS for o in wu.orders):
+                                            acts_p2.append(sc2api_pb2.Action(
+                                                action_raw=raw_pb2.ActionRaw(
+                                                    unit_command=raw_pb2.ActionRawUnitCommand(
+                                                        ability_id=3666,
+                                                        target_unit_tag=mtags_rb[(i_w // 2) % len(mtags_rb)],
+                                                        unit_tags=[wu.tag],
                                                     )
-                                                ))
-
+                                                )
+                                            ))
                                 # MicroDummy loaded air transport drop (`396` Medivac / `913` WarpPrism / `1408` Dropperlord)
                                 loaded_p2_air = [
                                     u for u in obs.raw_data.units
@@ -8326,7 +8457,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         )
                                     ))
                                 if acts_p2:
-                                    await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
+                                    response = await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
+                                    for group, result in zip(exit_groups, response.action.result):
+                                        group["result"] = int(result)
                             await duel_step(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)), obs.game_loop)
 
                     async def duel_ws_handler_p2(http_req: web.Request) -> web.WebSocketResponse:
@@ -8691,6 +8824,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                else {"two_base_valid": False, "two_base_errors": ["missing second mineral line"]}
                                if scen.p1_natural_units else {}),
                             **focus,
+                            **({"mining_line": dstate["mining_line"]} if "mining_line" in dstate else {}),
+                            **({"worker_exit": worker_exit_report(
+                                dstate.get("worker_exit", scen.p2_worker_exit), args.step_size)}
+                               if scen.p2_worker_exit is not None else {}),
                             **({"p2_feint_loops": scen.p2_feint_loops, **dstate.get("feint_state", {})}
                                if scen.p2_feint_loops is not None else {}),
                             "p2_start_types": dstate["p2_start_types"],
@@ -9014,7 +9151,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         p1_has_w = sc_w.use_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p1_units)
                                         p2_has_w = sc_w.use_p2_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p2_units)
                                         has_tumor = any(u == "creep-tumor-burrowed" for u, _, _, _ in (sc_w.p1_units + sc_w.p2_units))
-                                        return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w) or sc_w.breach_mining)
+                                        return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w) or sc_w.breach_mining
+                                    or (sc_w.home_workers and not sc_w.p2_breach))
 
                                     def _advance_pipeline(after_stage: str, sc_n: SkirmishSpec, cur_gl: int, obs_n: Any) -> None:
                                         """Uniform phase router: clearing -> upgrade -> pre_setup -> pre_bank -> mine_warmup -> preload -> spawning."""
@@ -9143,6 +9281,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["warmup_p2_mine_issued"] = False
                                                 dstate.pop("carrier_setup", None)
                                                 dstate.pop("opening_condition", None)
+                                                dstate.pop("mining_line", None)
+                                                dstate.pop("p2_line", None)
                                                 dstate.pop("formation_check", None)
                                                 dstate["carrier_fill_issued_p1"] = False
                                                 dstate["carrier_fill_issued_p2"] = False
@@ -10278,7 +10418,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
                                         # The dummy samples on its own connection. Wait only in
                                         # experimental games for the same simulation tick.
-                                        paired = dstate.get("dual") or scen.paired_mining or dstate.get("carrier_setup")
+                                        paired = (dstate.get("dual") or scen.paired_mining or dstate.get("carrier_setup")
+                                                  or (scen.use_p2_main_base and opp_mode == "dummy"))
                                         dual_start = bool(scen.fights or scen.p2_breach or (paired and not dstate["p1_start_cnt"]))
                                         if args.opening_trial or dual_start:
                                             deadline = time.monotonic() + (0.5 if dual_start else 0.05)
@@ -10354,6 +10495,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             # Initial health overrides below update this map in place.
                                             # Subsequent combat ticks replace the previous-frame map.
                                             dstate["start_hp"] = dstate["prev_unit_hp_map"]
+                                            if scen.use_p2_main_base:
+                                                line = dstate.get("p2_line")
+                                                dstate["mining_line"] = line if line and line["loop"] == gl else None
+                                            elif dstate["warmup_spawned_p1_workers"]:
+                                                expected = sum(n for name, n, *_ in warmup_workers(scen)
+                                                               if UNIT_IDS[name] in WORKER_IDS)
+                                                dstate["mining_line"] = mining_line_start(obs, dstate["p1_orig_th_pos"], expected)
+                                            if scen.p2_worker_exit is not None:
+                                                dstate["worker_exit"] = dict(
+                                                    scen.p2_worker_exit,
+                                                    initial_attacks=[u.tag for u in p1u
+                                                                     if u.orders and u.orders[0].ability_id in (23, 3674)])
                                             dstate["p1_start_cnt"] = p1_tot_c
                                             if setup:
                                                 setup.playable.set()
@@ -10620,7 +10773,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 if scen.home_production:
                                                     due = dstate["concurrent"].production_arrivals(
                                                         gl - dstate["fight_start_loop"],
-                                                        dstate["p1_orig_th_pos"], obs.raw_data.units)
+                                                        dstate["p1_orig_th_pos"], obs.raw_data.units,
+                                                        dstate["p1_main_mineral_site"])
                                                     if due:
                                                         await rpc(sc2_ws, sc2api_pb2.Request(
                                                             debug=sc2api_pb2.RequestDebug(debug=[

@@ -3916,6 +3916,18 @@ Open opportunities.html for the drill proposals. The catalog pairs a replay comp
 
 Trace the first difference on identical observations. If the contact is absent, fix the perception index in Layer 1. If production or placement made the response impossible, inspect Layer 2 and preserve its resource reservations. If the units exist but the wrong squad arrives, inspect Layer 3. If the right squad arrives and switches targets, isolate Layer 4 with the same orders and enemy positions. Only use a learned preference when legal alternatives have matched outcome evidence. Do not turn matchup rates into controller thresholds.
 
+### Start worker drills at a working base
+
+Use the defending side's real starting town hall and resource layout. For defense set `scoring_mode` to `mineral-defense`. For offense use `worker-runby` and set the minimum worker kills for a pass. Use `mineral-line-harass` terrain. The arena places the defending workers near patches, sends Gather from their owner's connection and lets them mine before combat. The map supplies the geysers. These drills assign workers to minerals. Keep field workers for tasks such as a Probe rush, repair, scouting, or a controlled target comparison.
+
+Measure offsets from the town hall. Positive x points away from the mineral line. The y coordinate runs across the approach. Try an outside approach and a side entrance. In `mining_line`, check the expected worker count, `standard` (one hall, eight live mineral patches and two geysers), and `all_mining` at release. Missing evidence leaves the start unverified. For an attack, the defender's observation shows whether the workers were gathering even when the attacker could not see them. A worker carrying minerals with a return order can have no target tag.
+
+Wall breach drills with home workers start them gathering by default. Set `breach_mining` to false for an idle-worker control. Rerun both builds when comparing with an older idle start.
+
+Parallel production drills warm up the home workers separately from the combat groups. Set `worker_spawn` in the first fight's source to vary the worker count. The production exercises start 16 SCVs on minerals while four fights run elsewhere. The arena rotates the building offsets in quarter turns so positive y points away from the resource line. Inspect construction orders, `mining_end` and minerals collected. A full assignment at the start cannot show whether production pulled everyone off mining.
+
+The Baneling suite includes a control with workers mining throughout, a group retreat and a two-way split for each defending race. The `p2_worker_exit` script sends groups toward base-relative targets at the first step on or after `after`. At `resume` the surviving workers are available for mining again. Both times are loops since release. Check the actual dispatch, each group's command result and observed motion, and `mining_again` at the last observation. The `confirmed` field requires a successful command and at least one worker moving half a tile closer in each group. Read the full tag lists when comparing partial evacuations. Compare minerals collected across matching durations. Time away from mining can come from the scripted retreat itself.
+
 ### Test Banelings against a screen
 
 Run once per frozen build with a fresh output directory and distinct snapshot metadata. This set is separate from the default evaluation roster. Compare the first target, splash victims, surviving units and value lost by both sides. Keep the no-screen, dense screen and armed screen controls. Check the local positions in the captured observations before pairing results. A fixed seed alone does not guarantee identical starts.
@@ -3938,11 +3950,14 @@ Score the saved run and a matching replay with the same tracker reader. Use the 
 ```bash
 python3 -B tools/eval-loop/replay_losses.py --side 1 "$OUT/result.json"
 python3 -B tools/eval-loop/replay_losses.py --side 2 "$PRO_REPLAY"
+python3 -B tools/eval-loop/blast_windows.py "$OUT/result.json"
 ```
 
 Each entry in `baneling_outcomes` gives the death loop, elapsed loops since release, tracker position, cause and last hits credited to that exact unit on that loop. A self kill can accompany a successful hit. Zero credited kills can still mean damage. Check the next few loops for follow-up kills and count any Banelings that survived separately.
 
-Compare `splash-zealot` with `screen-flank`, then add the Stalkers in `screen-guarded`. When the whole squad retreats, check whether the engagement forecast assumed the Banelings would explode on the first defender. Compare the escort fighting alone against the joint forecast. When the squad already splits, inspect each group's first order and which defenders could fire on the route. The Terran and Zerg controls test the same decision with different weapons. A pro replay can establish the sequence of victims even when it cannot establish which orders caused it.
+The blast report compares visible enemy health and shields on both sides of each four-loop interval. Read `worker_drop` alongside credited kills. Other attacks and regeneration can contribute. The calculation omits units that disappear and counts a shared interval once, even for multiple explosions.
+
+Compare `line-zealot` with `line-flank`, then add the Stalkers in `line-guarded`. Use `splash-zealot` for the open-field control. When the whole squad retreats, check whether the engagement forecast assumed the Banelings would explode on the first defender. Compare the escort fighting alone against the joint forecast. When the squad already splits, inspect each group's first order and which defenders could fire on the route. The Terran and Zerg controls test the same decision with different weapons. A pro replay can establish the sequence of victims even when it cannot establish which orders caused it.
 
 ### Check loaded transport departures
 

@@ -98,6 +98,15 @@ class TestHomeProduction(unittest.TestCase):
                          (23, 12, 24, 12))
         self.assertFalse(self.trial.errors)
 
+    def test_production_offsets_rotate_with_the_resource_line(self):
+        for direction, expected in [
+            ((0, 1), (15, 10)), ((0, -1), (5, 10)),
+            ((1, 0), (10, 5)), ((-1, 0), (10, 15)),
+        ]:
+            trial = arena.ConcurrentFights(self.spec, [])
+            site = NS(ux=direction[0], uy=direction[1])
+            self.assertEqual(trial.production_arrivals(8, (10, 10), [], site), [(27, *expected)])
+
     def test_missing_structure_invalidates_run(self):
         self.trial.production_arrivals(8, (10, 10), [])
         self.trial.production_arrivals(12, (10, 10), [])

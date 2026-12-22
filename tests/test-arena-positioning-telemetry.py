@@ -839,6 +839,87 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         self.assertEqual(evidence, {"attack_loop": 8, "contact_loop": 12})
         self.assertEqual(a.format_stream_jsonl_record({"raid_orders": evidence})["raid_orders"], evidence)
 
+    def test_home_breach_defaults_to_mining_with_an_explicit_idle_control(self):
+        a = self.arena
+        import tempfile
+        base = dict(id="wall", our_race="Protoss", enemy_race="Zerg", description="Drill",
+                    p1_units=[["pylon", 1, 0, 0], ["zealot", 1, 0, 2]],
+                    p2_units=[["zergling", 1, -6, 0]], home_workers=True,
+                    allow_macro=True, p2_breach=["run", 6, 0])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wall.json"
+            path.write_text(json.dumps(dict(schema_version=3, scenarios=[
+                base, dict(base, id="idle", breach_mining=False)])))
+            normal, idle = a.load_scenarios(str(path), REPO_ROOT)
+        self.assertEqual(a.warmup_workers(normal), [("probe", 8, -4, 0)])
+        self.assertFalse(a.warmup_workers(idle))
+
+    def test_parallel_production_starts_with_miners_outside_the_combat_teams(self):
+        a = self.arena
+        path = ARENA_SCRIPT.parent / "eval-loop/production_fights.json"
+        for case in a.load_scenarios(str(path), REPO_ROOT):
+            self.assertTrue(case.home_workers)
+            self.assertEqual(a.warmup_workers(case), [("scv", 16, -4, 0)])
+            self.assertEqual(a.mining_warmup_loops(case), 8)
+            self.assertFalse(any(a.UNIT_IDS[u] in a.WORKER_IDS for u, *_ in case.p1_units))
+
+    def test_mining_line_verifies_local_resources_and_worker_orders(self):
+        a = self.arena
+        def unit(tag, kind, side=3, target=None):
+            return types.SimpleNamespace(tag=tag, unit_type=kind, alliance=side,
+                mineral_contents=1000, buff_ids=[], pos=types.SimpleNamespace(x=45, y=50),
+                orders=[] if target is None else [types.SimpleNamespace(ability_id=3666, target_unit_tag=target)])
+        raw = [unit(t, 341) for t in range(1, 9)] + [unit(9, 342), unit(10, 342), unit(11, 59, 1)]
+        raw += [unit(12, 84, 1, 1), unit(13, 84, 1, 0), unit(14, 45, 4, 2)]
+        raw[-2].buff_ids = [271]
+        obs = types.SimpleNamespace(raw_data=types.SimpleNamespace(units=raw), game_loop=88)
+        line = a.mining_line_start(obs, (50, 50), 2)
+        self.assertTrue(line["standard"] and line["all_mining"])
+        self.assertEqual((line["workers"], line["carrying"]), (2, 1))
+        raw[8].pos.x = 25
+        raw[-3].orders[0].target_unit_tag = 55
+        line = a.mining_line_start(obs, (50, 50), 2)
+        self.assertFalse(line["standard"])
+        self.assertEqual(line["mining"], 1)
+        self.assertFalse(line["all_mining"])
+        self.assertIsNone(a.mining_line_start(obs, None, 2))
+
+    def test_worker_exits_preserve_mining_until_release_and_verify_both_groups(self):
+        a = self.arena
+        cases = a.load_scenarios(str(ARENA_SCRIPT.parent / "eval-loop/baneling_screen.json"), REPO_ROOT)
+        self.assertFalse(a.validate_scenarios(cases))
+        workers = [s for s in cases if any(a.UNIT_IDS[u] in a.WORKER_IDS for u, *_ in s.p2_units)]
+        self.assertGreater(sum(s.use_p2_main_base for s in workers), len(workers) / 2)
+        drill = next(s for s in workers if s.id == "line-zealot-split")
+        self.assertTrue(a._needs_isolated_batch(drill))
+        state = dict(drill.p2_worker_exit, after=20)
+        site = a.build_site_from_mineral_positions((50, 50), [(50, 45)])
+        units = [types.SimpleNamespace(tag=t, pos=types.SimpleNamespace(x=x, y=45))
+                 for t, x in [(1, 52), (2, 48), (3, 49), (4, 51)]]
+        self.assertFalse(a.worker_exit_orders(state, 16, units, site))
+        self.assertFalse(a.worker_exit_report(state, 4)["confirmed"])
+        orders = a.worker_exit_orders(state, 20, units, site)
+        self.assertEqual([o["tags"] for o in orders], [[1, 4], [3, 2]])
+        self.assertEqual([o["target"] for o in orders], [[57, 56], [43, 56]])
+        for order in orders:
+            order["result"] = 1
+        self.assertFalse(a.worker_exit_report(state, 4)["confirmed"])
+        for u in units:
+            u.pos.y += 1
+        self.assertFalse(a.worker_exit_orders(state, 24, units, site))
+        self.assertTrue(a.worker_exit_report(state, 4)["confirmed"])
+        for unit in units:
+            unit.orders = [types.SimpleNamespace(ability_id=3666)]
+        self.assertFalse(a.worker_exit_orders(state, state["resume"], units, site))
+        self.assertEqual(state["mining_again"], len(units))
+        orders[0]["result"] = 2
+        self.assertFalse(a.worker_exit_report(state, 4)["confirmed"])
+        for invalid in [0, {}, {"after": True, "resume": 24, "targets": [[1, 0]]},
+                        {"after": 0, "resume": 24, "targets": [[1, 0], [1, 0]]},
+                        {"after": 0, "resume": 24, "targets": [[0, 100]]}]:
+            drill.p2_worker_exit = invalid
+            self.assertTrue(a.validate_scenarios([drill]))
+
     def test_feint_measures_withdrawal_then_releases_units_to_attack_probes(self):
         a = self.arena
         specs = a.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)

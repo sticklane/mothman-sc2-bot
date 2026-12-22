@@ -19,6 +19,7 @@ SOURCES = (
     "parallel-relocation.json",
     "parallel-transfer.json",
     "withdrawal.json",
+    "eval-loop/baneling_screen.json",
     "eval-loop/melee_defense.json",
     "eval-loop/production_fights.json",
     "eval-loop/regroup_fights.json",
@@ -234,6 +235,29 @@ def expansion(runtime, primary):
     }
 
 
+def worker_starts(arena, scenarios):
+    """Count configured mining starts. Only a live observation can confirm harvest orders."""
+    def workers(entries):
+        return sum(n for name, n, *_ in entries if arena.UNIT_IDS[name] in arena.WORKER_IDS)
+
+    counts = Counter()
+    for case in scenarios:
+        ours = workers(case.p1_units)
+        theirs = workers(case.p2_units)
+        natural = workers(case.p1_natural_units)
+        # Protect-workers fights already include their home workers in p1_units.
+        if case.home_workers and not arena.worker_raid(case):
+            ours += arena.home_worker_spawn(case.fights, case.our_race)[1]
+        total = ours + theirs + natural + workers(case.p2_natural_units)
+        if not total:
+            continue
+        mining = workers(arena.warmup_workers(case)) + natural
+        if case.use_p2_main_base:
+            mining += theirs
+        counts["all_mining" if mining == total else "mixed" if mining else "no_mining"] += 1
+    return dict(counts)
+
+
 def write(data, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     arena = arena_module()
@@ -250,6 +274,8 @@ def write(data, out):
         Counter(s.our_race for s in parsed),
         "excluded",
         len(data["excluded"]),
+        "configured worker starts",
+        worker_starts(arena, parsed),
     )
 
 
