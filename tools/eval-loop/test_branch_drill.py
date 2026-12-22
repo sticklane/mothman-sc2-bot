@@ -35,32 +35,41 @@ def response(worker, clock=drill.RELEASE):
 class Game:
     def __init__(self, fault=None):
         self.fault = fault
-        self.loads = self.position = 0
+        self.restarts = self.position = 0
         self.clock = drill.RELEASE
         self.calls = []
 
-    async def save(self):
-        self.saved = self.position
-
-    async def load(self):
-        self.loads += 1
-        self.position = self.saved
-        worker = unit(7, self.position)
-        if self.fault == "load" and self.loads == 4:
+    async def restart(self):
+        self.restarts += 1
+        self.position = 0
+        self.clock = drill.RELEASE
+        worker = unit(7)
+        if self.fault == "prefix":
             worker.weapon_cooldown = 1
-        self.clock = 0
         return response(worker, self.clock)
 
     async def advance(self, orders, count):
-        self.calls.append((self.loads, orders, count))
-        self.fallback = self.fault == "raid" and self.loads == 5
-        self.raid_orders = [self.loads] if self.fault == "raider" else []
+        self.calls.append((self.restarts, orders, count))
+        self.fallback = (
+            self.fault == "raid" and self.restarts == 3 and self.clock > drill.RELEASE
+        )
+        self.raid_orders = (
+            [self.restarts]
+            if self.fault == "raider" and self.clock > drill.RELEASE
+            else []
+        )
         self.rejected = []
-        if self.loads == 5 and self.fault == "order":
+        if self.restarts == 3 and self.clock > drill.RELEASE and self.fault == "order":
             self.rejected = [{"result": 63}]
-        self.position += sum(orders)
-        if self.fault == "move" and self.loads == 3:
+        if self.fault == "side_effect" and self.restarts >= 2:
             self.position += 1
+        self.position += sum(orders)
+        if self.fault == "move" and self.restarts == 1 and self.clock > drill.RELEASE:
+            self.position += 1
+        if self.fault == "load" and self.restarts == 2 and self.clock == drill.RELEASE:
+            self.position += 1
+        if self.fault == "prefix_order" and self.restarts:
+            self.rejected = [1]
         self.clock += count
         return response(unit(7, self.position), self.clock)
 
@@ -89,8 +98,52 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["orders"], {"before": [1], "after": [2]})
         for ticks in self.history.values():
             self.assertEqual(ticks, [drill.RELEASE + t for t in (0, 4, 8)])
-        self.assertEqual(game.calls[:2], [(0, [1], 4), (1, [], 8)])
-        self.assertEqual([cmd for _, cmd, _ in game.calls[2:]], [[1]] * 4 + [[2]] * 4)
+        self.assertEqual(result["first_order_change"], 0)
+        self.assertEqual(
+            game.calls,
+            [
+                (run, [cmd], 4)
+                for run in range(4)
+                for cmd in ((1, 1, 1) if run < 2 else (1, 2, 2))
+            ],
+        )
+
+    async def test_reject_different_common_history_before_branch(self):
+        for fault in ("prefix", "prefix_order"):
+            with (
+                self.subTest(fault=fault),
+                self.assertRaisesRegex(RuntimeError, "common prefix"),
+            ):
+                await drill.compare(Game(fault), self.controls, response(unit(7)))
+
+    async def test_from_release_records_same_build_and_delayed_divergence(self):
+        same = await drill.compare(
+            Game(),
+            lambda _, t, sides: {s: [1] for s in sides},
+            response(unit(7)),
+            from_release=True,
+        )
+        self.assertEqual(same["status"], "verified")
+        self.assertIsNone(same["first_order_change"])
+        self.assertIsNone(same["first_observed_change"])
+        changed = await drill.compare(
+            Game(), self.controls, response(unit(7)), from_release=True
+        )
+        self.assertEqual(changed["tick"], drill.RELEASE)
+        self.assertEqual(changed["first_order_change"], 4)
+        self.assertEqual(changed["first_observed_change"]["elapsed"], 8)
+
+    async def test_identical_orders_cannot_explain_different_observations(self):
+        result = await drill.compare(
+            Game("side_effect"),
+            lambda _, t, sides: {s: [] for s in sides},
+            response(unit(7)),
+            from_release=True,
+            horizon=4,
+        )
+        self.assertEqual(result["status"], "prefix_mismatch")
+        self.assertEqual(result["elapsed"], 4)
+        self.assertNotIn("first_observed_change", result)
 
     async def test_refuse_different_start_or_drift_on_either_repeat(self):
         for fault, status, side in (
@@ -113,7 +166,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             game, lambda _, t, sides: {s: [] for s in sides}, response(unit(7))
         )
         self.assertEqual(result["status"], "unchanged")
-        self.assertEqual(game.loads, 0)
+        self.assertEqual(game.restarts, 0)
 
     def test_attacker_targets_visible_worker_and_ignores_order_of_enumeration(self):
         pack = [unit(20, 1, 2, 105), unit(19, 9, 2, 105)]
@@ -196,6 +249,9 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             ["--adepts", "0"],
             ["--omit-moves"],
             ["--shade"],
+            ["--guard-start", "behind"],
+            ["--horizon", "0"],
+            ["--horizon", "7"],
             ["--guards-first"],
             ["--adepts", "3", "--no-battery"],
             ["--withdraw-hp", "10"],
@@ -237,14 +293,14 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         def frame(i, cd=0):
             guard = unit(1, i, kind=48)
             guard.weapon_cooldown = cd
-            return response(guard, drill.STEP * i)
+            return response(guard, drill.RELEASE + drill.STEP * i)
 
         class Replay:
             def __init__(self, fault=None):
                 self.calls = []
                 self.fault = fault
 
-            async def load(self):
+            async def restart(self):
                 self.calls.append([])
                 return frame(0)
 
@@ -331,12 +387,17 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(step(drill.CANCEL_AT + drill.STEP), [attack])
 
         game = drill.Game.__new__(drill.Game)
-        game.raid_age = drill.CANCEL_AT
-        game.api = Record(RequestQuickSave=object, RequestQuickLoad=object)
+        game.api = Record(RequestRestartGame=object)
+        game.spawn = [10, 20]
+        game.populate = AsyncMock(return_value=game.spawn)
         game.call = AsyncMock()
-        game.observe = AsyncMock(return_value=response(unit(7), 0))
-        await game.save()
+        game.response = response(unit(7))
+        game.release = AsyncMock()
         for _ in range(2):
             game.raid_age = drill.HORIZON
-            await game.load()
-            self.assertEqual(step(game.raid_age), [{"ability": 2594, "units": [5, 6]}])
+            await game.restart()
+            self.assertEqual(game.raid_age, 0)
+        self.assertEqual(game.release.await_count, 2)
+        game.populate.return_value = [1, 2]
+        with self.assertRaisesRegex(RuntimeError, "spawn"):
+            await game.restart()

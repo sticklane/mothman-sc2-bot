@@ -622,7 +622,7 @@ When matched duels drift before a late decision, run this short SC2 drill
 with two compiled snapshots. It uses the local arena's Acropolis map and
 Podman image. Keep output in an arena checks directory. Run once with the
 battery and once without it, then reverse the snapshot arguments to check
-for an effect of reload order.
+for an effect of run order.
 
 ```sh
 python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
@@ -664,6 +664,32 @@ check a shot. The script issues the raid much earlier than in a normal
 game. Check the influence of opening mining rules before drawing a
 conclusion about a ladder loss.
 
+### How does initial positioning affect survival?
+
+Use `--from-release` to measure 400 loops from the appearance
+of the attackers. Passing the same build twice gives a control even
+when it never changes an order. Require matching traces for that control.
+Change one setting between runs, then check both spawn directions.
+
+```sh
+for formation in front split side behind; do
+  python3 -B tools/eval-loop/branch_drill.py "$baseline" "$baseline" \
+    --seed 1873013 --adepts 3 --shade --guards-first --from-release \
+    --guard-start "$formation" > "$out/$formation.json"
+done
+```
+
+The default puts both Marines four tiles toward the approach. The other
+starts put one on each flank, both beside the Command Center or both
+behind it. Check actual `guards` positions at elapsed zero. SC2 resolves
+collisions at spawn. Compare the first damage taken, first volley,
+guard survival, surviving workers and income. Repeat with seed 1155284125
+and remove `--guards-first` to test an attacker that ignores the guards.
+Use `--horizon 960` to follow the fight for the duration of the E03
+defense drill. Measure both builds over the same window. A worker alive
+with one health at loop 400 can die before it returns any minerals.
+Check `scvs` and the mineral bank again at the end.
+
 ### What happens when the attackers focus the defenders?
 
 Add `--guards-first` to either Adept run. Each attack order targets the
@@ -688,16 +714,15 @@ step toward the attacking Adepts that exposes a defender to another shot.
 The [controller test](../../tests/squad-micro-test.rkt) compares this
 with a real melee unit behind the same defenders and a grenade nearby.
 
-SC2 resets the clock on reload. The runner restores the elapsed raid
-time so the cancel order stays at the same point in the fight. When the
-save precedes cancellation, check for ability 2594 at `tick + elapsed`
-equal to 256. Inspect both the order and the following observations.
+The runner repeats the cast from the start of the raid. For traces
+covering loop 256, check for ability 2594 at that loop and follow the
+shades on the next observations. Add `tick` and `elapsed` for the loop.
 
 ### Did one step interrupt fire?
 
 To test whether a specific step interrupted fire, append `--omit-moves`
-to either Adept command. For each Marine-only Move after the controllers
-diverge, the runner reloads twice. It removes only that order, replays
+to either Adept command. For each Marine-only Move in the measured
+window the runner restarts twice. It removes only that order, replays
 later friendly orders unchanged and lets the scripted attackers react.
 The prefix must match the recorded observations and command results.
 A clock, state or command mismatch fails the replay.
@@ -717,18 +742,24 @@ issue the same later orders. Test a proposed rule in fresh paired fights.
 
 ### What does the comparison verify?
 
-Both bots see the same observations until their unit commands differ.
-At that point SC2 saves the fight and both runtimes retain their history.
-The first load is a warmup because it can change subsequent movement.
-Each bot continues for 400 loops from a separate reload. The runner
-restores the clock for the controller and replays each arm's orders once
-more. Every four loops it checks the mineral bank and visible player
-units, including positions, health, shields, weapon cooldowns and orders.
-The repeat must reproduce the scripted attacker's orders, the fallback
-flag and rejected commands. Hidden engine state is unobserved.
+The baseline plays without interruption. SC2 restarts the seeded game
+for the candidate and for a replay of each recorded command stream.
+The runner rebuilds the fixture and checks the original spawn, warmup,
+clock and common orders before each comparison. Every four loops it
+compares the mineral bank and visible player units, including positions,
+health, shields, weapon cooldowns and orders. The repeats must match the
+scripted attacker's orders, fallback flag and rejected commands. Hidden
+engine state is unobserved.
 
-The `tick` field marks the first different controller order. For verified
-runs, add `first_observed_change.elapsed` to that tick to get the first
+Use reports marked `replay=restart`. Older quicksave reports can repeat
+the same error in both runs. In an Adept raid the Marines' retreat at
+loop 152 was accepted after loading but the Marines remained stationary.
+With uninterrupted play the Marines moved by loop 156. Rerun affected
+comparisons before using them to select a controller.
+
+By default `tick` marks the first different order. With `--from-release`
+it marks the start of the raid. Add `first_order_change` for the first
+different command, or `first_observed_change.elapsed` for the first
 different sampled state. Check `changed_tags` and `minerals_changed` before
 attributing a loss to the first command. A null result means every sampled
 state matched. Another command may have intervened before a delayed

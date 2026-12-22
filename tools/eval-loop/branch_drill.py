@@ -1,7 +1,8 @@
-"""Run two frozen controllers up to their first different order in one SC2 raid.
+"""Compare two frozen controllers in a seeded SC2 raid.
 
-SC2 quick saves work here in a single-player fixture. Replay both command
-streams after reloading to test reproducibility before comparing outcomes.
+Play through the baseline uninterrupted. Restart the seeded game for
+the candidate and both repeats. Check that the same commands reproduce
+the observed states, including the common history before divergence.
 This measures a short tactical response, not ladder strength.
 """
 
@@ -70,7 +71,7 @@ def visible(obs, owner, kind):
 
 
 def state(obs):
-    """Ignore the engine clock reset and enumeration order. Keep exact values."""
+    """The caller checks the clock. Ignore enumeration order. Keep exact values."""
     units = sorted(
         (
             u.tag,
@@ -150,7 +151,7 @@ def raid_order(obs, case=DEFAULT, retreat=None):
     orders = []
     if case.withdraw_hp:
         # The healthier attackers keep pressuring the line. Use current
-        # HP so the decision is reproducible across QuickLoad boundaries.
+        # HP so the decision is reproducible on replay.
         leaving = sorted(u.tag for u in pack if u.health + u.shield <= case.withdraw_hp)
         if leaving:
             x, y = retreat
@@ -186,19 +187,54 @@ def raid_step(obs, case, retreat, base, age):
     return orders
 
 
-async def compare(game, controllers, response, case=DEFAULT, *, omissions=False):
+def command_results(game):
+    return {
+        "rejected": game.rejected,
+        "raid_orders": game.raid_orders,
+        "raid_fallback": game.fallback,
+    }
+
+
+async def replay_prefix(game, prefix):
+    response = await game.restart()
+    for i, (expected, orders, actions) in enumerate(prefix):
+        tick = RELEASE + i * STEP
+        obs = response.observation.observation
+        if obs.game_loop != tick or state(obs) != expected:
+            raise RuntimeError(f"common prefix state mismatch at {tick}")
+        response = await game.advance(orders, STEP)
+        if command_results(game) != actions:
+            raise RuntimeError(f"common prefix order mismatch at {tick}")
+    return response
+
+
+async def compare(
+    game,
+    controllers,
+    response,
+    case=DEFAULT,
+    *,
+    omissions=False,
+    from_release=False,
+    horizon=None,
+):
     """Continue matching controllers from the same observations and runtime history."""
+    if horizon is None:
+        horizon = HORIZON
     controls = ("before", "after")
+    prefix = []
     rejected = []
     for tick in range(RELEASE, RELEASE + 720, STEP):
         initial = controllers(response, tick, controls)
         if response.observation.observation.game_loop != tick:
-            raise RuntimeError("drill clock drifted before the save")
-        if initial["before"] != initial["after"]:
+            raise RuntimeError("drill clock drifted in common prefix")
+        if from_release or initial["before"] != initial["after"]:
             break
         if not visible(response.observation.observation, 1, case.worker):
             return {"status": "unchanged", "rejected": rejected}
+        previous = state(response.observation.observation)
         response = await game.advance(initial["before"], STEP)
+        prefix.append((previous, initial["before"], command_results(game)))
         if game.rejected:
             rejected.append([tick, game.rejected])
     else:
@@ -213,24 +249,20 @@ async def compare(game, controllers, response, case=DEFAULT, *, omissions=False)
         "trace": {},
     }
     checkpoint = state(obs)
-    await game.save()
-    # The first load can reproduce the initial observation but change
-    # movement on the next step. Prime the engine before scoring either arm.
-    await game.load()
-    await game.advance([], HORIZON)
-    # SC2 can accept a different command without changing the next
-    # observation. Compare the two arms only after verifying each repeat.
+    # QuickLoad can swallow the order issued on its first tick. Compare
+    # every restart with the uninterrupted run, including its first move.
     histories = {}
     for side in controls:
         frames = []
         actions = []
         trace = result["trace"][side] = []
         for repeat in (False, True):
-            response = await game.load()
-            for elapsed in range(0, HORIZON + STEP, STEP):
+            if repeat or side != "before":
+                response = await replay_prefix(game, prefix)
+            for elapsed in range(0, horizon + STEP, STEP):
                 obs = response.observation.observation
-                if obs.game_loop != elapsed:
-                    raise RuntimeError("drill clock drifted after reload")
+                if obs.game_loop != tick + elapsed:
+                    raise RuntimeError("drill clock drifted during raid")
                 current = state(obs)
                 if elapsed == 0 and current != checkpoint:
                     return dict(
@@ -244,7 +276,7 @@ async def compare(game, controllers, response, case=DEFAULT, *, omissions=False)
                         )
                 else:
                     frames.append(current)
-                if elapsed == HORIZON:
+                if elapsed == horizon:
                     break
                 if not repeat:
                     out = (
@@ -255,10 +287,8 @@ async def compare(game, controllers, response, case=DEFAULT, *, omissions=False)
                     actions.append(out[side])
                 response = await game.advance(actions[index], STEP)
                 if repeat:
-                    if (
-                        trace[index]["rejected"] != game.rejected
-                        or trace[index]["raid_fallback"] != game.fallback
-                        or trace[index]["raid_orders"] != game.raid_orders
+                    if any(
+                        trace[index][k] != v for k, v in command_results(game).items()
                     ):
                         return dict(
                             result, status="order_mismatch", side=side, elapsed=elapsed
@@ -277,14 +307,23 @@ async def compare(game, controllers, response, case=DEFAULT, *, omissions=False)
                     )
         histories[side] = frames
         result[side] = dict(summary(obs, case), **details(obs, case))
-    result["first_observed_change"] = first_change(
-        histories["before"], histories["after"]
-    )
+    result["first_order_change"] = None
+    for a, b in zip(result["trace"]["before"], result["trace"]["after"], strict=True):
+        if a["orders"] != b["orders"]:
+            result["first_order_change"] = a["elapsed"]
+            break
+        if a != b:
+            return dict(result, status="prefix_mismatch", elapsed=a["elapsed"])
+    change = first_change(histories["before"], histories["after"])
+    first = result["first_order_change"]
+    if change and (first is None or change["elapsed"] <= first):
+        return dict(result, status="prefix_mismatch", elapsed=change["elapsed"])
+    result["first_observed_change"] = change
     if omissions:
         result["move_window"] = MOVE_WINDOW
         result["omissions"] = {
             side: await omit_moves(
-                game, case, result["trace"][side], histories[side], result[side]
+                game, case, result["trace"][side], histories[side], result[side], prefix
             )
             for side in controls
         }
@@ -312,14 +351,16 @@ def movement_outcome(rows, tags):
     }
 
 
-async def replay_omission(game, case, trace, frames, start, cut, stop):
+async def replay_omission(game, case, trace, frames, start, cut, stop, prefix):
     """Keep later friendly commands fixed. Let the scripted attackers react."""
-    response = await game.load()
+    response = await replay_prefix(game, prefix)
     branch, states = [], []
     for i in range(stop + 1):
         obs = response.observation.observation
         current = state(obs)
-        if obs.game_loop != STEP * i or (i <= start and current != frames[i]):
+        if obs.game_loop != RELEASE + STEP * (len(prefix) + i) or (
+            i <= start and current != frames[i]
+        ):
             raise RuntimeError(f"omission prefix or clock mismatch at {i * STEP}")
         if i >= start:
             states.append(current)
@@ -331,11 +372,7 @@ async def replay_omission(game, case, trace, frames, start, cut, stop):
         if i == start:
             orders = orders[:cut] + orders[cut + 1 :]
         response = await game.advance(orders, STEP)
-        actions = {
-            "rejected": game.rejected,
-            "raid_orders": game.raid_orders,
-            "raid_fallback": game.fallback,
-        }
+        actions = command_results(game)
         if i >= start:
             branch[-1].update(actions)
         elif any(row[key] != value for key, value in actions.items()):
@@ -350,7 +387,7 @@ def first_rejection(rows):
     return None
 
 
-async def omit_moves(game, case, trace, frames, final):
+async def omit_moves(game, case, trace, frames, final, prefix=()):
     """Replay each guard-only Move separately, twice, over a fixed window."""
     trials = []
     for start, row in enumerate(trace):
@@ -372,7 +409,7 @@ async def omit_moves(game, case, trace, frames, final):
             if rejection := first_rejection(original):
                 trial.update(status="rejected_original", rejection=rejection)
                 continue
-            args = game, case, trace, frames, start, cut, stop
+            args = game, case, trace, frames, start, cut, stop, prefix
             first = await replay_omission(*args)
             if first != await replay_omission(*args):
                 raise RuntimeError(
@@ -457,14 +494,9 @@ def controller(build, root, case):
 
 def drive(root, clients):
     def step(response, tick, sides):
-        # QuickLoad resets the game clock. Restore the monotone controller
-        # time on the observation file, never in the actual SC2 instance.
-        saved = response.observation.observation.game_loop
-        try:
-            response.observation.observation.game_loop = tick
-            (root / f"{tick}.pb").write_bytes(response.SerializeToString())
-        finally:
-            response.observation.observation.game_loop = saved
+        if response.observation.observation.game_loop != tick:
+            raise RuntimeError("controller clock mismatch")
+        (root / f"{tick}.pb").write_bytes(response.SerializeToString())
         for side in sides:
             print(tick, file=clients[side].stdin, flush=True)
         return {side: json.loads(clients[side].stdout.readline()) for side in sides}
@@ -494,18 +526,13 @@ class Game:
         self.response = await self.call(observation=self.api.RequestObservation())
         return self.response
 
-    async def save(self):
-        self.saved_age = self.raid_age
-        await self.call(quick_save=self.api.RequestQuickSave())
-
-    async def load(self):
-        # SC2 resets the clock on reload. The raid keeps its original timeline.
-        self.raid_age = self.saved_age
-        await self.call(quick_load=self.api.RequestQuickLoad())
-        response = await self.observe()
-        if response.observation.observation.game_loop != 0:
-            raise RuntimeError("unexpected clock after reload")
-        return response
+    async def restart(self):
+        await self.call(restart_game=self.api.RequestRestartGame())
+        self.raid_age = 0
+        if await self.populate() != self.spawn:
+            raise RuntimeError("restart changed spawn")
+        await self.release()
+        return self.response
 
     async def send(self, commands, bot_count=None):
         from s2clientprotocol import raw_pb2
@@ -586,7 +613,6 @@ class Game:
 
     async def setup(self, args, root):
         from s2clientprotocol import common_pb2 as c
-        from s2clientprotocol import debug_pb2 as d
 
         s = self.api
         create = s.RequestCreateGame(
@@ -624,6 +650,17 @@ class Game:
             (root / f"{name}.pb").write_bytes(
                 (await self.call(**request)).SerializeToString()
             )
+        self.guard_start = args.guard_start
+        self.no_battery = args.no_battery
+        self.spawn = await self.populate()
+        return self.spawn
+
+    async def populate(self):
+        from s2clientprotocol import common_pb2 as c
+        from s2clientprotocol import debug_pb2 as d
+
+        s = self.api
+        case = self.case
         (hall,) = visible(
             (await self.observe(STEP)).observation.observation, 1, case.hall
         )
@@ -643,10 +680,17 @@ class Game:
             debug=s.RequestDebug(debug=[d.DebugCommand(game_state=d.control_enemy)])
         )
         if case.worker == SCV:
-            defenses = [spawn(MARINE, 2, 4, 0), spawn(SCV, 4, -3, 0)]
+            formations = {
+                "front": [(2, 4, 0)],
+                "split": [(1, 1, -3), (1, 1, 3)],
+                "side": [(2, 0, 4)],
+                "behind": [(2, -4, 0)],
+            }
+            defenses = [spawn(MARINE, *pos) for pos in formations[self.guard_start]]
+            defenses.append(spawn(SCV, 4, -3, 0))
         else:
             defenses = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
-            if not args.no_battery:
+            if not self.no_battery:
                 defenses.append(spawn(1910, 1, 2, 0))
             defenses.extend([spawn(311, 1, 4, 0), spawn(74, 2, 3, 1)])
         await self.call(debug=s.RequestDebug(debug=defenses))
@@ -678,6 +722,56 @@ class Game:
         )
         return [x, y]
 
+    async def release(self, step=None, clients=None):
+        case = self.case
+        if step is not None:
+            self.setup_states = []
+        for tick in range(2 * STEP, RELEASE, STEP):
+            obs = self.response.observation.observation
+            if obs.game_loop != tick:
+                raise RuntimeError("setup clock mismatch")
+            if step is not None:
+                self.setup_states.append(state(obs))
+                step(self.response, tick, clients)
+            elif state(obs) != self.setup_states[tick // STEP - 2]:
+                raise RuntimeError(f"setup state mismatch at {tick}")
+            if tick == RELEASE - STEP:
+                await self.call(debug=self.wave)
+            await self.observe(STEP)
+        obs = self.response.observation.observation
+        expected = (
+            {SCV: 16, MARINE: 2, case.hall: 1}
+            if case.worker == SCV
+            else {
+                PROBE: 12,
+                74: 2,
+                311: 1,
+                59: 1,
+                60: 1,
+                62: 1,
+                72: 1,
+                1910: int(not self.no_battery),
+            }
+        )
+        if (
+            obs.game_loop != RELEASE
+            or len(visible(obs, 2, case.attacker)) != case.count
+            or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
+        ):
+            raise RuntimeError("incomplete starting roster or release clock")
+        if case.shade:
+            tags = sorted(u.tag for u in visible(obs, 2, ADEPT))
+            await self.send(
+                [
+                    {
+                        "ability": CAST_SHADE,
+                        "units": tags,
+                        "x": self.base[0],
+                        "y": self.base[1],
+                    }
+                ]
+            )
+
 
 async def run(args, root):
     import aiohttp
@@ -703,47 +797,16 @@ async def run(args, root):
                     for name in ("before", "after")
                 }
                 step = drive(root, clients)
-                for tick in range(2 * STEP, RELEASE, STEP):
-                    step(game.response, tick, clients)
-                    if tick == RELEASE - STEP:
-                        await game.call(debug=game.wave)
-                    await game.observe(STEP)
-                obs = game.response.observation.observation
-                expected = (
-                    {SCV: 16, MARINE: 2, case.hall: 1}
-                    if case.worker == SCV
-                    else {
-                        PROBE: 12,
-                        74: 2,
-                        311: 1,
-                        59: 1,
-                        60: 1,
-                        62: 1,
-                        72: 1,
-                        1910: int(not args.no_battery),
-                    }
-                )
-                if (
-                    obs.game_loop != RELEASE
-                    or len(visible(obs, 2, case.attacker)) != case.count
-                    or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
-                ):
-                    raise RuntimeError("incomplete starting roster or release clock")
-                if case.shade:
-                    tags = sorted(u.tag for u in visible(obs, 2, ADEPT))
-                    await game.send(
-                        [
-                            {
-                                "ability": CAST_SHADE,
-                                "units": tags,
-                                "x": game.base[0],
-                                "y": game.base[1],
-                            }
-                        ]
-                    )
+                await game.release(step, clients)
                 return dict(
                     await compare(
-                        game, step, game.response, case, omissions=args.omit_moves
+                        game,
+                        step,
+                        game.response,
+                        case,
+                        omissions=args.omit_moves,
+                        from_release=args.from_release,
+                        horizon=args.horizon,
                     ),
                     spawn=start,
                 )
@@ -791,6 +854,11 @@ def launch(args):
         cmd.extend(["--lings", str(args.lings)])
     if args.no_battery:
         cmd.append("--no-battery")
+    cmd.extend(["--horizon", str(args.horizon)])
+    if args.from_release:
+        cmd.append("--from-release")
+    if args.guard_start:
+        cmd.extend(["--guard-start", args.guard_start])
     if args.guards_first:
         cmd.append("--guards-first")
     if args.shade:
@@ -798,7 +866,9 @@ def launch(args):
     if args.omit_moves:
         cmd.append("--omit-moves")
     data = subprocess.check_output(
-        cmd, text=True, timeout=600 if args.omit_moves else 150
+        cmd,
+        text=True,
+        timeout=(600 if args.omit_moves else 150) * max(1, args.horizon / HORIZON),
     )
     return dict(json.loads(data), before_build=str(before), after_build=str(after))
 
@@ -841,7 +911,29 @@ def main():
         action="store_true",
         help="Focus Marines while visible, then attack SCVs (requires --adepts)",
     )
+    parser.add_argument(
+        "--from-release",
+        action="store_true",
+        help="Start scoring at raid release even when the controllers agree",
+    )
+    parser.add_argument(
+        "--guard-start",
+        choices=("front", "split", "side", "behind"),
+        help="Starting formation relative to the town hall (requires --adepts)",
+    )
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        default=HORIZON,
+        help="Measured loops after the comparison starts (default 400)",
+    )
     args = parser.parse_args()
+    if args.horizon <= 0 or args.horizon % STEP:
+        parser.error("--horizon requires a positive multiple of four loops")
+    if args.guard_start and args.adepts is None:
+        parser.error("--guard-start requires --adepts")
+    if args.adepts is not None and not args.guard_start:
+        args.guard_start = "front"
     if args.guards_first and args.adepts is None:
         parser.error("--guards-first requires --adepts")
     if args.shade and args.adepts is None:
@@ -878,9 +970,18 @@ def main():
             finally:
                 engine.terminate()
                 engine.wait(timeout=10)
-        result.update(seed=args.seed, horizon=HORIZON)
+        result.update(
+            seed=args.seed,
+            horizon=args.horizon,
+            replay="restart",
+            from_release=args.from_release,
+        )
         if args.adepts is not None:
-            result.update(adepts=args.adepts, withdraw_hp=args.withdraw_hp)
+            result.update(
+                adepts=args.adepts,
+                withdraw_hp=args.withdraw_hp,
+                guard_start=args.guard_start,
+            )
             if args.guards_first:
                 result.update(guards_first=True)
             if args.shade:
