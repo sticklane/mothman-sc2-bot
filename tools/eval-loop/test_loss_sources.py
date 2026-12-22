@@ -4,10 +4,28 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from loss_sources import loss_sources
+from loss_sources import loss_sources, production
+from pro_losses import attacks
 
 
 class TestLossSources(unittest.TestCase):
+    def test_modes_reused_tags_and_offensive_timeline(self):
+        births = [
+            [5, True, "SiegeTank", 1, 4, 7],
+            [6, True, "SiegeTankSieged", 1, None, None],
+            [7, False, "Probe", 2, 2, 6],
+            [8, True, "SiegeTank", 1, 4, 7],
+        ]
+        self.assertEqual(production(births, ours=False), {"Probe": [157]})
+        row = attacks({"births": births, "deaths": [
+            [10, False, "Probe", "SiegeTankSieged"],
+            [9, True, "SCV", "Zealot"],
+            [10, False, "Stalker", "SiegeTank"],
+            [5, False, "Probe", "SiegeTank"],
+        ]})
+        self.assertEqual(row["seen"], {"SiegeTank": [112, 179]})
+        self.assertEqual(row["events"], {"SiegeTank": [[112, 50, 1, 1], [224, 225, 1, 2]]})
+
     def test_twelve_lings_die_at_once_in_the_mine_drill(self):
         deaths = [
             [265 / 22.4, True, "Zergling", "WidowMineBurrowed", 78, 88, 0, 0, tag]
@@ -227,6 +245,26 @@ big.threats.first_base=649/22.4
 assert.match(baseTiming(big,span),/^After/)
 big.threats.first_base=681/22.4
 assert.match(baseTiming(big,span),/^Before/)
+const opts={seconds:60,metric:'value',start:0,count:7,half:5,year:2025}
+const context={opening:'Gateway first',matchup:'TvP',end:8000}
+const events={Marine:[[1343,25,0,1],[1344,50,1,1],[6720,100,2,2,50,40]]}
+const us={...context,threats:{sources:{Marine:{timeline:events.Marine}}},
+ seen:{Marine:[1200,3000]},attacks:{seen:{Marine:[1000]},events:{}}}
+const refs=[{...context,key:'x',year:2025,side:1,events:{},seen:{Marine:[10]}},
+ {...context,key:'x',year:2025,side:2,matchup:'PvT',events,seen:{Marine:[10]}}]
+const cells=lossGrid([us],refs,opts).lines[0].cells
+assert.deepEqual(cells.map(c=>c.total),[25,50,0,0,0,100,0])
+assert.equal(cells[5].gap,50)
+assert.equal(cells[6].gap,null)
+const off=lossGrid([us],refs,{...opts,attack:true,metric:'workers'})
+assert.equal(off.lines[0].cells[5].gap,1)
+assert.deepEqual(off.cases.find(c=>c.i===5).pro.point,[50,40])
+assert.equal(lossGrid([us],refs,{...opts,year:2026}).lines[0].cells[5].gap,null)
+const sizes=lossGrid([us],refs,{...opts,sizeMatch:true})
+assert.equal(sizes.lines[0].cells[1].matched,1)
+assert.equal(sizes.lines[0].cells[5].gap,null)
+assert.equal(sizes.unmatched[0].bot.built,2)
+assert.equal(lossGrid([us],[{...refs[0],opening:'Forge first'}],opts).cases.length,0)
 """,
             ],
             check=True,

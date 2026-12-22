@@ -14,7 +14,8 @@ from pathlib import Path
 import friendly_fire
 from clips import WORKERS, _streams
 from decision_mining import contact_type, extract
-from loss_sources import loss_sources
+from loss_sources import loss_sources, production
+from pro_losses import attacks, references as pro_losses
 from play_review import FPS, HALLS, OMIT, encode, parse, profile, save
 from production_commands import bursts, review_orders
 from situations import RADIUS, STATIC, WINDOW, shade_raids
@@ -610,6 +611,9 @@ def analyze(row, game, decisions, *, income=None):
     summary["low_minerals"] = len(mineral_runs)
     halls = list(hall_losses(row, game, side))
     summary["threats"] = loss_sources(row["deaths"], halls)
+    summary["attacks"] = attacks(row)
+    summary["seen"] = production(row.get("births", []), ours=False)
+    summary["end"] = game.get("end", round(summary["sec"] * FPS))
     summary["halls_destroyed"] = sum(not h["ours"] and h["killer"] is not None for h in halls)
     summary["uncredited_halls"] = [
         sum(h["ours"] == ours and h["killer"] is None for h in halls)
@@ -865,6 +869,7 @@ def publish(root):
         "production_review",
         "production_commands",
         "loss_sources",
+        "pro_losses",
         "friendly_fire",
         "decision_mining",
         "situations",
@@ -914,7 +919,8 @@ def publish(root):
     )
     incomplete = sum(bool(r.get("command_error")) for r in reviewed)
     verified = {r["id"]: r["verified_losses"] for r in reviewed}
-    index = {"games": reviewed, "errors": errors, "coverage": coverage, "gaps": gaps}
+    reference = pro_losses(root.parent / "eval-loop/runtime/play", root / "pro-loss-cache")
+    index = {"pro": reference, "games": reviewed, "errors": errors, "coverage": coverage, "gaps": gaps}
     save(folder / "index.json", encode(index))
     save(folder / "index.html", template.replace("/*DATA*/", encode(index)))
     print(

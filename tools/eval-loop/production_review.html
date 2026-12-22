@@ -13,6 +13,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:.6em;flex-w
 .comparisons button[aria-pressed=true]{background:#74e5c6;color:#142432}
 .comparisons button[aria-pressed=true]::after{content:" ×"}
 .comparisons button:disabled{opacity:.65;cursor:default}
+#histogram{background:#13222f;padding:clamp(10px,2vw,22px);border-radius:12px;margin:1em 0}
+#histogram h2{margin:0 0 .5em}.hist-options,.hist-nav{display:flex;flex-wrap:wrap;gap:.65rem;align-items:center}
+.hist-options label{color:#b9d1e2;font-size:.9rem}.hist-options select{display:block;margin-top:4px;color:white;border-radius:5px}
+.hist-nav{margin-top:1rem}.hist-nav button:disabled{opacity:.4}.hist-key b{color:#74e5c6}.hist-key b+b{color:#ffa876}
+.hist-graph svg{display:block;min-width:870px;width:100%}.hist-graph [data-cell]{cursor:pointer}.hist-graph [data-cell]:is(:focus,:hover){filter:brightness(1.6)}
+.hist-detail{min-height:4.7em}.hist-cases td{min-width:7.5em}
+@media(max-width:600px){.hist-options label{flex:1 0 42%;min-width:0}.hist-options select{width:100%}.hist-nav{font-size:.88rem}}
 </style>
 <body><small>MOTHMAN / PRODUCTION REVIEW</small><main></main>
 <script>
@@ -238,6 +245,246 @@ function threats(rows,game){
   '<details id="sources"'+(game?' open':'')+'><summary>Enemy sources and their costliest interval</summary><p>'+notes+'</p>'+
   table(['Enemy',game?'What we lost':'Games with kills','Total kills','Units','Buildings','Workers','Workers before first base loss','Resources','Early resources','Costliest 30s · cost'],list)+excluded+'</details>'
 }
+// Compare like matchups and opposing openings at the same game clock.
+// Weight each death before binning. Rebinning cannot change its score.
+function lossGrid(rows,pros,opt){
+ const step=opt.seconds*112/5,slot={value:1,workers:2,kills:3}[opt.metric]
+ const decay=opt.half?Math.LN2/(opt.half*60*22.4):0
+ const groups=new Map(),names=new Set()
+ const key=g=>JSON.stringify([g.matchup,g.opening])
+ const lookup=new Map(pros.map(p=>[p.key+':'+p.side,p]))
+ function profile(g,pro){
+  const from=pro?(opt.attack?lookup.get(g.key+':'+(3-g.side)):g):(opt.attack?g.attacks:g)
+  if(!from)return
+  const bins=new Map()
+  const events=from.events||Object.fromEntries(Object.entries(g.threats?.sources||{}).map(([k,s])=>[k,s.timeline||[]]))
+  for(const [name,hits] of Object.entries(events)){
+   const series=new Map()
+   for(const [tick,...values] of hits){
+    const v=values[slot-1],i=Math.floor(tick/step)
+    if(!v||i<opt.start||i>=opt.start+opt.count)continue
+    if(!series.has(i))series.set(i,{raw:0,weight:0,first:tick,point:values.slice(3)})
+    const b=series.get(i)
+    b.raw+=v
+    b.weight+=v*Math.exp(-tick*decay)
+   }
+   if(series.size){names.add(name);bins.set(name,series)}
+  }
+  return {g,bins,seen:from.seen||{}}
+ }
+ for(const g of rows){
+  const k=key(g)
+  if(!groups.has(k))groups.set(k,[[],[]])
+  const r=profile(g,false)
+  if(r)groups.get(k)[0].push(r)
+ }
+ for(const p of pros){
+  const pair=groups.get(key(p))
+  if(!pair||p.year<opt.year||p.opening==='Unknown')continue
+  const r=profile(p,true)
+  if(r)pair[1].push(r)
+ }
+ const lines=[],cases=[],unmatched=[]
+ for(const name of names){
+  const cells=[]
+  for(let i=opt.start;i<opt.start+opt.count;i++){
+   const first=i*step,last=first+step
+   let n=0,total=0,score=0,matched=0,pn=0,base=0,reference=0,rawReference=0
+   let made=0,proMade=0,proAll=0,all=0
+   const examples=[]
+   function split(pair){
+    const bands=new Map()
+    for(const [side,list] of pair.entries()){
+     for(const r of list){
+      if((r.g.end??r.g.sec*22.4)<first)continue
+      const hit=r.bins.get(name)?.get(i)
+      const starts=r.seen[name]||[]
+      let built=0
+      while(built<starts.length&&starts[built]<last)built++
+      const produced=!!hit||built>0
+      if(side){proAll++;if(produced)proMade++}
+      else{all++;if(produced)made++}
+      if(opt.sizeMatch ? !built : opt.exposed&&!produced)continue
+      const band=opt.sizeMatch?Math.floor(Math.log2(built)):0
+      if(!bands.has(band))bands.set(band,[[],[]])
+      bands.get(band)[side].push({g:r.g,hit,built,bins:r.bins})
+     }
+    }
+    return bands.values()
+   }
+   for(const pair of groups.values())for(const [ours,theirs] of split(pair)){
+    function sample(list){
+     let count=0,weight=0,raw=0,hi=null
+     for(const {g,hit,built,bins} of list){
+      count++
+      if(hit){weight+=hit.weight;raw+=hit.raw}
+      const w=hit?.weight||0
+      if(!hi||hi.weight<w)hi={g,built,bins,point:hit?.point,weight:w,raw:hit?.raw||0,tick:hit?.first??first}
+     }
+     return {count,weight,raw,hi}
+    }
+    const a=sample(ours)
+    if(!a.count)continue
+    const p=sample(theirs)
+    n+=a.count;total+=a.raw;score+=a.weight
+    if(!p.count){
+     if(a.weight&&name!=='?')unmatched.push({name,i,bot:a.hi})
+     continue
+    }
+    matched+=a.count;pn+=p.count
+    base+=a.weight;reference+=p.weight*a.count/p.count
+    rawReference+=p.raw*a.count/p.count
+    // Require an actual excess over the strongest same-window result.
+    const high=opt.attack?p:a,low=opt.attack?a:p
+    if(name!=='?'&&high.hi.weight>low.hi.weight){
+     const example={name,i,first,delta:high.hi.weight-low.hi.weight,bot:a.hi,pro:p.hi,
+      proMax:p.hi.raw,proN:p.count,botN:a.count,botMax:a.hi.raw}
+     examples.push(example)
+     cases.push(example)
+    }
+   }
+   const mean=n?score/n:null,peer=matched?reference/matched:null
+   const gap=matched?(opt.attack?reference-base:base-reference)/matched:null
+   cells.push({name,i,mean,peer,gap,n,total,matched,pn,made,proMade,proAll,all,
+    matchedMean:matched?base/matched:null,rawReference:matched?rawReference/matched:null,
+    examples:examples.sort((a,b)=>b.delta-a.delta)})
+  }
+  if(cells.some(c=>c.mean||c.peer))lines.push({name,cells})
+ }
+ cases.sort((a,b)=>b.delta-a.delta)
+ return {lines,cases,unmatched}
+}
+function mountLossChart(root,reference){
+ const fmt=n=>n==null?'No match':n.toLocaleString('en-US',{maximumFractionDigits:2})
+ const select=(label,id,values)=>'<label>'+label+'<select id="hist-'+id+'">'+values.map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('')+'</select></label>'
+ root.innerHTML='<h2>When do we lose more or kill less?</h2>'+
+ '<div class="hist-options">'+select('View','side',[[0,'Defense'],[1,'Offense']])+
+ select('Measure','metric',[['value','Minerals + gas'],['workers','Workers killed'],['kills','All priced kills']])+
+ select('Half-life','half',[[5,'5 min'],[2,'2 min'],[10,'10 min'],[0,'No weighting']])+
+ select('Bin width','size',[[60,'1 min'],[30,'30 sec'],[120,'2 min'],[300,'5 min']])+
+ select('Pro games','year',[[2025,'2025 + 2026'],[2024,'Include 2024']])+
+ select('Compare','exposure',[[0,'All games in window'],[1,'Type present by bin end'],[2,'Similar production']])+
+ select('Chart','view',[['pair','3D bars'],['gap','Gap heatmap']])+
+ '<label>Unit or building<select id="hist-type"></select></label></div>'+
+ '<div class="hist-nav"><button data-page="-1" aria-label="Earlier bins">Earlier</button> <strong></strong> <button data-page="1" aria-label="Later bins">Later</button></div>'+
+ '<p class="hist-key"><b>■ Mothman</b> <b>■ Pro</b> <span></span></p>'+
+ '<section class="hist-graph"></section><article class="hist-detail" aria-live="polite"></article>'+
+ '<h3 class="hist-title"></h3><div class="hist-cases"></div>'+
+ '<details><summary>How the comparison works</summary><p>Each death counts once, by credited killer. The score is the raw amount multiplied by ½ raised to elapsed minutes divided by the half-life. At five minutes with a five-minute half-life, a 100-resource loss scores 50. This estimates urgency. It does not measure army or economy share.</p>'+
+ '<p>Bars show means per perspective that reached the bin, including zeros. Pros face the same race and opposing opening as the filtered bots. For each bin we weight pro averages by our numbers in those groups. Unmatched strata are excluded from pairs. A dot in place of a pro bar means no match, and the bot bar then uses all eligible games. Only the bot side is filtered by outcome. Mirror games may supply two perspectives. The presence filter uses tracker starts, morphs or credited kills. Similar production requires recorded starts or morphs by bin end and compares counts in ranges of 1, 2–3, 4–7, 8–15 and so on. Opening units at game start are excluded from production. These counts cannot tell us how many survived or joined a particular fight. Patches can differ.</p>'+
+ '<p>Examples rank the largest weighted single-game excess over the other group’s highest score for that opening and time. A small sample cannot establish a weakness. Unknown sources remain in totals and are excluded from examples. Same window shows other credited killers in the same game and time bin. They may have acted at different places or times. Select a pro kill to inspect its location.</p></details>'
+ const $=id=>root.querySelector('#hist-'+id)
+ const initial=new URLSearchParams(location.search)
+ if(initial.get('side')==='offense')$('side').value='1'
+ if(initial.get('metric')==='workers')$('metric').value='workers'
+ let rows=[],start=0
+ const count=12
+ function draw(){
+  const attack=+$('side').value===1,seconds=+$('size').value
+  const o={attack,seconds,start,count,year:+$('year').value,half:+$('half').value,metric:$('metric').value,exposed:!!+$('exposure').value,sizeMatch:+$('exposure').value===2}
+  const grid=lossGrid(rows,reference.games,o)
+  const pair=$('view').value==='pair'
+  const prev=$('type').value
+  const eligible=grid.lines
+  const rank=l=>Math.max(...l.cells.map(c=>pair?Math.max(c.matchedMean??c.mean??0,c.peer||0):Math.abs(c.gap||0)))
+  const ordered=eligible.sort((a,b)=>rank(b)-rank(a)||a.name.localeCompare(b.name))
+  $('type').innerHTML='<option value="">Top 7 types</option>'+ordered.map(l=>'<option value="'+esc(l.name)+'">'+unitName(l.name)+'</option>').join('')
+  if(eligible.some(l=>l.name===prev))$('type').value=prev
+  const lines=$('type').value?ordered.filter(l=>l.name===$('type').value):ordered.slice(0,7)
+  const high=Math.max(...lines.map(rank),0)||1
+  const span=i=>time(i*seconds)+' to '+time((i+1)*seconds)
+  root.querySelector('.hist-nav strong').textContent=time(start*seconds)+' to '+time((start+count)*seconds)
+  root.querySelector('[data-page="-1"]').disabled=!start
+  root.querySelector('[data-page="1"]').disabled=!rows.some(r=>r.end>=(start+count)*seconds*22.4)
+  const key=root.querySelector('.hist-key')
+  key.innerHTML=(pair?'<b>■ Mothman</b> <b>■ Pro</b>':'<b>■ Advantage</b> <b>■ Shortfall</b>')+
+    ' · '+(o.half?'Weighted':'Raw')+' '+$('metric').selectedOptions[0].textContent.toLowerCase()+' per perspective · Max '+fmt(high)+
+    ' · '+rows.length+' filtered · '+new Set(reference.games.filter(p=>p.year>=o.year).map(p=>p.key)).size+' pro replays in library'+
+    ((reference.errors.length||reference.missing)?' · '+(reference.errors.length+reference.missing)+' unavailable':'')
+  const height=155+lines.length*42
+  let svg='<svg viewBox="0 0 1080 '+height+'" role="group" aria-label="Time by attacker. '+(pair?'Height shows mean score':'Color shows score difference')+'">'
+  const cases=grid.cases.filter(c=>!$('type').value||c.name===$('type').value)
+  function details(c){
+   root.querySelector('.hist-detail').innerHTML=c?'<b>'+unitName(c.name)+' · '+span(c.i)+'</b> &nbsp; '+(c.matched?
+    'Mothman '+fmt(c.matchedMean??c.mean)+' vs pro '+fmt(c.peer)+' · '+fmt(Math.abs(c.gap))+(c.gap>0?' behind':c.gap<0?' ahead':' difference')+
+    '<br>'+c.matched+' matched bot perspectives of '+c.n+' · '+c.pn+' pro perspectives · Raw pro mean '+fmt(c.rawReference):
+    'No matching pro sample')+'<br>Raw total across '+c.n+' filtered bot perspectives · '+fmt(c.total)+
+    ' · Type recorded by bin end in '+c.made+'/'+c.all+' bot and '+c.proMade+'/'+c.proAll+' pro perspectives.':'No paired data for these filters. Try including 2024 or changing the time window.'
+  }
+  const poly=(points,color)=>'<polygon points="'+points+'" fill="'+color+'"/>'
+  function bar(x,y,h,pro){
+   if(!h)return ''
+   const c=pro?['#ee9966','#ab6648','#ffc497']:['#52caba','#308980','#9af9e5']
+   const top=y-h
+   return '<g transform="translate('+x+' '+top+')"><rect width="17" height="'+h+'" fill="'+c[0]+'"/>'+
+    poly('17,0 22,-5 22,'+(h-5)+' 17,'+h,c[1])+poly('0,0 5,-5 22,-5 17,0',c[2])+'</g>'
+  }
+  const label=(x,y,t,anchor='end')=>'<text x="'+x+'" y="'+y+'" fill="#cee0ed" font-size="14" text-anchor="'+anchor+'">'+t+'</text>'
+  for(let j=0;j<lines.length;j++){
+   const line=lines[j],x=pair?314-j*23:174,y=106+j*42
+   svg+=label(x-11,y-7,unitName(line.name))
+   for(const [k,c] of line.cells.entries()){
+    const px=x+k*(pair?62:74),h=90/high
+    const text=unitName(c.name)+' · '+span(c.i)+' · Mothman '+fmt(c.matchedMean??c.mean)+' · Pro '+fmt(c.peer)
+    svg+='<g tabindex="0" role="button" aria-label="'+text+'" data-cell="'+j+','+k+'"><title>'+text+'</title>'
+    if(pair){
+     svg+=poly(px+','+y+' '+(px+61)+','+y+' '+(px+82)+','+(y-39)+' '+(px+21)+','+(y-39),c.matched?'#263e50':'#152430')
+     if(c.n)svg+=bar(px+13,y-5,(c.matchedMean??c.mean)*h,false)+(c.matched?bar(px+37,y-5,c.peer*h,true):label(px+44,y-13,'·','middle'))
+     else svg+=label(px+39,y-13,'·','middle')
+    }else{
+     const opacity=c.matched ? .13+.87*Math.abs(c.gap)/high : 0
+     svg+='<rect x="'+px+'" y="'+(y-36)+'" width="72" height="39" fill="'+(c.gap>0?'#da7540':'#259e91')+'" opacity="'+opacity+'"/>'+
+      label(px+36,y-11,c.matched?fmt(c.gap):'·','middle')
+    }
+    svg+='</g>'
+   }
+  }
+  for(let i=0;i<count;i++)svg+=label((pair?314-(lines.length-1)*23+30:210)+i*(pair?62:74),height-61,time((start+i)*seconds),'middle')
+  svg+=label(535,height-20,'Game time · bin start','middle')+'</svg>'
+  const graph=root.querySelector('.hist-graph')
+  graph.innerHTML=lines.length?svg:''
+  function inspect(e){
+   const node=e.target.closest('[data-cell]')
+   if(!node)return
+   const [j,k]=node.dataset.cell.split(',').map(Number)
+   details(lines[j].cells[k])
+  }
+  graph.onclick=graph.onfocusin=inspect
+  graph.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();inspect(e)}}
+  details(lines.flatMap(l=>l.cells).sort((a,b)=>(b.gap??-Infinity)-(a.gap??-Infinity))[0])
+  root.querySelector('.hist-title').textContent=attack?'Where pros did more damage':'Where our losses exceeded the pro sample'
+  const sampled=cases.sort((a,b)=>Number(b.proN>=3)-Number(a.proN>=3)||b.delta-a.delta)
+  function others(r,c,pro){
+   const other=[...r.bins].filter(([n,b])=>n!==c.name&&n!=='?'&&b.has(c.i))
+     .map(([n,b])=>[n,b.get(c.i)]).sort((a,b)=>b[1].raw-a[1].raw)
+   if(!other.length)return ''
+   return '<br><small>Same window · '+other.slice(0,2).map(([name,h])=>{
+    const label=unitName(name)+' '+fmt(h.raw)
+    if(!pro||h.point.length!==2)return label
+    return '<a href="../../eval-loop/runtime/play/index.html#'+esc(r.g.key)+':'+r.g.side+':'+h.first+':'+h.point.join(':')+':'+(attack?'raid':'defend')+'">'+label+'</a>'
+   }).join(' · ')+'</small>'
+  }
+  root.querySelector('.hist-cases').innerHTML=sampled.length?table(['Attacker and time','Matchup and opposing opening','Our game · raw','Pro game · raw','Sample sizes','Weighted excess'],sampled.slice(0,10).map(c=>{
+   const b=c.bot.g,p=c.pro.g
+   const botLink='<a href="'+esc(b.key)+'.html#t'+Math.floor(c.bot.tick/672)*30+'">'+esc(b.name)+' vs '+esc(b.enemy)+'</a>'
+   const marker=c.pro.point?.length===2?':'+c.pro.point.join(':')+':'+(attack?'raid':'defend'):''
+   const proLink=!marker?esc(p.name)+' vs '+esc(p.enemy):'<a href="../../eval-loop/runtime/play/index.html#'+esc(p.key)+':'+p.side+':'+c.pro.tick+marker+'">'+esc(p.name)+' vs '+esc(p.enemy)+'</a>'
+   return [unitName(c.name)+'<br>'+span(c.i),esc(b.matchup)+' · '+esc(b.opening),botLink+' · '+fmt(c.bot.raw)+'<br>'+c.bot.built+' produced'+others(c.bot,c,false),proLink+' · '+fmt(c.pro.raw)+'<br>'+c.pro.built+' produced · '+p.year+' · '+esc(p.patch)+others(c.pro,c,true),c.botN+' bot / '+c.proN+' pro'+(c.proN<3?' · sparse':''),fmt(c.delta)]
+  })):'No qualifying examples in this window.'
+  const missing=grid.unmatched.filter(c=>!$('type').value||c.name===$('type').value)
+    .sort((a,b)=>b.bot.weight-a.bot.weight)
+  if(missing.length)root.querySelector('.hist-cases').innerHTML+='<details><summary>Missing pro comparisons · '+missing.length+' groups with bot kills or losses</summary>'+
+    table(['Attacker and time','Matchup and opposing opening','Bot game','Produced','Raw'],missing.slice(0,10).map(c=>{
+     const b=c.bot.g
+     return [unitName(c.name)+'<br>'+span(c.i),esc(b.matchup)+' · '+esc(b.opening),
+      '<a href="'+esc(b.key)+'.html#t'+Math.floor(c.bot.tick/672)*30+'">'+esc(b.name)+' vs '+esc(b.enemy)+'</a>',c.bot.built,c.bot.raw]
+    }))+'</details>'
+ }
+ root.onchange=e=>{if(e.target===$('size'))start=0;draw()}
+ root.onclick=e=>{if(e.target.dataset.page){start=Math.max(0,start+count*Number(e.target.dataset.page));draw()}}
+ return selected=>{rows=selected;start=0;draw()}
+}
+
 if(data.games){
  const {games,coverage:c,errors,gaps}=data
  const losses=new Map(games.map(g=>[g.id,g.verified_losses]))
@@ -251,6 +498,7 @@ if(data.games){
  const playing=pending.filter(r=>r.status==='in_progress').length
  const problems=gaps.concat(games.filter(g=>g.command_error).map(g=>({...g,status:'Command error '+g.command_error})))
  main.innerHTML='<h1>Production games</h1><p>'+new Set(games.map(g=>g.id)).size+' matches reviewed · '+games.length+' of '+c.expected.length+' expected perspectives · '+esc(c.updated_at.slice(0,16).replace('T',' '))+' UTC</p><p class="LOSS" id="stale" hidden>This review is over 15 minutes old. Reload to check for a newer report.</p>'+
+ '<p><a href="#histogram">Damage over time</a> · <a href="?side=offense&amp;metric=workers#histogram">Compare worker raids with pros</a></p>'+
  (problems.length?'<article class="LOSS">Incomplete reviews'+table(['Match','Bot','Issue'],problems.map(r=>[esc(r.id),esc(r.name),esc(r.status)]))+'</article>':'')+
  '<p>'+periods+' economy intervals across all perspectives · '+checked+' enemy-caused losses verified and assigned to encounters across both players, counted once per match.</p>'+
  '<p>Since '+esc(c.since)+'. Each bot in a mirror match has its own review. Build tags come from replay messages. Upload times alone cannot identify the build that played a match.</p>'+
@@ -280,7 +528,7 @@ if(data.games){
  '<label><input type="checkbox" id="minerals"> Sustained low minerals per worker</label>'+
  '<label><input type="checkbox" id="repairs"> At least five SCVs selected to repair one target in 10s</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
- '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><div id="leaderComparison"></div><p id="totals"></p><div id="threats"></div><details id="compare"><summary>Compare recurring situations</summary>'+
+ '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><div id="leaderComparison"></div><p id="totals"></p><div id="histogram"></div><div id="threats"></div><details id="compare"><summary>Compare recurring situations</summary>'+
  '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
  '<input id="situation" type="search" aria-label="Find situations" placeholder="Role, site or unit"><div id="groups"></div></details>'+
  '<details><summary>Worst interval for worker losses</summary><p>Each perspective contributes the earliest interval with the most workers killed by the enemy across all sites. Intervals are fixed at 30 seconds except the last, which can be shorter. Army values show ours minus theirs. Select a value to inspect the fights and spending at that time. Missing samples are excluded from comparisons.</p>'+
@@ -377,6 +625,7 @@ if(data.games){
  const build=addFilter('Our recorded build','All builds',games.map(g=>g.build_tag).filter(Boolean))
  const attacker=addFilter('Enemy with credited kills','All enemy types',games.flatMap(g=>Object.keys(g.threats?.sources||{}).filter(n=>n!=='?')))
  if(games.some(g=>!g.build_tag))build.add(new Option('Unknown build','?'))
+ const drawLosses=mountLossChart(document.querySelector('#histogram'),data.pro||{games:[],errors:[]})
  const panel=document.querySelector('#threats')
  const ranking=document.querySelector('#leaderComparison')
  const results=document.querySelector('#results')
@@ -410,6 +659,14 @@ if(data.games){
   leader=button.dataset.unit?button.dataset:null
   update()
   panel.scrollIntoView()
+ }
+ const matchId=new URLSearchParams(location.search).get('game')
+ if(matchId){
+  const requestedGame=games.find(g=>g.key===matchId)
+  if(requestedGame){
+   document.querySelector('input[aria-label="Filter games"]').value=requestedGame.id
+   bot.value=requestedGame.name
+  }
  }
  const requested=new URLSearchParams(location.search).get('bot')
  if(Object.hasOwn(c.bots,requested))bot.value=requested
@@ -453,6 +710,7 @@ if(data.games){
    attacks.querySelector('h2').innerHTML='Losses to '+unitName(attacker.value)
    attacks.querySelector('div').innerHTML=attackerPeaks(rows,attacker.value,metric.value)
   }
+  drawLosses(rows)
   panel.innerHTML=(leader?'<p>'+unitName(leader.unit)+' led in '+metrics[leader.metric].toLowerCase()+' · '+rows.length+' perspectives <button>Clear leader filter</button></p>':'')+threats(rows)
   compareSituations(rows)
   defenseTrends(rows)
@@ -544,6 +802,7 @@ if(data.games){
  main.innerHTML='<p><a href="index.html">All production games</a> · <a href="https://aiarena.net/matches/'+Number(g.id)+'/">Match '+esc(g.id)+'</a></p><h1>'+esc(g.name)+' vs '+esc(g.enemy)+'</h1>'+
  '<p>Recorded builds · '+esc(g.name)+' '+buildLabel(g.build_tag)+' · '+esc(g.enemy)+' '+buildLabel(g.enemy_build_tag)+'</p>'+
  '<p>'+esc(g.map)+' · '+esc(g.matchup)+' · '+esc(g.outcome)+' · '+time(g.sec)+' · '+esc(g.opening)+'</p><article>Worker losses to the enemy<br>'+counts(g.killers)+'<br>Recorded situations<br>'+counts(g.roles)+'</article>'+
+ '<p><a href="index.html?game=" id="one-game-chart">Compare attack and defense over time with pro games</a></p>'+
  threats([g],g)+
  '<p>Tracker data includes units outside our vision. Statistics use the latest sample at or before each boundary. Each interval lists our side first. Contact outcomes follow the encounter and can cross interval boundaries. Use interval totals for casualty counts.</p>'+
  '<p>Jump to the largest 30-second changes in army value difference and the first five worker deaths within ten seconds on each side.</p>'+
@@ -647,6 +906,7 @@ if(data.games){
     r.events.join('<br>')||'No full selection',[...r.selected].join(', '),r.producer==='Larva'?r.eggs.length:'',r.eggs.join(', ')]))
   training.ontoggle=null
  }
+ document.querySelector('#one-game-chart').href='index.html?game='+encodeURIComponent(location.pathname.split('/').pop().replace(/\.html$/,''))+'#histogram'
  function jump(){
   const item=document.getElementById(location.hash.slice(1))
   if(item){const parent=item.parentElement.closest('details');if(parent)parent.open=true;item.open=true;item.scrollIntoView?.()}

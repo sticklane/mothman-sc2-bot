@@ -138,6 +138,40 @@ def worst_spans(events):
     return spans
 
 
+def loss_timeline(events):
+    """Keep exact death times so display bins never change the decay weights."""
+    # Each row holds game loop, replacement cost, workers and total kills.
+    # worst_spans has already put this source's deaths in time order.
+    rows = []
+    for tick, _, scores in events:
+        if not rows or rows[-1][0] != tick:
+            rows.append([tick, 0, 0, 0])
+        rows[-1][1] += scores["value"]
+        rows[-1][2] += scores["workers"]
+        rows[-1][3] += 1
+    return rows
+
+
+def source_type(name):
+    name = (name or "?").removesuffix("Burrowed").removesuffix("Uprooted")
+    return MODES.get(name, name)
+
+
+def production(births, *, ours):
+    """Record starts or first morph into a type, without counting mode switches."""
+    ticks = defaultdict(list)
+    current = {}
+    for sec, friendly, unit, tag, x, _ in births:
+        if friendly != ours:
+            continue
+        name = source_type(unit)
+        # New spawns carry a position even when a dead unit's index is reused.
+        if x is not None or current.get(tag) != name:
+            ticks[name].append(round(sec * FPS))
+        current[tag] = name
+    return dict(ticks)
+
+
 def loss_sources(deaths, halls):
     """One perspective. Stop the early count strictly before our first completed base loss."""
     cutoff = min(
@@ -159,8 +193,7 @@ def loss_sources(deaths, halls):
         if value is None:
             excluded[victim] += 1
             continue
-        source = (killer or "?").removesuffix("Burrowed").removesuffix("Uprooted")
-        source = MODES.get(source, source)
+        source = source_type(killer)
         stats = sources.setdefault(
             source,
             {
@@ -192,7 +225,10 @@ def loss_sources(deaths, halls):
     for source, intervals in windows.items():
         peak = min(intervals, key=lambda t: (-intervals[t], t))
         sources[source].update(
-            peak=peak, peak_value=intervals[peak], spans=worst_spans(events[source])
+            peak=peak,
+            peak_value=intervals[peak],
+            spans=worst_spans(events[source]),
+            timeline=loss_timeline(events[source]),
         )
     return {
         "first_base": cutoff / FPS if cutoff is not None else None,
