@@ -90,8 +90,8 @@ def compare(baseline, candidate, before, after, step=4):
     if arms[0].keys() != arms[1].keys():
         raise ValueError("unpaired exercises")
     batches = defaultdict(list)
-    for key, (left, _) in arms[0].items():
-        right, _ = arms[1][key]
+    for key, (left, before_game) in arms[0].items():
+        right, after_game = arms[1][key]
         if [f["source"] for f in left["concurrent"]["fights"]] != [
             f["source"] for f in right["concurrent"]["fights"]
         ]:
@@ -99,11 +99,20 @@ def compare(baseline, candidate, before, after, step=4):
         reason = mismatch(left, right)
         if reason:
             raise ValueError(f"{key} differs in {reason}")
-        batches[left["race"]].append(key)
+        # The driver starts one runtime per game with a shared macro
+        # setting. Preserve it even in a suite mixing both drill modes.
+        macro = before_game["proxy_macro"]
+        if macro != after_game["proxy_macro"]:
+            raise ValueError(f"{key} differs in macro mode")
+        batches[left["race"], macro].append(key)
 
-    for race, keys in batches.items():
+    for (race, macro), keys in batches.items():
         pairs = [arm[key] for key in keys for arm in arms]
-        inputs = {"race": race, "games": [game for _, game in pairs]}
+        inputs = {
+            "race": race,
+            "allow_macro": macro,
+            "games": [game for _, game in pairs],
+        }
         old, new = (run(repo, inputs) for repo in (baseline, candidate))
         histories = []
         for i, ((r, game), one, two) in enumerate(zip(pairs, old, new, strict=True)):

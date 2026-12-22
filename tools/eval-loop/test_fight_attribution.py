@@ -28,7 +28,12 @@ class HistoryTests(unittest.TestCase):
             },
             {"starting_tags": [[2], [12]], "source": {}, "result": "loss"},
         ]
-        self.game = {"ticks": [0, 4, 8, 12], "start": 4, "path": "recording"}
+        self.game = {
+            "ticks": [0, 4, 8, 12],
+            "start": 4,
+            "path": "recording",
+            "proxy_macro": False,
+        }
         self.original = [[], [move(1, 2)], [], []]
         self.sent = {"4": [move(2, 1)]}
 
@@ -88,6 +93,39 @@ class HistoryTests(unittest.TestCase):
         for key in ("baseline", "candidate"):
             self.assertEqual(pair[key]["mismatched"], [])
             self.assertEqual(pair[key]["first_by_site"], [4, 4])
+
+    def test_batch_replays_by_captured_macro_mode(self):
+        row = {
+            "race": "Terran",
+            "revision": "fixture",
+            "concurrent": {"fights": self.fights},
+        }
+        off = (dict(row, id="fight"), self.game)
+        on = (dict(row, id="combined"), dict(self.game, proxy_macro=True))
+        arm = {"fight": off, "combined": on}
+
+        def replay(repo, inputs):
+            for game in inputs["games"]:
+                self.assertIs(game["proxy_macro"], inputs["allow_macro"])
+            return [self.original for _ in inputs["games"]]
+
+        with (
+            patch("fight_attribution.captures", return_value=arm),
+            patch("fight_attribution.mismatch", return_value=""),
+            patch("fight_attribution.run", side_effect=replay),
+            patch.object(Path, "read_text", return_value=json.dumps(self.sent)),
+        ):
+            rows = list(compare("a", "b", "x", "y"))
+        self.assertEqual([r["status"] for r in rows], ["same_commands"] * 2)
+        with (
+            patch(
+                "fight_attribution.captures",
+                side_effect=[arm, dict(arm, combined=(on[0], self.game))],
+            ),
+            patch("fight_attribution.mismatch", return_value=""),
+            self.assertRaisesRegex(ValueError, "macro mode"),
+        ):
+            list(compare("a", "b", "x", "y"))
 
     def test_unmatched_ids_stop_before_replaying(self):
         with (
