@@ -54,6 +54,7 @@ class Game:
     async def advance(self, orders, count):
         self.calls.append((self.loads, orders, count))
         self.fallback = self.fault == "raid" and self.loads == 5
+        self.raid_orders = [self.loads] if self.fault == "raider" else []
         self.rejected = []
         if self.loads == 5 and self.fault == "order":
             self.rejected = [{"result": 63}]
@@ -81,6 +82,10 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         result = await drill.compare(game, self.controls, response(unit(7)))
         self.assertEqual(result["status"], "verified")
         self.assertEqual(result["tick"], drill.RELEASE + 4)
+        self.assertEqual(
+            result["first_observed_change"],
+            {"elapsed": 4, "minerals_changed": False, "changed_tags": [7]},
+        )
         self.assertEqual(result["orders"], {"before": [1], "after": [2]})
         for ticks in self.history.values():
             self.assertEqual(ticks, [drill.RELEASE + t for t in (0, 4, 8)])
@@ -93,12 +98,14 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             ("move", "repeat_mismatch", "before"),
             ("order", "order_mismatch", "after"),
             ("raid", "order_mismatch", "after"),
+            ("raider", "order_mismatch", "before"),
         ):
             with self.subTest(fault=fault):
                 result = await drill.compare(
                     Game(fault), self.controls, response(unit(7))
                 )
                 self.assertEqual((result["status"], result["side"]), (status, side))
+                self.assertNotIn("first_observed_change", result)
 
     async def test_unchanged_is_not_a_win(self):
         game = Game()
@@ -116,3 +123,84 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         for units in [pack + workers, list(reversed(pack + workers))]:
             orders = drill.raid_order(Record(raw_data=Record(units=units)))
             self.assertEqual(orders, [{"ability": 23, "target": 8, "units": [19, 20]}])
+
+    def test_wounded_raider_leaves_without_steering_the_other_attackers(self):
+        case = drill.defense(Record(adepts=3, withdraw_hp=40))
+        self.assertEqual((case.race, case.miners, case.worker), ("Terran", 16, 45))
+        first, second = unit(1, 2, kind=45), unit(2, 8, kind=45)
+        wounded = unit(3, 30, 2, 311)
+        attackers = [unit(5, 2, 2, 311), unit(4, 4, 2, 311)]
+        for u in attackers:
+            u.shield += 1
+        obs = Record(raw_data=Record(units=[second, first, wounded, *attackers]))
+        self.assertEqual(
+            drill.raid_order(obs, case, (12, 4)),
+            [
+                {"ability": 16, "units": [3], "x": 12, "y": 4},
+                {"ability": 23, "units": [4, 5], "target": 1},
+            ],
+        )
+        self.assertEqual(
+            drill.raid_order(obs, case._replace(withdraw_hp=0)),
+            [{"ability": 23, "units": [3, 4, 5], "target": 2}],
+        )
+        obs.raw_data.units = [wounded]
+        self.assertEqual(
+            drill.raid_order(obs, case, (12, 4)),
+            [{"ability": 16, "units": [3], "x": 12, "y": 4}],
+        )
+
+    def test_visible_raiders_and_guard_health_are_separate_from_worker_survival(self):
+        case = drill.defense(Record(adepts=2, withdraw_hp=70))
+        obs = response(unit(1, kind=45)).observation.observation
+        hidden = unit(5, 4, 2, 311)
+        hidden.display_type = 2
+        guard = unit(2, 2, kind=48)
+        guard.weapon_cooldown = 7
+        guard.orders = [Record(ability_id=23, target_unit_tag=4)]
+        obs.raw_data.units.extend([guard, unit(4, 3, 2, 311), hidden])
+        result = drill.summary(obs, case)
+        self.assertEqual(
+            (result["workers"], result["marines"], result["marine_hp"]), (1, 1, 20)
+        )
+        self.assertEqual(
+            (result["visible_adepts"], result["visible_adept_hp_shields"]), (1, 40)
+        )
+        trace = drill.details(obs, case)
+        self.assertEqual(set(trace["raiders"]), {4})
+        self.assertEqual(trace["guards"][2]["target"], 4)
+        self.assertEqual(trace["guards"][2]["cooldown"], 7)
+        self.assertEqual(set(trace["scvs"]), {1})
+
+    def test_invalid_drill_combinations_fail_before_launch(self):
+        for flags in (
+            ["--lings", "4", "--adepts", "3"],
+            ["--adepts", "0"],
+            ["--adepts", "3", "--no-battery"],
+            ["--withdraw-hp", "10"],
+            ["--adepts", "3", "--withdraw-hp", "140"],
+        ):
+            with (
+                self.subTest(flags=flags),
+                patch(
+                    "sys.argv", ["branch", "before", "after", "--seed", "42", *flags]
+                ),
+                patch("sys.stderr"),
+                patch.object(drill, "launch") as launch,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    drill.main()
+                self.assertEqual(error.exception.code, 2)
+                launch.assert_not_called()
+
+    def test_a_different_order_can_have_no_observed_effect_or_a_delayed_one(self):
+        start = (100, [(1, 30), (2, 45)])
+        self.assertIsNone(drill.first_change([start], [start]))
+        self.assertEqual(
+            drill.first_change([start] * 3, [start, start, (100, [(1, 20), (3, 45)])]),
+            {"elapsed": 8, "minerals_changed": False, "changed_tags": [1, 2, 3]},
+        )
+        self.assertEqual(
+            drill.first_change([start, start], [start, (105, start[1])]),
+            {"elapsed": 4, "minerals_changed": True, "changed_tags": []},
+        )

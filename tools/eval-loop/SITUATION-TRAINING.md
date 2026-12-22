@@ -641,6 +641,29 @@ Only emitted unit orders go to SC2. The controllers keep their camera,
 selection and budget state internally. This drill cannot validate camera
 motion on the wire.
 
+To test a ranged raid, run the same two builds as Terran. Sixteen SCVs
+and two Marines defend the main. The first command keeps all visible
+Adepts attacking. The second orders each visible Adept back to its spawn
+point while its health plus shields are at or below 70. The others focus
+the worker nearest their own center. A recovering Adept can rejoin. The
+threshold controls this experiment.
+
+```sh
+python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
+  --seed 1873013 --adepts 3 > "$out/committed.json"
+python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
+  --seed 1873013 --adepts 3 --withdraw-hp 70 > "$out/withdraw.json"
+```
+
+The scripted opponent can order only visible units. Losing sight of an
+Adept does not establish a kill. Inspect `raid_orders` to check that a
+withdrawal actually occurred. Follow the same tags in `scvs`, `guards`
+and `raiders`. Enemy orders and cooldowns may be missing under player
+vision. Use the friendly cooldown changes and the observed damage to
+check a shot. The script issues the raid much earlier than in a normal
+game. Check the influence of opening mining rules before drawing a
+conclusion about a ladder loss.
+
 Both bots see the same observations until their unit commands differ.
 At that point SC2 saves the fight and both runtimes retain their history.
 The first load is a warmup because it can change subsequent movement.
@@ -648,7 +671,15 @@ Each bot continues for 400 loops from a separate reload. The runner
 restores the clock for the controller and replays each arm's orders once
 more. Every four loops it checks the mineral bank and visible player
 units, including positions, health, shields, weapon cooldowns and orders.
-It also checks rejected commands. Hidden engine state is unobserved.
+The repeat must reproduce the scripted attacker's orders, the fallback
+flag and rejected commands. Hidden engine state is unobserved.
+
+The `tick` field marks the first different controller order. For verified
+runs, add `first_observed_change.elapsed` to that tick to get the first
+different sampled state. Check `changed_tags` and `minerals_changed` before
+attributing a loss to the first command. A null result means every sampled
+state matched. Another command may have intervened before a delayed
+difference. The two controllers keep making decisions throughout.
 
 * Use only `status=verified` to compare outcomes. This means both
   recorded command streams reproduced the checked state, even if the

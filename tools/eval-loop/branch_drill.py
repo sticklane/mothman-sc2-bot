@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 MAP = "AcropolisAIE.SC2Map"
 IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
@@ -20,6 +21,26 @@ STEP = 4
 HORIZON = 400
 RELEASE = 144
 PROBE, LING = 84, 105
+SCV, MARINE, ADEPT = 45, 48, 311
+
+
+class Defense(NamedTuple):
+    race: str
+    worker: int
+    hall: int
+    miners: int
+    attacker: int
+    count: int
+    withdraw_hp: int = 0
+
+
+DEFAULT = Defense("Protoss", PROBE, 59, 12, LING, 22)
+
+
+def defense(args):
+    if args.adepts is not None:
+        return Defense("Terran", SCV, 18, 16, ADEPT, args.adepts, args.withdraw_hp)
+    return DEFAULT._replace(count=args.lings)
 
 
 def visible(obs, owner, kind):
@@ -54,20 +75,40 @@ def state(obs):
     return obs.player_common.minerals, units
 
 
-def summary(obs):
-    miners = visible(obs, 1, PROBE)
-    return {
+def summary(obs, case=DEFAULT):
+    miners = visible(obs, 1, case.worker)
+    pack = visible(obs, 2, case.attacker)
+    result = {
         "workers": len(miners),
         "health_and_shields": sum(u.health + u.shield for u in miners),
         "attacking": sum(
             bool(u.orders) and u.orders[0].ability_id == 23 for u in miners
         ),
-        "visible_lings": len(visible(obs, 2, LING)),
+        "visible_adepts" if case.attacker == ADEPT else "visible_lings": len(pack),
         "minerals": obs.player_common.minerals,
     }
 
+    if case.worker == SCV:
+        guns = visible(obs, 1, MARINE)
+        result.update(
+            marines=len(guns),
+            marine_hp=sum(u.health for u in guns),
+            visible_adept_hp_shields=sum(u.health + u.shield for u in pack),
+        )
+    return result
 
-def workers(obs):
+
+def details(obs, case):
+    if case.worker == PROBE:
+        return {"probes": units(obs, 1, PROBE)}
+    return {
+        "scvs": units(obs, 1, SCV),
+        "guards": units(obs, 1, MARINE),
+        "raiders": units(obs, 2, ADEPT),
+    }
+
+
+def units(obs, owner, kind):
     return {
         u.tag: {
             "xy": [u.pos.x, u.pos.y],
@@ -77,16 +118,25 @@ def workers(obs):
             "order": u.orders[0].ability_id if u.orders else None,
             "target": u.orders[0].target_unit_tag if u.orders else None,
         }
-        for u in visible(obs, 1, PROBE)
+        for u in visible(obs, owner, kind)
     }
 
 
-def raid_order(obs):
-    """Match the arena dummy's ground focus on the nearest visible worker."""
-    pack = visible(obs, 2, LING)
-    workers = visible(obs, 1, PROBE)
+def raid_order(obs, case=DEFAULT, retreat=None):
+    """Send wounded attackers back and focus the rest on the nearest worker."""
+    pack = visible(obs, 2, case.attacker)
+    workers = visible(obs, 1, case.worker)
+    orders = []
+    if case.withdraw_hp:
+        # The healthier attackers keep pressuring the line. Use current
+        # HP so the decision is reproducible across QuickLoad boundaries.
+        leaving = sorted(u.tag for u in pack if u.health + u.shield <= case.withdraw_hp)
+        if leaving:
+            x, y = retreat
+            orders.append({"ability": 16, "units": leaving, "x": x, "y": y})
+            pack = [u for u in pack if u.health + u.shield > case.withdraw_hp]
     if not workers or not pack:
-        return []
+        return orders
     x = sum(u.pos.x for u in pack) / len(pack)
     y = sum(u.pos.y for u in pack) / len(pack)
     target = min(
@@ -97,10 +147,12 @@ def raid_order(obs):
             u.tag,
         ),
     )
-    return [{"ability": 23, "units": sorted(u.tag for u in pack), "target": target.tag}]
+    return orders + [
+        {"ability": 23, "units": sorted(u.tag for u in pack), "target": target.tag}
+    ]
 
 
-async def compare(game, controllers, response):
+async def compare(game, controllers, response, case=DEFAULT):
     """Continue matching controllers from the same observations and runtime history."""
     controls = ("before", "after")
     rejected = []
@@ -110,7 +162,7 @@ async def compare(game, controllers, response):
             raise RuntimeError("drill clock drifted before the save")
         if initial["before"] != initial["after"]:
             break
-        if not visible(response.observation.observation, 1, PROBE):
+        if not visible(response.observation.observation, 1, case.worker):
             return {"status": "unchanged", "rejected": rejected}
         response = await game.advance(initial["before"], STEP)
         if game.rejected:
@@ -121,7 +173,7 @@ async def compare(game, controllers, response):
     obs = response.observation.observation
     result = {
         "tick": tick,
-        "start": summary(obs),
+        "start": summary(obs, case),
         "orders": initial,
         "rejected": rejected,
         "trace": {},
@@ -132,6 +184,9 @@ async def compare(game, controllers, response):
     # movement on the next step. Prime the engine before scoring either arm.
     await game.load()
     await game.advance([], HORIZON)
+    # SC2 can accept a different command without changing the next
+    # observation. Compare the two arms only after verifying each repeat.
+    histories = {}
     for side in controls:
         frames = []
         actions = []
@@ -169,6 +224,7 @@ async def compare(game, controllers, response):
                     if (
                         trace[index]["rejected"] != game.rejected
                         or trace[index]["raid_fallback"] != game.fallback
+                        or trace[index]["raid_orders"] != game.raid_orders
                     ):
                         return dict(
                             result, status="order_mismatch", side=side, elapsed=elapsed
@@ -176,20 +232,44 @@ async def compare(game, controllers, response):
                 else:
                     trace.append(
                         dict(
-                            summary(obs),
+                            summary(obs, case),
                             raid_fallback=game.fallback,
-                            probes=workers(obs),
+                            raid_orders=game.raid_orders,
+                            **details(obs, case),
                             elapsed=elapsed,
                             orders=actions[index],
                             rejected=game.rejected,
                         )
                     )
-        result[side] = dict(summary(obs), probes=workers(obs))
+        histories[side] = frames
+        result[side] = dict(summary(obs, case), **details(obs, case))
+    result["first_observed_change"] = first_change(
+        histories["before"], histories["after"]
+    )
     return dict(result, status="verified")
 
 
+def first_change(before, after):
+    """First different sampled state, relative to the first different order."""
+    for index, (left, right) in enumerate(zip(before, after, strict=True)):
+        if left == right:
+            continue
+        units_a = {u[0]: u for u in left[1]}
+        units_b = {u[0]: u for u in right[1]}
+        return {
+            "elapsed": index * STEP,
+            "minerals_changed": left[0] != right[0],
+            "changed_tags": sorted(
+                tag
+                for tag in units_a.keys() | units_b.keys()
+                if units_a.get(tag) != units_b.get(tag)
+            ),
+        }
+    return None
+
+
 @contextmanager
-def controller(build, root):
+def controller(build, root, case):
     proc = subprocess.Popen(
         [
             "racket",
@@ -217,7 +297,7 @@ def controller(build, root):
             "proxy_macro": False,
         }
         print(
-            json.dumps({"race": "Protoss", "games": [game]}),
+            json.dumps({"race": case.race, "games": [game]}),
             file=proc.stdin,
             flush=True,
         )
@@ -251,7 +331,8 @@ def drive(root, clients):
 
 
 class Game:
-    def __init__(self, ws):
+    def __init__(self, ws, case):
+        self.case = case
         from s2clientprotocol import sc2api_pb2
 
         self.ws = ws
@@ -304,8 +385,13 @@ class Game:
         for i, (code, cmd) in enumerate(zip(codes, commands, strict=True)):
             if code == 1:
                 continue
-            if bot_count is not None and i >= bot_count and code == 162:
-                # MustTargetDetectedUnits. A Probe can leave the pack's
+            if (
+                bot_count is not None
+                and i >= bot_count
+                and code == 162
+                and cmd.get("target")
+            ):
+                # MustTargetDetectedUnits. A worker can leave the pack's
                 # vision. Attack the original base instead of tracking it.
                 fallback = self.api.RequestAction()
                 order = fallback.actions.add().action_raw.unit_command
@@ -319,7 +405,10 @@ class Game:
                 self.fallback = True
                 continue
             if bot_count is None or i >= bot_count:
-                raise RuntimeError(f"fixture order rejected {cmd} with code {code}")
+                tick = self.response.observation.observation.game_loop
+                raise RuntimeError(
+                    f"fixture order rejected at loop {tick} with code {code}: {cmd}"
+                )
             target = next(
                 (
                     u.unit_type
@@ -331,9 +420,10 @@ class Game:
             self.rejected.append(dict(cmd, result=code, target_type=target))
 
     async def advance(self, orders, count):
-        await self.send(
-            orders + raid_order(self.response.observation.observation), len(orders)
+        self.raid_orders = raid_order(
+            self.response.observation.observation, self.case, self.retreat
         )
+        await self.send(orders + self.raid_orders, len(orders))
         return await self.observe(count)
 
     async def setup(self, args, root):
@@ -344,13 +434,17 @@ class Game:
         create = s.RequestCreateGame(
             local_map=s.LocalMap(map_path=MAP), random_seed=args.seed
         )
-        create.player_setup.add(type=s.Participant, race=c.Protoss)
-        create.player_setup.add(type=s.Computer, race=c.Zerg, difficulty=s.VeryEasy)
+        case = self.case
+        race, other = (
+            (c.Terran, c.Protoss) if case.worker == SCV else (c.Protoss, c.Zerg)
+        )
+        create.player_setup.add(type=s.Participant, race=race)
+        create.player_setup.add(type=s.Computer, race=other, difficulty=s.VeryEasy)
         result = (await self.call(create_game=create)).create_game
         if result.HasField("error"):
             raise RuntimeError(result.error_details)
         join = s.RequestJoinGame(
-            race=c.Protoss, options=s.InterfaceOptions(raw=True, score=True)
+            race=race, options=s.InterfaceOptions(raw=True, score=True)
         )
         if (await self.call(join_game=join)).join_game.player_id != 1:
             raise RuntimeError("expected player one")
@@ -372,8 +466,10 @@ class Game:
             (root / f"{name}.pb").write_bytes(
                 (await self.call(**request)).SerializeToString()
             )
-        (nexus,) = visible((await self.observe(STEP)).observation.observation, 1, 59)
-        x, y = nexus.pos.x, nexus.pos.y
+        (hall,) = visible(
+            (await self.observe(STEP)).observation.observation, 1, case.hall
+        )
+        x, y = hall.pos.x, hall.pos.y
         self.base = x, y
         direction = 1 if x < 80 else -1
 
@@ -388,12 +484,14 @@ class Game:
         await self.call(
             debug=s.RequestDebug(debug=[d.DebugCommand(game_state=d.control_enemy)])
         )
-        wall = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
-        if not args.no_battery:
-            wall.append(spawn(1910, 1, 2, 0))
-        await self.call(
-            debug=s.RequestDebug(debug=wall + [spawn(311, 1, 4, 0), spawn(74, 2, 3, 1)])
-        )
+        if case.worker == SCV:
+            defenses = [spawn(MARINE, 2, 4, 0), spawn(SCV, 4, -3, 0)]
+        else:
+            defenses = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
+            if not args.no_battery:
+                defenses.append(spawn(1910, 1, 2, 0))
+            defenses.extend([spawn(311, 1, 4, 0), spawn(74, 2, 3, 1)])
+        await self.call(debug=s.RequestDebug(debug=defenses))
         obs = (await self.observe(STEP)).observation.observation
         patches = sorted(
             (
@@ -405,8 +503,8 @@ class Game:
             ),
             key=lambda u: u.tag,
         )
-        miners = sorted(visible(obs, 1, PROBE), key=lambda u: u.tag)
-        if len(miners) != 12 or len(patches) < 6:
+        miners = sorted(visible(obs, 1, case.worker), key=lambda u: u.tag)
+        if len(miners) != case.miners or len(patches) < case.miners // 2:
             raise RuntimeError("missing workers or minerals")
         await self.send(
             [
@@ -414,7 +512,12 @@ class Game:
                 for i, u in enumerate(miners)
             ]
         )
-        self.wave = s.RequestDebug(debug=[spawn(LING, args.lings, 7, 0, 2)])
+        # Move to the same playable approach used to spawn this wave.
+        offset = 10 if case.attacker == ADEPT else 7
+        self.retreat = (x + direction * offset, y)
+        self.wave = s.RequestDebug(
+            debug=[spawn(case.attacker, case.count, offset, 0, 2)]
+        )
         return [x, y]
 
 
@@ -433,11 +536,12 @@ async def run(args, root):
         else:
             raise RuntimeError("SC2 did not start")
         async with ws:
-            game = Game(ws)
+            case = defense(args)
+            game = Game(ws, case)
             start = await game.setup(args, root)
             with ExitStack() as stack:
                 clients = {
-                    name: stack.enter_context(controller("/" + name, root))
+                    name: stack.enter_context(controller("/" + name, root, case))
                     for name in ("before", "after")
                 }
                 step = drive(root, clients)
@@ -447,23 +551,27 @@ async def run(args, root):
                         await game.call(debug=game.wave)
                     await game.observe(STEP)
                 obs = game.response.observation.observation
-                expected = {
-                    PROBE: 12,
-                    74: 2,
-                    311: 1,
-                    59: 1,
-                    60: 1,
-                    62: 1,
-                    72: 1,
-                    1910: int(not args.no_battery),
-                }
+                expected = (
+                    {SCV: 16, MARINE: 2, case.hall: 1}
+                    if case.worker == SCV
+                    else {
+                        PROBE: 12,
+                        74: 2,
+                        311: 1,
+                        59: 1,
+                        60: 1,
+                        62: 1,
+                        72: 1,
+                        1910: int(not args.no_battery),
+                    }
+                )
                 if (
                     obs.game_loop != RELEASE
-                    or len(visible(obs, 2, LING)) != args.lings
+                    or len(visible(obs, 2, case.attacker)) != case.count
                     or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
                 ):
                     raise RuntimeError("incomplete starting roster or release clock")
-                return dict(await compare(game, step, game.response), spawn=start)
+                return dict(await compare(game, step, game.response, case), spawn=start)
 
 
 def launch(args):
@@ -499,9 +607,13 @@ def launch(args):
         "--inside",
         "--seed",
         str(args.seed),
-        "--lings",
-        str(args.lings),
     ]
+    if args.adepts is not None:
+        cmd.extend(
+            ["--adepts", str(args.adepts), "--withdraw-hp", str(args.withdraw_hp)]
+        )
+    else:
+        cmd.extend(["--lings", str(args.lings)])
     if args.no_battery:
         cmd.append("--no-battery")
     data = subprocess.check_output(cmd, text=True, timeout=150)
@@ -517,11 +629,27 @@ def main():
     )
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--lings", type=int, default=22)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--lings", type=int, default=22, help="Protoss vs Zerglings (default 22)"
+    )
+    group.add_argument(
+        "--adepts", type=int, help="Terran with two Marines vs this many Adepts"
+    )
+    parser.add_argument(
+        "--withdraw-hp",
+        type=int,
+        default=0,
+        help="Adept health plus shields at which to move back (0 disables)",
+    )
     parser.add_argument("--no-battery", action="store_true")
     args = parser.parse_args()
-    if not (0 < args.seed < 2**32 and 0 < args.lings <= 40):
-        parser.error("expected a positive uint32 seed and 1 to 40 Zerglings")
+    if not (0 < args.seed < 2**32 and 0 < defense(args).count <= 40):
+        parser.error("expected a positive uint32 seed and 1 to 40 attackers")
+    if args.adepts is not None and args.no_battery:
+        parser.error("--no-battery applies only to Protoss defense")
+    if args.withdraw_hp and (args.adepts is None or not 0 < args.withdraw_hp < 140):
+        parser.error("--withdraw-hp requires --adepts and a threshold of 1 to 139")
     if args.inside:
         base = Path("/root/StarCraftII")
         with tempfile.TemporaryDirectory() as tmp:
@@ -546,12 +674,11 @@ def main():
             finally:
                 engine.terminate()
                 engine.wait(timeout=10)
-        result.update(
-            seed=args.seed,
-            lings=args.lings,
-            battery=not args.no_battery,
-            horizon=HORIZON,
-        )
+        result.update(seed=args.seed, horizon=HORIZON)
+        if args.adepts is not None:
+            result.update(adepts=args.adepts, withdraw_hp=args.withdraw_hp)
+        else:
+            result.update(lings=args.lings, battery=not args.no_battery)
     elif args.before and args.after:
         result = launch(args)
     else:
