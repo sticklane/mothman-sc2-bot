@@ -8,7 +8,8 @@
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:offset-y [offset-y 0.0] #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
-                #:other-front? [other-front? #f] #:flank? [flank? #f]
+                #:other-front? [other-front? #f] #:hall-hit? [hall-hit? #f] #:prior-offset [prior-offset #f]
+                #:flank? [flank? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:patch [patch #f] #:gathering [gathering 0]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
@@ -50,13 +51,22 @@
   (define miners (if other-front? (append workers (map mirror workers)) workers))
   (define allies (append miners army))
   (when runtime? (check-wire miners bases enemies now race enemy army other-front?))
-  (define fp (build-frame-perception now allies bases enemies '() #:race race))
+  (define prior
+    (and prior-offset
+         (build-frame-perception
+          (- now 4) allies bases
+          (for/list ([e (in-list enemies)])
+            (hash-update e 'x (lambda (x) (+ x (if (< x 54.0) prior-offset (- prior-offset))))))
+          '() #:race race)))
+  (define fp (build-frame-perception now allies bases enemies '() #:race race #:previous prior))
   (define result
     (step-mineral-line-defense!
      #:frame now #:race race #:enemy-race 'Unknown #:base-x 40.0 #:base-y 40.0
      #:perception fp #:l2s scratch #:cold-init-or-rewind? #f #:synth-snapshot-jump? #f
      #:dead-tags (seteqv) #:ally-dmg-frame-ht
-     (cond [(not hit?) (hasheqv)]
+     (cond [(and hall-hit? (not hit?)) (hasheqv 200 now 201 now)]
+           [(not hit?) (hasheqv)]
+           [(and other-front? hall-hit?) (hasheqv 100 (- now age) 1100 (- now age) 200 now 201 now)]
            [other-front? (hasheqv 100 (- now age) 1100 (- now age))]
            [else (hasheqv 100 (- now age))])
      #:workers miners #:workers-by-id (frame-perception-ally-by-tag fp)
@@ -70,7 +80,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee oracle phoenix stalker queen marauder roach hydralisk adept)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee mutalisk oracle phoenix stalker queen marauder roach hydralisk adept)))))
   result)
 
 (define (moved r)
@@ -1023,6 +1033,37 @@
                         (breach #:patch (hash-set mp 'minerals 0))
                         (breach #:patch (hash-set mp 'x 39.0)))])
        (check-equal? (walk other) '())))
+   (test-case "Distant aircraft at both halls do not shut down healthy mineral lines"
+     (for ([worker '(probe scv drone)])
+       (define (reserved #:other? [other? #t] #:hit? [hit? #f] #:count [count 1]
+                         #:hall-hit? [hall-hit? #t] #:loss [loss 9] #:prior-offset [prior #f]
+                         #:state [state (make-hasheq)] #:frame [now 3500]
+                         #:target [target 0] #:enemy [enemy 'mutalisk])
+         (define response
+           (breach #:worker worker #:second? #t #:other-front? other?
+                   #:enemy enemy #:count count #:distance 9.0 #:frame now #:prior-offset prior #:scratch state
+                   #:target target #:hit? hit? #:hall-hit? hall-hit? #:damage (if hit? loss 0)))
+         (set-count (mineral-line-defense-result-active-evac-wset response)))
+       (define active (make-hasheq))
+       (check-true (positive? (reserved #:state active #:hall-hit? #f)) "Protect an unknown target")
+       (check-equal? (reserved #:state active #:frame 3516) 0 "Release after a hit on the hall")
+       (check-true (positive? (reserved #:state active #:frame 3520 #:prior-offset 1.0))
+                   "Evacuate again if the attacker dives")
+       (define group (make-hasheq))
+       (check-true (positive? (reserved #:state group #:count 2)))
+       (check-true (positive? (reserved #:state group #:frame 3516))
+                   "One missing attacker is still unresolved")
+       (check-equal? (reserved) 0)
+       (check-equal? (reserved #:prior-offset -1.0) 0 "An aircraft leaving the line")
+       (check-true (positive? (reserved #:prior-offset 1.0)) "Diving into range before retry")
+       (check-equal? (reserved #:hit? #t #:hall-hit? #t #:loss 3) 0 "Bounce while the hall is hit")
+       (check-true (positive? (reserved #:hit? #t #:hall-hit? #t #:loss 29))
+                   "Do not wait through a lethal volley")
+       (check-true (positive? (reserved #:other? #f)) "Transfer to a safe base")
+       (check-true (positive? (reserved #:hit? #t #:hall-hit? #f)) "React to worker damage")
+       (check-true (positive? (reserved #:target 100)) "Known worker target")
+       (check-true (positive? (reserved #:count 2)) "Several aircraft can focus a miner")
+       (check-true (positive? (reserved #:enemy 'oracle)) "Lethal volleys")))
    (test-case "Open ground escape points away from the pack on either side"
      (for ([d '(0.8 -0.8)])
        (define order (car (mineral-line-defense-result-intents (breach #:distance d))))

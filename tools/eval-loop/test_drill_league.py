@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from drill_gallery import arena
 from drill_league import fixtures
-from league_report import comparable, shared_orders, verdict
+from league_report import comparable, economy_pair, shared_orders, verdict
 
 
 def game(**changes):
@@ -48,6 +48,51 @@ class LeagueTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.arena = arena()
+
+    def test_same_verdict_can_hide_income_loss(self):
+        base = game(
+            winner="MicroDummy",
+            scoring_mode="mineral-defense",
+            end_reason="mineral_defense_complete",
+            start_loop=12,
+            end_loop=212,
+            minerals_gathered=0,
+            workers_lost=0,
+            net_econ_score=0,
+            pass_net_econ_min=250,
+            mining_uptime_pct=0.8,
+            mining_uptime_basis="active-order",
+        )
+        other = {
+            **base,
+            "minerals_gathered": 290,
+            "workers_lost": 2,
+            "net_econ_score": 190,
+            "mining_uptime_pct": 32.1,
+        }
+        pair = economy_pair(base, other)
+        self.assertEqual(
+            (
+                pair["minerals_delta"],
+                pair["lost_delta"],
+                pair["net_delta"],
+                pair["uptime_delta_pp"],
+            ),
+            (290, 2, 190, 31.3),
+        )
+        self.assertNotIn(
+            "uptime_delta_pp",
+            economy_pair(base, {**other, "mining_uptime_basis": "legacy"}),
+        )
+        for changes in (
+            {"end_loop": 211},
+            {"pass_net_econ_min": 100},
+            {"duel_seed": 1},
+            {"end_reason": "early_match_end"},
+            {"p1_ability_accepted": {}},
+            {"workers_lost": None},
+        ):
+            self.assertIsNone(economy_pair(base, {**other, **changes}))
 
     def test_schedule(self):
         catalog = {
@@ -157,7 +202,8 @@ class LeagueTest(unittest.TestCase):
         self.assertEqual([r["action"] for r in shared_orders(left, right)], ["move"])
         left["windows"][0]["peers"][0]["blink_decoded"] = True
         self.assertEqual(
-            [r["action"] for r in shared_orders(left, right)], ["move", "single_blink_order"]
+            [r["action"] for r in shared_orders(left, right)],
+            ["move", "single_blink_order"],
         )
 
     def test_shared_attack_votes_use_common_examples_only(self):

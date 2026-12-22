@@ -40,6 +40,15 @@ def extract(directory, index):
             "winner",
             "end_reason",
             "win_type",
+            "scoring_mode",
+            "start_loop",
+            "end_loop",
+            "minerals_gathered",
+            "workers_lost",
+            "net_econ_score",
+            "pass_net_econ_min",
+            "mining_uptime_pct",
+            "mining_uptime_basis",
             "p1_ability_accepted",
             "allow_macro",
             "blocked_production",
@@ -155,6 +164,53 @@ def shared_orders(a, b, *, later=False):
             }
 
 
+def economy_pair(control, challenger):
+    """Compare only matched, complete mineral defenses over the same duration."""
+    if any(
+        r.get("scoring_mode") != "mineral-defense"
+        or r["end_reason"] != "mineral_defense_complete"
+        or any(
+            r.get(k) is None
+            for k in (
+                "start_loop",
+                "end_loop",
+                "minerals_gathered",
+                "workers_lost",
+                "net_econ_score",
+                "pass_net_econ_min",
+            )
+        )
+        for r in (control, challenger)
+    ):
+        return None
+    loops = control["end_loop"] - control["start_loop"]
+    if (
+        loops <= 0
+        or challenger["end_loop"] - challenger["start_loop"] != loops
+        or challenger["pass_net_econ_min"] != control["pass_net_econ_min"]
+        or comparable(control, challenger) != "paired"
+    ):
+        return None
+    result = {"loops": loops, "threshold": control["pass_net_econ_min"]}
+    for key, label in (
+        ("minerals_gathered", "minerals"),
+        ("workers_lost", "lost"),
+        ("net_econ_score", "net"),
+    ):
+        result["control_" + label] = control[key]
+        result[label] = challenger[key]
+        result[label + "_delta"] = challenger[key] - control[key]
+    if all(
+        r.get("mining_uptime_basis") == "active-order"
+        and r.get("mining_uptime_pct") is not None
+        for r in (control, challenger)
+    ):
+        result["uptime_delta_pp"] = round(
+            challenger["mining_uptime_pct"] - control["mining_uptime_pct"], 2
+        )
+    return result
+
+
 def write_csv(path, rows, cols):
     temp = path.with_suffix(".tmp")
     with temp.open("w", newline="") as f:
@@ -167,6 +223,7 @@ def write_csv(path, rows, cols):
 def report(roots, out, index, version):
     stats = defaultdict(Counter)
     pairs = []
+    economy = []
     actions = []
     later = []
     seen = Counter()
@@ -219,6 +276,16 @@ def report(roots, out, index, version):
                 diff = delta = ""
                 if reason == "paired":
                     diff = score(row) - score(control)
+                    if details := economy_pair(control, row):
+                        economy.append(
+                            {
+                                "bot": name,
+                                "id": item["id"],
+                                "control": verdict(control),
+                                "challenger": verdict(row),
+                                **details,
+                            }
+                        )
                     delta = trade(row) - trade(control)
                     tally["pairs"] += 1
                     tally[
@@ -250,6 +317,12 @@ def report(roots, out, index, version):
                     }
                 )
     write_csv(
+        out / "economy.csv",
+        economy,
+        "bot id control challenger loops threshold control_minerals minerals minerals_delta "
+        "control_lost lost lost_delta control_net net net_delta uptime_delta_pp",
+    )
+    write_csv(
         out / "pairs.csv",
         pairs,
         "bot id category status challenger control verdict_delta trade_delta orders control_orders directory",
@@ -280,6 +353,27 @@ def report(roots, out, index, version):
     for name, c in sorted(stats.items()):
         lines.append(
             f"| {name} | {c['finished']} / {c['scheduled']} | {c['failed']} | {c['passive']} | {c['pairs']} | {c['better']} | {c['same']} | {c['worse']} | {c['matched']} / {c['complete']} | {c['closer']} / {c['farther']} |"
+        )
+    if economy:
+        tied = [r for r in economy if r["control"] == r["challenger"]]
+        higher = sum(r["net_delta"] > 0 for r in tied)
+        lower = sum(r["net_delta"] < 0 for r in tied)
+        lines.extend(
+            [
+                "",
+                "## Mineral defense",
+                "",
+                (
+                    f"Of {len(economy)} matched defenses, {len(tied)} had the same verdict. "
+                    f"Within those ties the challenger had a higher net score in {higher} and a lower score in {lower}."
+                ),
+                "",
+                (
+                    "[Compare income and worker losses](economy.csv) over equal time windows. "
+                    "Deltas subtract Mothman from the challenger. Positive lost_delta means more workers died. "
+                    "Mining uptime differences are in percentage points and require active mining orders on both sides."
+                ),
+            ]
         )
     lines.extend(
         [
