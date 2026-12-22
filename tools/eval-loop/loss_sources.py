@@ -106,6 +106,35 @@ MODES = {
 }
 
 
+def worst_spans(events):
+    """Find each metric's highest total in at most ten seconds, earliest tie first."""
+    spans = {}
+    events.sort(key=lambda hit: hit[0])
+    for metric in ("kills", "units", "workers", "value", "early"):
+        hits = [
+            (tick, victim, scores[metric])
+            for tick, victim, scores in events
+            if scores[metric]
+        ]
+        if not hits:
+            continue
+        left = total = best = 0
+        for right, (tick, _, amount) in enumerate(hits):
+            total += amount
+            while tick - hits[left][0] > round(10 * FPS):
+                total -= hits[left][2]
+                left += 1
+            if total > best:
+                best, start, end = total, left, right
+        spans[metric] = {
+            "first": hits[start][0],
+            "last": hits[end][0],
+            "amount": best,
+            "victims": Counter(v for _, v, _ in hits[start : end + 1]),
+        }
+    return spans
+
+
 def loss_sources(deaths, halls):
     """One perspective. Stop the early count strictly before our first completed base loss."""
     cutoff = min(
@@ -114,6 +143,7 @@ def loss_sources(deaths, halls):
     )
     sources = {}
     windows = defaultdict(Counter)
+    events = defaultdict(list)
     excluded = Counter()
     for sec, ours, victim, killer, *_ in deaths:
         if not ours:
@@ -139,16 +169,25 @@ def loss_sources(deaths, halls):
                 "victims": Counter(),
             },
         )
-        stats["units" if name in UNITS else "buildings"] += 1
-        stats["workers"] += int(victim in WORKERS)
-        stats["value"] += value
+        tick = round(sec * FPS)
+        scores = {
+            "kills": 1,
+            "units": int(name in UNITS),
+            "workers": int(victim in WORKERS),
+            "value": value,
+            "early": value if cutoff is None or tick < cutoff else 0,
+        }
+        events[source].append((tick, victim, scores))
+        stats["buildings"] += int(name in BUILDINGS)
+        for key in ("units", "workers", "value", "early"):
+            stats[key] += scores[key]
         stats["victims"][victim] += 1
-        if cutoff is None or round(sec * FPS) < cutoff:
-            stats["early"] += value
         windows[source][int(sec // 30) * 30] += value
     for source, intervals in windows.items():
         peak = min(intervals, key=lambda t: (-intervals[t], t))
-        sources[source].update(peak=peak, peak_value=intervals[peak])
+        sources[source].update(
+            peak=peak, peak_value=intervals[peak], spans=worst_spans(events[source])
+        )
     return {
         "first_base": cutoff / FPS if cutoff is not None else None,
         "sources": sources,

@@ -47,6 +47,32 @@ class TestLossSources(unittest.TestCase):
         self.assertEqual(s["Zealot"]["buildings"], 1)
         self.assertEqual(s["Zealot"]["early"], 0)
 
+    def test_peaks_cross_boundaries_and_count_only_contributing_victims(self):
+        # 224 loops is ten seconds. The first two workers span a period
+        # boundary. The last one ties their record but starts later.
+        deaths = [
+            (tick / 22.4, True, unit, "WidowMineBurrowed")
+            for tick, unit in [
+                (1200, "Thor"),
+                (896, "SCV"),
+                (672, "SCV"),
+                (448, "SCV"),
+                (447, "Marine"),
+                (1200, "Pylon"),
+            ]
+        ]
+        halls = [{"ours": True, "phase": "main", "tick": 672}]
+        spans = loss_sources(deaths, halls)["sources"]["WidowMine"]["spans"]
+        self.assertEqual(
+            spans["workers"],
+            {"first": 448, "last": 672, "amount": 2, "victims": {"SCV": 2}},
+        )
+        self.assertEqual(spans["early"]["amount"], 100)
+        self.assertEqual(spans["value"]["amount"], 600)
+        self.assertEqual(spans["value"]["victims"], {"Thor": 1, "Pylon": 1})
+        self.assertEqual(spans["kills"]["amount"], 2)
+        self.assertEqual(spans["units"]["first"], 447)
+
     def test_unknowns_and_summons_are_accounted_for(self):
         r = loss_sources(
             [
@@ -90,6 +116,16 @@ assert.equal(changedLeader(game(100,100)),false)
 assert.equal(changedLeader({threats:{sources:{}}}),false)
 assert.equal(leaders(sources([loss]),'workers'),'None credited')
 assert.equal(leaders(sources([loss]),'early'),'Widow Mine · 50')
+loss.key='42-1'
+loss.sec=60
+loss.threats.sources.WidowMine.spans={
+ early:{first:448,last:672,amount:50,victims:{Zergling:2}}
+}
+loss.threats.sources.Viking.spans={value:{first:1344,last:1344,amount:100,victims:{Roach:1}}}
+assert.match(gameLeaders(loss), /42-1.html#t0">0:20.*42-1.html#t30">0:30/)
+assert.match(gameLeader(loss,'early',true), /href="#t0".*Zergling × 2/)
+assert.match(gameLeader(loss,'value',true), /href="#t30">1:00.*Roach × 1/)
+assert.doesNotMatch(gameLeader(loss,'workers',true), /href/)
 const both=sources([loss,game(100,100)])
 assert.equal(both.find(s=>s.name==='Viking').tops.value,2)
 assert.equal(both.find(s=>s.name==='WidowMine').tops.value,1)

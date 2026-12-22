@@ -59,9 +59,32 @@ function frequency(entries){
   table(['Enemy','Games with kills',...Object.values(metrics)],rows.map(s=>[unitName(s.name),s.games,...Object.keys(metrics).map(k=>
    s.tops[k]?'<button data-unit="'+esc(s.name)+'" data-metric="'+k+'" aria-label="'+unitName(s.name)+' led in '+metrics[k]+' in '+s.tops[k]+' games">'+s.tops[k]+'</button>':'0')]))+'</details>'
 }
+function spanLink(g,name,k,local){
+ const span=g.threats.sources[name].spans?.[k]
+ if(!span)return ''
+ const page=local?'':esc(g.key)+'.html'
+ const last=Math.max(0,Math.ceil(g.sec/30)-1)*30
+ const period=tick=>Math.min(last,Math.floor(tick/(30*22.4))*30)
+ const link=tick=>'<a href="'+page+'#t'+period(tick)+'">'+time(tick/22.4)+'</a>'
+ let when=link(span.first)
+ if(period(span.first)!==period(span.last))when+=' to '+link(span.last)
+ else if(Math.floor(span.first/22.4)!==Math.floor(span.last/22.4))when+=' to '+time(span.last/22.4)
+ return when+' · '+span.amount.toLocaleString('en-US')+(local?'<br>'+counts(span.victims):'')
+}
+function gameLeader(g,k,local){
+ const names=gameTops(g)[k]
+ if(!names.length)return 'None credited'
+ return names.map(name=>{
+  const s=g.threats.sources[name]
+  const amount=k==='kills'?s.units+s.buildings:s[k]
+  const label=unitName(name)+' · '+amount.toLocaleString('en-US')
+  const total=local?label:'<a href="'+esc(g.key)+'.html#sources">'+label+'</a>'
+  const span=spanLink(g,name,k,local)
+  return total+(span?'<br><small>Peak '+span+'</small>':'')
+ }).join('<br>')
+}
 function gameLeaders(g){
- const entries=sources([g])
- return Object.entries(metrics).map(([k,title])=>title+' · '+leaders(entries,k)).join('<br>')
+ return Object.entries(metrics).map(([k,title])=>title+' · '+gameLeader(g,k,false)).join('<br>')
 }
 function leadingSources(entries,k){
  const best=Math.max(0,...entries.filter(s=>s.name!=='?').map(s=>s[k]))
@@ -79,7 +102,7 @@ function changedLeader(g){
 function threats(rows,game){
  const entries=sources(rows)
  if(!entries.length)return '<p>No priced losses to the enemy in this selection.</p>'
- const cards=Object.entries(metrics).map(([k,title])=>'<article><small>'+title+'</small><br><b>'+leaders(entries,k)+'</b></article>').join('')
+ const cards=Object.entries(metrics).map(([k,title])=>'<article><small>'+title+'</small><br><b>'+(game?gameLeader(game,k,true):leaders(entries,k))+'</b></article>').join('')
  const cutoff=game?.threats?.first_base
  const scope=game?(cutoff==null?'No completed base lost. Early values cover the full game.':'First completed base lost at '+time(cutoff)+'.'+(changedLeader(game)?' The leading source changed after this loss.':'')):
   rows.filter(changedLeader).length+' of '+rows.length+' selected perspectives had different leaders for early and total resource losses.'
@@ -90,12 +113,16 @@ function threats(rows,game){
   const jump=game?Math.min(t,data.periods.at(-1).start):t
   const target=(game?'':esc(key)+'.html')+'#t'+jump
   const link='<a href="'+target+'">'+(game?'':esc(key.split('-')[0])+' · ')+time(jump)+'</a> · '+value
-  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games,s.units,s.buildings,s.workers,s.value,s.early,link]
+  function cell(k){
+   const span=game&&spanLink(game,s.name,k,true)
+   return s[k]+(span?'<br><small>Peak '+span+'</small>':'')
+  }
+  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games,cell('kills'),cell('units'),s.buildings,cell('workers'),cell('value'),cell('early'),link]
  })
- return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Check the engagement for the cause.</small>'+
+ return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Peak links open the timeline at the biggest loss for that metric within ten seconds. One type can strike on several fronts. Check the engagement for the cause.</small>'+
   (game?'':frequency(entries))+
   '<details id="sources"'+(game?' open':'')+'><summary>Enemy sources and their costliest interval</summary><p>'+notes+'</p>'+
-  table(['Enemy',game?'What we lost':'Games with kills','Units','Buildings','Workers','Resources','Early resources','Peak interval · cost'],list)+excluded+'</details>'
+  table(['Enemy',game?'What we lost':'Games with kills','Total kills','Units','Buildings','Workers','Resources','Early resources','Costliest 30s · cost'],list)+excluded+'</details>'
 }
 if(data.games){
  const {games,coverage:c,errors,gaps}=data
@@ -292,7 +319,7 @@ if(data.games){
   }
   document.querySelector('#results').innerHTML=table(['Match','Player','Result','Top enemy sources','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
    '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,
-   '<a href="'+esc(g.key)+'.html#sources">'+gameLeaders(g)+'</a>',esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
+   gameLeaders(g),esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()

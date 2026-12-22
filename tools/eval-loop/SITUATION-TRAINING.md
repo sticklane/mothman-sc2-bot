@@ -3528,7 +3528,11 @@ python3 -B tools/eval-loop/replay_losses.py "$replay"
 
 The duel report checks the replay hash, drill name and start loop against the capture. It counts enemy last hits from release through the end loop. A replay alone covers the entire game. Use separate replays for separate drills.
 
-Check the leaders for paid unit kills, estimated minerals plus gas lost including structures, worker kills and value lost before the first completed base fell. Ties share first place. Unknown attackers remain in the totals under `?` and cannot lead. The local replay parser omits Interceptors. The AI Arena report counts paid Interceptors. Peak times are 30-second intervals from the start of the replay.
+Check the leaders for paid unit kills, estimated minerals plus gas lost including structures, worker kills and value lost before the first completed base fell. Ties share first place. Unknown attackers remain in the totals under `?` and cannot lead. The local replay parser omits Interceptors. The AI Arena report counts paid Interceptors. The resource peak uses 30-second intervals from the start of the replay.
+
+For each source, `spans` gives the worst ten seconds or less for each metric. It records the first and last contributing game loops, amount and victims. The earliest span wins a tie. Empty metrics have no span. In the production review, follow a Peak link to the corresponding timeline. Check both links when the losses cross a timeline boundary. Expand the source table to find threats that never led the totals.
+
+Check location and attacker tags in the replay before turning a peak into a drill. One type may have been fighting at multiple bases. In match 5209141, Tanks led all three totals against Mothman-P2. Widow Mines still killed ten Probes from loops 17475 to 17545, before the first completed base fell.
 
 Check the victims before promoting a change. In a Zerg retreat drill, a Widow Mine killed 13 Zerglings on one route and seven Banelings on another. Estimated losses to the mine rose from 325 to 525. Check first changed orders, survival and whether the group completed its job. A last hit alone cannot show which decision caused the loss.
 
