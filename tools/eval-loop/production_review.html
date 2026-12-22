@@ -113,19 +113,22 @@ function topAmount(g,k){
  const name=gameTops(g)[k][0]
  return name?amountFor(g,name,k):0
 }
-function creditNote(g,k){
+function creditRisk(g,k){
  const missing=amountFor(g,'?',k)
  if(!missing)return ''
  const names=gameTops(g)[k]
- const note=text=>'<br><small class="LOSS">'+missing.toLocaleString('en-US')+' unattributed · '+text+'</small>'
- if(!names.length)return note('No known attacker')
- if(names.length>1)return note('Could break the tie')
+ if(!names.length)return 'No known attacker'
+ if(names.length>1)return 'Could break the tie'
  // Bound the effect of assigning every unknown last hit to the same rival.
  const rival=Math.max(0,...Object.keys(g.threats.sources)
   .filter(n=>n!=='?'&&n!==names[0]).map(n=>amountFor(g,n,k)))
  const gap=topAmount(g,k)-rival
- if(missing>=gap)return note(missing===gap?'Could tie':'Could change the leader')
+ if(missing>=gap)return missing===gap?'Could tie':'Could change the leader'
  return ''
+}
+function creditNote(g,k){
+ const risk=creditRisk(g,k)
+ return risk?'<br><small class="LOSS">'+amountFor(g,'?',k).toLocaleString('en-US')+' unattributed · '+risk+'</small>':''
 }
 function gameLeader(g,k,local){
  const names=gameTops(g)[k]
@@ -139,6 +142,26 @@ function gameLeader(g,k,local){
  }).join('<br>')+creditNote(g,k)+otherPeaks(g,k,local)
 }
 const reviewMetrics=['kills','value','workers','early','early_workers']
+function leaderCSV(rows,bots){
+ const header=['Replay side','Bot','Build','Opponent','Opponent pool','Matchup','Opening','Outcome','Map','First completed base lost (s)',
+  ...reviewMetrics.flatMap(k=>['Enemy leader','Leader total','Unattributed','Credit warning','Leader peak within 10s'].map(label=>metrics[k]+' - '+label))]
+ function cells(g,k){
+  const names=gameTops(g)[k]
+  const peaks=names.flatMap(name=>{
+   const span=g.threats.sources[name].spans?.[k]
+   return span?[name+' '+span.amount+' at '+time(span.first/22.4)+' to '+time(span.last/22.4)]:[]
+  })
+  return [names.join(' / '),topAmount(g,k),amountFor(g,'?',k),creditRisk(g,k),peaks.join(' / ')]
+ }
+ function quote(value){
+  // Spreadsheet programs can interpret even quoted opponent names as formulas.
+  const text=String(value??'')
+  return '"'+(/^\s*[=+@-]/.test(text)?"'":'')+text.replaceAll('"','""')+'"'
+ }
+ const records=rows.map(g=>[g.key,g.name,g.build_tag,g.enemy,Object.hasOwn(bots,g.enemy)?'Internal':'External',
+  g.matchup,g.opening,g.outcome,g.map,g.threats?.first_base,...reviewMetrics.flatMap(k=>cells(g,k))])
+ return '\ufeff'+[header,...records].map(row=>row.map(quote).join(',')).join('\r\n')+'\r\n'
+}
 function rankedGames(rows,k){
  if(!k)return rows
  return [...rows].sort((a,b)=>topAmount(b,k)-topAmount(a,k))
@@ -360,9 +383,11 @@ if(data.games){
  results.insertAdjacentHTML('beforebegin','<h2>Top enemy types by game</h2><label>Sort by <select id="orderBy"><option value="">Most recent</option>'+
   reviewMetrics.map(k=>'<option value="'+k+'">'+metrics[k]+'</option>').join('')+
   '</select></label> <label><input type="checkbox" id="fullReview"> Show all game details</label>'+
+  ' <button id="downloadLeaders">Download filtered games as CSV</button>'+
   '<p>Open a game for the victims and timing. Sort by the largest total for one enemy type. Warnings show where missing last hits could affect the lead.</p>')
  const orderBy=document.querySelector('#orderBy')
  const fullReview=document.querySelector('#fullReview')
+ const download=document.querySelector('#downloadLeaders')
  orderBy.oninput=fullReview.oninput=update
  ranking.insertAdjacentHTML('afterend','<div id="attacks" hidden><h2></h2><label>Rank games by the biggest burst of <select>'+
   Object.values(bursts).map(k=>'<option value="'+k+'">'+metrics[k].toLowerCase()+'</option>').join('')+
@@ -433,6 +458,14 @@ if(data.games){
   defenseTrends(rows)
   document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Workers lost after group Moves '+rows.reduce((a,g)=>a+(g.move_losses||0),0)+' including '+rows.reduce((a,g)=>a+(g.move_losses_minute_left||0),0)+' with a minute left · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
   const ordered=rankedGames(rows,orderBy.value)
+  download.disabled=!ordered.length
+  download.onclick=()=>{
+   const link=document.createElement('a')
+   link.href=URL.createObjectURL(new Blob([leaderCSV(ordered,c.bots)],{type:'text/csv;charset=utf-8'}))
+   link.download='game-leaders.csv'
+   link.click()
+   setTimeout(()=>URL.revokeObjectURL(link.href),60000)
+  }
   if(!fullReview.checked){
    results.innerHTML=compactGames(ordered)
    return

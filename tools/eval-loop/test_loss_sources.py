@@ -209,6 +209,15 @@ mine.spans.early_workers={first:550,last:575,amount:2,victims:{Drone:2}}
 earlier.threats.sources.Viking.early_workers=1
 assert.deepEqual(leaderDifferences([earlier,loss],'early_workers'),[1,1])
 assert.match(gameLeader(earlier,'early_workers',true),/Widow Mine · 3.*Drone × 2/)
+const exported=leaderCSV([{...earlier,enemy:'  =f("x",1)'},{...cases[2],enemy:'Friend'}],{Friend:{}})
+assert.ok(exported.startsWith('\uFEFF"Replay side"'))
+const [header,external,internal,end]=exported.split('\\r\\n')
+assert.match(header,/Workers killed before first base loss - Leader total/)
+assert.ok(external.includes(`"'  =f(""x"",1)","External"`))
+assert.ok(external.includes('"WidowMine","3","0","","WidowMine 2 at 0:24 to 0:25"'))
+assert.ok(internal.includes('"Friend","Internal"'))
+assert.ok(internal.includes('"WidowMine / Viking","40","900","Could break the tie"'))
+assert.equal(end,'')
 assert.match(attackerPeaks([earlier,big],'WidowMine','early_workers'),/17-2.html#t0.*Drone × 2.*Before.*<td>3</)
 const span=big.threats.sources.WidowMine.spans.workers
 assert.equal(baseTiming(big,span),'No completed base lost')
