@@ -342,6 +342,79 @@ def selection_summary(frames):
     }
 
 
+def response_history(game, frames, source):
+    """Track each requested actor until any outgoing order, observed death or cutoff."""
+    pending = {}
+    episodes = []
+    for frame in frames:
+        tick = frame["tick"]
+        if tick < game["start"]:
+            continue
+        requested = [p for p in frame["proposals"] if p["source"] == source]
+        if not requested and not pending:
+            continue
+        raw = observation(game, tick).observation.raw_data
+        own = {u.tag: u for u in raw.units if u.owner == game["side"]}
+        dead = set(raw.event.dead_units)
+        for p in requested:
+            for tag in p["units"]:
+                if tag in pending:
+                    pending[tag]["last_request"] = tick
+                    continue
+                unit = own.get(tag)
+                row = {
+                    "tag": tag,
+                    "type": unit.unit_type if unit else None,
+                    "group": p["group"],
+                    "first": tick,
+                    "last_request": tick,
+                    "requested_ability": p["ability"],
+                    "prior_ability": unit.orders[0].ability_id
+                    if unit and unit.orders
+                    else None,
+                    "first_in_view": None,
+                    "first_hp_drop": None,
+                    "initial_hp": unit.health + unit.shield if unit else None,
+                    "status": "pending" if unit else "missing",
+                    "wait_loops": 0,
+                }
+                episodes.append(row)
+                if unit:
+                    pending[tag] = row
+
+        # The observation precedes commands. A disappearing tag alone could
+        # mean a transport pickup. Only a death event closes the wait.
+        for tag, row in list(pending.items()):
+            row["wait_loops"] = tick - row["first"]
+            if tag in dead:
+                row["status"] = "died"
+                del pending[tag]
+                continue
+            u = own.get(tag)
+            if not u:
+                continue
+            if row["first_hp_drop"] is None and u.health + u.shield < row["initial_hp"]:
+                row["first_hp_drop"] = tick
+            actor = {"xy": [u.pos.x, u.pos.y], "groups": []}
+            if row["first_in_view"] is None and actor_access(frame, actor) == "in_view":
+                row["first_in_view"] = tick
+
+        for cmd in frame["commands"]:
+            for tag in cmd["units"]:
+                row = pending.pop(tag, None)
+                if row is not None:
+                    row.update(
+                        status="command",
+                        ability=cmd["ability"],
+                        queued=cmd.get("queued"),
+                    )
+    return {
+        "source": source,
+        "counts": dict(Counter(row["status"] for row in episodes)),
+        "episodes": episodes,
+    }
+
+
 def gather_waits(frames):
     """Follow each worker through consecutive gather proposals in the trace."""
     pending = {}
@@ -975,6 +1048,10 @@ def main():
         help="test preserving favorable contacts during a shared withdrawal",
     )
     trace.add_argument(
+        "--response-source",
+        help="follow each proposed actor to its next command, e.g. urgent-retreat",
+    )
+    trace.add_argument(
         "--attack-history",
         action="store_true",
         help="include observed orders and reconstructed attack interruptions",
@@ -1071,6 +1148,8 @@ def main():
             row["gather_waits"] = list(gather_waits(row["frames"]))
             if args.recorded:
                 row["recorded"] = compare_recorded(game, row["frames"])
+            if args.response_source:
+                row["responses"] = response_history(game, row["frames"], args.response_source)
             if args.attack_history:
                 row["attack_history"] = list(attack_history(game, row["frames"]))
             row["separate_retreats"] = args.separate_retreats

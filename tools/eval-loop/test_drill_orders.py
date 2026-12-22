@@ -20,6 +20,7 @@ from drill_orders import (
     main,
     plan,
     recorded_window,
+    response_history,
     selection_summary,
     shared_moves,
     site_activity,
@@ -569,12 +570,82 @@ class DrillOrders(unittest.TestCase):
             },
         )
 
+    def test_responses_follow_each_tag_across_camera_switches(self):
+        def raw(t):
+            units = [
+                SimpleNamespace(
+                    tag=tag,
+                    owner=1,
+                    unit_type=9,
+                    pos=SimpleNamespace(x=tag * 30, y=80),
+                    health=35,
+                    shield=0 if t == 16 else 5,
+                    orders=[SimpleNamespace(ability_id=23)] if tag == 2 else [],
+                )
+                for tag in (1, 2, 3, 4)
+                if not (tag == 2 and t == 12 or tag == 3 and t >= 12)
+            ]
+            event = SimpleNamespace(dead_units=[3] if t == 12 else [])
+            return SimpleNamespace(
+                observation=SimpleNamespace(
+                    raw_data=SimpleNamespace(units=units, event=event)
+                )
+            )
+
+        def frame(t, x, requested, issued):
+            return {
+                "tick": t,
+                "command_view": [x, 80],
+                "viewport": [24, 18],
+                "fixated": t != 12,
+                "proposals": [
+                    {
+                        "source": "urgent-retreat",
+                        "group": "main-army",
+                        "units": requested,
+                        "ability": 16,
+                    },
+                    {
+                        "source": "other",
+                        "group": "main-army",
+                        "units": [1],
+                        "ability": 23,
+                    },
+                ],
+                "commands": issued,
+            }
+
+        frames = [
+            frame(4, 30, [1], []),
+            frame(8, 30, [1, 2, 3, 4, 5], [{"units": [1], "ability": 16}]),
+            frame(12, 120, [4], []),
+            frame(16, 60, [], [{"units": [2], "ability": 23, "queued": False}]),
+        ]
+        with patch("drill_orders.observation", side_effect=lambda game, t: raw(t)):
+            result = response_history({"start": 8, "side": 1}, frames, "urgent-retreat")
+        self.assertEqual(
+            result["counts"], {"command": 2, "died": 1, "pending": 1, "missing": 1}
+        )
+        a, b, c, d, _ = result["episodes"]
+        self.assertEqual((a["wait_loops"], a["first_in_view"]), (0, 8))
+        self.assertEqual(
+            (b["first_in_view"], b["wait_loops"], b["first_hp_drop"]), (16, 8, 16)
+        )
+        self.assertEqual(
+            (b["prior_ability"], b["requested_ability"], b["ability"]), (23, 16, 23)
+        )
+        self.assertEqual((c["status"], c["wait_loops"]), ("died", 4))
+        self.assertEqual((d["first"], d["last_request"], d["wait_loops"]), (8, 12, 8))
+        self.assertIsNone(d["first_in_view"])
+
     def test_attention_keeps_history_and_requires_continuous_output(self):
         args = [
             "drill_orders",
             "attention",
             "snapshot",
             str(self.folder),
+            "--response-source",
+            "urgent-retreat",
             "--race",
             "Terran",
             "--since",
@@ -601,6 +672,7 @@ class DrillOrders(unittest.TestCase):
             self.assertEqual(
                 json.loads(out.getvalue())[0]["summary"]["direct_attacks"], 0
             )
+            self.assertEqual(json.loads(out.getvalue())[0]["responses"]["episodes"], [])
             snapshot, inputs = replay.call_args.args
             self.assertEqual(snapshot, Path("snapshot"))
             self.assertEqual(inputs["games"][0]["ticks"], [4, 8, 12])

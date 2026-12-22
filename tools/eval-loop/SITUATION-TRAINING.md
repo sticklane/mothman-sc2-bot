@@ -3550,6 +3550,25 @@ python3 -B tools/eval-loop/replay_losses.py --side 1 "$out/result.json"
 
 Check the tail of the formation as it turns toward home. Compare Baneling and Zergling casualties, distance toward home and the first changed order on identical observations. An escort can kill a straggler. A Baneling can also detonate without giving the enemy a kill. The local report lists Baneling deaths where the tracker credits the same unit as the killer under `baneling_detonations`. These can include effective attacks. Check the casualties on the other side too. Even with a fixed seed the release loop can vary. A draw over 240 loops can show successful escape without showing that the army could win the fight.
 
+## Which units waited for an order?
+
+A single command can move only part of a squad. Follow the actors in an urgent retreat request using a captured duel and its original snapshot. This example stops one step before the final observation because the arena can stop accepting commands there.
+
+```bash
+arena="$HOME/sc2-local-arena"
+run="$arena/eval-loop/runtime/checks/wings-0705/old"
+capture=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["scenarios"][2]["duel_inputs"])' "$run/result.json")
+PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/drill_orders.py attention \
+  "$arena/snapshots/sentry-0239/core-game-slot195" "$run/replays/$capture" \
+  --race Zerg --since 208 --until 428 --recorded --response-source urgent-retreat \
+  > "$run/retreat.json"
+```
+
+Check `recorded.different_ticks` and `recorded.missing_ticks` first. Read `responses.episodes` by tag and first request loop. Repeated requests keep their original start. Each wait ends on the next outgoing command of any kind, a recorded death or the trace cutoff. A command can be queued or supersede the request. Check the ability, target and proxy result before crediting an escape. A missing actor at the initial request is unscored. Later absence alone cannot confirm death.
+
+Compare the first fixated view with the first observed drop below starting health plus shields. Both fields are absolute loops. A unit can receive a command by hotkey before the camera arrives. A long wait on an existing order can be harmless. The recorded health and deaths belong to the original run even when testing a different controller.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.
