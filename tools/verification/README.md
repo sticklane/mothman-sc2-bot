@@ -95,11 +95,93 @@ The planner at 79d919f30d48 disagreed in 218 of 224 constructed cases, including
 
 A target mark does not identify its owner. In 793 archived manual requests with follow-up observations, 66 of 94 accepted casts and none of 699 rejected ones had both a matching caster and a marked target within the next two four-loop observations. Check direct action results before relying on this proxy. A missing observation can hide a successful cast.
 
-## Design and next step
+## What to borrow from Anthropic
 
-[Anthropic's Rattle](https://github.com/anthropics/rattle) uses contracts and proofs in [AnTT](https://github.com/anthropics/rattle/tree/main/antt). It is an unmaintained research preview. [Anthropic and Theorem](https://www.anthropic.com/research/formal-verification) separately used existing tests to specify safety properties under explicit assumptions. Here a real controller test motivates the contract, Racket supplies the priority order, and [Lean checks the proof](https://lean-lang.org/doc/reference/latest/ValidatingProofs/).
+[Anthropic and Theorem](https://www.anthropic.com/research/formal-verification)
+turned executable fuzz tests into safety specifications. Rocq checked the
+proofs against a model of compiled RISC-V programs and Linux. Their
+[appendix](https://assets.claude.com/6867eadf760258fa8b42a504600cd3c036d16358.pdf)
+spells out the assumptions. [Rattle](https://github.com/anthropics/rattle)
+is a separate language with preconditions and postconditions in AnTT.
+Its authors warn against production use.
 
-Next connect camera visits to command delivery with two simultaneous fights and a production request. Track camera location, group membership, active subgroup, selection, budget, pending command, acknowledgment and timeout. Check that a new selection needs vision through the camera, an existing group can act offscreen, and a failed command frees its reservation. Test eventual service only under explicit assumptions about available budget and competing priorities. Replay any counterexample through the actual scheduler. Use drill outcomes and comparable pro situations to assess which legal action to choose.
+Keep Racket in charge of the bot and [Lean](https://lean-lang.org/doc/reference/latest/ValidatingProofs/)
+in charge of proofs about small state machines. Start with a failing
+sequence from a test or replay. State which observations the controller
+can trust. Feed the same sequence to the model and production functions.
+Compare outputs and persistent state after every step. Save the first
+disagreement, including the preceding state. Check whether a missing
+rule belongs in the model or the controller before changing play.
+
+## From camera choice to the next retry
+
+Run `racket tools/verification/check-delivery.rkt` inside the test
+snapshot. [Delivery.lean](Delivery.lean) tracks one actor's army key,
+spare key and retry timestamp. [The driver](check-delivery.rkt) applies
+the model to four Tanks sharing a controller and a hotkey with a Marine.
+It calls the real camera scheduler, selection batcher, outgoing command
+recorder and Tank timer update. The input is a mode request, even on
+ticks where normal tactical planning would wait.
+
+| Event | Rule to check |
+| --- | --- |
+| Camera jumps | Use the fixated view before the jump to select new actors. |
+| Army box changes | An excluded Tank can still belong to a saved wing. |
+| A spare key is saved | Its new members must be visible members of the local army box. |
+| Engineering Bay takes key 8 | A remote Tank with no other key loses access immediately. |
+| Tank disappears | Drop both bindings. Keep the last attempt time. |
+| Partial selection | Only requested Tanks in the outgoing mode command advance their timers. |
+
+At loop 172 with no Tanks initially bound and the camera starting at
+90, 90, Tank 3 left group 1 but stayed on key 8. A single flag for group
+membership would miss why a later remote command is legal. The proof
+covers any sequence of unseen ticks from an unbound state and any
+sequence of denied orders. It also checks death, exclusion, remote
+eligibility and timer advancement.
+
+The driver tries both deployment directions, all 16 initial Tank
+subsets and both camera origins, with and without an Engineering Bay
+appearing at the first site. These 128 histories of 32 ticks give
+16,384 actor checks. In one run, 960 batches split and 32 offscreen
+actor orders relied solely on a spare key. The Bay took the only key
+away from a remote Tank on 16 requests. The checks require examples
+of each path.
+
+In the paired example at loop 188 the camera is elsewhere. Tank 3
+receives the order if key 8 still holds the wing. When the Bay claims
+that key, the same request omits Tank 3 and preserves its retry time.
+Both histories pause requests for Tank 3 from loops 172 through 184.
+Without the pause, duplicate suppression hid a deliberately broken
+selection check in which the controller trusted the previous binding.
+
+To test the checker in disposable copies, let a camera jump authorize
+destination actors, save a whole army as a local wing, accept the previous tick's
+binding after the Bay takes the key, or update the retry timer for every
+proposal. Each change must fail.
+
+The driver observes which boxes were saved and which orders survived
+the budget. It checks eligibility against the prior state and reads the
+outgoing actor list independently of the receipt cache. It allows the
+controller to withhold legal orders. This does not establish that every
+eligible actor gets a turn. The observed Tank mode stays fixed.
+The only building reassignment in the driver is key 8. It does not
+verify Tab costs, SC2 acceptance or combat quality.
+
+### Next contracts
+
+1. Track the active subgroup and Tab cost when production and an army
+   order compete for a limited number of actions in the same tick.
+2. Separate emission, SC2 acceptance and observed effect for Lock On.
+   Match actor, ability and target. Preserve a dropped request and an
+   accepted cast with a missing follow-up observation as separate tests.
+3. Check starvation under a stated supply of free action slots and a
+   bound on competing emergencies. A repeating state with a pending
+   request is a useful counterexample. Replay it with the live budget
+   before changing priorities.
+
+Use pro comparisons and paired drills for questions like whether a
+Tank should keep covering a retreat. A safety proof can rule out credit
+for an order that never left the bot. It cannot rank tactical choices.
 
 ## Two mineral lines under air attack
 
