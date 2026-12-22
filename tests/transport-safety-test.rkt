@@ -373,3 +373,67 @@
   (define stale (next (map (lambda (e) (hash-set e 'snapshot? #t)) line)))
   (check-false (transport-unsafe-route? incoming stale 66.0 20.0))
   (check-false (transport-emergency-order incoming stale #f 204 '())))
+
+;; Raw transports carry an id. The embedded passenger can have both
+;; id and tag. Use this shape when checking ownership at the boundary.
+(define departure
+  (hash-set* (hash-remove ship 'tag)
+             'hp 150.0 'cargo-space-taken 2
+             'passengers (list (hash-set (unit 31 'widow-mine 66.0 57.0 90.0) 'max-hp 90.0))))
+(define destination (cons 110.0 57.0))
+
+(test-case "A loaded ship keeps its own objective across squad changes"
+  (define reg (make-squad-registry))
+  (define (goal owner state ground structures)
+    (hash-set! (squad-registry-tag-owner reg) 1 owner)
+    (define sq (hash-ref (squad-registry-squads reg) owner))
+    (set-squad-record-state! sq state)
+    (set-squad-record-objective-x! sq 110.0)
+    (set-squad-record-objective-y! sq 57.0)
+    (define fp (build-frame-perception 200 (cons departure ground) '() '() structures #:race 'Terran))
+    (squad-registry-drop-objective reg fp departure 20.0 57.0))
+  (define base (list (hash-set (unit 99 'nexus 95.0 57.0) 'structure? #t)))
+  (check-equal? (goal 'harass-prong-a 'commit '() '()) destination)
+  (check-false (goal 'harass-prong-a 'retreat '() base))
+  (check-false (goal 'home-defense 'commit '() base))
+  (check-false (goal 'detectors-support 'stage '() '()))
+  (check-false (goal 'detectors-support 'stage '()
+                     (list (hash-set* (first base) 'type 'command-center 'flying? #t))))
+  (check-false (goal 'detectors-support 'stage (list tank) base))
+  (check-equal? (goal 'detectors-support 'stage '() base) (cons 95.0 57.0)))
+
+(define (delivery st frame u [enemies '()])
+  (plan-transport-fleet-micro
+   (list u) enemies #:tracker (squad-ability-state-transport-tracker st)
+   #:current-frame frame #:home-x 40.0 #:home-y 57.0
+   #:raid-goals (hasheqv 1 destination)))
+
+(test-case "Boost admission, observation and arrival are different events"
+  (define st (make-squad-ability-state))
+  (define (directive t u) (first (delivery st t u)))
+  (check-eq? (transport-directive-action (directive 200 departure)) 'medivac-boost)
+  (settle-transport-orders! st 200 (hash (cons 2 2116) #t (cons 1 16) #t))
+  (check-eq? (transport-directive-action (directive 204 departure)) 'medivac-boost)
+  (settle-transport-orders! st 204 (hash (cons 1 2116) #t))
+  (check-eq? (transport-directive-reason (directive 208 departure)) 'raid-transit)
+  ;; The server did not activate the first boost. Retry after observation lag.
+  (check-eq? (transport-directive-action (directive 224 departure)) 'medivac-boost)
+  (define fast (hash-set departure 'buffs '(89)))
+  (for ([t '(228 244 260 296)])
+    (define move (directive t (if (< t 260) fast departure)))
+    (check-eq? (transport-directive-action move) 'move-to-drop)
+    (check-equal? (transport-directive-tx move) 110.0))
+  (check-eq? (transport-directive-reason (directive 300 (hash-set departure 'hp 30.0)))
+             'emergency-low-hp-dump))
+
+(test-case "A proposed unload cannot block the next available command"
+  (define st (make-squad-ability-state))
+  (define probes (for/list ([i (in-range 5)]) (unit (+ 90 i) 'probe 68.0 (+ 56.0 (* i 0.5)))))
+  (define (attempt t) (delivery st t departure probes))
+  (check-eq? (transport-directive-action (first (attempt 200))) 'transport-drop-moving)
+  (settle-transport-orders! st 200 (hash (cons 2 396) #t))
+  (check-eq? (transport-directive-action (first (attempt 204))) 'transport-drop-moving)
+  (settle-transport-orders! st 204 (hash (cons 1 396) #t))
+  (check-equal? (attempt 208) '())
+  (check-equal? (attempt 244) '())
+  (check-eq? (transport-directive-action (first (attempt 248))) 'transport-drop-moving))

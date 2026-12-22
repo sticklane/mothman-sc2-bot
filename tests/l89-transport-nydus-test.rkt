@@ -55,6 +55,8 @@
       (hasheq 'tag (+ 91900 i) 'type 'probe 'x 126.8 'y (+ 128.0 (* 0.4 i)) 'hp 20.0 'shield 20.0)))
   (sync-transport-tracker! tr (list mv-8) 40)
   (define d1 (evaluate-transport-drop mv-8 (list mv-8) workers-8 #:tracker tr #:current-frame 40 #:home-x 32.5 #:home-y 32.5))
+  ;; This proposal reached the wire. Preserve the channel through order lag.
+  (transport-tracker-record-unload! tr (transport-directive-transport-tag d1) 40)
   (define mv-move-lag (hash-set mv-8 'order-ability-id 16))
   (define d2 (evaluate-transport-drop mv-move-lag (list mv-move-lag) workers-8 #:tracker tr #:current-frame 44 #:home-x 32.5 #:home-y 32.5))
   (define d3 (evaluate-transport-drop mv-move-lag (list mv-move-lag) workers-8 #:tracker tr #:current-frame 76 #:home-x 32.5 #:home-y 32.5))
@@ -131,6 +133,8 @@
     (list (hasheq 'tag 92901 'type 'nexus 'x 130.0 'y 130.0 'hp 1000.0 'shield 1000.0)))
   (sync-transport-tracker! tr (list mv-fog) 20)
   (define d-fog-boost (evaluate-transport-drop mv-fog (list mv-fog) enemy-nexus #:tracker tr #:current-frame 24 #:home-x 32.5 #:home-y 32.5))
+  ;; Simulate the accepted boost between these planner calls.
+  (transport-tracker-record-boost! tr (transport-directive-transport-tag d-fog-boost) 24)
   (define d-fog-move  (evaluate-transport-drop mv-fog (list mv-fog) enemy-nexus #:tracker tr #:current-frame 28 #:home-x 32.5 #:home-y 32.5))
   ;; 2b: Same check when enemy TH uses raw SC2 unit-type-id 18 (command-center)
   (define enemy-cc-id
@@ -161,6 +165,8 @@
   (define dl-d1 (plan-multi-angle-mini-overlord-drops (list dl) '() #:tracker tr-dl #:current-frame 100
                                                       #:home-x 32.5 #:home-y 32.5
                                                       #:enemy-targets (list (cons 130.0 130.0))))
+  ;; This proposal reached the wire. Preserve the channel through order lag.
+  (transport-tracker-record-unload! tr-dl (transport-directive-transport-tag (car dl-d1)) 100)
   (define dl-d2 (plan-multi-angle-mini-overlord-drops (list dl) '() #:tracker tr-dl #:current-frame 108
                                                       #:home-x 32.5 #:home-y 32.5
                                                       #:enemy-targets (list (cons 130.0 130.0))))
@@ -180,6 +186,8 @@
             'cargo-space-taken 8 'passengers '(93110 93111)))
   (define cl-d1 (plan-cliff-ladder-shuttle (list mv-cl) '() #:dest-x 60.0 #:dest-y 50.0 #:dest-z 10.0
                                            #:tracker tr-cl #:current-frame 200))
+  ;; This proposal reached the wire. Preserve the channel through order lag.
+  (transport-tracker-record-unload! tr-cl (transport-directive-transport-tag (car cl-d1)) 200)
   (define cl-d2 (plan-cliff-ladder-shuttle (list mv-cl) '() #:dest-x 60.0 #:dest-y 50.0 #:dest-z 10.0
                                            #:tracker tr-cl #:current-frame 208))
   (define cl-d3 (plan-cliff-ladder-shuttle (list mv-cl) '() #:dest-x 60.0 #:dest-y 50.0 #:dest-z 10.0

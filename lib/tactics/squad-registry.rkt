@@ -91,6 +91,7 @@
  compute-behind-mineral-line-harass-xy
  compute-air-corner-sweep-ring
  squad-registry-owner-of
+ squad-registry-drop-objective
  squad-registry-raiding?
  squad-registry-tags-for
  squad-registry-dispatch-counts
@@ -650,6 +651,34 @@
   (case (squad-registry-owner-of reg tag)
     [(harass-prong-a harass-prong-b) #t]
     [else #f]))
+
+;; A transport can enter vision before its raid squad has formed. Only
+;; recover a destination for a detached ship on the enemy side of the map
+;; with an observed town hall and no ground force to support. Never borrow
+;; a different prong's destination or a guessed map corner.
+(define (squad-registry-drop-objective reg fp u hx hy)
+  (define tag (or (hash-ref u 'id #f) (hash-ref u 'tag 0)))
+  (define sid (squad-registry-owner-of reg tag))
+  (define sq (hash-ref (squad-registry-squads reg) sid #f))
+  (and sq (unit-has-cargo? u)
+       (not (memq (squad-record-state sq) '(retreat regroup)))
+       (case sid
+         [(harass-prong-a harass-prong-b)
+          (and (eq? (squad-record-state sq) 'commit)
+               (cons (squad-record-objective-x sq) (squad-record-objective-y sq)))]
+         [(detectors-support)
+          (define x (to-fl (hash-ref u 'x #f) hx))
+          (define y (to-fl (hash-ref u 'y #f) hy))
+          (define halls (filter-not enemy-rec-flying? (frame-perception-enemy-ths fp)))
+          (and (pair? halls)
+               (not (fp-grid-ormap-within
+                     (frame-perception-ally-ground-grid fp) x y 20.0 ; physics: combat pickup perimeter
+                     (lambda (a _d2) (not (fp-entry-bldg? a)))))
+               (let* ([distance (lambda (e) (dist2d x y (rec-x e hx) (rec-y e hy)))]
+                      [hall (argmin distance halls)])
+                 (and (fl< (distance hall) (dist2d x y hx hy))
+                      (cons (rec-x hall hx) (rec-y hall hy)))))]
+         [else #f])))
 
 (define (squad-registry-tags-for reg squad-id)
   (sort

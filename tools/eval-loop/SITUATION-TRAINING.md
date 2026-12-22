@@ -3932,3 +3932,23 @@ python3 -B tools/sc2-tactics-arena.py --repo-dir "$BUILD" --arena-dir "$arena" \
   --start-file "$OUT/starts.json" --scenarios "$suite" --capture-inputs \
   --out "$OUT/result.json" --stream-jsonl "$OUT/results.jsonl" --save-replays-dir "$OUT/replays"
 ```
+
+### Check loaded transport departures
+
+Start with a frozen build and a new output folder per trial. From the repository root, set BUILD and OUT and run the following. Repeat with shift in place of build in the first command to test a second approach angle. The first argument to the review command remains review. The observations require the SC2 Python protocol package.
+
+```bash
+python3 -B tools/eval-loop/transport_flights.py build "$OUT"
+arena="$HOME/sc2-local-arena"
+python3 -B tools/sc2-tactics-arena.py --scenarios "$OUT/cases.json" --validate
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$BUILD" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --map AcropolisAIE.SC2Map --mode duel --opponent dummy \
+  --suite all --race all --step-size 4 --duel-seed 1155284125 --workers 2 \
+  --start-file "$OUT/starts.json" --scenarios "$OUT/cases.json" --capture-inputs \
+  --out "$OUT/result.json" --stream-jsonl "$OUT/results.jsonl" --save-replays-dir "$OUT/replays"
+PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python python3 -B tools/eval-loop/transport_flights.py review "$OUT" > "$OUT/flight-metrics.jsonl"
+```
+
+The six layouts vary cargo, distance and anti-air coverage. Release starts with passengers already aboard. Times are the first observed game loop relative to release. Boost requires the speed buff. A passenger exit requires the original passenger tag on the map. Empty cargo and ship disappearance are recorded separately. Exit distance is measured to the enemy town hall, which can be several tiles from the workers. Examine both worker kills and the whole trade. Clearing an armed defender can matter more than landing close to workers. Check ship health, cargo and start coordinates across trials. A seed fixes the intended geometry but loading can move the transport.
+
+Check the ship's actual squad and objective before changing a route. A loaded rescue near a battle needs a safe release. An isolated delivery can have a distant goal before the local worker line is visible. The fleet planner can propose orders for more transports than can act. Test a rejected proposal, an issued command and an observed effect separately. During setup the duel proxy can discard commands after the bot has emitted them.

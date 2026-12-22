@@ -50,6 +50,7 @@
 
 (provide
  current-siege-requests settle-siege-requests! request-tank-mode!
+ settle-transport-orders!
  STIMPACK-DURATION-FRAMES
  STIMPACK-MIN-HP-FRAC
  SIEGE-ENGAGE-MAX-RANGE
@@ -2172,6 +2173,21 @@
 (define (request-siege! modes tag frame remote?)
   (request-tank-mode! modes tag frame (if remote? 'remote-deploy 'deploy)))
 
+;; Cooldowns start on issued orders. Planning runs for the whole fleet
+;; even when the governor can only select a subset of the transports.
+(define (settle-transport-orders! st frame emitted-sigs)
+  (define tracker (squad-ability-state-transport-tracker st))
+  (for ([sig (in-hash-keys emitted-sigs)])
+    (define ability (cdr sig))
+    (cond
+      [(= ability MEDIVAC-BOOST-ABILITY-ID)
+       (transport-tracker-request-boost! tracker (car sig) frame)]
+      [(or (= ability MEDIVAC-UNLOAD-ALL-AT-ABILITY-ID)
+           (= ability WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID)
+           (= ability OVERLORD-UNLOAD-ALL-AT-ABILITY-ID)
+           (= ability UNLOAD-ALL-AT-ABILITY-ID))
+       (transport-tracker-record-unload! tracker (car sig) frame)])))
+
 (define (settle-siege-requests! pending modes frame emitted-sigs)
   (for ([(tag route) (in-hash pending)])
     (define ability (if (memq route '(deploy remote-deploy)) 388 390)) ; sc2-constant: Siege Mode and Unsiege
@@ -3017,7 +3033,7 @@
 (define (step-pass-a0-transport-and-nydus!
          st fp squad-view main-squad-view budget oledger
          sid frame cam-x cam-y map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y
-         push-target-xy harass-anchor-xy effects ally-all-g ally-all-v local-enemy-entries
+         push-target-xy harass-anchor-xy drop-objective effects ally-all-g ally-all-v local-enemy-entries
          onscreen-units enemy-units enemy-bldgs live-combat
          owner-lookup owner-sid-for nearest-enemy-dist-to hostile-aoe-hazard-near-transport?
          acted-tags step-commanded-tags emit-batch! rem-batches-fn rem-off-batches-fn)
@@ -3152,9 +3168,15 @@
       (for ([pt (in-list query-centers-a0)])
         (for ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) (car pt) (cdr pt) 28.0))]) ; physics: 28.0t transport threat & cliff scan
           (add-fleet-enemy! (fp-entry-unit ee))))
+      (define raid-goals
+        (for/hasheqv ([u (in-list fleet-tr-cands)]
+                      #:do [(define goal (and drop-objective (drop-objective u map-home-x map-home-y)))]
+                      #:when goal)
+          (values (uh-tag u) goal)))
       (define fleet-dirs
         (plan-transport-fleet-micro
          fleet-ally-hashes fleet-enemies-a0
+         #:raid-goals raid-goals
          #:tracker (squad-ability-state-transport-tracker st)
          #:current-frame frame
          #:effects effects
@@ -3255,11 +3277,10 @@
               (define dtx (flmax (fl- cam-x hw-tr) (flmin (fl+ cam-x hw-tr) (fl+ trx (fl* 3.0 (fl/ dx-h d-h)))))) ; physics: 3.0t offset out of AoE
               (define dty (flmax (fl- cam-y hh-tr) (flmin (fl+ cam-y hh-tr) (fl+ try (fl* 3.0 (fl/ dy-h dy-h))))))
               (when (point-in-budget-viewport? budget dtx dty)
-                (when (emit-batch!
-                       (tactical-command-batch tr-sid 'single-caster #t
-                                               'cast-point drop-ab
-                                               (list tr-id) 0 dtx dty #f))
-                  (transport-tracker-record-unload! (squad-ability-state-transport-tracker st) tr-id frame)))]
+                (emit-batch!
+                 (tactical-command-batch tr-sid 'single-caster #t
+                                         'cast-point drop-ab
+                                         (list tr-id) 0 dtx dty #f)))]
              ;; Arrived within <=7.5t of enemy TownHall after >=18f dwell (never interrupting backswing dwell, Storm-Bus stage, cliff transit, or raid evac!)
              [(and tr-onscreen?
                    (> (rem-batches-fn) 0)
@@ -3283,11 +3304,10 @@
               (define dtx (flmax (fl- cam-x hw-tr) (flmin (fl+ cam-x hw-tr) raw-dtx)))
               (define dty (flmax (fl- cam-y hh-tr) (flmin (fl+ cam-y hh-tr) raw-dty)))
               (when (point-in-budget-viewport? budget dtx dty)
-                (when (emit-batch!
-                       (tactical-command-batch tr-sid 'single-caster #t
-                                               'cast-point drop-ab
-                                               (list tr-id) 0 dtx dty #f))
-                  (transport-tracker-record-unload! (squad-ability-state-transport-tracker st) tr-id frame)))]
+                (emit-batch!
+                 (tactical-command-batch tr-sid 'single-caster #t
+                                         'cast-point drop-ab
+                                         (list tr-id) 0 dtx dty #f)))]
              ;; On-screen unloaded forward harass OR main-army 5.0..9.0t rear escort Warp Prism (>10t clear of AA) morphs to Phasing (1528)
              ;; when not actively scooping/unloading cargo (off-screen phasing is governed by `pass-0d-offscreen-prism-phase!`)
              [(and tr-onscreen?
@@ -3473,7 +3493,15 @@
                                                'batch-move 'move
                                                (list tr-id) 0 dtx dty #f)))])]
                 [else (void)])]
-             [else (void)])]))
+             [else (void)])
+           ;; A retained flight order still owns this ship when the ledger
+           ;; suppresses a duplicate. A support pass centered on the parent
+           ;; army would otherwise send it back to the rear drop point.
+           (when (and (positive? tr-cargo)
+                      (eq? dkind 'move-to-drop)
+                      (memq dreason '(raid-transit offensive-drop-transit-mineral-line
+                                                  offensive-drop-avoid-static-aa-7.5t)))
+             (hash-set! acted-tags tr-id #t))]))
       ;; Handle Zerg Overlord -> Dropperlord morph directives (`2708`, in `GLOBAL-HOTKEY-NONE-IDS`) from `plan-transport-fleet-micro`
       (for ([fd (in-list fleet-dirs)] #:when (or (> (rem-batches-fn) 0) (> (rem-off-batches-fn) 0)))
         (when (eq? (transport-directive-action fd) 'morph-overlord-transport)
@@ -3709,6 +3737,7 @@
                                #:push-target-xy [push-target-xy #f]
                                #:breach-target-xy [breach-target-xy #f]
                                #:harass-anchor-xy [harass-anchor-xy #f]
+                               #:drop-objective [drop-objective #f]
                                #:known-enemy-pts [known-enemy-pts '()]
                                #:cliff-siege-pts [cliff-siege-pts '()]
                                #:owm-tech-entropy [owm-tech-entropy 0.0]
@@ -4606,7 +4635,7 @@
      (step-pass-a0-transport-and-nydus!
       st fp squad-view main-squad-view budget oledger
       sid frame cam-x cam-y map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y
-      push-target-xy harass-anchor-xy effects ally-all-g ally-all-v local-enemy-entries
+      push-target-xy harass-anchor-xy drop-objective effects ally-all-g ally-all-v local-enemy-entries
       onscreen-units enemy-units enemy-bldgs live-combat
       owner-lookup owner-sid-for nearest-enemy-dist-to hostile-aoe-hazard-near-transport?
       acted-tags step-commanded-tags emit-batch! (lambda () rem-batches) (lambda () rem-off-batches))

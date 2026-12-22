@@ -11744,6 +11744,8 @@
   (define fallback-main-push-xy
     (and main-sq-rec
          (cons (squad-record-objective-x main-sq-rec) (squad-record-objective-y main-sq-rec))))
+  (define (drop-objective u hx hy)
+    (and (squad-registry? reg) (squad-registry-drop-objective reg fp u hx hy)))
   (define harass-anchors-xy
     (if (not (squad-registry? reg))
         '()
@@ -12799,6 +12801,7 @@
                                    #:push-target-xy (or sq-push-xy fallback-main-push-xy)
                                    #:breach-target-xy breach-target-xy
                                    #:harass-anchor-xy harass-anchors-xy
+                                   #:drop-objective drop-objective
                                    #:known-enemy-pts known-e-pts
                                    #:owm-tech-entropy nav-owm-entropy
                                    #:owm-enemy-staleness-sec nav-owm-enemy-staleness-sec
@@ -12917,6 +12920,7 @@
                              #:push-target-xy fallback-main-push-xy
                              #:breach-target-xy breach-target-xy
                              #:harass-anchor-xy harass-anchors-xy
+                             #:drop-objective drop-objective
                              #:known-enemy-pts known-e-pts
                              #:owm-tech-entropy nav-owm-entropy
                              #:owm-enemy-staleness-sec nav-owm-enemy-staleness-sec

@@ -96,7 +96,7 @@
          "tactics/expansion-recon.rkt"
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht
-                  current-siege-requests settle-siege-requests! current-tactical-map-size)
+                  current-siege-requests settle-siege-requests! settle-transport-orders! current-tactical-map-size)
          (only-in "tactics/transport-drop-micro.rkt" transport-fit-for-pickup?)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          "fairplay/recall-stun.rkt"
@@ -16797,6 +16797,8 @@
         (t2:tactics-engine-state-ability-state (rt-tactics-engine-state rt)))
        frame (fp2:fairplay-unit-cmd-target-x cmd) (fp2:fairplay-unit-cmd-target-y cmd))))
   (define emitted-sigs (fp2:fairplay-step-result-emitted-cmd-sigs fp-res))
+  (settle-transport-orders! (t2:tactics-engine-state-ability-state (rt-tactics-engine-state rt))
+                            frame emitted-sigs)
   (unless (zero? (hash-count siege-requests))
     (settle-siege-requests! siege-requests
                             (squad-ability-state-mode-last-frame-ht

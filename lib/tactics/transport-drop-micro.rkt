@@ -170,6 +170,7 @@
  transport-tracker-unload-cooldown
  transport-unload-channel-locked?
  transport-tracker-record-boost!
+ transport-tracker-request-boost!
  transport-tracker-passenger-pickup-frame
  transport-tracker-carry-dwell-frames
  transport-tracker-prism-phase-dwell
@@ -438,6 +439,7 @@
 (struct transport-tracker
   ([passenger-pickup-table : (Mutable-HashTable Integer Integer)]
    [transport-cargo-since : (Mutable-HashTable Integer Integer)]
+   [medivac-request : (Mutable-HashTable Integer Integer)]
    [medivac-last-boost : (Mutable-HashTable Integer Integer)]
    [prism-phases : (Mutable-HashTable Integer prism-phase-rec)]
    [transport-last-load : (Mutable-HashTable Integer Integer)]
@@ -449,6 +451,7 @@
 (: make-transport-tracker (-> transport-tracker))
 (define (make-transport-tracker)
   (transport-tracker
+   (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)
@@ -561,6 +564,18 @@
     (unless (hash-has-key? c-tbl tr-tag)
       (hash-set! c-tbl tr-tag current-frame))
     (transport-tracker-record-load! tr tr-tag current-frame)))
+
+;; A wire order can arrive while the ability is unavailable. Give it
+;; time to appear in the observation before allowing a retry. Only the
+;; observed buff starts the moving-drop window and the full cooldown.
+(: transport-tracker-request-boost! (-> transport-tracker Integer Integer Void))
+(define (transport-tracker-request-boost! tr tag frame)
+  (hash-set! (transport-tracker-medivac-request tr) tag frame))
+
+(: boost-pending? (-> (Option transport-tracker) Integer Integer Boolean))
+(define (boost-pending? tr tag frame)
+  (and tr (< (- frame (hash-ref (transport-tracker-medivac-request tr) tag (lambda () -1000)))
+             MEDIVAC-BOOST-UNLOAD-MIN-FRAMES)))
 
 ;; Records a Medivac `Boost` (`2116`) activation frame for Boost -> Unload `16f-36f` cadence tracking.
 (: transport-tracker-record-boost! (-> transport-tracker Integer Integer Void))
@@ -1167,6 +1182,9 @@
         (define ptags (extract-passenger-tags a))
         (define cargo-used (u-cargo-space-taken a))
         (define eff-cargo (max cargo-used (length ptags)))
+        (when (and (eq? ut 'medivac) (fp-medivac-boosted? a)
+                   (>= (- current-frame (hash-ref boost-tbl tag (lambda () -1000))) 224)) ; physics: boost cooldown
+          (transport-tracker-record-boost! tr tag current-frame))
         (for ([ptag (in-list ptags)])
           (hash-set! active-passengers ptag #t)
           (unless (hash-has-key? p-tbl ptag)
@@ -1229,6 +1247,7 @@
     (hash-remove! c-tbl dt)
     (hash-remove! phase-tbl dt)
     (hash-remove! boost-tbl dt)
+    (hash-remove! (transport-tracker-medivac-request tr) dt)
     (hash-remove! last-load-tbl dt)
     (hash-remove! last-unload-tbl dt)
     (hash-remove! seen-empty-tbl dt)
@@ -2016,6 +2035,8 @@
 ;; 2. Safe Rear-Offset Drop, Pro Moving Self-Drop (`#115`) & 672f Ceiling
 ;; =============================================================================
 
+(define current-raid-goals : (Parameterof (Immutable-HashTable Integer (Pairof Float Float)))
+  (make-parameter (ann (hasheqv) (Immutable-HashTable Integer (Pairof Float Float)))))
 (define current-fleet-front-xy : (Parameterof (Option (Pairof Float Float)))
   (make-parameter #f))
 (define current-fleet-safe-drop : (Parameterof (Option point2d))
@@ -2590,6 +2611,7 @@
      (define boost-available?
        (and (eq? tr-sym 'medivac)
             (u-boost-ready? tr-u)
+            (not (boost-pending? tr tr-tag current-frame))
             (>= boost-delta 224)))
      (define active-prof (current-active-drop-profile))
      (define eff-min-dwell : Integer
@@ -2628,8 +2650,7 @@
             (begin
               (when tr
                 (hash-remove! (get-backswing-redrop-ht tr) tr-tag)
-                (hash-set! (get-backswing-last-unload-ht tr) tr-tag current-frame)
-                (transport-tracker-record-unload! tr tr-tag current-frame))
+                (hash-set! (get-backswing-last-unload-ht tr) tr-tag current-frame))
               (if pos-safe?
                   (transport-directive tr-tag 'warp-prism 'transport-drop-point 'warp-prism-unload-all-at
                                        WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags tx ty
@@ -2671,7 +2692,6 @@
         (cond
           [already-unloading? #f]
           [(and can-unload? urgent-drop?)
-           (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
            ;; Use moving self-drop when over-flying (`d-ml > 3.5` or Banelings/Medivac) and clear of static AA;
            ;; otherwise point-unload at the safe mineral-line side `(sx, sy)` outside 7.5t static AA!
            (if (and tr-safe-from-static-aa?
@@ -2681,7 +2701,6 @@
                (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                     unload-ab-id 0 ptags sx sy 'offensive-mineral-line-drop))]
           [(and boost-available? (> d-ml 5.0))
-           (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
            (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
                                 MEDIVAC-BOOST-ABILITY-ID tr-tag ptags nav-x nav-y 'offensive-drop-medivac-boost)]
           [else
@@ -2696,7 +2715,6 @@
 
        ;; 1. `< 25%` HP+shields emergency dump (only when per-profile Load->UnloadAt cooldown satisfied)
        [(and can-unload? (< hp-rat EMERGENCY-DUMP-HP-RATIO))
-        (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (if (and pos-safe? tr-safe-from-static-aa?)
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags tx ty 'emergency-low-hp-dump)
@@ -2717,7 +2735,6 @@
           [(and can-unload?
                 (or (<= d-sup 4.5)
                     (and pos-safe? tr-safe-from-static-aa? (<= (dist-2d tx ty front-x front-y) 7.5))))
-           (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
            (if (and (<= d-sup 2.2) pos-safe? tr-safe-from-static-aa?)
                (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                     unload-ab-id tr-tag ptags sup-x sup-y 'active-fight-cargo-56f-cap-drop)
@@ -2733,13 +2750,36 @@
 
        ;; 2. `672f` (30s) stuck-cargo safety unload ceiling
        [(>= carry-dwell STUCK-CARGO-CEILING-FRAMES)
-        (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (if pos-safe?
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags tx ty 'stuck-cargo-ceiling-672f)
             (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                  unload-ab-id 0 ptags sx sy 'stuck-cargo-ceiling-offset-672f))]
 
+       ;; A committed delivery needs its own waypoint beyond local vision.
+       ;; A rear support point follows an isolated ship home indefinitely.
+       ;; Leave rescue, emergency release and the actual landing to their
+       ;; existing handlers. Never infer an unload from a transit boost.
+       [(and (not active-fight?)
+             (>= hp-rat 0.92) ; physics: healthy offensive approach
+             (transport-has-healthy-combat-cargo? tr-u)
+             (or (not tr)
+                 (not (hash-has-key? (transport-tracker-transport-last-unload tr) tr-tag)))
+             (let ([goal (hash-ref (current-raid-goals) tr-tag (lambda () #f))])
+               (and goal (> (dist-2d tx ty (car goal) (cdr goal)) 6.5) goal))) ; physics: moving drop radius
+        => (lambda ([goal : (Pairof Float Float)])
+             (define-values (dx dy)
+               (compute-static-aa-detour-pt tx ty (car goal) (cdr goal) static-aa-pts))
+             (define-values (nx ny)
+               (if (and (= dx (car goal)) (= dy (cdr goal)))
+                   (compute-mobile-aa-flank-detour-pt tx ty dx dy enemy-units static-aa-pts)
+                   (values dx dy)))
+             (cond
+               [boost-available?
+                (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
+                                     MEDIVAC-BOOST-ABILITY-ID tr-tag ptags nx ny 'raid-departure)]
+               [else (transport-directive tr-tag tr-sym 'move-to-drop 'move
+                                          16 tr-tag ptags nx ny 'raid-transit)]))]
        ;; 3. `< eff-min-dwell` carry dwell or `< eff-load-cd` Load->UnloadAt cooldown -> hold/reposition safely
        [(or (< carry-dwell eff-min-dwell) (not can-unload?))
         (define-values (hnav-x hnav-y)
@@ -2747,10 +2787,8 @@
               (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
               (values sx sy)))
         (if (and boost-available? (> (dist-2d tx ty hnav-x hnav-y) 4.0))
-            (begin
-              (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
-              (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
-                                   MEDIVAC-BOOST-ABILITY-ID tr-tag ptags hnav-x hnav-y 'medivac-boost-escape-hold))
+            (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
+                                 MEDIVAC-BOOST-ABILITY-ID tr-tag ptags hnav-x hnav-y 'medivac-boost-escape-hold)
             (transport-directive tr-tag tr-sym 'hold-and-reposition 'move
                                  16 tr-tag ptags hnav-x hnav-y
                                  (if (< carry-dwell eff-min-dwell)
@@ -2759,7 +2797,6 @@
 
        ;; 4. `>= 18f` (and `>= 44f` after Load) Medivac Boost -> Unload `16f-36f` moving self-drop cadence
        [(and in-boost-unload-window? pos-safe? tr-safe-from-static-aa?)
-        (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                              unload-ab-id tr-tag ptags tx ty 'medivac-boost-moving-self-drop)]
 
@@ -2768,13 +2805,11 @@
              tr-safe-from-static-aa?
              (or prefer-moving-drop? (u-moving? tr-u))
              (<= (dist-2d tx ty sx sy) 6.5))
-        (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                              unload-ab-id tr-tag ptags tx ty 'transport-moving-self-drop)]
 
        ;; 6. Arrived at safe rear-offset drop point `[3.5..5.0]` outside AoE zones & 7.5t static AA
        [(and tr-safe-from-static-aa? (<= (dist-2d tx ty sx sy) 3.0))
-        (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (if prefer-moving-drop?
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags sx sy 'transport-moving-self-drop)
@@ -2787,7 +2822,6 @@
           (if (pair? static-aa-pts)
               (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
               (values sx sy)))
-        (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
                              MEDIVAC-BOOST-ABILITY-ID tr-tag ptags tnav-x tnav-y 'medivac-boost-prep-moving-drop)]
        [else
@@ -3473,12 +3507,10 @@
            (cond
              [dl-unloading? #f]
              [(and (= dl-unload-cd 0) has-baneling-cargo? (<= d-target 1.2))
-              (when tr (transport-tracker-record-unload! tr dtag current-frame))
               (transport-directive dtag 'overlord-transport 'transport-drop-moving
                                    'transport-drop-moving OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
                                    dtag ptags-dl tx ty 'baneling-drop-moving-carpet-bomb)]
              [(and (= dl-unload-cd 0) (not has-baneling-cargo?) (<= d-target 5.5))
-              (when tr (transport-tracker-record-unload! tr dtag current-frame))
               (transport-directive dtag 'overlord-transport 'transport-drop-point
                                    'overlord-unload-all-at OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
                                    dtag ptags-dl tx ty
@@ -4218,7 +4250,6 @@
             (cond
               [cliff-unloading? #f]
               [(and (<= d-dest 2.4) dest-safe?)
-               (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
                (when latch-ht (hash-remove! latch-ht tr-tag))
                (transport-directive tr-tag tr-sym 'transport-drop-point (transport-unload-ability-sym tr-sym)
                                     unload-ab 0 ptags dx-f dy-f 'cliff-ladder-unload)]
@@ -4420,11 +4451,11 @@
          (define reason (if next-rotate-base 'raid-rotate-next-base-regen 'raid-evac-escape-home))
          (define last-boost
            (if tr (hash-ref (transport-tracker-medivac-last-boost tr) tr-tag (lambda () -1000)) -1000))
-         (if (and (eq? tr-sym 'medivac) (u-boost-ready? tr-u) (>= (- current-frame last-boost) 224))
-             (begin
-               (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
-               (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
-                                    MEDIVAC-BOOST-ABILITY-ID tr-tag ptags dest-x dest-y 'raid-evac-medivac-boost))
+         (if (and (eq? tr-sym 'medivac) (u-boost-ready? tr-u)
+                  (not (boost-pending? tr tr-tag current-frame))
+                  (>= (- current-frame last-boost) 224))
+             (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
+                                 MEDIVAC-BOOST-ABILITY-ID tr-tag ptags dest-x dest-y 'raid-evac-medivac-boost)
              (transport-directive tr-tag tr-sym 'hold-and-reposition 'move 16
                                   tr-tag ptags dest-x dest-y reason))]
         [else #f]))
@@ -4643,8 +4674,7 @@
                    (hash-remove! (get-storm-bus-prism-ht tr) ptag)
                    (when drop-ht
                      (for ([ht-id (in-list ptags)])
-                       (hash-set! drop-ht ht-id current-frame)))
-                   (transport-tracker-record-unload! tr ptag current-frame))
+                       (hash-set! drop-ht ht-id current-frame))))
                  (transport-directive ptag 'warp-prism 'transport-drop-point 'warp-prism-unload-all-at
                                       WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags drop-x drop-y
                                       'storm-bus-drop-for-psi-storm)]
@@ -4917,6 +4947,7 @@
          #:lair-or-hive-ready? (U Boolean 'auto)
          #:combat-supply (Option Real)
          #:active-dropperlords (Option Integer)
+         #:raid-goals (Immutable-HashTable Integer (Pairof Float Float))
          #:enemy-buildings (Listof Any))
         (Listof transport-directive)))
 (define (plan-transport-fleet-micro ally-units enemy-units
@@ -4932,6 +4963,7 @@
                                     #:lair-or-hive-ready? [kw-lair 'auto]
                                     #:combat-supply [kw-supply #f]
                                     #:active-dropperlords [kw-active #f]
+                                    #:raid-goals [raid-goals (ann (hasheqv) (Immutable-HashTable Integer (Pairof Float Float)))]
                                     #:enemy-buildings [enemy-buildings '()])
   (define tr (or tr-arg (make-transport-tracker)))
   (sync-transport-tracker! tr ally-units current-frame)
@@ -4945,10 +4977,11 @@
                                        (or (static-aa-structure-sym? (exact-unit-type eb))
                                            (enemy-townhall-sym? (exact-unit-type eb)))))
                   eb))))
-  (plan-transport-fleet-micro/synced ally-units merged-enemies tr current-frame
+  (parameterize ([current-raid-goals raid-goals])
+    (plan-transport-fleet-micro/synced ally-units merged-enemies tr current-frame
                                      home-x home-y explicit-zones effects
                                      prefer-moving-drop? warp-in-complete? warp-in-requested?
-                                     kw-lair kw-supply kw-active))
+                                     kw-lair kw-supply kw-active)))
 
 ;; Converts a `transport-directive` into a runtime-compatible S-expression command.
 (: transport-directive->sexp (-> transport-directive (Listof Any)))
