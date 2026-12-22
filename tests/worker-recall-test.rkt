@@ -118,3 +118,27 @@
   (check-equal? (map intent-cmd-unit-tags batch) '((3)))
   (check-true (hash-empty? locks))
   (check-equal? (filter-intents-by-recall-stun (list move) locks 5004) (list move)))
+
+(test-case "A worker rescue can include an escort without losing any passengers"
+  (define (unit tag sym x radius)
+    (hash 'id tag 'type sym 'x x 'y 40.0 'radius radius 'hp 40.0))
+  (define probes
+    (for/list ([tag (in-range 1 11)]) (unit tag 'probe 40.0 0.375)))
+  (define receiver
+    (hash-set* (unit 20 'nexus 90.0 2.75) 'energy 50 'ideal-harvesters 16))
+  (define escort (unit 30 'adept 43.1 0.5))
+  (define (rescue others [miners probes])
+    (define fp (build-frame-perception 11000 (append miners others)
+                                       (list receiver) '() '() #:race 'Protoss))
+    (choose-worker-recall fp (list (stranded-line miners (list receiver))) 11000 -9999 '(20)))
+  (define (target allies [miners probes])
+    (nexus-recall-decision-target-x (rescue allies miners)))
+  (define old (target '()))
+  (check-true (> (target (list escort)) old))
+  (check-equal? (target (list escort (unit 31 'stalker 36.95 0.625))) old
+                "preserve a combat passenger on the opposite edge")
+  (check-equal? (target (list escort) (append probes (list (unit 11 'probe 37.2 0.375)))) old
+                "keep the outermost Probe")
+  (check-equal? (target (list escort (unit 32 'disruptor-phased 54.1 0.5))) old
+                "do not shift into a Nova guard")
+  (check-false (rescue (list escort) (cdr probes)) "only workers authorize the cast"))

@@ -15788,7 +15788,7 @@
     (define rdec
       (or army-recall
           (choose-worker-recall step-fp (mld:mineral-line-defense-result-stranded-lines mld-res)
-                                frame last-recall cur-cg4-tags)))
+                                frame last-recall cur-cg4-tags #:hull v2-unit-sc2-radius)))
     (when rdec
       (define rnx (nexus-recall-decision-nexus-tag rdec))
       (define rtx (nexus-recall-decision-target-x rdec))
