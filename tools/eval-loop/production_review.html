@@ -8,6 +8,7 @@ small{color:#adbed0}article,details{background:#192835;padding:.8em;margin:.45em
 summary{cursor:pointer}input,select{box-sizing:border-box;max-width:100%;padding:.55em;font:inherit;color:inherit;background:#243448;border:1px solid #567}
 section{overflow:auto}table{overflow-wrap:normal;border-collapse:collapse;width:100%;text-align:left}td,th{padding:.55em;border-bottom:1px solid #354354}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:.6em;flex-wrap:wrap}p{max-width:85ch}
+.leaders{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:.5em}.leaders article{margin:0;border-left:3px solid #e29470}.leaders b{font-size:1.12rem}
 </style>
 <body><small>MOTHMAN / PRODUCTION REVIEW</small><main></main>
 <script>
@@ -19,6 +20,55 @@ const counts=c=>Object.entries(c).sort((a,b)=>b[1]-a[1]).map(([k,v])=>esc(k)+' �
 const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></section>'
 const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
 const buildLabel=tag=>tag?esc(tag):'Unknown build'
+const metrics={units:'Units killed',value:'Resources lost',workers:'Workers killed'}
+const unitName=k=>k==='?'?'Unknown source':esc(k.replace(/([a-z])([A-Z])/g,'$1 $2'))
+function sources(rows){
+ const totals=new Map()
+ for(const g of rows){
+  const group=Object.entries(g.threats?.sources||{})
+  const high=Math.max(0,...group.filter(([name])=>name!=='?').map(([,s])=>s.value))
+  for(const [name,s] of group){
+   if(!totals.has(name))totals.set(name,{name,games:0,top:0,units:0,value:0,workers:0,buildings:0,early:0})
+   const entry=totals.get(name)
+   entry.games++
+   if(name!=='?'&&s.value===high)entry.top++
+   for(const k of ['units','value','workers','buildings','early'])entry[k]+=s[k]
+   if(!entry.peak||entry.peak.value<s.peak_value){
+    const t=Math.min(s.peak,Math.max(0,Math.ceil(g.sec/30)-1)*30)
+    entry.peak={key:g.key,t,value:s.peak_value}
+   }
+  }
+ }
+ return [...totals.values()].sort((a,b)=>b.value-a.value||a.name.localeCompare(b.name))
+}
+function gameLeaders(g){
+ const entries=sources([g])
+ return Object.entries(metrics).map(([k,title])=>title+' · '+leaders(entries,k)).join('<br>')
+}
+function leaders(entries,k){
+ const best=Math.max(0,...entries.filter(s=>s.name!=='?').map(s=>s[k]))
+ if(!best)return 'None credited'
+ return entries.filter(s=>s.name!=='?'&&s[k]===best).map(s=>unitName(s.name)).join(' / ')+' · '+best.toLocaleString('en-US')
+}
+function threats(rows,game){
+ const entries=sources(rows)
+ if(!entries.length)return '<p>No priced losses to the enemy in this selection.</p>'
+ const cards=Object.entries(metrics).map(([k,title])=>'<article><small>'+title+'</small><br><b>'+leaders(entries,k)+'</b></article>').join('')
+ const cutoff=game?.threats?.first_base
+ const scope=game?(cutoff==null?'No completed base lost.':'First completed base lost at '+time(cutoff)+'.'):'Across '+rows.length+' selected perspectives.'
+ const notes='Enemy last hits on paid units and buildings. Workers count as units. Resource estimates add minerals and gas at build 75689 prices, including the parent of a morph. Free summons and unpriced victims are excluded. Mode changes are combined. Unknown sources are listed but cannot lead. Early counts stop before each player’s first completed base loss or cover the full game if none fell.'
+ const excluded=game?'<p>Excluded victims · '+counts(game.threats.excluded)+'</p>':''
+ const list=entries.map(s=>{
+  const {key,t,value}=s.peak
+  const jump=game?Math.min(t,data.periods.at(-1).start):t
+  const target=(game?'':esc(key)+'.html')+'#t'+jump
+  const link='<a href="'+target+'">'+(game?'':esc(key.split('-')[0])+' · ')+time(jump)+'</a> · '+value
+  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games+' / '+s.top,s.units,s.buildings,s.workers,s.value,s.early,link]
+ })
+ return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Check the engagement for the cause.</small>'+
+  '<details id="sources"'+(game?' open':'')+'><summary>Enemy sources and their costliest interval</summary><p>'+notes+'</p>'+
+  table(['Enemy',game?'What we lost':'Games with kills / most value (ties included)','Units','Buildings','Workers','Resources','Early resources','Peak interval · cost'],list)+excluded+'</details>'
+}
 if(data.games){
  const {games,coverage:c,errors,gaps}=data
  const losses=new Map(games.map(g=>[g.id,g.verified_losses]))
@@ -61,7 +111,7 @@ if(data.games){
  '<label><input type="checkbox" id="minerals"> Sustained low minerals per worker</label>'+
  '<label><input type="checkbox" id="repairs"> At least five SCVs selected to repair one target in 10s</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
- '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><details id="compare"><summary>Compare recurring situations</summary>'+
+ '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><div id="threats"></div><details id="compare"><summary>Compare recurring situations</summary>'+
  '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
  '<input id="situation" type="search" aria-label="Find situations" placeholder="Role, site or unit"><div id="groups"></div></details>'+
  '<details><summary>Worst interval for worker losses</summary><p>Each perspective contributes the earliest interval with the most workers killed by the enemy across all sites. Intervals are fixed at 30 seconds except the last, which can be shorter. Army values show ours minus theirs. Select a value to inspect the fights and spending at that time. Missing samples are excluded from comparisons.</p>'+
@@ -189,7 +239,8 @@ if(data.games){
    &&(!document.querySelector('#minerals').checked||g.low_minerals>0)
    &&(!document.querySelector('#repairs').checked||g.repair_peak>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
-   &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.build_tag,g.enemy_build_tag,g.opening,g.map,...Object.keys(g.killers)].join(' ').toLowerCase().includes(q.toLowerCase()))
+   &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.build_tag,g.enemy_build_tag,g.opening,g.map,...Object.keys(g.killers),...Object.keys(g.threats?.sources||{}).flatMap(k=>[k,k.replace(/([a-z])([A-Z])/g,"$1 $2")])].join(' ').toLowerCase().includes(q.toLowerCase()))
+  document.querySelector("#threats").innerHTML=threats(rows)
   compareSituations(rows)
   defenseTrends(rows)
   document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Workers lost after group Moves '+rows.reduce((a,g)=>a+(g.move_losses||0),0)+' including '+rows.reduce((a,g)=>a+(g.move_losses_minute_left||0),0)+' with a minute left · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
@@ -199,8 +250,9 @@ if(data.games){
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
-   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
+  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Top enemy sources','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
+   '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,
+   '<a href="'+esc(g.key)+'.html#sources">'+gameLeaders(g)+'</a>',esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
  function checkAge(){document.querySelector('#stale').hidden=Date.now()-Date.parse(c.updated_at)<15*60*1000}
  checkAge()
@@ -266,6 +318,7 @@ if(data.games){
  main.innerHTML='<p><a href="index.html">All production games</a> · <a href="https://aiarena.net/matches/'+Number(g.id)+'/">Match '+esc(g.id)+'</a></p><h1>'+esc(g.name)+' vs '+esc(g.enemy)+'</h1>'+
  '<p>Recorded builds · '+esc(g.name)+' '+buildLabel(g.build_tag)+' · '+esc(g.enemy)+' '+buildLabel(g.enemy_build_tag)+'</p>'+
  '<p>'+esc(g.map)+' · '+esc(g.matchup)+' · '+esc(g.outcome)+' · '+time(g.sec)+' · '+esc(g.opening)+'</p><article>Worker losses to the enemy<br>'+counts(g.killers)+'<br>Recorded situations<br>'+counts(g.roles)+'</article>'+
+ threats([g],g)+
  '<p>Tracker data includes units outside our vision. Statistics use the latest sample at or before each boundary. Each interval lists our side first. Contact outcomes follow the encounter and can cross interval boundaries. Use interval totals for casualty counts.</p>'+
  '<p>Jump to the largest 30-second changes in army value difference and the first five worker deaths within ten seconds on each side.</p>'+
  g.points.map(pt=>'<a href="#t'+Math.min(Math.floor(pt.time/30)*30,data.periods.at(-1).start)+'">'+time(pt.time)+' '+esc(pt.kind)+'</a> '+(pt.sources?counts(pt.sources):pt.change)+'<br>').join('')+

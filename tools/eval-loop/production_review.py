@@ -14,6 +14,7 @@ from pathlib import Path
 import friendly_fire
 from clips import WORKERS, _streams
 from decision_mining import contact_type, extract
+from loss_sources import loss_sources
 from play_review import FPS, HALLS, OMIT, encode, parse, profile, save
 from production_commands import bursts, review_orders
 from situations import RADIUS, STATIC, WINDOW, shade_raids
@@ -608,6 +609,7 @@ def analyze(row, game, decisions, *, income=None):
         mineral_runs = list(low_income_runs(row, game, side, mineral_samples=samples))
     summary["low_minerals"] = len(mineral_runs)
     halls = list(hall_losses(row, game, side))
+    summary["threats"] = loss_sources(row["deaths"], halls)
     summary["halls_destroyed"] = sum(not h["ours"] and h["killer"] is not None for h in halls)
     summary["uncredited_halls"] = [
         sum(h["ours"] == ours and h["killer"] is None for h in halls)
@@ -862,6 +864,7 @@ def publish(root):
     for module in (
         "production_review",
         "production_commands",
+        "loss_sources",
         "friendly_fire",
         "decision_mining",
         "situations",
