@@ -40,6 +40,7 @@
          camera-scheduler-notify-screen-status!
          synthesize-base-tour-bids
          step-camera-scheduler!
+         move-free-camera!
          FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
          FAIRPLAY-POST-TASK-EXIT-LOOPS
          BASE-TOUR-INTERVAL-LOOPS
@@ -345,6 +346,18 @@
   (set-camera-scheduler-rolling-60s-spm-peak! sched 0.0)
   (set-camera-scheduler-needs-wire-sync?! sched (and sync-wire? #t))
   (void))
+
+;; A spectator move updates the reported center and move count only.
+;; It spends no screen changes and never starts a fixation or dwell.
+(define (move-free-camera! sched frame x y region)
+  (set-camera-scheduler-last-step-frame! sched frame)
+  (set-camera-scheduler-cam-x! sched x)
+  (set-camera-scheduler-cam-y! sched y)
+  (set-camera-scheduler-focused-region-id! sched region)
+  (set-camera-scheduler-needs-wire-sync?! sched #f)
+  (set-camera-scheduler-total-emitted-cam-moves!
+   sched (add1 (camera-scheduler-total-emitted-cam-moves sched)))
+  (fairplay-camera-move x y #f))
 
 (define (camera-scheduler-total-moves sched)
   (camera-scheduler-total-emitted-cam-moves sched))

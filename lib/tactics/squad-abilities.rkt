@@ -259,14 +259,21 @@
 (define (point-in-budget-viewport? budget x y)
   (define cx (to-fl (fairplay-tactical-budget-cam-x budget) 32.0))
   (define cy (to-fl (fairplay-tactical-budget-cam-y budget) 32.0))
-  (define hw (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)))
-  (define hh (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)))
+  (define hw (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)))
+  (define hh (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)))
   (define fx (to-fl x cx))
   (define fy (to-fl y cy))
   (and (fl>= fx (fl- cx hw))
        (fl<= fx (fl+ cx hw))
        (fl>= fy (fl- cy hh))
        (fl<= fy (fl+ cy hh))))
+
+;; Unit clicks need an extra inset on a physical screen.
+(define (unit-click-in-view? budget x y [hw 11.2] [hh 7.2]) ; physics: inset within a 24x16 playable view
+  (or (global-tactical-budget? budget)
+      (and (point-in-budget-viewport? budget x y)
+           (fl<= (flabs (fl- x (fairplay-tactical-budget-cam-x budget))) hw)
+           (fl<= (flabs (fl- y (fairplay-tactical-budget-cam-y budget))) hh))))
 
 ;; Clip the caster's escape segment to the screen. A step measured from
 ;; the camera center can send a caster at the edge back into weapon range.
@@ -3076,9 +3083,7 @@
                           0.0)))
               (when (and ship-loaded?
                          (let-values ([(sx0 sy0) (uh-xy ship-u cam-x cam-y)])
-                           (and (point-in-budget-viewport? budget sx0 sy0)
-                                (fl<= (flabs (fl- sx0 cam-x)) 11.2) ; physics: 24x16 playable unit-click viewport
-                                (fl<= (flabs (fl- sy0 cam-y)) 7.2))))
+                           (unit-click-in-view? budget sx0 sy0)))
                 (hash-set! ff-by-ship ship-tag
                            (cons (counter-drop-order-unit-tag co)
                                  (hash-ref ff-by-ship ship-tag '()))))))
@@ -3332,9 +3337,7 @@
                    (define msh (flmax 0.0 (to-fl (hash-ref vu 'max-shield sh) sh)))
                    (define ehp-frac (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))))
                    (define wcd wcd-load)
-                   (when (and (point-in-budget-viewport? budget vx vy)
-                              (fl<= (flabs (fl- vx cam-x)) 11.5) ; physics: 24x16 playable unit-click viewport
-                              (fl<= (flabs (fl- vy cam-y)) 7.5)
+                   (when (and (unit-click-in-view? budget vx vy 11.5 7.5)
                               (or (not (not (memq dreason INTENTIONAL-TRANSPORT-PICKUP-REASONS)))
                                   (fl<= ehp-frac EMERGENCY-SAVE-EHP-FRAC)
                                   (fl>= wcd READY-WEAPON-PICKUP-MIN-CD)))
@@ -3519,9 +3522,7 @@
           (define-values (ewx ewy) (uh-xy ew map-home-x map-home-y))
           (define ew-in-vp?
             (and (fairplay-tactical-budget-camera-fixated? budget)
-                 (point-in-budget-viewport? budget ewx ewy)
-                 (fl<= (flabs (fl- ewx cam-x)) 11.2)
-                 (fl<= (flabs (fl- ewy cam-y)) 7.2)))
+                 (unit-click-in-view? budget ewx ewy)))
           (cond
             [ew-in-vp?
              (define planned-tags
@@ -3633,9 +3634,7 @@
                    (define unload-sym (if (eq? (uh-sym wu) 'nydus-network) 'nydus-unload 'nydus-worm-unload))
                    (if (and (> (rem-batches-fn) 0)
                             (fairplay-tactical-budget-camera-fixated? budget)
-                            (point-in-budget-viewport? budget wx wy)
-                            (fl<= (flabs (fl- wx cam-x)) 11.2)
-                            (fl<= (flabs (fl- wy cam-y)) 7.2))
+                            (unit-click-in-view? budget wx wy))
                        (emit-batch!
                         (tactical-command-batch 'cg-macro-prod 'single-caster #t
                                                 'batch-ability-no-target unload-sym
@@ -3656,10 +3655,8 @@
                    (cond
                      [(and (> (rem-batches-fn) 0)
                            (fairplay-tactical-budget-camera-fixated? budget)
-                           (point-in-budget-viewport? budget cx0 cy0)
-                           (point-in-budget-viewport? budget ux0 uy0)
-                           (fl<= (flabs (fl- cx0 cam-x)) 11.2)
-                           (fl<= (flabs (fl- cy0 cam-y)) 7.2))
+                           (unit-click-in-view? budget cx0 cy0)
+                           (point-in-budget-viewport? budget ux0 uy0))
                       (when (emit-batch!
                              (tactical-command-batch 'cg-macro-prod 'single-caster #t
                                                      'cast-unit load-sym
@@ -3732,8 +3729,11 @@
   (define sstate (squad-view-state squad-view))
   (define scx (squad-view-centroid-x squad-view))
   (define scy (squad-view-centroid-y squad-view))
-  (define cam-x (fairplay-tactical-budget-cam-x budget))
-  (define cam-y (fairplay-tactical-budget-cam-y budget))
+  ;; Anchor fallback points and endgame sweeps to the squad, never to the
+  ;; unrelated observer position or the origin of an unbounded viewport.
+  (define global? (global-tactical-budget? budget))
+  (define cam-x (if global? scx (fairplay-tactical-budget-cam-x budget)))
+  (define cam-y (if global? scy (fairplay-tactical-budget-cam-y budget)))
   (define claims (squad-ability-state-claims st))
   (prune-spell-claims! claims frame)
   (ensure-transport-tracker-synced! st fp frame)
@@ -4487,10 +4487,17 @@
          (<= rem-batches 0))
      (values (reverse batches-rev) acted-tags)]
     [else
+     ;; The support pass includes casters at other fights. Use the same
+     ;; frame grid for their targets without querying an unbounded radius.
+     (define enemy-grid (frame-perception-enemy-all-grid fp))
      (define vp-enemy-entries
-       (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cam-x cam-y 22.0)) ; physics: 22t active viewport threat scan
+       (if global?
+           (for/list ([e (in-vector (spatial-grid-entries enemy-grid) 0 (spatial-grid-count enemy-grid))]
+                      #:when (enemy-hash-live-visible? (fp-entry-unit e)))
+             e)
+           (fp-grid-query-radius enemy-grid cam-x cam-y 22.0))) ; physics: 22t active viewport threat scan
      (define sq-enemy-entries
-       (if (fl<= (dist2d cam-x cam-y scx scy) 6.0)
+       (if (or global? (fl<= (dist2d cam-x cam-y scx scy) 6.0))
            '()
            (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 18.0)))
      (define seen-e (make-hasheqv))
@@ -4721,9 +4728,7 @@
               (define-values (bx by) (uh-xy b cam-x cam-y))
               (define hpf (uh-hp-frac b))
               (define in-strict-vp?
-                (and (point-in-budget-viewport? budget bx by)
-                     (fl<= (flabs (fl- bx cam-x)) 11.5) ; physics: strict 24x16 viewport x half-span
-                     (fl<= (flabs (fl- by cam-y)) 7.5))) ; physics: strict 24x16 viewport y half-span
+                (unit-click-in-view? budget bx by 11.5 7.5)) ; physics: strict 24x16 viewport y half-span
               (cond
                 [(or (not in-strict-vp?)
                      (fl< (uh-progress b) 0.999)
@@ -4805,7 +4810,7 @@
              (when (and (memq bsym '(bunker planetary-fortress))
                         (fl>= (uh-progress b) 0.999)
                         (not (point-near-active-nuke? bx by 12.0)) ; physics: 12.0t Nuke keep-out blocks SCV pre-stage
-                        (fl<= (dist2d cam-x cam-y bx by) 34.0)) ; physics: 34.0t Main-to-Natural SCV pull span
+                        (or global? (fl<= (dist2d cam-x cam-y bx by) 34.0))) ; physics: SCV pull span
                (define-values (ec18 ev18) (enemy-combat-val-within bx by 15.0)) ; physics: 15.0t Bunker proactive SCV pull
                (when (and (or (fl< (uh-hp-frac b) 0.999) (> ec18 0)) (safe-site? b bx by))
                  (define req-rep (if (fl>= ev18 125.0) 5 4)) ; pro-data: pull 5 SCVs against Armored/multi-unit pressure
@@ -6035,9 +6040,7 @@
               (define teu (and (exact-positive-integer? ctag) (fp-enemy-unit-by-tag fp ctag)))
               (when (and teu
                          (let-values ([(ex0 ey0) (uh-xy teu cam-x cam-y)])
-                           (and (point-in-budget-viewport? budget ex0 ey0)
-                                (fl<= (flabs (fl- ex0 cam-x)) 11.2)
-                                (fl<= (flabs (fl- ey0 cam-y)) 7.2))))
+                           (unit-click-in-view? budget ex0 ey0)))
                 (emit-batch!
                  (tactical-command-batch (owner-sid-for uid) 'single-caster #t
                                          'cast-unit 'neural-parasite
@@ -6855,8 +6858,8 @@
                          (clamp-vp-pt (fl+ cam-x (fl* 8.5 (fl/ dx d))) ; physics: 8.5t in-viewport jump/escape vector
                                       (fl+ cam-y (fl* 8.5 (fl/ dy d)))))]
                       [(fl> edge-aoe-r 0.0)
-                       (define vp-hw (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)))
-                       (define vp-hh (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)))
+                       (define vp-hw (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)))
+                       (define vp-hh (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)))
                        (define nbx (flmax (fl- cam-x vp-hw) (flmin (fl+ cam-x vp-hw) raw-px)))
                        (define nby (flmax (fl- cam-y vp-hh) (flmin (fl+ cam-y vp-hh) raw-py)))
                        (define out-d (dist2d raw-px raw-py nbx nby))

@@ -879,20 +879,21 @@
      (recon-scout . 9))))
 
 (define (attention-feedback->tactical-budget fb [assigned-cgs DEFAULT-SQUAD-CG-MAP])
-  (define fix? (attention-feedback-fixation-ready? fb))
+  (define free? (current-free-camera?))
+  (define fix? (or free? (attention-feedback-fixation-ready? fb)))
   (define step-ev (attention-feedback-apm-step-budget-events fb))
   (define max-on (if fix? (min 6 (quotient step-ev 2)) 0)) ; pro-data: <= 6 batched on-screen squad/caster/focus cmds/step (<= 1,800 APM instantaneous, <8ms step budget)
   (define max-off (min 3 (quotient step-ev 3))) ; pro-data: <= 3 coarse minimap multiprong/convoy cmds/step
   (fairplay-tactical-budget
    (attention-feedback-frame fb)
-   (attention-feedback-cam-x fb)
-   (attention-feedback-cam-y fb)
-   (attention-feedback-viewport-w fb)
-   (attention-feedback-viewport-h fb)
+   (if free? 0.0 (attention-feedback-cam-x fb))
+   (if free? 0.0 (attention-feedback-cam-y fb))
+   (if free? +inf.0 (attention-feedback-viewport-w fb))
+   (if free? +inf.0 (attention-feedback-viewport-h fb))
    fix?
-   (attention-feedback-focused-region-id fb)
-   max-on
-   max-off
+   (and (not free?) (attention-feedback-focused-region-id fb))
+   (if free? step-ev max-on)
+   (if free? step-ev max-off)
    assigned-cgs))
 
 ;; =============================================================================
@@ -916,9 +917,9 @@
    (camera-scheduler-cam-y sched)
    FAIRPLAY-VIEWPORT-WIDTH
    FAIRPLAY-VIEWPORT-HEIGHT
-   (camera-scheduler-fixation-ready? sched prof frame)
+   (or (current-free-camera?) (camera-scheduler-fixation-ready? sched prof frame))
    (camera-scheduler-focused-region-id sched)
-   (camera-scheduler-dwell-remaining-loops sched frame)
+   (if (current-free-camera?) 0 (camera-scheduler-dwell-remaining-loops sched frame))
    (selection-batcher-rolling-60s-apm sb frame)
    (selection-batcher-rolling-60s-epm sb frame)
    (camera-scheduler-rolling-60s-spm sched frame)
@@ -952,6 +953,7 @@
 (define STEP-RESULT-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-LAST-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-STAGED-XFER-WORKERS-HT (make-weak-hasheq))
+(define CTRL-TOUR-TAGS (make-weak-hasheq))
 (define CTRL-WORKER-WAITS (make-weak-hasheq))
 (define CTRL-PENDING-SELECTIONS (make-weak-hasheq))
 (struct worker-visit-wait (request since last) #:transparent)
@@ -1029,6 +1031,7 @@
   (define prof (attention-controller-profile ctrl))
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
+  (hash-remove! CTRL-TOUR-TAGS ctrl)
   (hash-remove! CTRL-LAST-EMITTED-SIGS-HT ctrl)
   (hash-remove! CTRL-STAGED-XFER-WORKERS-HT ctrl)
   (hash-remove! CTRL-WORKER-WAITS ctrl)
@@ -1043,7 +1046,7 @@
 (define (attention-controller-feedback ctrl [frame #f])
   (define last-fb (attention-controller-last-feedback ctrl))
   (if (and (exact-integer? frame)
-           (> frame (attention-feedback-frame last-fb)))
+           (or (current-free-camera?) (> frame (attention-feedback-frame last-fb))))
       (build-feedback-snapshot (attention-controller-profile ctrl)
                                (attention-controller-cam-sched ctrl)
                                (attention-controller-sel-batcher ctrl)
@@ -1651,10 +1654,76 @@
 ;; for commands. A camera move can take effect after those commands.
 (define current-attention-observer (make-parameter #f))
 
-;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
+;; Keep only tags between steps. Recheck vision and positions on every
+;; visit so a lost contact never sends the camera into fog. Each hall
+;; gets its own turn. A single view covers all nearby non-hall units.
+(define (step-free-tour! ctrl fp frame)
+  (define own (frame-perception-ally-by-tag fp))
+  (define enemy (frame-perception-enemy-by-tag fp))
+  (define halls (for/hasheqv ([u (in-list (frame-perception-ally-ths fp))])
+                  (values (fp-rec-tag u) #t)))
+  (define (visible tag)
+    (define u (or (hash-ref own tag #f) (hash-ref enemy tag #f)))
+    (and u (eqv? (hash-ref u 'display-type 1) 1)
+         (not (hash-ref u 'snapshot? #f))
+         (not (hash-ref u 'is-shimmer? #f))
+         (not (hash-ref u 'in-transit? #f))
+         (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
+         u))
+  (define pending
+    (and (>= frame (attention-feedback-frame (attention-controller-last-feedback ctrl)))
+         (memf visible (hash-ref CTRL-TOUR-TAGS ctrl '()))))
+  (define tour
+    (if (pair? pending)
+        pending
+        (append (sort (filter visible (hash-keys halls)) <)
+                (sort (for*/list ([units (in-list (list own enemy))]
+                                  [tag (in-hash-keys units)]
+                                  #:when (and (not (hash-has-key? halls tag)) (visible tag)))
+                        tag) <))))
+  (when (null? tour) (hash-remove! CTRL-TOUR-TAGS ctrl))
+  (and (pair? tour)
+       (let* ([tag (car tour)] [u (visible tag)]
+              [x (exact->inexact (hash-ref u 'x))]
+              [y (exact->inexact (hash-ref u 'y))])
+         (hash-set! CTRL-TOUR-TAGS ctrl
+                    (for/list ([other (in-list (cdr tour))]
+                               #:do [(define v (visible other))]
+                               #:when v
+                               #:when (or (hash-has-key? halls other)
+                                          (> (abs (- (hash-ref v 'x) x)) (/ FAIRPLAY-VIEWPORT-WIDTH 2))
+                                          (> (abs (- (hash-ref v 'y) y)) (/ FAIRPLAY-VIEWPORT-HEIGHT 2))))
+                      other))
+         (move-free-camera! (attention-controller-cam-sched ctrl) frame x y
+                            (if (hash-has-key? halls tag) 'town-hall 'field)))))
+
 (define (step-human-attention-controller!
          ctrl fp frame intents [explicit-cam-bids '()]
-         #:auto-sweep-cg1-exclude-tags [auto-sweep-cg1-exclude-tags #f])
+         #:auto-sweep-cg1-exclude-tags [excluded #f])
+  (cond
+    [(current-free-camera?)
+     (define sched (attention-controller-cam-sched ctrl))
+     (define sb (attention-controller-sel-batcher ctrl))
+     (define prof (attention-controller-profile ctrl))
+     (define own (and (frame-perception? fp) (frame-perception-ally-by-tag fp)))
+     (define (available? tag)
+       (or (not own)
+           (let ([u (hash-ref own tag #f)])
+             (and u (not (hash-ref u 'in-transit? #f))))))
+     (define admitted
+       (for/list ([it (in-list intents)]
+                  #:unless (enemy-base-mineral-drill-exploit? fp it)
+                  #:do [(define tags (filter available? (intent-cmd-unit-tags it)))]
+                  #:when (pair? tags))
+         (struct-copy intent-cmd it [unit-tags tags])))
+     (define cam (and own (step-free-tour! ctrl fp frame)))
+     (define cmds (step-selection-batcher! sb prof fp frame admitted))
+     (finish-step! ctrl frame cam cmds (wire-cmds->emitted-cmd-sigs cmds)
+                   (camera-scheduler-cam-x sched) (camera-scheduler-cam-y sched)
+                   #t intents explicit-cam-bids '() '() '())]
+    [else (step-human-camera! ctrl fp frame intents explicit-cam-bids excluded)]))
+
+(define (step-human-camera! ctrl fp frame intents explicit-cam-bids auto-sweep-cg1-exclude-tags)
   (define prof (attention-controller-profile ctrl))
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
@@ -2318,7 +2387,14 @@
                              sq-recs)))
       (selection-batcher-mark-minimap-queue-used! sb grp frame)))
 
-  ;; 7. Snapshot feedback & telemetry + attach closed-loop `emitted-cmd-sigs`
+  (finish-step! ctrl frame wire-cam wire-cmds emitted-sigs eff-cam-x eff-cam-y fix-now?
+                intents normalized-explicit-bids intent-bids unbound-sync-bids tour-bids))
+
+(define (finish-step! ctrl frame wire-cam wire-cmds emitted-sigs eff-cam-x eff-cam-y fix-now?
+                      intents normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)
+  (define prof (attention-controller-profile ctrl))
+  (define sched (attention-controller-cam-sched ctrl))
+  (define sb (attention-controller-sel-batcher ctrl))
   (define fb (build-feedback-snapshot prof sched sb frame))
   (define tel
     (build-telemetry-snapshot sched sb (attention-controller-offscreen-queued-count ctrl)))

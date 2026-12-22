@@ -521,12 +521,9 @@
   (obs-hash bot-actions wire-cmds wire-rejects posture telemetry mm-tech-obs rt)
   #:transparent)
 
-(define rt-prev-loop-ht (make-weak-hasheq))
-
-;; Audits single-tick human fair-play invariants on `fairplay-step-result`:
-;;   1. Zero duplicate non-queued unit tags across `sc2-raw-unit-command`s in a single tick.
-;;   2. Zero off-screen `'viewport-screen` point or unit-targeted commands.
-(define (audit-single-step-fairplay-violations fp-res wire-cmds obs #:pre-cam-xy [pre-cam-xy #f])
+;; A global command may target any visible unit or legal point. Still
+;; reject duplicate non-queued orders to the same actor in one tick.
+(define (duplicate-order-count wire-cmds)
   (define violations 0)
   (define seen-tags (make-hasheqv))
   (for ([c (in-list wire-cmds)] #:when (sc2-raw-unit-command? c))
@@ -537,38 +534,6 @@
         (if (hash-has-key? seen-tags t)
             (set! violations (add1 violations))
             (hash-set! seen-tags t #t)))))
-  (when (fairplay-step-result? fp-res)
-    (define fb (fairplay-step-result-feedback fp-res))
-    (define cam-act (fairplay-step-result-wire-camera-action fp-res))
-    (define cx (attention-feedback-cam-x fb))
-    (define cy (attention-feedback-cam-y fb))
-    (define vw (attention-feedback-viewport-w fb))
-    (define vh (attention-feedback-viewport-h fb))
-    (define (in-step-viewport? x y)
-      (or (in-fairplay-viewport? cx cy x y (+ vw 1.0) (+ vh 1.0))
-          (and cam-act
-               pre-cam-xy
-               (in-fairplay-viewport? (car pre-cam-xy) (cdr pre-cam-xy) x y (+ vw 1.0) (+ vh 1.0)))))
-    (define unit-xy-by-tag (make-hasheqv))
-    (for ([u (in-list (sc2-observation-units obs))])
-      (define p (sc2-unit-pos u))
-      (when p
-        (hash-set! unit-xy-by-tag (sc2-unit-tag u) (cons (sc2-point3d-x p) (sc2-point3d-y p)))))
-    (for ([uc (in-list (fairplay-step-result-wire-unit-commands fp-res))])
-      (define ab (fairplay-unit-cmd-ability-id uc))
-      (define tk (fairplay-unit-cmd-target-kind uc))
-      (define loc (classify-ability-locality ab tk))
-      (when (eq? loc 'viewport-screen)
-        (cond
-          [(eq? tk 'point)
-           (unless (in-step-viewport? (fairplay-unit-cmd-target-x uc)
-                                      (fairplay-unit-cmd-target-y uc))
-             (set! violations (add1 violations)))]
-          [(eq? tk 'unit)
-           (define txy (hash-ref unit-xy-by-tag (fairplay-unit-cmd-target-unit-tag uc) #f))
-           (when (and txy (not (in-step-viewport? (car txy) (cdr txy))))
-             (set! violations (add1 violations)))]
-          [else (void)]))))
   violations)
 
 (define trace-steps (make-parameter 0))
@@ -603,12 +568,6 @@
   (define obs-hash
     (for/fold ([h base-hash]) ([(k v) (in-hash obs-overlay)])
       (hash-set h k v)))
-  (define pre-cam-xy
-    (let ([c0 (rt-attention-controller rt)])
-      (and c0
-           (let ([fb0 (attention-controller-feedback c0)])
-             (cons (attention-feedback-cam-x fb0)
-                   (attention-feedback-cam-y fb0))))))
   (define step-res (step-live-bot-runtime! rt obs-hash))
   (define bot-actions (hash-ref step-res 'actions '()))
   (define fp-res (hash-ref step-res 'fairplay-step-result #f))
@@ -621,9 +580,7 @@
          (+ (if (fairplay-step-result-wire-camera-action fp-res) 1 0)
             (length (fairplay-step-result-wire-unit-commands fp-res))))
        (define typed-rejs (max 0 (- expected-cnt (length typed-wcmds))))
-       (define fp-viols
-         (audit-single-step-fairplay-violations fp-res raw-wcmds obs #:pre-cam-xy pre-cam-xy))
-       (values raw-wcmds (+ typed-rejs fp-viols))]
+       (values raw-wcmds (+ typed-rejs (duplicate-order-count raw-wcmds)))]
       [else
        (reset-typed-command-gate-stats!)
        (define raw-wcmds
@@ -650,65 +607,13 @@
                         mm-tech
                         rt)))
 
-;; Merges a camera-saccade step (`out0` at `loop`) with its `+4f` post-fixation step (`out4` at `loop + 4`):
-;;   - Any unit tag acting in `out4` uses its post-fixation `out4` command;
-;;   - Non-overlapping unit tags from `out0` (e.g. global macro/minimap commands on `loop`) are preserved.
-(define (merge-fixation-outcomes out0 out4)
-  (define out4-tags (make-hasheqv))
-  (for ([c (in-list (step-outcome-wire-cmds out4))] #:when (sc2-raw-unit-command? c))
-    (for ([t (in-list (sc2-raw-unit-command-unit-tags c))])
-      (hash-set! out4-tags t #t)))
-  (define kept-out0-cmds
-    (for/fold ([acc '()] #:result (reverse acc))
-              ([c (in-list (step-outcome-wire-cmds out0))])
-      (cond
-        [(sc2-raw-camera-move? c) (cons c acc)]
-        [(sc2-raw-unit-command? c)
-         (define rem-tags
-           (filter (lambda (t) (not (hash-has-key? out4-tags t)))
-                   (sc2-raw-unit-command-unit-tags c)))
-         (if (null? rem-tags)
-             acc
-             (cons (struct-copy sc2-raw-unit-command c [unit-tags rem-tags]) acc))]
-        [else (cons c acc)])))
-  (step-outcome (step-outcome-obs-hash out4)
-                (remove-duplicates (append (step-outcome-bot-actions out0)
-                                           (step-outcome-bot-actions out4))
-                                   equal?)
-                (append kept-out0-cmds (step-outcome-wire-cmds out4))
-                (+ (step-outcome-wire-rejects out0) (step-outcome-wire-rejects out4))
-                (step-outcome-posture out4)
-                (step-outcome-telemetry out4)
-                (or (step-outcome-mm-tech-obs out4) (step-outcome-mm-tech-obs out0))
-                (step-outcome-rt out4)))
-
 (define (run-live-step! rt gi obs our-race
                         #:enemy-base [enemy-base '(160.0 160.0)]
                         #:obs-overlay [obs-overlay (hash)])
-  (define cur-loop (sc2-observation-game-loop obs))
-  (define-values (fp-res0 out0)
+  ;; One observation corresponds to one live tick, even on a camera jump.
+  (define-values (_result outcome)
     (execute-single-live-tick! rt gi obs our-race enemy-base obs-overlay))
-  (cond
-    [(and (> cur-loop 0)
-          (fairplay-step-result? fp-res0)
-          (not (attention-feedback-fixation-ready? (fairplay-step-result-feedback fp-res0))))
-     ;; When a camera saccade (>=12t jump) fires on `cur-loop`, complete the mandatory +4f
-     ;; human visual fixation dwell so viewport-targeted tactics evaluate on the fixated screen.
-     (define fb0 (fairplay-step-result-feedback fp-res0))
-     (define fix-loop (+ cur-loop 4))
-     (define obs-fix
-       (struct-copy sc2-observation obs
-                    [game-loop fix-loop]
-                    [camera (sc2-point3d (attention-feedback-cam-x fb0)
-                                         (attention-feedback-cam-y fb0)
-                                         8.0)]))
-     (define-values (_fp-res1 out1)
-       (execute-single-live-tick! rt gi obs-fix our-race enemy-base obs-overlay))
-     (hash-set! rt-prev-loop-ht rt fix-loop)
-     (merge-fixation-outcomes out0 out1)]
-    [else
-     (hash-set! rt-prev-loop-ht rt cur-loop)
-     out0]))
+  outcome)
 
 (define (run-pipeline-sequence our-race enemy-race step-specs
                                #:our-x [our-x 32.0]

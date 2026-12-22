@@ -449,7 +449,7 @@
           'ally-buildings (list (car z-ths) z-pool offscreen-tumor)
           'ally-creep-tumors (list offscreen-tumor)
           'enemy-units '() 'enemy-buildings '()))
-  (define res-calm (step-live-bot-runtime! z-rt-calm calm-obs))
+  (define res-calm (step-live-bot-runtime! #:free-camera? #f z-rt-calm calm-obs))
   (define fb-calm (fp2:fairplay-step-result-feedback (hash-ref res-calm 'fairplay-step-result)))
   (check-equal? (fp2:attention-feedback-focused-region-id fb-calm) 'creep-front)
   (check-true (<= (dist2d (fp2:attention-feedback-cam-x fb-calm)
@@ -466,7 +466,7 @@
                              (hash 'id (+ 600 k) 'type 'roach 'x (+ 120.0 (* 0.4 k)) 'y 120.0 'hp 145.0 'max-hp 145.0))
                'enemy-units (for/list ([k (in-range 8)])
                               (hash 'id (+ 900 k) 'type 'marine 'x (+ 128.0 (* 0.4 k)) 'y 120.0 'hp 45.0 'max-hp 45.0))))
-  (define res-fight (step-live-bot-runtime! z-rt-fight fight-obs))
+  (define res-fight (step-live-bot-runtime! #:free-camera? #f z-rt-fight fight-obs))
   (define fb-fight (fp2:fairplay-step-result-feedback (hash-ref res-fight 'fairplay-step-result)))
   (check-not-equal? (fp2:attention-feedback-focused-region-id fb-fight) 'creep-front))
 

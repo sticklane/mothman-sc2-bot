@@ -397,7 +397,8 @@
     (or (fairplay-tactical-budget-camera-fixated? raw-budget)
         (and (> prev-b-frame 0) (>= (- frame prev-b-frame) 4)))) ; physics: 4-loop post-saccade visual fixation window
   (define eff-max-on
-    (if (and eff-fixated? (zero? (fairplay-tactical-budget-max-onscreen-batches raw-budget)))
+    (if (and eff-fixated? (not (global-tactical-budget? raw-budget))
+             (zero? (fairplay-tactical-budget-max-onscreen-batches raw-budget)))
         4 ; governor-param: restore standard 4-batch screen allowance once 4f visual fixation completes
         (fairplay-tactical-budget-max-onscreen-batches raw-budget)))
   (define budget
@@ -493,11 +494,13 @@
           (hash-set! engine-registry-step-cache-ht st
                      (if prior (list fresh prior) (list fresh)))]))
      (define cam-reqs
-       (compute-squad-camera-requests fp squad-views home-breach? effects
-                                      #:defense-recall-state ab-st
-                                      #:nova-tracker (squad-ability-state-disruptor-tracker ab-st)
-                                      #:camera-budget budget
-                                      #:nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f)))
+       (if (global-tactical-budget? budget)
+           '()
+           (compute-squad-camera-requests fp squad-views home-breach? effects
+                                          #:defense-recall-state ab-st
+                                          #:nova-tracker (squad-ability-state-disruptor-tracker ab-st)
+                                          #:camera-budget budget
+                                          #:nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f))))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger
                           #:evacuating-workers evacuating-workers

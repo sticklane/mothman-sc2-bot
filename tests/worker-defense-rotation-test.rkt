@@ -309,6 +309,11 @@
       [(Terran) (values 'marine 4)]))
   ;; Feed the last wire order back for each surviving guard. The army
   ;; can already be on its way when the second group reaches the main.
+  ;; A direct attack names a visible unit and has no point coordinates.
+  (define (attack-x cmd)
+    (if (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+        (hash-ref (findf (lambda (u) (= (hash-ref u 'id) (fairplay-unit-cmd-target-unit-tag cmd))) threats) 'x)
+        (fairplay-unit-cmd-target-x cmd)))
   (define sent-army (make-hasheqv))
   (define (army f)
     (for/list ([i (in-range (if (< f 3300) count (sub1 count)))])
@@ -316,6 +321,7 @@
       (define c (hash-ref sent-army (+ 500 i) #f))
       (if c
           (hash-set* u 'order-ability-id (fairplay-unit-cmd-ability-id c)
+                     'order-target-tag (fairplay-unit-cmd-target-unit-tag c)
                      'order-target-x (fairplay-unit-cmd-target-x c)
                      'order-target-y (fairplay-unit-cmd-target-y c))
           u)))
@@ -363,7 +369,7 @@
                 [c (in-list (step f))]
                 #:when (= 23 (fairplay-unit-cmd-ability-id c))
                 [id (in-list (fairplay-unit-cmd-unit-tags c))])
-      (cons id (fairplay-unit-cmd-target-x c))))
+      (cons id (attack-x c))))
   (define attacks (filter (lambda (a) (<= 100 (car a) 118)) combat))
   (define defenders (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
   (case kind
@@ -373,7 +379,7 @@
      (for ([id (in-range 500 (+ 500 (sub1 count)))])
        (define c (hash-ref sent-army id))
        (check-equal? (fairplay-unit-cmd-ability-id c) 23)
-       (check-true (> (* side (- (fairplay-unit-cmd-target-x c) (x 0.0))) 8.5)))
+       (check-true (> (* side (- (attack-x c) (x 0.0))) 8.5)))
      (check-not-equal? attacks '())
      (for ([a (in-list attacks)])
        (check-true (>= (car a) 108))

@@ -366,7 +366,7 @@
    ;; --------------------------------------------------------------------------
    (test-case "W41-P0-2: Unbound home-spawned Robo Observer (>=48f unbound) triggers 'detector-bind glance and binds into CG 9"
      (define rt-det (make-live-bot-runtime #:race 'Protoss))
-     (void (step-live-bot-runtime! rt-det (hash 'frame 4 'race 'Protoss 'base-x 32.0 'base-y 32.0)))
+     (void (step-live-bot-runtime! rt-det #:free-camera? #f (hash 'frame 4 'race 'Protoss 'base-x 32.0 'base-y 32.0)))
      (define obs-tag 81099)
      (define (mk-det-obs f)
        (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
@@ -386,7 +386,7 @@
                           (list (hash 'id obs-tag 'type 'observer 'x 36.0 'y 35.0
                                       'hp 40.0 'max-hp 40.0 'shield 20.0 'max-shield 20.0 'flying? #t)))))
      (for ([f (in-range 8000 8120 8)])
-       (void (step-live-bot-runtime! rt-det (mk-det-obs f))))
+       (void (step-live-bot-runtime! rt-det #:free-camera? #f (mk-det-obs f))))
      (define fb-det (attention-controller-feedback (rt-attention-controller rt-det) 8120))
      (define cg7-tags (hash-ref (attention-feedback-bound-control-group-tags fb-det) 7 '()))
      (check-true (and (memv obs-tag cg7-tags) #t)
@@ -475,7 +475,7 @@
 
    (test-case "W41-P1-1c & W43-P0-3c: Pre-combat >=6-enemy-worker rush holds <=11.5t plateau defenders, mineral-walk recalls >11.5t (0 MOVE 16), and keeps camera on Main (#5182246, #5184702)"
      (define rt-wr (make-live-bot-runtime #:race 'Terran))
-     (void (step-live-bot-runtime! rt-wr (hash 'frame 4 'race 'Terran 'base-x 32.0 'base-y 32.0)))
+     (void (step-live-bot-runtime! rt-wr #:free-camera? #f (hash 'frame 4 'race 'Terran 'base-x 32.0 'base-y 32.0)))
      ;; Move camera away first so we also verify 1.18 'home-defense crisis salience pulls camera back to Main!
      (define ctrl-wr (rt-attention-controller rt-wr))
      (void (step-human-attention-controller!
@@ -508,7 +508,7 @@
      (define recalled-16t-via-gather? #f)
      (define recalled-16t-via-move16? #f)
      (for ([f (in-range 500 548 4)])
-       (define r (step-live-bot-runtime! rt-wr (mk-wr-obs f)))
+       (define r (step-live-bot-runtime! rt-wr #:free-camera? #f (mk-wr-obs f)))
        (for ([c (in-list (step-wire-cmds r))])
          (when (and (memv (fairplay-unit-cmd-ability-id c) '(1 295 298 1183 3666))
                     (memv def-10t-tag (fairplay-unit-cmd-unit-tags c)))

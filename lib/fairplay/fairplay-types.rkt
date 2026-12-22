@@ -8,7 +8,8 @@
 (require racket/flonum
          racket/math)
 
-(provide fairplay-minimap-coordinate
+(provide current-free-camera?
+         fairplay-minimap-coordinate
          FAIRPLAY-VIEWPORT-WIDTH
          FAIRPLAY-VIEWPORT-HEIGHT
          FAIRPLAY-LOOPS-PER-SEC
@@ -45,6 +46,10 @@
          fairplay-dist2d
          in-fairplay-viewport?
          quantize-fairplay-grid)
+
+;; Live play opts in across planning and dispatch. Standalone replay tests
+;; can still exercise the human camera and selection model.
+(define current-free-camera? (make-parameter #f))
 
 ;; Canonical SC2 LotV Faster viewport & clock constants
 (define FAIRPLAY-VIEWPORT-WIDTH 24.0) ; physics: standard 16:9 SC2 camera ground width in tiles
@@ -88,13 +93,15 @@
   (define fy (exact->inexact y))
   (define hw (fl* 0.5 (exact->inexact w))) ; physics: half viewport width
   (define hh (fl* 0.5 (exact->inexact h))) ; physics: half viewport height
-  (and (fl>= fx (fl- fcx hw))
-       (fl<= fx (fl+ fcx hw))
-       (fl>= fy (fl- fcy hh))
-       (fl<= fy (fl+ fcy hh))))
+  (or (current-free-camera?)
+      (and (fl>= fx (fl- fcx hw))
+           (fl<= fx (fl+ fcx hw))
+           (fl>= fy (fl- fcy hh))
+           (fl<= fy (fl+ fcy hh)))))
 
 (define (fairplay-minimap-coordinate v)
-  (quantize-fairplay-grid v FAIRPLAY-MINIMAP-GRID-TILES))
+  (if (current-free-camera?) (exact->inexact v)
+      (quantize-fairplay-grid v FAIRPLAY-MINIMAP-GRID-TILES)))
 
 (define (quantize-fairplay-grid v grid-tiles)
   (define g (exact->inexact grid-tiles))

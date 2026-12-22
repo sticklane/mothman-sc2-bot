@@ -41,7 +41,7 @@
           (hash-set* guard-unit 'order-ability-id 23 'order-target-tag 300)
           guard-unit))
     (define step
-      (step-live-bot-runtime!
+      (step-live-bot-runtime! #:free-camera? #f
        rt (hash 'frame frame 'race race 'enemy-race 'Zerg
                 'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
                 'natural-x 70.0 'natural-y 40.0

@@ -5264,6 +5264,7 @@
       t-prev))
 
 (define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? [skip-sexp? #f] [observe-squads #f])
+  (define free-camera? (fp2:current-free-camera?))
   (define stage-prof (current-step-stage-profiler))
   (define stage-t (if stage-prof (current-inexact-monotonic-milliseconds) 0.0))
   (define frame (safe-nonneg-int (hash-ref obs 'frame 0) 0))
@@ -5436,8 +5437,7 @@
                                            #:initial-cam-x icx
                                            #:initial-cam-y icy
                                            #:sync-wire-cam? (or arena-reset-triggered? skip-bo?))
-    ;; A starting snapshot grants vision of our remote bases, but a new
-    ;; shortcut can only include buildings in the opening view.
+    ;; Only the legacy controller limits initial shortcuts to the opening view.
     (define (ready-bldg-rec? b)
       (and (hash? b)
            (> (hash-ref b 'id 0) 0)
@@ -10811,8 +10811,12 @@
                          (or (not lead-ent)
                              (not (and (= (vector-ref m 1) (vector-ref lead-ent 1))
                                        (= (vector-ref m 2) (vector-ref lead-ent 2)))))
-                         (let ([ent (build-entry m)])
-                           (and ent (vector-ref ent 3) ent))))
+                         ;; A global selection can reach every power field.
+                         ;; Validate fallback spokes only if nearer ones fill.
+                         (if (and free-camera? lead-ent)
+                             (delay (build-entry m))
+                             (let ([ent (build-entry m)])
+                               (and ent (vector-ref ent 3) ent)))))
                   ranked-meta))
                (if lead-ent (cons lead-ent extra) extra))
              (define (clear-fwd-wait!)
@@ -10957,7 +10961,9 @@
               (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) wgs) #:target-xy (cons p0x p0y))) ; physics: 0 null tag
               (set! macro-intents (append (reverse icmds) macro-intents))]
              [(onscreen)
-              (define active-ps (filter (lambda (v) (pair? (vector-ref v 4))) (vector-ref warp-st 1)))
+              (define active-ps
+                (if free-camera? (vector-ref warp-st 1)
+                    (filter (lambda (v) (pair? (vector-ref v 4))) (vector-ref warp-st 1))))
               (define fwd-on? (vector-ref warp-st 2))
               (define breach-on? (vector-ref warp-st 3))
               (when (pair? active-ps)
@@ -10967,7 +10973,10 @@
                 (define need-n (length wgs))
                 (define pooled-rev
                   (for*/fold ([acc '()])
-                             ([entry (in-list active-ps)]
+                             ([source (in-list active-ps)]
+                              #:break (>= (length acc) need-n)
+                              #:do [(define entry (force source))]
+                              #:when entry
                               [pt (in-list (vector-ref entry 4))]
                               #:break (>= (length acc) need-n))
                     (if (and (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car pt) (cdr pt) 22.0 15.0) ; physics: strict 24x16 inner viewport margin
@@ -10980,7 +10989,9 @@
                   (define use-wgs (take wgs (min need-n (length valid-pts))))
                   (define wpts (take valid-pts (length use-wgs)))
                   (set! step-reserved-pts (append wpts step-reserved-pts))
-                  (for ([ent (in-list (vector-ref warp-st 1))])
+                  ;; The shared reservation list already excludes every used
+                  ;; spot on subsequent orders, including delayed fields.
+                  (for ([ent (in-list (vector-ref warp-st 1))] #:break free-camera?)
                     (vector-set! ent 4 (filter (lambda (pt) (for/and ([wp (in-list wpts)]) (> (fast-dist2d (car pt) (cdr pt) (car wp) (cdr wp)) 1.35))) (vector-ref ent 4))))
                   (when (and breach-on?
                              (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'home-defense)) macro-cam-bids)))
@@ -11260,7 +11271,8 @@
            (define raw-scan-tx (exact->inexact (terran-scanner-sweep-decision-target-x scan-dec)))
            (define raw-scan-ty (exact->inexact (terran-scanner-sweep-decision-target-y scan-dec)))
            (define pre-push-near-cam?
-             (and (or scan-pre-push? is-creep-edge-scan?)
+             (and (not free-camera?)
+                  (or scan-pre-push? is-creep-edge-scan?)
                   (fp2:attention-feedback-fixation-ready? fb-pre)
                   (<= (fast-dist2d eff-cam-x eff-cam-y raw-scan-tx raw-scan-ty) 17.5))) ; physics: 13.0t scan radius covers +17.5t
            (define scan-tx (if pre-push-near-cam? (max (- eff-cam-x 10.5) (min (+ eff-cam-x 10.5) raw-scan-tx)) raw-scan-tx))
@@ -12205,7 +12217,7 @@
                   (evaluate-zerg-crawler-reposition
                    #:loop frame #:base-x base-x #:base-y base-y #:nat-x nat-x #:nat-y nat-y
                    #:enemy-x eff-creep-ex #:enemy-y eff-creep-ey #:map-width map-w-z #:map-height map-h-z
-                   #:spm (if (eq? (fp2:attention-feedback-focused-region-id fb-pre) 'crawler-reposition)
+                   #:spm (if (or free-camera? (eq? (fp2:attention-feedback-focused-region-id fb-pre) 'crawler-reposition))
                              0.0
                              (fp2:attention-feedback-spm-rolling-60s fb-pre))
                    #:ally-bldgs non-tumor-ally-bldgs #:ally-units ally-units #:enemy-units enemy-units #:enemy-bldgs enemy-bldgs
@@ -12548,7 +12560,7 @@
                       #:target-y (cdr init-wp))
                      macro-intents)))])
 
-    ;; Periodic (`every 224f`) Safe Staging `RALLY_UNITS` (`3673`) on already-bound `CG 5..7` producers:
+    ;; Periodic staging rally for ready producers.
     ;; Syncs completed combat facilities directly to the forward-most safe Natural/3rd choke staging ring.
     (define last-rally-f (hash-ref (rt-l2-scratch rt) 'v2-last-prod-rally-frame -1000)) ; governor-param: -1000 initial un-rallied sentinel
     (define eff-last-rally-f (if (< frame last-rally-f) -1000 last-rally-f)) ; governor-param: rewind-safe rally timestamp
@@ -12558,7 +12570,7 @@
         (for*/seteqv ([cg (in-list '(4 5 6 7))] ; governor-param: CG 4 Zerg Hatcheries + CG 5..7 combat facilities
                       [t (in-list (hash-ref bound-cg-ht cg '()))])
           t))
-      (unless (set-empty? bound-cg47-tags)
+      (when (or free-camera? (not (set-empty? bound-cg47-tags)))
         (define prod-rally-ht
           (let ([existing (hash-ref (rt-l2-scratch rt) 'v2-prod-rally-ht #f)])
             (if (hash? existing)
@@ -12603,7 +12615,7 @@
                      #:when (and (hash? b)
                                  (let ([bid (hash-ref b 'id 0)]) ; physics: 0 null tag
                                    (and (> bid 0) ; physics: positive structure tag
-                                        (set-member? bound-cg47-tags bid)
+                                        (or free-camera? (set-member? bound-cg47-tags bid))
                                         (bldg-ready? b)
                                         (not (bldg-flying? b))
                                         (memq (fast-canonical-structure-sym (unit-type-sym b))
@@ -13681,6 +13693,7 @@
      #:lone-worker-harass-only? lone-worker-harass-only?
      #:builder-contact? builder-contact?
      #:vp-fix-ready? (fp2:attention-feedback-fixation-ready? fb-pre)
+     #:free-camera? free-camera?
      #:eff-cam-x eff-cam-x
      #:eff-cam-y eff-cam-y
      #:post-gather-guard-loops fp2:FAIRPLAY-DRILL-ATK-GUARD-LOOPS))
@@ -13794,6 +13807,7 @@
      #:active-nuke-pts active-nuke-pts
      #:map-grids map-grids
      #:vp-fix-raid? (fp2:attention-feedback-fixation-ready? fb-pre)
+     #:free-camera? free-camera?
      #:eff-cam-x eff-cam-x
      #:eff-cam-y eff-cam-y
      #:combat-unit-record? combat-unit-record?))
@@ -15688,8 +15702,8 @@
            [rru (and (hash? by-tag-rr2) (hash-ref by-tag-rr2 ring-scout-tag #f))]
            [rr-budget-ok?
             (>= (fp2:attention-feedback-apm-step-budget-events fb-rr)
-                (+ (* 2 (+ (length tactical-intents) (length macro-intents))) ; physics: 2 max APM events per higher-prio step intent
-                   1 (length ring-scout-waypoints)))] ; physics: 2 events for WP1 + 1 event per shift-queued WP2..3
+                (+ (* (if free-camera? 1 2) (+ (length tactical-intents) (length macro-intents)))
+                   (if free-camera? 0 1) (length ring-scout-waypoints)))] ; physics: only legacy selection costs an extra event
            [rr-controllable?
             (and rr-budget-ok?
                  (hash? rru)
@@ -15772,7 +15786,7 @@
        (append (hash-ref squad-tags-by-id 'main-army '())
                (hash-ref squad-tags-by-id 'harass-prong-a '())
                (hash-ref squad-tags-by-id 'harass-prong-b '()))))
-    (define cur-cg4-tags (hash-ref bound-cg-ht 4 '()))
+    (define cur-cg4-tags (if free-camera? '() (hash-ref bound-cg-ht 4 '())))
     (define last-recall (hash-ref (rt-l2-scratch rt) 'v2-last-nexus-recall-loop -9999))
     (define army-recall
       (evaluate-protoss-nexus-strategic-recall
@@ -15795,7 +15809,8 @@
       (define rty (nexus-recall-decision-target-y rdec))
       (define rab (nexus-recall-decision-ability-id rdec))
       (define unbound-nx-rec
-        (and (= rab 3757) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS
+        (and (not free-camera?)
+             (= rab 3757) ; sc2-constant: 3757 EFFECT_MASSRECALL_NEXUS
              (pair? (frame-perception-ally-ths step-fp))
              (not (memv rnx cur-cg4-tags))
              (findf (lambda (b) (and (hash? b) (= (hash-ref b 'id 0) rnx))) ally-bldgs))) ; physics: 0 null tag
@@ -16059,8 +16074,8 @@
               acc
               (begin (set-add! seen-m uid) (cons u acc))))))
     (define (clear-of-all-nukes-11-5? px py)
-      (define qx (fp2:quantize-fairplay-grid px fp2:FAIRPLAY-MINIMAP-GRID-TILES))
-      (define qy (fp2:quantize-fairplay-grid py fp2:FAIRPLAY-MINIMAP-GRID-TILES))
+      (define qx (fp2:fairplay-minimap-coordinate px))
+      (define qy (fp2:fairplay-minimap-coordinate py))
       (for/and ([np2 (in-list active-nuke-pts)])
         (and (>= (fast-dist2d px py (car np2) (cdr np2)) 11.6) ; physics: >=11.5t clear of Nuke blast radius
              (>= (fast-dist2d qx qy (car np2) (cdr np2)) 11.6)))) ; physics: >=11.5t clear after 3.0t minimap quantization
@@ -16502,8 +16517,8 @@
                       [(point)
                        (define tx (exact->inexact (fp2:intent-cmd-target-x ic)))
                        (define ty (exact->inexact (fp2:intent-cmd-target-y ic)))
-                       (define qtx (fp2:quantize-fairplay-grid tx fp2:FAIRPLAY-MINIMAP-GRID-TILES))
-                       (define qty (fp2:quantize-fairplay-grid ty fp2:FAIRPLAY-MINIMAP-GRID-TILES))
+                       (define qtx (fp2:fairplay-minimap-coordinate tx))
+                       (define qty (fp2:fairplay-minimap-coordinate ty))
                        (define n-r (max 1 (length rem0))) ; physics: >=1 denominator
                        (define ucx (/ (for/sum ([t (in-list rem0)])
                                         (let ([u (lookup-ally-nk t)])
@@ -16532,8 +16547,8 @@
                                (let* ([ang (atan (- ucy ny0) (- ucx nx0))]
                                       [clx (+ nx0 (* 13.5 (cos ang)))] ; physics: 13.5t safe perimeter standoff
                                       [cly (+ ny0 (* 13.5 (sin ang)))]
-                                      [qclx (fp2:quantize-fairplay-grid clx fp2:FAIRPLAY-MINIMAP-GRID-TILES)]
-                                      [qcly (fp2:quantize-fairplay-grid cly fp2:FAIRPLAY-MINIMAP-GRID-TILES)])
+                                      [qclx (fp2:fairplay-minimap-coordinate clx)]
+                                      [qcly (fp2:fairplay-minimap-coordinate cly)])
                                  (and (placement:placement-in-playable-bounds? clx cly)
                                       (not (pt-within-nuke-11-5? clx cly))
                                       (not (pt-within-nuke-11-5? qclx qcly))
@@ -16586,7 +16601,8 @@
         (define fb-sw (fp2:attention-controller-feedback ctrl frame))
         (define cg1-now-sw (hash-ref (fp2:attention-feedback-bound-control-group-tags fb-sw) 1 '())) ; governor-param: CG 1 main-army
         (define cg1-set-sw (list->seteqv cg1-now-sw))
-        (define cg1-bound-sw (filter (lambda (t) (set-member? cg1-set-sw t)) sweep-army-tags))
+        (define controllable-sw
+          (if free-camera? sweep-army-tags (filter (lambda (t) (set-member? cg1-set-sw t)) sweep-army-tags)))
         (define by-tag-sw (frame-perception-ally-by-tag step-fp))
         (define raw-last-sw-f (hash-ref sweep-st 'last-sweep-order-frame -9999)) ; governor-param: -9999 initial ready
         (define last-sw-f (if (< frame raw-last-sw-f) -9999 raw-last-sw-f)) ; physics: rewind-safe frame
@@ -16599,21 +16615,21 @@
         (define swx (car active-sweep-wp))
         (define swy (cdr active-sweep-wp))
         (cond
-          [(and (pair? cg1-bound-sw) sw-due?)
-           (set! pending-endgame-sweep-commit (vector cg1-bound-sw active-sweep-wp))
+          [(and (pair? controllable-sw) sw-due?)
+           (set! pending-endgame-sweep-commit (vector controllable-sw active-sweep-wp))
            (set! endgame-sweep-intents
                  (list (fp2:make-intent-cmd
                         #:source 'tactical-squad
                         #:priority 2 ; governor-param: P2 endgame sweep A-move priority
                         #:squad-or-group-id 'main-army
-                        #:unit-tags cg1-bound-sw
+                        #:unit-tags controllable-sw
                         #:ability-id 23 ; physics: AbilityId.ATTACK = 23 (minimap-coarse via CG 1)
                         #:target-kind 'point
                         #:target-x swx
                         #:target-y swy)))
            (set! endgame-sweep-cam-bids
                  (list (fp2:camera-bid 'main-army swx swy 0.72 #f 12)))] ; governor-param: 0.72 routine sweep camera glance
-          [(null? cg1-bound-sw)
+          [(null? controllable-sw)
            (define onscreen-sw
              (if (fp2:attention-feedback-fixation-ready? fb-pre)
                  (filter (lambda (t)
@@ -17209,8 +17225,10 @@
     (vector-set! cortex 2 (fp2:attention-feedback-cam-y fb-post)))
 
   (define sexp-acts
-    (if skip-sexp?
-        '()
+    (cond
+      [skip-sexp? '()]
+      [free-camera? (fairplay-step-result->bot-sexps fp-res)]
+      [else
         (let* ([prev-cg-ht
                 (let ([existing (hash-ref (rt-l2-scratch rt) 'v2-prev-emitted-cg-ht #f)])
                   (if (hash? existing)
@@ -17238,7 +17256,7 @@
                      (define op (if (memv cg-idx '(0 1 2 3)) 'control-group-steal 'control-group-set)) ; governor-param: exclusive combat CGs 0..3 steal on wire
                      (hash-set! prev-cg-ht cg-idx cur-tags)
                      (cons (list op cg-idx cur-tags) acc)]))])
-          (append (reverse cg-sync-acts) (fairplay-step-result->bot-sexps fp-res)))))
+          (append (reverse cg-sync-acts) (fairplay-step-result->bot-sexps fp-res)))]))
   (define svs (t2:tactics-step-result-squad-views t-out))
   (define vanguard-cnt
     (for/sum ([sv (in-list svs)] #:when (memq (t2:squad-view-id sv) '(main-army harass-prong-a harass-prong-b)))
@@ -17362,7 +17380,14 @@
           v2-tel))
 
 (define (step-live-bot-runtime! rt [obs-or-sexp (hash)] #:skip-sexp-roundtrip? [skip-sexp? #f]
-                                #:observe-squads [observe-squads #f])
+                                #:observe-squads [observe-squads #f]
+                                #:free-camera? [free-camera? #t])
+  ;; Scope the policy to one bot step. Legacy camera tests can opt in to
+  ;; viewport constraints without changing other runtimes in the process.
+  (parameterize ([fp2:current-free-camera? free-camera?])
+    (step-runtime-frame! rt obs-or-sexp skip-sexp? observe-squads)))
+
+(define (step-runtime-frame! rt obs-or-sexp skip-sexp? observe-squads)
   (define t0-step-ms (current-inexact-monotonic-milliseconds))
   (define raw-obs
     (cond
@@ -17479,7 +17504,7 @@
   (define mmledger (mirror-mind-state-last-shadow-ledger mmstate))
   (define mmtech (mirror-mind-state-last-tech-observation mmstate))
   (define emitted-cmd-cnt
-    (if (and skip-sexp? step-fp-res)
+    (if step-fp-res
         (length (fp2:fairplay-step-result-wire-unit-commands step-fp-res))
         (length accepted)))
 
@@ -18098,7 +18123,7 @@
                 'burrowed-count burrowed-cnt
                 'shimmer-alerts shimmer-cnt
                 'swapped-addons addon-cnt
-                'issued-orders (if (and skip-sexp? use-v2?) emitted-cmd-cnt (length final-actions)))))
+                'issued-orders emitted-cmd-cnt)))
        (define raw-state-log-line
          (if emit-state-log? (format-bot-step-log-line state-rec) ""))
        (define state-log-with-cg

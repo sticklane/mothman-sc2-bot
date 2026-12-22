@@ -100,17 +100,18 @@
    min-dwell-loops)
   #:transparent)
 
-(define (in-viewport-box? cx cy x y w h)
+(define (in-viewport-box? free-camera? cx cy x y w h)
   (define fcx (exact->inexact cx))
   (define fcy (exact->inexact cy))
   (define fx (exact->inexact x))
   (define fy (exact->inexact y))
   (define hw (fl* 0.5 (exact->inexact w))) ; physics: half viewport box width
   (define hh (fl* 0.5 (exact->inexact h))) ; physics: half viewport box height
-  (and (fl>= fx (fl- fcx hw))
-       (fl<= fx (fl+ fcx hw))
-       (fl>= fy (fl- fcy hh))
-       (fl<= fy (fl+ fcy hh))))
+  (or free-camera?
+      (and (fl>= fx (fl- fcx hw))
+           (fl<= fx (fl+ fcx hw))
+           (fl>= fy (fl- fcy hh))
+           (fl<= fy (fl+ fcy hh)))))
 
 (struct mineral-line-defense-result
   (active-evac-wset          ;; mutable-seteqv of evacuated / circle-dodging worker tags
@@ -858,10 +859,12 @@
          #:early-proxy-cannon-pull? early-proxy-cannon-pull?
          #:lone-worker-harass-only? lone-worker-harass-only?
          #:builder-contact? [guard? #f]
-         #:vp-fix-ready? vp-fix-ready?
+         #:vp-fix-ready? fixed?
+         #:free-camera? [free-camera? #f]
          #:eff-cam-x eff-cam-x
          #:eff-cam-y eff-cam-y
          #:post-gather-guard-loops [post-gather-guard-loops (SC2-SECONDS->FRAMES 0.89)]) ; physics: 20f (0.89s) FP-4b post-gather guard
+  (define vp-fix-ready? (or free-camera? fixed?))
   (define injured-wset (mutable-seteqv))
   (define out-intents '())
   (define out-cam-bids '())
@@ -890,7 +893,7 @@
     (define on-vp-inj
       (if vp-fix-ready?
           (filter (lambda (w)
-                    (in-viewport-box? eff-cam-x eff-cam-y
+                    (in-viewport-box? free-camera? eff-cam-x eff-cam-y
                                       (safe-fl (hash-ref w 'x base-x) base-x)
                                       (safe-fl (hash-ref w 'y base-y) base-y)
                                       22.5 15.0)) ; physics: 22.5x15.0 inner viewport margin
@@ -908,8 +911,10 @@
         (if (> (dist2d base-x base-y rcx rcy) 0.5)
             (atan (- base-y rcy) (- base-x rcx))
             prepool-open-ang))
-      (define safe-x (max (- eff-cam-x 10.5) (min (+ eff-cam-x 10.5) (+ base-x (* 7.5 (cos away-ang)))))) ; physics: 7.5t on-screen backoff
-      (define safe-y (max (- eff-cam-y 6.8) (min (+ eff-cam-y 6.8) (+ base-y (* 7.5 (sin away-ang)))))) ; physics: 7.5t on-screen backoff
+      (define (escape-axis target center inset)
+        (if free-camera? target (max (- center inset) (min (+ center inset) target))))
+      (define safe-x (escape-axis (+ base-x (* 7.5 (cos away-ang))) eff-cam-x 10.5)) ; physics: 7.5t backoff
+      (define safe-y (escape-axis (+ base-y (* 7.5 (sin away-ang))) eff-cam-y 6.8))
       (hash-set! l2s 'v2-prepool-inj-pull-frame frame)
       (set! out-intents
             (cons (make-mld-intent #:source 'macro-scout #:priority 1 #:squad-or-group-id 'home-defense
@@ -957,7 +962,7 @@
       (define on-vp-sur
         (if vp-fix-ready?
             (filter (lambda (w)
-                      (in-viewport-box? eff-cam-x eff-cam-y
+                      (in-viewport-box? free-camera? eff-cam-x eff-cam-y
                                         (safe-fl (hash-ref w 'x base-x) base-x)
                                         (safe-fl (hash-ref w 'y base-y) base-y)
                                         22.5 15.0)) ; physics: 22.5x15.0 inner viewport margin
@@ -1004,7 +1009,7 @@
            (define on-vp-es
              (filter (lambda (e)
                        (and (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
-                            (in-viewport-box? eff-cam-x eff-cam-y (hash-ref e 'x) (hash-ref e 'y)
+                            (in-viewport-box? free-camera? eff-cam-x eff-cam-y (hash-ref e 'x) (hash-ref e 'y)
                                               22.5 15.0))) ; physics: on-screen target margin
                      eff-in-base-enemies))
            (when (or guard? (pair? on-vp-es))
@@ -1118,10 +1123,12 @@
          #:eff-home-def-sup eff-home-def-sup
          #:active-nuke-pts active-nuke-pts
          #:map-grids map-grids
-         #:vp-fix-raid? vp-fix-raid?
+         #:vp-fix-raid? fixed?
+         #:free-camera? [free-camera? #f]
          #:eff-cam-x eff-cam-x
          #:eff-cam-y eff-cam-y
          #:combat-unit-record? combat-unit-record?)
+  (define vp-fix-raid? (or free-camera? fixed?))
   ;; Score weapons against the workers on the ground. Transports, mines
   ;; and spell effects retain their separate warning and evacuation rules.
   (define (worker-combat-threat? unit sym)
@@ -2663,7 +2670,7 @@
        (define x (hash-ref w 'x))
        (define y (hash-ref w 'y))
        (define (onscreen? u)
-         (in-viewport-box? eff-cam-x eff-cam-y (hash-ref u 'x) (hash-ref u 'y) 22.0 15.0))
+         (in-viewport-box? free-camera? eff-cam-x eff-cam-y (hash-ref u 'x) (hash-ref u 'y) 22.0 15.0))
        (define (clear? mp)
          (define tx (hash-ref mp 'x))
          (define ty (hash-ref mp 'y))
@@ -3139,7 +3146,7 @@
                        (hash-has-key? patches-by-hall dst-xy))))
          (define (selectable? w)
            (and vp-fix-raid?
-                (in-viewport-box? eff-cam-x eff-cam-y
+                (in-viewport-box? free-camera? eff-cam-x eff-cam-y
                                   (safe-fl (hash-ref w 'x thx) thx)
                                   (safe-fl (hash-ref w 'y thy) thy)
                                   22.0 15.0)))
@@ -3683,7 +3690,7 @@
               (define on-vp-w
                 (if vp-fix-raid?
                     (filter (lambda (w)
-                              (in-viewport-box? eff-cam-x eff-cam-y
+                              (in-viewport-box? free-camera? eff-cam-x eff-cam-y
                                                 (safe-fl (hash-ref w 'x thx) thx)
                                                 (safe-fl (hash-ref w 'y thy) thy)
                                                 22.0 15.0))
@@ -3724,7 +3731,7 @@
         (define on-vp-dws
           (if vp-fix-raid?
               (filter (lambda (w)
-                        (in-viewport-box? eff-cam-x eff-cam-y
+                        (in-viewport-box? free-camera? eff-cam-x eff-cam-y
                                           (safe-fl (hash-ref w 'x dx-d) dx-d)
                                           (safe-fl (hash-ref w 'y dy-d) dy-d)
                                           22.0 15.0))

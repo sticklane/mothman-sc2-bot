@@ -52,7 +52,7 @@
     (when (and grouped? (memv f '(2796 2812)))
       (attention-controller-bind-control-group!
        (rt-attention-controller rt) 0 (if (= f 2796) '(201) '(201 202)) #:append? #f))
-    (define out (step-live-bot-runtime! rt obs))
+    (define out (step-live-bot-runtime! #:free-camera? #f rt obs))
     (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
     (for* ([c (in-list cmds)] [tag (in-list (fairplay-unit-cmd-unit-tags c))]
            #:when (or (and (memv tag '(102 103)) (= (fairplay-unit-cmd-ability-id c) 3673))

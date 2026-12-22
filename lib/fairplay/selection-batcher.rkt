@@ -670,7 +670,7 @@
 (define (selection-batcher-can-order-at? sb profile frame tags)
   (define cutoff (- frame FAIRPLAY-LOOPS-PER-MIN))
   (define cost
-    (if (equal? (sort tags <) (selection-batcher-active-selection-tags sb))
+    (if (or (current-free-camera?) (equal? (sort tags <) (selection-batcher-active-selection-tags sb)))
         1 2)) ; physics: order alone or selection plus order
   (and (>= (selection-batcher-step-budget-events sb profile frame) cost)
        (<= (add1 (count (lambda (f) (> f cutoff)) (selection-batcher-epm-event-log sb)))
@@ -1294,7 +1294,8 @@
          (define individual-point
            ;; A separate support destination still shares the squad's
            ;; minimap cooldown. Never average it into the primary order.
-           (and (or (eq? (intent-cmd-source it*) 'tactical-support)
+           (and (or (current-free-camera?)
+                    (eq? (intent-cmd-source it*) 'tactical-support)
                     (and (= ab-id 16) ; physics: SC2 Move
                          (not (intent-cmd-allow-2box-split? it*))
                          (or (single-transport-record fp fresh-tags)
@@ -1954,6 +1955,7 @@
 
   (prune-budget-windows! sb frame)
   (sync-first-scout-tags! sb fp)
+  (define free? (current-free-camera?))
   (define selection-cost #f)
   (define live-combat-cnt (live-combat-army-count fp))
 
@@ -2267,13 +2269,14 @@
   (define non-redundant-batches
     (append support
             (filter-map respect-moves
-                        (coalesce-same-step-stragglers sb fp regular
-                                                       tag->group-ht live-combat-cnt frame))))
+                        (if free? regular
+                            (coalesce-same-step-stragglers sb fp regular
+                                                          tag->group-ht live-combat-cnt frame)))))
 
   (define (standalone-straggler-cmd? cmd)
     (define tags (fairplay-unit-cmd-unit-tags cmd))
     (define ab-id (fairplay-unit-cmd-ability-id cmd))
-    (and (= (length tags) 1)
+    (and (not free?) (= (length tags) 1)
          (combat-move-or-attack-ability? ab-id)
          (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
            (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
@@ -2282,7 +2285,7 @@
   (define (small-8plus-combat-cmd? cmd)
     (define tags (fairplay-unit-cmd-unit-tags cmd))
     (define ab-id (fairplay-unit-cmd-ability-id cmd))
-    (and (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR)
+    (and (not free?) (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR)
          (<= 1 (length tags) 3) ; governor-param: < 4-tag combat batch subject to >= 4.5 running mean guard
          (combat-move-or-attack-ability? ab-id)
          (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
@@ -2295,7 +2298,7 @@
 
   ;; 4. Sort >= 4-tag / non-straggler batches ahead of < 4-tag combat batches
   ;;    so large squad batches credit batch/tag denominators first!
-  (define cur-sel (selection-batcher-active-selection-tags sb))
+  (define cur-sel (and (not free?) (selection-batcher-active-selection-tags sb)))
   (define ordered-batches
     (sort non-redundant-batches
           (lambda (a b)
@@ -2464,7 +2467,8 @@
                    ratio8-ok?)])))
 
     (when straggler-admissible?
-      (define same-sel? (equal? tags (selection-batcher-active-selection-tags sb)))
+      ;; Raw unit commands need no selection, hotkey recall or subgroup tab.
+      (define same-sel? (or free? (equal? tags (selection-batcher-active-selection-tags sb))))
       (define ordinary-cost
         (cond [same-sel? 1]
               [(and in-view? (frame-perception? fp))
@@ -2577,7 +2581,7 @@
          (set-selection-batcher-budget-deferred-count!
           sb (add1 (selection-batcher-budget-deferred-count sb)))])))
 
-  (when (and (pair? admitted) in-view?)
+  (when (and (not free?) (pair? admitted) in-view?)
     (define extra
       (save-visible-wing! sb in-view? (min (- apm-cap apm-60s) (- max-5s-events apm-5s))
                           live-combat-cnt fp admitted))

@@ -7,6 +7,7 @@
 (provide (struct-out macro-tactical-intent)
          (struct-out muster-intent) make-opening-intent
          (struct-out fairplay-tactical-budget)
+         global-tactical-budget?
          (struct-out camera-salience-request)
          (struct-out field-camera-request)
          (struct-out sim-verdict)
@@ -50,6 +51,12 @@
    max-offscreen-batches   ;; Exact-Nonnegative-Integer
    assigned-control-groups) ;; (HashTable Symbol Exact-Nonnegative-Integer)
   #:transparent)
+
+;; An unbounded command viewport leaves the observer camera independent
+;; of unit selection. The same batch limits and order ledger still apply.
+(define (global-tactical-budget? budget)
+  (and (eqv? +inf.0 (fairplay-tactical-budget-viewport-w budget))
+       (eqv? +inf.0 (fairplay-tactical-budget-viewport-h budget))))
 
 (struct camera-salience-request
   (squad-id               ;; Symbol

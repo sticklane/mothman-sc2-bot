@@ -64,7 +64,7 @@
          (prefix-in placement: "../lib/sc2-placement.rkt")
          (only-in "../lib/bot-runtime.rkt"
                   make-live-bot-runtime
-                  step-live-bot-runtime!
+                  [step-live-bot-runtime! runtime-step!]
                   rt-active-physical-refusals
                   current-step-stage-profiler
                   set-rt-skip-build-order?!
@@ -114,6 +114,11 @@
          "../tools/audit-human-fairplay.rkt")
 
 (define-runtime-path REPO-ROOT "..")
+
+;; These historical traces audit the human viewport, fixation, and selection
+;; rules. The production defaults are covered in global-runtime-test.rkt.
+(define (step-live-bot-runtime! rt obs)
+  (runtime-step! rt obs #:free-camera? #f))
 
 (define-simple-check (check-null v) (null? v))
 
@@ -620,7 +625,7 @@
     (check-equal? (hash-ref full-st 'em_dash_hits) 0)
     (check-equal? (hash-ref full-st 'en_dash_hits) 0)
 
-    ;; 2. Default engine mode is v2 and emits fairplay-step-result on Terran opening tick 1
+    ;; 2. Exercise the legacy viewport rules on v2, including opening and snapshot centering.
     (check-true (mothman-engine-v2-mode? (hash)))
     (define rt-macro (make-live-bot-runtime #:race 'Terran))
     (define res-m1
@@ -7755,7 +7760,6 @@
                   "W53-P1-4: terran-addon-pad-clear? detects blocked east addon pad")
 
      ;; 3. Full 200-supply TvT step-live-bot-runtime! budget check (p95 <= 25ms, max <= 100ms)
-     (define rt-perf (make-live-bot-runtime #:bot-name 'w53-tvt-perf #:race 'Terran))
      (define (mk-tvt-obs f)
        (hash 'frame f 'race 'Terran 'enemy-race 'Terran 'opponent-requested-race 'Terran
              'minerals 1850 'gas 980 'supply-used 186 'supply-cap 200 'supply-left 14
@@ -7768,8 +7772,14 @@
              'mineral-patches mins 'geysers geys 'effects '() 'visible-sectors '(0 1 2 3 9 10 18 19)
              'researched-upgrades '(terran-stimpack terran-combat-shield) 'pending-upgrades '()
              'expansion-candidates pads 'map-grids mg))
+     ;; Benchmark the deployed runtime by default. The same workload and
+     ;; thresholds can be run under the historical camera policy.
+     (define legacy? (equal? (getenv "MOTHMAN_TEST_LEGACY_CAMERA") "1"))
+     (define mode (if legacy? 'legacy 'free))
+     (define step! (if legacy? step-live-bot-runtime! runtime-step!))
+     (define rt-perf (make-live-bot-runtime #:bot-name 'w53-tvt-perf #:race 'Terran))
      (for ([w-i (in-range 4)])
-       (void (step-live-bot-runtime! rt-perf (mk-tvt-obs (+ 20000 (* w-i 4))))))
+       (void (step! rt-perf (mk-tvt-obs (+ 20000 (* w-i 4))))))
      (collect-garbage)
      (define last-prof (make-hasheq))
      (define step-dts
@@ -7777,7 +7787,7 @@
          (define prof (make-hasheq))
          (define t0 (current-inexact-monotonic-milliseconds))
          (parameterize ([current-step-stage-profiler prof])
-           (void (step-live-bot-runtime! rt-perf (mk-tvt-obs (+ 20020 (* i 4))))))
+           (void (step! rt-perf (mk-tvt-obs (+ 20020 (* i 4))))))
          (set! last-prof prof)
          (- (current-inexact-monotonic-milliseconds) t0)))
      (define sorted-dts (sort step-dts <))
@@ -7791,9 +7801,9 @@
                       (hash-has-key? last-prof 'stage5-fairplay))
                  "W53-P1-4: current-step-stage-profiler records all stage timings")
      (check-true (<= p95-dt 25.0)
-                 (format "W53-P1-4: 200-supply TvT step p95 must be <= 25ms, got ~a ms" p95-dt))
+                 (format "W53-P1-4: ~a camera 200-supply TvT step p95 must be <= 25ms, got ~a ms" mode p95-dt))
      (check-true (<= max-dt 100.0)
-                 (format "W53-P1-4: 200-supply TvT step max must be <= 100ms, got ~a ms" max-dt)))
+                 (format "W53-P1-4: ~a camera 200-supply TvT step max must be <= 100ms, got ~a ms" mode max-dt)))
 
   ;; ===========================================================================
   ;; Wave 54 Phase 2 Lane 1: W54-P0-1 (FP7 Diagonal Pan Guard),

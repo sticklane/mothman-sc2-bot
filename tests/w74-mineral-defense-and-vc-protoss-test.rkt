@@ -215,7 +215,7 @@
              'ally-buildings t-ths
              'ally-units (append main-scvs nat-scvs retreating-marines)
              'enemy-units '()))
-     (void (step-live-bot-runtime! rt-ev obs-t0))
+     (void (step-live-bot-runtime! #:free-camera? #f rt-ev obs-t0))
      (define ev-pairs '())
      ;; Initially every raider lies between the SCVs and Main. Keep the
      ;; attack active but move the pack past the workers to open that route.
@@ -226,7 +226,7 @@
      (define nat-evac-batches 0)
      (for ([f (in-range 9072 9192 4)])
        (define blocked? (< f 9132))
-       (define res (step-live-bot-runtime! rt-ev
+       (define res (step-live-bot-runtime! #:free-camera? #f rt-ev
                                           (hash-set* obs-t0 'frame f 'enemy-units
                                                      (if blocked? marauder-raid raiders-behind))))
        (define fp-r (hash-ref res 'fairplay-step-result))

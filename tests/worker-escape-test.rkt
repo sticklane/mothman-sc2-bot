@@ -265,7 +265,7 @@
           'enemy-x 130.0 'enemy-y 130.0 'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
           'ally-buildings (list (unit 500 'hatchery 40.0 40.0)) 'ally-units workers))
   (define (step f foes)
-    (hash-ref (step-live-bot-runtime! rt (hash-set* obs 'frame f 'enemy-units foes)
+    (hash-ref (step-live-bot-runtime! #:free-camera? #f rt (hash-set* obs 'frame f 'enemy-units foes)
                                      #:skip-sexp-roundtrip? #t) 'fairplay-step-result))
   (step 12000 null)
   (reset-human-attention-controller! (rt-attention-controller rt) #:initial-cam-x 40.0 #:initial-cam-y 40.0)

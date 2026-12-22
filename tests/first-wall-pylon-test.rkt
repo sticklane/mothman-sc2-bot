@@ -136,7 +136,7 @@
             'enemy-units (for/list ([i (in-range 6)])
                            (unit (+ 1000 i) 'zergling (cons (+ 132.5 i) 32.5)))))
     (define (step state frame)
-      (hash-ref (step-live-bot-runtime! rt (hash-set state 'frame frame)) 'fairplay-step-result))
+      (hash-ref (step-live-bot-runtime! #:free-camera? #f rt (hash-set state 'frame frame)) 'fairplay-step-result))
     ;; The Gateway starts off screen and unbound. Train at first fixation,
     ;; then return to the mineral line to select the builder.
     (define initial (step obs 2300))

@@ -10,7 +10,7 @@
 (define (unit tag type x y hp)
   (hash 'id tag 'tag tag 'type type 'x (exact->inexact x) 'y (exact->inexact y)
         'hp hp 'max-hp hp 'build-progress 1.0 'buffs '()))
-(define (trial cam x y mode)
+(define (trial cam x y mode #:free-camera? [free-camera? #t])
   (define rt (make-live-bot-runtime #:race 'Protoss))
   (define buildings
     (list (unit 1 'nexus 37 145 1000)
@@ -33,7 +33,7 @@
                'energy 60.0 'flying? #t 'buffs (if (eq? mode 'banshee) '() '(99))))
   (define (step t es)
     (define result
-      (step-live-bot-runtime! rt (hash-set* obs 'frame t 'ally-units units 'enemy-units es
+      (step-live-bot-runtime! rt #:free-camera? free-camera? (hash-set* obs 'frame t 'ally-units units 'enemy-units es
                                 'ally-buildings (if (and (not (eq? mode 'main)) (>= t 5000))
                                                     (cons (hash-set (unit 7 'nexus 30 117 100) 'build-progress 0.12) buildings) buildings))))
     (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))]
@@ -73,7 +73,7 @@
           (check-false (memv 268 (fairplay-unit-cmd-unit-tags c)))))))
   (define commands
     (parameterize ([current-attention-observer observe])
-      (trial 37.0 44 139 'clear)))
+      (trial 37.0 44 139 'clear #:free-camera? #f)))
   (check-true saw-partial?)
   (check-true selected?)
   (check-true (ormap intercept? commands)))

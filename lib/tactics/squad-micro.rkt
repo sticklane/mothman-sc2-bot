@@ -5106,6 +5106,7 @@
                                #:main-sv [main-sv #f]
                                #:leave-front? [leave-front? #f]
                                #:early-wipe-disengage? [early-wipe-disengage-off? #f])
+  (define order-coordinate (if (global-tactical-budget? budget) values quantize-minimap))
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define tags
@@ -5203,8 +5204,8 @@
      (define next-item (car (vector-ref shift-q-rec 0)))
      (define rest-pts (cdr (vector-ref shift-q-rec 0)))
      (define next-is-atk? (raid-attack? next-item))
-     (define qwx (quantize-minimap (if next-is-atk? (raid-attack-x next-item) (car next-item))))
-     (define qwy (quantize-minimap (if next-is-atk? (raid-attack-y next-item) (cdr next-item))))
+     (define qwx (order-coordinate (if next-is-atk? (raid-attack-x next-item) (car next-item))))
+     (define qwy (order-coordinate (if next-is-atk? (raid-attack-y next-item) (cdr next-item))))
      (define waypoint-tags
        (if next-is-atk?
            (filter (lambda (t) (not (unarmed-caster? (fp-ally-unit-by-tag fp t)))) tags)
@@ -5409,13 +5410,13 @@
           (clamp-target-to-structure-pts raw-tx raw-ty own-bldg-pts-off 15.8)] ; physics: 15.8t + <=2.12t grid snap <= 18.0t own structures
          [else
           (values raw-tx raw-ty)]))
-     (define detour (ground-retreat-step fp sv nav-meta clamped-tx clamped-ty quantize-minimap))
-     (define qx0 (if detour (car detour) (quantize-minimap clamped-tx)))
-     (define qy0 (if detour (cdr detour) (quantize-minimap clamped-ty)))
+     (define detour (ground-retreat-step fp sv nav-meta clamped-tx clamped-ty order-coordinate))
+     (define qx0 (if detour (car detour) (order-coordinate clamped-tx)))
+     (define qy0 (if detour (cdr detour) (order-coordinate clamped-ty)))
      (define-values (qx qy)
        (if (and home-def-worker-rush-clamp?
                 (fl> (dist2d qx0 qy0 leash-x leash-y) 10.5)) ; physics: <=10.5t hard post-quantization TownHall leash
-           (values (quantize-minimap leash-x) (quantize-minimap leash-y))
+           (values (order-coordinate leash-x) (order-coordinate leash-y))
            (values qx0 qy0)))
      (define recon-already-moving-3.5t?
        (and (eq? sid 'recon-scout)
@@ -5705,8 +5706,8 @@
                               (uh-flying? (fp-ally-unit-by-tag fp t))))
              (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack
                                      (cdr intercept) 0
-                                     (quantize-minimap (fp-entry-x (car intercept)))
-                                     (quantize-minimap (fp-entry-y (car intercept))) #f)]
+                                     (order-coordinate (fp-entry-x (car intercept)))
+                                     (order-coordinate (fp-entry-y (car intercept))) #f)]
             [(and firing-wing
                   (for/and ([t (in-list firing-wing)])
                     (define u (fp-ally-unit-by-tag fp t))
@@ -5786,8 +5787,8 @@
                   (> rem-offscreen 1)
                   (let* ([dxh (fl- home-x qx)] [dyh (fl- home-y qy)]
                          [dh (flmax 1.0 (flsqrt (fl+ (fl* dxh dxh) (fl* dyh dyh))))]
-                         [cqx (quantize-minimap (fl+ qx (fl* 3.0 (fl/ dxh dh))))] ; physics: 3.0t rear escort pocket
-                         [cqy (quantize-minimap (fl+ qy (fl* 3.0 (fl/ dyh dh))))]
+                         [cqx (order-coordinate (fl+ qx (fl* 3.0 (fl/ dxh dh))))] ; physics: 3.0t rear escort pocket
+                         [cqy (order-coordinate (fl+ qy (fl* 3.0 (fl/ dyh dh))))]
                          [pt (escort cqx cqy)]
                          [cb (and pt (tactical-command-batch sid 'control-group #f 'batch-move 'move
                                                             caster-off-tags 0 (car pt) (cdr pt) #f))])
@@ -11684,6 +11685,7 @@
                            #:effects [effects '()]
                            #:neutral-units [neutral-units (current-tactical-neutral-units)]
                            #:expansion-centers [expansion-centers (current-tactical-expansion-centers)])
+  (define order-coordinate (if (global-tactical-budget? budget) values quantize-minimap))
   (define rem-on (fairplay-tactical-budget-max-onscreen-batches budget))
   (define rem-off (fairplay-tactical-budget-max-offscreen-batches budget))
   (define focus-hint (fairplay-tactical-budget-focused-squad-id budget))
@@ -11952,8 +11954,8 @@
       (and (> rem-on 0) (fairplay-tactical-budget-camera-fixated? budget)
            (point-in-budget-viewport? budget x y)
            (point-in-budget-viewport? budget (car dest) (cdr dest))))
-    (define tx (if local? (car dest) (quantize-minimap (car dest))))
-    (define ty (if local? (cdr dest) (quantize-minimap (cdr dest))))
+    (define tx (if local? (car dest) (order-coordinate (car dest))))
+    (define ty (if local? (cdr dest) (order-coordinate (cdr dest))))
     (define (near? px py)
       (and (real? px) (real? py)
            (fl<= (dist2d (exact->inexact px) (exact->inexact py) tx ty)
@@ -11984,8 +11986,8 @@
         (when threat
           (define exit (observer-clear-step f threat))
           (when exit (send-observer! sid tag u exit #t))))))
-  (define vp-hw0 (flmax 4.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)) 0.5))) ; physics: 0.5t inner viewport margin
-  (define vp-hh0 (flmax 3.0 (fl- (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)) 0.5)))
+  (define vp-hw0 (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 0.5))) ; physics: 0.5t inner viewport margin
+  (define vp-hh0 (flmax 3.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 0.5)))
   (define (clamp-in-vp-xy x0 y0)
     (values (flmax (fl- b-cx vp-hw0) (flmin (fl+ b-cx vp-hw0) x0))
             (flmax (fl- b-cy vp-hh0) (flmin (fl+ b-cy vp-hh0) y0))))
@@ -12200,8 +12202,8 @@
              [(and (not on-vp?) (> rem-off 0)
                    (fl> (dist2d uux uuy tx ty) 3.5) ; physics: >3.5t off-screen door approach
                    (>= (- b-frame (hash-ref WALL-HG-VIS-DEBOUNCE-TABLE uid -9999)) 45)) ; pro-data: 45f off-screen cadence
-              (define qx (quantize-minimap tx))
-              (define qy (quantize-minimap ty))
+              (define qx (order-coordinate tx))
+              (define qy (order-coordinate ty))
               (define mb (tactical-command-batch osid 'control-group #f
                                                  'batch-move 'move (list uid) 0 qx qy #f))
               (unless (and oledger (batch-redundant-in-ledger? oledger fp mb b-frame))
@@ -12272,8 +12274,8 @@
               [(and (not on-vp-cb?) (> rem-off 0)
                     (>= (- b-frame (hash-ref WALL-HG-VIS-DEBOUNCE-TABLE (cons osid 'cb-off) -9999))
                         OFFSCREEN-SQUAD-CADENCE-FRAMES))
-               (define qx (quantize-minimap tbx))
-               (define qy (quantize-minimap tby))
+               (define qx (order-coordinate tbx))
+               (define qy (order-coordinate tby))
                (define cb (tactical-command-batch osid 'control-group #f 'batch-attack-pos 'attack utags 0 qx qy #f))
                (unless (and oledger (batch-redundant-in-ledger? oledger fp cb b-frame))
                  (hash-set! WALL-HG-VIS-DEBOUNCE-TABLE (cons osid 'cb-off) b-frame)
@@ -12354,8 +12356,8 @@
                   (set! rem-on (max 0 (- rem-on 1)))
                   (set! all-batches (append all-batches (list mb))))]
                [(and (not on-vp?) (> rem-off 0))
-                (define qx (quantize-minimap px))
-                (define qy (quantize-minimap py))
+                (define qx (order-coordinate px))
+                (define qy (order-coordinate py))
                 (define mb (tactical-command-batch osid 'control-group #f 'batch-move 'move (list sp-tag) 0 qx qy #f))
                 (unless (and oledger (batch-redundant-in-ledger? oledger fp mb b-frame))
                   (hash-set! WALL-HG-VIS-DEBOUNCE-TABLE sp-tag b-frame)
@@ -13154,8 +13156,8 @@
                    (set! rem-on (max 0 (- rem-on 1)))
                    (set! all-batches (append all-batches (list ob))))]
                 [(> rem-off 0)
-                 (define qox (quantize-minimap otx))
-                 (define qoy (quantize-minimap oty))
+                 (define qox (order-coordinate otx))
+                 (define qoy (order-coordinate oty))
                  (when (fl>= (dist2d ox0 oy0 qox qoy) 1.5) ; physics: >=1.5t quantized off-screen pocket shift
                    (define ob (tactical-command-batch 'detectors-support 'control-group #f
                                                       'batch-move 'move (list dtag) 0 qox qoy #f))
@@ -13220,8 +13222,8 @@
                            (not (eq? (uh-sym u) 'high-templar))))
                     (squad-view-unit-tags sv)))
           (when (pair? sweep-tags)
-            (define qx (quantize-minimap (squad-record-objective-x sq)))
-            (define qy (quantize-minimap (squad-record-objective-y sq)))
+            (define qx (order-coordinate (squad-record-objective-x sq)))
+            (define qy (order-coordinate (squad-record-objective-y sq)))
             (define moved-wp?
               (fl>= (dist2d qx qy
                             (squad-record-last-offscreen-x sq)
@@ -13267,17 +13269,26 @@
     (cond
       [(and (eq? (tactical-command-batch-squad-id b) 'home-defense)
             (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
-            (not (tactical-command-batch-requires-viewport? b))
+            (or (global-tactical-budget? budget)
+                (not (tactical-command-batch-requires-viewport? b)))
             (pair? tags) (pair? (cdr tags)))
        (define tx (tactical-command-batch-target-x b))
        (define ty (tactical-command-batch-target-y b))
        (define-values (miners army)
          (partition (lambda (t) (memq (uh-sym (fp-ally-unit-by-tag fp t)) '(scv probe drone))) tags))
+       ;; A map-wide selection can contain both the workers at a secondary
+       ;; contact and reinforcements already travelling to the primary one.
+       ;; Keep those reinforcements on the registry assignment.
+       (define primary
+         (and (global-tactical-budget? budget) breach-target-xy
+              (pair? army) (pair? miners) (pair? lines) (pair? (cdr lines))
+              (local-worker-contact fp miners (car breach-target-xy) (cdr breach-target-xy))
+              breach-target-xy))
        (define local (and (pair? army) (local-worker-contact fp miners tx ty)))
        (define groups (make-hash))
        (define points '())
        (define (reserve! tag x y)
-         (define pt (cons (quantize-minimap x) (quantize-minimap y)))
+         (define pt (cons (order-coordinate x) (order-coordinate y)))
          (unless (hash-has-key? groups pt) (set! points (cons pt points)))
          (hash-update! groups pt (lambda (ts) (cons tag ts)) '()))
        (define primary-tags
@@ -13288,6 +13299,10 @@
                         [(and raid (fl> (dist2d tx ty (fp-entry-x raid) (fp-entry-y raid))
                                         12.0)) ; physics: separate mineral-line contacts
                          (reserve! tag (fp-entry-x raid) (fp-entry-y raid)) #t]
+                        [(and primary (not raid) (memv tag army)
+                              (fl> (dist2d tx ty (car primary) (cdr primary))
+                                   SC2-BASE-RESOURCE-RADIUS))
+                         (reserve! tag (car primary) (cdr primary)) #t]
                         [(and local (memq (uh-sym (fp-ally-unit-by-tag fp tag)) '(scv probe drone)))
                          (reserve! tag (car local) (cdr local)) #t]
                         [else #f])))
@@ -13299,14 +13314,19 @@
             (if (pair? primary-tags)
                 (list (struct-copy tactical-command-batch b [unit-tags primary-tags])) '()))
           (for ([point (in-list (reverse points))]
-                #:break (and (pair? out) (not (positive? rem-off))))
+                #:break (and (pair? out) (not (positive? (if (global-tactical-budget? budget) rem-on rem-off)))))
             (define hold
               (struct-copy tactical-command-batch b
                            [unit-tags (reverse (hash-ref groups point))]
-                           [selection-mode (if (pair? out) 'control-group-support 'control-group)]
+                           [selection-mode (cond [(global-tactical-budget? budget) 'viewport-box]
+                                                 [(pair? out) 'control-group-support]
+                                                 [else 'control-group])]
                            [target-x (car point)] [target-y (cdr point)]))
             (unless (batch-redundant-in-ledger? oledger fp hold b-frame)
-              (when (pair? out) (set! rem-off (sub1 rem-off)))
+              (when (pair? out)
+                (if (global-tactical-budget? budget)
+                    (set! rem-on (sub1 rem-on))
+                    (set! rem-off (sub1 rem-off))))
               (set! out (cons hold out))))
           (reverse out)])]
       [else (list b)]))
