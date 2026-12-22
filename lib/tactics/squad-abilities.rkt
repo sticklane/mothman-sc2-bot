@@ -20,6 +20,7 @@
          "../perception/worker-route.rkt"
          (only-in "../sc2-pathing.rkt" grid-cell-positive?)
          "tactics-types.rkt"
+         (only-in "squad-registry.rkt" ling-at-damaged-building?)
          "order-ledger.rkt"
          "air-cover.rkt"
          "live-hazards.rkt"
@@ -1234,14 +1235,15 @@
            (>= d2 (sqr (+ radii 2.0)))) ; physics: deployed Tank minimum range
        (<= d2 (sqr (+ radii (hash-ref (sc2-unit-combat-stats attacker) 'ground-range))))))
 
-(define (ground-attacker-in-return-range? fp enemy)
+(define (ground-attacker-in-return-range? fp enemy [leaving null])
   (fp-grid-ormap-within
    (frame-perception-ally-all-grid fp) (fp-entry-x enemy) (fp-entry-y enemy)
    16.0 ; physics: counter-siege range plus both Tank radii
    (lambda (a d2)
      (define sym (fp-entry-sym a))
      (define u (fp-entry-unit a))
-     (and (not (fp-entry-true-worker? a))
+     (and (not (memv (fp-entry-tag a) leaving))
+          (not (fp-entry-true-worker? a))
           (not (fp-entry-hallucination? a))
           (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
           (sc2-unit-can-attack-ground? sym)
@@ -1916,6 +1918,31 @@
                                  (if (= (length sh-tags) 1) 'single-caster 'viewport-box) #t
                                  'batch-move 'move sh-tags 0 stx sty #f))))))
 
+;; Enter a melee fight on the near side, where another defender can
+;; shoot. The Adepts leaving their current positions cannot cover themselves.
+(define (covered-shade-target fp enemies casters x y reach)
+  (define leaving (map uh-tag casters))
+  (for/fold ([best #f] [distance reach] [contact? #f] #:result best)
+            ([e (in-list enemies)])
+    (define d (dist2d x y (fp-entry-x e) (fp-entry-y e)))
+    (define sym (fp-entry-sym e))
+    (define touching? (and (<= d reach) (ling-at-damaged-building? fp e #:contact? #t)))
+    (if (and (or (and touching? (not contact?))
+                 (and (eq? touching? contact?)
+                      (or (< d distance)
+                          (and (= d distance) (or (not best) (< (fp-entry-tag e) (fp-entry-tag best)))))))
+             (fp-entry-combat? e) (not (fp-entry-air? e)) (not (fp-entry-bldg? e))
+             (not (fp-entry-hallucination? e))
+             (enemy-hash-live-visible? (fp-entry-unit e))
+             (not (eqv? (hash-ref (fp-entry-unit e) 'cloak 0) 1))
+             (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+             (sc2-unit-can-attack-ground? sym)
+             (<= (hash-ref (sc2-unit-combat-stats sym) 'ground-range) 1.5) ; physics: melee reach
+             (zero? (hash-ref (sc2-unit-combat-stats sym) 'splash-radius))
+             (ground-attacker-in-return-range? fp e leaving))
+        (values e d touching?)
+        (values best distance contact?))))
+
 (define (plan-adept-shade-cast! fp sid sstate onscreen-units live-shades local-enemy-entries
                                 mode-ht-sp frame map-home-x map-home-y map-enemy-x map-enemy-y
                                 clamp-vp-pt acted-tags rem-batches-fn emit-batch!)
@@ -1979,13 +2006,15 @@
                 defending-own-base?
                 (not hard-ban-heavy?)
                 (pair? local-enemy-entries))
-           (define ne (car local-enemy-entries))
+           (define reach 6.5) ; physics: local raider pursuit shade
+           (define ne (or (covered-shade-target fp local-enemy-entries ready-adepts acx acy reach)
+                          (car local-enemy-entries)))
            (define dx (fl- (fp-entry-x ne) acx))
            (define dy (fl- (fp-entry-y ne) acy))
            (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
            (define-values (tx ty)
-             (clamp-vp-pt (fl+ acx (fl* (flmin d 6.5) (fl/ dx d))) ; physics: 6.5t local raider pursuit shade
-                          (fl+ acy (fl* (flmin d 6.5) (fl/ dy d)))))
+             (clamp-vp-pt (fl+ acx (fl* (flmin d reach) (fl/ dx d)))
+                          (fl+ acy (fl* (flmin d reach) (fl/ dy d)))))
            ;; Apply the landing safety check before spending the cast and
            ;; taking the Adepts out of the squad's movement order.
            (define-values (_threat defenses) (enemy-combat-or-sdef-val-near fp tx ty 8.5)) ; physics: defensive shade landing range

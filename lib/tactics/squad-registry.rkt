@@ -96,6 +96,7 @@
  squad-registry-dispatch-counts
  confirmed-natural-door
  occupied-wall-guard
+ ling-at-damaged-building?
  sweep-pad-status
  sweep-pad-cleared?
  squad-registry-sweep-target
@@ -1048,6 +1049,31 @@
                                    (>= (dist2d (rec-x e) (rec-y e) hx hy) (- line 1.0))))
                             (cons tag (car options))))))))))
 
+;; The front rank and the two rows behind it can surround a building.
+;; Do not treat the whole pack as pursuers while they are still there.
+(define (ling-at-damaged-building? fp e [protected? #f] #:contact? [contact? #f])
+  (define x (fp-entry-x e))
+  (define y (fp-entry-y e))
+  (define profile (lookup-sim-unit-profile 'zergling))
+  (define r (sim-unit-profile-radius profile))
+  (define reach
+    (if contact? (+ r (sim-unit-profile-gnd-range profile))
+        (* 5.0 r))) ; physics: one radius plus two diameters
+  (and (eq? (fp-entry-sym e) 'zergling)
+       (not (entry-is-hallucination? e))
+       (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+       (fp-grid-ormap-within
+        (frame-perception-ally-all-grid fp) x y 6.0 ; physics: town hall diagonal and three ranks
+        (lambda (b _)
+          (define u (fp-entry-unit b))
+          (define h (wall-bldg-half-size (fp-entry-sym b)))
+          (and h (fp-entry-bldg? b) (not (fp-entry-air? b)) (fp-entry-ready-ally? b)
+               (< 0.0 (fp-unit-total-hp u) (fp-unit-max-total-hp u))
+               (or (not protected?) (protected? b))
+               (<= (dist2d 0.0 0.0 (max 0.0 (- (abs (- x (fp-entry-x b))) h))
+                                   (max 0.0 (- (abs (- y (fp-entry-y b))) h)))
+                   reach))))))
+
 ;; The production line may have a defender between two finished buildings
 ;; even without a planned natural. Preserve only an occupied position.
 (define (occupied-wall-guard fp [rush? #f])
@@ -1086,6 +1112,19 @@
                  (let ([dx (abs (- (rec-x a) (rec-x b)))]
                        [dy (abs (- (rec-y a) (rec-y b)))])
                    (or (> (max dx dy) span) (>= (min dx dy) span))))))))
+  ;; A Probe can be on the other side of the mineral line. If a
+  ;; raider hits a structure behind an uncontested post, use
+  ;; the defended hall to resolve which side is inside.
+  (define (behind? x y wave)
+    (define hall (fp-grid-nearest ag x y 12.0 #:pred (lambda (a) (eq? (fp-entry-sym a) 'nexus)))) ; physics: local base
+    (and hall
+         (let ([dx (- (rec-x hall) x)] [dy (- (rec-y hall) y)])
+           (define (inside? a)
+             (> (+ (* dx (- (rec-x a) x)) (* dy (- (rec-y a) y)))
+                (dist2d x y (rec-x hall) (rec-y hall)))) ; physics: past the post by a tile
+           (and (for/and ([a (in-list wave)]) (> (dist2d x y (rec-x a) (rec-y a)) 1.5)) ; physics: no melee contact
+                (for/or ([e (in-list wave)])
+                  (and (inside? e) (ling-at-damaged-building? fp e inside? #:contact? #t)))))))
   (define (screening? x y)
     (define worker
       (fp-grid-nearest ag x y 12.0 #:pred (lambda (e) (eq? (fp-entry-sym e) 'probe)))) ; physics: nearby mineral line
@@ -1094,6 +1133,7 @@
                 [line (dist2d x y wx wy)]
                 [attackers (fp-grid-query-radius eg x y 11.0 #:include-bldgs? #f)]) ; physics: wall planner runby radius
            (and (pair? attackers)
+                (not (behind? x y attackers))
                 (for/and ([e (in-list attackers)])
                   (and (memq (fp-entry-sym e) '(zergling zealot))
                        ;; Release as soon as one runner crosses a tile

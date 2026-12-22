@@ -181,7 +181,7 @@
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
    (test-case "Shielded home defenders hold a narrow gap between shots against melee"
-     (define (orders #:energy [energy 80.0] #:corner [y 42.98] #:cd [cd 24.0]
+     (define (orders #:pylon [pylon #f] #:energy [energy 80.0] #:corner [y 42.98] #:cd [cd 24.0]
                      #:power? [power? #t] #:shield [shield 80] #:threat [threat 'zergling] #:breach? [breach? #f])
        (define tags '(300 301))
        (define allies
@@ -205,13 +205,18 @@
         reg (make-squad-ability-state)
         (build-frame-perception
          188 (if breach? (cons (mk-unit 305 'probe 47.5 41.0) allies) allies)
-         buildings enemies '() #:race 'Protoss)
+         (if pylon (cons pylon buildings) buildings) enemies '() #:race 'Protoss)
         (list (squad-view 'home-defense 'commit tags #f 49.45 43.58 4.0 #f))
         (make-default-fairplay-tactical-budget
          #:frame 188 #:cam-x 49.5 #:cam-y 43.5 #:camera-fixated? #t
          #:focused-squad-id 'home-defense #:max-onscreen-batches 4)
         (make-order-ledger)))
      (define (kinds bs) (map tactical-command-batch-kind bs))
+     ;; The same pack threatening a building is too far to force a kite.
+     (define power (mk-bldg 306 'pylon 46 39.65 #:hp 200.0))
+     (define hit (hash-set* power 'hp 80.0 'health 80.0))
+     (check-equal? (kinds (orders #:power? #f #:pylon power)) '(batch-move))
+     (check-equal? (kinds (orders #:power? #f #:pylon hit)) '(batch-attack-unit))
      (define safe (orders))
      (check-equal? (kinds safe) '(batch-hold))
      (check-equal? (sort (tactical-command-batch-unit-tags (car safe)) <) '(300 301))

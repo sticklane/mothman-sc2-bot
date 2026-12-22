@@ -131,6 +131,35 @@
      (orders #:st st)
      (check-equal? (orders #:st st #:frame 184 #:unit (hash-set det 'hp 80.0)) full))
 
+   (test-case "A defensive shade picks a melee target a supporting shooter can reach"
+     (define (aim enemies #:damaged? [damaged? #f])
+       (define power (mk-wm-unit 4 'pylon 76.35 70))
+       (define party (list (mk-wm-unit 1 'adept 70 72) (mk-wm-unit 2 'stalker 70 67)))
+       (define-values (bs _)
+         (step-squad-abilities!
+          (make-squad-ability-state)
+          (build-frame-perception 200 party
+                                  (list (mk-wm-unit 3 'nexus 66 72)
+                                        (if damaged? (hash-set power 'hp 50.0) power))
+                                  enemies '() #:race 'Protoss)
+          (squad-view 'home-defense 'commit '(1) #f 70.0 72.0 3.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame 200 #:cam-x 70.0 #:cam-y 72.0 #:camera-fixated? #t
+           #:max-onscreen-batches 4)
+          (make-order-ledger) #:max-batches 4))
+       (define cast
+         (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'adept-phase-shift)) bs))
+       (and cast (tactical-command-batch-target-x cast)))
+     (define near (mk-wm-unit 10 'zergling 71 75))
+     (define covered (mk-wm-unit 11 'zergling 74 71))
+     (define farther (mk-wm-unit 12 'zergling 75 70))
+     (for ([wave (list (list near covered farther) (list farther covered near))])
+       (check-equal? (aim wave) 74.0)
+       (check-equal? (aim wave #:damaged? #t) 75.0))
+     (check-equal? (aim (list covered (hash-set farther 'display-type 2)) #:damaged? #t) 74.0)
+     (check-equal? (aim (list near covered (hash-set (mk-wm-unit 13 'zergling 72 72)
+                                                     'display-type 2))) 74.0))
+
    (test-case "A retreat redirects an offensive shade and keeps a safe return open"
      (define adepts (for/list ([i (in-range 3)]) (mk-wm-unit (+ 71 i) 'adept 80 (+ 79 i))))
      (define guards (list (mk-wm-unit 81 'stalker 86 79) (mk-wm-unit 82 'stalker 86 81)))

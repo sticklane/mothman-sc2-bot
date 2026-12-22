@@ -8736,12 +8736,14 @@
                                                #:enemy-fallback-y ey)))
        (define air-enemies-st (filter fp-entry-air? enemy-entries))
        ;; A single MOVE can pull the entire firing group off the line.
-       ;; Ignore a raider occupied with workers only while no ranged
+       ;; Ignore a raider at workers or damaged buildings only while no ranged
        ;; defender is within one micro beat of melee contact.
        (define covered-raiders
          (and (pair? (frame-perception-ally-ths fp))
               (for/hasheq ([ee (in-list enemy-entries)]
-                           #:when (melee-in-mineral-line? fp ee)
+                           #:when (or (melee-in-mineral-line? fp ee)
+                                      (and (eq? sid 'home-defense)
+                                           (ling-at-damaged-building? fp ee)))
                            #:do [(define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
                                  (define reach
                                    (+ (sim-unit-profile-radius ep) (sim-unit-profile-gnd-range ep)
