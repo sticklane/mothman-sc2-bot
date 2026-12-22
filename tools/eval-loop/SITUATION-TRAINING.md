@@ -757,6 +757,20 @@ all pairs with the same scenario, seed, spawn and protocol, including
 pairs where the approach drifted. Repeat the unchanged bot to measure
 variation before interpreting small differences.
 
+### Did workers deliver minerals after the escape?
+
+In each arm of the worker exit report, read `mining_by_origin`. Assign workers to
+the nearest starting hall in two-base drills. Other drills use one group named
+`all`. Workers keep that assignment after a transfer. Divide `idle_loops` by
+`worker_loops` for the idle share. Each interval uses the order and cargo seen
+at its start. Check `idle_loaded_loops` for workers waiting with minerals.
+
+A pickup or unload requires a change of mineral cargo on a surviving worker.
+`loaded_before_loss` counts workers carrying at their last observation. They
+could have delivered before dying between observations. Keep the drill's
+reported mineral total separate. Check that initial cargo plus pickups equals
+unloads plus cargo at last sight before loss plus final cargo.
+
 ### Did the new order reach the worker in time?
 
 Use the two frozen builds on the **trial's** captured observations.

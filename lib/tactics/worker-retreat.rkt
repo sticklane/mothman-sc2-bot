@@ -72,25 +72,38 @@
             #:cache-keys? #t))
     (define seen (filter (lambda (mp) (visible? mp cam-x cam-y in-view?)) local))
     (define selected (filter (lambda (tag) (set-member? ready tag)) group))
-    (define (clear? tag mp)
+    (define (route tag mp)
       (define w (worker tag))
       (define x (hash-ref mp 'x))
       (define y (hash-ref mp 'y))
-      ;; A defender can mineral walk without a grounded hall. Check the
-      ;; approach in every case. Only a working line has a return leg.
-      (define (safe-return?)
+      ;; An idle worker can still be under fire when the camera returns.
+      ;; A patch beyond the firing line is a last resort for getting out.
+      ;; Never use that exception to approach a different shooter.
+      (define wx (hash-ref w 'x))
+      (define wy (hash-ref w 'y))
+      (define (escape? e)
+        (define stats (sc2-unit-combat-stats (fp-entry-sym e)))
+        (define reach (+ (hash-ref stats 'ground-range) (hash-ref stats 'radius)
+                         (unit-collision-radius 'drone))) ; physics: common worker radius
+        (define (gap a b) (distance a b (fp-entry-x e) (fp-entry-y e)))
+        (and (<= (gap wx wy) reach) (> (gap x y) reach)))
+      (define (deposit)
         (define dx (- x (car hall)))
         (define dy (- y (cdr hall)))
-        (define span (max (abs dx) (abs dy)))
         (define edge 2.5) ; physics: half the five-tile town hall footprint
-        (or (<= span edge)
-            (not (exposed? x y (+ (car hall) (* dx (/ edge span)))
-                               (+ (cdr hall) (* dy (/ edge span)))
-                           #:threat? (make-worker-volley-check w)))))
-      (and (not (exposed? (hash-ref w 'x) (hash-ref w 'y) x y))
-           (or (not hall)
-               (not (eqv? (hash-ref w 'order-ability-id #f) 16)) ; physics: MOVE
-               (safe-return?))))
+        (define scale (/ edge (max edge (abs dx) (abs dy))))
+        (define (blocked? threat?)
+          (exposed? x y (+ (car hall) (* dx scale)) (+ (cdr hall) (* dy scale))
+                    #:threat? threat?))
+        (cond
+          [(or (= scale 1) (not (blocked? (make-worker-volley-check w)))) 'mine]
+          ;; The lethal check stops at the first fatal volley. Check the
+          ;; entire route again before allowing an emergency mineral walk.
+          [(and (eqv? (hash-ref w 'order-ability-id 0) 0)
+                (not (blocked? (lambda (e) (not (escape? e)))))) 'escape]
+          [else #f]))
+      (and (not (exposed? wx wy x y))
+           (if hall (deposit) 'mine)))
     (define (request-view! tag)
       (define w (worker tag))
       (define wx (hash-ref w 'x))
@@ -102,7 +115,7 @@
                         #:when (and (in-view? cx cy wx wy 22.0 14.0) ; physics: inset camera
                                     (not (and (set-member? ready tag)
                                               (visible? mp cam-x cam-y in-view?)))
-                                    (clear? tag mp)))
+                                    (route tag mp)))
               (cons cx cy))))
     (when (and hall (not focus) (null? selected)) (request-view! (car group)))
     ;; An exposed route for one defender must not hold up the whole batch.
@@ -110,8 +123,13 @@
       (when (pair? rest)
         (define-values (batch more) (split-at rest (min 4 (length rest)))) ; governor-param: four workers per click
         (define (destination tag)
-          ;; Check the approach even at the last remaining hall.
-          (for/first ([mp (in-list choices)] #:when (clear? tag mp)) mp))
+          ;; Prefer a safe round trip even if an escape is closer.
+          (let/ec found
+            (for/fold ([fallback #f]) ([mp (in-list choices)])
+              (case (route tag mp)
+                [(mine) (found mp)]
+                [(escape) (or fallback mp)]
+                [else fallback]))))
         (define assignments (for/list ([tag (in-list batch)]) (cons tag (destination tag))))
         (for ([subset (in-list (group-by cdr assignments))])
           (define mp (cdar subset))

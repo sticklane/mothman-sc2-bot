@@ -90,3 +90,24 @@ The first sighting can trigger evacuation. A hit on the town hall can then justi
 A separate branch keeps the raid active. After the first group response interval, it reassesses each miner even if the aircraft has stopped firing. With no safer transfer available, an eligible miner can return while the others keep their reservations. The checker combines the two production guards for the base and worker and compares 2,048 input combinations. The proof rules out this return for an unresolved threat count, an early retry, an identified target, unavailable weapon timing or a potentially lethal sequence. The damage estimate includes a ready volley and subsequent shots over the group and individual retry intervals.
 
 The proofs cover the two permissions independently. They assume the sensor values, common guards and reservation bookkeeping are correct. Other release paths, projected damage, movement estimates, command execution and income are outside the proof. [Controller tests](../../tests/mineral-melee-breach-test.rkt) exercise all three races through evacuation, release and another dive, including a second attacker leaving vision. Check paired SC2 drills for hall focus, worker focus and a change of target. Inspect worker losses even when the net income threshold passes.
+
+## Return to mining after an escape
+
+A delayed camera visit can find a worker idle after its Move finishes.
+Run `racket tools/verification/check-deposit.rkt` in a test snapshot.
+[Deposit.lean](Deposit.lean) models a worker with two possible mineral
+patches. Both approaches are clear. Only the nearer patch has a shooter
+covering the return to the hall.
+
+The model proves that stopping cannot turn a rejected trip into an ordinary
+mining assignment. A safe alternative wins over an emergency mineral walk.
+That exception requires an idle worker, no safe alternative and an exit from
+every shooter covering the return leg.
+
+[The comparison](check-deposit.rkt) runs the Racket planner on 160 scenes
+with five health values, two orders, two optional patches and two optional
+Stalkers. It checks the actual Gather target or absence of an order. The
+same Gather command can start an escape or a mining trip. These checks
+cannot distinguish the two by command alone. The assumptions about damage,
+geometry and visibility are specific to the fixture. Recheck camera timing,
+delivery and subsequent exposure in recorded observations and SC2 drills.

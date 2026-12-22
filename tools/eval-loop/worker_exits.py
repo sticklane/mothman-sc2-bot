@@ -252,6 +252,64 @@ def sample_line(samples, tick, units, workers):
     )
 
 
+class MiningTrips:
+    """Observe cargo changes between samples for the original workers only."""
+
+    def __init__(self, setup):
+        self.halls = {name: data["xy"] for name, data in (setup or {}).items()}
+        self.by_origin = {}
+        self.origins = {}
+        self.last_tick = None
+        self.previous = {}
+
+    def sample(self, tick, workers, loaded):
+        # Credit the interval to the order visible at its beginning. A
+        # worker returning across bases still belongs to its starting line.
+        if self.last_tick is None:
+            for tag, (_, xy, *_) in workers.items():
+                home = min(
+                    self.halls, key=lambda h: dist(xy, self.halls[h]), default="all"
+                )
+                self.origins[tag] = home
+                stats = self.by_origin.setdefault(home, Counter())
+                stats["workers"] += 1
+                stats["initial_cargo"] += int(tag in loaded)
+        else:
+            elapsed = tick - self.last_tick
+            for tag, (order, carrying) in self.previous.items():
+                stats = self.by_origin[self.origins[tag]]
+                stats["worker_loops"] += elapsed
+                if not order:
+                    stats["idle_loops"] += elapsed
+                    if carrying:
+                        stats["idle_loaded_loops"] += elapsed
+                if tag not in workers:
+                    stats["lost"] += 1
+                    stats["loaded_before_loss"] += int(carrying)
+                elif carrying and tag not in loaded:
+                    stats["unloads"] += 1
+                elif not carrying and tag in loaded:
+                    stats["pickups"] += 1
+        self.previous = {
+            tag: (workers[tag][2], tag in loaded)
+            for tag in (self.origins if self.last_tick is None else self.previous)
+            if tag in workers
+        }
+        self.last_tick = tick
+
+    def report(self):
+        for stats in self.by_origin.values():
+            for key in (
+                "worker_loops", "idle_loops", "idle_loaded_loops", "lost",
+                "loaded_before_loss", "pickups", "unloads",
+            ):
+                stats.setdefault(key, 0)
+            stats["final_cargo"] = 0
+        for tag, (_, carrying) in self.previous.items():
+            self.by_origin[self.origins[tag]]["final_cargo"] += int(carrying)
+        return self.by_origin
+
+
 def review(path, row):
     root = path.parent / "replays" / row["duel_inputs"]
     (game,) = json.loads((root / "contacts.json").read_text())["games"]
@@ -259,6 +317,7 @@ def review(path, row):
     sent = json.loads((game["path"] / "sent.json").read_text())
 
     line = []
+    trips = MiningTrips(row.get("two_base_setup"))
 
     def frames():
         for tick in game["wire_ticks"]:
@@ -275,6 +334,13 @@ def review(path, row):
                     for u in units
                     if u.alliance == 1 and u.unit_type in WORKERS
                 }
+                # Regular and rich mineral cargo buffs, independent of orders.
+                loaded = {
+                    u.tag
+                    for u in units
+                    if u.tag in workers and (271 in u.buff_ids or 272 in u.buff_ids)
+                }
+                trips.sample(tick, workers, loaded)
                 sample_line(line, tick, units, workers)
                 yield tick, workers
 
@@ -303,6 +369,7 @@ def review(path, row):
         result,
         source=str(path),
         line_at_enemy_count_change=line,
+        mining_by_origin=trips.report(),
         minerals=row["minerals_gathered"],
         passed=row["win_type"] == "econ_pass",
     )

@@ -14,6 +14,32 @@ def command(ability, result=1):
 
 
 class WorkerExitTest(unittest.TestCase):
+    def test_cargo_stays_with_origin_and_loss_does_not_imply_delivery(self):
+        trips = exits.MiningTrips({"main": {"xy": [0, 0]}, "natural": {"xy": [25, 0]}})
+        a, b = worker(40, 0, 298), worker(40, 25, 0)
+        trips.sample(0, {1: a, 2: b}, {2})
+        trips.sample(4, {1: b, 2: b, 3: a}, {1, 2, 3})
+        trips.sample(12, {1: b, 3: a}, set())
+        trips.sample(16, {1: b}, {1})
+        main, natural = (trips.report()[k] for k in ("main", "natural"))
+        self.assertEqual(main["workers"], 1)
+        self.assertEqual(main["worker_loops"], 16)
+        self.assertEqual(main["idle_loops"], 12)
+        self.assertEqual(main["idle_loaded_loops"], 8)
+        self.assertEqual(main["pickups"], 2)
+        self.assertEqual(main["unloads"], 1)
+        self.assertEqual(main["final_cargo"], 1)
+        self.assertEqual(natural["worker_loops"], 12)
+        self.assertEqual(natural["loaded_before_loss"], 1)
+        self.assertEqual(natural["unloads"], 0)
+        self.assertEqual(natural["initial_cargo"], 1)
+        self.assertEqual(natural["final_cargo"], 0)
+
+    def test_mining_with_no_base_assignment_or_cargo(self):
+        trips = exits.MiningTrips(None)
+        trips.sample(20, {1: worker(40)}, set())
+        self.assertEqual(trips.report()["all"]["unloads"], 0)
+
     def test_restarts_include_unhurt_workers_and_first_move_at_release(self):
         group = dict(command(16), units=[7, 8, 9])
         sent = {

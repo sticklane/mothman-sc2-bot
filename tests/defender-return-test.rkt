@@ -176,10 +176,10 @@
   (check-equal? (sort (hash-keys recalled) <) returning))
 
 (test-case "Only return a hurt miner to a patch with a survivable deposit trip"
-  (define (orders enemies patches [health 2])
+  (define (orders enemies patches [health 2] [ability 16])
     (define fp
       (build-frame-perception
-       3721 (list (hash-set* (at 100 'drone 43.0 40.0 40) 'hp health 'order-ability-id 16)
+       3721 (list (hash-set* (at 100 'drone 43.0 40.0 40) 'hp health 'order-ability-id ability)
                   (hash-set (at 101 'drone 43.0 40.5 40) 'order-ability-id 16))
        (list (at 1 'hatchery 40.0 40.0 1500)) enemies '() #:race 'Zerg))
     (define-values (cmds focus)
@@ -195,6 +195,15 @@
   (check-equal? (orders guard (list near) 15) (hash 101 800 100 800))
   (check-equal? (orders pair (list near) 15) (hash 101 800))
   (check-equal? (orders guard (list near far)) (hash 101 800 100 801))
+  ;; A delayed camera visit can find the same miner already stopped.
+  (check-equal? (orders guard (list near far) 2 0) (hash 101 800 100 801))
+  (check-equal? (orders guard (list near) 2 0) (hash 101 800))
+  ;; A step closer puts the idle worker in range. Allow an emergency
+  ;; mineral walk only if a safe round trip is unavailable.
+  (define close (list (at 98 'stalker 37.5 36.0 160)))
+  (check-equal? (orders close (list near) 2 0) (hash 101 800 100 800))
+  (check-equal? (orders close (list near far) 2 0) (hash 101 800 100 801))
+  (check-equal? (orders (append close guard) (list near) 2 0) (hash 101 800))
   (check-equal? (orders '() (list near)) (hash 100 800 101 800)))
 
 (test-case "Seeing a shooter again at a route corner does not add a second volley"
