@@ -49,6 +49,7 @@
                   plan-counter-nydus-worm-tactics))
 
 (provide
+ current-siege-requests settle-siege-requests!
  STIMPACK-DURATION-FRAMES
  STIMPACK-MIN-HP-FRAC
  SIEGE-ENGAGE-MAX-RANGE
@@ -2130,6 +2131,28 @@
                                          (list cid) 0 #f #f #f))
             (hash-set! mode-ht0d (cons cid 'offscreen-gs-try) frame)))))))
 
+;; The tactical pass can reserve a Tank while a camera visit is pending.
+;; Use the actual selection for both the retry timer and the siege dwell.
+(define current-siege-requests (make-parameter #f))
+
+(define (record-siege! modes tag frame remote?)
+  (hash-set! modes tag frame)
+  (when remote?
+    (hash-set! modes (cons tag 'offscreen-siege-try) frame))
+  (hash-set! modes (cons tag 'tank-last-contact-f) frame))
+
+(define (request-siege! modes tag frame remote?)
+  (define pending (current-siege-requests))
+  (if pending
+      (hash-set! pending tag remote?)
+      (record-siege! modes tag frame remote?)))
+
+(define (settle-siege-requests! pending modes frame emitted-sigs)
+  (for ([(tag remote?) (in-hash pending)]
+        #:when (hash-has-key? emitted-sigs (cons tag 388))) ; sc2-constant: Siege Mode
+    (record-siege! modes tag frame remote?))
+  (hash-clear! pending))
+
 (define (pass-0d-offscreen-siege-and-mine!
          fp squad-view main-squad-view budget frame cam-x cam-y
          resolved-batch-owner mode-ht0d acted-tags emit-batch! rem-off-fn)
@@ -2182,9 +2205,7 @@
   (for ([(tsid ttags) (in-hash tank-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch tsid 'control-group #f 'batch-ability-no-target 'siege-mode (reverse ttags) 0 #f #f #f))
       (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
-        (hash-set! mode-ht0d tid frame)
-        (hash-set! mode-ht0d (cons tid 'offscreen-siege-try) frame)
-        (hash-set! mode-ht0d (cons tid 'tank-last-contact-f) frame))))
+        (request-siege! mode-ht0d tid frame #t))))
   (for ([(msid mtags) (in-hash mine-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch msid 'control-group #f 'batch-ability-no-target 'widow-mine-burrow (reverse mtags) 0 #f #f #f))
       (for ([mid (in-list mtags)] #:when (hash-has-key? acted-tags mid))
@@ -5310,9 +5331,8 @@
                 (tactical-command-batch sid 'viewport-type-click #t
                                         'batch-ability-no-target 'siege-mode
                                         siege-up-tags 0 #f #f #f))
-           (mark-mode-toggled! siege-up-tags)
            (for ([tid (in-list siege-up-tags)])
-             (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame))))
+             (request-siege! mode-last-ht tid frame #f))))
        (when (> rem-batches 0)
          (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
          (define (tank-non-emerg-unsiege-ok? tid ux uy)

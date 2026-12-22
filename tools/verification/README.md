@@ -189,3 +189,27 @@ The proof uses exact ratios. The checker samples production floating
 point arithmetic and uses synthetic positions. It cannot tell us whether
 retreat saves units. When comparing policies, record proposals and
 issued orders separately and replay both controllers on both captures.
+
+## Siege Mode and partial group selection
+
+A Tank was outside the camera and had no hotkey at loop 140. The bot
+requested Siege Mode and started the 36-loop timer even though the
+attention controller withheld the order. When the camera arrived at 144
+the Tank could move but the timer prevented deployment. The corrected
+controller issued Siege Mode at 152 on the same recorded observations.
+
+Run `racket tools/verification/check-siege.rkt` in a test snapshot.
+[Siege.lean](Siege.lean) proves that any sequence of deployment requests
+without a matching issued order leaves that Tank's history alone.
+Given a matching order, the two modeled timers allow another attempt
+after exactly 36 loops, assuming the clock advances normally. Unroot
+attempts, other mode changes, contact updates and tactical eligibility
+are outside this model.
+
+The checker compares both Tanks' mode, offscreen retry and contact times
+in 144 combinations of requests and issued orders. The
+[controller test](../../tests/siege-admission-test.rkt) also selects
+one Tank from a pair and retries the other on camera. The live runtime
+collects requests per frame. Standalone planning without that collector
+assumes the batches were issued. Issuance cannot confirm that SC2 accepted
+the command or that deployment was the best move.
