@@ -2,6 +2,7 @@
 
 (require racket/list rackunit rackunit/text-ui
          "../lib/bot-runtime.rkt"
+         (only-in "../lib/fairplay/human-attention-controller.rkt" current-attention-observer)
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/perception/worker-route.rkt"
@@ -474,6 +475,37 @@
        (define pt (hash-ref moves tag))
        (check-true (if (< tag 106) (near? pt 35.0 104.0) (near? pt 90.0 40.0))
                    (format "worker ~a sent to ~a" tag pt)))
+     (define (follow-direct rt frame obs)
+       (define orders (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht #hasheqv()))
+       (define prior (hash-ref orders 111 #f))
+       (if (and prior (>= (vector-ref prior 1) 0))
+           (hash-update obs 'ally-units
+                        (lambda (ws)
+                          (for/list ([w ws])
+                            (if (< (hash-ref w 'id) 106) w
+                                (hash-set* w 'order-ability-id 16 'order-target-x 90.0 'order-target-y 40.0)))))
+           obs))
+     ;; When only the direct group follows its order, the other flank
+     ;; can be proposed alone. It must retain its own minimap cooldown.
+     (define split-group #f)
+     (define retried? #f)
+     (define (inspect frame x y ready? intents explicit orders sync tours result)
+       (define (escape tag)
+         (for/first ([i intents]
+                     #:when (and (= (intent-cmd-ability-id i) 16)
+                                 (memv tag (intent-cmd-unit-tags i))))
+           (intent-cmd-squad-or-group-id i)))
+       (define alternate (escape 100))
+       (define direct (escape 111))
+       (cond [(and alternate direct)
+              (check-not-equal? alternate direct)
+              (set! split-group alternate)]
+             [(and alternate split-group)
+              (check-equal? alternate split-group)
+              (set! retried? #t)]))
+     (parameterize ([current-attention-observer inspect])
+       (escape-orders 30.0 #:third? #t #:split? #t #:pack pack #:building cannon #:observe follow-direct))
+     (check-true retried?)
      ;; Only one exposed worker is still following its confirmed exit.
      ;; Keep that command while issuing new orders to both flanks.
      (define held #f)

@@ -1004,6 +1004,7 @@
 ;; single `fairplay-camera-move`. Never violates rolling SPM or dwell locks.
 (define (step-camera-scheduler! sched profile frame all-bids
                                 #:viewport-orders [viewport-orders '()]
+                                #:evacuation-pending? [evacuation-pending? #f]
                                 #:last-townhall-dying? [last-townhall-dying? #f]
                                 #:onscreen-high-stakes-battle? [onscreen-high-stakes-battle-kw? #f])
   ;; Handle match/rewind resets cleanly
@@ -1276,8 +1277,15 @@
                           (fairplay-profile-min-crisis-dwell-loops profile)))
                  (>= (- frame (camera-scheduler-last-crisis-override-frame sched))
                      (fairplay-profile-crisis-override-cd-loops profile))))
+          ;; A split evacuation can take two selections. Return to the
+          ;; Nova as soon as the last group is sent or this visit expires.
+          (define finishing-evacuation?
+            (and is-nova-crisis-jump? evacuation-pending?
+                 (not timer-dwell-done?)
+                 (eq? cur-focused-reg0 'raid-evac)))
           (define beats-onscreen?
-            (and (not onscreen-nova-hold?)
+            (and (not finishing-evacuation?)
+                 (not onscreen-nova-hold?)
                  (not (and onscreen-high-stakes-hold?
                            (or (home-macro-or-base-region? best-reg)
                                (eq? best-reg 'perimeter-watch))))

@@ -1974,11 +1974,27 @@
                     (< hp0 (* 0.65 mhp0)) ; physics: <65% HP critically damaged sole surviving TownHall
                     (fp-enemy-near-th-26? fp))))))
 
+  ;; The destination may be on the minimap. The workers still need to
+  ;; be selectable here. A camera request alone is not a pending order.
+  (define evacuation-pending?
+    (and fp-live-units? (eq? (camera-scheduler-focused-region-id sched) 'raid-evac)
+         (for/or ([it (in-list intents)])
+           (and (eq? (intent-cmd-source it) 'macro-scout)
+                (eqv? (intent-cmd-ability-id it) 16)
+                (let ([group (intent-cmd-squad-or-group-id it)])
+                  (and (symbol? group) (regexp-match? #rx"^raid-evac-" (symbol->string group))))
+                (pair? (intent-cmd-unit-tags it))
+                (for/and ([tag (in-list (intent-cmd-unit-tags it))])
+                  (define-values (x y ok?)
+                    (fp-rec-xy (hash-ref (frame-perception-ally-by-tag fp) tag #f)))
+                  (and ok? (in-fairplay-viewport? cam-x0 cam-y0 x y)))))))
+
   ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
   (define wire-cam
     (step-camera-scheduler! sched prof frame
                             (append normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)
                             #:viewport-orders intent-bids
+                            #:evacuation-pending? evacuation-pending?
                             #:last-townhall-dying? last-th-dying?))
 
   ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).

@@ -3301,6 +3301,11 @@
               (set! out-cam-bids
                     (cons (mld-camera-spec 'raid-evac cam-tx cam-ty 1.24 #t (if (>= (length off-vp-ws) 4) 16 8))
                           out-cam-bids))
+              ;; A pending alternate exit must keep its own minimap cooldown
+              ;; after the direct group has gone. Two-way Mine fans still
+              ;; use one slot per wing, even when both exits are new.
+              (define alternate-only?
+                (and (null? (cdr groups)) (not (equal? (cdar groups) dst-xy))))
               (for ([group (in-list groups)] [index (in-naturals)])
                 (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) (car group)))
                 (define tx (cadr group))
@@ -3312,7 +3317,7 @@
                              #:source 'macro-scout #:priority 0
                              #:squad-or-group-id
                              (string->symbol (format "raid-evac-~a~a~a" tid suffix
-                                                     (if (zero? index) "" "-split")))
+                                                     (if (or alternate-only? (positive? index)) "-split" "")))
                              #:unit-tags evac-tags
                              #:ability-id 16 #:target-kind 'point
                              #:target-x tx #:target-y ty)
