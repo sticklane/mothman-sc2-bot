@@ -2707,10 +2707,11 @@
               (and (not (route-exposed? x y mx my))
                    (not (route-exposed? mx my x y))))))
 
+     (define shelter-clearance 12.5) ; physics: local shelter clearance
      (define (safe-exit? px py safe? #:clearance? [clearance? #t])
        (and (placement:placement-in-playable-bounds? px py)
             (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-            (or (not clearance?) (not (raid-point-has-enemy? px py 12.5))) ; physics: local shelter clearance
+            (or (not clearance?) (not (raid-point-has-enemy? px py shelter-clearance)))
             (not (mineral-patch-in-hostile-effect-zone? px py zoned-keepout-circles))
             (for/and ([p (in-list active-nuke-pts)])
               (> (dist2d px py (car p) (cdr p)) 13.0)) ; physics: nuke keep-out
@@ -2946,8 +2947,22 @@
                                                (not (= (minimap-coordinate y) (minimap-coordinate py)))))
                             (try x y))))))
              (define group? (and (pair? miners) (pair? (cdr miners)) (not step-away-from)))
+             ;; A ring around the attackers can land inside the workers'
+             ;; arrival radius. Search from the workers before settling
+             ;; for a click that leaves them in the same pocket.
+             (define (new-exit)
+               (define pt (find-exit escape-clear?))
+               (and pt
+                    (or (and group?
+                             (<= (dist2d sx sy (car pt) (cdr pt)) 4.0) ; physics: evacuation arrival radius
+                             (for/or ([turn (in-list '(0 1 -1 2 -2))]) ; geometry: outward half circle
+                               (define heading (+ base-ang (* turn (/ pi 4.0))))
+                               (define px (+ sx (* shelter-clearance (cos heading))))
+                               (define py (+ sy (* shelter-clearance (sin heading))))
+                               (and (safe-exit? px py escape-clear?) (cons px py))))
+                        pt)))
              (or (and group? (held-exit (lambda (x y) (safe-exit? x y escape-clear?))))
-                 (find-exit escape-clear?)
+                 (new-exit)
                  (and group? (short-exit))
                  (and pursuit? (find-exit clear?))
                  ;; When a wall cuts off the distant exits, check the

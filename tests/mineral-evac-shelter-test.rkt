@@ -103,6 +103,22 @@
   ;; entire mineral line on top of the pursuers.
   (check-equal? (run pursuers #:walkable? (lambda (x y) (and (<= 35 x 36) (= y 39)))) '()))
 
+(test-case "A group can leave the mineral pocket when the first exit falls inside it"
+  ;; Replay 5207688. The next base is cut off. A point far from the
+  ;; attackers can still land among the miners. The side lane is optional.
+  (define (pocket x y) (and (<= 96 x 103) (<= 31 y 37)))
+  (define (lane x y) (and (<= 103 x 110) (<= 38 y 48)))
+  (define (open x y) (or (pocket x y) (lane x y)))
+  (for ([x '(89.0 90.0 91.0)])
+    (define raid (cons (unit 399 'marauder 100.0 56.0 125) (pack x 40.0)))
+    (define (first-click pathable?)
+      (define clicks (car (escape 100.0 34.0 raid #f pathable? #:offset -2.5)))
+      (check-equal? (length clicks) 1)
+      (check-equal? (caddar clicks) 16)
+      (map floor (take (car clicks) 2)))
+    (check-true (apply lane (first-click open)))
+    (check-true (apply pocket (first-click pocket)))))
+
 (test-case "A confirmed MOVE that made no progress gets a different destination"
   (define attack (wall 45.0 51.1))
   (define result (escape 40.0 44.0 attack attack pocket? #:order 'stalled))
