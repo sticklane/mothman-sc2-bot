@@ -3503,6 +3503,21 @@ SC2 may shift a unit's point by its offset from the selected group's center. Rea
 
 For batches with `randomized_first_arm`, the order is randomized once per batch. Each complete batch reports `assigned.mean_delta`, the mean attack score minus withdrawal score with one point per win and half a point per draw. A missing or invalid fixture leaves it null. Keep every assignment and count batches as the randomization units. Do not pool builds, call a swing in one batch an improvement, or select only cases where both arms executed. Earlier reports with alternating order do not have this design. These experiments are separate from promotion evidence.
 
+## Which enemy did the damage?
+
+Use either a saved 1v1 replay or a captured tactical duel result with its adjacent `replays/` directory. Omit `--side` to inspect both players. Each output line covers one player in one game.
+
+```bash
+python3 -B tools/eval-loop/replay_losses.py --side 1 "$before/result.json" "$after/result.json"
+python3 -B tools/eval-loop/replay_losses.py "$replay"
+```
+
+The duel report checks the replay hash, drill name and start loop against the capture. It counts enemy last hits from release through the end loop. A replay alone covers the entire game. Use separate replays for separate drills.
+
+Check the leaders for paid unit kills, estimated minerals plus gas lost including structures, worker kills and value lost before the first completed base fell. Ties share first place. Unknown attackers remain in the totals under `?` and cannot lead. The local replay parser omits Interceptors. The AI Arena report counts paid Interceptors. Peak times are 30-second intervals from the start of the replay.
+
+Check the victims before promoting a change. In a Zerg retreat drill, a Widow Mine killed 13 Zerglings on one route and seven Banelings on another. Estimated losses to the mine rose from 325 to 525. Check first changed orders, survival and whether the group completed its job. A last hit alone cannot show which decision caused the loss.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.
