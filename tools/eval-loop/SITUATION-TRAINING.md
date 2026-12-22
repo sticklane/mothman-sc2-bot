@@ -664,6 +664,26 @@ check a shot. The script issues the raid much earlier than in a normal
 game. Check the influence of opening mining rules before drawing a
 conclusion about a ladder loss.
 
+To test whether a specific step interrupted fire, append `--omit-moves`
+to either Adept command. For each Marine-only Move after the controllers
+diverge, the runner reloads twice. It removes only that order, replays
+later friendly orders unchanged and lets the scripted attackers react.
+The prefix must match the recorded observations and command results.
+A clock, state or command mismatch fails the replay.
+
+Read `omissions.before` and `omissions.after` separately. Add `elapsed` to
+`tick` to locate each Move. Use only verified trials. Short windows and
+windows with rejected orders have no score. For a rejection, inspect
+`rejection.orders` and `rejection.offset` in loops since the Move.
+Compare `original` and `omitted` over the next 28 loops.
+Each entry in `cooldown_rises` gives
+loops since the Move and the shooter's tag. Check visible health and
+shields on matching enemy tags, worker losses and Marine health. A
+cooldown rise can precede damage. The `branch` observations include the
+engagement, target order and attacker response. These windows can
+overlap. Never sum shots across them or assume a live controller would
+issue the same later orders. Test a proposed rule in fresh paired fights.
+
 Both bots see the same observations until their unit commands differ.
 At that point SC2 saves the fight and both runtimes retain their history.
 The first load is a warmup because it can change subsequent movement.

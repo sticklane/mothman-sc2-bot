@@ -232,6 +232,32 @@ Run `racket tools/verification/check-exchange.rkt` in a test snapshot. [Exchange
 
 The checker runs 144 cases through the tactics engine. They combine three squad layouts, three ship locations, death reports, a ship still visible, friendly losses and the transition from staging to attack. It compares the four-second damage and six-second kill totals for a full-health ship and the resulting emergency withdrawal. [Local combat tests](../../tests/local-combat-loss-test.rkt) also cover partial damage, Stim, stale positions, observer support and three to five fronts. The proofs assume correct observation areas and reported deaths. The decision still uses a squad-wide total, so a favorable fight may mask a loss elsewhere.
 
+## Can the group keep firing after a target dies?
+
+[Handoff.lean](Handoff.lean) models the final decision in
+`keep-field-volley?`. A nonempty group in a favorable field exchange is
+about to kite beyond the last ranged opponent. Each shooter must have an
+attack order and be in range. If a shooter still names the previous
+victim, a local kill report can bridge the gap unless its order names
+a different target. Remove that report while the stale engagement
+persists and the group can move again. The proof assumes the caller has
+already checked the forecast, the waypoint and emergency overrides.
+
+The model gives a counterexample to a stronger rule. When the gun is
+engaged on the live opponent and its order names a different unit, the
+group can still hold. The controller checks conflicting orders only
+during transfer from a dead target. Check both `engaged` and `target` in
+a drill trace before blaming a missed shot on that discrepancy.
+
+Run `racket tools/verification/check-handoff.rkt` in a test snapshot.
+The checker compares 1,024 pairs of decisions with the Racket function
+using two Marines. It varies orders, engagement, the death report,
+weapon reach, the second shooter's readiness to attack, contact count,
+enemy type and destination. The second observation clears the report.
+The proof covers the modeled decision for arbitrary groups. The samples
+check the connection to the controller. Neither establishes that holding
+will save workers or that the game produces every input combination.
+
 ## When one retreat covers two fights
 
 In a four-front drill five Roaches were firing on three Stalkers. The

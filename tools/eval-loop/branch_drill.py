@@ -7,6 +7,7 @@ This measures a short tactical response, not ladder strength.
 
 import argparse
 import asyncio
+import itertools
 import json
 import math
 import subprocess
@@ -19,6 +20,7 @@ MAP = "AcropolisAIE.SC2Map"
 IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
 STEP = 4
 HORIZON = 400
+MOVE_WINDOW = 28
 RELEASE = 144
 PROBE, LING = 84, 105
 SCV, MARINE, ADEPT = 45, 48, 311
@@ -115,6 +117,7 @@ def units(obs, owner, kind):
             "health": u.health,
             "shield": u.shield,
             "cooldown": u.weapon_cooldown,
+            "engaged": u.engaged_target_tag,
             "order": u.orders[0].ability_id if u.orders else None,
             "target": u.orders[0].target_unit_tag if u.orders else None,
         }
@@ -152,7 +155,7 @@ def raid_order(obs, case=DEFAULT, retreat=None):
     ]
 
 
-async def compare(game, controllers, response, case=DEFAULT):
+async def compare(game, controllers, response, case=DEFAULT, *, omissions=False):
     """Continue matching controllers from the same observations and runtime history."""
     controls = ("before", "after")
     rejected = []
@@ -246,7 +249,115 @@ async def compare(game, controllers, response, case=DEFAULT):
     result["first_observed_change"] = first_change(
         histories["before"], histories["after"]
     )
+    if omissions:
+        result["move_window"] = MOVE_WINDOW
+        result["omissions"] = {
+            side: await omit_moves(
+                game, case, result["trace"][side], histories[side], result[side]
+            )
+            for side in controls
+        }
     return dict(result, status="verified")
+
+
+def movement_outcome(rows, tags):
+    """An observed cooldown increase is evidence of firing, not of a hit."""
+    end = rows[-1]
+    return {
+        "cooldown_rises": [
+            [i * STEP, tag]
+            for i, (a, b) in enumerate(itertools.pairwise(rows), 1)
+            for tag in tags
+            if tag in a["guards"]
+            and tag in b["guards"]
+            and b["guards"][tag]["cooldown"] > a["guards"][tag]["cooldown"]
+        ],
+        "marine_hp": end["marine_hp"],
+        "workers": end["workers"],
+        "worker_hp": end["health_and_shields"],
+        "visible_raider_hp_shields": {
+            t: u["health"] + u["shield"] for t, u in end["raiders"].items()
+        },
+    }
+
+
+async def replay_omission(game, case, trace, frames, start, cut, stop):
+    """Keep later friendly commands fixed. Let the scripted attackers react."""
+    response = await game.load()
+    branch, states = [], []
+    for i in range(stop + 1):
+        obs = response.observation.observation
+        current = state(obs)
+        if obs.game_loop != STEP * i or (i <= start and current != frames[i]):
+            raise RuntimeError(f"omission prefix or clock mismatch at {i * STEP}")
+        if i >= start:
+            states.append(current)
+            branch.append(dict(summary(obs, case), **details(obs, case)))
+        if i == stop:
+            break
+        row = trace[i]
+        orders = row["orders"]
+        if i == start:
+            orders = orders[:cut] + orders[cut + 1 :]
+        response = await game.advance(orders, STEP)
+        actions = {
+            "rejected": game.rejected,
+            "raid_orders": game.raid_orders,
+            "raid_fallback": game.fallback,
+        }
+        if i >= start:
+            branch[-1].update(actions)
+        elif any(row[key] != value for key, value in actions.items()):
+            raise RuntimeError(f"omission prefix orders differ at {i * STEP}")
+    return states, branch
+
+
+def first_rejection(rows):
+    for i, row in enumerate(rows[:-1]):
+        if row["rejected"]:
+            return {"offset": i * STEP, "orders": row["rejected"]}
+    return None
+
+
+async def omit_moves(game, case, trace, frames, final):
+    """Replay each guard-only Move separately, twice, over a fixed window."""
+    trials = []
+    for start, row in enumerate(trace):
+        for cut, cmd in enumerate(row["orders"]):
+            tags = cmd["units"]
+            if (
+                cmd["ability"] != 16
+                or not tags
+                or not all(t in row["guards"] for t in tags)
+            ):
+                continue
+            trial = {"elapsed": row["elapsed"], "index": cut, "units": tags}
+            trials.append(trial)
+            stop = start + MOVE_WINDOW // STEP
+            if stop > len(trace):
+                trial["status"] = "truncated"
+                continue
+            original = trace[start:stop] + [trace[stop] if stop < len(trace) else final]
+            if rejection := first_rejection(original):
+                trial.update(status="rejected_original", rejection=rejection)
+                continue
+            args = game, case, trace, frames, start, cut, stop
+            first = await replay_omission(*args)
+            if first != await replay_omission(*args):
+                raise RuntimeError(
+                    f"omission repeat mismatch for {start * STEP}, order {cut}"
+                )
+            _, branch = first
+            if rejection := first_rejection(branch):
+                trial.update(status="rejected_omission", rejection=rejection)
+                continue
+            trial.update(
+                status="verified",
+                original=movement_outcome(original, tags),
+                omitted=movement_outcome(branch, tags),
+                branch=branch,
+            )
+    return trials
 
 
 def first_change(before, after):
@@ -571,7 +682,12 @@ async def run(args, root):
                     or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
                 ):
                     raise RuntimeError("incomplete starting roster or release clock")
-                return dict(await compare(game, step, game.response, case), spawn=start)
+                return dict(
+                    await compare(
+                        game, step, game.response, case, omissions=args.omit_moves
+                    ),
+                    spawn=start,
+                )
 
 
 def launch(args):
@@ -616,7 +732,11 @@ def launch(args):
         cmd.extend(["--lings", str(args.lings)])
     if args.no_battery:
         cmd.append("--no-battery")
-    data = subprocess.check_output(cmd, text=True, timeout=150)
+    if args.omit_moves:
+        cmd.append("--omit-moves")
+    data = subprocess.check_output(
+        cmd, text=True, timeout=600 if args.omit_moves else 150
+    )
     return dict(json.loads(data), before_build=str(before), after_build=str(after))
 
 
@@ -643,7 +763,14 @@ def main():
         help="Adept health plus shields at which to move back (0 disables)",
     )
     parser.add_argument("--no-battery", action="store_true")
+    parser.add_argument(
+        "--omit-moves",
+        action="store_true",
+        help="Replay each Marine-only Move omission twice over 28 loops (requires --adepts)",
+    )
     args = parser.parse_args()
+    if args.omit_moves and args.adepts is None:
+        parser.error("--omit-moves requires --adepts")
     if not (0 < args.seed < 2**32 and 0 < defense(args).count <= 40):
         parser.error("expected a positive uint32 seed and 1 to 40 attackers")
     if args.adepts is not None and args.no_battery:

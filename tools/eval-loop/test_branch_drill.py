@@ -176,6 +176,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         for flags in (
             ["--lings", "4", "--adepts", "3"],
             ["--adepts", "0"],
+            ["--omit-moves"],
             ["--adepts", "3", "--no-battery"],
             ["--withdraw-hp", "10"],
             ["--adepts", "3", "--withdraw-hp", "140"],
@@ -204,3 +205,79 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             drill.first_change([start, start], [start, (105, start[1])]),
             {"elapsed": 4, "minerals_changed": True, "changed_tags": []},
         )
+
+    async def test_only_one_guard_move_is_removed_and_both_repeats_must_match(self):
+        case = drill.defense(Record(adepts=3, withdraw_hp=0))
+        move = {"ability": 16, "units": [1]}
+        attack = {"ability": 23, "units": [1]}
+        mixed = {"ability": 16, "units": [1, 7]}
+
+        def frame(i, cd=0):
+            guard = unit(1, i, kind=48)
+            guard.weapon_cooldown = cd
+            return response(guard, drill.STEP * i)
+
+        class Replay:
+            def __init__(self, fault=None):
+                self.calls = []
+                self.fault = fault
+
+            async def load(self):
+                self.calls.append([])
+                return frame(0)
+
+            async def advance(self, orders, step):
+                self.calls[-1].append(orders)
+                i = len(self.calls[-1])
+                self.rejected = [3] if self.fault == "reject" and i == 3 else []
+                self.raid_orders = []
+                self.fallback = self.fault == "prefix" and i == 1
+                if self.fault == "repeat" and len(self.calls) == 2 and i == 2:
+                    return frame(i, 5)
+                return frame(i, 6 if i == 2 else 0)
+
+        frames = []
+        rows = []
+        for i, orders in enumerate(([attack], [mixed, move, attack], [move], [])):
+            obs = frame(i).observation.observation
+            frames.append(drill.state(obs))
+            rows.append(
+                dict(
+                    drill.summary(obs, case),
+                    **drill.details(obs, case),
+                    elapsed=i * drill.STEP,
+                    orders=orders,
+                    rejected=[],
+                    raid_orders=[],
+                    raid_fallback=False,
+                )
+            )
+
+        async def run(game):
+            with patch.object(drill, "MOVE_WINDOW", 2 * drill.STEP):
+                return await drill.omit_moves(game, case, rows[:-1], frames, rows[-1])
+
+        game = Replay()
+        verified, short = await run(game)
+        self.assertEqual(game.calls, [[[attack], [mixed, attack], [move]]] * 2)
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["original"]["cooldown_rises"], [])
+        self.assertEqual(verified["omitted"]["cooldown_rises"], [[4, 1]])
+        self.assertEqual(short["status"], "truncated")
+        self.assertNotIn("omitted", short)
+        self.assertEqual(rows[1]["orders"], [mixed, move, attack])
+        for fault in ("prefix", "repeat"):
+            with (
+                self.subTest(fault=fault),
+                self.assertRaisesRegex(RuntimeError, "mismatch|differ"),
+            ):
+                await run(Replay(fault))
+        rejected, _ = await run(Replay("reject"))
+        self.assertEqual(rejected["status"], "rejected_omission")
+        self.assertEqual(rejected["rejection"], {"offset": 4, "orders": [3]})
+        self.assertNotIn("omitted", rejected)
+        rows[2]["rejected"] = [3]
+        rejected, _ = await run(Replay())
+        self.assertEqual(rejected["status"], "rejected_original")
+        self.assertEqual(rejected["rejection"], {"offset": 4, "orders": [3]})
+        self.assertNotIn("omitted", rejected)
