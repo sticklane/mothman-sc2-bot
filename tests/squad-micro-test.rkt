@@ -176,9 +176,43 @@
     #:focused-squad-id sid #:max-onscreen-batches budget)
    (make-order-ledger)))
 
+(define (cover-batches distance dest #:cd [cd 0.0] #:kind [kind 'marine]
+                       #:state [state 'retreat] #:states [states #f])
+  (bio-orders
+   (cons '(siege-tank-sieged 88 88)
+         (for/list ([i (in-range 6)]) (list kind 88 (+ 87 (* i 0.4)))))
+   (list (list 'marine (- 88.0 distance) 88.0)) 0.0
+   #:state state #:anchor 104.0
+   #:ally (lambda (u)
+            (define tag (hash-ref u 'tag))
+            (define state (and states (> tag 1) (list-ref states (- tag 2))))
+            (if (and dest (> tag 1) (not (eq? state 'idle)))
+                (hash-set* u 'order-ability-id 16 'order-target-x dest
+                           'order-target-y (hash-ref u 'y)
+                           'weapon-cooldown-frames (if (eq? state 'ready) 0.0 cd))
+                u))))
+
+(module+ verification (provide cover-batches))
+
+(define (cover-orders distance dest #:cd [cd 0.0] #:kind [kind 'marine] #:state [state 'retreat])
+  (define batches (cover-batches distance dest #:cd cd #:kind kind #:state state))
+  (sort (append* (for/list ([b (in-list batches)]
+                            #:when (eq? (tactical-command-batch-kind b) 'batch-attack-unit))
+                   (tactical-command-batch-unit-tags b))) <))
+
 (define w63-squad-micro-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
+
+   (test-case "A deployed gun covers a withdrawal without sending the escort back into range"
+     (define group '(1 2 3 4 5 6 7))
+     (check-equal? (cover-orders 7.5 101.0) '(1))
+     (check-equal? (cover-orders 7.5 101.0 #:kind 'hydralisk) '(1))
+     (check-equal? (cover-orders 5.0 101.0) group)
+     (check-equal? (cover-orders 5.0 101.0 #:cd 12.0) '(1))
+     (check-equal? (cover-orders 7.5 75.0) group)
+     (check-equal? (cover-orders 7.5 #f) group)
+     (check-equal? (cover-orders 7.5 101.0 #:state 'commit) group))
 
    (test-case "Defenders keep firing when a worker is closer to the raider"
      (define (retreat? worker-x #:order [order 23] #:second? [second? #f] #:sid [sid 'home-defense])

@@ -10485,7 +10485,23 @@
                   (not cohort-retreat-on?)
                   (not bio-melee-retreat?)
                   (pair? enemy-entries))
-             (emit-stutter-engage! rem-units)]
+             ;; A gun can cover the line from outside its escorts' range.
+             ;; Keep an existing withdrawal until a mobile shooter has a shot.
+             (define contacts (list->seteq enemy-entries))
+             (define firing
+               (for/list ([u (in-list rem-units)]
+                          #:unless
+                          (and (null? hazards) (not (uh-flying? u))
+                               (fl> (unit-max-range u) 1.5)
+                               (memv (hash-ref u 'order-ability-id 0) '(16 3794)) ; physics: Move
+                               (let-values ([(ux uy) (uh-xy u scx scy)])
+                                 (define x (hash-ref u 'order-target-x #f))
+                                 (define y (hash-ref u 'order-target-y #f))
+                                 (and (real? x) (real? y)
+                                      (< (+ (* (- x ux) (- ex ux)) (* (- y uy) (- ey uy))) 0.0)))
+                               (not (standoff-shot? fp u contacts ally-upgrades))))
+                 u))
+             (when (pair? firing) (emit-stutter-engage! firing))]
             [else
              ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full step out of >=9.0t artillery / Lurker / Liberator zones!
              (define retreat-vanguard-ed

@@ -20,6 +20,30 @@ A proof about the order history cannot say when to stop covering a retreat.
 Keep observations of actual movement, shots and survival separate from
 controller bookkeeping.
 
+## When a deployed gun covers a retreat
+
+At loop 92 of a three-front drill, the enemy Tank disappeared from vision.
+Our squad stayed in retreat. The deployed Tank could hit the visible
+enemy Marine, so a covering volley turned all seven withdrawing Marines
+toward it. None were in range. Six received another Move at loop 100.
+
+[Screen.lean](Screen.lean) separates eligibility from batching. In this
+branch a withdrawing ground shooter can join the volley only when ready
+and in reach. The gun gets its own order. The main army suppresses a
+separate click for a lone ordinary escort. That last step explains 18
+differences in an initial 256-case comparison that assumed every
+eligible unit would receive a command.
+
+Run `racket tools/verification/check-screen.rkt` in a test snapshot.
+It checks the target and exact tags against the live squad planner for
+all 1,458 combinations of six Marines (idle, withdrawing while reloading
+or withdrawing ready) and two target distances. The proof covers
+selection in the model. The comparison assumes one visible ground
+target, no hazard, enough budget and a deployed Tank in range.
+With several enemies, eligibility to shoot one does not guarantee
+the final focus target is in reach. Check actual orders and subsequent
+weapon cooldowns in the drill before inferring a shot.
+
 ## When a shot interrupts a retreat
 
 In a three-Adept drill two defenders moved at loop 152, attacked at 160
