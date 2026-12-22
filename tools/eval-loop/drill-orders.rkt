@@ -51,6 +51,7 @@
 
 (define (run game race include-setup-deaths? macro? since all-groups? reply)
   (define dir (hash-ref game 'path))
+  (define feedback (hash-ref game 'feedback_dir #f))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
   (define proxy? (hash-has-key? game 'proxy_macro))
@@ -129,9 +130,22 @@
         (dynamic-require '(lib "fairplay/human-attention-controller.rkt" "lib")
                          'current-attention-observer)
         (make-parameter #f)))
+  ;; Keep the runtime, camera and control groups from the capture. Once the
+  ;; simulator takes over, missing observations must never fall back to tape.
+  (define (observation-path tick)
+    (define live-step? (and feedback (> tick since)))
+    (define path (build-path (if live-step? feedback dir) (format "~a.pb" tick)))
+    (when live-step?
+      (define deadline (+ (current-inexact-monotonic-milliseconds) 120000))
+      (let wait ()
+        (unless (file-exists? path)
+          (when (>= (current-inexact-monotonic-milliseconds) deadline)
+            (error 'drill-orders "timed out waiting for simulator observation ~a" path))
+          (sleep 0.01)
+          (wait))))
+    path)
   (define (step tick)
-    (define raw (sc2-response-observation
-                 (response (build-path dir (format "~a.pb" tick)))))
+    (define raw (sc2-response-observation (response (observation-path tick))))
     (unless (and (= tick (sc2-observation-game-loop raw))
                  (= side (sc2-player-common-player-id (sc2-observation-player-common raw))))
       (error 'drill-orders "wrong clock or player at ~a in ~a" tick dir))
@@ -196,7 +210,15 @@
      '()]
     [since
      (parameterize ([observer observe])
-       (for-each step (hash-ref game 'ticks)))
+       (for ([tick (in-list (hash-ref game 'ticks))])
+         (step tick)
+         (when (and feedback (>= tick since))
+           (define row (car trace))
+           (unless (= (hash-ref row 'tick) tick)
+             (error 'drill-orders "missing feedback trace at ~a" tick))
+           (define tmp (build-path feedback "pending.json"))
+           (call-with-output-file tmp (lambda (out) (write-json row out)))
+           (rename-file-or-directory tmp (build-path feedback (format "~a.json" tick))))))
      (hasheq 'name (hash-ref game 'name) 'start start 'frames (reverse trace))]
     [else (map step (hash-ref game 'ticks))]))
 

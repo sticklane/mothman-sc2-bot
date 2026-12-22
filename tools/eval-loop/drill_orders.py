@@ -120,7 +120,8 @@ def run(repo, inputs):
 def observation(game, tick):
     from s2clientprotocol import sc2api_pb2 as sc
 
-    path = Path(game["path"]) / f"{tick}.pb"
+    simulated = "feedback_dir" in game and tick > game["feedback_after"]
+    path = Path(game["feedback_dir" if simulated else "path"]) / f"{tick}.pb"
     response = sc.Response.FromString(path.read_bytes()).observation
     obs = response.observation
     if obs.game_loop != tick or obs.player_common.player_id != game["side"]:
@@ -1067,6 +1068,10 @@ def main():
         help="arena result JSON for the captured concurrent drills",
     )
     trace.add_argument("--since", required=True, type=int, help="first loop to report")
+    trace.add_argument(
+        "--feedback-dir", type=Path,
+        help="create a fresh directory for SC2 orders and observations after --since",
+    )
     trace.add_argument("--include-setup-deaths", action="store_true")
     check.add_argument(
         "--include-setup-deaths",
@@ -1133,6 +1138,21 @@ def main():
         inputs["separate_retreats"] = args.separate_retreats
         inputs["all_groups"] = args.all_groups
         inputs["preserve_wings"] = args.preserve_wings
+        if args.feedback_dir is not None:
+            if len(inputs["games"]) != 1 or args.since >= args.until:
+                trace.error("feedback needs one game and at least one step after --since")
+            if args.recorded or args.sites:
+                trace.error("feedback cannot use recorded outcomes")
+            game = inputs["games"][0]
+            if args.since < game["start"]:
+                trace.error("start feedback at or after the drill release")
+            directory = args.feedback_dir.resolve()
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                trace.error("feedback needs a new directory to avoid stale observations")
+            game["feedback_dir"] = str(directory)
+            game["feedback_after"] = args.since
         if args.sites:
             results = {
                 r["fight_replay_sha256"]: r
@@ -1143,6 +1163,8 @@ def main():
             expected = [t for t in game["ticks"] if t >= args.since]
             if [f["tick"] for f in row["frames"]] != expected:
                 raise ValueError(f"incomplete attention trace for {game['name']}")
+            if "feedback_dir" in game:
+                row["feedback_after"] = args.since
             row["summary"] = attack_summary(row["frames"])
             row["selection"] = selection_summary(row["frames"])
             row["gather_waits"] = list(gather_waits(row["frames"]))

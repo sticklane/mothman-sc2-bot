@@ -18,6 +18,7 @@ from drill_orders import (
     compare_recorded,
     gather_waits,
     main,
+    observation,
     plan,
     recorded_window,
     response_history,
@@ -637,6 +638,69 @@ class DrillOrders(unittest.TestCase):
         self.assertEqual((c["status"], c["wait_loops"]), ("died", 4))
         self.assertEqual((d["first"], d["last_request"], d["wait_loops"]), (8, 12, 8))
         self.assertIsNone(d["first_in_view"])
+
+    def test_feedback_uses_a_fresh_directory_and_labels_the_last_recorded_step(self):
+        directory = self.folder.parent / "branch"
+        args = ["drill_orders", "attention", "snapshot", str(self.folder),
+                "--race", "Terran", "--since", "8", "--until", "12",
+                "--feedback-dir", str(directory)]
+        frames = [dict(tick=t, proposals=[], commands=[], actors=[]) for t in (8, 12)]
+        out = io.StringIO()
+        with (patch("sys.argv", args), patch("drill_orders.run", return_value=[{"frames": frames}]) as run,
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO())):
+            main()
+            self.assertTrue(directory.is_dir())
+            self.assertEqual(json.loads(out.getvalue())[0]["feedback_after"], 8)
+            game = run.call_args.args[1]["games"][0]
+            self.assertEqual(game["feedback_dir"], str(directory.resolve()))
+            self.assertEqual(game["feedback_after"], 8)
+            with self.assertRaises(SystemExit):
+                main()
+            run.assert_called_once()
+
+    def test_feedback_rejects_recorded_outcomes_setup_and_empty_intervals(self):
+        for flags in (["--recorded"], ["--sites", "absent"], ["--since", "4"], ["--since", "12"]):
+            directory = self.folder.parent / "branch"
+            args = ["drill_orders", "attention", "snapshot", str(self.folder),
+                    "--race", "Terran", "--since", "8", "--until", "12",
+                    "--feedback-dir", str(directory), *flags]
+            with (patch("sys.argv", args), patch("drill_orders.run") as run,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                main()
+            self.assertFalse(directory.exists())
+            run.assert_not_called()
+
+    def test_feedback_history_never_reads_a_future_recorded_observation(self):
+        with patch.dict(os.environ, PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION="python"):
+            try:
+                from s2clientprotocol import sc2api_pb2 as sc
+            except ImportError:
+                self.skipTest("requires the arena replay libraries")
+
+        def packet(tick, side):
+            result = sc.Response()
+            obs = result.observation.observation
+            obs.game_loop = tick
+            obs.player_common.player_id = side
+            return result.SerializeToString()
+
+        game = self.inputs["games"][0]
+        capture = Path(game["path"])
+        capture.mkdir()
+        branch = self.folder.parent / "branch"
+        branch.mkdir()
+        game.update(feedback_dir=str(branch), feedback_after=8)
+        (capture / "8.pb").write_bytes(packet(8, 2))
+        (capture / "12.pb").write_bytes(packet(12, 1))
+        self.assertEqual(observation(game, 8).observation.game_loop, 8)
+        with self.assertRaises(FileNotFoundError):
+            observation(game, 12)
+        (branch / "12.pb").write_bytes(packet(12, 2))
+        self.assertEqual(observation(game, 12).observation.player_common.player_id, 2)
+        for tick, side in ((8, 2), (12, 1)):
+            (branch / "12.pb").write_bytes(packet(tick, side))
+            with self.assertRaisesRegex(ValueError, "wrong clock or player"):
+                observation(game, 12)
 
     def test_attention_keeps_history_and_requires_continuous_output(self):
         args = [

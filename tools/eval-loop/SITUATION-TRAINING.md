@@ -3621,6 +3621,37 @@ loop 356 with step 4, inspect the commands recorded on loops 357 through
 360. An empty list means no unit command was recorded in that interval.
 A null window means the capture cutoff left no next observation.
 
+### Follow a changed order in SC2
+
+A replay can still show a projectile after the candidate's earlier cast
+would have exploded. Use `attention --feedback-dir` with a running drill
+adapter to measure both the shot and any simultaneous worker defense.
+Choose a single game. Set `--since` to the last common observation, at or
+after release. Give each run a new directory under the arena checks folder.
+
+```bash
+python3 -B tools/eval-loop/drill_orders.py attention "$snapshot" "$capture" \
+  --race Protoss --macro --since 17376 --until 17588 --step 4 \
+  --feedback-dir "$checks/branch-a" --response-source macro-scout \
+  > "$checks/branch-a-trace.json"
+```
+
+The driver plays the capture through 17376, then publishes `17376.json`
+with the camera state, proposals and emitted commands. The adapter applies
+the commands in SC2, advances four loops and atomically renames the next
+serialized SC2 Response to `17380.pb` in the same directory. Continue with
+one JSON reply per observation through the cutoff. The driver waits up to
+120 seconds per step. Missing observations, a wrong player or a wrong clock
+fail the run. The final trace labels the last recorded loop in `feedback_after`.
+
+The adapter owns the scenario setup and tag and coordinate mapping. Check
+both fronts against the simulator, including deaths and spell timers. State
+which units and orders still come from the recording. Keep recorded outcomes
+and site scores separate. Compare the first changed click and the next
+exchange, then repeat from the opening if earlier decisions can change the cast.
+
+### Compare recorded requests and point targets
+
 With a proxy capture, `request_changes` also compares orders over the full interval from release. A kept order has the same loop, actors, ability, target and queue flag. Changing the actor set of a group order removes one request and adds another. Read response codes only on reproduced baseline requests. An added order has no measured response. Ambiguous duplicates have a null code. Unreproduced requests indicate that the baseline missed part of the live stream. Check both accepted and rejected orders before running live trials. For example, a Recall fix should suppress commands to passengers while preserving legal casts outside the spell.
 
 For a known point ability, add `--area ABILITY RADIUS LOOPS` to `drill_orders.py compare` on a live proxy game recorded with `--capture-inputs`. Try `--area 3757 2.5 180` for Nexus Recall or `--area 1036 1.5 64` for Storm. Set `--until` beyond the last cast plus the observation interval. The wire log cannot distinguish a targetless order from a point at the origin. Use only abilities that target a point. Add `--recorded` to see the first changed command window too.
