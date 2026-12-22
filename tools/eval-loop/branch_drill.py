@@ -1,0 +1,563 @@
+"""Run two frozen controllers up to their first different order in one SC2 raid.
+
+SC2 quick saves work here in a single-player fixture. Replay both command
+streams after reloading to test reproducibility before comparing outcomes.
+This measures a short tactical response, not ladder strength.
+"""
+
+import argparse
+import asyncio
+import json
+import math
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+MAP = "AcropolisAIE.SC2Map"
+IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
+STEP = 4
+HORIZON = 400
+RELEASE = 144
+PROBE, LING = 84, 105
+
+
+def visible(obs, owner, kind):
+    return [
+        u
+        for u in obs.raw_data.units
+        if u.owner == owner and u.unit_type == kind and u.display_type == 1
+    ]
+
+
+def state(obs):
+    """Ignore the engine clock reset and enumeration order. Keep exact values."""
+    units = sorted(
+        (
+            u.tag,
+            u.owner,
+            u.unit_type,
+            u.pos.x,
+            u.pos.y,
+            u.facing,
+            u.health,
+            u.shield,
+            u.energy,
+            u.weapon_cooldown,
+            u.engaged_target_tag,
+            tuple(u.buff_ids),
+            tuple(order.SerializeToString() for order in u.orders),
+        )
+        for u in obs.raw_data.units
+        if u.owner in (1, 2) and u.display_type == 1
+    )
+    return obs.player_common.minerals, units
+
+
+def summary(obs):
+    miners = visible(obs, 1, PROBE)
+    return {
+        "workers": len(miners),
+        "health_and_shields": sum(u.health + u.shield for u in miners),
+        "attacking": sum(
+            bool(u.orders) and u.orders[0].ability_id == 23 for u in miners
+        ),
+        "visible_lings": len(visible(obs, 2, LING)),
+        "minerals": obs.player_common.minerals,
+    }
+
+
+def workers(obs):
+    return {
+        u.tag: {
+            "xy": [u.pos.x, u.pos.y],
+            "health": u.health,
+            "shield": u.shield,
+            "cooldown": u.weapon_cooldown,
+            "order": u.orders[0].ability_id if u.orders else None,
+            "target": u.orders[0].target_unit_tag if u.orders else None,
+        }
+        for u in visible(obs, 1, PROBE)
+    }
+
+
+def raid_order(obs):
+    """Match the arena dummy's ground focus on the nearest visible worker."""
+    pack = visible(obs, 2, LING)
+    workers = visible(obs, 1, PROBE)
+    if not workers or not pack:
+        return []
+    x = sum(u.pos.x for u in pack) / len(pack)
+    y = sum(u.pos.y for u in pack) / len(pack)
+    target = min(
+        workers,
+        key=lambda u: (
+            math.hypot(u.pos.x - x, u.pos.y - y),
+            u.health + u.shield,
+            u.tag,
+        ),
+    )
+    return [{"ability": 23, "units": sorted(u.tag for u in pack), "target": target.tag}]
+
+
+async def compare(game, controllers, response):
+    """Continue matching controllers from the same observations and runtime history."""
+    controls = ("before", "after")
+    rejected = []
+    for tick in range(RELEASE, RELEASE + 720, STEP):
+        initial = controllers(response, tick, controls)
+        if response.observation.observation.game_loop != tick:
+            raise RuntimeError("drill clock drifted before the save")
+        if initial["before"] != initial["after"]:
+            break
+        if not visible(response.observation.observation, 1, PROBE):
+            return {"status": "unchanged", "rejected": rejected}
+        response = await game.advance(initial["before"], STEP)
+        if game.rejected:
+            rejected.append([tick, game.rejected])
+    else:
+        return {"status": "unchanged", "rejected": rejected}
+
+    obs = response.observation.observation
+    result = {
+        "tick": tick,
+        "start": summary(obs),
+        "orders": initial,
+        "rejected": rejected,
+        "trace": {},
+    }
+    checkpoint = state(obs)
+    await game.save()
+    # The first load can reproduce the initial observation but change
+    # movement on the next step. Prime the engine before scoring either arm.
+    await game.load()
+    await game.advance([], HORIZON)
+    for side in controls:
+        frames = []
+        actions = []
+        trace = result["trace"][side] = []
+        for repeat in (False, True):
+            response = await game.load()
+            for elapsed in range(0, HORIZON + STEP, STEP):
+                obs = response.observation.observation
+                if obs.game_loop != elapsed:
+                    raise RuntimeError("drill clock drifted after reload")
+                current = state(obs)
+                if elapsed == 0 and current != checkpoint:
+                    return dict(
+                        result, status="restore_mismatch", side=side, repeat=repeat
+                    )
+                index = elapsed // STEP
+                if repeat:
+                    if current != frames[index]:
+                        return dict(
+                            result, status="repeat_mismatch", side=side, elapsed=elapsed
+                        )
+                else:
+                    frames.append(current)
+                if elapsed == HORIZON:
+                    break
+                if not repeat:
+                    out = (
+                        initial
+                        if not elapsed
+                        else controllers(response, tick + elapsed, (side,))
+                    )
+                    actions.append(out[side])
+                response = await game.advance(actions[index], STEP)
+                if repeat:
+                    if (
+                        trace[index]["rejected"] != game.rejected
+                        or trace[index]["raid_fallback"] != game.fallback
+                    ):
+                        return dict(
+                            result, status="order_mismatch", side=side, elapsed=elapsed
+                        )
+                else:
+                    trace.append(
+                        dict(
+                            summary(obs),
+                            raid_fallback=game.fallback,
+                            probes=workers(obs),
+                            elapsed=elapsed,
+                            orders=actions[index],
+                            rejected=game.rejected,
+                        )
+                    )
+        result[side] = dict(summary(obs), probes=workers(obs))
+    return dict(result, status="verified")
+
+
+@contextmanager
+def controller(build, root):
+    proc = subprocess.Popen(
+        [
+            "racket",
+            "-U",
+            "-X",
+            "/usr/share/racket/collects",
+            "-G",
+            "/etc/racket-portable",
+            "-S",
+            build,
+            "/study/drill-orders.rkt",
+        ],
+        cwd=build,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        game = {
+            "side": 1,
+            "start": RELEASE,
+            "path": str(root),
+            "data": str(root / "data.pb"),
+            "interactive": True,
+            "proxy_macro": False,
+        }
+        print(
+            json.dumps({"race": "Protoss", "games": [game]}),
+            file=proc.stdin,
+            flush=True,
+        )
+        yield proc
+    finally:
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        if proc.returncode:
+            raise RuntimeError(f"controller exited with {proc.returncode} in {build}")
+
+
+def drive(root, clients):
+    def step(response, tick, sides):
+        # QuickLoad resets the game clock. Restore the monotone controller
+        # time on the observation file, never in the actual SC2 instance.
+        saved = response.observation.observation.game_loop
+        try:
+            response.observation.observation.game_loop = tick
+            (root / f"{tick}.pb").write_bytes(response.SerializeToString())
+        finally:
+            response.observation.observation.game_loop = saved
+        for side in sides:
+            print(tick, file=clients[side].stdin, flush=True)
+        return {side: json.loads(clients[side].stdout.readline()) for side in sides}
+
+    return step
+
+
+class Game:
+    def __init__(self, ws):
+        from s2clientprotocol import sc2api_pb2
+
+        self.ws = ws
+        self.api = sc2api_pb2
+
+    async def call(self, **kw):
+        await self.ws.send_bytes(self.api.Request(**kw).SerializeToString())
+        response = self.api.Response.FromString(await self.ws.receive_bytes(timeout=20))
+        if response.error or not response.HasField(next(iter(kw))):
+            raise RuntimeError(str(response.error) or f"missing response to {list(kw)}")
+        return response
+
+    async def observe(self, count=0):
+        if count:
+            await self.call(step=self.api.RequestStep(count=count))
+        self.response = await self.call(observation=self.api.RequestObservation())
+        return self.response
+
+    async def save(self):
+        await self.call(quick_save=self.api.RequestQuickSave())
+
+    async def load(self):
+        await self.call(quick_load=self.api.RequestQuickLoad())
+        response = await self.observe()
+        if response.observation.observation.game_loop != 0:
+            raise RuntimeError("unexpected clock after reload")
+        return response
+
+    async def send(self, commands, bot_count=None):
+        from s2clientprotocol import raw_pb2
+
+        self.rejected = []
+        self.fallback = False
+        if not commands:
+            return
+        request = self.api.RequestAction()
+        for cmd in commands:
+            order = raw_pb2.ActionRawUnitCommand(
+                ability_id=cmd["ability"],
+                unit_tags=cmd["units"],
+                queue_command=cmd.get("queued", False),
+            )
+            if cmd.get("target"):
+                order.target_unit_tag = cmd["target"]
+            elif cmd.get("x") or cmd.get("y"):
+                order.target_world_space_pos.x = cmd["x"]
+                order.target_world_space_pos.y = cmd["y"]
+            request.actions.add().action_raw.unit_command.CopyFrom(order)
+        codes = (await self.call(action=request)).action.result
+        for i, (code, cmd) in enumerate(zip(codes, commands, strict=True)):
+            if code == 1:
+                continue
+            if bot_count is not None and i >= bot_count and code == 162:
+                # MustTargetDetectedUnits. A Probe can leave the pack's
+                # vision. Attack the original base instead of tracking it.
+                fallback = self.api.RequestAction()
+                order = fallback.actions.add().action_raw.unit_command
+                order.ability_id = 23
+                order.unit_tags.extend(cmd["units"])
+                order.target_world_space_pos.x, order.target_world_space_pos.y = (
+                    self.base
+                )
+                if list((await self.call(action=fallback)).action.result) != [1]:
+                    raise RuntimeError("raid fallback rejected")
+                self.fallback = True
+                continue
+            if bot_count is None or i >= bot_count:
+                raise RuntimeError(f"fixture order rejected {cmd} with code {code}")
+            target = next(
+                (
+                    u.unit_type
+                    for u in self.response.observation.observation.raw_data.units
+                    if u.tag == cmd.get("target")
+                ),
+                None,
+            )
+            self.rejected.append(dict(cmd, result=code, target_type=target))
+
+    async def advance(self, orders, count):
+        await self.send(
+            orders + raid_order(self.response.observation.observation), len(orders)
+        )
+        return await self.observe(count)
+
+    async def setup(self, args, root):
+        from s2clientprotocol import common_pb2 as c
+        from s2clientprotocol import debug_pb2 as d
+
+        s = self.api
+        create = s.RequestCreateGame(
+            local_map=s.LocalMap(map_path=MAP), random_seed=args.seed
+        )
+        create.player_setup.add(type=s.Participant, race=c.Protoss)
+        create.player_setup.add(type=s.Computer, race=c.Zerg, difficulty=s.VeryEasy)
+        result = (await self.call(create_game=create)).create_game
+        if result.HasField("error"):
+            raise RuntimeError(result.error_details)
+        join = s.RequestJoinGame(
+            race=c.Protoss, options=s.InterfaceOptions(raw=True, score=True)
+        )
+        if (await self.call(join_game=join)).join_game.player_id != 1:
+            raise RuntimeError("expected player one")
+        for name, request in (
+            ("info", {"game_info": s.RequestGameInfo()}),
+            (
+                "data",
+                {
+                    "data": s.RequestData(
+                        unit_type_id=True,
+                        ability_id=True,
+                        upgrade_id=True,
+                        buff_id=True,
+                        effect_id=True,
+                    )
+                },
+            ),
+        ):
+            (root / f"{name}.pb").write_bytes(
+                (await self.call(**request)).SerializeToString()
+            )
+        (nexus,) = visible((await self.observe(STEP)).observation.observation, 1, 59)
+        x, y = nexus.pos.x, nexus.pos.y
+        self.base = x, y
+        direction = 1 if x < 80 else -1
+
+        def spawn(kind, n, dx, dy, owner=1):
+            pos = c.Point2D(x=x + dx * direction, y=y + dy * direction)
+            return d.DebugCommand(
+                create_unit=d.DebugCreateUnit(
+                    unit_type=kind, owner=owner, pos=pos, quantity=n
+                )
+            )
+
+        await self.call(
+            debug=s.RequestDebug(debug=[d.DebugCommand(game_state=d.control_enemy)])
+        )
+        wall = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
+        if not args.no_battery:
+            wall.append(spawn(1910, 1, 2, 0))
+        await self.call(
+            debug=s.RequestDebug(debug=wall + [spawn(311, 1, 4, 0), spawn(74, 2, 3, 1)])
+        )
+        obs = (await self.observe(STEP)).observation.observation
+        patches = sorted(
+            (
+                u
+                for u in obs.raw_data.units
+                if u.alliance == 3
+                and u.mineral_contents > 0
+                and math.hypot(u.pos.x - x, u.pos.y - y) < 11
+            ),
+            key=lambda u: u.tag,
+        )
+        miners = sorted(visible(obs, 1, PROBE), key=lambda u: u.tag)
+        if len(miners) != 12 or len(patches) < 6:
+            raise RuntimeError("missing workers or minerals")
+        await self.send(
+            [
+                {"ability": 3666, "units": [u.tag], "target": patches[i // 2].tag}
+                for i, u in enumerate(miners)
+            ]
+        )
+        self.wave = s.RequestDebug(debug=[spawn(LING, args.lings, 7, 0, 2)])
+        return [x, y]
+
+
+async def run(args, root):
+    import aiohttp
+
+    async with aiohttp.ClientSession() as session:
+        for _ in range(100):
+            try:
+                ws = await session.ws_connect(
+                    "ws://127.0.0.1:5001/sc2api", max_msg_size=128 << 20
+                )
+                break
+            except aiohttp.ClientConnectorError:
+                await asyncio.sleep(0.2)
+        else:
+            raise RuntimeError("SC2 did not start")
+        async with ws:
+            game = Game(ws)
+            start = await game.setup(args, root)
+            with ExitStack() as stack:
+                clients = {
+                    name: stack.enter_context(controller("/" + name, root))
+                    for name in ("before", "after")
+                }
+                step = drive(root, clients)
+                for tick in range(2 * STEP, RELEASE, STEP):
+                    step(game.response, tick, clients)
+                    if tick == RELEASE - STEP:
+                        await game.call(debug=game.wave)
+                    await game.observe(STEP)
+                obs = game.response.observation.observation
+                expected = {
+                    PROBE: 12,
+                    74: 2,
+                    311: 1,
+                    59: 1,
+                    60: 1,
+                    62: 1,
+                    72: 1,
+                    1910: int(not args.no_battery),
+                }
+                if (
+                    obs.game_loop != RELEASE
+                    or len(visible(obs, 2, LING)) != args.lings
+                    or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
+                ):
+                    raise RuntimeError("incomplete starting roster or release clock")
+                return dict(await compare(game, step, game.response), spawn=start)
+
+
+def launch(args):
+    arena = args.arena_dir.resolve()
+    before, after = args.before.resolve(), args.after.resolve()
+    bindings = [
+        (before, "/before"),
+        (after, "/after"),
+        (before / "ladder/.cache/racket_runtime/bin/racket", "/usr/local/bin/racket"),
+        (arena / "cache/racket-etc", "/etc/racket-portable"),
+        (arena / "maps" / MAP, "/root/StarCraftII/Maps/" + MAP),
+        (Path("/usr/share/racket"), "/usr/share/racket"),
+        (Path("/usr/lib/x86_64-linux-gnu/racket"), "/usr/lib/x86_64-linux-gnu/racket"),
+        (Path(__file__).resolve(), "/study/branch_drill.py"),
+        (
+            Path(__file__).resolve().with_name("drill-orders.rkt"),
+            "/study/drill-orders.rkt",
+        ),
+    ]
+    for path, _ in bindings:
+        if not path.exists():
+            raise FileNotFoundError(path)
+    cmd = [
+        "podman",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        *[arg for src, dst in bindings for arg in ("-v", f"{src}:{dst}:ro")],
+        IMAGE,
+        "python3",
+        "/study/branch_drill.py",
+        "--inside",
+        "--seed",
+        str(args.seed),
+        "--lings",
+        str(args.lings),
+    ]
+    if args.no_battery:
+        cmd.append("--no-battery")
+    data = subprocess.check_output(cmd, text=True, timeout=150)
+    return dict(json.loads(data), before_build=str(before), after_build=str(after))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path, nargs="?")
+    parser.add_argument("after", type=Path, nargs="?")
+    parser.add_argument(
+        "--arena-dir", type=Path, default=Path.home() / "sc2-local-arena"
+    )
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--lings", type=int, default=22)
+    parser.add_argument("--no-battery", action="store_true")
+    args = parser.parse_args()
+    if not (0 < args.seed < 2**32 and 0 < args.lings <= 40):
+        parser.error("expected a positive uint32 seed and 1 to 40 Zerglings")
+    if args.inside:
+        base = Path("/root/StarCraftII")
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [
+                str(base / "Versions/Base75689/SC2_x64"),
+                "-listen",
+                "127.0.0.1",
+                "-port",
+                "5001",
+                "-dataDir",
+                str(base),
+                "-displayMode",
+                "0",
+                "-tempDir",
+                tmp,
+            ]
+            engine = subprocess.Popen(
+                command, cwd=base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            try:
+                result = asyncio.run(run(args, Path(tmp)))
+            finally:
+                engine.terminate()
+                engine.wait(timeout=10)
+        result.update(
+            seed=args.seed,
+            lings=args.lings,
+            battery=not args.no_battery,
+            horizon=HORIZON,
+        )
+    elif args.before and args.after:
+        result = launch(args)
+    else:
+        parser.error("two frozen bot paths are required")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

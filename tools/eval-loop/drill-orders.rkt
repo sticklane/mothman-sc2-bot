@@ -49,7 +49,7 @@
           'target (intent-cmd-target-unit-tag i)
           'x (intent-cmd-target-x i) 'y (intent-cmd-target-y i)))
 
-(define (run game race include-setup-deaths? macro? since all-groups?)
+(define (run game race include-setup-deaths? macro? since all-groups? reply)
   (define dir (hash-ref game 'path))
   (define side (hash-ref game 'side))
   (define start (hash-ref game 'start))
@@ -181,6 +181,19 @@
        commands]
       [else (map command (fairplay-step-result-wire-unit-commands fp-res))]))
   (cond
+    ;; The branch runner advances two live controllers on a common history.
+    ;; Leave both runtimes intact while SC2 reloads the first disputed frame.
+    [(hash-ref game 'interactive #f)
+     (let loop ()
+       (define tick (read-json))
+       (unless (eof-object? tick)
+         (unless (exact-nonnegative-integer? tick)
+           (error 'drill-orders "invalid tick ~a" tick))
+         (write-json (step tick) reply)
+         (newline reply)
+         (flush-output reply)
+         (loop)))
+     '()]
     [since
      (parameterize ([observer observe])
        (for-each step (hash-ref game 'ticks)))
@@ -211,6 +224,7 @@
         (dynamic-require '(lib "fairplay/selection-batcher.rkt" "lib") 'current-preserve-wings?
                          (lambda () (error 'drill-orders "snapshot lacks wing preservation")))
         (make-parameter #f)))
+  (define reply (current-output-port))
   (define results
     (parameterize ([current-output-port (current-error-port)]
                    [wings preserve?]
@@ -220,7 +234,7 @@
         (define since (hash-ref plan 'attention_since #f))
         (define result
           (run game race (hash-ref plan 'include_setup_deaths #f)
-               (hash-ref plan 'allow_macro #f) since (hash-ref plan 'all_groups #f)))
+               (hash-ref plan 'allow_macro #f) since (hash-ref plan 'all_groups #f) reply))
         (if since (hash-set result 'field_scheduling (symbol->string policy)) result))))
   (write-json results)
   (newline))

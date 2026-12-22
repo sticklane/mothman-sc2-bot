@@ -616,6 +616,52 @@ For diagnosis we replayed all 20 games under player vision, including unmatched 
 
 Evidence is in `checks/escape-2044` under the evaluator runtime. See `comparison`, `resumes-escape-2044.json` and `resumes-verify.json`. Two fresh control drills at seed 5207741 verified live reporting in both attack orientations. They are outside the 20-game analysis.
 
+## Test two worker defenses from one fight
+
+When matched duels drift before a late decision, run this short SC2 drill
+with two compiled snapshots. It uses the local arena's Acropolis map and
+Podman image. Keep output in an arena checks directory. Run once with the
+battery and once without it, then reverse the snapshot arguments to check
+for an effect of reload order.
+
+```sh
+python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
+  --seed 789 --lings 22 --no-battery > "$out/branch.json"
+```
+
+This is a separate single-player fixture. Twelve Probes, two Stalkers
+and an Adept defend the main against ordinary Zerglings. The harness
+commands the visible pack to attack the Probe closest to its center.
+If the pack cannot detect that Probe, it attacks toward the original
+Nexus position. Check `raid_fallback` in the trace for this case.
+The enemy has no speed research. Use the two-player arena to check
+speed, other upgrades and transfer. The controllers run without macro.
+They see the warmup, but the fixture owns the initial mining assignments.
+Only emitted unit orders go to SC2. The controllers keep their camera,
+selection and budget state internally. This drill cannot validate camera
+motion on the wire.
+
+Both bots see the same observations until their unit commands differ.
+At that point SC2 saves the fight and both runtimes retain their history.
+The first load is a warmup because it can change subsequent movement.
+Each bot continues for 400 loops from a separate reload. The runner
+restores the clock for the controller and replays each arm's orders once
+more. Every four loops it checks the mineral bank and visible player
+units, including positions, health, shields, weapon cooldowns and orders.
+It also checks rejected commands. Hidden engine state is unobserved.
+
+* Use only `status=verified` to compare outcomes. This means both
+  recorded command streams reproduced the checked state, even if the
+  bot made mistakes. Inspect `trace.before` and `trace.after` for
+  rejected orders and follow the affected tags in `probes`.
+* `unchanged` means the runner found no different order. Change the
+  situation before collecting more repeats. A mismatch invalidates
+  the comparison, including any partial score.
+* Compare surviving workers, remaining visible attackers and minerals
+  gained since `start`. Check whether the fight is still active.
+  Different launches can produce different openings even with the same
+  seed. Compare arms within one save and report separate starts.
+
 ## Did injured workers actually escape?
 
 Run the same mineral-defense catalog and seeds on both builds with
