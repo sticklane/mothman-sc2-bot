@@ -9293,22 +9293,91 @@
                                                   (<= (dist2 (uh-x s) (uh-y s) ex ey) reach-r)))
                               1)
                             min-n))))))
-        ;; Detect whether full-squad downhill cliff escape is active BEFORE Pass 1 so retreating high-ground
-        ;; squads waterfall down the cliff edge together (`6.4..7.6t`) rather than burning Blink on a tiny
-        ;; `2.5t` flat-ground Blink-Back that leaves them stranded on the high-ground plateau!
+        ;; A retreat verdict alone does not establish a cliff. Check for a
+        ;; grounded ally below the retreating line before reserving group Blink.
+        ;; Compare levels relative to this squad. Absolute map heights vary.
+        (define upper-z
+          (for/fold ([z : Float -inf.0]) ([s (in-list stalkers)])
+            (max z (or (stalker-entity-terrain-z s) -inf.0))))
         (define hg-stalkers
           (for/list : (Listof Any)
                     ([s (in-list stalkers)]
                      #:when (let ([sz (stalker-entity-terrain-z s)])
-                              (and sz (>= sz 9.5)))) ; physics: >=9.5z high/mid-ground cliff tier above z=8.0 low ground
+                              (and sz (< (- upper-z sz) 1.35))))
             s))
         (define squad-retreat-or-losing? : Boolean
           (or (eq? posture 'retreat)
               (and (> eff-trade-ratio 0.0) (< eff-trade-ratio 0.72)))) ; pro-data: <0.72x losing trade triggers downhill escape
+        (define hn (exact->inexact (max 1 (length hg-stalkers))))
+        (define hcx (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-x u))) hn))
+        (define hcy (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-y u))) hn))
+        (define hcz (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)])
+                         (+ s (or (stalker-entity-terrain-z u) 10.0)))
+                       hn))
+        (define-values (hg-esx hg-esy hg-ecnt hg-epow)
+          (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [ep : Float 0.0])
+                    ([e (in-list vis-enemies)])
+            (define ez (stalker-entity-terrain-z e))
+            (if (and ez
+                     (< (abs (- ez hcz)) 1.35)
+                     (<= (dist2 hcx hcy (uh-x e) (uh-y e)) 11.0))
+                (values (+ sx (uh-x e)) (+ sy (uh-y e)) (add1 cnt) (+ ep (stalker-enemy-combat-power e)))
+                (values sx sy cnt ep))))
+        (define hg-spow : Float
+          (for/fold ([sp : Float 0.0]) ([u (in-list hg-stalkers)])
+            (+ sp (max 40.0 (uh-total-hp u)))))
+        (define local-losing-hg? : Boolean
+          (and (> hg-ecnt 0)
+               (> hg-epow 0.0)
+               (< (/ hg-spow hg-epow) 0.72))) ; pro-data: <0.72x local plateau power ratio
+        (define-values (dx dy)
+          (cond
+            [(positive? hg-ecnt)
+             (values (- (* hcx hg-ecnt) hg-esx) (- (* hcy hg-ecnt) hg-esy))]
+            [retreat-anchor-xy
+             (values (- (safe-fl (car retreat-anchor-xy) hcx) hcx)
+                     (- (safe-fl (cdr retreat-anchor-xy) hcy) hcy))]
+            [else (values 0.0 0.0)]))
+        (define best-low-xy : (Option (Pairof Float Float))
+          (and (pair? hg-stalkers)
+               (or squad-retreat-or-losing? local-losing-hg?)
+               (for/fold ([best : (Option (Pairof Float Float)) #f]
+                          [bd : Float +inf.0] #:result best)
+                         ([sp (in-list all-spotters)])
+                 (define z (fp-unit-ground-z sp))
+                 (define x (uh-x sp))
+                 (define y (uh-y sp))
+                 (define d (dist2 hcx hcy x y))
+                 (if (and z (<= z (- hcz 1.5)) ; physics: height difference between cliff levels
+                          (< d bd)
+                          (> (+ (* (- x hcx) dx) (* (- y hcy) dy)) 0.0)
+                          (for/or : Boolean ([s (in-list hg-stalkers)])
+                            (<= (dist2 (uh-x s) (uh-y s) x y) STALKER-BLINK-MAX-RANGE)))
+                     (values (cons x y) d)
+                     (values best bd)))))
+        ;; A closing melee line can pin the squad before an injured unit
+        ;; can Blink back. Keep a group exit for multiple nearby attackers.
+        (define melee-exit? : Boolean
+          (and (or squad-retreat-or-losing? local-losing-hg?)
+               (>= (length hg-stalkers) 2)
+               (or (not (= dx 0.0)) (not (= dy 0.0)))
+               (>= (for/sum : Integer ([e (in-list vis-enemies)])
+                     (define stats (cached-unit-combat-stats (uh-type e)))
+                     (define ez (stalker-entity-terrain-z e))
+                     (if (and (> (safe-fl (hash-ref stats 'ground-dps (lambda () 0.0)) 0.0) 0.0)
+                              (<= (enemy-ground-range e) 1.5) ; physics: melee weapon range
+                              (for/or : Boolean ([s (in-list hg-stalkers)])
+                                (define sz (stalker-entity-terrain-z s))
+                                (and sz ez (< (abs (- sz ez)) 1.35)
+                                     (<= (dist2 (uh-x s) (uh-y s) (uh-x e) (uh-y e))
+                                         STALKER-BLINK-MAX-RANGE))))
+                         1 0))
+                   2)))
+        (define group-exit? (or melee-exit? (and best-low-xy (>= (length hg-stalkers) 2))))
         ;; Pass 1: Injured Stalker Blink-Back (`shields < 25.0` OR `hull-hp < 44.0` OR `total-hp-ratio < 0.55`)
-        (when (and (pair? vis-enemies)
-                   (not (and squad-retreat-or-losing? (>= (length hg-stalkers) 2))))
-          (for ([s (in-list stalkers)])
+        (when (pair? vis-enemies)
+          (for ([s (in-list stalkers)]
+                #:unless (and group-exit? (memq s hg-stalkers)))
             (define tag (uh-tag s))
             (define ready-f (hash-ref blink-ht tag (lambda () -10000)))
             (when (>= current-frame ready-f)
@@ -9367,73 +9436,17 @@
                   (reserve-blink! tag)
                   (hash-set! handled-tags tag #t)
                   (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-back) out)))))))
-        ;; Pass 1b (W73-L2 Full-Squad Downhill Waterfall Escape Blink + Trailing Lip-Advance):
-        ;; Fires when Stalkers on high ground (`sz >= 9.5`) are retreating (`posture = 'retreat`) or in a
-        ;; `< 0.72x` losing plateau trade (with low-ground escape anchor or high cliff), OR for legacy
-        ;; `<= 2` outnumbered cliff scouts (`shields < 35.0`). Never misfires on flat-ground `'commit` fights!
+        ;; Both exits share the wing spacing and per-unit cooldown.
         (when (pair? hg-stalkers)
-          (define hn (exact->inexact (length hg-stalkers)))
-          (define hcx (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-x u))) hn))
-          (define hcy (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-y u))) hn))
-          (define hcz (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)])
-                           (+ s (or (stalker-entity-terrain-z u) 10.0)))
-                         hn))
-          (define-values (hg-esx hg-esy hg-ecnt hg-epow)
-            (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [ep : Float 0.0])
-                      ([e (in-list vis-enemies)])
-              (define ez (stalker-entity-terrain-z e))
-              (if (and ez
-                       (< (abs (- ez hcz)) 1.35)
-                       (<= (dist2 hcx hcy (uh-x e) (uh-y e)) 11.0))
-                  (values (+ sx (uh-x e)) (+ sy (uh-y e)) (add1 cnt) (+ ep (stalker-enemy-combat-power e)))
-                  (values sx sy cnt ep))))
-          (define hg-spow : Float
-            (for/fold ([sp : Float 0.0]) ([u (in-list hg-stalkers)])
-              (+ sp (max 40.0 (uh-total-hp u)))))
-          (define local-losing-hg? : Boolean
-            (and (> hg-ecnt 0)
-                 (> hg-epow 0.0)
-                 (< (/ hg-spow hg-epow) 0.72))) ; pro-data: <0.72x local plateau power ratio
-          ;; Locate nearest known lower-ground entity (`az <= hcz - 1.5`) within 20.0t to orient downhill drop
-          (define-values (best-low-xy has-low-ground?)
-            (for/fold ([bxy : (Option (Pairof Float Float)) #f] [bd : Float 20.01] #:result (values bxy (not (not bxy))))
-                      ([sp (in-list (append all-spotters vis-enemies))])
-              (define az (stalker-entity-terrain-z sp))
-              (if (and az (<= az (- hcz 1.5)))
-                  (let ([d (dist2 hcx hcy (uh-x sp) (uh-y sp))])
-                    (if (< d bd)
-                        (values (cons (uh-x sp) (uh-y sp)) d)
-                        (values bxy bd)))
-                  (values bxy bd))))
           (define low-escaped-stalker-cnt : Integer
             (for/sum : Integer ([s (in-list stalkers)])
               (define sz0 (stalker-entity-terrain-z s))
               (if (and sz0 (<= sz0 (- hcz 1.5))) 1 0)))
-          (define full-squad-downhill-go? : Boolean
-            (and (or (eq? posture 'retreat)
-                     (and (or squad-retreat-or-losing? local-losing-hg?)
-                          (or has-low-ground? (>= hcz 11.5) (not (not retreat-anchor-xy)))))
-                 (or (> hg-ecnt 0) has-low-ground? (eq? posture 'retreat))))
           (cond
-            [full-squad-downhill-go?
-             ;; Compute downhill escape axis (`esc-ux, esc-uy`): prefer known lower-ground anchor,
-             ;; else retreat-anchor blended away from pursuing plateau enemies, else away from enemies.
-             (define-values (away-ux away-uy)
-               (if (> hg-ecnt 0)
-                   (let* ([ecx (/ hg-esx (exact->inexact hg-ecnt))]
-                          [ecy (/ hg-esy (exact->inexact hg-ecnt))]
-                          [dx (- hcx ecx)]
-                          [dy (- hcy ecy)]
-                          [dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
-                     (values (/ dx dn) (/ dy dn)))
-                   (if retreat-anchor-xy
-                       (let* ([rx (safe-fl (car retreat-anchor-xy) hcx)]
-                              [ry (safe-fl (cdr retreat-anchor-xy) hcy)]
-                              [dx (- rx hcx)]
-                              [dy (- ry hcy)]
-                              [dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
-                         (values (/ dx dn) (/ dy dn)))
-                       (values -1.0 0.0))))
+            [(or best-low-xy melee-exit?)
+             (define away-distance (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
+             (define away-ux (/ dx away-distance))
+             (define away-uy (/ dy away-distance))
              (define-values (esc-ux esc-uy)
                (cond
                  [best-low-xy
@@ -9467,19 +9480,8 @@
                                       (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))))
                  s))
              (when (pair? hg-ready)
-               ;; Project onto `esc-u` so frontmost Stalkers closest to the downhill edge blink first,
-               ;; while deep plateau Stalkers (> 4.2t behind front lip) cascade forward to the lip!
-               (define max-esc-proj : Float
-                 (for/fold ([mp : Float -1.0e9]) ([s (in-list hg-ready)])
-                   (max mp (+ (* (- (uh-x s) hcx) esc-ux) (* (- (uh-y s) hcy) esc-uy)))))
-               (define lip-x : Float
-                 (if best-low-xy
-                     (clamp-coord (- (car best-low-xy) (* 2.4 esc-ux)))
-                     (clamp-coord (+ hcx (* (+ max-esc-proj 1.2) esc-ux)))))
-               (define lip-y : Float
-                 (if best-low-xy
-                     (clamp-coord (- (cdr best-low-xy) (* 2.4 esc-uy)))
-                     (clamp-coord (+ hcy (* (+ max-esc-proj 1.2) esc-uy)))))
+               (define lip-x (if best-low-xy (clamp-coord (- (car best-low-xy) (* 2.4 esc-ux))) hcx))
+               (define lip-y (if best-low-xy (clamp-coord (- (cdr best-low-xy) (* 2.4 esc-uy))) hcy))
                (define-values (dh-blinkers dh-trailers)
                  (for/fold ([bs : (Listof Any) '()] [ts : (Listof Any) '()]
                             #:result (values (reverse bs) (reverse ts)))
@@ -9522,7 +9524,9 @@
                                  (clamp-coord (+ uy (* (- goal-y uy) r)))))))
                  (reserve-blink! tag)
                  (hash-set! handled-tags tag #t)
-                 (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))
+                 (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by
+                                                  (if best-low-xy 'stalker-blink-downhill-escape
+                                                      'stalker-blink-melee-escape)) out)))
                (when (and include-waterfall-moves?
                           (pair? dh-trailers)
                           (or (pair? sorted-dh) (> low-escaped-stalker-cnt 0)))

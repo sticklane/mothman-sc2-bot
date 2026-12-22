@@ -11835,8 +11835,8 @@
     (define walk (frame-perception-pathing-ref fp))
     (cond
       [(or (not walk)
-           (not (andmap (lambda (d) (eq? (spell-directive-pattern-name d)
-                                          'stalker-blink-downhill-escape)) dirs))
+           (not (andmap (lambda (d) (memq (spell-directive-pattern-name d)
+                                           '(stalker-blink-downhill-escape stalker-blink-melee-escape))) dirs))
            (grid-cell-positive? (walk (exact-floor x) (exact-floor y))))
        (cons x y)]
       [else
@@ -12358,7 +12358,7 @@
         (define cliff-blink-dirs
           (filter (lambda (d)
                     (memq (spell-directive-pattern-name d)
-                          '(stalker-blink-uphill-in stalker-blink-downhill-escape)))
+                          '(stalker-blink-uphill-in stalker-blink-downhill-escape stalker-blink-melee-escape)))
                   wf-dirs))
         (define cliff-lip-dirs
           (filter (lambda (d)

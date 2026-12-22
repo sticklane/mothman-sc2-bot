@@ -176,15 +176,67 @@
      (check-equal? (jump 373 (list injured fresh)) (list tag))
      (check-equal? (jump 376 (list injured fresh)) '()))
 
+   (test-case "A retreat order on level ground leaves Blink available for injured Stalkers"
+     (define (ground u z) (hash-set u 'z z))
+     (define line
+       (for/list ([i (in-range 12)])
+         (ground (mk-unit 'stalker 75 (+ 86 (* i 0.4)) #:id (add1 i)) 12.0)))
+     (define foes
+       (for/list ([i (in-range 16)])
+         (ground (mk-unit 'roach 82 (+ 86 (* i 0.25))) 12.0)))
+     (define claims (make-spell-claims))
+     (define (orders units spotters posture frame)
+       (plan-stalker-blink-micro units foes claims frame
+                                 #:spotter-units spotters #:posture posture
+                                 #:trade-ratio 0.5 #:allow-forward? #f
+                                 #:retreat-anchor-xy '(45.0 . 88.0)
+                                 #:researched-upgrades '(blink)))
+     (check-equal? (orders line '() 'retreat 180) '())
+     (check-equal? (orders (reverse line) '() 'stage 184) '())
+     (check-equal? (orders line (list (ground (mk-unit 'observer 70 88 #:flying? #t) 9.0))
+                           'retreat 188) '())
+     (check-equal? (orders line (list (ground (mk-unit 'zealot 80 88) 10.0))
+                           'retreat 192) '())
+     (check-equal? (orders line (list (ground (mk-unit 'zealot 58 88) 10.0))
+                           'retreat 196) '())
+     (define injured (hash-set (car line) 'shield 0.0))
+     (define back (orders (cons injured (cdr line)) '() 'retreat 200))
+     (check-equal? (map spell-directive-caster-tag back) '(1))
+     (check-equal? (map spell-directive-pattern-name back) '(stalker-blink-back))
+     (define drop (orders line (list (ground (mk-unit 'zealot 70 88) 10.0))
+                          'retreat 204))
+     (check-equal? (sort (map spell-directive-caster-tag drop) <) (range 2 13))
+     (check-true (andmap (lambda (d) (eq? (spell-directive-pattern-name d)
+                                           'stalker-blink-downhill-escape)) drop)))
+
+   (test-case "A melee line warrants a group escape even on a low plateau"
+     (define (at kind x y z) (hash-set (mk-unit kind x y) 'z z))
+     (define line (for/list ([i (in-range 6)]) (at 'stalker 75 (+ 86 i) 8.0)))
+     (define (escape foes)
+       (plan-stalker-blink-micro line foes (make-spell-claims) 180
+                                  #:posture 'retreat #:allow-forward? #f
+                                  #:researched-upgrades '(blink)))
+     (define front (at 'zealot 81 86 8.0))
+     (check-equal? (escape (list front)) '())
+     (check-equal? (escape (list front (at 'zealot 84 88 8.0))) '())
+     (check-equal? (escape (list front (at 'zealot 81 88 10.0))) '())
+     (define orders (escape (list front (at 'zergling 81 88 8.0))))
+     (check-equal? (length orders) 6)
+     (for ([d (in-list orders)])
+       (check-equal? (spell-directive-pattern-name d) 'stalker-blink-melee-escape)
+       (check-true (< (spell-directive-target-x d) 75.0))))
+
    (test-case "A retreat across a cliff and an offensive Blink share one cooldown per Stalker"
      (define squad
        (for/list ([i (in-range 8)])
          (hash-set (mk-unit 'stalker 75 (+ 86 (* i 0.5))) 'z 10.0)))
      (define tank (hash-set (mk-unit 'siege-tank-sieged 84 88) 'z 10.0))
      (define claims (make-spell-claims))
+     (define below (hash-set (mk-unit 'zealot 70 88) 'z 8.0))
      (define (cast frame state)
        (plan-stalker-blink-micro squad (list tank) claims frame #:posture state
                                  #:retreat-anchor-xy '(45.0 . 88.0)
+                                 #:spotter-units (list below)
                                  #:researched-upgrades '(blink)))
      (define away (cast 220 'retreat))
      (check-equal? (length away) 8)
