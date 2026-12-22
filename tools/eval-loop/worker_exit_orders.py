@@ -25,22 +25,27 @@ def first_change(start, ticks, reference, trial, sent):
         if signatures(old) == signatures(new):
             continue
 
-        # Ignore changes to other members of the selection. Each worker
-        # must gain a new command, including its target and queue flag.
+        # A split can keep one worker on its prior course without sending
+        # it a replacement. Compare per tag, preserving duplicate requests.
         def orders(commands):
-            for c in commands:
-                for tag in c["units"]:
-                    yield command_signature(dict(c, units=[tag]))
+            for cmd in commands:
+                for tag in cmd["units"]:
+                    yield command_signature(dict(cmd, units=[tag])), cmd
 
-        existing = Counter(orders(old))
-        additions = []
-        for cmd in recorded:
-            for sig in orders([cmd]):
+        def difference(commands, other):
+            existing = Counter(sig for sig, _ in orders(other))
+            for sig, cmd in orders(commands):
                 if existing[sig]:
                     existing[sig] -= 1
                 elif sig[0] in GATHER | {16}:
-                    additions.append(dict(cmd, tag=sig[1][0]))
-        return {"tick": tick, "status": "changed", "additions": additions}
+                    yield dict(cmd, tag=sig[1][0])
+
+        return {
+            "tick": tick,
+            "status": "changed",
+            "additions": list(difference(recorded, old)),
+            "removals": list(difference(old, recorded)),
+        }
     return {"status": "unchanged"}
 
 
@@ -53,16 +58,17 @@ def follow(change, ticks, workers):
     current = workers(tick)
     later = workers(tick + FOLLOW) if tick + FOLLOW in ticks else None
     end = workers(ticks[-1])
-    results = []
-    for command in change["additions"]:
+
+    def observed(command):
         tag = command["tag"]
         if tag not in initial or tag not in current:
-            continue
+            return None
         unit = current[tag]
         out = {
             "command": command,
             "alive_at_end": tag in end,
             "health": unit.health + unit.shield,
+            "order_before": unit.orders[0].ability_id if unit.orders else 0,
         }
         if later is not None:
             out["alive_after_20"] = tag in later
@@ -73,8 +79,17 @@ def follow(change, ticks, workers):
                     3,
                 )
                 out["observed_order"] = u.orders[0].ability_id if u.orders else 0
-        results.append(out)
-    return {"tick": tick, "status": "changed", "workers": results}
+                out["health_after_20"] = u.health + u.shield
+        return out
+
+    # Removed requests are hypothetical. Their follow-up still describes
+    # the trial, where no such order was sent.
+    return {
+        "tick": tick,
+        "status": "changed",
+        "workers": [row for cmd in change["additions"] if (row := observed(cmd))],
+        "omitted": [row for cmd in change["removals"] if (row := observed(cmd))],
+    }
 
 
 def analyze(paths, reference, trial):

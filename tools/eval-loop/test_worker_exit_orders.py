@@ -37,6 +37,31 @@ class OrderTest(unittest.TestCase):
         self.assertTrue(out["alive_after_20"])
         self.assertFalse(out["alive_at_end"])
 
+    def test_member_keeps_moving_without_a_new_request(self):
+        move = dict(gather(1, 2), ability=16, target=0, x=12, y=15)
+        single = dict(move, units=[2])
+        change = first_change(4, [4], [[move]], [[single]], {"4": [single]})
+        wounded = worker(4)
+        wounded.health = 3
+        fleeing = worker(1)
+        fleeing.orders = [SimpleNamespace(ability_id=16)]
+        frames = {4: {1: fleeing}, 24: {1: wounded}}
+        report = follow(change, list(frames), frames.get)
+        self.assertEqual(report["workers"], [])
+        (omitted,) = report["omitted"]
+        self.assertEqual(omitted["command"]["tag"], 1)
+        self.assertEqual(omitted["order_before"], 16)
+        self.assertEqual(omitted["observed_order"], 0)
+        self.assertEqual(omitted["health_after_20"], 3)
+        self.assertEqual(omitted["displacement"], 3)
+
+    def test_duplicate_omitted_once_without_counting_selection_changes(self):
+        old = [gather(2, 1), gather(1)]
+        new = [gather(1), gather(2)]
+        diff = first_change(4, [4], [old], [new], {"4": new})
+        self.assertEqual([c["tag"] for c in diff["removals"]], [1])
+        self.assertEqual(diff["additions"], [])
+
     def test_wrong_trial_snapshot(self):
         a = [[gather(1)], [gather(2)]]
         b = [[gather(1)], [gather(3)]]

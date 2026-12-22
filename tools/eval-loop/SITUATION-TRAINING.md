@@ -764,10 +764,16 @@ PYTHONPATH="$HOME/sc2-local-arena/pylibs:$PYTHONPATH" \
 ```
 
 Check `status`. A trial mismatch means the trial failed to reproduce the
-actual requests through the first differing tick. A change with an empty
-worker list means the first difference added no Move or Gather for an
-original worker. The report stops at this tick because subsequent frames
-already reflect the trial's actions.
+actual requests through the first differing tick. The report stops there
+because subsequent frames already reflect the trial's actions.
+
+Check both `workers` and `omitted` at that tick. The first lists added
+Move or Gather requests. The second lists requests that the reference
+would have sent to workers on the same observations. A worker left out
+of a group turn can keep moving without a new order. Check `order_before`,
+`observed_order`, displacement and `health_after_20` for that worker. Both
+lists describe outcomes in the trial. A changed destination can put a
+worker in both lists, so count unique tags for survival.
 
 Count Gather and Move separately. Check the recorded result (1 indicates
 acceptance), remaining health, displacement after 20 loops and survival
