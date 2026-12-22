@@ -129,6 +129,24 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("Under fire with no armed defender", html)
         self.assertEqual(html.count("Start unverified"), 2)
 
+    def test_worker_start_checks_each_mineral_line(self):
+        main = dict(loop=36, halls=1, patches=8, geysers=2, workers=18, expected=18, mining=18)
+        natural = dict(main, workers=16, expected=16, mining=16)
+        row = dict(start_loop=36, mining_line=main, two_base_setup={
+            "main": dict(workers=18, mining_line=main),
+            "natural": dict(workers=16, mining_line=natural),
+        })
+        row["two_base"] = dict(main={"workers_lost": 18}, natural={"workers_lost": 1})
+        self.assertIn("all starting workers lost", mining_start(row, 34))
+        self.assertIn("1 lost", mining_start(row, 34))
+        self.assertIn("Main · 18 of 18", mining_start(row, 34))
+        self.assertIn("Natural · 16 of 16", mining_start(row, 34))
+        self.assertIn("Check worker count", mining_start(row, 18))
+        natural["loop"] = 40
+        self.assertIn("Natural · Start unverified", mining_start(row, 34))
+        del row["two_base_setup"]["natural"]["mining_line"]
+        self.assertIn("Natural · Start unverified", mining_start(row, 34))
+
     def test_worker_start_uses_the_release_observation(self):
         line = {
             "loop": 76,

@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "notes": "Dual mineral line attacks. Match race, spawn and start loop. Larger Zergling waves also change positions. The ZvP drills swap the two attacks observed together in ladder game 5208076, with equal Queen guards and synthetic positions.",
+  "notes": "Dual mineral line attacks. Match race, spawn and start loop. Larger Zergling waves also change positions. The ZvP Queen drills swap the two attacks observed together in ladder game 5208076, with equal Queen guards and synthetic positions. The Tempest pair uses mobile forces and a Spore from two sites within 14 tiles of Hatcheries at loop 30435 in 5210598. Positions, worker assignments and attack orders are synthetic. The shelter control removes the Zealot.",
   "scenarios": [
     {
       "id": "sc2-def-dual-pvz-4",
@@ -408,6 +408,48 @@
       "p1_natural_units": [["drone", 8, -4, 0]],
       "p2_units": [["mutalisk", 1, 6, 0]],
       "p2_natural_units": [["mutalisk", 1, 6, 0]]
+    },
+    {
+      "category": "runby-defense",
+      "description": "Evacuate 18 Drones under Tempest and Stalker fire. A Zealot attacks the second line of 16 miners.",
+      "enemy_race": "Protoss",
+      "fast_core": false,
+      "id": "sc2-def-dual-zvp-tempest",
+      "max_loops": 672,
+      "origin_match_id": "97e1522c51e46c8e5b3eefac32ff719fec79d0ca956b2285b6da4ed375ec43bc",
+      "our_race": "Zerg",
+      "p1_units": [["drone", 18, -4, 0], ["overseer", 1, 1, 0]],
+      "p2_units": [["tempest", 5, 9, 0], ["stalker", 3, 7, 0]],
+      "pass_net_econ_min": 0,
+      "patterns": ["mineral-defense-uptime", "ladder-defense"],
+      "scoring_mode": "mineral-defense",
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "tier": "econ-harass",
+      "use_main_base": true,
+      "p1_natural_units": [["drone", 16, -4, 0], ["hydralisk", 2, 3, 2], ["spore-crawler", 1, 2, -3]],
+      "p2_natural_units": [["zealot", 1, 7, 0]]
+    },
+    {
+      "category": "runby-defense",
+      "description": "Evacuate 18 Drones under Tempest and Stalker fire. The second line of 16 miners is clear.",
+      "enemy_race": "Protoss",
+      "fast_core": false,
+      "id": "sc2-def-shelter-zvp-tempest",
+      "max_loops": 672,
+      "origin_match_id": "97e1522c51e46c8e5b3eefac32ff719fec79d0ca956b2285b6da4ed375ec43bc",
+      "our_race": "Zerg",
+      "p1_units": [["drone", 18, -4, 0], ["overseer", 1, 1, 0]],
+      "p2_units": [["tempest", 5, 9, 0], ["stalker", 3, 7, 0]],
+      "pass_net_econ_min": 0,
+      "patterns": ["mineral-defense-uptime", "ladder-defense"],
+      "scoring_mode": "mineral-defense",
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "tier": "econ-harass",
+      "use_main_base": true,
+      "p1_natural_units": [["drone", 16, -4, 0], ["hydralisk", 2, 3, 2], ["spore-crawler", 1, 2, -3]],
+      "p2_natural_units": []
     }
   ]
 }

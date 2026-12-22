@@ -2312,18 +2312,23 @@ def mining_line_start(obs, hall_pos, expected):
     """Check the owning player's actual mineral line at release, before retreat orders."""
     if not hall_pos:
         return None
-    raw = obs.raw_data.units
+    return mining_line_counts(obs.raw_data.units, obs.game_loop, hall_pos, expected)
+
+
+def mining_line_counts(raw, loop, hall_pos, expected, cohort=None):
+    """Check each starting cohort against its own live resources."""
     def local(u):
         return math.hypot(u.pos.x - hall_pos[0], u.pos.y - hall_pos[1]) <= 12
     patches = {u.tag for u in raw if u.unit_type in MINERAL_IDS and u.mineral_contents and local(u)}
     gas = [u for u in raw if u.unit_type in GEYSER_IDS and local(u)]
     halls = {u.tag for u in raw if u.unit_type in TOWNHALL_IDS and u.alliance == 1 and local(u)}
-    workers = [u for u in raw if u.unit_type in WORKER_IDS and u.alliance == 1 and local(u)]
+    workers = [u for u in raw if u.unit_type in WORKER_IDS and u.alliance == 1 and local(u)
+               and (cohort is None or u.tag in cohort)]
     active = [w for w in workers if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS]
     # Cargo returns can omit the target tag. Verify the cargo buff as well as the order.
     mining = [w for w in active if w.orders[0].target_unit_tag in patches or
               CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)]
-    return dict(loop=int(obs.game_loop), hall=list(hall_pos), halls=len(halls), patches=len(patches),
+    return dict(loop=int(loop), hall=list(hall_pos), halls=len(halls), patches=len(patches),
                 geysers=len(gas), expected=expected, workers=len(workers), harvesting=len(active),
                 mining=len(mining), carrying=sum(bool(CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids))
                                                 for w in workers),
@@ -3175,6 +3180,12 @@ class TwoBaseDefense:
                 "positions": sorted((u.unit_type, u.pos.x, u.pos.y)
                                     for u in defenders + attackers if u.unit_type not in WORKER_IDS),
             }
+            if loop is not None:
+                expected = sum(n for name, n, *_ in own if UNIT_IDS[name] in WORKER_IDS)
+                line = mining_line_counts(raw, loop, center, expected, self.cohorts[key])
+                self.setup[key]["mining_line"] = line
+                if not line["all_mining"]:
+                    self.errors.append(f"{key} only {line['mining']} of {expected} workers mining locally")
             hall = next((u for u in raw if u.alliance == 1 and u.unit_type in TOWNHALL_IDS
                          and math.dist(center, (u.pos.x, u.pos.y)) < 1), None)
             if hall is None:
@@ -3193,7 +3204,7 @@ class TwoBaseDefense:
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in entries for _ in range(n))
                 if Counter(u.unit_type for u in units) != expected:
                     self.errors.append(f"{key} {label} differ from plan")
-            if not any(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
+            if loop is None and not all(u.orders and u.orders[0].ability_id in ACTIVE_MINING_ORDERS for u in workers):
                 self.errors.append(f"{key} no mining orders")
         # Worker displacement changes the first volley even at identical
         # start loops. Match order targets by map position across lobbies.
@@ -3419,7 +3430,10 @@ class TwoBaseDefense:
             }
         for key, history in self.hall_history.items():
             stats[key]["hall"] = history
-        return {"two_base_setup": self.setup, "two_base": stats,
+        # Credit evacuees wherever they end up. Income at the other
+        # base and replacement workers cannot rescue a wiped cohort.
+        wiped = [key for key, cohort in self.cohorts.items() if cohort and cohort.isdisjoint(alive)]
+        return {"two_base_setup": self.setup, "two_base": stats, "wiped_lines": wiped,
                 "two_base_errors": errors, "two_base_valid": self.valid and not errors}
 
 
@@ -3786,6 +3800,34 @@ def observed_turret_cover(
     }
 
 
+def mineral_slot(index, patches):
+    """Start with pairs, then spread any excess over distinct patches."""
+    return index // 2 if index < 2 * patches else index % patches
+
+
+def workers_in_spawn_order(workers, patches, hall):
+    """Recover patch assignments after SC2 nudges overlapping spawn points.
+
+    Sorting the two arcs by absolute angle breaks at the west edge. A miner
+    can wrap past the last patch and be sent across the entire mineral line.
+    Match the closest available spawn slots first, independent of unit order.
+    """
+    if not patches:
+        return list(workers)
+    slots = compute_per_patch_worker_positions(patches, hall, len(workers))
+    ranked = sorted(
+        (math.hypot(w.pos.x - x, w.pos.y - y), slot, w.pos.x, w.pos.y, w.tag, i)
+        for i, w in enumerate(workers) for slot, (x, y) in enumerate(slots)
+    )
+    assigned = [None] * len(slots)
+    used = set()
+    for _, slot, _, _, _, i in ranked:
+        if i not in used and assigned[slot] is None:
+            assigned[slot] = workers[i]
+            used.add(i)
+    return assigned
+
+
 def compute_per_patch_worker_positions(
     mineral_positions: list[tuple[float, float]],
     th_pos: tuple[float, float],
@@ -3801,13 +3843,15 @@ def compute_per_patch_worker_positions(
     n_p = len(mineral_positions)
     out: list[tuple[float, float]] = []
     for i in range(count):
-        mx, my = mineral_positions[(i // 2) % n_p]
+        mx, my = mineral_positions[mineral_slot(i, n_p)]
         vx, vy = th_x - mx, th_y - my
         vlen = max(0.1, math.hypot(vx, vy))
         ux, uy = vx / vlen, vy / vlen
         px, py = -uy, ux
         lat = -0.35 if (i % 2 == 0) else 0.35
-        out.append((mx + shift_toward_th * ux + lat * px, my + shift_toward_th * uy + lat * py))
+        # Extra miners start a row closer to the hall, outside the first pair.
+        offset = shift_toward_th + max(0, i // n_p - 1)
+        out.append((mx + offset * ux + lat * px, my + offset * uy + lat * py))
     return out
 
 
@@ -4910,7 +4954,7 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "two_base_valid" in rec:
         for key in ("two_base_setup", "two_base_valid", "two_base", "two_base_errors",
-                    "start_loop", "workers_lost", "minerals_gathered"):
+                    "start_loop", "workers_lost", "minerals_gathered", "wiped_lines"):
             payload[key] = rec.get(key)
     if "raid_orders" in rec:
         payload["raid_orders"] = rec["raid_orders"]
@@ -7796,15 +7840,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     and u.unit_type in WORKER_IDS
                                 ]
                                 if p2_ws_wu and mtags2:
-                                    # Sort workers along the mineral arc around P2's TownHall for exact 2-per-patch saturation!
                                     th2_x, th2_y = dstate["p2_orig_th_pos"] or (dstate["arena_cx"], dstate["arena_cy"])
-                                    p2_ws_wu.sort(key=lambda wu: math.atan2(float(wu.pos.y) - th2_y, float(wu.pos.x) - th2_x))
+                                    p2_ws_wu = workers_in_spawn_order(p2_ws_wu, dstate["p2_main_mineral_positions"], (th2_x, th2_y))
                                     g_wu = [
                                         sc2api_pb2.Action(
                                             action_raw=raw_pb2.ActionRaw(
                                                 unit_command=raw_pb2.ActionRawUnitCommand(
                                                     ability_id=3666,
-                                                    target_unit_tag=mtags2[(i_w // 2) % len(mtags2)],
+                                                    target_unit_tag=mtags2[mineral_slot(i_w, len(mtags2))],
                                                     unit_tags=[wu.tag],
                                                 )
                                             )
@@ -8646,7 +8689,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         fight_loops = max(1, int(cur_loop) - start_loop)
                         econ_extra: dict[str, Any] = {}
                         econ_ctx = ""
+                        dual_report = {}
                         if scen.scoring_mode == "mineral-defense":
+                            if scen.p1_natural_units:
+                                dual_report = (dstate["dual"].report(dstate["econ_cur_worker_tags"])
+                                               if dstate.get("dual") else
+                                               {"two_base_valid": False, "two_base_errors": ["missing second mineral line"]})
                             mins_gath = round(max(0.0, float(dstate["econ_cur_minerals"]) - float(dstate["econ_start_minerals"])), 1)
                             up_pct = round(100.0 * float(dstate["econ_worker_mining_ticks"]) / max(1.0, float(dstate["econ_worker_total_ticks"])), 1)
                             w_lost = len(dstate["econ_seen_worker_tags"] - dstate["econ_cur_worker_tags"])
@@ -8661,6 +8709,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             hall_status = hall_defense_status(hall, *dstate["last_forces"])
                             passed_econ = (
                                 hall_status not in ("destroyed", "undefended_under_fire")
+                                and dual_report.get("two_base_valid", True)
+                                and not dual_report.get("wiped_lines")
                                 and (net_econ >= scen.pass_net_econ_min)
                                 and (len(dstate["econ_cur_worker_tags"]) > 0)
                                 and (ko_winner_side != 2)
@@ -8875,9 +8925,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
                             **({"concurrent": report} if scen.fights else {}),
-                            **(dstate["dual"].report(dstate["econ_cur_worker_tags"]) if dstate.get("dual")
-                               else {"two_base_valid": False, "two_base_errors": ["missing second mineral line"]}
-                               if scen.p1_natural_units else {}),
+                            **dual_report,
                             **focus,
                             **({"mining_line": dstate["mining_line"]} if "mining_line" in dstate else {}),
                             **({"worker_exit": worker_exit_report(
@@ -10157,27 +10205,27 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             ]
                                             dual = dstate.get("dual")
                                             if dual:
-                                                ntags, _ = extract_main_mineral_info(obs.raw_data.units, dual.centers["natural"])
+                                                ntags, npos = extract_main_mineral_info(obs.raw_data.units, dual.centers["natural"])
                                                 natural_workers = [u for u in p1_ws_wu if dual.nearest(u) == "natural"]
                                                 p1_ws_wu = [u for u in p1_ws_wu if dual.nearest(u) == "main"]
                                                 if ntags and natural_workers:
                                                     nx, ny = dual.centers["natural"]
-                                                    natural_workers.sort(key=lambda u: math.atan2(u.pos.y - ny, u.pos.x - nx))
+                                                    natural_workers = workers_in_spawn_order(natural_workers, npos, (nx, ny))
                                                     gather = [sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
                                                         unit_command=raw_pb2.ActionRawUnitCommand(
-                                                            ability_id=3666, target_unit_tag=ntags[(i // 2) % len(ntags)], unit_tags=[u.tag],
+                                                            ability_id=3666, target_unit_tag=ntags[mineral_slot(i, len(ntags))], unit_tags=[u.tag],
                                                         )
                                                     )) for i, u in enumerate(natural_workers)]
                                                     await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=gather)))
                                             if p1_ws_wu and mtags1:
                                                 th1_x, th1_y = dstate["p1_orig_th_pos"] or (dstate["arena_cx"], dstate["arena_cy"])
-                                                p1_ws_wu.sort(key=lambda wu: math.atan2(float(wu.pos.y) - th1_y, float(wu.pos.x) - th1_x))
+                                                p1_ws_wu = workers_in_spawn_order(p1_ws_wu, dstate["p1_main_mineral_positions"], (th1_x, th1_y))
                                                 g_wu1 = [
                                                     sc2api_pb2.Action(
                                                         action_raw=raw_pb2.ActionRaw(
                                                             unit_command=raw_pb2.ActionRawUnitCommand(
                                                                 ability_id=3666,
-                                                                target_unit_tag=mtags1[(i_w // 2) % len(mtags1)],
+                                                                target_unit_tag=mtags1[mineral_slot(i_w, len(mtags1))],
                                                                 unit_tags=[wu.tag],
                                                             )
                                                         )

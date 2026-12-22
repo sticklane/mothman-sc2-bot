@@ -18161,7 +18161,7 @@
       "id": "sc2-def-rd38-zvp-queen-stalker-defense",
       "our_race": "Zerg",
       "enemy_race": "Protoss",
-      "description": "One Queen guards the Drones against three Stalkers. Practice the local defense from 5210598 at loop 31200 without the other attacks.",
+      "description": "One Queen guards the Drones against three Stalkers. This variation on game 5210598 restores 16 miners and a healthy Queen. At loop 31200 only two Drones and a wounded Queen remained.",
       "tier": "econ-harass",
       "category": "runby-defense",
       "fast_core": false,

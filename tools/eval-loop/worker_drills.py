@@ -65,12 +65,34 @@ def defenses(folder):
 
 
 def mining_start(row, workers):
-    line = row.get("mining_line")
+    setup = row.get("two_base_setup")
+    if isinstance(setup, dict):
+        parts = []
+        total = 0
+        for site in ("main", "natural"):
+            start = setup.get(site)
+            if not isinstance(start, dict) or type(start.get("workers")) is not int:
+                return "Start unverified"
+            count = start["workers"]
+            total += count
+            line = start.get("mining_line")
+            details = line_start(line, row.get("start_loop"), count)
+            metrics = row.get("two_base")
+            end = metrics.get(site) if isinstance(metrics, dict) else None
+            lost = end.get("workers_lost") if isinstance(end, dict) else None
+            if type(lost) is int and 0 <= lost <= count:
+                details += f" · {lost} lost" if lost < count else " · all starting workers lost"
+            parts.append(f"{site.capitalize()} · {details}")
+        return "<br>".join(parts) if total == workers else "Check worker count across both bases"
+    return line_start(row.get("mining_line"), row.get("start_loop"), workers)
+
+
+def line_start(line, loop, workers):
     fields = ("halls", "patches", "geysers", "expected", "workers", "mining", "loop")
     if (
         not isinstance(line, dict)
         or any(type(line.get(k)) is not int or line[k] < 0 for k in fields)
-        or line["loop"] != row.get("start_loop")
+        or line["loop"] != loop
         or line["mining"] > line["workers"]
     ):
         return "Start unverified"

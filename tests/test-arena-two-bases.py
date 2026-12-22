@@ -50,6 +50,51 @@ class TwoBaseTest(unittest.TestCase):
         self.drill.start(self.spec, self.ours, self.theirs, self.halls, True)
         self.drill.orders.update(["main", "natural"])
 
+    def test_miner_pairs_stay_on_their_patch_across_west_and_after_overflow(self):
+        patches = [(-7, -2), (-6, 4), (-7, 2), (-8, 0)]
+        hall = (0, 0)
+        slots = arena.compute_per_patch_worker_positions(patches, hall, 10)
+        self.assertEqual(len(set(slots)), 10)
+        self.assertEqual([arena.mineral_slot(i, 4) for i in range(10)],
+                         [0, 0, 1, 1, 2, 2, 3, 3, 0, 1])
+        workers = [unit(100 + i, "drone", x + 0.03, y - 0.01)
+                   for i, (x, y) in enumerate(slots)]
+        self.assertLess(min(w.pos.y for w in workers[6:8]), 0)
+        self.assertGreater(max(w.pos.y for w in workers[6:8]), 0)
+        self.assertEqual(arena.workers_in_spawn_order(workers[::-1], patches, hall), workers)
+        self.assertEqual(arena.workers_in_spawn_order([], patches, hall), [])
+
+    def test_each_line_requires_its_own_miners_at_release(self):
+        raw = self.halls + self.ours
+        for i, x in enumerate((0, 25)):
+            for j in range(10):
+                resource = unit(100 + 10 * i + j, "probe", x + 4, j - 5)
+                resource.unit_type = next(iter(arena.MINERAL_IDS if j < 8 else arena.GEYSER_IDS))
+                resource.mineral_contents = 1500 if j < 8 else 0
+                raw.append(resource)
+        for worker in self.workers:
+            worker.buff_ids = []
+            worker.orders[0].target_unit_tag = 100 if worker.tag < 16 else 110
+        self.drill.start(self.spec, self.ours, self.theirs, raw, True, 36)
+        self.assertTrue(self.drill.valid, self.drill.errors)
+        for site in ("main", "natural"):
+            line = self.drill.setup[site]["mining_line"]
+            self.assertEqual((line["loop"], line["mining"]), (36, 16))
+            self.assertTrue(line["standard"])
+        self.workers[16].orders[0].target_unit_tag = 100
+        self.workers[17].orders.clear()
+        self.drill.start(self.spec, self.ours, self.theirs, raw, True, 36)
+        self.assertFalse(self.drill.valid)
+        self.assertIn("natural only 14 of 16 workers mining locally", self.drill.errors)
+
+    def test_tempest_pair_isolates_the_second_attack(self):
+        scenarios = arena.load_scenarios(str(TOOLS / "parallel-guards.json"))
+        dual, shelter = [s for s in scenarios if s.id.endswith("-zvp-tempest")]
+        self.assertEqual(arena.validate_scenarios([dual, shelter]), [])
+        self.assertEqual(dual.p2_natural_units, [("zealot", 1, 7, 0)])
+        self.assertEqual(replace(dual, id=shelter.id, description=shelter.description,
+                                 p2_natural_units=[]), shelter)
+
     def test_only_shelter_can_leave_the_natural_unopposed(self):
         empty = replace(self.spec, p2_natural_units=[])
         self.assertTrue(arena.validate_scenarios([empty]))
@@ -87,6 +132,14 @@ class TwoBaseTest(unittest.TestCase):
             {"p1_natural_units": []},
         ):
             self.assertTrue(arena.validate_scenarios([replace(spec, **change)]))
+
+    def test_a_second_line_or_replacements_cannot_mask_a_wipe(self):
+        self.start()
+        self.drill.observe(self.workers, 4, self.ours)
+        result = self.drill.report(set(range(16, 48)))
+        self.assertTrue(result["two_base_valid"])
+        self.assertEqual(result["wiped_lines"], ["main"])
+        self.assertEqual(self.drill.report({0, 16})["wiped_lines"], [])
 
     def test_replacement_workers_are_counted_separately(self):
         self.start()
