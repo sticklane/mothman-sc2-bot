@@ -681,6 +681,13 @@ Compare survival, minerals gathered and economic passes
 in matched pairs. A harvest or return order at the end doesn't prove
 the worker delivered minerals.
 
+Check `mining_restarts` for each original worker's first accepted Gather
+after an accepted Move during the drill, including uninjured workers.
+`move_after_loops` measures the gap to the next accepted Move. Missing
+means no further Move was observed before the drill ended. Queued
+requests are excluded. Compare short gaps with damage timing and total
+income. An early turn can save a worker or interrupt a safe return.
+
 For each original worker, inspect the first observed drop in health plus
 shields or disappearance. The report records the first accepted Move or
 Gather within 24 loops and displacement 20 loops after that command when

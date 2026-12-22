@@ -14,6 +14,33 @@ def command(ability, result=1):
 
 
 class WorkerExitTest(unittest.TestCase):
+    def test_restarts_include_unhurt_workers_and_first_move_at_release(self):
+        group = dict(command(16), units=[7, 8, 9])
+        sent = {
+            "16": [command(16), dict(command(16), units=[8], queued=True)],
+            "4": [group],
+            "8": [dict(group, ability=3666), command(16, 9)],
+            "12": [command(295)],
+            "20": [group],
+        }
+        frames = iter((t, {7: worker(40), 8: worker(40)}) for t in range(4, 20, 4))
+        report = exits.trace(frames, sent)
+        self.assertEqual(
+            report["mining_restarts"],
+            [
+                {"tag": 7, "gather": 8, "move_after_loops": 8},
+                {"tag": 8, "gather": 8},
+            ],
+        )
+
+    def test_restarts_require_both_accepted_requests_inside_the_drill(self):
+        sent = {
+            "0": [command(16)],
+            "4": [command(3666), command(16, 9)],
+            "8": [command(3666), command(16), command(3666, 9)],
+        }
+        self.assertEqual(exits.mining_restarts(sent, 4, 8, {7}), [])
+
     def test_first_accepted_order_after_damage(self):
         frames = iter(
             [

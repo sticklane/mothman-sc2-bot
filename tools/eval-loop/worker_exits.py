@@ -36,6 +36,30 @@ def observe_return(event, tick, before, now):
     event.update(end=tick, last_health=now[0], last_position=now[1])
 
 
+def mining_restarts(sent, start, end, cohort):
+    """Follow each original worker's first accepted Gather after a Move.
+
+    A second Move can be necessary. Report its timing without assuming
+    the worker finished a cargo trip, or that the gesture caused a loss.
+    """
+    moved = set()
+    restarts = {}
+    for tick in sorted(int(t) for t in sent if start <= int(t) <= end):
+        for cmd in sent[str(tick)]:
+            if cmd.get("result") != 1 or cmd.get("queued"):
+                continue
+            ability = cmd["ability"]
+            for tag in cohort.intersection(cmd["units"]):
+                if ability == 16:
+                    moved.add(tag)
+                    if tag in restarts:
+                        event = restarts[tag]
+                        event.setdefault("move_after_loops", tick - event["gather"])
+                elif ability in GATHER and tag in moved and tag not in restarts:
+                    restarts[tag] = {"tag": tag, "gather": tick}
+    return [restarts[tag] for tag in sorted(restarts)]
+
+
 def trace(frames, sent):
     """Track health plus shields, position, order, shields and cooldown."""
     start, previous = next(frames)
@@ -154,6 +178,7 @@ def trace(frames, sent):
     losses = [item for item in affected.values() if "lost" in item]
     return {
         "start": start,
+        "mining_restarts": mining_restarts(sent, start, end, cohort),
         "return_orders": len(returns),
         "returns_with_observed_attack": sum("observed_attack" in e for e in returns),
         "returns_with_cooldown_rise": sum(bool(e["cooldown_rises"]) for e in returns),
