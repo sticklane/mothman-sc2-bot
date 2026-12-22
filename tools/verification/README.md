@@ -111,3 +111,13 @@ same Gather command can start an escape or a mining trip. These checks
 cannot distinguish the two by command alone. The assumptions about damage,
 geometry and visibility are specific to the fixture. Recheck camera timing,
 delivery and subsequent exposure in recorded observations and SC2 drills.
+
+## When a squad spends a minimap click
+
+A camera move may leave a selected group unavailable for one or more steps. The planner can reserve its click immediately to avoid proposing it twice. Once the attention controller finishes, a rejected proposal must leave the prior cooldown, aim and queued waypoints intact. Otherwise the group can spend its whole attack interval waiting for a command that never went out.
+
+Run `racket tools/verification/check-minimap.rkt` from the repository root. [Minimap.lean](Minimap.lean) proves that rolling back in reverse order retains the same final snapshot as accepting only dispatched snapshots in chronological order, for any finite sequence per squad. A rejected click alone cannot change whether the next step clears the cooldown.
+
+The checker compares the production matcher with Lean on all 256 input combinations. One overlapping actor counts as a spent group click. Ability, queue mode and point target must agree. Both coordinates must match the original point together or the minimap grid together. The checker also exercises the live reservation and rollback functions on all eight admission patterns for three proposals with and without an existing route.
+
+[Anthropic and Theorem](https://www.anthropic.com/research/formal-verification) derived specifications from executable tests and checked proofs against modeled machine behavior. Here we model only the decision to retain a proposed snapshot. The proof assumes accurate snapshots and command matching. The Racket checks sample that connection. A dispatched command means the controller emitted it, with no guarantee SC2 accepted it or that the maneuver wins. Run the worker interception, rotation and minimap admission tests to check the camera and actual dispatch timing.

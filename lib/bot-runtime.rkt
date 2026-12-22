@@ -35,7 +35,7 @@
          "tactics/observer-flight.rkt"
          (only-in "tactics/opening-scout.rkt" scout-return?)
          (only-in "tactics/squad-micro.rkt"
-                  caster-escort-point
+                  current-squad-clicks settle-squad-clicks! caster-escort-point
                   current-tactical-neutral-units
                   current-tactical-expansion-centers)
          (only-in "tactics/squad-registry.rkt"
@@ -15353,8 +15353,10 @@
                    (hasheq 'type 'nuke-persistent 'effect-id 7 'x (car np) 'y (cdr np) 'radius 8.0))) ; sc2-constant: 8.0t Nuke blast radius
             active-nuke-pts)))))
 
+  (define squad-clicks (make-hasheq))
   (define t-out
-    (parameterize ([current-tactical-neutral-units (hash-ref obs 'neutral-units '())]
+    (parameterize ([current-squad-clicks squad-clicks]
+                   [current-tactical-neutral-units (hash-ref obs 'neutral-units '())]
                    [current-tactical-expansion-centers expansion-pads]
                    [current-tactical-map-size (cons sweep-map-w sweep-map-h)])
       (t2:step-tactics-engine!
@@ -16761,6 +16763,7 @@
                                                 #:auto-sweep-cg1-exclude-tags non-main-squad-tags)
           (fp2:step-human-attention-controller! ctrl step-fp frame all-intents all-cam-bids))))
 
+  (settle-squad-clicks! squad-clicks (lambda (b) (fp2:squad-click-sent? fp-res b)))
   (when observe-squads
     (observe-squads frame arena-reset-triggered? step-fp (hash-ref obs 'dead-unit-tags '())
                     (t2:tactics-step-result-squad-views t-out) leased-def-worker-tags

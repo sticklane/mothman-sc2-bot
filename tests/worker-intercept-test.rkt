@@ -22,7 +22,8 @@
     (for/list ([i (in-range 8)])
       (hash-set* (point (+ 8000 i) 'mineral-field -6.0 (- i 3.5) 900)
                  'minerals 1500 'mineral-contents 1500)))
-  (define issued? #f)
+  (define first-batch #f)
+  (define ready-at-contact? #f)
   (for ([f (in-range 2580 2692 4)])
     (define miners
       (for/list ([i (in-range 16)])
@@ -48,6 +49,13 @@
     (define tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
     (define cmds (fairplay-step-result-wire-unit-commands step))
     (when (>= f 2640)
+      (when (= f 2640)
+        (define fb (fairplay-step-result-feedback step))
+        (set! ready-at-contact?
+              (and (attention-feedback-fixation-ready? fb)
+                   (in-fairplay-viewport? (attention-feedback-cam-x fb)
+                                          (attention-feedback-cam-y fb)
+                                          (x -3.5) 137.0))))
       (define split? (eq? mode 'split))
       (check-equal? (length tags) (if split? 4 8))
       (for ([c (in-list cmds)]
@@ -56,10 +64,12 @@
         (define dx (- (fairplay-unit-cmd-target-x c) (x (if split? 0.0 26.0))))
         (define dy (- (fairplay-unit-cmd-target-y c) (if split? 137.0 141.0)))
         (check-true (< (+ (sqr dx) (sqr dy)) (if split? 36 9)) (format "~a ~a ~a" f dx dy))
-        (when (and (= f 2640)
+        (when (and (not first-batch)
                    (equal? (sort (fairplay-unit-cmd-unit-tags c) <) (sort tags <)))
-          (set! issued? #t)))))
-  (check-true issued? "Send the worker group on the first observed contact"))
+          (set! first-batch f)))))
+  ;; An unbound group needs the camera. A failed proposal must not spend
+  ;; the minimap cooldown while waiting for the four-loop fixation.
+  (check-true (and first-batch (<= first-batch (if ready-at-contact? 2640 2644)))))
 
 (for* ([race '(Zerg Terran Protoss)] [side '(-1 1)] [mode '(finishing complete split)])
   (test-case (format "~a worker defense on side ~a, ~a" race side mode)
@@ -124,12 +134,31 @@
       (set! attack-frames (cons (list f (fairplay-unit-cmd-target-x c)) attack-frames))))
   (reverse attack-frames))
 
+(define (check-departure side urgent? decision)
+  ;; The expansion can own the camera at the decision. Give the scheduler
+  ;; one step to move and one to fixate. Require the command as soon as
+  ;; the miners are selectable, with no extra cooldown for a denied click.
+  (define first-ready #f)
+  (define (watch f telemetry result)
+    (when (= f decision)
+      (define plan (hash-ref telemetry 'worker-crossing))
+      (check-false (crossing-wait? plan))
+      (check-equal? (length (hash-ref telemetry 'leased-def-worker-tags)) 8))
+    (when (and (>= f decision) (not first-ready))
+      (define fb (fairplay-step-result-feedback result))
+      (when (and (attention-feedback-fixation-ready? fb)
+                 (in-fairplay-viewport? (attention-feedback-cam-x fb)
+                                        (attention-feedback-cam-y fb)
+                                        (- 141.0 (* side 3.5)) 137.0))
+        (set! first-ready f))))
+  (define attacks (hatch-defense side #:wave urgent? #:urgent? urgent? #:observe watch))
+  (check-true (and (pair? attacks) (<= decision (caar attacks) (+ decision 8))))
+  (when first-ready (check-true (<= (caar attacks) first-ready)))
+  (check-true (< (abs (- (cadar attacks) (+ 141.0 (* 26 side)))) 3.0)))
+
 (for ([side '(-1 1)])
   (test-case (format "Wait for the Pool before crossing to an empty expansion, side ~a" side)
-    (define at-natural (hatch-defense side))
-    (check-true (pair? at-natural))
-    (check-equal? (caar at-natural) 2744)
-    (check-true (< (abs (- (cadar at-natural) (+ 141.0 (* 26 side)))) 3.0))
+    (check-departure side #f 2744)
     (define staffed (hatch-defense side #:staffed? #t))
     (check-equal? (caar staffed) 2572)
     (check-true (< (abs (- (cadar staffed) (+ 141.0 (* 26 side)))) 3.0))
@@ -144,7 +173,7 @@
     (define crossing (hatch-defense side #:wave #t))
     (check-true (<= 2992 (caar crossing) 3000))
     (check-true (< (abs (- (cadar crossing) (+ 141.0 (* 26 side)))) 3.0))
-    (check-equal? (caar (hatch-defense side #:wave #t #:urgent? #t)) 2852)
+    (check-departure side #t 2852)
     ;; Synthetic continuous damage ending at the earliest observed
     ;; control loss. Leave time for the miners behind the Hatchery.
     (define under-fire (hatch-defense side #:wave #t #:loss 3076))

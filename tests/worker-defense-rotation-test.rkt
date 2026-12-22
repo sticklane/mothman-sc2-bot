@@ -307,9 +307,18 @@
       [(Zerg) (values 'zergling 8)]
       [(Protoss) (values 'zealot 2)]
       [(Terran) (values 'marine 4)]))
+  ;; Feed the last wire order back for each surviving guard. The army
+  ;; can already be on its way when the second group reaches the main.
+  (define sent-army (make-hasheqv))
   (define (army f)
     (for/list ([i (in-range (if (< f 3300) count (sub1 count)))])
-      (unit (+ 500 i) guard 49.0 (+ 85.0 i) 35)))
+      (define u (unit (+ 500 i) guard 49.0 (+ 85.0 i) 35))
+      (define c (hash-ref sent-army (+ 500 i) #f))
+      (if c
+          (hash-set* u 'order-ability-id (fairplay-unit-cmd-ability-id c)
+                     'order-target-x (fairplay-unit-cmd-target-x c)
+                     'order-target-y (fairplay-unit-cmd-target-y c))
+          u)))
   (define route (make-hasheqv))
   (define (step f)
     (define workers
@@ -332,8 +341,13 @@
             'minerals 35 'gas 0 'supply-used 19 'supply-cap 30 'mineral-patches minerals
             'ally-buildings bases 'ally-units (append workers (army f))
             'enemy-units (cond [(< f 3280) '()] [(< f 3300) lings] [else threats])))
-    (fairplay-step-result-wire-unit-commands
-     (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+    (define commands
+      (fairplay-step-result-wire-unit-commands
+       (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+    (for* ([c (in-list commands)] [id (in-list (fairplay-unit-cmd-unit-tags c))]
+           #:when (and (>= f 3280) (>= id 500)))
+      (hash-set! sent-army id c))
+    commands)
 
   ;; Feed back only the targets of emitted MOVEs. All eight miners must
   ;; have received an escape order before the army loses its first unit.
@@ -354,9 +368,12 @@
   (define defenders (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
   (case kind
     [(split)
-     ;; The first army order must still head toward the other breach.
-     (define army-order (for/first ([a (in-list combat)] #:when (>= (car a) 500)) a))
-     (check-true (and army-order (> (* side (- (cdr army-order) (x 0.0))) 8.5)))
+     ;; Require every survivor to cover the natural. Do not require
+     ;; a duplicate click when the first order is still active.
+     (for ([id (in-range 500 (+ 500 (sub1 count)))])
+       (define c (hash-ref sent-army id))
+       (check-equal? (fairplay-unit-cmd-ability-id c) 23)
+       (check-true (> (* side (- (fairplay-unit-cmd-target-x c) (x 0.0))) 8.5)))
      (check-not-equal? attacks '())
      (for ([a (in-list attacks)])
        (check-true (>= (car a) 108))
@@ -437,7 +454,13 @@
                                        [else 3666])
                'order-target-x (if cmd (fairplay-unit-cmd-target-x cmd) 0.0)
                'order-target-y (if cmd (fairplay-unit-cmd-target-y cmd) 0.0)))
-  (for ([f (in-range 2848 3092 4)])
+  ;; Keep the encounter fixed until the attack is actually emitted.
+  ;; Allow one four-loop fixation to acquire the group.
+  ;; Then advance the synthetic crossing relative to that order.
+  (define issued #f)
+  (for ([frame (in-range 2848 (+ 3092 4) 4)]
+        #:break (and issued (>= (- frame issued) (- 3092 2872))))
+    (define f (if issued (+ 2872 (- frame issued)) (min frame 2872)))
     (define n (cond [(< f 2872) 0] [(< f 2956) 8]
                     [(and (eq? mode 'reinforce) (>= f 3048)) 14] [else 10]))
     (define foes
@@ -449,7 +472,7 @@
                  #:unless (and (eq? mode 'death) (>= f 3048) (= (+ i 100) (caddr sent))))
         (miner i f)))
     (define obs
-      (hash 'frame f 'race race 'enemy-race 'Zerg 'base-x (x 0) 'base-y 137.0
+      (hash 'frame frame 'race race 'enemy-race 'Zerg 'base-x (x 0) 'base-y 137.0
             'natural-x (x 26) 'natural-y 141.0 'enemy-x (x 65) 'enemy-y 40.0
             'map-width 280 'map-height 196 'minerals 50 'gas 30 'supply-used 19 'supply-cap 28
             'mineral-patches patches 'ally-buildings bases 'ally-units workers 'enemy-units foes))
@@ -460,10 +483,16 @@
            #:when (memv (fairplay-unit-cmd-ability-id c) '(16 23 3666))
            [id (in-list (fairplay-unit-cmd-unit-tags c))] #:when (<= 100 id 118))
       (define ability (fairplay-unit-cmd-ability-id c))
-      (when (and (= f 2872) (= ability 23)) (set! sent (cons id sent)))
+      (when (and (= f 2872) (= ability 23))
+        (check-true (> (* side (- (fairplay-unit-cmd-target-x c) (x 0))) 16.0))
+        (set! sent (cons id sent)))
       (when (and (>= f 3028) (memv id sent) (memv ability '(16 3666))) (set-add! moved id))
       (hash-set! orders id c))
-    (when (= f 2872) (check-equal? (length sent) 10))
+    (when (and (not issued) (pair? sent))
+      (check-equal? (length sent) 10)
+      (check-equal? (set-count (list->seteqv sent)) 10)
+      (set! issued frame))
+    (when (= frame (+ 2872 4)) (check-not-false issued "No attack after fixation"))
     (when (and (= f 3044) (memq mode '(hold death reinforce)))
       (check-equal? (sort (set->list moved) <) (sort (take sent 2) <))))
   (cond

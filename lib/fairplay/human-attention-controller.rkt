@@ -53,6 +53,7 @@
          expansion-alerts->intents+bids
          sat-cmd->intent-cmd
          tactical-batch->intent-cmd
+         squad-click-sent?
          salience-req->camera-bid
          attention-feedback->tactical-budget
          enemy-base-mineral-drill-exploit?
@@ -968,6 +969,28 @@
                                          (fairplay-unit-cmd-target-unit-tag cmd)))]
               [utag (in-list (fairplay-unit-cmd-unit-tags cmd))])
     (values (cons utag ab-id) sig-val)))
+
+(define (squad-click-sent? result batch)
+  ;; A partially selected group still spent a click. Another order by
+  ;; the same actor does not count, even if the ability is identical.
+  (define it (tactical-batch->intent-cmd batch))
+  (and it (eq? (intent-cmd-target-kind it) 'point)
+       (point-click-sent? result it)))
+
+(define (point-click-sent? result it)
+  (define x (intent-cmd-target-x it))
+  (define y (intent-cmd-target-y it))
+  (for/or ([cmd (in-list (fairplay-step-result-wire-unit-commands result))])
+    (define cx (fairplay-unit-cmd-target-x cmd))
+    (define cy (fairplay-unit-cmd-target-y cmd))
+    (and (eq? 'point (fairplay-unit-cmd-target-kind cmd))
+         (= (intent-cmd-ability-id it) (fairplay-unit-cmd-ability-id cmd))
+         (eq? (intent-cmd-queue? it) (fairplay-unit-cmd-queue? cmd))
+         (or (and (= x cx) (= y cy))
+             (and (= (fairplay-minimap-coordinate x) cx)
+                  (= (fairplay-minimap-coordinate y) cy)))
+         (for/or ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+           (and (memv tag (intent-cmd-unit-tags it)) #t)))))
 
 (define (fairplay-step-result-emitted-cmd-sigs res)
   (or (and (fairplay-step-result? res)

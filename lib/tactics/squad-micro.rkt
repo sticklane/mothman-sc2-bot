@@ -65,6 +65,7 @@
 (define current-separate-retreats? (make-parameter #f))
 
 (provide
+ current-squad-clicks settle-squad-clicks!
  current-separate-retreats?
  OFFSCREEN-SQUAD-CADENCE-FRAMES
  OFFSCREEN-MINIMAP-GRID-TILES
@@ -213,6 +214,38 @@
 (define SQUAD-WORKER-RUSH-POCKET-TABLE (make-weak-hasheq))
 (define SQUAD-OFFSCREEN-MARCH-EVAL-TABLE (make-weak-hasheq))
 (define SQUAD-SHIFT-QUEUE-ROUTE-TABLE (make-weak-hasheq))
+
+;; During planning a reservation suppresses duplicate proposals in the same
+;; step. At the wire boundary only a matching click can consume the slot.
+;; Standalone simulations without a governor still execute their own batches.
+(define current-squad-clicks (make-parameter #f))
+(struct pending-click (batch frame x y route))
+
+(define (reserve-click! sq frame batch #:keep-point? [keep? #f])
+  (define pending (current-squad-clicks))
+  (when pending
+    (define previous
+      (pending-click batch (squad-record-last-offscreen-frame sq)
+                     (squad-record-last-offscreen-x sq) (squad-record-last-offscreen-y sq)
+                     (hash-ref SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq #f)))
+    (hash-update! pending sq (lambda (xs) (cons previous xs)) null))
+  (set-squad-record-last-offscreen-frame! sq frame)
+  (unless keep?
+    (set-squad-record-last-offscreen-x! sq (tactical-command-batch-target-x batch))
+    (set-squad-record-last-offscreen-y! sq (tactical-command-batch-target-y batch))))
+
+(define (settle-squad-clicks! pending sent?)
+  ;; Unwind in reverse proposal order up to the last admitted order.
+  (for ([(sq clicks) (in-hash pending)])
+    (for ([c (in-list clicks)] #:break (sent? (pending-click-batch c)))
+      (set-squad-record-last-offscreen-frame! sq (pending-click-frame c))
+      (set-squad-record-last-offscreen-x! sq (pending-click-x c))
+      (set-squad-record-last-offscreen-y! sq (pending-click-y c))
+      (if (pending-click-route c)
+          (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (pending-click-route c))
+          (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))))
+  (hash-clear! pending))
+
 (define UNIT-APPROACH-CAST-TABLE (make-hasheqv))
 (define current-tactical-neutral-units (make-parameter '()))
 (define current-tactical-expansion-centers (make-parameter '()))
@@ -5129,14 +5162,11 @@
      (cond
        [(batch-redundant-in-ledger? oledger fp b frame) '()]
        [else
-        (set-squad-record-last-offscreen-frame! sq frame)
+        (reserve-click! sq frame b #:keep-point? #t)
         (list b)])]
     [shift-q-rec
      (define next-item (car (vector-ref shift-q-rec 0)))
      (define rest-pts (cdr (vector-ref shift-q-rec 0)))
-     (if (pair? rest-pts)
-         (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector rest-pts frame))
-         (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))
      (define next-is-atk? (raid-attack? next-item))
      (define qwx (quantize-minimap (if next-is-atk? (raid-attack-x next-item) (car next-item))))
      (define qwy (quantize-minimap (if next-is-atk? (raid-attack-y next-item) (cdr next-item))))
@@ -5147,11 +5177,15 @@
      (cond
        [(null? waypoint-tags) '()]
        [else
-        (set-squad-record-last-offscreen-frame! sq frame)
-        (list (tactical-command-batch sid 'control-group #f
-                                     (if next-is-atk? 'batch-attack-pos 'batch-move)
-                                     (if next-is-atk? 'attack 'move)
-                                     waypoint-tags 0 qwx qwy #t))])]
+        (define b (tactical-command-batch sid 'control-group #f
+                                          (if next-is-atk? 'batch-attack-pos 'batch-move)
+                                          (if next-is-atk? 'attack 'move)
+                                          waypoint-tags 0 qwx qwy #t))
+        (reserve-click! sq frame b #:keep-point? #t)
+        (if (pair? rest-pts)
+            (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector rest-pts frame))
+            (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))
+        (list b)])]
     [else
      (define harass-flank-wp
        (and (hash? nav-meta) (quiet-raid? sv fp nav-meta)
@@ -5675,9 +5709,7 @@
           [else
            ;; Hold uses a hotkey, so the last minimap click stays valid.
            (unless (eq? (tactical-command-batch-kind batch) 'batch-hold)
-             (set-squad-record-last-offscreen-frame! sq frame)
-             (set-squad-record-last-offscreen-x! sq (tactical-command-batch-target-x batch))
-             (set-squad-record-last-offscreen-y! sq (tactical-command-batch-target-y batch)))
+             (reserve-click! sq frame batch))
            ;; Queue 1..2 distinct shift-queued follow-up waypoints (queue? = #t on T+4f, T+8f) for recon-scout / harass-prong-a!
            (when (and (memq sid '(recon-scout harass-prong-a))
                       (eq? kind 'batch-move)
@@ -7210,9 +7242,7 @@
           (when (and (pair? click-tags)
                      (or (not escort?) (equal? (caster-escort-point fp qx qy scx scy) (cons qx qy)))
                      (not (batch-redundant-in-ledger? oledger fp b frame)))
-            (set-squad-record-last-offscreen-frame! sq frame)
-            (set-squad-record-last-offscreen-x! sq dest-x)
-            (set-squad-record-last-offscreen-y! sq dest-y)
+            (reserve-click! sq frame b)
             (try-emit! b))]
          [else
           (define qx0 (quantize-minimap tx))
@@ -10196,9 +10226,7 @@
                                                 'batch-move 'move (map uh-tag rem-units) 0 qx qy #f)])
                 (unless (or already-3.5t?
                             (batch-redundant-in-ledger? oledger fp b frame))
-                  (set-squad-record-last-offscreen-frame! sq frame)
-                  (set-squad-record-last-offscreen-x! sq qx)
-                  (set-squad-record-last-offscreen-y! sq qy)
+                  (reserve-click! sq frame b)
                   (try-emit! b)))
               (unless (for/and ([u (in-list rem-units)])
                         (unit-already-moving-within-3.5t? u rtx rty))
@@ -13072,9 +13100,7 @@
             (when (or moved-wp? any-idle?)
               (define sb (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack sweep-tags 0 qx qy #f))
               (unless (batch-redundant-in-ledger? oledger fp sb b-frame)
-                (set-squad-record-last-offscreen-frame! sq b-frame)
-                (set-squad-record-last-offscreen-x! sq qx)
-                (set-squad-record-last-offscreen-y! sq qy)
+                (reserve-click! sq b-frame sb)
                 (set! all-batches (list sb)))))))))
 
   ;; Use the registry's threatened bases, in priority order. A control

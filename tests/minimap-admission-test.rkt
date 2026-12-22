@@ -2,6 +2,7 @@
 
 (require rackunit
          racket/list
+         (only-in "../lib/tactics/tactics-types.rkt" tactical-command-batch)
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/perception/frame-perception.rkt")
 
@@ -39,3 +40,21 @@
   (check-equal? (evacuate (+ ready 4) 54.0) '())
   (check-equal? (evacuate (- next 4) 54.0) '())
   (check-equal? (evacuate next 54.0) (list (list 16 miners 54.0))))
+
+(test-case "Only a dispatched point order for a squad member spends its click"
+  (define (attack tags)
+    (tactical-command-batch 'home-defense 'control-group #f 'batch-attack-pos
+                            'attack tags 0 40.0 50.0 #f))
+  (define (click x y tags [queued? #f])
+    (fairplay-unit-cmd 23 'point x y 0 tags queued?))
+  (define (sent? batch . cmds)
+    (squad-click-sent? (fairplay-step-result #f cmds #f #f) batch))
+  (define batch (attack '(100 101)))
+  (define unrelated (click 40.0 50.0 '(102)))
+  (check-false (sent? batch))
+  (check-false (sent? batch unrelated))
+  (check-false (sent? batch (click 39.0 50.0 '(100))))
+  (check-false (sent? batch (click 39.0 51.0 '(101) #t)))
+  (check-false (sent? (attack '()) unrelated))
+  (check-true (sent? batch (click 40.0 50.0 '(100 101))))
+  (check-true (sent? batch unrelated (click 39.0 51.0 '(101 102)))))
