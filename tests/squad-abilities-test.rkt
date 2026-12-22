@@ -134,12 +134,12 @@
    (test-case "A retreat redirects an offensive shade and keeps a safe return open"
      (define adepts (for/list ([i (in-range 3)]) (mk-wm-unit (+ 71 i) 'adept 80 (+ 79 i))))
      (define guards (list (mk-wm-unit 81 'stalker 86 79) (mk-wm-unit 82 'stalker 86 81)))
-     (define (orders state [shade-x #f] [extra '()] [parents #f])
+     (define (orders state [shade-x #f] [extra '()] [parents #f] [age 120])
        (define st (make-squad-ability-state))
        (when parents
          (define modes (squad-ability-state-mode-last-frame-ht st))
-         (hash-set! modes 'last-adept-shade-cast-frame 1880)
-         (for ([t (in-list parents)]) (hash-set! modes (cons t 'adept-shade) 1880)))
+         (hash-set! modes 'last-adept-shade-cast-frame (- 2000 age))
+         (for ([t (in-list parents)]) (hash-set! modes (cons t 'adept-shade) (- 2000 age))))
        (define group
          (if shade-x
              (cons (hash-set (mk-wm-unit 75 'adept-phase-shift shade-x 80) 'shade-age 120) adepts)
@@ -157,6 +157,13 @@
        bs)
      (define (find-order sym batches)
        (findf (lambda (b) (eq? sym (tactical-command-batch-ability-sym b))) batches))
+     (define (retry tags age)
+       (find-order 'adept-phase-shift (orders 'retreat #f '() tags age)))
+     (for ([age '(252 256)])
+       (check-false (retry '(71 72 73) age)))
+     (check-equal? (tactical-command-batch-unit-tags (retry '(71 73) 256)) '(72))
+     (check-equal? (sort (tactical-command-batch-unit-tags (retry '(71 72 73) 260)) <)
+                   '(71 72 73))
      (define homeward (find-order 'adept-phase-shift (orders 'retreat)))
      (check-not-false homeward)
      (check-true (< (tactical-command-batch-target-x homeward) 80.0))

@@ -1926,7 +1926,7 @@
                 (and (> uid 0)
                      (eq? (uh-sym u) 'adept)
                      (not (hash-has-key? acted-tags uid))
-                     (> (- frame (hash-ref mode-ht-sp (cons uid 'adept-shade) -9999)) 248))) ; physics: 11.1s (248f) Psionic Transfer cd
+                     (> (- frame (hash-ref mode-ht-sp (cons uid 'adept-shade) -9999)) 256))) ; physics: SC2 75689 still reports Phase Shift unavailable 256 loops after the order
               onscreen-units))
     (when (pair? ready-adepts)
       (define fn (exact->inexact (length ready-adepts)))
