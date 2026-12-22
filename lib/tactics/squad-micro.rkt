@@ -7170,7 +7170,11 @@
                               #:regroup? [regroup? #f] #:withdraw? [withdraw? #f]
                               #:local-route? [local-route? #f] #:projected? [projected? #f])
        (define (withdrawal-selection selected)
-         (if (and withdraw? (eq? sid 'main-army) (not early-wipe-disengage-arg?))
+         ;; Global selection can include several staging contacts in one
+         ;; viewport click. Respect each local forecast on the way home.
+         (if (and withdraw? (not early-wipe-disengage-arg?)
+                  (or (eq? sid 'main-army)
+                      (and (eq? sid 'reinforce-staging) (global-tactical-budget? budget))))
              (retreat-tags nav-meta sid selected)
              selected))
        (define force-reinf-move?

@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import copy
 import fcntl
 import hashlib
 import json
@@ -2726,8 +2727,24 @@ class ConcurrentFights:
         p = (u.pos.x, u.pos.y)
         return min(range(len(self.centers)), key=lambda i: math.dist(p, self.centers[i]))
 
+    def starting_survivors(self, units):
+        """Keep new buildings and trained units out of the starting army's trade."""
+        survivors = []
+        for u in units:
+            cargo = getattr(u, "passengers", ())
+            # A starting fighter may be in a bunker built during the drill.
+            # Flatten cargo once without changing the live observation.
+            survivors.extend(p for p in cargo if p.tag in self.starting_tags)
+            if u.tag in self.starting_tags:
+                if cargo:
+                    u = copy.deepcopy(u)
+                    del u.passengers[:]
+                survivors.append(u)
+        return survivors
+
     def start(self, ours, theirs, loop, raw=()):
         self.start_loop = loop
+        self.starting_tags = {u.tag for u in ours}
         workers = []
         if self.raid:
             workers = [u for u in raw if u.alliance == 1 and u.unit_type in WORKER_IDS]
@@ -10824,14 +10841,17 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         for owner, kind, count, point in reinforcements]
                                                     await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(
                                                         debug=commands)))
-                                            dstate["last_forces"] = (p1u, p2u)
+                                            survivors = p1u
+                                            if scen.fights and scen.allow_macro:
+                                                survivors = dstate["concurrent"].starting_survivors(p1u)
+                                            dstate["last_forces"] = (survivors, p2u)
                                             if "fight_snapshots" in dstate:
                                                 dstate["fight_snapshots"].observe(gl, p1u, p2u, p2_sample_loop)
-                                            dstate["p1_alive_cnt"] = p1_tot_c
+                                            dstate["p1_alive_cnt"] = units_total_count(survivors)
                                             dstate["p2_alive_cnt"] = p2_tot_c
-                                            dstate["p1_combat_alive_cnt"] = count_combat_capable(p1u, is_dummy=False)
+                                            dstate["p1_combat_alive_cnt"] = count_combat_capable(survivors, is_dummy=False)
                                             dstate["p2_combat_alive_cnt"] = count_combat_capable(p2u, is_dummy=p2_is_dummy)
-                                            dstate["p1_rem_val"] = units_total_value(p1u)
+                                            dstate["p1_rem_val"] = units_total_value(survivors)
                                             dstate["p2_rem_val"] = units_total_value(p2u)
                                             dstate["p1_bc_alive_cnt"] = count_matching_unit_ids(p1u, {57})
                                             dstate["p2_pf_alive_cnt"] = count_matching_unit_ids(p2u, {130})

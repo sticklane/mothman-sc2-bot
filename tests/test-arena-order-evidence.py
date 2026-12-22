@@ -80,6 +80,27 @@ class TestHomeProduction(unittest.TestCase):
         self.spec.home_production = [[5, "factory", 5, 0]]
         self.trial = arena.ConcurrentFights(self.spec, [])
 
+    def test_new_production_cannot_offset_a_combat_loss(self):
+        def unit(tag, name, *cargo):
+            return NS(tag=tag, unit_type=arena.UNIT_IDS[name], passengers=list(cargo))
+        marine = unit(1, "marine")
+        dead = unit(2, "marine")
+        medivac = unit(3, "medivac")
+        starters = [marine, dead, medivac]
+        self.trial.starting_tags = {u.tag for u in starters}
+        trained = unit(4, "marine")
+        factory = unit(5, "factory")
+        for transport in (unit(6, "bunker", marine, trained), unit(3, "medivac", marine, trained)):
+            current = [factory, transport]
+            if transport.tag != 3:
+                current.append(medivac)
+            saved = self.trial.starting_survivors(current)
+            self.assertEqual(arena.units_type_counts(saved), {"medivac": 1, "marine": 1})
+            self.assertEqual(arena.units_total_count(saved), 2)
+            self.assertEqual(arena.units_total_value(starters) - arena.units_total_value(saved), 50)
+            self.assertEqual(transport.passengers, [marine, trained])
+        self.assertEqual(self.trial.starting_survivors([factory, trained]), [])
+
     def test_first_seen_and_order_use_actual_ticks_and_ignore_old_producers(self):
         def unit(tag):
             return NS(tag=tag, unit_type=27, alliance=1, pos=NS(x=15, y=10), orders=[])

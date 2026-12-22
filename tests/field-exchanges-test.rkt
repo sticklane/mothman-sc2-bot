@@ -190,6 +190,46 @@
     (check-not-false (member recall (separate-orders 2 14)))
     (check-not-false (member '(batch-attack-pos 10 11 12 13) (separate-orders 0 1)))))
 
+;; The vanguard is fighting elsewhere. The three remaining groups
+;; share one staging assignment and a single distant retreat anchor.
+(define (reinforcement-returns foes)
+  (define (group n tag x y sym health shields)
+    (for/list ([u (in-list (units n tag x sym health))] [i (in-naturals)])
+      (hash-set* u 'y (+ y (* 0.4 i)) 'shield shields 'max-shield shields)))
+  (define fp
+    (build-frame-perception
+     320
+     (append (group 7 1 78.5 89.0 'zealot 100.0 50.0)
+             (group 4 10 130.5 145.0 'stalker 80.0 80.0)
+             (group 4 20 36.5 25.0 'stalker 80.0 80.0)
+             (group 4 30 142.5 61.0 'stalker 80.0 80.0))
+     (group 1 90 33.5 138.5 'nexus 1000.0 1000.0)
+     (append (group 2 100 81.5 89.0 'hydralisk 90.0 0.0)
+             (group 1 110 134.0 145.0 'hydralisk 90.0 0.0)
+             (group foes 120 40.0 25.0 'hydralisk 90.0 0.0)
+             (group 1 150 146.0 61.0 'hydralisk 90.0 0.0))
+     '() #:race 'Protoss #:supply-used 38 #:supply-cap 46))
+  (define result
+    (step-tactics-engine!
+     (make-tactics-engine-state) fp (make-opponent-world-model 'Zerg)
+     (make-default-macro-tactical-intent
+      #:primary-objective-xy '(142.5 . 33.5) #:defend-bases-xy '((33.5 . 138.5)) #:harass-enabled? #f)
+     (make-default-fairplay-tactical-budget
+      #:frame 320 #:cam-x 33.5 #:cam-y 138.5 #:viewport-w +inf.0 #:viewport-h +inf.0
+      #:focused-squad-id 'main-army #:max-onscreen-batches 8 #:max-offscreen-batches 0)))
+  (define staging
+    (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging))
+           (tactics-step-result-squad-views result)))
+  (check-equal? (squad-view-state staging) 'retreat)
+  (for/list ([b (in-list (tactics-step-result-command-batches result))]
+             #:when (eq? (tactical-command-batch-squad-id b) 'reinforce-staging))
+    (cons (tactical-command-batch-kind b) (sort (tactical-command-batch-unit-tags b) <))))
+
+(module+ test
+  (test-case "Only the outmatched Stalkers return while the other two groups fight"
+    (check-equal? (reinforcement-returns 1) '())
+    (check-equal? (reinforcement-returns 14) '((batch-move 20 21 22 23)))))
+
 ;; Two wings face a Queen and a larger pack. The third fight varies.
 (define (melee-orders gap #:order [order 0] #:foes [foes 1]
                       #:target [target 'zergling] #:cooldown [cooldown 0.0] #:camera [camera #f]
@@ -284,7 +324,7 @@
 
 (module+ test
   (test-case "An ordinary retreat can leave a wing firing on its way home"
-    (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0]
+    (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0] #:global? [global? #f]
                     #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
                     #:anchor [anchor #f] #:camera [camera #f] #:emergency? [emergency? #f]
                     #:crossing [crossing #f] #:report [report void]
@@ -321,6 +361,7 @@
                       reg (make-squad-ability-state) fp
                       (list (squad-view sid 'retreat tags #f (if separate? 85.0 45.0) 80.0 10.0 #f))
                       (make-default-fairplay-tactical-budget
+                       #:viewport-w (if global? +inf.0 24.0) #:viewport-h (if global? +inf.0 18.0)
                        #:frame 344 #:cam-x (or camera 34.0) #:cam-y (if camera 80.0 130.0)
                        #:focused-squad-id sid
                        #:max-onscreen-batches (if camera 1 0) #:max-offscreen-batches (if camera 0 1))
@@ -437,6 +478,15 @@
     (check-equal? (depart #t #t #:other-gap 6.5 #:sid 'main-army) '())
     (check-equal? (depart #t #f #:sid 'main-army #:latched? #t)
                   '((batch-move 1 2 3 4 5)))
+    ;; With unrestricted selection, the staging anchor is on screen even
+    ;; when both reinforcement groups are in separate remote battles.
+    (define (global-depart favorable? #:emergency? [emergency? #f] #:split? [split? #t])
+      (depart favorable? split? #:camera 34.0 #:global? #t #:other-gap 6.5
+              #:emergency? emergency?))
+    (check-equal? (global-depart #t) '())
+    (check-equal? (global-depart #f) leave)
+    (check-equal? (global-depart #t #:split? #f) leave)
+    (check-equal? (global-depart #t #:emergency? #t) '((batch-move 1 2 3 4 5 10 11 12 13 14)))
     (parameterize ([current-separate-retreats? #t])
       (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5)))
       (check-equal? (depart #t #t #:other-gap 6.5) '())

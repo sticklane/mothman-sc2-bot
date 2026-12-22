@@ -3264,8 +3264,11 @@ contact's forecast before a strategic withdrawal. A group that can
 profitably keep fighting retains its orders while another group retreats.
 This applies to offscreen orders, minimap selection during a camera visit
 and short steps inside the viewport. Emergency disengagement still takes
-priority. Use `--separate-retreats` to also try the offscreen rule on
-reinforcements. Omitting a new Move cannot stop an old one.
+priority. With the free camera, a single withdrawal order can also
+select reinforcements at several contacts. The same local forecasts
+now keep favorable groups out of that order. A single stranded group
+can still return home. Use `--separate-retreats` to try this separately
+on restricted offscreen orders. Omitting a new Move cannot stop an old one.
 
 The bot can evaluate all known friendly units while looking elsewhere.
 Selection and targeting have separate requirements. For example, a
@@ -3925,6 +3928,23 @@ Measure offsets from the town hall. Positive x points away from the mineral line
 Wall breach drills with home workers start them gathering by default. Set `breach_mining` to false for an idle-worker control. Rerun both builds when comparing with an older idle start.
 
 Parallel production drills warm up the home workers separately from the combat groups. Set `worker_spawn` in the first fight's source to vary the worker count. The production exercises start 16 SCVs on minerals while four fights run elsewhere. The arena rotates the building offsets in quarter turns so positive y points away from the resource line. Inspect construction orders, `mining_end` and minerals collected. A full assignment at the start cannot show whether production pulled everyone off mining.
+
+The production fixture stresses spending. Requesting both minerals and gas outside the main-base setup uses the SC2 all-resources command. A request for 500 minerals can yield 5,050 at release. For an economy control, remove both grants and use the same arena arguments with the generated scenario file. Check the actual bank in the owner's release observation and compare only like starts.
+
+```bash
+python3 - tools/eval-loop/production_fights.json "$OUT/earned.json" <<'PYTHON'
+import json, pathlib, sys
+source, output = map(pathlib.Path, sys.argv[1:])
+suite = json.loads(source.read_text())
+for scenario in suite["scenarios"]:
+    scenario.update(p1_minerals=0, p1_vespene=0)
+output.write_text(json.dumps(suite))
+PYTHON
+```
+
+In simultaneous drills with macro enabled, the aggregate army trade follows the starting fighters by tag through the last observation. A new Factory or Marine cannot offset a dead fighter. Rerun both builds with this scorer. Old totals can show zero losses even after several deaths.
+
+Check each site's first local order alongside `ours_shooters`, `enemy_hp_drop` and the result. A group can fire automatically without a new local command. A group can also concede its position while most members survive. Site order counters stop at resolution. Use the saved command log and starting tags for later actions. Keep the home spawn fixed within a pair since a change of starting corner changes the route to each fight.
 
 The Baneling suite includes a control with workers mining throughout, a group retreat and a two-way split for each defending race. The `p2_worker_exit` script sends groups toward base-relative targets at the first step on or after `after`. At `resume` the surviving workers are available for mining again. Both times are loops since release. Check the actual dispatch, each group's command result and observed motion, and `mining_again` at the last observation. The `confirmed` field requires a successful command and at least one worker moving half a tile closer in each group. Read the full tag lists when comparing partial evacuations. Compare minerals collected across matching durations. Time away from mining can come from the scripted retreat itself.
 
