@@ -152,3 +152,40 @@ target and withdrawal flag. [Controller tests](../../tests/field-exchanges-test.
 exercise the full group and explicit disengagement. The proof cannot
 establish that the forecast was right or that the group should hold
 the position. Compare actual losses and objectives in paired SC2 drills.
+
+## Why another camera visit can fail to help
+
+In a four-front Zerg drill, an experimental retreat policy asked two
+Hydralisks to move at loops 32, 40 and 48. The camera was already there.
+The selection batcher denied all three requests. At loop 92 a proposed
+Move covered two Roaches and a Hydralisk from another fight. The target
+was about 7 and 8 map units from the Roaches and 147 from the Hydralisk
+by straight line. Earlier orders covered 5, 4, 5 and 5 units. Adding
+this Move would have brought the average down to 22/5, below the
+required 4.6. The batcher denied it. Granting every blocked retreat
+would risk moving distant units to the wrong fight.
+
+Run `racket tools/verification/check-retreat.rkt` in a test snapshot.
+[Retreat.lean](Retreat.lean) tracks the number of combat orders, total
+units ordered, small orders and last small order time. It proves that
+with fewer than three prior orders, any sequence of ordinary requests
+for two or three fighters leaves those counters unchanged. Even one small
+order in three exceeds the 32% ceiling. Waiting only helps with spacing.
+Once both ratios permit the order, 48 loops since the last small order
+suffice if all other checks pass.
+
+The checker builds histories by issuing real orders to the
+[selection batcher](../../lib/fairplay/selection-batcher.rkt). It compares
+both decisions and all four fields after each request in 312 pairs,
+including exhausted action budgets. It also reproduces the five denials
+using the recorded order sizes and times. A synthetic six-unit Move at
+loop 96 makes the same three-unit retry eligible at 100. This tests
+recovery. Sending filler commands to meet the average would defeat the
+purpose of the rule.
+
+This contract begins after locality and selection checks. It assumes
+at least eight fighters, ordinary combat Moves and no special exemptions.
+The proof uses exact ratios. The checker samples production floating
+point arithmetic and uses synthetic positions. It cannot tell us whether
+retreat saves units. When comparing policies, record proposals and
+issued orders separately and replay both controllers on both captures.
