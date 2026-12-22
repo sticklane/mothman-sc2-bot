@@ -1531,7 +1531,7 @@
      ;; When there is no safe second line, a miner can still take a
      ;; local step away from a melee attacker in contact. Keep the
      ;; single-base melee surround and its wound threshold intact.
-     (define (threat-in-reach w)
+     (define (threat-in-reach w [project? #f])
        (define wx (hash-ref w 'x))
        (define wy (hash-ref w 'y))
        (define wr (unit-collision-radius (canon-unit-sym w)))
@@ -1551,7 +1551,9 @@
                  (and (> (hash-ref stats 'ground-dps 0.0) 0.0)
                       (let ([d (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))])
                         (if (> reach 1.0) ; physics: ranged fire
-                            (<= d (+ reach wr (unit-collision-radius sym)))
+                            (let ([radius (+ reach wr (unit-collision-radius sym))])
+                              (or (<= d radius)
+                                  (and project? (closing-within? e wx wy radius))))
                             (and (not single-line?) (melee-raider? sym)
                                  (<= d melee-contact-radius))))))))))
 
@@ -1588,6 +1590,20 @@
               (and (< 0.0 (raider-speed e sym stats) speed)
                    (< 0.0 (* shots (worker-volley-damage e sym w)) (rec-max-hp-sh w))))))
 
+     ;; Closest approach before the next worker order, using only
+     ;; displacement measured between two visible observations.
+     (define (closing-within? e tx ty reach)
+       (define motion (hash-ref (frame-perception-enemy-motion step-fp) (hash-ref e 'id 0) #f))
+       (define horizon (SC2-SECONDS->FRAMES worker-retry-sec))
+       (and motion (<= 1 (fp-motion-loops motion) horizon)
+            (let* ([dx (fp-motion-dx motion)] [dy (fp-motion-dy motion)]
+                   [x (- tx (hash-ref e 'x))] [y (- ty (hash-ref e 'y))]
+                   [dot (+ (* x dx) (* y dy))])
+              (and (positive? dot)
+                   (let ([t (min (/ horizon (fp-motion-loops motion))
+                                 (/ dot (+ (sqr dx) (sqr dy))))])
+                     (<= (+ (sqr (- x (* t dx))) (sqr (- y (* t dy)))) (sqr reach)))))))
+
      ;; With every other mining base threatened, flight can idle all lines
      ;; at once. While the hall is taking fire, bounced shots can also
      ;; graze miners. Rotate them individually while all can survive the
@@ -1596,22 +1612,10 @@
        (define sym (canon-unit-sym e))
        (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
        (define spec (and stats (sc2-ground-weapon sym)))
-       (define motion (hash-ref (frame-perception-enemy-motion step-fp) (hash-ref e 'id 0) #f))
-       ;; The enemy target is often hidden. Use the measured path to start
-       ;; withdrawing before a diving aircraft can fire at a returning miner.
        (define (closing? w)
-         (define horizon (SC2-SECONDS->FRAMES worker-retry-sec))
-         (and motion (<= 1 (fp-motion-loops motion) horizon)
-              (let* ([dx (fp-motion-dx motion)] [dy (fp-motion-dy motion)]
-                     [x (- (hash-ref w 'x) (hash-ref e 'x))]
-                     [y (- (hash-ref w 'y) (hash-ref e 'y))]
-                     [dot (+ (* x dx) (* y dy))]
-                     [reach (+ (hash-ref stats 'ground-range) (unit-collision-radius sym)
-                               (unit-collision-radius (canon-unit-sym w)))])
-                (and (positive? dot)
-                     (let ([t (min (/ horizon (fp-motion-loops motion))
-                                   (/ dot (+ (sqr dx) (sqr dy))))])
-                       (<= (+ (sqr (- x (* t dx))) (sqr (- y (* t dy)))) (sqr reach)))))))
+         (closing-within? e (hash-ref w 'x) (hash-ref w 'y)
+                          (+ (hash-ref stats 'ground-range) (unit-collision-radius sym)
+                             (unit-collision-radius (canon-unit-sym w)))))
        (and (pair? miners) spec (sc2-unit-is-flying-sym? sym)
             (not (long-range-air-raid-sym? sym))
             (positive? (sc2-weapon-spec-period spec))
@@ -2140,11 +2144,11 @@
              v))
          (define local-worker-died-48f? (and local-loss #t))
 
-         (define-values (raiders-9.5 univ-raiders-10 hostile-raiders-16 raiders-13.0 dropships-10.5 wall-attackers)
-           (for/fold ([r9 '()] [ur10 '()] [h16 '()] [r13 '()] [ds10 '()] [wb18 '()]) ([e (in-list local-e-units)])
+         (define-values (raiders-9.5 entering-raiders hostile-raiders-16 raiders-13.0 dropships-10.5 wall-attackers)
+           (for/fold ([r9 '()] [entering '()] [h16 '()] [r13 '()] [ds10 '()] [wb18 '()]) ([e (in-list local-e-units)])
              (cond
                [(rec-hallucination? e)
-                (values r9 ur10 h16 r13 ds10 wb18)]
+                (values r9 entering h16 r13 ds10 wb18)]
                [else
                 (define esym
                   (if (adept-shade-rec? e)
@@ -2192,7 +2196,17 @@
                     [(or is-dropship? is-mine?) 13.5] ; physics: >13.5t drop-ship / Widow Mine exit hysteresis
                     [else 13.0])) ; physics: >13.0t standard exit hysteresis
                 (define add-r9? (and narrow-match? (<= d enter-r)))
-                (define add-ur10? (and univ-match? (if is-lr-raider? (<= d 14.5) (< d 10.0))))
+                ;; A wave already inside the outer perimeter can close
+                ;; the exit before the workers get another move.
+                (define entering?
+                  (and univ-match?
+                       (if is-lr-raider? (<= d 14.5)
+                           (or (< d 10.0)
+                               (and (<= d 13.0) (not (hash-ref e 'flying? #f))
+                                    (not (sc2-unit-is-flying-sym? esym))
+                                    (not is-mine?)
+                                    (or (closing-within? e thx thy 10.0)
+                                        (closing-within? e mcx mcy 10.0)))))))
                 (define add-h16? (and hostile-16t-match? (<= d 16.0)))
                 (define add-ds10? (and is-dropship? (<= d 10.5)))
                 (define attacking-wall?
@@ -2213,7 +2227,7 @@
                       (and local-worker-died-48f? add-h16?)
                       attacking-wall?))
                 (values (if add-r9? (cons e r9) r9)
-                        (if add-ur10? (cons e ur10) ur10)
+                        (if entering? (cons e entering) entering)
                         (if add-h16? (cons e h16) h16)
                         (if add-r13? (cons e r13) r13)
                         (if add-ds10? (cons e ds10) ds10)
@@ -2227,7 +2241,7 @@
          (define raiders-enter-now
            (cond
              [(pair? raiders-9.5) raiders-9.5]
-             [(pair? univ-raiders-10) univ-raiders-10]
+             [(pair? entering-raiders) entering-raiders]
              [(and local-worker-died-48f? (pair? hostile-raiders-16)) hostile-raiders-16]
              [(pair? wall-attackers) wall-attackers]
              [(pair? synthetic-quarantine-raiders) synthetic-quarantine-raiders]
@@ -2309,7 +2323,7 @@
                            (vector (vector-ref prev-st 0) clr-since thx thy pending)))]
            [(and (or base-mine-quarantined?
                      (pair? raiders-9.5)
-                     (pair? univ-raiders-10)
+                     (pair? entering-raiders)
                      (pair? dropships-10.5)
                      (pair? wall-attackers)
                      (and local-worker-died-48f? (pair? hostile-raiders-16)))
@@ -2357,14 +2371,14 @@
             (define local-aa-def-val-14t 0.0)
             (define local-gnd-def-val-14t 0.0)
             (define local-any-def-val-14t 0.0)
-            ;; Once a worker is within weapon range, a force sheltering on
-            ;; the far side of the base cannot cover the leading attackers.
+            ;; A wave can catch the miners before their next move. Count
+            ;; only defenders that can already fire on the leading group.
             (define contact?
-              (and (pair? univ-raiders-10)
-                   (ormap threat-in-reach local-ws)))
+              (and (pair? entering-raiders)
+                   (ormap (lambda (w) (threat-in-reach w #t)) local-ws)))
             (define-values (front max-hull)
               (for/fold ([tags (hasheqv)] [r 0.0])
-                        ([e (in-list univ-raiders-10)] #:when contact?)
+                        ([e (in-list entering-raiders)] #:when contact?)
                 (values (hash-set tags (hash-ref e 'id 0) #t)
                         (max r (unit-collision-radius (canon-unit-sym e))))))
             (define distant-ground-val 0.0)
@@ -2524,13 +2538,13 @@
                    (worker-screen? raid-enemy-grid front leased-def-set workers-by-id
                                    (length local-ws) (length hostile-raiders-16) worker-retry-sec)))
             (define univ-enter?
-              (and (pair? univ-raiders-10)
+              (and (pair? entering-raiders)
                    (pair? (safer-adj-ths-for tid thx thy))
-                   (let ([u-sup (for/sum ([e (in-list univ-raiders-10)])
+                   (let ([u-sup (for/sum ([e (in-list entering-raiders)])
                                   (univ-raider-supply (canon-unit-sym e)))])
                      (and (>= u-sup 3.0)
                           (not (covered-rotation?))
-                          (or (hostile-list-beats-14t-def? univ-raiders-10)
+                          (or (hostile-list-beats-14t-def? entering-raiders)
                               ;; The first attackers can reach the workers while
                               ;; the rest of the wave is still crossing the perimeter.
                               ;; Use the same support check as after a casualty.

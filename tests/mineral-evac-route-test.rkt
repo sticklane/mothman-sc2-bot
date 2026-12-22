@@ -258,6 +258,29 @@
        (for ([pt (in-list (escape-orders #f #:home terrain #:third? #t #:pack attack
                                          #:building (hash-set crossing 'type 'photon-cannon)))])
          (check-true (if guarded? (near? pt 35.0 104.0) (near? pt 90.0 40.0)) (format "~a" pt)))))
+   (test-case "Pull before a closing wave can enter the mineral line"
+     (define (moves start #:gap? [gap? #f] #:count [n 5] #:cover [cover '()])
+       (define (wave x)
+         (for/list ([i (in-range n)])
+           (hash 'id (+ 300 i) 'type 'marine 'x x 'y (+ 38.0 i) 'hp 45 'max-hp 45)))
+       (escape-orders #f #:expect-move? #f #:defenders cover
+                      #:observe
+                      (lambda (_ f scene)
+                        (hash-set scene 'enemy-units
+                                  (cond [(= f 11020) (wave start)]
+                                        [(and gap? (= f 11024)) '()]
+                                        [else (wave 22.5)])))))
+     (define retreat (moves 22.0))
+     (check-not-equal? retreat '())
+     (for ([pt (in-list retreat)]) (check-true (near? pt 90.0 40.0)))
+     (check-equal? (moves 22.5) '() "stationary")
+     (check-equal? (moves 23.0) '() "moving away")
+     (check-equal? (moves 22.0 #:gap? #t) '() "lost vision")
+     (check-equal? (moves 22.0 #:count 2) '() "small raid")
+     (define cover
+       (for/list ([i (in-range 5)])
+         (hash 'id (+ 450 i) 'type 'roach 'x 32.0 'y (+ 38.0 i) 'hp 145 'max-hp 145)))
+     (check-equal? (moves 22.0 #:cover cover) '() "covered"))
    (test-case "Once miners are in range count the approaching wave before the first death"
      (define defenders
        (for/list ([i (in-range 2)])
@@ -269,6 +292,16 @@
      (define (orders front rear-count [expect? #f])
        (escape-orders #f #:defenders defenders #:pack (wave front rear-count)
                       #:expect-move? expect?))
+     ;; The front is outside weapon range, but the miners will be in
+     ;; range before their next order. Nearby cover can hold only the lead.
+     (define (closing start rear-count)
+       (escape-orders #f #:defenders defenders #:expect-move? #f
+                      #:observe (lambda (_ f scene)
+                                  (hash-set scene 'enemy-units
+                                            (wave (if (= f 11020) start 27.5) rear-count)))))
+     (check-not-equal? (closing 27.0 8) '())
+     (check-equal? (closing 27.0 0) '())
+     (check-equal? (closing 28.0 8) '())
      (check-equal? (orders 30.0 0) '() "local cover can hold the lead group")
      (define distant (map (lambda (u) (hash-set u 'x 43.0)) defenders))
      (escape-orders #f #:defenders distant #:pack (wave 30.0 0))

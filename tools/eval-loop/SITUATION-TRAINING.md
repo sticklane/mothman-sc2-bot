@@ -3635,6 +3635,23 @@ before crediting the change. Check later movement, spell coverage and
 damage in the replay. Use short live drills to measure outcomes with a
 nearby start and another opponent response.
 
+When a drill combines historical observations with a live SC2 fight,
+keep a roster of the tags controlled by SC2. Compare each observation
+sent to the bot with a separate log of the simulated units and buildings.
+Check both directions. A surviving base must stay visible after its
+recorded death, and a destroyed base must disappear even if it survived
+in the replay. Use live health, shields, energy, assigned workers and
+death events. List anything still taken from the recording. Recheck both
+controllers after fixing a mismatch.
+
+In Torches game 5224409, fifteen Probes kept mining at a Nexus the
+controller could no longer see. The replay had removed it. See
+`checks/torches-0946/closing/report.md` in the evaluator runtime
+for the corrected drill and the per-frame check. Track arrivals, mineral
+deliveries and deaths at the next base as well as the initial escape.
+A pursuing army can reach the next mineral line much sooner when the
+workers leave together.
+
 In four Hydralisk openings, changing Shroud placement changed commands on the first playable loop in all four. Three attempts to change anti-air targeting left both losing openings unchanged through loop 240. The best of those attempts won three of eight live drills against four for the baseline. We kept the existing targeting policy.
 
 ## Pick the next matchup to investigate
