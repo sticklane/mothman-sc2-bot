@@ -1498,6 +1498,7 @@
      (define base-meta-ht (make-hasheqv))
      (define patches-by-hall (make-hash))
      (define safe-arrivals (mutable-seteqv))
+     (define split-evac (make-hasheqv))
      (define rotate-only (mutable-seteqv))
      (define hit-with-cover (make-hasheqv))
      (define prev-ret-f (hash-ref raid-evac-l2s 'v2-prev-retreating-frame -9999))
@@ -1613,6 +1614,21 @@
               (for/and ([w (in-list miners)])
                 (and (not (eqv? target (hash-ref w 'id))) (not (closing? w))
                      (< 0.0 (* shots (worker-volley-damage e sym w)) (rec-total-hp-sh w)))))))
+
+     ;; A bounce can damage a healthy miner without putting it in
+     ;; immediate danger. Assume a ready volley and allow time for a
+     ;; group response followed by one individual retry.
+     (define (air-return-safe? e)
+       (define sym (canon-unit-sym e))
+       (define spec (sc2-ground-weapon sym))
+       (define period (and spec (sc2-weapon-spec-period spec)))
+       (define shots
+         (and period (positive? period)
+              (add1 (floor (/ (+ group-retry-sec worker-retry-sec) period)))))
+       (define target (hash-ref e 'engaged-target-tag #f))
+       (lambda (w)
+         (and shots (not (eqv? target (hash-ref w 'id)))
+              (< 0 (* shots (worker-volley-damage e sym w)) (rec-total-hp-sh w)))))
 
      (define (damage-before-retry e sym stats w)
        (define shots (shots-before-retry e sym stats))
@@ -2228,19 +2244,21 @@
                   (define tag (hash-ref e 'id #f))
                   (and (exact-positive-integer? tag) (set-add pending tag)))))
 
+         (define lone-raider
+           (and (not single-line?) (not local-worker-died-48f?)
+                (not base-mine-quarantined?) (not critical-wall-bldg)
+                (null? dropships-10.5)
+                (pair? hostile-raiders-16) (null? (cdr hostile-raiders-16))
+                (pair? raiders-13.0) (null? (cdr raiders-13.0))
+                (eq? (car hostile-raiders-16) (car raiders-13.0))
+                (car hostile-raiders-16)))
+
          (cond
            [nuke-near-th?
             (when prev-st (release-raid-base-workers! tid))]
            ;; Rotate against a lone shooter the workers can evade or a
            ;; defender can cover. Escalate on reinforcement or a casualty.
-           [(and (not single-line?)
-                 (not local-worker-died-48f?)
-                 (not base-mine-quarantined?)
-                 (not critical-wall-bldg)
-                 (null? dropships-10.5)
-                 (pair? hostile-raiders-16) (null? (cdr hostile-raiders-16))
-                 (pair? raiders-13.0) (null? (cdr raiders-13.0))
-                 (eq? (car hostile-raiders-16) (car raiders-13.0))
+           [(and lone-raider
                  (or (and (recently-hit? th)
                           ;; Keep the normal first response until the hall
                           ;; takes a hit. Only recall a group when no other
@@ -2257,6 +2275,16 @@
             (set-add! rotate-only tid)]
            [prev-st
             (define pending (pending-raiders))
+            ;; Once the initial escape has had a group response interval,
+            ;; reassess the surviving miners even if nobody is in range.
+            ;; Waiting for a new hit can strand everybody indefinitely.
+            (when (and lone-raider pending (= 1 (set-count pending))
+                       (>= (- frame (vector-ref prev-st 0)) (SC2-SECONDS->FRAMES group-retry-sec))
+                       (null? active-nuke-pts)
+                       (sc2-unit-is-flying-sym? (canon-unit-sym lone-raider))
+                       (not (long-range-air-raid-sym? (canon-unit-sym lone-raider)))
+                       (null? (safer-adj-ths-for tid thx thy)))
+              (hash-set! split-evac tid lone-raider))
             (define prev-clr (vector-ref prev-st 1))
             (define clr-since
               (and (not base-mine-quarantined?) (null? raiders-13.0)
@@ -3002,7 +3030,19 @@
          (define thy (vector-ref bmeta 1))
          (define mcx (vector-ref bmeta 2))
          (define mcy (vector-ref bmeta 3))
-         (define local-ws (vector-ref bmeta 4))
+         (define pursuer (hash-ref split-evac tid #f))
+         (define-values (mining local-ws)
+           (if pursuer
+               (partition (air-return-safe? pursuer) (vector-ref bmeta 4))
+               (values '() (vector-ref bmeta 4))))
+         ;; Keep the raid open and leave injured or targeted workers
+         ;; under evacuation control. Only release our own reservations.
+         (for ([w (in-list mining)])
+           (define tag (hash-ref w 'id))
+           (define old (hash-ref raid-evac-worker-ht tag #f))
+           (when (and old (= tid (vector-ref old 0)))
+             (hash-remove! raid-evac-worker-ht tag)
+             (hash-set! rel-def-ht tag frame)))
          (define raiders-now (if (pair? (vector-ref bmeta 5)) (vector-ref bmeta 5) (vector-ref bmeta 6)))
          ;; Keep reservations through a short loss of contact. A quiet
          ;; observation alone must not send sheltered workers to a new base.

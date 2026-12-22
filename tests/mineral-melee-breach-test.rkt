@@ -1033,6 +1033,31 @@
                         (breach #:patch (hash-set mp 'minerals 0))
                         (breach #:patch (hash-set mp 'x 39.0)))])
        (check-equal? (walk other) '())))
+   (test-case "Preserve the evacuation for pursued workers while their peers mine"
+     (for ([worker '(probe scv drone)])
+       (define (step st frame #:target [target 0] #:loss [loss 9] #:hit? [hit? #t] #:count [count 1] #:enemy [enemy 'mutalisk])
+         (define r (breach #:worker worker #:second? #t #:other-front? #t
+                           #:enemy enemy #:target target #:count count #:distance 3.0 #:frame frame
+                           #:scratch st #:hit? hit? #:damage (if hit? loss 0)))
+         (sort (set->list (mineral-line-defense-result-active-evac-wset r)) <))
+       (define active (make-hasheq))
+       (check-equal? (length (step active 3500 #:hit? #f)) 24)
+       (check-equal? (length (step active 3544)) 24)
+       (check-equal? (step active 3548 #:loss 18) '(100 1100))
+       (check-equal? (hash-count (hash-ref active 'v2-raid-evac-state-ht)) 2)
+       (check-equal? (length (step active 3552 #:count 2)) 24)
+       (check-equal? (length (step active 3556)) 24)
+       (define quiet (make-hasheq))
+       (void (step quiet 3500 #:hit? #f))
+       (check-equal? (step quiet 3548 #:hit? #f) '() "No hit required after escape")
+       (check-equal? (step quiet 3552 #:loss 3) '() "Survive a glancing hit")
+       (check-equal? (step quiet 3556 #:loss 9) '() "Survive one volley plus the response interval")
+       (check-equal? (step quiet 3560 #:target 100 #:hit? #f) '(100) "Identified target stays out")
+       (check-equal? (step quiet 3564 #:loss (if (eq? worker 'scv) 18 13))
+                     '(100 1100) "Exact lethal damage is unsafe")
+       (define fatal (make-hasheq))
+       (void (step fatal 3600 #:enemy 'oracle))
+       (check-equal? (length (step fatal 3648 #:enemy 'oracle)) 24)))
    (test-case "Distant aircraft at both halls do not shut down healthy mineral lines"
      (for ([worker '(probe scv drone)])
        (define (reserved #:other? [other? #t] #:hit? [hit? #f] #:count [count 1]
