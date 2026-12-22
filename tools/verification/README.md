@@ -1,10 +1,10 @@
 # Controller contracts
 
 Run `bash tools/verification/verify.sh` inside an isolated test snapshot.
-Every checker runs even if an earlier one fails. The Lock On and worker withdrawal
-models describe experiments. The script reports their disagreements and
+Every checker runs even if an earlier one fails. The interrupted move,
+Lock On and worker withdrawal models describe experiments. The script reports their disagreements and
 treats a broken proof as a failure. Add `--strict` to require production
-agreement with both experiments.
+agreement with all three experiments.
 
 Follow one command through the controller when a drill fails.
 
@@ -19,6 +19,38 @@ Follow one command through the controller when a drill fails.
 A proof about the order history cannot say when to stop covering a retreat.
 Keep observations of actual movement, shots and survival separate from
 controller bookkeeping.
+
+## When a shot interrupts a retreat
+
+In a three-Adept drill two defenders moved at loop 152, attacked at 160
+and requested the same move at 168. The camera stayed on the fight and
+the batcher had 68 events left. The old destination was still in the
+duplicate filter. Both defenders kept attacking.
+
+[Interrupt.lean](Interrupt.lean) models one repeat inside the duplicate
+window. An immediate attack changes the active order for each selected
+unit. A queued or denied click preserves it. A fresh attempt still needs
+event budget and must pass the live order check. The proof assumes the
+action was admitted by the batcher. Actual game acceptance and movement
+are separate observations.
+
+Run `racket tools/verification/check-interrupt.rkt --strict` in a test
+snapshot. The checker exercises both move, attack, move and attack, move,
+attack across 256 cases. It varies selection overlap, queueing, budget
+at the middle and final clicks, and whether the live order already
+matches. At c232a278 five cases missed a move. They cover all the tested
+overlapping selections with an immediate paid shot, an available retry
+and no matching live order. These cases do not estimate game frequency.
+
+Clearing the old point on a paid shot and invalidating its exact
+signature for the affected tags brought all 256 cases into agreement.
+In two 960-loop worker raids the guards then moved 47 and 15 times
+instead of 26 and 11. Surviving workers dropped from 8 to 7 and 14 to 12.
+Keep this contract experimental until the tactics controller can choose
+when to stand and fire. Reproduce with `tools/eval-loop/branch_drill.py`
+using `--adepts 3 --shade --from-release --guard-start front --horizon 960`
+and seeds 1873013 and 1155284125. Add `--guards-first` to measure
+survival when the enemy focuses the defenders.
 
 ## Squad withdrawal
 

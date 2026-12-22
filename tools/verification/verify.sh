@@ -3,16 +3,16 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
-  --strict) lock_args=(--strict) ;;
-  "") lock_args=() ;;
+  --strict) experiment_args=(--strict) ;;
+  "") experiment_args=() ;;
   *) echo "Usage: bash verify.sh [--strict]" >&2; exit 2 ;;
 esac
 failed=()
 for check in check-*.rkt; do
   args=()
-  if [[ $check == check-lock.rkt || $check == check-withdrawal.rkt ]]; then
+  if [[ $check == check-interrupt.rkt || $check == check-lock.rkt || $check == check-withdrawal.rkt ]]; then
     echo "$check is experimental. Use --strict to require agreement."
-    args=("${lock_args[@]}")
+    args=("${experiment_args[@]}")
   fi
   echo "Running $check"
   if ! racket "$check" "${args[@]}"; then
