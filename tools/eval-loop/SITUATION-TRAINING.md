@@ -3477,6 +3477,12 @@ Use the raw SC2 unit type ID for the replay build. The wait runs from the first 
 
 Ladder captures use the playable area as their coordinate system from loop zero. Keep full-map tracker positions and duel captures separate. An offset can change which tile a minimap click reaches. Compare the recorded command and its selection with the reconstructed proposals and admitted orders. Allow one more observation after the last decision to recover its recorded order. Use the actual replay for outcomes. A reconstruction can diverge even on the same build.
 
+### Can a worker evacuation interrupt an active Nova?
+
+For match 5209141 use the ladder procedure above with `--ladder-bot Mothman-P2 --race Protoss --side 2 --opponent widowfruit --start 0 --until 17616`. Trace attention from loop 17160. The first Mine is visible on the four-loop clock at 17408. Compare the first raid bid, the camera arrival, each worker group selected and the return to the Nova. Check Nova steering and delayed orders on the other front. In match 5216359 use Mothman-P2 against Mothman-X2 on side 1 through 20100. The workers have already received a Move before the Nova launches.
+
+The original replay lost ten Probes to three Mines. The scheduling test checks whether a remote selection fits between visits to the Nova. The local SC2 drill in `eval-loop/runtime/checks/impact-0745` separately applies those worker commands to a rebuilt mineral line. It cannot measure the cost of lost steering on the other front. Verify that the attacking player has Drilling Claws in the observed upgrades. The generic debug upgrade command omitted it on build 75689. Use a Factory Tech Lab with an Armory and confirm upgrade 122 before spawning Mines.
+
 ## Did the first exchange improve?
 
 Use two SC2 duel reports captured with `--capture-inputs` and a sibling `replays/` directory in each run. From the repo root, compare the saved observations before scheduling another batch.

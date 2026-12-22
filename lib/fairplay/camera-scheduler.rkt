@@ -1047,7 +1047,30 @@
                                                    (camera-bid-focus-x b)
                                                    (camera-bid-focus-y b)))
            b))
-       (define best-overall (car ranked))
+       (define (evac-ready? reg)
+         (define prev (camera-scheduler-focused-region-id sched))
+         (or (eq? reg 'nuke-evac)
+             (and (not (home-macro-or-base-region? prev))
+                  (not (routine-macro-glance-region? prev))
+                  (not (eq? prev 'raid-evac))
+                  (>= (- frame (hash-ref SCHED-LAST-EVAC-JUMP-HT sched -9999)) 112)))) ; governor-param: 5s between raid overrides
+       ;; Give the caster a normal visit before interrupting Nova tracking.
+       ;; A remote evacuation cannot select its workers until the camera arrives.
+       (define evacuation
+         (and (eq? (car ranked) best-onscreen)
+              (active-nova-ball-crisis-bid? best-onscreen)
+              (>= (camera-scheduler-nova-hold-since-frame sched) 0)
+              (>= (- frame (camera-scheduler-nova-hold-since-frame sched))
+                  FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)
+              (for/first ([b (in-list ranked)]
+                          #:when (and (memq (camera-bid-region-id b) '(raid-evac nuke-evac))
+                                      (camera-bid-urgent-crisis? b)
+                                      (> (camera-bid-salience b) (camera-bid-salience best-onscreen))
+                                      (evac-ready? (camera-bid-region-id b))
+                                      (not (in-fairplay-viewport? cx cy (camera-bid-focus-x b)
+                                                                 (camera-bid-focus-y b)))))
+                b)))
+       (define best-overall (or evacuation (car ranked)))
        (define bx (camera-bid-focus-x best-overall))
        (define by (camera-bid-focus-y best-overall))
        (define dist (fairplay-dist2d cx cy bx by))
@@ -1152,7 +1175,7 @@
           (define debounce-ok? (>= dt-last-jump FAIRPLAY-SPM-MIN-DT-LOOPS))
           (define timer-dwell-done? (>= frame (camera-scheduler-dwell-until-frame sched)))
           (define onscreen-nova-hold?
-            (and best-onscreen
+            (and (not evacuation) best-onscreen
                  (active-nova-ball-crisis-bid? best-onscreen)
                  (>= (camera-scheduler-nova-hold-since-frame sched) 0) ; governor-param: active Nova hold timer
                  (< (- frame (camera-scheduler-nova-hold-since-frame sched))
@@ -1236,16 +1259,7 @@
             (and (not onscreen-nova-hold?)
                  is-nova-crisis-jump?
                  (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
-          (define last-evac-jump-f (hash-ref SCHED-LAST-EVAC-JUMP-HT sched -9999)) ; governor-param: -9999 initial evac jump sentinel
-          (define prev-focused-reg (camera-scheduler-focused-region-id sched))
-          (define prev-is-macro-glance?
-            (or (home-macro-or-base-region? prev-focused-reg)
-                (routine-macro-glance-region? prev-focused-reg)))
-          (define evac-override-cd-ok?
-            (or (eq? best-reg 'nuke-evac)
-                (and (not prev-is-macro-glance?)
-                     (not (eq? prev-focused-reg 'raid-evac))
-                     (>= (- frame last-evac-jump-f) 112)))) ; governor-param: 112f (5.0s) cooldown between raid-evac crisis overrides; never yank mid-macro glance or re-jump raid-evac
+          (define evac-override-cd-ok? (evac-ready? best-reg))
           (define evac-crisis-override-ok?
             (and (not onscreen-nova-hold?)
                  is-evac-crisis-jump?

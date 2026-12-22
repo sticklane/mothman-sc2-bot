@@ -58,3 +58,41 @@
   (check-false (sent? (attack '()) unrelated))
   (check-true (sent? batch (click 40.0 50.0 '(100 101))))
   (check-true (sent? batch unrelated (click 39.0 51.0 '(101 102)))))
+
+(test-case "A remote evacuation gets a selection window during Nova flight"
+  (define miners (range 100 118))
+  (define actors
+    (cons (hasheq 'id 42 'type 'disruptor-phased 'x 30.0 'y 110.0 'hp 1 'max-hp 1)
+          (for/list ([tag miners])
+            (hasheq 'id tag 'type 'probe 'x 91.0 'y 40.0 'order-ability-id 298))))
+  (define (trial region urgent? score)
+    (define ctrl
+      (make-human-attention-controller #:initial-cam-x 30.0 #:initial-cam-y 110.0
+                                       #:profile (make-pro-fairplay-profile 'Protoss)))
+    (define moved '())
+    (define sent '())
+    (for ([frame (in-range 1600 1648 4)])
+      (define fp (build-frame-perception frame actors '() '() '() #:race 'Protoss))
+      (define orders
+        (if (and (pair? moved) (null? sent))
+            (list (make-intent-cmd #:source 'macro-scout #:priority 0
+                                   #:squad-or-group-id 'raid-evac-52
+                                   #:unit-tags miners #:ability-id 16 #:target-kind 'point
+                                   #:target-x 94.0 #:target-y 42.0))
+            '()))
+      (define response
+        (step-human-attention-controller!
+         ctrl fp frame orders
+         (list (camera-bid 'nova-ball 30.0 110.0 0.99 #t 50)
+               (camera-bid region 91.0 40.0 score urgent? 16))))
+      (define fb (fairplay-step-result-feedback response))
+      (when (fairplay-step-result-wire-camera-action response)
+        (set! moved (cons (list frame (attention-feedback-focused-region-id fb)) moved)))
+      (for ([cmd (fairplay-step-result-wire-unit-commands response)])
+        (check-equal? (sort (fairplay-unit-cmd-unit-tags cmd) <) miners)
+        (set! sent (cons frame sent))))
+    (list (reverse moved) sent))
+  (check-equal? (trial 'raid-evac #t 1.24) '(((1608 raid-evac) (1616 nova-ball)) (1612)))
+  (check-equal? (trial 'raid-evac #f 1.24) '(() ()))
+  (check-equal? (trial 'raid-evac #t 0.50) '(() ()))
+  (check-equal? (trial 'home-defense #t 1.24) '(() ())))
