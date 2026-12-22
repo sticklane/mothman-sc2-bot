@@ -112,6 +112,17 @@ function game(a,b) {
 }
 const loss=game(50,100)
 assert.equal(changedLeader(loss),true)
+const split=game(50,100)
+split.threats.sources.WidowMine.workers=2
+assert.equal(changedLeader(split,'workers'),true)
+assert.equal(changedLeader(split,'kills'),false)
+const shared=game(100,100)
+shared.threats.sources.WidowMine.workers=1
+assert.equal(changedLeader(shared,'workers'),false)
+assert.deepEqual(leaderDifferences([split,shared,loss],'workers'),[1,2])
+assert.deepEqual(leaderDifferences([split,shared,loss],'early'),[2,3])
+assert.match(compareLeaders([split,shared,loss],'workers'),/aria-pressed="true">Worker kills · 1 of 2/)
+assert.match(compareLeaders([loss],''),/disabled>Worker kills · 0 of 0/)
 assert.equal(changedLeader(game(100,100)),false)
 assert.equal(changedLeader({threats:{sources:{}}}),false)
 assert.equal(leaders(sources([loss]),'workers'),'None credited')

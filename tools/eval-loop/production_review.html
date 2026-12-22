@@ -9,6 +9,10 @@ summary,button{cursor:pointer}button{font:inherit;color:#74e5c6;background:#2434
 section{overflow:auto}table{overflow-wrap:normal;border-collapse:collapse;width:100%;text-align:left}td,th{padding:.55em;border-bottom:1px solid #354354}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:.6em;flex-wrap:wrap}p{max-width:85ch}
 .leaders{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:.5em}.leaders article{margin:0;border-left:3px solid #e29470}.leaders b{font-size:1.12rem}
+.comparisons{display:flex;flex-wrap:wrap;gap:.5em;margin:.5em 0}
+.comparisons button[aria-pressed=true]{background:#74e5c6;color:#142432}
+.comparisons button[aria-pressed=true]::after{content:" ×"}
+.comparisons button:disabled{opacity:.65;cursor:default}
 </style>
 <body><small>MOTHMAN / PRODUCTION REVIEW</small><main></main>
 <script>
@@ -95,9 +99,23 @@ function leaders(entries,k){
  if(!group.length)return 'None credited'
  return group.map(s=>unitName(s.name)).join(' / ')+' · '+group[0][k].toLocaleString('en-US')
 }
-function changedLeader(g){
- const {early,value:full}=gameTops(g)
- return early.length>0&&full.length>0&&!early.some(s=>full.includes(s))
+const comparisons={workers:'Worker kills',kills:'Total kills',early:'Resource losses before first base loss'}
+function changedLeader(g,k='early'){
+ const tops=gameTops(g)
+ return tops[k].length>0&&tops.value.length>0&&!tops[k].some(s=>tops.value.includes(s))
+}
+function leaderDifferences(rows,k){
+ const scored=rows.filter(g=>gameTops(g)[k].length&&gameTops(g).value.length)
+ return [scored.filter(g=>changedLeader(g,k)).length,scored.length]
+}
+function compareLeaders(rows,active){
+ const buttons=Object.entries(comparisons).map(([k,label])=>{
+  const [different,total]=leaderDifferences(rows,k)
+  return '<button data-compare="'+k+'" aria-pressed="'+(k===active)+'"'+(!different&&k!==active?' disabled':'')+'>'+label+' · '+different+' of '+total+'</button>'
+ })
+ return '<p>Which rankings point to a different enemy than total resource losses?</p>'+
+  '<div class="comparisons">'+buttons.join(' ')+'</div>'+
+  '<small>Choose a count to filter games. Both rankings need a known leader. Ties count as different only when no leader is shared.</small>'
 }
 function threats(rows,game){
  const entries=sources(rows)
@@ -105,7 +123,7 @@ function threats(rows,game){
  const cards=Object.entries(metrics).map(([k,title])=>'<article><small>'+title+'</small><br><b>'+(game?gameLeader(game,k,true):leaders(entries,k))+'</b></article>').join('')
  const cutoff=game?.threats?.first_base
  const scope=game?(cutoff==null?'No completed base lost. Early values cover the full game.':'First completed base lost at '+time(cutoff)+'.'+(changedLeader(game)?' The leading source changed after this loss.':'')):
-  rows.filter(changedLeader).length+' of '+rows.length+' selected perspectives had different leaders for early and total resource losses.'
+  ''
  const notes='Total kills count enemy last hits on paid units and buildings. Workers count once as units. Resource estimates add minerals and gas at build 75689 prices, including the parent of a morph. Free summons and unpriced victims are excluded. Mode changes are combined. Unknown sources are listed but cannot lead. Early counts stop before each player’s first completed base loss or cover the full game if none fell.'
  const excluded=game?'<p>Excluded victims · '+counts(game.threats.excluded)+'</p>':''
  const list=entries.map(s=>{
@@ -144,7 +162,6 @@ if(data.games){
  '<nav><input type="search" aria-label="Filter games" placeholder="Bot, match, killer, opening">'+['version','matchup','outcome'].map(k=>'<select aria-label="'+k+'"><option value="">All '+k+'s</option>'+[...new Set(games.map(g=>g[k]))].sort().map(v=>'<option>'+esc(v)+'</option>').join('')+'</select>').join('')+'<label><input type="checkbox" id="shared"> Shared Move before worker losses</label>'+
  '<label><input type="checkbox" id="halls"> Town hall lost without nearby worker deaths</label>'+
  '<label><input type="checkbox" id="uncredited"> Town hall lost by either side without enemy credit</label>'+
- '<label><input type="checkbox" id="changedLeader"> Different resource leader before first base loss</label>'+
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="uploaded"> Updated entries only, started after this bot’s latest upload</label>'+
@@ -167,7 +184,7 @@ if(data.games){
  '<label><input type="checkbox" id="minerals"> Sustained low minerals per worker</label>'+
  '<label><input type="checkbox" id="repairs"> At least five SCVs selected to repair one target in 10s</label>'+
  '<label><input type="checkbox" id="bunkers"> SCVs lost on repeated Bunker orders</label>'+
- '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><p id="totals"></p><div id="threats"></div><details id="compare"><summary>Compare recurring situations</summary>'+
+ '<label><input type="checkbox" id="redirects"> Shared destination change</label></nav><small>The shared Move filter requires one Move selecting at least five later worker casualties in a burst while a completed town hall was still alive. A flying Command Center also counts. Shared destination changes require at least two later casualties to share both Move orders.</small><div id="leaderComparison"></div><p id="totals"></p><div id="threats"></div><details id="compare"><summary>Compare recurring situations</summary>'+
  '<p>Groups use the filters above. Each bot perspective counts once per group, even across repeated contacts. Results describe the whole game. A raid names our attacking unit. Economy labels describe the observed Zerg opening when known.</p>'+
  '<input id="situation" type="search" aria-label="Find situations" placeholder="Role, site or unit"><div id="groups"></div></details>'+
  '<details><summary>Worst interval for worker losses</summary><p>Each perspective contributes the earliest interval with the most workers killed by the enemy across all sites. Intervals are fixed at 30 seconds except the last, which can be shorter. Army values show ours minus theirs. Select a value to inspect the fights and spending at that time. Missing samples are excluded from comparisons.</p>'+
@@ -264,6 +281,15 @@ if(data.games){
  const build=addFilter('Our recorded build','All builds',games.map(g=>g.build_tag).filter(Boolean))
  if(games.some(g=>!g.build_tag))build.add(new Option('Unknown build','?'))
  const panel=document.querySelector('#threats')
+ const ranking=document.querySelector('#leaderComparison')
+ let different=''
+ ranking.onclick=event=>{
+  const key=event.target.closest('button')?.dataset.compare
+  if(!key)return
+  different=different===key?'':key
+  update()
+  ranking.querySelector('[data-compare="'+key+'"]').focus({preventScroll:true})
+ }
  let leader=null
  panel.onclick=event=>{
   const button=event.target.closest('button')
@@ -276,7 +302,7 @@ if(data.games){
  if(Object.hasOwn(c.bots,requested))bot.value=requested
  function update(){
   const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
-  const rows=games.filter(g=>(!bot.value||g.name===bot.value)
+  const selected=games.filter(g=>(!bot.value||g.name===bot.value)
    &&(!leader||gameTops(g)[leader.metric].includes(leader.unit))
    &&(!build.value||(g.build_tag||'?')===build.value)
    &&(!document.querySelector('#shared').checked||g.shared_moves>0)
@@ -288,7 +314,6 @@ if(data.games){
    &&(!document.querySelector('#trains').checked||g.grouped_trains>0)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
-   &&(!document.querySelector('#changedLeader').checked||changedLeader(g))
    &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))
    &&(!document.querySelector('#obstacles').checked||g.obstacle_attacks>0)
    &&(!document.querySelector('#redirects').checked||g.shared_redirects>0)
@@ -307,6 +332,8 @@ if(data.games){
    &&(!document.querySelector('#repairs').checked||g.repair_peak>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.build_tag,g.enemy_build_tag,g.opening,g.map,...Object.keys(g.killers),...Object.keys(g.threats?.sources||{}).flatMap(k=>[k,k.replace(/([a-z])([A-Z])/g,"$1 $2")])].join(' ').toLowerCase().includes(q.toLowerCase()))
+  ranking.innerHTML=compareLeaders(selected,different)
+  const rows=different?selected.filter(g=>changedLeader(g,different)):selected
   panel.innerHTML=(leader?'<p>'+unitName(leader.unit)+' led in '+metrics[leader.metric].toLowerCase()+' · '+rows.length+' perspectives <button>Clear leader filter</button></p>':'')+threats(rows)
   compareSituations(rows)
   defenseTrends(rows)
