@@ -24,6 +24,12 @@ def summary(assets, spells):
                      f'{r["opening"]} · by {r["seconds"] // 60} min',
                      b["fielded"]/b["reached"], p["fielded"]/p["reached"],
                      b["reached"], p["reached"], b["fielded"], p["fielded"]])
+    for r in spells.get("outcomes", []):
+        b, p = r["bot"], r["pro"]
+        if min(b["games"], p["games"]) and b["kills"] + p["kills"]:
+            rows.append([r["matchup"], "early", r["caster"], r["opening"],
+                         b["successful"]/b["games"], p["successful"]/p["games"],
+                         b["games"], p["games"], b["successful"], p["successful"]])
     for r in spells["rows"]:
         b, p = r["bot"], r["pro"]
         if not r["support"]:

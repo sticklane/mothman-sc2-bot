@@ -15,6 +15,7 @@ def compare(index, seconds=90, year=2025):
     window = round(seconds * FPS)
     samples = defaultdict(lambda: [[], []])
     examples = {}
+    kills = defaultdict(list)
     for cohort, games in enumerate([index["games"], index["pro"]["games"]]):
         by_side = {(g["key"], g["side"]): g for g in games} if cohort else {}
         for g in games:
@@ -45,9 +46,23 @@ def compare(index, seconds=90, year=2025):
                                                evidence=evidence, caster_from=origin[0] if origin else "selection")
             for caster, first in starts.items():
                 if first + window <= g["end"]:
-                    samples[g["matchup"], g["opening"], caster][cohort].append(used[caster])
+                    key = g["matchup"], g["opening"], caster
+                    samples[key][cohort].append(used[caster])
+                    # Count a worker once per last hit. The outcome belongs to
+                    # the entire unit type, never to a particular spell order.
+                    kills[key, cohort].append(sum(
+                        workers for tick, _, workers, *_ in own.get("events", {}).get(caster, ())
+                        if first <= tick < first + window
+                    ))
     rows = []
-    for key, pair in samples.items():
+    outcomes = []
+    for key, pair in sorted(samples.items()):
+        outcome = dict(zip(("matchup", "opening", "caster"), key))
+        for cohort, name in enumerate(("bot", "pro")):
+            values = kills[key, cohort]
+            outcome[name] = dict(games=len(values), kills=sum(values),
+                                 successful=sum(n > 0 for n in values))
+        outcomes.append(outcome)
         for label in set().union(*pair[0], *pair[1]):
             ability, aim = label
             row = dict(zip(("matchup", "opening", "caster"), key), ability=ability, target=aim)
@@ -64,7 +79,7 @@ def compare(index, seconds=90, year=2025):
             rows.append(row)
     rows.sort(key=lambda r: (-abs(r["pro_minus_bot"] or 0) * r["support"],
                              r["matchup"], r["opening"], r["caster"], r["ability"], str(r["target"])))
-    return dict(seconds=seconds, pro_from=year, rows=rows)
+    return dict(seconds=seconds, pro_from=year, rows=rows, outcomes=outcomes)
 
 
 if __name__ == "__main__":

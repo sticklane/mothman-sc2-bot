@@ -80,3 +80,16 @@ class SpellReviewTests(unittest.TestCase):
         self.assertEqual(events[0][2], "Oracle")
         self.assertEqual(events[0][9], "ability")
         self.assertEqual(events[1][2], "Unknown")
+
+    def test_first_worker_outcome_includes_zero_and_excludes_window_end(self):
+        g = dict(matchup="PvZ", opening="Hatchery first", end=2116,
+                 spells={"commands": True, "events": []}, key="1-1",
+                 attacks={"seen": {"Oracle": [100]}, "events": {"Oracle": [
+                     [99, 50, 1, 1], [100, 100, 2, 2], [2116, 50, 1, 1]]}})
+        empty = dict(g, attacks={"seen": {"Oracle": [100]}})
+        pro = dict(g, key="p", side=1, year=2025, seen={"Queen": [2]})
+        other = dict(pro, side=2, matchup="ZvP", **g["attacks"])
+        index = dict(games=[g, empty, dict(g, end=2115)], pro={"games": [pro, other]})
+        r = next(row for row in compare(index)["outcomes"] if row["caster"] == "Oracle")
+        self.assertEqual(r["bot"], dict(games=2, kills=2, successful=1))
+        self.assertEqual(r["pro"], dict(games=1, kills=2, successful=1))
