@@ -5,7 +5,7 @@
 body{overflow-wrap:anywhere;margin:3% auto;width:min(1160px,94%);font:16px/1.55 system-ui;color:#e1edf3;background:#101820}
 a,summary,.WIN{color:#74e5c6}.LOSS{color:#ffac8f}h1{font-size:clamp(1.45rem,5vw,2rem);line-height:1.15}b{color:white}
 small{color:#adbed0}article,details{background:#192835;padding:.8em;margin:.45em 0;border-radius:.45em}
-summary{cursor:pointer}input,select{box-sizing:border-box;max-width:100%;padding:.55em;font:inherit;color:inherit;background:#243448;border:1px solid #567}
+summary,button{cursor:pointer}button{font:inherit;color:#74e5c6;background:#243448;border:1px solid #567;border-radius:.3em;padding:.35em .65em}input,select{box-sizing:border-box;max-width:100%;padding:.55em;font:inherit;color:inherit;background:#243448;border:1px solid #567}
 section{overflow:auto}table{overflow-wrap:normal;border-collapse:collapse;width:100%;text-align:left}td,th{padding:.55em;border-bottom:1px solid #354354}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:.6em;flex-wrap:wrap}p{max-width:85ch}
 .leaders{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:.5em}.leaders article{margin:0;border-left:3px solid #e29470}.leaders b{font-size:1.12rem}
@@ -20,18 +20,19 @@ const counts=c=>Object.entries(c).sort((a,b)=>b[1]-a[1]).map(([k,v])=>esc(k)+' �
 const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></section>'
 const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
 const buildLabel=tag=>tag?esc(tag):'Unknown build'
-const metrics={units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss'}
+const metrics={kills:'Total kills',units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss'}
 const unitName=k=>k==='?'?'Unknown source':esc(k.replace(/([a-z])([A-Z])/g,'$1 $2'))
 function sources(rows){
  const totals=new Map()
  for(const g of rows){
   const group=Object.entries(g.threats?.sources||{})
-  const high=Math.max(0,...group.filter(([name])=>name!=='?').map(([,s])=>s.value))
+  const best=gameTops(g)
   for(const [name,s] of group){
-   if(!totals.has(name))totals.set(name,{name,games:0,top:0,units:0,value:0,workers:0,buildings:0,early:0})
+   if(!totals.has(name))totals.set(name,{name,games:0,tops:{},kills:0,units:0,value:0,workers:0,buildings:0,early:0})
    const entry=totals.get(name)
    entry.games++
-   if(name!=='?'&&s.value===high)entry.top++
+   entry.kills+=s.units+s.buildings
+   for(const k in metrics)if(best[k].includes(name))entry.tops[k]=(entry.tops[k]||0)+1
    for(const k of ['units','value','workers','buildings','early'])entry[k]+=s[k]
    if(!entry.peak||entry.peak.value<s.peak_value){
     const t=Math.min(s.peak,Math.max(0,Math.ceil(g.sec/30)-1)*30)
@@ -40,6 +41,23 @@ function sources(rows){
   }
  }
  return [...totals.values()].sort((a,b)=>b.value-a.value||a.name.localeCompare(b.name))
+}
+const topCache=new WeakMap()
+function gameTops(g){
+ if(!topCache.has(g)){
+  const entries=Object.entries(g.threats?.sources||{}).map(([name,s])=>({...s,name,kills:s.units+s.buildings}))
+  const tops={}
+  for(const k in metrics)tops[k]=leadingSources(entries,k).map(s=>s.name)
+  topCache.set(g,tops)
+ }
+ return topCache.get(g)
+}
+function frequency(entries){
+ const rows=entries.filter(s=>Object.keys(s.tops).length).sort((a,b)=>(b.tops.value||0)-(a.tops.value||0))
+ if(!rows.length)return ''
+ return '<details><summary>How often did each enemy type lead?</summary><p>Choose a count to see those games. A tie counts once for each leader. Games without a known kill in a category have no leader.</p>'+
+  table(['Enemy','Games with kills',...Object.values(metrics)],rows.map(s=>[unitName(s.name),s.games,...Object.keys(metrics).map(k=>
+   s.tops[k]?'<button data-unit="'+esc(s.name)+'" data-metric="'+k+'" aria-label="'+unitName(s.name)+' led in '+metrics[k]+' in '+s.tops[k]+' games">'+s.tops[k]+'</button>':'0')]))+'</details>'
 }
 function gameLeaders(g){
  const entries=sources([g])
@@ -55,9 +73,7 @@ function leaders(entries,k){
  return group.map(s=>unitName(s.name)).join(' / ')+' · '+group[0][k].toLocaleString('en-US')
 }
 function changedLeader(g){
- const entries=sources([g])
- const early=leadingSources(entries,'early')
- const full=leadingSources(entries,'value')
+ const {early,value:full}=gameTops(g)
  return early.length>0&&full.length>0&&!early.some(s=>full.includes(s))
 }
 function threats(rows,game){
@@ -67,18 +83,19 @@ function threats(rows,game){
  const cutoff=game?.threats?.first_base
  const scope=game?(cutoff==null?'No completed base lost. Early values cover the full game.':'First completed base lost at '+time(cutoff)+'.'+(changedLeader(game)?' The leading source changed after this loss.':'')):
   rows.filter(changedLeader).length+' of '+rows.length+' selected perspectives had different leaders for early and total resource losses.'
- const notes='Enemy last hits on paid units and buildings. Workers count as units. Resource estimates add minerals and gas at build 75689 prices, including the parent of a morph. Free summons and unpriced victims are excluded. Mode changes are combined. Unknown sources are listed but cannot lead. Early counts stop before each player’s first completed base loss or cover the full game if none fell.'
+ const notes='Total kills count enemy last hits on paid units and buildings. Workers count once as units. Resource estimates add minerals and gas at build 75689 prices, including the parent of a morph. Free summons and unpriced victims are excluded. Mode changes are combined. Unknown sources are listed but cannot lead. Early counts stop before each player’s first completed base loss or cover the full game if none fell.'
  const excluded=game?'<p>Excluded victims · '+counts(game.threats.excluded)+'</p>':''
  const list=entries.map(s=>{
   const {key,t,value}=s.peak
   const jump=game?Math.min(t,data.periods.at(-1).start):t
   const target=(game?'':esc(key)+'.html')+'#t'+jump
   const link='<a href="'+target+'">'+(game?'':esc(key.split('-')[0])+' · ')+time(jump)+'</a> · '+value
-  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games+' / '+s.top,s.units,s.buildings,s.workers,s.value,s.early,link]
+  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games,s.units,s.buildings,s.workers,s.value,s.early,link]
  })
  return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Check the engagement for the cause.</small>'+
+  (game?'':frequency(entries))+
   '<details id="sources"'+(game?' open':'')+'><summary>Enemy sources and their costliest interval</summary><p>'+notes+'</p>'+
-  table(['Enemy',game?'What we lost':'Games with kills / most value (ties included)','Units','Buildings','Workers','Resources','Early resources','Peak interval · cost'],list)+excluded+'</details>'
+  table(['Enemy',game?'What we lost':'Games with kills','Units','Buildings','Workers','Resources','Early resources','Peak interval · cost'],list)+excluded+'</details>'
 }
 if(data.games){
  const {games,coverage:c,errors,gaps}=data
@@ -219,11 +236,21 @@ if(data.games){
  const bot=addFilter('Our bot','All bots',Object.keys(c.bots))
  const build=addFilter('Our recorded build','All builds',games.map(g=>g.build_tag).filter(Boolean))
  if(games.some(g=>!g.build_tag))build.add(new Option('Unknown build','?'))
+ const panel=document.querySelector('#threats')
+ let leader=null
+ panel.onclick=event=>{
+  const button=event.target.closest('button')
+  if(!button)return
+  leader=button.dataset.unit?button.dataset:null
+  update()
+  panel.scrollIntoView()
+ }
  const requested=new URLSearchParams(location.search).get('bot')
  if(Object.hasOwn(c.bots,requested))bot.value=requested
  function update(){
   const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
   const rows=games.filter(g=>(!bot.value||g.name===bot.value)
+   &&(!leader||gameTops(g)[leader.metric].includes(leader.unit))
    &&(!build.value||(g.build_tag||'?')===build.value)
    &&(!document.querySelector('#shared').checked||g.shared_moves>0)
    &&(!document.querySelector('#recent')?.checked||Date.parse(g.time)>rollout)
@@ -253,7 +280,7 @@ if(data.games){
    &&(!document.querySelector('#repairs').checked||g.repair_peak>0)
    &&(!document.querySelector('#bunkers').checked||g.bunker_retries>0)
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.build_tag,g.enemy_build_tag,g.opening,g.map,...Object.keys(g.killers),...Object.keys(g.threats?.sources||{}).flatMap(k=>[k,k.replace(/([a-z])([A-Z])/g,"$1 $2")])].join(' ').toLowerCase().includes(q.toLowerCase()))
-  document.querySelector("#threats").innerHTML=threats(rows)
+  panel.innerHTML=(leader?'<p>'+unitName(leader.unit)+' led in '+metrics[leader.metric].toLowerCase()+' · '+rows.length+' perspectives <button>Clear leader filter</button></p>':'')+threats(rows)
   compareSituations(rows)
   defenseTrends(rows)
   document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Workers lost after group Moves '+rows.reduce((a,g)=>a+(g.move_losses||0),0)+' including '+rows.reduce((a,g)=>a+(g.move_losses_minute_left||0),0)+' with a minute left · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)

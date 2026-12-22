@@ -64,9 +64,11 @@ def report(game, side, start=0, end=None):
         "ticks": ticks,
         "value": len(ticks) * UNITS["Baneling"],
     }
+    for stats in losses["sources"].values():
+        stats["kills"] = stats["units"] + stats["buildings"]
     known = {k: v for k, v in losses["sources"].items() if k != "?"}
     leaders = {}
-    for key in ("units", "value", "workers", "early"):
+    for key in ("kills", "units", "value", "workers", "early"):
         high = max((v[key] for v in known.values()), default=0)
         leaders[key] = sorted(k for k, v in known.items() if high and v[key] == high)
     return dict(side=side, player=game["names"][side - 1], leaders=leaders, **losses)

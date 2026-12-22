@@ -91,9 +91,18 @@ assert.equal(changedLeader({threats:{sources:{}}}),false)
 assert.equal(leaders(sources([loss]),'workers'),'None credited')
 assert.equal(leaders(sources([loss]),'early'),'Widow Mine · 50')
 const both=sources([loss,game(100,100)])
-assert.equal(both.find(s=>s.name==='Viking').top,2)
-assert.equal(both.find(s=>s.name==='WidowMine').top,1)
+assert.equal(both.find(s=>s.name==='Viking').tops.value,2)
+assert.equal(both.find(s=>s.name==='WidowMine').tops.value,1)
 assert.equal(leaders(both,'value'),'Viking · 200')
+const buildings=game(50,100)
+buildings.threats.sources.WidowMine.buildings=2
+assert.deepEqual(gameTops(buildings).kills,['WidowMine'])
+assert.deepEqual(gameTops(buildings).units,['Viking'])
+assert.deepEqual(gameTops(buildings).workers,[])
+assert.deepEqual(gameTops(game(100,100)).value,['WidowMine','Viking'])
+assert.equal(leaders(sources([buildings]),'kills'),'Widow Mine · 4')
+assert.match(frequency(both),/data-unit="Viking" data-metric="value"[^>]*>2</)
+assert.doesNotMatch(frequency(both),/data-unit="[?]"|data-metric="workers"/)
 """,
             ],
             check=True,

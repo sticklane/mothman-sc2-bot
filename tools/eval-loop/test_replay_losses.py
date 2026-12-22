@@ -34,6 +34,7 @@ class ReplayLosses(unittest.TestCase):
         self.assertEqual(
             result["leaders"],
             {
+                "kills": ["Hellion", "WidowMine"],
                 "units": ["Hellion", "WidowMine"],
                 "value": ["SiegeTank"],
                 "workers": ["Hellion"],
@@ -42,6 +43,8 @@ class ReplayLosses(unittest.TestCase):
         )
         self.assertEqual(result["sources"]["?"]["units"], 1)
         self.assertNotIn("Marine", result["sources"])
+        self.assertEqual(result["sources"]["SiegeTank"]["kills"], 1)
+        self.assertEqual(report(game, 1, 24, 24)["leaders"]["kills"], ["SiegeTank"])
         self.assertEqual(report(game, 2)["leaders"]["workers"], ["Zergling"])
         self.assertEqual(report(game, 2, 24)["leaders"]["units"], [])
         with self.assertRaises(ValueError):
