@@ -25,6 +25,7 @@ const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+
 const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
 const buildLabel=tag=>tag?esc(tag):'Unknown build'
 const metrics={kills:'Total kills',units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss'}
+const bursts={peakKills:'kills',peakValue:'value',peakWorkers:'workers'}
 const unitName=k=>k==='?'?'Unknown source':esc(k.replace(/([a-z])([A-Z])/g,'$1 $2'))
 function sources(rows){
  const totals=new Map()
@@ -52,6 +53,10 @@ function gameTops(g){
   const entries=Object.entries(g.threats?.sources||{}).map(([name,s])=>({...s,name,kills:s.units+s.buildings}))
   const tops={}
   for(const k in metrics)tops[k]=leadingSources(entries,k).map(s=>s.name)
+  for(const [key,k] of Object.entries(bursts)){
+   const peaks=entries.map(s=>({name:s.name,amount:s.spans?.[k]?.amount||0}))
+   tops[key]=leadingSources(peaks,'amount').map(s=>s.name)
+  }
   topCache.set(g,tops)
  }
  return topCache.get(g)
@@ -75,6 +80,30 @@ function spanLink(g,name,k,local){
  else if(Math.floor(span.first/22.4)!==Math.floor(span.last/22.4))when+=' to '+time(span.last/22.4)
  return when+' · '+span.amount.toLocaleString('en-US')+(local?'<br>'+counts(span.victims):'')
 }
+function baseTiming(g,span){
+ const sec=g.threats.first_base
+ if(sec==null)return 'No completed base lost'
+ const tick=Math.round(sec*22.4)
+ const phase=span.last<tick?'Before':span.first>tick?'After':'During'
+ return phase+' first base loss ('+time(sec)+')'
+}
+function attackerPeaks(rows,name,k){
+ const ranked=rows.map(g=>({g,source:g.threats.sources[name]}))
+  .filter(r=>r.source?.spans?.[k])
+  .sort((a,b)=>b.source.spans[k].amount-a.source.spans[k].amount||b.g.id-a.g.id)
+ if(!ranked.length)return '<p>No credited losses for this metric.</p>'
+ return table(['Match','Bot','Result','Worst 10s or less','Victims in that span','Burst timing','Whole game'],ranked.map(({g,source})=>[
+  '<a href="'+esc(g.key)+'.html#sources">'+esc(g.id)+'</a>',esc(g.name)+' vs '+esc(g.enemy),esc(g.outcome),
+  spanLink(g,name,k,false),counts(source.spans[k].victims),baseTiming(g,source.spans[k]),k==='kills'?source.units+source.buildings:source[k]
+ ]))
+}
+function otherPeaks(g,k,local){
+ const key=Object.keys(bursts).find(key=>bursts[key]===k)
+ if(!key)return ''
+ const tops=gameTops(g)
+ return tops[key].filter(name=>!tops[k].includes(name)).map(name=>
+  '<br><small>Top 10s · '+unitName(name)+' · '+spanLink(g,name,k,local)+'</small>').join('')
+}
 function gameLeader(g,k,local){
  const names=gameTops(g)[k]
  if(!names.length)return 'None credited'
@@ -85,7 +114,7 @@ function gameLeader(g,k,local){
   const total=local?label:'<a href="'+esc(g.key)+'.html#sources">'+label+'</a>'
   const span=spanLink(g,name,k,local)
   return total+(span?'<br><small>Peak '+span+'</small>':'')
- }).join('<br>')
+ }).join('<br>')+otherPeaks(g,k,local)
 }
 function gameLeaders(g){
  return Object.entries(metrics).map(([k,title])=>title+' · '+gameLeader(g,k,false)).join('<br>')
@@ -100,21 +129,25 @@ function leaders(entries,k){
  return group.map(s=>unitName(s.name)).join(' / ')+' · '+group[0][k].toLocaleString('en-US')
 }
 const comparisons={workers:'Worker kills',kills:'Total kills',early:'Resource losses before first base loss'}
+const reference=k=>bursts[k]||'value'
 function changedLeader(g,k='early'){
  const tops=gameTops(g)
- return tops[k].length>0&&tops.value.length>0&&!tops[k].some(s=>tops.value.includes(s))
+ const total=tops[reference(k)]
+ return tops[k].length>0&&total.length>0&&!tops[k].some(s=>total.includes(s))
 }
 function leaderDifferences(rows,k){
- const scored=rows.filter(g=>gameTops(g)[k].length&&gameTops(g).value.length)
+ const scored=rows.filter(g=>gameTops(g)[k].length&&gameTops(g)[reference(k)].length)
  return [scored.filter(g=>changedLeader(g,k)).length,scored.length]
 }
 function compareLeaders(rows,active){
- const buttons=Object.entries(comparisons).map(([k,label])=>{
+ const buttons=labels=>Object.entries(labels).map(([k,label])=>{
   const [different,total]=leaderDifferences(rows,k)
   return '<button data-compare="'+k+'" aria-pressed="'+(k===active)+'"'+(!different&&k!==active?' disabled':'')+'>'+label+' · '+different+' of '+total+'</button>'
- })
+ }).join(' ')
  return '<p>Which rankings point to a different enemy than total resource losses?</p>'+
-  '<div class="comparisons">'+buttons.join(' ')+'</div>'+
+  '<div class="comparisons">'+buttons(comparisons)+'</div>'+
+  '<p>How often did the biggest ten-second burst and the full game have different leaders?</p>'+
+  '<div class="comparisons">'+buttons({peakKills:'Total kills',peakValue:'Resources lost',peakWorkers:'Workers killed'})+'</div>'+
   '<small>Choose a count to filter games. Both rankings need a known leader. Ties count as different only when no leader is shared.</small>'
 }
 function threats(rows,game){
@@ -279,9 +312,16 @@ if(data.games){
  }
  const bot=addFilter('Our bot','All bots',Object.keys(c.bots))
  const build=addFilter('Our recorded build','All builds',games.map(g=>g.build_tag).filter(Boolean))
+ const attacker=addFilter('Enemy with credited kills','All enemy types',games.flatMap(g=>Object.keys(g.threats?.sources||{}).filter(n=>n!=='?')))
  if(games.some(g=>!g.build_tag))build.add(new Option('Unknown build','?'))
  const panel=document.querySelector('#threats')
  const ranking=document.querySelector('#leaderComparison')
+ ranking.insertAdjacentHTML('afterend','<div id="attacks" hidden><h2></h2><label>Rank games by the biggest burst of <select>'+
+  Object.values(bursts).map(k=>'<option value="'+k+'">'+metrics[k].toLowerCase()+'</option>').join('')+
+  '</select></label><p>Each row covers one enemy type over at most ten seconds, across all locations. The full game rankings below still include every attacker.</p><div></div></div>')
+ const attacks=document.querySelector('#attacks')
+ const metric=attacks.querySelector('select')
+ metric.oninput=update
  let different=''
  ranking.onclick=event=>{
   const key=event.target.closest('button')?.dataset.compare
@@ -303,6 +343,7 @@ if(data.games){
  function update(){
   const [q,v,m,o]=[...document.querySelectorAll('input,select')].map(el=>el.value)
   const selected=games.filter(g=>(!bot.value||g.name===bot.value)
+   &&(!attacker.value||Object.hasOwn(g.threats?.sources||{},attacker.value))
    &&(!leader||gameTops(g)[leader.metric].includes(leader.unit))
    &&(!build.value||(g.build_tag||'?')===build.value)
    &&(!document.querySelector('#shared').checked||g.shared_moves>0)
@@ -334,6 +375,11 @@ if(data.games){
    &&(!v||g.version===v)&&(!m||g.matchup===m)&&(!o||g.outcome===o)&&[g.id,g.name,g.enemy,g.build_tag,g.enemy_build_tag,g.opening,g.map,...Object.keys(g.killers),...Object.keys(g.threats?.sources||{}).flatMap(k=>[k,k.replace(/([a-z])([A-Z])/g,"$1 $2")])].join(' ').toLowerCase().includes(q.toLowerCase()))
   ranking.innerHTML=compareLeaders(selected,different)
   const rows=different?selected.filter(g=>changedLeader(g,different)):selected
+  attacks.hidden=!attacker.value
+  if(attacker.value){
+   attacks.querySelector('h2').innerHTML='Losses to '+unitName(attacker.value)
+   attacks.querySelector('div').innerHTML=attackerPeaks(rows,attacker.value,metric.value)
+  }
   panel.innerHTML=(leader?'<p>'+unitName(leader.unit)+' led in '+metrics[leader.metric].toLowerCase()+' · '+rows.length+' perspectives <button>Clear leader filter</button></p>':'')+threats(rows)
   compareSituations(rows)
   defenseTrends(rows)

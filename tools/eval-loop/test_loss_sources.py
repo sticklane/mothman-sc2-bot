@@ -150,6 +150,35 @@ assert.deepEqual(gameTops(game(100,100)).value,['WidowMine','Viking'])
 assert.equal(leaders(sources([buildings]),'kills'),'Widow Mine · 4')
 assert.match(frequency(both),/data-unit="Viking" data-metric="value"[^>]*>2</)
 assert.doesNotMatch(frequency(both),/data-unit="[?]"|data-metric="workers"/)
+function raid(id,n) {
+ const g=game(500,900)
+ Object.assign(g,{id,key:id+'-2',sec:90,name:'Us',enemy:'Them',outcome:'WIN'})
+ for(const [name,total,amount] of [['WidowMine',10,n],['Viking',12,4],['?',20,20]]){
+  Object.assign(g.threats.sources[name],{workers:total,units:total,spans:{
+   workers:{first:650,last:680,amount,victims:{Drone:amount}}
+  }})
+ }
+ return g
+}
+const big=raid(12,8),tie=raid(11,4),small=raid(10,2)
+assert.deepEqual(gameTops(big).peakWorkers,['WidowMine'])
+assert.deepEqual(gameTops(tie).peakWorkers,['WidowMine','Viking'])
+assert.deepEqual(leaderDifferences([big,tie,small,split],'peakWorkers'),[1,3])
+assert.match(gameLeader(big,'workers',true),/Viking · 12.*Top 10s · Widow Mine.*Drone × 8/)
+assert.match(gameLeaders(big),/Top 10s · Widow Mine.*12-2.html#t0.*12-2.html#t30/)
+assert.doesNotMatch(gameLeader(small,'workers',true),/Top 10s/)
+const ranked=attackerPeaks([small,loss,big,tie],'WidowMine','workers')
+assert.match(ranked,/12-2.html#sources.*Drone × 8.*11-2.html#sources.*10-2.html#sources.*Drone × 2/)
+assert.doesNotMatch(ranked,/42-1.html/)
+assert.match(attackerPeaks([big],'WidowMine','value'),/No credited losses/)
+const span=big.threats.sources.WidowMine.spans.workers
+assert.equal(baseTiming(big,span),'No completed base lost')
+big.threats.first_base=680/22.4
+assert.match(baseTiming(big,span),/^During/)
+big.threats.first_base=649/22.4
+assert.match(baseTiming(big,span),/^After/)
+big.threats.first_base=681/22.4
+assert.match(baseTiming(big,span),/^Before/)
 """,
             ],
             check=True,

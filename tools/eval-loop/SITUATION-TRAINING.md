@@ -3544,7 +3544,9 @@ Check the leaders for paid unit kills, estimated minerals plus gas lost includin
 
 For each source, `spans` gives the worst ten seconds or less for each metric. It records the first and last contributing game loops, amount and victims. The earliest span wins a tie. Empty metrics have no span. In the production review, follow a Peak link to the corresponding timeline. Check both links when the losses cross a timeline boundary. Expand the source table to find threats that never led the totals.
 
-Check location and attacker tags in the replay before turning a peak into a drill. One type may have been fighting at multiple bases. In match 5209141, Tanks led all three totals against Mothman-P2. Widow Mines still killed ten Probes from loops 17475 to 17545, before the first completed base fell.
+Use the ten-second comparison buttons to find games where the leader for a burst differs from the leader for the same metric over the whole game. Tied rankings count as different only if they have no leader in common. Choose an enemy type from **All enemy types** to rank its bursts even when it never led. Switch between kills, estimated resources and worker kills. The table shows the victims and when the burst happened relative to the first completed base loss. The rankings below it compare all enemy types in the selected games.
+
+Check location, attacker tags and prior orders before turning a peak into a drill. One type may have been fighting at multiple bases. In match 5209141, Tanks led all three totals against Mothman-P2. Widow Mines still killed ten Probes from loops 17475 to 17545, before the first completed base fell. In 5218347, all 23 Drones killed by two Mines at loops 31539 and 31542 had received an attack order on the same Marine at loop 31477. Test worker attack orders separately from evacuation routes.
 
 Check the victims before promoting a change. In a Zerg retreat drill, a Widow Mine killed 13 Zerglings on one route and seven Banelings on another. Estimated losses to the mine rose from 325 to 525. Check first changed orders, survival and whether the group completed its job. A last hit alone cannot show which decision caused the loss.
 
