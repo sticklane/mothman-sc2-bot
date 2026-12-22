@@ -4,7 +4,7 @@ import csv
 from collections import Counter, defaultdict
 from statistics import mean
 
-from choice_contacts import TECH, WINDOW
+from choice_contacts import BLINK_SIGNALS, TECH, WINDOW
 
 
 def complete_window(r):
@@ -58,6 +58,12 @@ def exchange_rows(groups):
                     "their_losses": r["after"]["deaths"][1],
                     "pro_losses": e["after"]["deaths"][0],
                     "pro_enemy_losses": e["after"]["deaths"][1],
+                    **{
+                        f"{prefix}{victim}_losses_{source}": after.get(source, [None, None])[i]
+                        for prefix, after in (("", r["after"]), ("pro_", e["after"]))
+                        for i, victim in enumerate(("own", "enemy"))
+                        for source in ("by_roster", "by_other", "by_unknown")
+                    },
                 }
 
 
@@ -87,7 +93,13 @@ def matched_report(out, rows):
         "|---|---:|---:|---|---:|---:|",
     ]
     for patch, pairs in sorted(groups.items()):
-        games = {e["game"] for _, peers in pairs for e in peers}
+        blink_pairs = [
+            (r, peers) for r, peers in pairs
+            if "stalker" in r.get("own", {})
+            and 87 in (r.get("own_ids") or [])
+            and "blink_orders" in r["evidence"]
+            and all("blink_orders" in e["decisions"] for e in peers)
+        ]
         for action in (
             "attack_order",
             "withdraw_order",
@@ -97,14 +109,19 @@ def matched_report(out, rows):
             "attack_move_attack",
             "hold_link",
             "mineral_redirect",
+            *sorted(BLINK_SIGNALS),
         ):
-            bot = mean(action in r["evidence"]["actions"] for r, _ in pairs)
+            sample = blink_pairs if action in BLINK_SIGNALS else pairs
+            if not sample:
+                continue
+            games = {e["game"] for _, peers in sample for e in peers}
+            bot = mean(action in r["evidence"]["actions"] for r, _ in sample)
             pro = mean(
                 mean(action in e["decisions"]["actions"] for e in peers)
-                for _, peers in pairs
+                for _, peers in sample
             )
             lines.append(
-                f"| {patch} | {len(pairs)} | {len(games)} | {action} | {bot:.1%} | {pro:.1%} |"
+                f"| {patch} | {len(sample)} | {len(games)} | {action} | {bot:.1%} | {pro:.1%} |"
             )
     return lines
 

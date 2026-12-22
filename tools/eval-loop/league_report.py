@@ -8,7 +8,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from choice_contacts import WINDOW
+from choice_contacts import BLINK_SIGNALS, WINDOW
 from choice_report import complete_window
 from drill_choices import group, local_file, review
 from drill_gallery import describe
@@ -69,10 +69,12 @@ def extract(directory, index):
                     "complete": bool(complete_window(item)),
                     "after": item["after"],
                     "actions": (item["evidence"] or {}).get("actions", []),
+                    "blink_orders": (item["evidence"] or {}).get("blink_orders"),
                     "peers": [
                         {
                             "patch": p["patch"],
                             "games": p["aligned"],
+                            "blink_decoded": p["blink_decoded"],
                             "flags": p["review"],
                             "examples": [
                                 (
@@ -80,6 +82,7 @@ def extract(directory, index):
                                     e["side"],
                                     e["tick"],
                                     e["decisions"]["actions"],
+                                    e["after"],
                                 )
                                 for e in p["examples"]
                                 if e["aligned"]
@@ -157,19 +160,22 @@ def shared_orders(a, b, *, later=False):
                         (w["front"], p["patch"], w["tick"] if later else None),
                         (
                             set(w["actions"]),
+                            p.get("blink_decoded", False),
                             {tuple(e[:3]): set(e[3]) for e in p["examples"]},
                         ),
                     )
 
     left = dict(matched(a))
-    for key, (other, peers) in matched(b):
+    for key, (other, other_blink, peers) in matched(b):
         if key not in left:
             continue
-        own, base = left[key]
+        own, own_blink, base = left[key]
         common = base.keys() & peers.keys()
         if len(common) < 3:
             continue
         for action in sorted(own ^ other):
+            if action in BLINK_SIGNALS and not (own_blink and other_blink):
+                continue
             votes = sum(action in base[k] for k in common)
             yield {
                 **({"tick": key[2]} if later else {}),

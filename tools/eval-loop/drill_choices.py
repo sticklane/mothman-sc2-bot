@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from choice_contacts import (
+    BLINK_SIGNALS,
     TECH,
     WINDOW,
     consequences,
@@ -450,10 +451,22 @@ def outcomes(rows):
     pairs = [s["after"]["deaths"] for s in rows]
     return {
         "games": len(pairs),
+        **{
+            key: (
+                [sum(r["after"][key][i] for r in rows) for i in (0, 1)]
+                if all(key in r["after"] for r in rows) else None
+            )
+            for key in ("by_roster", "by_other", "by_unknown")
+        },
         "own_deaths": sum(x for x, _ in pairs),
         "enemy_deaths": sum(y for _, y in pairs),
         "no_deaths": sum(x == y == 0 for x, y in pairs),
     }
+
+
+def blink_decoded(drill, peers):
+    # Older indexes lumped Blink in with unclassified orders.
+    return all("blink_orders" in (r["evidence"] or {}) for r in [drill, *peers])
 
 
 def action_comparison(drill, peers):
@@ -461,7 +474,10 @@ def action_comparison(drill, peers):
         return {}
     local = signals(drill)
     result = {}
-    for action in sorted(local.union(*(signals(s) for s in peers))):
+    actions = local.union(*(signals(s) for s in peers))
+    if not blink_decoded(drill, peers):
+        actions -= BLINK_SIGNALS
+    for action in sorted(actions):
         seen = [s for s in peers if action in signals(s)]
         unseen = [s for s in peers if action not in signals(s)]
         result[action] = {
@@ -546,6 +562,7 @@ def review(drill, index, coverage=None):
                 "arcs": angles,
                 "same_concurrency": len(same),
                 "aligned": len(close),
+                "blink_decoded": blink_decoded(drill, close),
                 "review": flags,
                 "comparison": decisions,
                 "examples": [

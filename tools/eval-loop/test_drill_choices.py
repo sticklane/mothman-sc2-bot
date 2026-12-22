@@ -3,9 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from choice_contacts import arc, consequences, evidence
+from choice_contacts import COMMAND, arc, consequences, decode, evidence
 from choice_report import ability_rows, matched_report, matched_windows
 from drill_choices import (
+    action_comparison,
     availability,
     compatible,
     decision_loop,
@@ -60,6 +61,55 @@ class ChoiceTests(unittest.TestCase):
             "after": {"products": [], "deaths": [0, 1]},
         }
 
+    def test_blink_replay_links(self):
+        tracker = [
+            {"_event": "SPlayerSetupEvent", "m_userId": i, "m_playerId": i + 1}
+            for i in range(2)
+        ]
+        for build, link in [(75689, 218), (92440, 220), (93333, 220)]:
+            events = [
+                {
+                    "_event": COMMAND,
+                    "_userid": {"m_userId": 0},
+                    "_gameloop": 10,
+                    "m_abil": {"m_abilLink": code, "m_abilCmdIndex": index},
+                    "m_data": {"TargetPoint": {"x": 4096, "y": 8192}} if point else {},
+                }
+                for code, index, point in [
+                    (link, 0, True), (link, 1, True), (link, 0, False), (689, 0, True)
+                ]
+            ]
+            orders = decode(tracker, events, build)
+            self.assertEqual([o[3] for o in orders], ["blink", "other", "other", "other"])
+            self.assertIsNone(decode(tracker, events, 123))
+
+    def test_blink_selection_and_return_fire(self):
+        team = {1: ("stalker", 0, 0), 2: ("stalker", 1, 0), 3: ("zealot", 2, 0)}
+        events = [
+            (5, 1, [1], "blink", None, (-4, 0)),
+            (5, 1, [2], "attack", None, (4, 0)),
+            (6, 1, [3], "attack", None, (4, 0)),
+            (6, 1, [2], "target", 99, None),
+            (7, 2, [4], "blink", None, (10, 0)),
+            (8, 1, [3], "blink", None, (10, 0)),
+        ]
+
+        def read(extra):
+            return evidence(team, self.foes, events + extra, 1)
+
+        self.assertEqual(read([])["actions"], ["attack_order", "single_blink_order"])
+        result = read([(9, 1, [2], "target", 4, None), (12, 1, [1, 2], "blink", None, (-5, 0))])
+        self.assertIn("attack_after_blink", result["actions"])
+        self.assertIn("group_blink_order", result["actions"])
+        self.assertEqual([o["local"] for o in result["blink_orders"]], [1, 2])
+        mixed = evidence(team, self.foes, [(1, 1, [1, 9], "blink", None, (5, 0))], 1)
+        self.assertEqual(mixed["actions"], [])
+        self.assertEqual(mixed["blink_orders"], [{"tick": 1, "local": 1, "selected": 2}])
+        drill = dict(self.d, evidence=result)
+        self.assertNotIn("single_blink_order", action_comparison(drill, [self.scene]))
+        peer = dict(self.scene, evidence=mixed)
+        self.assertIn("single_blink_order", action_comparison(drill, [peer]))
+
     def test_actors_and_targets(self):
         self.assertEqual(
             set(self.d["evidence"]["actions"]),
@@ -91,6 +141,20 @@ class ChoiceTests(unittest.TestCase):
             ["approach_order", "attack_order"],
         )
 
+    def test_loss_credit_uses_the_starting_rosters(self):
+        effects = [
+            (2, "kill", 1, 4, 1, 0, 0, None),
+            (3, "kill", 1, 7, 2, 0, 0, None),
+            (4, "kill", 1, None, 3, 0, 0, None),
+            (5, "kill", 2, 8, 4, 0, 0, None),
+            (6, "kill", 2, 1, 9, 0, 0, None),
+        ]
+        out = consequences(effects, 0, 2, self.ours, self.foes)
+        self.assertEqual(out["deaths"], [3, 1])
+        self.assertEqual(out["by_roster"], [1, 0])
+        self.assertEqual(out["by_other"], [1, 1])
+        self.assertEqual(out["by_unknown"], [1, 0])
+
     def test_follow_tags_and_ignore_other_front(self):
         effects = [
             (4, "kill", 1, 1, 7, 1, 1, None),
@@ -100,7 +164,8 @@ class ChoiceTests(unittest.TestCase):
         ]
         self.assertEqual(
             consequences(effects, 0, 1, self.ours, self.foes),
-            {"deaths": [0, 1], "products": [1526]},
+            {"deaths": [0, 1], "products": [1526], "by_roster": [0, 1],
+             "by_other": [0, 0], "by_unknown": [0, 0]},
         )
         pts = {
             100: {1: (1, "marine", 0, 0), 4: (2, "zealot", 6, 0), 8: (1, "scv", 0, 1)}
@@ -191,6 +256,25 @@ class ChoiceTests(unittest.TestCase):
                 records = list(csv.DictReader(stream))
         self.assertEqual([float(r["weight"]) for r in records], [0.5, 0.5, 1.0])
         self.assertEqual([r["game"] for r in records], ["a", "b", "b"])
+
+    def test_report_separates_outside_support_and_eligible_blink_windows(self):
+        after = {"deaths": [0, 1], "by_roster": [0, 0], "by_other": [0, 1],
+                 "by_unknown": [0, 0], "products": []}
+        signals = {"actions": [], "selected": 1, "arc": 30, "blink_orders": []}
+        peer = dict(self.scene, game="pro", tick=10, aligned=True, after=after, decisions=signals)
+        local = dict(
+            self.d, key="local", name="sample", start_verified=True, active_fronts=1,
+            front=1, tick=123, outcome="loss", after=after, comparable=True, own={"stalker": 2},
+            own_ids=[87], evidence=dict(signals, actions=["single_blink_order"]),
+            peers=[{"patch": "patch", "examples": [peer]}],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            lines = matched_report(Path(folder), [local, dict(local, own_ids=[])])
+            self.assertIn("| patch | 1 | 1 | single_blink_order | 100.0% | 0.0% |", lines)
+            with (Path(folder) / "exchanges.csv").open() as stream:
+                row = next(csv.DictReader(stream))
+        self.assertEqual(row["pro_enemy_losses_by_other"], "1")
+        self.assertEqual(row["enemy_losses_by_roster"], "0")
 
     def test_offer_order_and_receipt_stay_separate(self):
         row = {

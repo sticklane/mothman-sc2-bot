@@ -151,6 +151,15 @@ class LeagueTest(unittest.TestCase):
         other["windows"][0]["tick"] += 240
         self.assertFalse(list(shared_orders(base, other, later=True)))
 
+    def test_blink_requires_updated_indexes_on_both_sides(self):
+        left, right = sample("move", "abc"), sample("single_blink_order", "abc")
+        right["windows"][0]["peers"][0]["blink_decoded"] = True
+        self.assertEqual([r["action"] for r in shared_orders(left, right)], ["move"])
+        left["windows"][0]["peers"][0]["blink_decoded"] = True
+        self.assertEqual(
+            [r["action"] for r in shared_orders(left, right)], ["move", "single_blink_order"]
+        )
+
     def test_common_pro_actions(self):
         base = sample("move", "abcd")
         data = list(shared_orders(base, sample("attack", "bcde")))

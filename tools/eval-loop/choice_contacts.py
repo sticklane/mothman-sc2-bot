@@ -41,6 +41,12 @@ TECH = [
 ]
 
 
+# Replay ability links, distinct from SC2 API ability IDs. sc2reader 1.9.0
+# LotV data tables 70154/76114 and 89720/96883 bracket these builds.
+BLINK_LINKS = {75689: 218, 91115: 220, 92174: 220, 92440: 220, 93333: 220}
+BLINK_SIGNALS = {"single_blink_order", "group_blink_order", "attack_after_blink"}
+
+
 def decode(tracker, commands, build):
     """Map full selected tags to commands. Never guess a partial selection."""
     users = {}
@@ -76,6 +82,8 @@ def decode(tracker, commands, build):
         enemy = target.get("m_snapshotControlPlayerId") == 3 - side
         if enemy and (not ability or code == (attack, 0)):
             kind = "target"
+        elif point and build in BLINK_LINKS and code == (BLINK_LINKS[build], 0):
+            kind = "blink"
         elif point and code == (attack, 0):
             kind = "attack"
         elif point and (not ability or code == (move, 0)):
@@ -122,6 +130,7 @@ def evidence(actors, foes, events, side):
     approach = []
     away_orders = []
     seen = set()
+    blinks = []
     for tick, owner, tags, kind, target, point in events:
         if owner != side:
             if kind == "move" and any(
@@ -130,6 +139,15 @@ def evidence(actors, foes, events, side):
             ):
                 away_orders.append(tick)
             continue
+        if kind == "blink":
+            local = {k for k in tags if k in actors and actors[k][0] == "stalker"}
+            if local:
+                # A selection extending off this front is not evidence of a solo cast.
+                if len(tags) == 1:
+                    seen.add("single_blink_order")
+                elif len(local) >= 2:
+                    seen.add("group_blink_order")
+                blinks.append({"tick": tick, "local": len(local), "selected": len(tags)})
         for k in tags:
             if k not in actors:
                 continue
@@ -139,6 +157,10 @@ def evidence(actors, foes, events, side):
             histories[k].append((tick, kind))
             if kind in ("target", "attack"):
                 seen.add("attack_order")
+                # Count renewed orders anywhere on this Stalker line. This
+                # does not establish that a Blink landed or a weapon fired.
+                if blinks and blinks[0]["tick"] < tick and actors[k][0] == "stalker":
+                    seen.add("attack_after_blink")
             if kind == "hold":
                 seen.add("hold_link")
             if kind == "target":
@@ -178,6 +200,7 @@ def evidence(actors, foes, events, side):
                 seen.add("attack_move_attack")
     return {
         "actions": sorted(seen),
+        "blink_orders": blinks,
         "selected": len(histories),
         "actors": len(actors),
         "arc": arc(ours, enemy),
@@ -205,18 +228,38 @@ def front(pts, xy, side):
 def consequences(events, t, side, ours, theirs):
     # Follow the original tags even if they leave the starting radius.
     losses = [0, 0]
+    # Keep the side taking the loss as the index throughout. An absent
+    # killer tag is different from a known killer outside this front.
+    by_roster = [0, 0]
+    by_other = [0, 0]
+    by_unknown = [0, 0]
     products = set()
     for tick, kind, owner, actor, target, *_, name in events:
         if not t <= tick < t + WINDOW:
             continue
         if kind == "kill":
             if target in ours and owner == 3 - side:
-                losses[0] += 1
-            if target in theirs and owner == side:
-                losses[1] += 1
+                victim, opponents = 0, theirs
+            elif target in theirs and owner == side:
+                victim, opponents = 1, ours
+            else:
+                continue
+            losses[victim] += 1
+            if not actor:
+                by_unknown[victim] += 1
+            elif actor in opponents:
+                by_roster[victim] += 1
+            else:
+                by_other[victim] += 1
         elif kind == "product" and actor in ours and name in EFFECTS:
             products.add(EFFECTS[name])
-    return {"deaths": losses, "products": sorted(products)}
+    return {
+        "deaths": losses,
+        "by_roster": by_roster,
+        "by_other": by_other,
+        "by_unknown": by_unknown,
+        "products": sorted(products),
+    }
 
 
 def pro_file(task):
