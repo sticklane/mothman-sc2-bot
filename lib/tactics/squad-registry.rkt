@@ -12606,6 +12606,16 @@
                            (fl< sim-trade-ratio 0.78)))))) ; governor-param: <0.78x losing trade confirms parity collapse
        (define any-negative-slope-breakoff?
          (or offbase-negative-slope-breakoff? outer-base-negative-slope-breakoff?))
+       ;; A new route around a wall can end the previous withdrawal.
+       ;; Release it here so the squad view, verdict and movement agree.
+       ;; A target elsewhere does not make walking out of siege fire safe.
+       (define redirect-clear?
+         (and fortified-redirect-xy
+              (not eff-stealth-blocked?)
+              (not onbase-tank-sync-muster-hold?)
+              (not caster-retreat-latched?)
+              (not any-negative-slope-breakoff?)
+              (fl> entrenched-min-dist entrenched-req-clear)))
        (define cohort-retreat-latched?
          (let* ([latch-k (cons 'cohort-retreat-latch sid)]
                 [prev-v (hash-ref v-sweep-ht latch-k #f)]
@@ -12632,6 +12642,7 @@
                       cohort-retreat-eligible?
                       (not escaped-cleanly?)
                       (not pooled-recovered?)
+                      (not redirect-clear?)
                       (or (< frame prev-min-until) ; governor-param: >=112f minimum clean retreat dwell
                           (fl<= vanguard-enemy-dist prev-clear-r) ; physics: stay retreating while still inside fire ring
                           cohort-losing-siege-charge?
@@ -13361,8 +13372,7 @@
            ;; H3: Existential post-wipe / outnumbered survival disengage, 4.0s negative-slope cohort latch & >=2.5x own-base hold
            [(or early-wipe-disengage-active?
                 defend-outnumbered-disengage?
-                (and cohort-retreat-latched?
-                     (not (and fortified-redirect-xy (not eff-stealth-blocked?))))
+                cohort-retreat-latched?
                 (and global-army-dom-2.5x?
                      own-terr?
                      (not tank-line-suicide-hold?)
@@ -14059,12 +14069,14 @@
                (cond
                  [early-wipe-disengage-active? 'retreat]
                  [defend-outnumbered-disengage? defend-outnumbered-next-state]
+                 ;; Keep the alternate target, but only launch after the
+                 ;; withdrawal clears. Otherwise commit sends us right back.
+                 [cohort-retreat-latched? 'retreat]
                  [(and (eq? eff-rec 'commit)
                        fortified-redirect-xy
                        (not onbase-tank-sync-muster-hold?)
                        (not caster-retreat-latched?))
                   'commit]
-                 [cohort-retreat-latched? 'retreat]
                  [inner-regroup-parity-hold? 'stage]
                  [(or own-base-winning-or-equal? main-own-terr-pooled-winning?)
                   (if (and (eq? eff-rec 'commit) (not safety-hold-lock?) (not onbase-tank-sync-muster-hold?))

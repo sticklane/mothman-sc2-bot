@@ -125,6 +125,59 @@
   (test-suite
    "Wave 40 Lane 1 Squad Cohesion & Convoy Suite"
 
+(test-case "A new flank cannot alternate a withdrawing army between retreat and commit"
+  (for* ([gap '(10 11 12 13 14 15 16 18)] [tanks '(5 10)] [reserve? '(#t #f)])
+    (define reg (make-squad-registry))
+    (define bases (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                        (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define army (mk-many 'roach 10 105.0 100.0 1.2))
+    (define reserve (mk-many 'roach (if reserve? 10 0) 62.0 62.0 1.5))
+    (define allies (append (mk-many 'drone 44 34.0 34.0 2.0) army reserve))
+    (for ([u (in-list reserve)])
+      (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'reinforce-staging))
+    (for ([u (in-list army)])
+      (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army))
+    (define main (hash-ref (squad-registry-squads reg) 'main-army))
+    (set-squad-record-state! main 'commit)
+    (set-squad-record-state-entered-frame! main 15000)
+    (define wall (append (mk-many 'siege-tank-sieged tanks (+ 105.0 gap) 100.0 1.4)
+                         (mk-many 'marine 12 (+ 105.0 gap) 100.0 1.5)))
+    (define targets (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'command-center 120.0 50.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+    (define (observe frame units enemies buildings)
+      (define-values (views _n _h)
+        (step-squad-registry!
+         reg (build-frame-perception frame units bases enemies buildings
+                                     #:supply-used 96 #:supply-cap 130 #:race 'Zerg)
+         (mk-owm-summary frame 'Terran 27.0 1975.0 (hasheq 'orbital-command 2) 2) intent))
+      (define meta (hash-ref (squad-registry-tether-map reg) 0))
+      (define view (findf (lambda (v) (eq? (squad-view-id v) 'main-army)) views))
+      (list (squad-view-state view)
+            (and (memq 'main-army (hash-ref meta 'cohort-retreat-sids '())) #t)
+            (squad-record-state-entered-frame main)))
+    ;; The scouting update arrives one step into the retreat.
+    (define trace
+      (for/list ([frame (in-range 15040 15064 4)])
+        (observe frame allies wall (if (= frame 15040) '() targets))))
+    (define label (format "gap ~a, tanks ~a, reserve ~a" gap tanks reserve?))
+    (check-true (second (car trace)) label)
+    (for ([tick (in-list trace)] #:when (second tick))
+      (check-not-equal? (first tick) 'commit label))
+    ;; With no further inputs changing, neither state nor entry time should
+    ;; keep switching once the scouting update has been processed.
+    (check-equal? (cdr trace) (make-list 5 (second trace)) label)
+    (when (and (= gap 14) (= tanks 5) (not reserve?))
+      (check-equal? trace (make-list 6 '(retreat #t 15040)))
+      (define clear (for/list ([u (in-list allies)])
+                      (if (memq u army) (hash-update u 'x (lambda (x) (- x 6.0))) u)))
+      (check-equal? (observe 15156 clear wall targets) '(commit #f 15156))
+      (check-= (squad-record-objective-y main) 50.0 1.0))))
+
 (test-case "W40-1: Macro regroup-sup-floor holds 24..48-sup waves vs 115-sup enemy deathball until >=78 sup or >=184 total sup"
   (define nexuses-5
     (for/list ([bidx (in-range 5)])
@@ -1892,6 +1945,9 @@
     (define-values (svs-cn2 _nd-cn2 _hb-cn2) (step-squad-registry! reg-cn fp-cn2 #f intent-cn))
     (define main-cn2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cn2))
     (check-not-false main-cn2)
+    (check-false (memq 'main-army
+                       (hash-ref (hash-ref (squad-registry-tether-map reg-cn) 0)
+                                 'cohort-retreat-sids '())))
     (check-equal? (squad-view-state main-cn2) 'commit
                   "W48-OPEN-2: Pure melee Zerglings redirect to unprotected outer Nexus runby instead of Cannon wall")
     (check-true (< (abs (- (squad-record-objective-y msq-cn) 48.0)) 5.0)

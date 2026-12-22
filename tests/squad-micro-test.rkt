@@ -296,8 +296,11 @@
    (test-case "Retreat Blink checks the shared landing after grouping Stalkers"
      (define army (list (mk-unit 11 'stalker 100 99 #:z 12)
                         (mk-unit 12 'stalker 100 101 #:z 12)))
-     (define foes (list (mk-unit 31 'marine 104 100 #:z 12)))
-     (define (trial walk #:state [state (make-squad-ability-state)] #:frame [frame 14000])
+     (define ranged (list (mk-unit 31 'marine 104 100 #:z 12)))
+     (define closing (list (mk-unit 31 'zergling 104 99 #:z 12)
+                           (mk-unit 32 'zergling 104 101 #:z 12)))
+     (define (trial walk #:state [state (make-squad-ability-state)] #:frame [frame 14000]
+                    #:foes [foes closing])
        (define reg (make-squad-registry))
        (define sq (hash-ref (squad-registry-squads reg) 'main-army))
        (set-squad-record-state! sq 'retreat)
@@ -314,6 +317,8 @@
                  #:frame frame #:cam-x 100.0 #:cam-y 100.0 #:camera-fixated? #t
                  #:focused-squad-id 'main-army #:max-onscreen-batches 1 #:max-offscreen-batches 0)
                 (make-order-ledger) #:ally-upgrades '(blink))))
+     ;; A retreat on level ground without a melee threat saves Blink.
+     (check-equal? (trial #f #:foes ranged) '())
      (define plain (trial #f))
      (check-equal? (length plain) 1)
      (check-equal? (trial (lambda (_x _y) 1)) plain)
