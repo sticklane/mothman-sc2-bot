@@ -1,6 +1,6 @@
 #lang racket/base
 
-(require rackunit rackunit/text-ui racket/set
+(require rackunit rackunit/text-ui racket/set racket/list
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/perception/frame-perception.rkt"
@@ -9,7 +9,7 @@
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:offset-y [offset-y 0.0] #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
                 #:other-front? [other-front? #f] #:hall-hit? [hall-hit? #f] #:prior-offset [prior-offset #f]
-                #:flank? [flank? #f]
+                #:flank? [flank? #f] #:both-ends? [both-ends? #f]
                 #:scratch [scratch (make-hasheq)]
                 #:patch [patch #f] #:gathering [gathering 0]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
@@ -28,7 +28,7 @@
   (define bases (append halls defenses))
   (define workers
     (for/list ([i (in-range 12)])
-      (define loss (if (zero? i) damage 0))
+      (define loss (if (or (zero? i) (and both-ends? (= i 10))) damage 0))
       (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 40.0 (* 0.4 i))
             'hp (- hp (max 0 (- loss shield))) 'max-hp hp
             'shield (max 0 (- shield loss)) 'max-shield shield
@@ -68,6 +68,7 @@
            [(not hit?) (hasheqv)]
            [(and other-front? hall-hit?) (hasheqv 100 (- now age) 1100 (- now age) 200 now 201 now)]
            [other-front? (hasheqv 100 (- now age) 1100 (- now age))]
+           [both-ends? (hasheqv 100 (- now age) 110 (- now age))]
            [else (hasheqv 100 (- now age))])
      #:workers miners #:workers-by-id (frame-perception-ally-by-tag fp)
      #:non-tumor-ally-bldgs bases #:ally-units allies #:enemy-units enemies #:enemy-bldgs '()
@@ -1012,6 +1013,26 @@
    (test-case "A single base rotates only the worker being hit, before a death"
      (check-equal? (moved (breach)) '(100))
      (check-equal? (moved (breach #:enemy 'zealot #:count 1)) '(100)))
+   (test-case "Two wounded miners can leave on opposite sides of a raider"
+     (define (orders y #:scratch [scratch (make-hasheq)])
+       (breach #:enemy 'marine #:distance -1.0 #:offset-y y #:count 1
+               #:scratch scratch #:both-ends? #t))
+     (for ([y '(1.0 3.0)])
+       (define state (make-hasheq))
+       (define r (orders y #:scratch state))
+       (check-equal? (moved r) '(100 110))
+       (define moves
+         (filter (lambda (i) (= 16 (mld-intent-spec-ability-id i)))
+                 (mineral-line-defense-result-intents r)))
+       (check-equal? (length (remove-duplicates (map mld-intent-spec-squad-or-group-id moves))) 2)
+       (for ([v (in-list (mineral-line-defense-result-pending-raid-commits r))])
+         (define wid (vector-ref v 0))
+         (check-true (if (= wid 100) (< (vector-ref v 3) 40.0) (> (vector-ref v 3) 44.0)))
+         (check-true (negative? (vector-ref (hash-ref (hash-ref state 'v2-raid-evac-worker-ht) wid) 1)))))
+     ;; Both paths clear the Marine when it stands directly between them.
+     (define shared (orders 2.0))
+     (check-equal? (moved shared) '(100 110))
+     (check-equal? (length (mineral-line-defense-result-intents shared)) 1))
    (test-case "A trapped miner can gather through allies toward a clear patch"
      (define mp (hash 'id 401 'x 32.5 'y 40.5 'minerals 1500))
      (define (walk r)

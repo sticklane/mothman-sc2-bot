@@ -13,7 +13,7 @@
 ;; east. Vary the side of the attack without changing either base.
 (define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f]
                        #:defenders [defenders '()] #:expect-move? [expect-move? #t]
-                       #:pack [pack #f] #:observe [observe #f] #:split? [split? #f] #:wire [wire void])
+                       #:free-camera? [free? #t] #:pack [pack #f] #:observe [observe #f] #:split? [split? #f] #:wire [wire void])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
   (define bases
@@ -39,14 +39,15 @@
           'expansion-pads pads 'mineral-patches minerals 'ally-buildings bases
           'our-ground-bfs home 'map-grids (and home (hash 'our-ground-bfs home))
           'ally-units (append workers defenders) 'enemy-units '()))
-  (void (step-live-bot-runtime! rt obs))
+  (void (step-live-bot-runtime! rt obs #:free-camera? free?))
   (define targets
     (for*/list ([f (in-range 11020 (if observe 11236 11140) 4)]
                 #:do [(define scene (hash-set* obs 'frame f 'enemy-units (or pack enemies)
                                                'enemy-buildings (if building (list building) '())))]
                 [cmd (in-list
                       (fairplay-step-result-wire-unit-commands
-                       (hash-ref (step-live-bot-runtime! rt (if observe (observe rt f scene) scene))
+                       (hash-ref (step-live-bot-runtime! rt (if observe (observe rt f scene) scene)
+                                                           #:free-camera? free?)
                                  'fairplay-step-result)))]
                 #:when (= (fairplay-unit-cmd-ability-id cmd) 16)
                 #:do [(wire cmd)]
@@ -623,8 +624,13 @@
      (define exposed? (make-worker-route-check fp #f))
      (check-false (exposed? 35.0 40.0 35.0 104.0))
      (check-true (exposed? 35.0 40.0 36.0 105.0))
-     (for ([pt (in-list (escape-orders #f #:third? #t #:pack pack #:building cannon))])
-       (check-false (near? pt 35.0 104.0))))
+     ;; A direct command can take the exact safe crossing. The legacy
+     ;; minimap click rounds toward the cannon and must take another exit.
+     (for ([free? '(#t #f)])
+       (define pts (escape-orders #f #:third? #t #:pack pack #:building cannon #:free-camera? free?))
+       (for ([pt (in-list pts)])
+         (check-false (exposed? 35.0 40.0 (car pt) (cdr pt))))
+       (check-equal? (ormap (lambda (pt) (near? pt 35.0 104.0)) pts) free?)))
    (test-case "Trapped workers do not rejoin a rejected batch and move once an exit opens"
      (define open? #f)
      (define (observe rt f obs)
@@ -702,7 +708,7 @@
                           w))))
        (define pts
          (parameterize ([current-attention-observer inspect])
-           (escape-orders 30.0 #:observe observe)))
+           (escape-orders 30.0 #:observe observe #:free-camera? (not remote?))))
        (when remote? (check-true checked?))
        (check-false (near? (car pts) 90.0 40.0))
        (check-not-false (ormap (lambda (p) (near? p 90.0 40.0)) (cdr pts)))

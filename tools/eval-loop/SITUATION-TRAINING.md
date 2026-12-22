@@ -3927,6 +3927,8 @@ Measure offsets from the town hall. Positive x points away from the mineral line
 
 The dashboard compares the starting workers on minerals alongside worker losses and income in paired mineral defenses. It flags a nonstandard layout or a mismatch between workers seen at home and workers in the drill. "Start unverified" means the release observation is missing, incomplete or from a different loop. Keep these runs separate from verified starts when comparing outcomes.
 
+For single-line mineral defenses at the main, `defended_hall` tracks the starting town hall's health plus shields. A destroyed hall fails the drill. The economic score also cannot earn a pass when the hall took damage in the last two seconds, a ground attacker remains, and no surviving non-worker defender can hit any of the attackers. The dashboard flags that case as under fire. This is a conservative check at the time limit. It cannot predict the next volley or credit reinforcements after the window. Compare both builds with the same scorer and keep the raw mineral and worker totals.
+
 Wall breach drills with home workers start them gathering by default. Set `breach_mining` to false for an idle-worker control. Rerun both builds when comparing with an older idle start.
 
 Parallel production drills warm up the home workers separately from the combat groups. Set `worker_spawn` in the first fight's source to vary the worker count. The production exercises start 16 SCVs on minerals while four fights run elsewhere. The arena rotates the building offsets in quarter turns so positive y points away from the resource line. Inspect construction orders, `mining_end` and minerals collected. A full assignment at the start cannot show whether production pulled everyone off mining.

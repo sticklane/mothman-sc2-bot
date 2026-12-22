@@ -88,6 +88,15 @@ def mining_start(row, workers):
 def mining_summary(row, workers):
     minerals = row.get("minerals_gathered")
     parts = [mining_start(row, workers)]
+    hall = row.get("defended_hall")
+    if isinstance(hall, dict):
+        hp = hall.get("remaining")
+        if hall.get("status") == "destroyed":
+            parts.append("Town hall destroyed")
+        elif isinstance(hp, (int, float)):
+            parts.append(f"Town hall last seen with {hp:,.0f} HP including shields")
+        if hall.get("status") == "undefended_under_fire":
+            parts.append("Under fire with no armed defender able to respond")
     if isinstance(minerals, (int, float)):
         parts.append(f"{minerals:g} minerals gathered")
     if row.get("mining_uptime_basis") == "active-order":

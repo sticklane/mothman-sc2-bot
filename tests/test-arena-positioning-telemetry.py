@@ -863,6 +863,30 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
             self.assertEqual(a.mining_warmup_loops(case), 8)
             self.assertFalse(any(a.UNIT_IDS[u] in a.WORKER_IDS for u, *_ in case.p1_units))
 
+    def test_mining_alone_cannot_win_while_the_undefended_hall_is_falling(self):
+        a = self.arena
+        state = {"p1_orig_th_tag": 7}
+        hall = types.SimpleNamespace(tag=7, alliance=1, health=1000, shield=500)
+        raw = types.SimpleNamespace(units=[hall], event=types.SimpleNamespace(dead_units=[]))
+        def sample(loop):
+            a.sample_defended_hall(state, types.SimpleNamespace(raw_data=raw, game_loop=loop))
+            return state["defended_hall"]
+        worker = _mk_proto_unit(84, 0, 0)
+        stalker = _mk_proto_unit(74, 3, 0)
+        self.assertEqual(a.hall_defense_status(None, [], []), "unobserved")
+        self.assertEqual(sample(100)["initial"], 1500)
+        hall.shield = 400
+        row = sample(104)
+        self.assertEqual(row["last_damage"], 104)
+        self.assertEqual(a.hall_defense_status(row, [worker], [stalker]), "undefended_under_fire")
+        self.assertEqual(a.hall_defense_status(row, [worker, stalker], [stalker]), "standing")
+        self.assertEqual(a.hall_defense_status(row, [worker], []), "standing")
+        self.assertEqual(a.hall_defense_status(sample(152), [worker], [stalker]), "standing")
+        raw.units = []
+        self.assertEqual(sample(156)["remaining"], 1400)
+        raw.event.dead_units = [7]
+        self.assertEqual(a.hall_defense_status(sample(160), [worker], []), "destroyed")
+
     def test_mining_line_verifies_local_resources_and_worker_orders(self):
         a = self.arena
         def unit(tag, kind, side=3, target=None):

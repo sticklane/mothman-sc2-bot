@@ -7096,6 +7096,7 @@
      (define local-acted (make-hasheqv))
      (define cur-enemy-entries '())
 
+     (define field-fighters (make-hasheqv))
      (define (try-emit! b)
        (define b-sid (tactical-command-batch-squad-id b))
        (define raw-btags (tactical-command-batch-unit-tags b))
@@ -7124,11 +7125,23 @@
                             (let ([u (fp-ally-unit-by-tag fp t)])
                               (and u (compatible-weapon? u))))))
                  raw-btags))
+       ;; A secondary fight can expose a target to one defender while
+       ;; another is still crossing the map toward the assigned breach.
+       ;; Split the selection before either order claims tags or budget.
+       (define-values (local guards)
+         (if (and target (eq? b-sid 'home-defense) (global-tactical-budget? budget)
+                  (let-values ([(x y) (uh-xy target scx scy)]) (outside-intercept? x y)))
+             (partition
+              (lambda (tag)
+                (or (hash-ref field-fighters tag #f)
+                    (memq (uh-sym (fp-ally-unit-by-tag fp tag)) '(scv probe drone))))
+              eligible)
+             (values eligible '())))
        (define btags
          (if (eq? (tactical-command-batch-ability-sym b) 'urgent-retreat)
-             (artillery-retreat-tags fp sv eligible (tactical-command-batch-target-x b)
+             (artillery-retreat-tags fp sv local (tactical-command-batch-target-x b)
                                      (tactical-command-batch-target-y b))
-             eligible))
+             local))
        (define eff-b
          (if (= (length btags) (length raw-btags))
              b
@@ -7143,7 +7156,11 @@
          (for ([t (in-list btags)])
            (hash-set! local-acted t #t))
          (set! batches-rev (cons eff-b batches-rev))
-         (set! rem (- rem 1))))
+         (set! rem (- rem 1)))
+       (when (and (pair? guards) (positive? rem))
+         (try-emit-point! 'batch-attack-pos 'attack guards
+                          (squad-record-objective-x sq) (squad-record-objective-y sq)
+                          #:local-route? #t)))
 
      ;; A returning raider may be the only member on camera. Its local
      ;; fight must not send the entire defense group across the map.
@@ -7429,13 +7446,19 @@
      (define (intercept-contact? ee)
        (or (and (not (outside-intercept? (fp-entry-x ee) (fp-entry-y ee)))
                 (not (and secondary-raiders (hash-ref secondary-raiders (fp-entry-tag ee) #f))))
-           (fp-grid-ormap-within
-            (frame-perception-ally-all-grid fp) (fp-entry-x ee) (fp-entry-y ee)
-            16.0 ; physics: Tempest anti-air range plus weapon clearance
-            (lambda (ae d2)
-              (and (hash-ref sv-tag-set (fp-entry-tag ae) #f)
-                   (or (in-contact? ae ee d2) (in-contact? ee ae d2))))
-            #:include-bldgs? #f)))
+           ;; Remember which defenders are actually in weapon contact.
+           ;; A squad-wide yes would also pull distant guards off the raid.
+           (let ([contact? #f])
+             (fp-grid-for-each-within
+              (frame-perception-ally-all-grid fp) (fp-entry-x ee) (fp-entry-y ee)
+              16.0 ; physics: Tempest anti-air range plus weapon clearance
+              (lambda (ae d2)
+                (when (and (hash-ref sv-tag-set (fp-entry-tag ae) #f)
+                           (or (in-contact? ae ee d2) (in-contact? ee ae d2)))
+                  (set! contact? #t)
+                  (hash-set! field-fighters (fp-entry-tag ae) #t)))
+              #:include-bldgs? #f)
+             contact?)))
      (define th-18t-leash-active?
        (and (pair? own-bldg-pts-on) (fp-threatened-townhall-18t-leash? fp)))
      ;; Keep the same local threat set during transit and after the

@@ -114,7 +114,8 @@ class ReviewTest(unittest.TestCase):
                 "mining_uptime_pct": 81.2, "minerals_gathered": 450,
             }
             if arm == "candidate":
-                row.update(mining_uptime_basis="active-order", minerals_gathered=370,
+                row.update(defended_hall={"status": "undefended_under_fire", "remaining": 136.2},
+                           mining_uptime_basis="active-order", minerals_gathered=370,
                            idle_mineral_carriers_end=4, max_idle_cargo_loops=619)
             dest = self.root / arm
             dest.mkdir()
@@ -124,6 +125,8 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(html.count("81.2% mining orders"), 1)
         self.assertIn("4 idle with minerals at end", html)
         self.assertIn("619 loops", html)
+        self.assertIn("136 HP including shields", html)
+        self.assertIn("Under fire with no armed defender", html)
         self.assertEqual(html.count("Start unverified"), 2)
 
     def test_worker_start_uses_the_release_observation(self):

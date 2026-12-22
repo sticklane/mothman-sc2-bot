@@ -3113,11 +3113,15 @@
            (and (not clearing?) (escape-destination local-ws #:assess-rescue? (eq? race 'Protoss))))
          (define dx-tgt (and dst-xy (car dst-xy)))
          (define dy-tgt (and dst-xy (cdr dst-xy)))
-         (for ([w (in-list local-ws)] #:unless clearing?)
-           (define wid (hash-ref w 'id 0))
-           (when (> wid 0)
-             (reserve-evac-worker! wid tid)
-             (hash-remove! rel-def-ht wid)))
+         ;; A worker released by the defense squad during lost contact
+         ;; may have no evacuation order yet. Keep it out of saturation
+         ;; until we can confirm the withdrawal or plan another escape.
+         (for ([w (in-list local-ws)])
+           (define wid (hash-ref w 'id))
+           (if clearing?
+               (set-add! raid-evac-active-wset wid)
+               (reserve-evac-worker! wid tid))
+           (hash-remove! rel-def-ht wid))
          ;; A MOVE can stall in a crowd. Retry toward the same base with
          ;; a mineral walk only after a confirmed MOVE and a clear route.
          (define walk-batches (make-hasheq))
@@ -3643,17 +3647,17 @@
               (cond [(null? moving) (values '() #f)]
                     [spread? (air-exit-groups lone-air moving)]
                     [else (values (list moving) #f)]))
-            (for ([wounded-ws (in-list groups)] [index (in-naturals)])
+            (define nr (exact->inexact (length raiders-now)))
+            (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
+            (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
+            (define (route-rotation! wounded-ws index alternate?)
               (define flank (cond [(not fork?) 0] [(zero? index) 1] [else -1]))
-              (define nr (exact->inexact (length raiders-now)))
-              (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
-              (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
               ;; A lone miner can step out of a melee without abandoning
               ;; the mineral line. Aim away from the nearest attacker, even
               ;; when the rest of the pack is on the other side of the hall.
               (define contact
                 (and single-line? (null? (cdr wounded-ws))
-                     (andmap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now)
+                     (or alternate? (andmap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now))
                      (let ([w (car wounded-ws)])
                        (define near
                          (fp-grid-nearest raid-enemy-grid (hash-ref w 'x) (hash-ref w 'y)
@@ -3661,7 +3665,10 @@
                                           #:pred (lambda (ee)
                                                    (and (melee-raider? (fp-entry-sym ee))
                                                         (not (fp-entry-hallucination? ee))))))
-                       (and near (fp-entry-unit near)))))
+                       ;; On a separate escape, prefer a short step away
+                       ;; from the attacker over a distant shared shelter.
+                       (define threat (or near (and alternate? (threat-in-reach w))))
+                       (and threat (fp-entry-unit threat)))))
               (define dst-xy
                 (pick-raid-evac-dest tid thx thy mcx mcy
                                      (if contact (hash-ref contact 'x) rcx)
@@ -3673,6 +3680,7 @@
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
+              (define blocked '())
               (for ([w (in-list wounded-ws)])
                 (define wid (hash-ref w 'id 0))
                 (set-add! raid-evac-active-wset wid)
@@ -3683,10 +3691,11 @@
                                       (safe-fl (hash-ref w 'y thy) thy)
                                       dx-tgt dy-tgt)
                               3.5)
-                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec))
-                           (not (move-exposed? (hash-ref w 'x) (hash-ref w 'y)
-                                               dx-tgt dy-tgt #:escaping? #t)))
-                  (set! due-w (cons w due-w))))
+                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)))
+                  (if (move-exposed? (hash-ref w 'x) (hash-ref w 'y)
+                                     dx-tgt dy-tgt #:escaping? #t)
+                      (set! blocked (cons w blocked))
+                      (set! due-w (cons w due-w)))))
               (define on-vp-w
                 (if vp-fix-raid?
                     (filter (lambda (w)
@@ -3715,12 +3724,21 @@
                              ;; The selection batcher averages all point moves in a squad.
                              #:squad-or-group-id
                              (string->symbol
-                              (cond [fork? (format "raid-evac-~a-flank-~a" tid flank)]
+                              (cond [alternate? (format "raid-evac-~a-side-~a" tid index)]
+                                    [fork? (format "raid-evac-~a-flank-~a" tid flank)]
                                     [spread? (format "raid-evac-~a-~a" tid (escape-side lone-air (car wounded-ws)))]
                                     [else (format "raid-evac-~a" tid)]))
                              #:unit-tags wtags #:ability-id 16 #:target-kind 'point
                              #:target-x dx-tgt #:target-y dy-tgt)
-                            out-intents))))]
+                            out-intents)))
+              ;; A crossing can be clear from the group center and lethal
+              ;; from one edge. Recompute once from the blocked miners,
+              ;; keeping the original destination for the other workers.
+              (when (and (not alternate?) (pair? blocked)
+                         (< (length blocked) (length wounded-ws)))
+                (route-rotation! (reverse blocked) index #t)))
+            (for ([wounded-ws (in-list groups)] [index (in-naturals)])
+              (route-rotation! wounded-ws index #f))]
            [else (release-raid-base-workers! tid)]))))
 
      ;; Resolve local escapes before dispatch. A worker can be outside

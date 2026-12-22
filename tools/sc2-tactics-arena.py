@@ -2277,6 +2277,37 @@ class FocusEvidence:
         }
 
 
+def sample_defended_hall(state, obs):
+    """Track the actual starting hall separately from the spawned combat units."""
+    tag = state.get("p1_orig_th_tag")
+    if tag is None:
+        return
+    hall = next((u for u in obs.raw_data.units if u.tag == tag and u.alliance == 1), None)
+    if not hall and tag not in obs.raw_data.event.dead_units:
+        return
+    hp = float(hall.health + hall.shield) if hall else 0.0
+    row = state.setdefault("defended_hall", {"initial": hp, "remaining": hp, "last_damage": None})
+    if hp < row["remaining"]:
+        row["last_damage"] = int(obs.game_loop)
+    row["remaining"] = hp
+    row["loop"] = int(obs.game_loop)
+
+
+def hall_defense_status(row, defenders, attackers):
+    """A recent hit with no remaining escort leaves the defense unresolved."""
+    if not row:
+        return "unobserved"
+    if row["remaining"] <= 0:
+        return "destroyed"
+    last = row["last_damage"]
+    # Sample the last two seconds to include attacks between consecutive volleys.
+    if last is not None and row["loop"] - last <= 2 * 22.4:
+        guards = [u for u in defenders if u.unit_type not in WORKER_IDS]
+        if any(unit_attack_caps(u, attackers)[0] for u in attackers) and not side_can_damage_other(guards, attackers):
+            return "undefended_under_fire"
+    return "standing"
+
+
 def mining_line_start(obs, hall_pos, expected):
     """Check the owning player's actual mineral line at release, before retreat orders."""
     if not hall_pos:
@@ -4906,6 +4937,8 @@ def format_stream_jsonl_record(
         payload["non_combat_score"] = rec["non_combat_score"]
     if "net_econ_score" in rec:
         payload["net_econ_score"] = rec["net_econ_score"]
+    if "defended_hall" in rec:
+        payload["defended_hall"] = rec["defended_hall"]
     for key in ("runby_score", "enemy_workers_killed", "runby_first_lull", "runby_workers_after_lull"):
         if key in rec:
             payload[key] = rec[key]
@@ -8624,8 +8657,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             if scen.p2_worker_micro == "cooldown-weave-kite" and en_w_start > 0:
                                 kite_req_kills = max(1, en_w_start - 3)
                                 kite_wipe_ok = (enemy_workers_killed >= kite_req_kills)
+                            hall = dstate.get("defended_hall")
+                            hall_status = hall_defense_status(hall, *dstate["last_forces"])
                             passed_econ = (
-                                (net_econ >= scen.pass_net_econ_min)
+                                hall_status not in ("destroyed", "undefended_under_fire")
+                                and (net_econ >= scen.pass_net_econ_min)
                                 and (len(dstate["econ_cur_worker_tags"]) > 0)
                                 and (ko_winner_side != 2)
                                 and kite_wipe_ok
@@ -8643,6 +8679,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "net_econ_score": net_econ,
                                 "pass_net_econ_min": scen.pass_net_econ_min,
                             }
+                            if hall:
+                                econ_extra["defended_hall"] = dict(hall, status=hall_status)
                             if scen.paired_mining:
                                 econ_extra["mining_setup"] = dstate.get("mining_setup")
                             if scen.scout_depot and dstate.get("dual"):
@@ -10664,6 +10702,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if init_val_cmds:
                                                 await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=init_val_cmds)))
                                             if scen.scoring_mode == "mineral-defense":
+                                                dstate.pop("defended_hall", None)
+                                                if scen.use_main_base and not scen.p1_natural_units:
+                                                    sample_defended_hall(dstate, obs)
                                                 cur_cm = float(getattr(obs.score.score_details, "collected_minerals", 0.0)) if obs.HasField("score") else 0.0
                                                 dstate["econ_start_minerals"] = cur_cm
                                                 dstate["econ_cur_minerals"] = cur_cm
@@ -10865,6 +10906,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["pos_samples"].append(pos_f)
 
                                             if scen.scoring_mode == "mineral-defense":
+                                                if scen.use_main_base and not scen.p1_natural_units:
+                                                    sample_defended_hall(dstate, obs)
                                                 if obs.HasField("score"):
                                                     dstate["econ_cur_minerals"] = float(getattr(obs.score.score_details, "collected_minerals", dstate["econ_cur_minerals"]))
                                                 cur_ws = [u for u in p1u if u.unit_type in WORKER_IDS]
