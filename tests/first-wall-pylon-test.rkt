@@ -118,29 +118,50 @@
     (define core (hash-ref wall 'slot-2))
     (define (unit id type pt)
       (hash 'id id 'type type 'x (car pt) 'y (cdr pt) 'build-progress 1.0 'hp 100))
-    (define out
-      (step-live-bot-runtime!
-       rt (hash 'frame 2300 'race 'Protoss 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
-                'minerals 250 'gas 75 'supply-used 19 'supply-cap 23
-                'mineral-harvesters 16 'gas-harvesters 3
-                'base-x 32.5 'base-y 32.5 'natural-x 59.5 'natural-y 32.5
-                'nat-x 59.5 'nat-y 32.5 'enemy-x 132.5 'enemy-y 32.5
-                'map-width 160 'map-height 90 'map-grids grids 'mineral-patches patches
-                'expansion-pads '((32.5 . 32.5) (59.5 . 32.5) (132.5 . 32.5))
-                'ally-buildings (list base (unit 120 'pylon (hash-ref wall 'pylon))
-                                      (unit 121 'gateway (hash-ref wall 'slot-1))
-                                      (unit 127 'assimilator '(39.5 . 35.5)))
-                'ally-units (for/list ([i (in-range 19)])
-                              (unit (+ 200 i) 'probe (cons 30.0 (+ 29.0 (* i 0.4)))))
-                'enemy-buildings (list (unit 996 'hatchery '(132.5 . 32.5))
-                                       (unit 995 'spawning-pool '(128.5 . 32.5)))
-                'enemy-units (for/list ([i (in-range 6)])
-                               (unit (+ 1000 i) 'zergling (cons (+ 132.5 i) 32.5))))))
-    (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
-    (check-not-false (member 916 (map fairplay-unit-cmd-ability-id cmds)))
+    (define obs
+      (hash 'frame 2300 'race 'Protoss 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+            'minerals 250 'gas 75 'supply-used 19 'supply-cap 23
+            'mineral-harvesters 16 'gas-harvesters 3
+            'base-x 32.5 'base-y 32.5 'natural-x 59.5 'natural-y 32.5
+            'nat-x 59.5 'nat-y 32.5 'enemy-x 132.5 'enemy-y 32.5
+            'map-width 160 'map-height 90 'map-grids grids 'mineral-patches patches
+            'expansion-pads '((32.5 . 32.5) (59.5 . 32.5) (132.5 . 32.5))
+            'ally-buildings (list base (unit 120 'pylon (hash-ref wall 'pylon))
+                                  (unit 121 'gateway (hash-ref wall 'slot-1))
+                                  (unit 127 'assimilator '(39.5 . 35.5)))
+            'ally-units (for/list ([i (in-range 19)])
+                          (unit (+ 200 i) 'probe (cons 30.0 (+ 29.0 (* i 0.4)))))
+            'enemy-buildings (list (unit 996 'hatchery '(132.5 . 32.5))
+                                   (unit 995 'spawning-pool '(128.5 . 32.5)))
+            'enemy-units (for/list ([i (in-range 6)])
+                           (unit (+ 1000 i) 'zergling (cons (+ 132.5 i) 32.5)))))
+    (define (step state frame)
+      (hash-ref (step-live-bot-runtime! rt (hash-set state 'frame frame)) 'fairplay-step-result))
+    ;; The Gateway starts off screen and unbound. Train at first fixation,
+    ;; then return to the mineral line to select the builder.
+    (define initial (step obs 2300))
+    (check-equal? (fairplay-step-result-wire-unit-commands initial) '())
+    (check-not-false (fairplay-step-result-wire-camera-action initial))
+    (define production (step obs 2304))
+    (check-equal?
+     (for/list ([cmd (in-list (fairplay-step-result-wire-unit-commands production))]
+                #:when (= 916 (fairplay-unit-cmd-ability-id cmd)))
+       (fairplay-unit-cmd-unit-tags cmd))
+     '((121)))
+    (define paid
+      (hash-set* obs 'minerals 150 'supply-used 21 'ally-buildings
+                 (for/list ([b (in-list (hash-ref obs 'ally-buildings))])
+                   (if (= 121 (hash-ref b 'id))
+                       (hash-set* b 'busy? #t 'order-ability-id 916)
+                       b))))
+    (define cmds
+      (append-map (lambda (f) (fairplay-step-result-wire-unit-commands (step paid f)))
+                  '(2308 2312 2316)))
+    (check-false (member 916 (map fairplay-unit-cmd-ability-id cmds)))
     (check-true
      (for/or ([cmd (in-list cmds)])
        (and (= 16 (fairplay-unit-cmd-ability-id cmd))
+            (for/or ([tag (in-list (fairplay-unit-cmd-unit-tags cmd))]) (<= 200 tag 218))
             (<= (abs (- (car core) (fairplay-unit-cmd-target-x cmd))) 2.0)
             (<= (abs (- (cdr core) (fairplay-unit-cmd-target-y cmd))) 2.0))))))
 
