@@ -71,6 +71,36 @@ class TacticsTests(unittest.TestCase):
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
 
+    def test_passed_spell_can_have_a_cooldown_rejection(self):
+        row = scenario(
+            spell_verified=True,
+            p1_command_log=[
+                [192, 2346, 1, [7]], [224, 2346, 1, [9]],
+                [672, 2346, 6, [7]], [676, 2346, 1, [9]],
+                [680, 16, 1, [7]], [692, 2346, 1, [7]],
+                [704, 2346, 6, [9]], [720, 11, 6, [9, 7]],
+            ],
+            p1_ability_windows=[
+                {"loop": t, "groups": [{"available": ids, "actors": [[tag]]}]}
+                for t, ids, tag in [(672, [2346], 7), (676, [2346], 9),
+                                    (680, None, 7), (684, [2346], 7), (724, [2346], 7)]
+            ],
+        )
+        old = scenario(p1_order_samples=[{"ability": 11, "result": 6, "loop": 168}])
+        result, = self.pair(report(row), report(old))
+        self.assertTrue(result["metrics"]["spell_verified"])
+        self.assertIn("cooldown rejection", result["diagnostic"])
+        a, b, group = result["metrics"]["cooldown_rejections"]
+        self.assertEqual((a["previous_accepted"], a["offered_again"], a["retry"],
+                          a["retry_result"]), (192, 684, 692, 1))
+        self.assertIsNone(b["retry"])
+        self.assertIsNone(b["offered_again"])
+        self.assertNotIn("previous_accepted", group)
+        sample, = result["baseline_metrics"]["cooldown_rejections"]
+        self.assertTrue(sample["sampled"])
+        self.assertNotIn("retry", sample)
+        self.assertEqual(result["delta"], 0)
+
     def test_air_attack_checks_each_phase_without_requiring_visible_workers(self):
         row = dual_defense()
         row["elapsed_frames"] = 1124

@@ -27,7 +27,8 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
-         (only-in "../lib/tactics/disruptor-micro.rkt" disruptor-tracker-friendly-cooldown)
+         (only-in "../lib/tactics/disruptor-micro.rkt" disruptor-tracker-friendly-cooldown
+                  DISRUPTOR-NOVA-COOLDOWN-FRAMES)
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
@@ -158,6 +159,32 @@
    ;; --------------------------------------------------------------------------
    ;; 1. Friendly Purification Nova (`disruptor-phased`) Self-Splash Dodge
    ;; --------------------------------------------------------------------------
+   (test-case "A Nova begins cooling on execution, one loop after the decision"
+     (define st (make-squad-ability-state))
+     (define dis (mk-unit 1201 'disruptor 50.0 50.0))
+     (define enemies
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 2100 i) 'marine (+ 56.0 (* 0.7 (modulo i 2)))
+                  (+ 50.0 (* 0.7 (quotient i 2))))))
+     (define (fires? frame)
+       (define fp (build-frame-perception frame (list dis) '() enemies '() #:race 'Protoss))
+       (define budget
+         (make-default-fairplay-tactical-budget
+          #:frame frame #:cam-x 54.0 #:cam-y 52.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+       (define-values (batches _acted)
+         (step-squad-abilities! st fp
+                                (squad-view 'main-army 'commit '(1201) #f 50.0 50.0 3.0 #f)
+                                budget (make-order-ledger) #:max-batches 3))
+       (for/or ([b (in-list batches)])
+         (eq? (tactical-command-batch-ability-sym b) 'purification-nova)))
+     (define decision 192)
+     (define boundary (+ decision DISRUPTOR-NOVA-COOLDOWN-FRAMES))
+     (check-true (fires? decision))
+     (check-false (fires? boundary))
+     (check-equal? (disruptor-tracker-friendly-cooldown
+                    (squad-ability-state-disruptor-tracker st) 1201 (add1 boundary)) 0)
+     (check-true (fires? (+ boundary 4))))
+
    (test-case "Disruptor planning accounts for miners outside the squad"
      (define dis (mk-unit 1201 'disruptor 50.0 50.0))
      (define nova (hash-set (mk-unit 1202 'disruptor-phased 56.0 50.0 #:hp 1) 'unit_type 733))

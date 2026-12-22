@@ -3179,6 +3179,14 @@ Each contact follows the starting units of one fight through movement. Times cou
 
 Check `observed_before_first_order` for events that predate any recorded order to that group, including events visible on the same tick as the first order. A command can only affect later observations. Recheck the first changed command on identical inputs before attributing an improvement to a decision.
 
+## Check repeat casts
+
+Look for cooldown rejections in each run's `diagnostics.json` or the paired `comparison.json`. A drill can pass its spell requirement on the first cast, lose the second order and still win. Check `metrics.cooldown_rejections` and `baseline_metrics.cooldown_rejections` independently of the outcome. A sampled entry from an older report establishes that a rejection occurred. It cannot tell you how often.
+
+For a single caster the report shows the previous accepted single-unit order, the rejected order, the next observed offer before or at the next request, and that request's response. These are absolute game loops for the same unit tag and exact ability ID. An empty offer means there was no positive sample in that interval. A group response does not establish success for each caster. Use the recorded observations to confirm execution, targets and damage.
+
+Use `sc2-spl-sp03b-pvz-nova-recharge` to isolate the second Nova. It starts one Disruptor and an Observer against four burrowed Lurkers. Compare with the larger `sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra` fight. Drills requiring multiple casts query abilities every step and keep the fight running through quiet cooldowns until elimination or the scenario limit. Keep the cast count separate from how many Lurkers survived.
+
 ## Test an opening attack against a withdrawal
 
 After a regular targeted or rotating drill batch, check the matching folder under `runtime/order-trials`. The experiment keeps the frozen bot, opponent, map, seed and spawn. It substitutes one unqueued group command in an isolated fight against the scripted opponent. The replacement is either an attack toward the visible enemies or a move the same distance away. Neither policy controls later orders. The planned scenarios and running order go into `plan.json` before either side starts.

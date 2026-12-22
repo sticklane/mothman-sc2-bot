@@ -419,6 +419,67 @@ def _difference(report, row, base_report, base_row):
     return None
 
 
+def cooldown_rejections(row):
+    """Follow a rejected order only through the same actor and ability ID."""
+    commands = row.get("p1_command_log")
+    if commands is None:
+        # Older reports sample one request per ability and result. They
+        # establish presence, never the total count or retry history.
+        return [
+            {"ability": x["ability"], "loop": x["loop"], "sampled": True}
+            for x in row.get("p1_order_samples", [])
+            if x.get("result") == 6
+        ]
+    previous = {}
+    pending = {}
+    errors = []
+    for tick, ability, result, actors, *_ in commands:
+        for tag in actors:
+            key = (tag, ability)
+            if key in pending:
+                pending.pop(key).update(
+                    retry=tick, retry_result=result, retry_group_size=len(actors)
+                )
+            # A group receipt cannot establish the success of one caster.
+            if result == 1 and len(actors) == 1:
+                previous[key] = tick
+        if result != 6:  # SC2 ActionResult.Cooldown
+            continue
+        error = {"ability": ability, "loop": tick, "sampled": False, "actors": actors}
+        errors.append(error)
+        if len(actors) == 1:
+            actor_key = (actors[0], ability)
+            error.update(previous_accepted=previous.get(actor_key), retry=None)
+            pending[actor_key] = error
+    for error in errors:
+        if len(error["actors"]) != 1:
+            continue
+        tag = error["actors"][0]
+        # Queries run before commands. The retry tick can show an offer.
+        error["offered_again"] = next(
+            (
+                w["loop"]
+                for w in row.get("p1_ability_windows", [])
+                if w["loop"] > error["loop"]
+                and (error["retry"] is None or w["loop"] <= error["retry"])
+                for g in w["groups"]
+                if error["ability"] in (g["available"] or [])
+                and any(a[0] == tag for a in g["actors"])
+            ),
+            None,
+        )
+    return errors
+
+
+def _metrics(row):
+    if row is None:
+        return {}
+    result = {key: row[key] for key in METRICS if key in row}
+    if "p1_command_log" in row or "p1_order_samples" in row:
+        result["cooldown_rejections"] = cooldown_rejections(row)
+    return result
+
+
 def summarize(path, baseline=None):
     """Return per-scenario diagnostics and P1 points deltas (win 1, draw .5, loss 0).
 
@@ -435,6 +496,10 @@ def summarize(path, baseline=None):
         row, base_row = rows.get(sid), base_rows.get(sid)
         metadata = row if row is not None else base_row
         result, diagnostic = _verdict(report, row)
+        metrics = _metrics(row)
+        if metrics.get("cooldown_rejections"):
+            abilities = sorted({x["ability"] for x in metrics["cooldown_rejections"]})
+            diagnostic += " | cooldown rejection for " + ", ".join(map(str, abilities))
         base_result = None
         delta = None
         comparison = "no baseline"
@@ -467,12 +532,8 @@ def summarize(path, baseline=None):
                 "delta": delta,
                 "diagnostic": diagnostic,
                 "comparison": comparison,
-                "metrics": {
-                    key: row[key] for key in METRICS if row is not None and key in row
-                },
-                "baseline_metrics": {
-                    key: base_row[key] for key in METRICS if base_row is not None and key in base_row
-                },
+                "metrics": metrics,
+                "baseline_metrics": _metrics(base_row),
                 "provenance": provenance,
                 "baseline_provenance": base_provenance,
             }

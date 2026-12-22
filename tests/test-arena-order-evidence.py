@@ -22,6 +22,23 @@ def order(ability, *tags):
     return NS(HasField=lambda _: True, action_raw=raw)
 
 
+class TestRecast(unittest.TestCase):
+    def test_recharge_outlasts_quiet_timeout(self):
+        catalog = Path(arena.__file__).with_name("arena-scenarios.json")
+        cases = {s.id: s for s in arena.load_scenarios(str(catalog))}
+        original = cases["sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra"]
+        repeat = cases["sc2-spl-sp03b-pvz-nova-recharge"]
+        self.assertEqual(repeat.min_expected_casts, 2)
+        self.assertGreater(repeat.max_loops, 480 + 49)
+        self.assertEqual(arena.validate_scenarios([repeat]), [])
+        self.assertFalse(arena.quiet_stalemate(repeat, 400, 300, False))
+        self.assertTrue(arena.quiet_stalemate(original, 400, 300, False))
+        self.assertFalse(arena.quiet_stalemate(original, 400, 300, True))
+        self.assertFalse(arena.quiet_stalemate(original, 400, 12, False))
+        self.assertEqual(arena.combat_stop([object()], [], True, 100, True),
+                         ("ko_eliminated", 1))
+
+
 class TestDuelInputs(unittest.TestCase):
     def test_capture_records_proxy_payload_and_preserves_action_indices(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -184,6 +201,10 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.ev.tile_visibility(obs.raw_data, NS(x=-0.5, y=0)))
         obs.raw_data.map_state.visibility.data = b""
         self.assertIsNone(self.ev.tile_visibility(obs.raw_data, NS(x=4, y=5)))
+        for tick in (53, 57, 61):
+            obs.game_loop = tick
+            await self.ev.sample_choices(obs, rpc, None, protocol, recast=True)
+        self.assertEqual([w["loop"] for w in self.ev.ability_windows], [37, 53, 57, 61])
 
     def test_partial_response_does_not_assign_results_or_award_spell(self):
         self.ev.record(self.state, [order(3747, 31), order(23, 3, 4)], [1])

@@ -1567,8 +1567,11 @@
 ;; Squad callers defer this until the order passes camera and budget checks.
 (: record-disruptor-cooldown! (-> disruptor-tactical-tracker Integer Integer Void))
 (define (record-disruptor-cooldown! tr cid frame)
+  ;; SC2 executes a command on the loop after the observation. Starting
+  ;; cooldown on the decision loop makes the next cast one loop early,
+  ;; then a Cooldown rejection can cost an entire second recharge.
   (hash-set! (disruptor-tactical-tracker-friendly-casters tr)
-             cid (+ frame DISRUPTOR-NOVA-COOLDOWN-FRAMES)))
+             cid (+ (add1 frame) DISRUPTOR-NOVA-COOLDOWN-FRAMES)))
 
 (: caster-on-cooldown? (-> Any (Option disruptor-tactical-tracker) Integer Boolean))
 (define (caster-on-cooldown? u tr current-frame)

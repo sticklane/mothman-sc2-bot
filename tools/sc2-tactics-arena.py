@@ -693,14 +693,16 @@ class OrderEvidence:
             return None
         return pixels[y * width + x]
 
-    async def sample_choices(self, obs, rpc, ws, protocol):
+    async def sample_choices(self, obs, rpc, ws, protocol, *, recast=False):
         """Read the local game's ability list before the bot gets this observation.
 
         A ready actor still needs a legal target and a reason to cast. Missing
         query rows stay unknown. Group identical ability sets to limit report size.
         """
         tick = obs.game_loop
-        if self.ability_windows and tick - self.ability_windows[-1]["loop"] < 16:
+        # A single missed step at recharge can suppress the whole next cast.
+        interval = 1 if recast else 16
+        if self.ability_windows and tick - self.ability_windows[-1]["loop"] < interval:
             return
         actors = {u.tag: u for u in obs.raw_data.units if u.alliance == 1}
         if not actors:
@@ -1440,6 +1442,15 @@ def can_finish_survivors(attackers: list[Any], defenders: list[Any]) -> bool:
         weapon_can_hit(ground, air, int(d.unit_type), getattr(d, "is_flying", False))
         for d in defenders
     )
+
+
+def quiet_stalemate(scen, elapsed, quiet, live_wave):
+    # A repeated cast can take longer to recharge than the quiet timeout.
+    # Keep both arms on the same clock through the last projectile's flight.
+    # Eliminations and the scenario time limit still apply.
+    if scen.home_workers or live_wave or (scen.expected_abilities and scen.min_expected_casts > 1):
+        return False
+    return min(elapsed, quiet) >= STALEMATE_NO_DAMAGE_LOOPS
 
 
 def combat_stop(p1u: list[Any], p2u: list[Any], p2_is_dummy: bool,
@@ -10694,7 +10705,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                             if end_reason is None and scen.scoring_mode not in ("mineral-defense", "worker-runby", "non-combat"):
                                                 has_live_locust_wave = any(u.unit_type in (489, 693) for u in p2u)
-                                                if not scen.home_workers and fight_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and no_dmg_elapsed >= STALEMATE_NO_DAMAGE_LOOPS and not has_live_locust_wave:
+                                                if quiet_stalemate(scen, fight_elapsed, no_dmg_elapsed, has_live_locust_wave):
                                                     end_reason = "no_damage_stalemate"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "max_loops"
@@ -10748,7 +10759,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting" and not dstate["done"].is_set():
                                     await dstate["order_evidence"].sample_choices(
-                                        resp.observation.observation, rpc, sc2_ws, sc2api_pb2
+                                        resp.observation.observation, rpc, sc2_ws, sc2api_pb2,
+                                        recast=scenarios[dstate["scen_idx"]].min_expected_casts > 1,
                                     )
                                 payload = resp.SerializeToString()
                                 if capture is not None:
