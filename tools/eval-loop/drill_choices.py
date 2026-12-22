@@ -25,6 +25,7 @@ from clips import _streams
 from drill_comparison import UPGRADES, dice, role, unit
 from drill_gallery import TOOLS, arena, digest, save
 from interactions import form
+from league_practice import displaced_start
 from pair_events import extract, tag
 
 
@@ -256,6 +257,8 @@ def later_samples(item, pts, orders, effects, teams, start, end, units=None):
 def local_file(task):
     g, plan = task
     row = detail(g)
+    if row.get("win_type") == "invalid_setup" or displaced_start(row, plan):
+        return []
     path = Path(g["replay"])
     if digest(path) != g["sha"]:
         raise ValueError("Replay changed: " + g["key"])

@@ -36,6 +36,37 @@ class OpeningSiteTest(unittest.TestCase):
         terrain.is_pathable = lambda x, y, margin: False
         self.assertIs(terrain._find_open_site(8, 5, retreat_room=10, fallback=standard), standard)
 
+    def test_blocked_back_line_moves_both_sides_without_changing_next_drill(self):
+        terrain = arena.MapTerrainAnalyzer.__new__(arena.MapTerrainAnalyzer)
+        terrain.w, terrain.h, terrain.start_locs = 160, 176, []
+        original = arena.ArenaSite("open", 80, 88)
+        terrain.sites = {"open": original}
+        terrain.is_pathable = lambda x, y, margin=8: (x, y) != (91, 91)
+
+        def scenario(name):
+            return arena.SkirmishSpec("line", "Zerg", "Terran", "",
+                                      [("baneling", 11, 4, 2)], [(name, 7, 11, 3)])
+
+        line = scenario("marine")
+        moved = terrain.scenario_site(line)
+        self.assertNotEqual(moved, original)
+        self.assertEqual(terrain.resolve_spawn_point(line, "baneling", 4, 2),
+                         (moved.cx + 4, moved.cy + 2))
+        self.assertEqual(terrain.resolve_spawn_point(line, "marine", 11, 3),
+                         (moved.cx + 11, moved.cy + 3))
+        self.assertIs(terrain.scenario_site(scenario("medivac")), original)
+        self.assertIs(terrain.scenario_site(scenario("bunker")), original)
+
+    def test_displacement_uses_side_and_nearest_matching_type(self):
+        spec = arena.SkirmishSpec("line", "Zerg", "Zerg", "",
+                                  [("roach", 1, -14, 0), ("roach", 1, 14, 0)],
+                                  [("roach", 1, -14, 0)])
+        near = unit(1, arena.UNIT_IDS["roach"])
+        far = unit(2, arena.UNIT_IDS["roach"])
+        near.pos, far.pos = NS(x=66, y=88), NS(x=94, y=88)
+        check = arena.formation_check(spec, arena.ArenaSite("open", 80, 88), [far, near], [far])
+        self.assertEqual([(r["side"], r["distance"]) for r in check["displaced"]], [(2, 28)])
+
 
 class FightSnapshotsTest(unittest.TestCase):
     def test_first_observation_at_or_after_eight_seconds(self):

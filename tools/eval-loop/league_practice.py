@@ -7,10 +7,52 @@ import math
 from pathlib import Path
 
 
+def displaced_start(row, plan):
+    """Recover remote spawns in archived open fights from the first observation."""
+    if row.get("formation_check"):
+        return bool(row["formation_check"]["displaced"])
+    sample = (row.get("fight_snapshots") or {}).get("start")
+    center = row.get("arena_cx"), row.get("arena_cy")
+    if (
+        not plan
+        or not sample
+        or None in center
+        or plan.get("id") != row.get("id")
+        or plan.get("terrain", "open") != "open"
+        or plan.get("scoring_mode", "combat") != "combat"
+        or any(
+            plan.get(key)
+            for key in (
+                "use_main_base",
+                "use_p2_main_base",
+                "breach_anchor",
+                "allow_macro",
+                "p1_loaded_transports",
+                "p2_loaded_transports",
+                "p1_starter_buildings",
+                "p1_natural_units",
+                "p2_natural_units",
+                "fights",
+            )
+        )
+    ):
+        return False
+    for side in ("p1", "p2"):
+        positions = {}
+        for name, _, dx, dy in plan.get(side + "_units", []):
+            positions.setdefault(name, []).append((center[0] + dx, center[1] + dy))
+        for u in sample.get(side, []):
+            targets = positions.get(u["type"])
+            if targets and min(math.dist((u["x"], u["y"]), xy) for xy in targets) > 12:
+                return True
+    return False
+
+
 def status(row):
     if (
         row["end_reason"] in ("early_match_end", "error")
         or row["win_type"] == "invalid_setup"
+        or (row.get("formation_check") or {}).get("displaced")
     ):
         return "incomplete"
     if row["winner"] not in ("Mothman", "MicroDummy", "Draw"):
@@ -90,6 +132,10 @@ def entry(root, fixture, bot, now):
         and 0 < duration <= end - start + 0.001
     ):
         return None
+    if row.get("fight_snapshots") and not row.get("formation_check"):
+        [plan] = load(root / "case.json")["scenarios"]
+        if displaced_start(row, plan):
+            return None
     # The arena timer excludes worker startup and teardown. Conservatively
     # allow for the entire overhead at either end when merging workers.
     return row, (max(start, end - duration), min(end, start + duration))

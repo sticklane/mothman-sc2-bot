@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from league_practice import credit_league, register
+from league_practice import credit_league, displaced_start, register
 from scheduler import LANES, choose
 
 
@@ -102,6 +102,41 @@ class PracticeTests(unittest.TestCase):
         self.state["jobs"]["external"] = {"finished": 70, "exit_code": 1}
         self.game("B", 50, 80)
         self.check(10, now=90)
+
+    def test_remote_spawn_cannot_earn_practice_with_a_complete_roster(self):
+        plan = {"id": "one", "p1_units": [["marine", 4, 4, 0]]}
+        (self.case / "case.json").write_text(json.dumps({"scenarios": [plan]}))
+        first = {"p1": [{"type": "marine", "x": 5, "y": 2} for _ in range(4)]}
+        first["p1"][0]["x"] = 55
+        self.game("Mothman", 5, 15, fight_snapshots={"start": first})
+        self.check(0)
+        first["p1"][0]["x"] = 6
+        self.game("Mothman", 5, 15, fight_snapshots={"start": first})
+        self.check(27)
+
+    def test_archived_positions_use_the_right_side_and_layout(self):
+        plan = {
+            "id": "one",
+            "p1_units": [["marine", 4, 4, 0]],
+            "p2_units": [["marine", 1, 22, 0]],
+        }
+        first = {"p2": [{"type": "marine", "x": 27, "y": 2}]}
+        row = {
+            "id": "one",
+            "arena_cx": 5,
+            "arena_cy": 2,
+            "fight_snapshots": {"start": first},
+        }
+        self.assertFalse(displaced_start(row, plan))
+        first["p2"][0]["x"] = 9
+        self.assertTrue(displaced_start(row, plan))
+        self.assertFalse(displaced_start(row, dict(plan, use_main_base=True)))
+        self.assertFalse(displaced_start(row, dict(plan, fights=[{}])))
+        self.assertFalse(displaced_start(row, dict(plan, terrain="high-ground-ramp")))
+        self.assertFalse(displaced_start(row, dict(plan, id="another")))
+        self.assertFalse(
+            displaced_start(dict(row, formation_check={"displaced": []}), plan)
+        )
 
     def test_no_failed_or_unpaired_time(self):
         self.game("A", 18, 30, p1_start_xy=[2, 5])

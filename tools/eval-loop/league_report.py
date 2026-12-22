@@ -13,7 +13,7 @@ from choice_report import complete_window
 from drill_choices import group, local_file, review
 from drill_gallery import describe
 from drill_league import BASE, digest, load, write
-from league_practice import comparable, status, verdict
+from league_practice import comparable, displaced_start, status, verdict
 
 
 def extract(directory, index):
@@ -64,6 +64,10 @@ def extract(directory, index):
         [replay] = (directory / "replays").glob("*.SC2Replay")
         clip = describe(path, report, row, replay, {})
         [plan] = load(directory.parent / "case.json")["scenarios"]
+        if displaced_start(row, plan):
+            summary["win_type"] = "invalid_setup"
+            summary["setup_error"] = "displaced formation"
+            return summary
         for item in local_file((clip, plan)):
             outcome = review(item, index)
             summary["windows"].append(

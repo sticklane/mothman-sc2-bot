@@ -1523,6 +1523,20 @@ Each exercise puts one bot in one SC2 game. The scripted opponent has an indepen
 Use `sites.csv` to check which groups received a unit target or a point order within their own site. An order can include multiple groups and still have a local target for one group. A weapon can fire automatically without any order. The peak counts how many groups took damage or lost a unit within the same 22-loop window, on either side. A low peak can reflect early withdrawal. Keep these trials in the results. The CSV export rejects missing exercises, duplicate results, changed provenance and invalid setups.
 
 
+### Check where both armies appeared
+
+In an open field, the ends of a formation can land on a cliff even when the center is clear. SC2 may then create the right number of units on a distant part of the map. The arena checks the ground around each planned spawn for ordinary mobile combat drills. When a spawn is blocked it looks for another site for both armies together.
+
+Inspect the recorded center and any displaced units before scoring a run.
+
+```sh
+jq '.scenarios[] | select(.formation_check) | {id, win_type, formation_check}' "$study/result.json"
+```
+
+A unit more than 12 tiles from every planned spawn for its side and type triggers `invalid_setup`. The threshold allows normal packing. Smaller shifts, missing units and two groups of the same type appearing together can escape this check. Check the first owner observations in `fight_snapshots.start` for close comparisons. The league report and practice accounting also check older records with a plan and starting observations.
+
+When varying the position of an escort, keep the main force and opponent at the same actual coordinates in each arm. If the arena chose different centers, find a common walkable patch for all variants and repeat. Compare the first orders, enemy kills and self-detonations separately.
+
 ### Compare two bot snapshots at each location
 
 Use one saved catalog, arena script, map, step size and seed. Save the first run above as the control. Set `challenger` to a second compiled snapshot. Ask the challenger to use the same starting locations.

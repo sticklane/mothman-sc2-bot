@@ -2103,6 +2103,34 @@ class ArenaSite:
     low_height: int | None = None
 
 
+def open_formation(scen):
+    """Mobile combat groups sharing one open field and a common origin."""
+    return (scen.terrain == "open" and scen.scoring_mode == "combat"
+            and not (scen.fights or scen.allow_macro or scen.use_main_base or scen.use_p2_main_base
+                     or scen.breach_anchor or scen.p1_loaded_transports or scen.p2_loaded_transports
+                     or scen.p1_natural_units or scen.p2_natural_units or scen.p1_starter_buildings)
+            and all(UNIT_IDS[name] not in STRUCTURE_IDS for name, *_ in scen.p1_units + scen.p2_units))
+
+
+def formation_check(scen, site, ours, theirs):
+    """Flag remote spawns even when the roster count is correct."""
+    errors = []
+    for side, entries, observed in ((1, scen.p1_units, ours), (2, scen.p2_units, theirs)):
+        positions = {}
+        for name, _, dx, dy in entries:
+            positions.setdefault(UNIT_IDS[name], []).append((site.cx + dx, site.cy + dy))
+        for u in observed:
+            targets = positions.get(u.unit_type)
+            if targets:
+                distance = min(math.dist((u.pos.x, u.pos.y), xy) for xy in targets)
+                # Allow normal packing around a shared spawn point. A unit
+                # more than a local fight away can no longer join its group.
+                if distance > 12:
+                    errors.append(dict(side=side, unit_type=u.unit_type, x=u.pos.x, y=u.pos.y,
+                                       distance=round(distance, 2)))
+    return dict(center=[site.cx, site.cy], displaced=errors)
+
+
 def extract_main_mineral_info(
     units: list[Any],
     th_pos: tuple[float, float],
@@ -4692,6 +4720,8 @@ def format_stream_jsonl_record(
         "shard_count": int(shard_count),
         "finished_at": str(rec.get("finished_at") or datetime.now(timezone.utc).isoformat()),
     }
+    if rec.get("formation_check"):
+        payload["formation_check"] = rec["formation_check"]
     if rec.get("opening_condition"):
         payload["opening_condition"] = rec["opening_condition"]
         payload["start_loop"] = rec["start_loop"]
@@ -6150,6 +6180,7 @@ class MapTerrainAnalyzer:
         min_start_dist: float = 28.0,
         *,
         retreat_room: int = 0,
+        ground_cells=(),
     ) -> ArenaSite:
         cx0, cy0 = self.w // 2, self.h // 2
         site_kind = "open" if rx <= 8 else "flank-surround"
@@ -6160,6 +6191,8 @@ class MapTerrainAnalyzer:
                     for dy in (-rad, rad) if abs(dx) < rad else range(-rad, rad + 1, 2):
                         tx, ty = cx0 + dx, cy0 + dy
                         if req_dist > 0.0 and self.near_start(float(tx), float(ty), min_dist=req_dist):
+                            continue
+                        if not all(self.is_pathable(tx + ox, ty + oy) for ox, oy in ground_cells):
                             continue
                         if all(
                             self.is_pathable(tx + ox, ty + oy, margin=14)
@@ -6678,6 +6711,22 @@ class MapTerrainAnalyzer:
         site = build_site_from_mineral_positions(th_pos, mpos, map_center=(self.w / 2.0, self.h / 2.0))
         return site, mtags, mpos
 
+    def scenario_site(self, scen):
+        site = self.sites.get(scen.terrain) or self.sites["open"]
+        if getattr(self, "_formation_spec", None) is scen:
+            return self._formation_site
+        if open_formation(scen):
+            # An integer spawn can straddle four tiles. Move both armies
+            # together so the intended ranges and flanks survive placement.
+            cells = {(math.floor(dx + sx), math.floor(dy + sy))
+                     for name, _, dx, dy in scen.p1_units + scen.p2_units
+                     if UNIT_IDS[name] not in AIR_UNIT_IDS
+                     for sx in (-0.5, 0.5) for sy in (-0.5, 0.5)}
+            if not all(self.is_pathable(int(site.cx) + x, int(site.cy) + y) for x, y in cells):
+                site = self._find_open_site(8, 5, fallback=site, ground_cells=sorted(cells))
+        self._formation_spec, self._formation_site = scen, site
+        return site
+
     def resolve_spawn_point(
         self,
         scen: SkirmishSpec,
@@ -6691,7 +6740,7 @@ class MapTerrainAnalyzer:
         elif scen.terrain == "natural-expand" and scen.non_combat_params.get("p2_natural") and "natural-expand-p2" in self.sites:
             site = self.sites["natural-expand-p2"]
         else:
-            site = self.sites.get(scen.terrain) or self.sites["open"]
+            site = self.scenario_site(scen)
         if scen.terrain == "open" and site_override is None:
             return site.cx + dx, site.cy + dy
         ux, uy, px, py = site.ux, site.uy, site.px, site.py
@@ -7326,7 +7375,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             return ArenaSite(terrain="open", cx=88.0, cy=88.0)
                         if scen.terrain == "natural-expand" and scen.non_combat_params.get("p2_natural") and "natural-expand-p2" in an.sites:
                             return an.sites["natural-expand-p2"]
-                        return an.sites.get(scen.terrain) or an.sites["open"]
+                        return an.scenario_site(scen)
 
                     async def _issue_preload_cmds(
                         ws: aiohttp.ClientWebSocketResponse,
@@ -8550,6 +8599,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             lost = any(row["result"] == "loss" for row in report["fights"])
                             winner = p1_tag if report["all_won"] else p2_tag if lost and report["valid"] else "Draw"
                             win_type = "all_fronts" if report["valid"] else "invalid_setup"
+                        if dstate.get("formation_check", {}).get("displaced"):
+                            winner, win_type = "Draw", "invalid_setup"
                         macro_metrics = compute_macro_leak_metrics(acc_ab_breakdown)
                         pos_agg = aggregate_positioning_metrics(dstate.get("pos_samples") or [])
                         pos_ctx = (
@@ -8608,6 +8659,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p2_start_cnt": dstate["p2_start_cnt"],
                             "p1_start_types": dstate["p1_start_types"],
                             "opening_condition": dstate.get("opening_condition"),
+                            "formation_check": dstate.get("formation_check"),
                             **({"player_contact": dstate["player_contact"]} if "player_contact" in dstate else {}),
                             **({"turret_cover": scen.turret_cover, **dstate.get("cover_observation", {})}
                                if scen.turret_cover else {}),
@@ -9068,6 +9120,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["warmup_p2_mine_issued"] = False
                                                 dstate.pop("carrier_setup", None)
                                                 dstate.pop("opening_condition", None)
+                                                dstate.pop("formation_check", None)
                                                 dstate["carrier_fill_issued_p1"] = False
                                                 dstate["carrier_fill_issued_p2"] = False
                                                 dstate["p2_disruptor_cd"] = {}
@@ -10265,6 +10318,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         ):
                                             if scen.fights:
                                                 dstate["concurrent"].start(p1u, p2u, gl, obs.raw_data.units)
+                                            if open_formation(scen):
+                                                dstate["formation_check"] = formation_check(
+                                                    scen, _site_for_scen(scen), p1u, p2u
+                                                )
                                             dstate["fight_start_loop"] = gl
                                             dstate["last_combat_event_loop"] = gl
                                             dstate["p1_fight_start_minerals"] = int(getattr(obs.player_common, "minerals", 0))
@@ -11181,7 +11238,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                 await rpc(sc2_ws, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=2)))
 
                 obs0 = (await rpc(sc2_ws, sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation()))).observation.observation
-                site = an.sites.get(scen.terrain) or an.sites["open"]
+                site = an.scenario_site(scen)
                 p1_start = [u for u in obs0.raw_data.units if u.alliance == 1 and u.unit_type not in TOWNHALL_IDS and math.hypot(u.pos.x - site.cx, u.pos.y - site.cy) < 35.0]
                 p2_start = [u for u in obs0.raw_data.units if u.alliance == 4 and u.unit_type not in TOWNHALL_IDS and math.hypot(u.pos.x - site.cx, u.pos.y - site.cy) < 35.0]
                 p1_alive, p2_alive = p1_start, p2_start
