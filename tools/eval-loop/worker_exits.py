@@ -24,16 +24,33 @@ def trace(frames, sent):
     start, previous = next(frames)
     cohort = set(previous)
     affected = {}
+
+    # Match the observed approach without relying on tags or enumeration
+    # order. Include the first hit, before the worker can react to it.
+    def sample(workers):
+        return sorted(workers[tag] for tag in workers.keys() & cohort)
+
+    approach = {0: sample(previous)}
     end = start
     for tick, current in frames:
         if tick <= end:
             raise ValueError("worker observations out of order")
         end = tick
+        if not affected:
+            approach[tick - start] = sample(current)
         for tag in sorted(previous.keys() & cohort):
             before = previous[tag]
             now = current.get(tag)
             if tag not in affected and (not now or now[0] < before[0]):
-                affected[tag] = {"tag": tag, "hit": tick, "response": None}
+                affected[tag] = {
+                    "tag": tag,
+                    "hit": tick,
+                    "response": None,
+                    "previous_order": before[2],
+                    "order_at_hit": now[2] if now else None,
+                    "hit_position": now[1] if now else None,
+                    "health_at_hit": now[0] if now else None,
+                }
             if tag not in affected:
                 continue
             item = affected[tag]
@@ -72,6 +89,10 @@ def trace(frames, sent):
         "start": start,
         "end": end,
         "workers": len(cohort),
+        "approach": approach,
+        "first_hit_elapsed": min(
+            (v["hit"] - start for v in affected.values()), default=None
+        ),
         "alive": len(cohort & previous.keys()),
         "harvesting": sum(previous[t][2] in HARVEST for t in cohort & previous.keys()),
         "first_damage": list(affected.values()),
@@ -131,6 +152,29 @@ def index(paths):
     return rows
 
 
+def approach_difference(left, right):
+    """Flag drift before a reactive escape could account for a changed outcome."""
+    reasons = {}
+    if left["start"] != right["start"]:
+        reasons["release_loop"] = [left["start"], right["start"]]
+    if left["first_hit_elapsed"] != right["first_hit_elapsed"]:
+        reasons["first_hit_timing"] = [
+            left["first_hit_elapsed"],
+            right["first_hit_elapsed"],
+        ]
+    a, b = left["approach"], right["approach"]
+    for elapsed in sorted(a.keys() | b.keys()):
+        if elapsed not in a or elapsed not in b:
+            # The earlier hit ends that side's sample.
+            if elapsed <= min(max(a), max(b)):
+                reasons["missing_sample_at"] = elapsed
+            break
+        if a[elapsed] != b[elapsed]:
+            reasons["worker_state_at"] = elapsed
+            break
+    return reasons
+
+
 def compare(before, after):
     pairs, skipped = [], []
     for key in sorted(before.keys() | after.keys()):
@@ -151,13 +195,28 @@ def compare(before, after):
         if diff or not a[2]["p1_start_xy"]:
             skipped.append([key, diff or ["unknown start"]])
             continue
+        mining = [side[2].get("mining_setup") for side in (a, b)]
+        if (mining[0] is None) != (mining[1] is None):
+            skipped.append([key, ["different mining protocols"]])
+            continue
+        left, right = review(*a[1:]), review(*b[1:])
+        differences = approach_difference(left, right)
+        if mining[0] is not None:
+            x, y = mining
+            if x["errors"] or y["errors"]:
+                differences["setup_errors"] = [x["errors"], y["errors"]]
+            fields = sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k))
+            if fields:
+                differences["mining_setup"] = fields
+        del left["approach"], right["approach"]
         pairs.append(
             {
                 "id": key[0],
                 "seed": key[1],
                 "spawn": a[2]["p1_start_xy"],
-                "before": review(*a[1:]),
-                "after": review(*b[1:]),
+                "before": left,
+                "after": right,
+                "approach_differences": differences,
             }
         )
     totals = {
@@ -167,7 +226,14 @@ def compare(before, after):
         }
         for arm in ("before", "after")
     }
-    return {"totals": totals, "skipped": skipped, "pairs": pairs}
+    return {
+        "totals": totals,
+        "skipped": skipped,
+        "pairs": pairs,
+        "pairs_with_approach_differences": sum(
+            bool(p["approach_differences"]) for p in pairs
+        ),
+    }
 
 
 if __name__ == "__main__":
