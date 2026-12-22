@@ -206,9 +206,53 @@
   (and last-hit (<= 0 (- frame last-hit) (SC2-SECONDS->FRAMES 2.14)))) ; physics: 48 loops of damage history
 
 ;; A wave can run past the home guard. Let healthy miners join the
-;; existing defense leases only after contact at the last mining line.
+;; defense before the first hit only on a collision course under cover.
 (define (last-line-overrun? fp enemies supply hits defenders)
   (define halls (frame-perception-ally-completed-ths fp))
+  (define reach (+ melee-contact-radius
+                   (* worker-retry-sec (hash-ref (sc2-unit-combat-stats 'zergling) 'speed))))
+  ;; A pack turning to fight the wall can be just as close. Require
+  ;; measured movement through a miner's collision circle before the
+  ;; next dodge. Missing motion leaves the usual contact rule intact.
+  (define (closing? e a)
+    (define motion (hash-ref (frame-perception-enemy-motion fp) (hash-ref e 'id 0) #f))
+    (define horizon (SC2-SECONDS->FRAMES worker-retry-sec))
+    (define facing (hash-ref e 'facing #f))
+    (and motion (real? facing) (<= 1 (fp-motion-loops motion) horizon)
+         (let* ([x (- (fp-entry-x a) (hash-ref e 'x))]
+                [y (- (fp-entry-y a) (hash-ref e 'y))]
+                [dx (fp-motion-dx motion)] [dy (fp-motion-dy motion)]
+                [dot (+ (* x dx) (* y dy))]
+                [speed2 (+ (* dx dx) (* dy dy))]
+                [width (+ (unit-collision-radius 'zergling) (unit-collision-radius (fp-entry-sym a)))])
+           (and (positive? dot)
+                (positive? (+ (* x (cos facing)) (* y (sin facing))))
+                (<= (abs (- (* x (sin facing)) (* y (cos facing)))) width)
+                (<= (* dot (fp-motion-loops motion)) (* speed2 horizon))
+                (<= (sqr (- (* x dy) (* y dx))) (* speed2 (sqr width)))))))
+  ;; The rear ranks turn as they queue behind a fight. Only the
+  ;; front of the pack can show that it is running through the gap.
+  (define (leading? e a)
+    (define lead
+      (fp-grid-nearest (frame-perception-enemy-ground-grid fp)
+                       (fp-entry-x a) (fp-entry-y a) reach
+                       #:include-bldgs? #f
+                       #:pred (lambda (b)
+                                (and (eq? (fp-entry-sym b) 'zergling)
+                                     (eqv? (hash-ref (fp-entry-unit b) 'display-type 1) 1)
+                                     (not (fp-entry-hallucination? b))))))
+    (and lead (eqv? (fp-entry-tag lead) (hash-ref e 'id 0))))
+  ;; A pack circling a defender or a building can briefly face the
+  ;; mineral line. Wait for contact if the fight is already there.
+  (define (busy? e)
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) (hash-ref e 'x) (hash-ref e 'y) reach
+     (lambda (b _)
+       (define u (fp-entry-unit b))
+       (and (not (fp-entry-true-worker? b)) (not (fp-entry-air? b))
+            (or (fp-entry-bldg? b) (fp-entry-combat? b))
+            (or (recent-damage? u (frame-perception-frame fp) hits)
+                (and (fp-entry-bldg? b) (< 0.0 (rec-total-hp-sh u) (rec-max-hp-sh u))))))))
   (and (pair? halls) (null? (cdr halls))
        (pair? enemies)
        ;; Do not send the group back to mining at supply parity
@@ -222,11 +266,14 @@
        (for/or ([e (in-list enemies)])
          (fp-grid-ormap-within
           (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
-          melee-contact-radius
-          (lambda (a _d2)
+          reach
+          (lambda (a d2)
             (and (fp-entry-true-worker? a)
-                 (or (memv (fp-entry-tag a) defenders)
-                     (recent-damage? (fp-entry-unit a) (frame-perception-frame fp) hits))
+                 (or (and (<= d2 (sqr melee-contact-radius))
+                          (or (memv (fp-entry-tag a) defenders)
+                              (recent-damage? (fp-entry-unit a) (frame-perception-frame fp) hits)))
+                     (and (closing? e a) (leading? e a)
+                          (not (busy? e)) (mobile-cover? fp e #f)))
                  (<= (dist2d (fp-entry-x a) (fp-entry-y a)
                              (hash-ref (car halls) 'x) (hash-ref (car halls) 'y))
                      SC2-BASE-RESOURCE-RADIUS)))
@@ -476,24 +523,29 @@
        (not (hash-ref stats 'can-cloak?))
        (positive? (hash-ref stats 'ground-dps))
        (zero? (hash-ref stats 'splash-radius))
-       (fp-grid-ormap-within
-        (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
-        14.0 ; physics: local ground cover radius
-        (lambda (d d2)
-          (define ds (fp-entry-sym d))
-          (define u (fp-entry-unit d))
-          (define weapon (sc2-unit-combat-stats ds))
-          (and (not (fp-entry-true-worker? d))
-               (not (fp-entry-hallucination? d))
-               (not (and (set? retreating) (set-member? retreating (fp-entry-tag d))))
-               (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-               (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE ds)
-               (positive? (hash-ref weapon 'speed)) ; stationary modes can have minimum range
-               (>= (hash-ref weapon 'ground-dps) (hash-ref stats 'ground-dps))
-               (>= (hash-ref weapon 'ground-range) (hash-ref stats 'ground-range))
-               (<= d2 (sqr (+ (unit-collision-radius ds) (unit-collision-radius sym)
-                              (hash-ref weapon 'ground-range))))))
-        #:include-bldgs? #f)))
+       (mobile-cover? fp e retreating)))
+
+(define (mobile-cover? fp e retreating)
+  (define sym (canon-unit-sym e))
+  (define stats (sc2-unit-combat-stats sym))
+  (fp-grid-ormap-within
+   (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
+   14.0 ; physics: local ground cover radius
+   (lambda (d d2)
+     (define ds (fp-entry-sym d))
+     (define u (fp-entry-unit d))
+     (define weapon (sc2-unit-combat-stats ds))
+     (and (not (fp-entry-true-worker? d))
+          (not (fp-entry-hallucination? d))
+          (not (and (set? retreating) (set-member? retreating (fp-entry-tag d))))
+          (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+          (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE ds)
+          (positive? (hash-ref weapon 'speed)) ; stationary modes can have minimum range
+          (>= (hash-ref weapon 'ground-dps) (hash-ref stats 'ground-dps))
+          (>= (hash-ref weapon 'ground-range) (hash-ref stats 'ground-range))
+          (<= d2 (sqr (+ (unit-collision-radius ds) (unit-collision-radius sym)
+                         (hash-ref weapon 'ground-range))))))
+   #:include-bldgs? #f))
 
 ;; Search beyond the attackers eligible for a defense order. Reinforcements
 ;; can reach a miner during the walk or its first attack cycle.

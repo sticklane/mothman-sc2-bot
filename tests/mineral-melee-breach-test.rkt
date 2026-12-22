@@ -284,6 +284,42 @@
      (check-false (overrun? #:extra (hash 'hallucination? #t)))
      (check-false (overrun? #:extra (hash 'display-type 2))))
 
+   (test-case "Intercept a pack before damage only if its path crosses a miner under cover"
+     (define halls (list (hash 'id 100 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0)))
+     (define miner (hash 'id 10 'type 'probe 'x 35.0 'y 40.0 'hp 20.0 'shield 20.0))
+     (define shooter (hash 'id 11 'type 'stalker 'x 32.0 'y 43.0 'hp 80.0 'shield 80.0))
+     (define (pull? dx dy #:guard [guard shooter] #:face [face 0.0] #:age [age 4]
+                    #:seen? [seen? #t] #:power [power 200.0] #:hits [hits (hasheqv)]
+                    #:blocked? [blocked? #f])
+       (define base (cons (hash 'id 12 'type 'pylon 'x 30.0 'y 38.0 'hp power 'max-hp 200.0
+                                'build-progress 1.0) halls))
+       (define units (list miner guard))
+       (define (wave x y)
+         (for/list ([i (in-range 14)])
+           (if (and blocked? (= i 1))
+               (hash 'id 201 'type 'zergling 'x 32.0 'y 40.0 'facing face 'hp 35.0)
+               (hash 'id (+ 200 i) 'type 'zergling 'x x 'y (+ y i) 'facing face 'hp 35.0))))
+       (define now (wave 30.0 40.0))
+       (define prev
+         (and seen? (build-frame-perception (- 300 age) units base
+                                            (wave (- 30.0 dx) (- 40.0 dy)) '() #:race 'Protoss)))
+       (define fp (build-frame-perception 300 units base now '() #:race 'Protoss #:previous prev))
+       (last-line-overrun? fp now 6.0 hits '()))
+     (check-true (pull? 1.0 0.0))
+     (check-false (pull? 1.0 0.0 #:blocked? #t))
+     (check-false (pull? 1.0 0.0 #:power 100.0))
+     (check-false (pull? 1.0 0.0 #:hits (hasheqv 11 296)))
+     (check-true (pull? 1.0 0.0 #:hits (hasheqv 11 124)))
+     (check-false (pull? 1.0 0.0 #:guard (hash-set shooter 'hallucination? #t)))
+     (check-false (pull? 1.0 0.0 #:guard (hash-set shooter 'x 45.0)))
+     (check-false (pull? 1.0 0.0 #:seen? #f))
+     (check-false (pull? 1.0 0.0 #:age 64))
+     (check-false (pull? 1.0 0.0 #:face 1.57))
+     (check-false (pull? -1.0 0.0))
+     (check-false (pull? 1.0 1.0))
+     (check-false (pull? 0.0 0.0))
+     (check-false (pull? 0.2 0.0)))
+
    (test-case "A visible withdrawal releases the mineral line before the fog timeout"
      (for ([mode '(clear turned still lost new)])
        (with-check-info (['motion mode]) (check-withdrawal mode))))
