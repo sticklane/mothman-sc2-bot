@@ -11092,6 +11092,10 @@
          (and (vector? prev-sim-rec)
               (<= 1 (- frame (vector-ref prev-sim-rec 0)) 8) ; governor-param: <=8f (0.36s) zero-movement/zero-damage combat-sim reuse
               (< (vector-ref prev-sim-rec 1) 2) ; governor-param: <=2 cached hits before mandatory fresh simulation
+              ;; The worker cluster can disperse without changing unit counts.
+              (not (and (>= (fp-ally-count fp 'baneling) 2)
+                        (pair? (frame-perception-enemy-workers fp))
+                        (for/or ([e (in-list ents)]) (eq? (fp-entry-sym e) 'baneling))))
               (equal? sim-memo-sig (vector-ref prev-sim-rec 2))
               prev-sim-rec))
        (define-values (pre-verdict0 verdict0 active-power-spike?)

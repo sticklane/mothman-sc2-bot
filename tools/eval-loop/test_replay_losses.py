@@ -95,6 +95,32 @@ class ReplayLosses(unittest.TestCase):
         self.assertEqual(row["sources"], {})
         self.assertEqual(report(game, 2)["baneling_detonations"]["value"], 0)
 
+        self.assertEqual([b["cause"] for b in row["baneling_outcomes"]],
+                         ["self", "unknown", "enemy"])
+
+    def test_same_loop_blast_credit_uses_full_source_tag(self):
+        def stream(path, *, on_tracker_event):
+            for i, rec, name in [(1, 3, b"Baneling"), (1, 4, b"BanelingBurrowed"),
+                                 (3, 1, b"Probe"), (4, 1, b"Zealot"), (5, 1, b"Probe")]:
+                on_tracker_event(dict(_event="tracker.SUnitBornEvent", m_unitTagIndex=i,
+                                      m_unitTagRecycle=rec, m_controlPlayerId=1 if i == 1 else 2,
+                                      m_unitTypeName=name))
+            for i, rec, source, tick in [(3, 1, 4, 15), (1, 3, 3, 15), (1, 4, 4, 15),
+                                         (4, 1, 3, 15), (5, 1, 3, 16)]:
+                on_tracker_event(dict(_event="tracker.SUnitDiedEvent", _gameloop=tick,
+                                      m_unitTagIndex=i, m_unitTagRecycle=rec,
+                                      m_killerUnitTagIndex=1, m_killerUnitTagRecycle=source,
+                                      m_killerPlayerId=1))
+            return {"buildings": [], "kills": [], "end": 20, "names": ["A", "B"]}
+
+        with patch("replay_losses.parse", stream):
+            game = parse_losses("example")
+        outcomes = report(game, 1, 15, 15)["baneling_outcomes"]
+        self.assertEqual([(b["tag"], b["elapsed"], b["workers"], b["victims"]) for b in outcomes],
+                         [("1.3", 0, 0, ["Zealot"]), ("1.4", 0, 1, ["Probe"])])
+        self.assertEqual(report(game, 2)["baneling_outcomes"], [])
+        self.assertEqual(report(game, 1, 16)["baneling_outcomes"], [])
+
     def test_match_saved_capture_before_scoring(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1906,10 +1906,6 @@
           'observer #t 'observer-siege-mode #t
           'larva #t 'egg #t))
 
-(define LIGHT-GROUND-SYMS
-  (hasheq 'marine #t 'zergling #t 'zealot #t 'adept #t 'hydralisk #t
-          'scv #t 'probe #t 'drone #t 'high-templar #t 'ghost #t 'reaper #t 'hellion #t 'hellbat #t))
-
 (define (entry-canonical-and-raw-sym ee)
   (define csym (fp-entry-sym ee))
   (define rsym (uh-sym (fp-entry-unit ee)))
@@ -8100,33 +8096,8 @@
          ;; 2. Ground & Dual-domain units (W56-P1-5: Baneling Light-target priority for >=2 Banes or Ling+Bane melee cohort)
          (define raw-bane-u (filter (lambda (u) (eq? (uh-sym u) 'baneling)) main-u))
          (define raw-core-u (filter (lambda (u) (not (eq? (uh-sym u) 'baneling))) main-u))
-         (define light-es-all
-           (if (null? raw-bane-u)
-               '()
-               (filter (lambda (ee) (hash-ref LIGHT-GROUND-SYMS (fp-entry-sym ee) #f)) gnd-enemies)))
-         ;; Check contact across the whole formation. The first Baneling
-         ;; in the selection can be behind a different set of Marines.
-         (define contact-distance (and (pair? raw-bane-u) (make-hasheq)))
-         (define closest-light #f)
-         (define closest-distance +inf.0)
-         (define near-light-es
-           (let ([bane-tags (for/hasheqv ([u (in-list raw-bane-u)]) (values (uh-tag u) #t))])
-             (for/list ([le (in-list light-es-all)]
-                        #:do [(define lx (fp-entry-x le))
-                              (define ly (fp-entry-y le))
-                              (define near
-                                (fp-grid-nearest
-                                 (frame-perception-ally-ground-grid fp) lx ly
-                                 14.0 ; physics: Light intercept horizon
-                                 #:include-bldgs? #f
-                                 #:pred (lambda (a) (hash-ref bane-tags (fp-entry-tag a) #f))))]
-                        #:when near)
-               (define d (dist2d (fp-entry-x near) (fp-entry-y near) lx ly))
-               (hash-set! contact-distance le d)
-               (when (fl< d closest-distance)
-                 (set! closest-distance d)
-                 (set! closest-light le))
-               le)))
+         (define-values (light-es-all near-light-es contact-distance closest-light)
+           (splash-contacts fp raw-bane-u gnd-enemies))
          (define peel-banes?
            (and (pair? raw-bane-u)
                 (or (null? raw-core-u)
@@ -8158,41 +8129,14 @@
            (define eff-light-es (if (pair? near-light-es) near-light-es light-es-all))
            (cond
              [(pair? eff-light-es)
-              (define b0 (car bane-u))
-              (define-values (b0x b0y) (uh-xy b0 scx scy))
-              (define light-set (list->seteq eff-light-es))
-              (define (eligible-light? ee) (set-member? light-set ee))
-              ;; Rank from the nearest member of the formation. A front
-              ;; runner can be in contact even when the first tag is far
-              ;; behind. Outside the intercept horizon keep the old approach.
-              (define (travel le)
-                (hash-ref contact-distance le
-                          (lambda () (dist2d b0x b0y (fp-entry-x le) (fp-entry-y le)))))
-              (define best-le
-                (argmax (lambda (le)
-                          (define lx0 (fp-entry-x le))
-                          (define ly0 (fp-entry-y le))
-                          (define clump-cnt
-                            (fp-grid-count-within (frame-perception-enemy-all-grid fp)
-                                                  lx0 ly0 2.5 #:pred eligible-light?)) ; physics: 2.5t Baneling splash clump
-                          (fl- (exact->inexact clump-cnt)
-                               (fl* 0.15 (travel le)))) ; governor-param: splash density vs travel distance
-                        eff-light-es))
+              (define-values (best-le distance lcx lcy)
+                (splash-focus fp bane-u eff-light-es contact-distance scx scy))
               (define blx (fp-entry-x best-le))
               (define bly (fp-entry-y best-le))
-              (define clump-es
-                (filter (lambda (le) (fl<= (dist2d blx bly (fp-entry-x le) (fp-entry-y le)) 3.5)) ; physics: 3.5t Light clump centroid
-                        eff-light-es))
-              (define ln (exact->inexact (max 1 (length clump-es))))
-              (define-values (lsx lsy)
-                (for/fold ([sx 0.0] [sy 0.0]) ([le (in-list clump-es)])
-                  (values (fl+ sx (fp-entry-x le)) (fl+ sy (fp-entry-y le)))))
-              (define lcx (fl/ lsx ln))
-              (define lcy (fl/ lsy ln))
               ;; Test contact with the selected splash target. A stray
               ;; unit outside that group cannot redirect the entire batch.
               (cond
-                [(fl> (travel best-le) 2.2) ; physics: Baneling splash radius
+                [(fl> distance 2.2) ; physics: Baneling splash radius
                  (try-emit-point! 'batch-move 'move (map uh-tag bane-u) lcx lcy)]
                 [(point-in-budget-viewport? budget blx bly)
                  (try-emit!

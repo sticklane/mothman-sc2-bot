@@ -18,6 +18,7 @@
 ;; =============================================================================
 
 (require racket/promise
+         racket/set
          racket/fixnum
          racket/flonum
          racket/list
@@ -37,9 +38,11 @@
                   owm-upper-quantile-fog-army-value
                   owm-epistemic-fog-uncertainty)
          "../perception/frame-perception.rkt"
+         (only-in "retreat-route.rkt" walkable-segment?)
          "tactics-types.rkt")
 
 (provide
+ LIGHT-GROUND-SYMS splash-contacts splash-focus
  SIM-DETECTOR-RADIUS
  SIM-STEP-DT-SEC
  SIM-STEPS
@@ -3037,6 +3040,141 @@
     (add-list! (fp-grid-query-radius e-grid (fl/ csx (exact->inexact ccnt)) (fl/ csy (exact->inexact ccnt)) 16.0) #t)) ; physics: 16.0t cluster link
   acc)
 
+(define LIGHT-GROUND-SYMS
+  (hasheq 'marine #t 'zergling #t 'zealot #t 'adept #t 'hydralisk #t
+          'scv #t 'probe #t 'drone #t 'high-templar #t 'ghost #t 'reaper #t 'hellion #t 'hellbat #t))
+
+(define (splash-distance x y tx ty)
+  (define dx (fl- x tx))
+  (define dy (fl- y ty))
+  (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+
+;; Share the contact horizon, density ranking and destination between the
+;; squad forecast and the orders sent to the Banelings.
+(define (splash-contacts fp raw-bane-u gnd-enemies)
+  (define light-es-all
+    (if (null? raw-bane-u)
+        '()
+        (filter (lambda (ee) (hash-ref LIGHT-GROUND-SYMS (fp-entry-sym ee) #f)) gnd-enemies)))
+  ;; Check contact across the whole formation. The first Baneling
+  ;; in the selection can be behind a different set of Marines.
+  (define contact-distance (and (pair? raw-bane-u) (make-hasheq)))
+  (define closest-light #f)
+  (define closest-distance +inf.0)
+  (define near-light-es
+    (let ([bane-tags (for/hasheqv ([u (in-list raw-bane-u)]) (values (u-tag u) #t))])
+      (for/list ([le (in-list light-es-all)]
+                 #:do [(define lx (fp-entry-x le))
+                       (define ly (fp-entry-y le))
+                       (define near
+                         (fp-grid-nearest
+                          (frame-perception-ally-ground-grid fp) lx ly
+                          14.0 ; physics: Light intercept horizon
+                          #:include-bldgs? #f
+                          #:pred (lambda (a) (hash-ref bane-tags (fp-entry-tag a) #f))))]
+                 #:when near)
+        (define d (splash-distance (fp-entry-x near) (fp-entry-y near) lx ly))
+        (hash-set! contact-distance le d)
+        (when (fl< d closest-distance)
+          (set! closest-distance d)
+          (set! closest-light le))
+        le)))
+  (values light-es-all near-light-es contact-distance closest-light))
+
+(define (splash-focus fp bane-u eff-light-es contact-distance scx scy)
+  (define b0 (car bane-u))
+  (define-values (b0x b0y) (u-xy b0 scx scy))
+  (define light-set (list->seteq eff-light-es))
+  (define (eligible-light? ee) (set-member? light-set ee))
+  ;; Rank from the nearest member of the formation. A front
+  ;; runner can be in contact even when the first tag is far
+  ;; behind. Outside the intercept horizon keep the old approach.
+  (define (travel le)
+    (hash-ref contact-distance le
+              (lambda () (splash-distance b0x b0y (fp-entry-x le) (fp-entry-y le)))))
+  (define best-le
+    (argmax (lambda (le)
+              (define lx0 (fp-entry-x le))
+              (define ly0 (fp-entry-y le))
+              (define clump-cnt
+                (fp-grid-count-within (frame-perception-enemy-all-grid fp)
+                                      lx0 ly0 2.5 #:pred eligible-light?)) ; physics: 2.5t Baneling splash clump
+              (fl- (exact->inexact clump-cnt)
+                   (fl* 0.15 (travel le)))) ; governor-param: splash density vs travel distance
+            eff-light-es))
+  (define blx (fp-entry-x best-le))
+  (define bly (fp-entry-y best-le))
+  (define clump-es
+    (filter (lambda (le) (fl<= (splash-distance blx bly (fp-entry-x le) (fp-entry-y le)) 3.5)) ; physics: 3.5t Light clump centroid
+            eff-light-es))
+  (define ln (exact->inexact (max 1 (length clump-es))))
+  (define-values (lsx lsy)
+    (for/fold ([sx 0.0] [sy 0.0]) ([le (in-list clump-es)])
+      (values (fl+ sx (fp-entry-x le)) (fl+ sy (fp-entry-y le)))))
+  (define lcx (fl/ lsx ln))
+  (define lcy (fl/ lsy ln))
+  (values best-le (travel best-le) lcx lcy))
+
+(define (screen-crossing? fp banes contacts tx ty upgs enemy-upgs)
+  (define profile (lookup-sim-unit-profile 'baneling))
+  (define walk (frame-perception-pathing-ref fp))
+  (define speed (effective-bucket-speed profile upgs #f))
+  (define-values (bx by farthest hp open?)
+    (for/fold ([sx 0.0] [sy 0.0] [far 0.0] [weak +inf.0] [clear? #t])
+              ([u (in-list banes)])
+      (define-values (x y) (u-xy u tx ty))
+      (define-values (h _) (u-hp-sh u profile))
+      (values (fl+ sx x) (fl+ sy y) (flmax far (splash-distance x y tx ty))
+              (flmin weak h)
+              (and clear? (or (not walk) (walkable-segment? walk x y (fl- tx x) (fl- ty y)))))))
+  (define n (exact->inexact (length banes)))
+  (define x (fl/ bx n))
+  (define y (fl/ by n))
+  (define seconds (fl/ (flmax 0.0 (fl- farthest 2.2)) speed)) ; physics: blast contact
+  (and open? (fl<= farthest 14.0) ; physics: entire group in intercept horizon
+       (fl< (for/fold ([damage 0.0]) ([e (in-list contacts)]
+                                      #:unless (fp-entry-true-worker? e)
+                                      #:break (fl>= damage hp))
+              (define ep (lookup-sim-unit-profile (fp-entry-sym e)))
+              (define-values (weapon _) (upgrade-levels-for-unit e enemy-upgs))
+              (define-values (dps reach period) (weapon-dps-and-period ep profile weapon 0.0 #f enemy-upgs #f))
+              (define radius (fl+ reach (fl+ (sim-unit-profile-radius ep) (sim-unit-profile-radius profile))))
+              (if (and (positive? dps)
+                       (fl<= (point-segment-dist-sq (fp-entry-x e) (fp-entry-y e) x y tx ty)
+                              (fl* radius radius)))
+                  (fl+ damage (fl* dps (flmax period seconds)))
+                  damage))
+            hp)))
+
+;; Evaluate the escort separately only when the payload has its own
+;; viable target. Do not credit worker damage before contact.
+(define (visible-worker? e)
+  (and (fp-entry-true-worker? e)
+       (not (fp-entry-hallucination? e))
+       (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+
+(define (screen-escort fp allies contacts x y upgs enemy-upgs)
+  (and (>= (fp-ally-count fp 'baneling) 2)
+       (pair? (frame-perception-enemy-workers fp))
+       (let-values ([(banes core) (partition (lambda (u) (eq? (u-sym u) 'baneling)) allies)])
+         (and (>= (length banes) 2)
+              (>= (for/sum ([u (in-list core)])
+                    (define p (lookup-sim-unit-profile (u-sym u)))
+                    (if (and (not (sim-unit-profile-flying? p))
+                             (sim-unit-profile-gnd-ranged? p)) 1 0)) 2)
+              (let-values ([(all near distances closest)
+                            (splash-contacts fp banes (filter-not fp-entry-air? contacts))])
+                (and (pair? near)
+                     (let-values ([(best travel tx ty) (splash-focus fp banes near distances x y)])
+                       (and (visible-worker? best)
+                            (>= (* 50 (fp-grid-count-within ; physics: worker mineral cost
+                                       (frame-perception-enemy-ground-grid fp) tx ty 2.2
+                                       #:pred visible-worker?))
+                                (* (length banes)
+                                   (sim-unit-profile-value (lookup-sim-unit-profile 'baneling))))
+                            (screen-crossing? fp banes contacts tx ty upgs enemy-upgs)
+                            core))))))))
+
 (define (evaluate-perception-engagement fp squad-tags locus-x locus-y
                                         #:radius [radius SIM-ENGAGE-HORIZON-TILES]
                                         #:recent-contacts [recent-contacts '()]
@@ -3125,32 +3263,44 @@
            (for/or ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) locus-x locus-y 10.5))]) ; physics: 10.5t Creep Tumor aura
              (hash-ref CREEP-TUMOR-SYMS (fp-entry-sym ae) #f))))
      (define fp-sup-used (exact-round (to-fl (frame-perception-supply-used fp) 0.0)))
-     (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
-                                (append recent-contacts enemy-units)
-                                #:revealed-tags (frame-perception-revealed-tags fp)
-                                #:ally-buildings ally-sdef
-                                #:enemy-buildings enemy-bldgs
-                                #:ally-upgrades ally-upgrades
-                                #:enemy-upgrades enemy-upgrades
-                                #:chokes chokes
-                                #:allow-orbital-scan? allow-orbital-scan?
-                                #:on-creep? fp-on-creep?
-                                #:posture posture
-                                #:timing-commit? timing-commit?
-                                #:maxed-supply? (>= fp-sup-used 175) ; pro-data: >=175 near-maxed supply turtle break
-                                #:supply-used fp-sup-used
-                                #:can-reinforce? fp-can-reinforce?
-                                #:fog-reserve-val fog-reserve-val
-                                #:fog-upper-reserve-val fog-upper-reserve-val
-                                #:fog-staleness fog-staleness
-                                #:owm owm
-                                #:off-base-push? off-base-push?
-                                #:snowball-closeout? snowball-closeout?
-                                #:recent-ally-lost-4s recent-ally-lost-4s
-                                #:recent-enemy-lost-4s recent-enemy-lost-4s
-                                #:fog-sigma fog-sigma
-                                #:neural-risk-weight neural-risk-weight
-                                #:enemy-race enemy-race
-                                #:eval-x locus-x
-                                #:eval-y locus-y
-                                #:defending-last-th? fp-last-th?)]))
+     (define escort
+       (and (not fp-last-th?) (null? recent-contacts)
+            (screen-escort fp ally-recs enemy-entries squad-cx squad-cy ally-upgrades enemy-upgrades)))
+     (define (forecast participants)
+       (simulate-squad-engagement (append participants nearby-medivacs ally-dets)
+                                  (append recent-contacts enemy-units)
+                                  #:revealed-tags (frame-perception-revealed-tags fp)
+                                  #:ally-buildings ally-sdef
+                                  #:enemy-buildings enemy-bldgs
+                                  #:ally-upgrades ally-upgrades
+                                  #:enemy-upgrades enemy-upgrades
+                                  #:chokes chokes
+                                  #:allow-orbital-scan? allow-orbital-scan?
+                                  #:on-creep? fp-on-creep?
+                                  #:posture posture
+                                  #:timing-commit? timing-commit?
+                                  #:maxed-supply? (>= fp-sup-used 175) ; pro-data: >=175 near-maxed supply turtle break
+                                  #:supply-used fp-sup-used
+                                  #:can-reinforce? fp-can-reinforce?
+                                  #:fog-reserve-val fog-reserve-val
+                                  #:fog-upper-reserve-val fog-upper-reserve-val
+                                  #:fog-staleness fog-staleness
+                                  #:owm owm
+                                  #:off-base-push? off-base-push?
+                                  #:snowball-closeout? snowball-closeout?
+                                  #:recent-ally-lost-4s recent-ally-lost-4s
+                                  #:recent-enemy-lost-4s recent-enemy-lost-4s
+                                  #:fog-sigma fog-sigma
+                                  #:neural-risk-weight neural-risk-weight
+                                  #:enemy-race enemy-race
+                                  #:eval-x locus-x
+                                  #:eval-y locus-y
+                                  #:defending-last-th? fp-last-th?))
+     ;; A failed escort forecast must not displace a viable joint attack.
+     (define split (and escort (forecast escort)))
+     (if (and split (eq? (sim-verdict-recommended-action split) 'commit)
+              (not (sim-verdict-avoidable-wipe? split))
+              (fl> (sim-verdict-commit-net-delta split)
+                   (flmax 0.0 (sim-verdict-retreat-net-delta split))))
+         split
+         (forecast ally-recs))]))

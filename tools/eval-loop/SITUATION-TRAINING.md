@@ -3933,6 +3933,17 @@ python3 -B tools/sc2-tactics-arena.py --repo-dir "$BUILD" --arena-dir "$arena" \
   --out "$OUT/result.json" --stream-jsonl "$OUT/results.jsonl" --save-replays-dir "$OUT/replays"
 ```
 
+Score the saved run and a matching replay with the same tracker reader. Use the Zerg player's side in each input.
+
+```bash
+python3 -B tools/eval-loop/replay_losses.py --side 1 "$OUT/result.json"
+python3 -B tools/eval-loop/replay_losses.py --side 2 "$PRO_REPLAY"
+```
+
+Each entry in `baneling_outcomes` gives the death loop, elapsed loops since release, tracker position, cause and last hits credited to that exact unit on that loop. A self kill can accompany a successful hit. Zero credited kills can still mean damage. Check the next few loops for follow-up kills and count any Banelings that survived separately.
+
+Compare `splash-zealot` with `screen-flank`, then add the Stalkers in `screen-guarded`. When the whole squad retreats, check whether the engagement forecast assumed the Banelings would explode on the first defender. Compare the escort fighting alone against the joint forecast. When the squad already splits, inspect each group's first order and which defenders could fire on the route. The Terran and Zerg controls test the same decision with different weapons. A pro replay can establish the sequence of victims even when it cannot establish which orders caused it.
+
 ### Check loaded transport departures
 
 Start with a frozen build and a new output folder per trial. From the repository root, set BUILD and OUT and run the following. Repeat with shift in place of build in the first command to test a second approach angle. The first argument to the review command remains review. The observations require the SC2 Python protocol package.

@@ -5777,6 +5777,32 @@
               (format "W66-P0-1: Siege-approach regroup target-x (~a) pulls back toward staging rally x=100.0 outside Tank fire"
                       (tactical-command-batch-target-x r-mv-66c))))
 
+(test-case "A viable worker raid frees the escort to fight the screen"
+  (define ally (list (mk-unit 1 'baneling 76 88) (mk-unit 2 'baneling 76 87.312) (mk-unit 3 'roach 73 88) (mk-unit 4 'roach 73 87.062)))
+  (define probes (for/list ([i (in-range 12)]) (mk-unit (+ 80 i) 'probe (+ 82.25 (* 0.75 (modulo i 4))) (+ 87.25 (* 0.75 (quotient i 4))))))
+  (define (forecast workers #:tags [tags '(1 2 3 4)] #:units [units ally]
+                    #:defenders [n 1] #:walk [walk #f])
+    (define enemies
+      (append (for/list ([i (in-range n)]) (mk-unit (+ 50 i) 'zealot 78 (+ 88 i))) workers))
+    (define fp (build-frame-perception 120 units '() enemies '() #:race 'Zerg
+                                       #:map-grids (hasheq 'pathing-ref walk)))
+    (evaluate-perception-engagement fp tags 78.0 88.0))
+  (define escort (forecast probes #:tags '(3 4)))
+  (check-equal? (sim-verdict-recommended-action escort) 'commit)
+  (check-equal? (forecast probes) escort)
+  (define (blocked x y) #f)
+  (define joint (forecast probes #:walk blocked))
+  (check-true (negative? (sim-verdict-commit-net-delta joint)))
+  (check-equal? (forecast probes #:defenders 2)
+                (forecast probes #:defenders 2 #:walk blocked))
+  (for ([workers (in-list (list (take probes 2)
+                                (map (lambda (u) (hash-set u 'display-type 2)) probes)
+                                (map (lambda (u) (hash-set u 'hallucination? #t)) probes)))])
+    (check-equal? (forecast workers) (forecast workers #:walk blocked)))
+  (define injured (cons (hash-set (car ally) 'hp 1.0) (cdr ally)))
+  (check-equal? (forecast probes #:units injured)
+                (forecast probes #:units injured #:walk blocked)))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

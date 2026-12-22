@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from clips import WORKERS
 from friendly_fire import Tracker
 from loss_sources import METRICS, UNITS, loss_sources
 from play_review import FPS, HALLS, parse
@@ -14,6 +15,7 @@ def parse_losses(path):
     """Share the tracker stream, keeping self-detonations out of enemy kills."""
     tracker = Tracker()
     detonations = []
+    banes = []
 
     def observe(event):
         tracker.observe(event)
@@ -21,17 +23,29 @@ def parse_losses(path):
             return
         tag = event["m_unitTagIndex"], event["m_unitTagRecycle"]
         source = event.get("m_killerUnitTagIndex"), event.get("m_killerUnitTagRecycle")
-        if source != tag:
-            return
         owner, unit = tracker.dead.get(tag, (None, None))
-        if owner == event.get("m_killerPlayerId") and unit in (
-            "Baneling",
-            "BanelingBurrowed",
-        ):
+        if owner not in (1, 2) or unit not in ("Baneling", "BanelingBurrowed"):
+            return
+        killer = event.get("m_killerPlayerId")
+        cause = "unknown"
+        if source == tag and owner == killer:
             detonations.append((event["_gameloop"], owner))
+            cause = "self"
+        elif killer == 3 - owner:
+            cause = "enemy"
+        banes.append(dict(tick=event["_gameloop"], side=owner, tag=f"{tag[0]}.{tag[1]}",
+                          cause=cause, xy=[event.get("m_x"), event.get("m_y")]))
 
     game = parse(path, on_tracker_event=observe)
     game["detonations"] = detonations
+    # Death and splash credit can arrive in either order on the same loop.
+    # Join by the full tag so simultaneous explosions stay separate.
+    for bane in banes:
+        key = bane["tick"], bane["side"], bane["tag"]
+        credited = tracker.enemy.get(key, {}).get("casualties", [])
+        bane["victims"] = [v[0] for v in credited]
+        bane["workers"] = sum(v[0] in WORKERS for v in credited)
+    game["baneling_outcomes"] = banes
     return game
 
 
@@ -64,6 +78,11 @@ def report(game, side, start=0, end=None):
         "ticks": ticks,
         "value": len(ticks) * UNITS["Baneling"],
     }
+    losses["baneling_outcomes"] = [
+        dict(b, elapsed=b["tick"] - start)
+        for b in game.get("baneling_outcomes", ())
+        if b["side"] == side and start <= b["tick"] <= stop
+    ]
     for stats in losses["sources"].values():
         stats["kills"] = stats["units"] + stats["buildings"]
     known = {k: v for k, v in losses["sources"].items() if k != "?"}
