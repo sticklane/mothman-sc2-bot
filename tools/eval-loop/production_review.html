@@ -20,7 +20,7 @@ const counts=c=>Object.entries(c).sort((a,b)=>b[1]-a[1]).map(([k,v])=>esc(k)+' �
 const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></section>'
 const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
 const buildLabel=tag=>tag?esc(tag):'Unknown build'
-const metrics={units:'Units killed',value:'Resources lost',workers:'Workers killed'}
+const metrics={units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss'}
 const unitName=k=>k==='?'?'Unknown source':esc(k.replace(/([a-z])([A-Z])/g,'$1 $2'))
 function sources(rows){
  const totals=new Map()
@@ -45,17 +45,28 @@ function gameLeaders(g){
  const entries=sources([g])
  return Object.entries(metrics).map(([k,title])=>title+' · '+leaders(entries,k)).join('<br>')
 }
-function leaders(entries,k){
+function leadingSources(entries,k){
  const best=Math.max(0,...entries.filter(s=>s.name!=='?').map(s=>s[k]))
- if(!best)return 'None credited'
- return entries.filter(s=>s.name!=='?'&&s[k]===best).map(s=>unitName(s.name)).join(' / ')+' · '+best.toLocaleString('en-US')
+ return best?entries.filter(s=>s.name!=='?'&&s[k]===best):[]
+}
+function leaders(entries,k){
+ const group=leadingSources(entries,k)
+ if(!group.length)return 'None credited'
+ return group.map(s=>unitName(s.name)).join(' / ')+' · '+group[0][k].toLocaleString('en-US')
+}
+function changedLeader(g){
+ const entries=sources([g])
+ const early=leadingSources(entries,'early')
+ const full=leadingSources(entries,'value')
+ return early.length>0&&full.length>0&&!early.some(s=>full.includes(s))
 }
 function threats(rows,game){
  const entries=sources(rows)
  if(!entries.length)return '<p>No priced losses to the enemy in this selection.</p>'
  const cards=Object.entries(metrics).map(([k,title])=>'<article><small>'+title+'</small><br><b>'+leaders(entries,k)+'</b></article>').join('')
  const cutoff=game?.threats?.first_base
- const scope=game?(cutoff==null?'No completed base lost.':'First completed base lost at '+time(cutoff)+'.'):'Across '+rows.length+' selected perspectives.'
+ const scope=game?(cutoff==null?'No completed base lost. Early values cover the full game.':'First completed base lost at '+time(cutoff)+'.'+(changedLeader(game)?' The leading source changed after this loss.':'')):
+  rows.filter(changedLeader).length+' of '+rows.length+' selected perspectives had different leaders for early and total resource losses.'
  const notes='Enemy last hits on paid units and buildings. Workers count as units. Resource estimates add minerals and gas at build 75689 prices, including the parent of a morph. Free summons and unpriced victims are excluded. Mode changes are combined. Unknown sources are listed but cannot lead. Early counts stop before each player’s first completed base loss or cover the full game if none fell.'
  const excluded=game?'<p>Excluded victims · '+counts(game.threats.excluded)+'</p>':''
  const list=entries.map(s=>{
@@ -89,6 +100,7 @@ if(data.games){
  '<nav><input type="search" aria-label="Filter games" placeholder="Bot, match, killer, opening">'+['version','matchup','outcome'].map(k=>'<select aria-label="'+k+'"><option value="">All '+k+'s</option>'+[...new Set(games.map(g=>g[k]))].sort().map(v=>'<option>'+esc(v)+'</option>').join('')+'</select>').join('')+'<label><input type="checkbox" id="shared"> Shared Move before worker losses</label>'+
  '<label><input type="checkbox" id="halls"> Town hall lost without nearby worker deaths</label>'+
  '<label><input type="checkbox" id="uncredited"> Town hall lost by either side without enemy credit</label>'+
+ '<label><input type="checkbox" id="changedLeader"> Different resource leader before first base loss</label>'+
  '<label><input type="checkbox" id="external"> Outside opponents only</label>'+
  (rolloutTime?'<label><input type="checkbox" id="recent"> Started after the latest upload across all entries ('+rolloutTime+' UTC)</label>':'')+
  '<label><input type="checkbox" id="uploaded"> Updated entries only, started after this bot’s latest upload</label>'+
@@ -222,6 +234,7 @@ if(data.games){
    &&(!document.querySelector('#trains').checked||g.grouped_trains>0)
    &&(!document.querySelector('#halls').checked||g.quiet_losses>0)
    &&(!document.querySelector('#uncredited').checked||g.uncredited_halls.some(n=>n>0))
+   &&(!document.querySelector('#changedLeader').checked||changedLeader(g))
    &&(!document.querySelector('#external').checked||!Object.hasOwn(c.bots,g.enemy))
    &&(!document.querySelector('#obstacles').checked||g.obstacle_attacks>0)
    &&(!document.querySelector('#redirects').checked||g.shared_redirects>0)

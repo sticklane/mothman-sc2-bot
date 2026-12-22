@@ -1,5 +1,8 @@
+import shutil
+import subprocess
 import unittest
 from collections import Counter
+from pathlib import Path
 
 from loss_sources import loss_sources
 
@@ -60,3 +63,38 @@ class TestLossSources(unittest.TestCase):
         self.assertEqual(list(r["sources"]), ["?"])
         self.assertEqual(r["sources"]["?"]["workers"], 2)
         self.assertEqual(r["sources"]["?"]["peak"], 0)
+
+    @unittest.skipUnless(shutil.which("node"), "Node needed for dashboard tests")
+    def test_early_leaders_ignore_unknown_sources_and_preserve_ties(self):
+        template = Path(__file__).with_name("production_review.html").read_text()
+        functions = template[
+            template.index("const esc=") : template.index("if(data.games){")
+        ]
+        subprocess.run(
+            [
+                "node",
+                "-e",
+                functions
+                + """
+const assert = require('node:assert/strict')
+function game(a,b) {
+ return {threats:{sources:{
+  WidowMine:{value:a,early:50,units:2,workers:0,buildings:0,peak:30,peak_value:50},
+  Viking:{value:b,early:0,units:3,workers:0,buildings:0,peak:60,peak_value:b},
+  '?':{value:900,early:900,units:5,workers:1,buildings:0,peak:0,peak_value:900}
+ }}}
+}
+const loss=game(50,100)
+assert.equal(changedLeader(loss),true)
+assert.equal(changedLeader(game(100,100)),false)
+assert.equal(changedLeader({threats:{sources:{}}}),false)
+assert.equal(leaders(sources([loss]),'workers'),'None credited')
+assert.equal(leaders(sources([loss]),'early'),'Widow Mine · 50')
+const both=sources([loss,game(100,100)])
+assert.equal(both.find(s=>s.name==='Viking').top,2)
+assert.equal(both.find(s=>s.name==='WidowMine').top,1)
+assert.equal(leaders(both,'value'),'Viking · 200')
+""",
+            ],
+            check=True,
+        )
