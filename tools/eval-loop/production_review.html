@@ -24,8 +24,8 @@ const counts=c=>Object.entries(c).sort((a,b)=>b[1]-a[1]).map(([k,v])=>esc(k)+' �
 const table=(labels,rows)=>'<section><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></section>'
 const hallCredit=k=>k===null?'<strong>No enemy credit</strong>':k==='?'?'Enemy unit unknown':esc(k)
 const buildLabel=tag=>tag?esc(tag):'Unknown build'
-const metrics={kills:'Total kills',units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss'}
-const bursts={peakKills:'kills',peakValue:'value',peakWorkers:'workers'}
+const metrics={kills:'Total kills',units:'Units killed',value:'Resources lost',workers:'Workers killed',early:'Resources before first base loss',early_workers:'Workers killed before first base loss'}
+const bursts={peakKills:'kills',peakValue:'value',peakWorkers:'workers',peakEarlyWorkers:'early_workers'}
 const unitName=k=>k==='?'?'Unknown source':esc(k.replace(/([a-z])([A-Z])/g,'$1 $2'))
 function sources(rows){
  const totals=new Map()
@@ -33,12 +33,12 @@ function sources(rows){
   const group=Object.entries(g.threats?.sources||{})
   const best=gameTops(g)
   for(const [name,s] of group){
-   if(!totals.has(name))totals.set(name,{name,games:0,tops:{},kills:0,units:0,value:0,workers:0,buildings:0,early:0})
+   if(!totals.has(name))totals.set(name,{name,games:0,tops:{},kills:0,units:0,value:0,workers:0,buildings:0,early:0,early_workers:0})
    const entry=totals.get(name)
    entry.games++
    entry.kills+=s.units+s.buildings
    for(const k in metrics)if(best[k].includes(name))entry.tops[k]=(entry.tops[k]||0)+1
-   for(const k of ['units','value','workers','buildings','early'])entry[k]+=s[k]
+   for(const k of ['units','value','workers','buildings','early','early_workers'])entry[k]+=(s[k]??0)
    if(!entry.peak||entry.peak.value<s.peak_value){
     const t=Math.min(s.peak,Math.max(0,Math.ceil(g.sec/30)-1)*30)
     entry.peak={key:g.key,t,value:s.peak_value}
@@ -50,7 +50,7 @@ function sources(rows){
 const topCache=new WeakMap()
 function gameTops(g){
  if(!topCache.has(g)){
-  const entries=Object.entries(g.threats?.sources||{}).map(([name,s])=>({...s,name,kills:s.units+s.buildings}))
+  const entries=Object.entries(g.threats?.sources||{}).map(([name,s])=>({early_workers:0,...s,name,kills:s.units+s.buildings}))
   const tops={}
   for(const k in metrics)tops[k]=leadingSources(entries,k).map(s=>s.name)
   for(const [key,k] of Object.entries(bursts)){
@@ -92,7 +92,7 @@ function attackerPeaks(rows,name,k){
   .filter(r=>r.source?.spans?.[k])
   .sort((a,b)=>b.source.spans[k].amount-a.source.spans[k].amount||b.g.id-a.g.id)
  if(!ranked.length)return '<p>No credited losses for this metric.</p>'
- return table(['Match','Bot','Result','Worst 10s or less','Victims in that span','Burst timing','Whole game'],ranked.map(({g,source})=>[
+ return table(['Match','Bot','Result','Worst 10s or less','Victims in that span','Burst timing',k==='early_workers'?'Workers before first base loss':'Whole game'],ranked.map(({g,source})=>[
   '<a href="'+esc(g.key)+'.html#sources">'+esc(g.id)+'</a>',esc(g.name)+' vs '+esc(g.enemy),esc(g.outcome),
   spanLink(g,name,k,false),counts(source.spans[k].victims),baseTiming(g,source.spans[k]),k==='kills'?source.units+source.buildings:source[k]
  ]))
@@ -129,7 +129,7 @@ function leaders(entries,k){
  return group.map(s=>unitName(s.name)).join(' / ')+' · '+group[0][k].toLocaleString('en-US')
 }
 const comparisons={workers:'Worker kills',kills:'Total kills',early:'Resource losses before first base loss'}
-const reference=k=>bursts[k]||'value'
+const reference=k=>k==='early_workers'?'workers':bursts[k]||'value'
 function changedLeader(g,k='early'){
  const tops=gameTops(g)
  const total=tops[reference(k)]
@@ -146,8 +146,10 @@ function compareLeaders(rows,active){
  }).join(' ')
  return '<p>Which rankings point to a different enemy than total resource losses?</p>'+
   '<div class="comparisons">'+buttons(comparisons)+'</div>'+
-  '<p>How often did the biggest ten-second burst and the full game have different leaders?</p>'+
-  '<div class="comparisons">'+buttons({peakKills:'Total kills',peakValue:'Resources lost',peakWorkers:'Workers killed'})+'</div>'+
+  '<p>Did a different enemy lead in worker kills before the first completed base fell?</p>'+
+  '<div class="comparisons">'+buttons({early_workers:'Worker kills before first base loss'})+'</div>'+
+  '<p>How often did the biggest ten-second burst and the total for the same period have different leaders?</p>'+
+  '<div class="comparisons">'+buttons({peakKills:'Total kills',peakValue:'Resources lost',peakWorkers:'Workers killed',peakEarlyWorkers:'Workers killed before first base loss'})+'</div>'+
   '<small>Choose a count to filter games. Both rankings need a known leader. Ties count as different only when no leader is shared.</small>'
 }
 function threats(rows,game){
@@ -168,12 +170,12 @@ function threats(rows,game){
    const span=game&&spanLink(game,s.name,k,true)
    return s[k]+(span?'<br><small>Peak '+span+'</small>':'')
   }
-  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games,cell('kills'),cell('units'),s.buildings,cell('workers'),cell('value'),cell('early'),link]
+  return [unitName(s.name),game?counts(game.threats.sources[s.name].victims):s.games,cell('kills'),cell('units'),s.buildings,cell('workers'),cell('early_workers'),cell('value'),cell('early'),link]
  })
- return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Peak links open the timeline at the biggest loss for that metric within ten seconds. One type can strike on several fronts. Check the engagement for the cause.</small>'+
+ return '<h2>What cost us the most?</h2><div class="leaders">'+cards+'</div><small>'+scope+' Losses show who landed the last hit. Early counts stop just before the first completed base falls. They cover the whole game if none fell. Peak links open the timeline at the biggest loss for that metric within ten seconds. One type can strike on several fronts. Check the engagement for the cause.</small>'+
   (game?'':frequency(entries))+
   '<details id="sources"'+(game?' open':'')+'><summary>Enemy sources and their costliest interval</summary><p>'+notes+'</p>'+
-  table(['Enemy',game?'What we lost':'Games with kills','Total kills','Units','Buildings','Workers','Resources','Early resources','Costliest 30s · cost'],list)+excluded+'</details>'
+  table(['Enemy',game?'What we lost':'Games with kills','Total kills','Units','Buildings','Workers','Workers before first base loss','Resources','Early resources','Costliest 30s · cost'],list)+excluded+'</details>'
 }
 if(data.games){
  const {games,coverage:c,errors,gaps}=data

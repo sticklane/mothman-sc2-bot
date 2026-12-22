@@ -47,6 +47,23 @@ class TestLossSources(unittest.TestCase):
         self.assertEqual(s["Zealot"]["buildings"], 1)
         self.assertEqual(s["Zealot"]["early"], 0)
 
+    def test_later_wipe_does_not_hide_the_first_worker_raid(self):
+        deaths = [
+            (tick / 22.4, True, "Probe", "Marine")
+            for tick in [10, 13, 999, 1000, 1000, 1001, 1003]
+        ]
+        halls = [{"ours": True, "phase": "main", "tick": 1000}]
+        s = loss_sources(deaths, halls)["sources"]["Marine"]
+        self.assertEqual(s["early_workers"], 3)
+        self.assertEqual(s["spans"]["workers"]["amount"], 5)
+        self.assertEqual(
+            s["spans"]["early_workers"],
+            {"first": 10, "last": 13, "amount": 2, "victims": {"Probe": 2}},
+        )
+        intact = loss_sources(deaths, [])["sources"]["Marine"]
+        self.assertEqual(intact["early_workers"], 7)
+        self.assertEqual(intact["spans"]["early_workers"], intact["spans"]["workers"])
+
     def test_peaks_cross_boundaries_and_count_only_contributing_victims(self):
         # 224 loops is ten seconds. The first two workers span a period
         # boundary. The last one ties their record but starts later.
@@ -171,6 +188,15 @@ const ranked=attackerPeaks([small,loss,big,tie],'WidowMine','workers')
 assert.match(ranked,/12-2.html#sources.*Drone × 8.*11-2.html#sources.*10-2.html#sources.*Drone × 2/)
 assert.doesNotMatch(ranked,/42-1.html/)
 assert.match(attackerPeaks([big],'WidowMine','value'),/No credited losses/)
+const earlier=raid(17,8)
+earlier.threats.first_base=30
+const mine=earlier.threats.sources.WidowMine
+mine.early_workers=3
+mine.spans.early_workers={first:550,last:575,amount:2,victims:{Drone:2}}
+earlier.threats.sources.Viking.early_workers=1
+assert.deepEqual(leaderDifferences([earlier,loss],'early_workers'),[1,1])
+assert.match(gameLeader(earlier,'early_workers',true),/Widow Mine · 3.*Drone × 2/)
+assert.match(attackerPeaks([earlier,big],'WidowMine','early_workers'),/17-2.html#t0.*Drone × 2.*Before.*<td>3</)
 const span=big.threats.sources.WidowMine.spans.workers
 assert.equal(baseTiming(big,span),'No completed base lost')
 big.threats.first_base=680/22.4

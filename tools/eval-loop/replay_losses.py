@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from friendly_fire import Tracker
-from loss_sources import UNITS, loss_sources
+from loss_sources import METRICS, UNITS, loss_sources
 from play_review import FPS, HALLS, parse
 
 
@@ -68,7 +68,7 @@ def report(game, side, start=0, end=None):
         stats["kills"] = stats["units"] + stats["buildings"]
     known = {k: v for k, v in losses["sources"].items() if k != "?"}
     leaders = {}
-    for key in ("kills", "units", "value", "workers", "early"):
+    for key in METRICS:
         high = max((v[key] for v in known.values()), default=0)
         leaders[key] = sorted(k for k, v in known.items() if high and v[key] == high)
     return dict(side=side, player=game["names"][side - 1], leaders=leaders, **losses)

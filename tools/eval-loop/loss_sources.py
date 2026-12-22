@@ -106,11 +106,14 @@ MODES = {
 }
 
 
+METRICS = ("kills", "units", "workers", "value", "early", "early_workers")
+
+
 def worst_spans(events):
     """Find each metric's highest total in at most ten seconds, earliest tie first."""
     spans = {}
     events.sort(key=lambda hit: hit[0])
-    for metric in ("kills", "units", "workers", "value", "early"):
+    for metric in METRICS:
         hits = [
             (tick, victim, scores[metric])
             for tick, victim, scores in events
@@ -166,20 +169,23 @@ def loss_sources(deaths, halls):
                 "value": 0,
                 "workers": 0,
                 "early": 0,
+                "early_workers": 0,
                 "victims": Counter(),
             },
         )
         tick = round(sec * FPS)
+        before_loss = cutoff is None or tick < cutoff
         scores = {
             "kills": 1,
             "units": int(name in UNITS),
             "workers": int(victim in WORKERS),
             "value": value,
-            "early": value if cutoff is None or tick < cutoff else 0,
+            "early": value if before_loss else 0,
+            "early_workers": int(before_loss and victim in WORKERS),
         }
         events[source].append((tick, victim, scores))
         stats["buildings"] += int(name in BUILDINGS)
-        for key in ("units", "workers", "value", "early"):
+        for key in ("units", "workers", "value", "early", "early_workers"):
             stats[key] += scores[key]
         stats["victims"][victim] += 1
         windows[source][int(sec // 30) * 30] += value
