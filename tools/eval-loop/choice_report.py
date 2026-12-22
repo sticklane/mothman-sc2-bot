@@ -26,6 +26,46 @@ def matched_windows(rows):
                 yield r, p["patch"], peers
 
 
+def participant_columns(example):
+    """Keep old indexes and unavailable commands distinct from known zeros."""
+    result = {}
+    for side in ("own", "enemy"):
+        context = (example.get("participants") or {}).get(side)
+        for phase, key, label in (
+            ("prior", "unlocated", "ordered_unlocated"),
+            ("prior", "elsewhere", "ordered_elsewhere"),
+            ("after", "unlocated", "involved_unlocated"),
+            ("after", "elsewhere", "involved_elsewhere"),
+            ("after", "deaths", "additional_deaths"),
+            ("after", "killers", "additional_killers"),
+            ("after", "ordered", "ordered_involved"),
+        ):
+            counts = None if not context or context[phase] is None else context[phase][key]
+            cell = None
+            if counts is not None:
+                cell = " ".join(f"{name}={n}" for name, n in sorted(counts.items())) or "0"
+            result[f"pro_{side}_{label}"] = cell
+    return result
+
+
+def participant_rows(games):
+    """Report each contact once, independent of how many drills matched it."""
+    for game in games:
+        for row in game["rows"]:
+            if row["side"] != 1:
+                continue
+            yield {
+                "game": game["key"],
+                "patch": game["patch"],
+                "year": game["year"],
+                "loop": row["t"],
+                "xy": row["xy"],
+                "match": row["match"],
+                "fronts": row["parallel"],
+                **participant_columns(row),
+            }
+
+
 def exchange_rows(groups):
     for patch, pairs in groups.items():
         for r, peers in pairs:
@@ -62,6 +102,7 @@ def exchange_rows(groups):
                     "our_losses": r["after"]["deaths"][0],
                     "their_losses": r["after"]["deaths"][1],
                     "pro_losses": e["after"]["deaths"][0],
+                    **participant_columns(e),
                     "pro_enemy_losses": e["after"]["deaths"][1],
                     **{
                         f"{prefix}{victim}_losses_{source}": after.get(source, [None, None])[i]
@@ -93,6 +134,8 @@ def matched_report(out, rows):
         "Each window has a recorded start loop and no known missing survivors locally. Both sides of the comparison have readable orders. Each window counts once per patch. We average the share of matching pro games showing each order within a window, then average across windows. Clips and games can recur. Rates describe recorded orders across mixed bot versions. They cannot establish which action was best.",
         "",
         "See exchanges.csv for the matching pro moments, angular spread, spell products and credited deaths during the same four seconds. Blank angles lack enough positions. An empty list of spell products leaves other abilities unknown.",
+        "",
+        "The pro participant columns flag units outside the sampled lineup. Ordered counts use selections from the preceding four seconds. Involved counts use nearby kills or deaths over the next four seconds. Unlocated means no position sample, elsewhere means sampled outside this fight. A shooter can also die. A zero means no such evidence, a blank means unavailable.",
         "",
         "| Patch | Windows | Pro games | Order | Bot | Pro |",
         "|---|---:|---:|---|---:|---:|",
@@ -269,11 +312,14 @@ def inventory(rows):
     return lines
 
 
-def write_report(out, rows, later):
+def write_report(out, rows, later, *, games=()):
+    write_csv(out / "pro-participants.csv", participant_rows(games))
     write_csv(out / "windows.csv", records(rows + later))
     write_csv(out / "abilities.csv", ability_rows(rows))
     lines = [
         "# Tactical decision review",
+        "",
+        "Check pro-participants.csv for missing units in each source fight. Own means player one in that file. In exchanges.csv it means the pro playing the drill side.",
         "",
         "Later windows cover located tags only. Check unlocated survivors in windows.csv before comparing forces. An opening starts at the first usable sample, which may follow a setup delay.",
         "",

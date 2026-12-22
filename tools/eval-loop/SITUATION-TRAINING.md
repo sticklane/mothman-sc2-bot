@@ -3502,6 +3502,18 @@ Start with `review.md` and use `windows.csv` to find the clip, front and loop. E
 
 Use `exchanges.csv` to find an aligned game, player, loop and map position. It keeps the orders, angular spread, spell products and deaths for each side of a comparison. The table in `review.md` gives each local window equal weight within each pro patch. A single pro fight may match several drills. Do not treat those as independent examples. Later windows with unlocated survivors stay in `windows.csv` for review.
 
+### Check who was missing from the fight
+
+Start with `pro-participants.csv` for one row per indexed contact, including contacts with no matching local drill. Own refers to player one here. In `exchanges.csv`, own refers to the matched pro. Join the two files on game, position and pro time. Use `loop` in `pro-participants.csv` and `tick` in `exchanges.csv`. The `loop` in `exchanges.csv` is the bot clock. The index only covers contacts with at least one sampled unit on each side. A unit can appear in multiple windows.
+
+* Before the sample, `ordered_unlocated` counts distinct live units selected to attack a sampled enemy or attack a point within 11 tiles in the preceding 90 loops. The tracker has no position for those units at the sample. `ordered_elsewhere` counts units sampled outside that circle. A group command alone cannot place them in the drill.
+* From the sample through the next 90 loops, `involved_unlocated` and `involved_elsewhere` count distinct missing participants credited with a kill or killed in that circle. Count only units already alive at the sample. The death location is the victim's. A ranged attacker can be outside the circle.
+* `additional_deaths` and `additional_killers` describe overlapping subsets. `ordered_involved` counts the intersection of selected and subsequently involved tags. Each column reports unit types at the sample. A blank means unavailable evidence and zero means no matching tags were found.
+
+Compare the two windows before adapting a drill. On Solaris at IEM Katowice 2024, Clem vs Oliveira, loop 12480, the tracker omitted all of Oliveira's SCVs from the local sample. Five SCVs from a recent attack selection were still alive. Nine unsampled SCVs died nearby over the next 90 loops, including those five. Try a separate worker defense exercise and measure worker losses, army survival and position independently. Only measured positions belong in an exact reconstruction. Keep the later deaths out of matching, controller input and placement.
+
+### Check ability use
+
 Check `abilities.csv` once per front. It separates script expectations, sampled offers, orders and response counts by exact ID. Blank sample fields preserve missing data. For example, compare the first Scanner Sweep order in H06 with the moment the forward force stops providing sight. Verify the effect in the player recording and check which targets became visible, whether the tanks fired and what survived. Repeat with a closer tank line, a split enemy formation, the opposite spawn and an unscripted opponent. A scan before a spotter crosses the ridge may pass the script and expire when it matters.
 
 * The opening uses 90 loops from the first usable snapshot. If SC2 delayed the sample after setup, that window begins at the recorded tick. Later windows follow original unit tags at recorded tracker samples. For older solo raids without snapshots, recover membership only when the live tracker roster matches every starting count. Never use birth coordinates for later movement. Check unlocated survivors before interpreting a sparse formation. A resolved front stops contributing. Partial windows and missing selections cannot trigger review. This misses some short contacts, reinforcements and movement between samples.

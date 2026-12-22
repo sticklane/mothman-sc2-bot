@@ -5,7 +5,7 @@ import itertools
 import json
 import math
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 
 from clips import ReplayCueError, _streams
@@ -275,6 +275,59 @@ def consequences(events, t, side, ours, theirs):
     }
 
 
+def participant_context(units, points, group, opponents, side, tick, xy, prior, events):
+    """Report incomplete sampling without adding speculative units to the lineup.
+
+    A group order is intent. Only a credited kill at this site confirms
+    involvement, and even that does not locate the shooter at the start.
+    """
+    def alive(k, owner, at):
+        u = units.get(k)
+        return u and u[0] == owner and u[1] <= at and (u[5] is None or at < u[5])
+
+    def counts(tags):
+        return dict(Counter(unit(form(units[k], tick)) for k in tags))
+
+    selected = set()
+    for at, owner, tags, kind, target, point in prior or ():
+        if owner != side or not tick - WINDOW <= at < tick:
+            continue
+        if kind == "target":
+            if target not in opponents or not alive(target, 3 - side, at):
+                continue
+        elif kind != "attack" or not point or math.dist(point, xy) > RADIUS:
+            continue
+        selected.update(
+            k for k in tags
+            if k not in group and alive(k, side, at) and alive(k, side, tick)
+        )
+
+    casualties, shooters = set(), set()
+    for at, kind, owner, actor, victim, x, y, _ in events:
+        if kind != "kill" or not tick <= at < tick + WINDOW or math.dist(xy, (x, y)) > RADIUS:
+            continue
+        if owner == side and actor not in group and alive(actor, side, tick):
+            shooters.add(actor)
+        if owner == 3 - side and victim not in group and alive(victim, side, tick):
+            casualties.add(victim)
+
+    # Preserve both sets. A single tag may have killed and then died.
+    confirmed = shooters | casualties
+    return {
+        "prior": None if prior is None else {
+            "unlocated": counts(selected.difference(points)),
+            "elsewhere": counts(selected.intersection(points)),
+        },
+        "after": {
+            "unlocated": counts(confirmed.difference(points)),
+            "elsewhere": counts(confirmed.intersection(points)),
+            "deaths": counts(casualties),
+            "killers": counts(shooters),
+            "ordered": None if prior is None else counts(selected & confirmed),
+        },
+    }
+
+
 def pro_file(task):
     play, folder, cache, key, raw, replay = task
     g = load(play, key)
@@ -307,6 +360,8 @@ def pro_file(task):
     pairs, _ = indexed_windows(folder, key, g, RADIUS)
     data = json.loads((folder / (key + ".json")).read_text())
     pts = positions(data)
+    units = {int(k): u for k, u in data["units"].items()}
+    event_times = [e[0] for e in data["events"]]
     times = [e[0] for e in commands or []]
     rows = []
     for s in contacts(key, g, raw, pairs):
@@ -318,11 +373,23 @@ def pro_file(task):
             if commands is not None
             else None
         )
+        prior = (
+            commands[bisect_left(times, t - WINDOW) : bisect_left(times, t)]
+            if commands is not None
+            else None
+        )
+        local_events = data["events"][
+            bisect_left(event_times, t) : bisect_left(event_times, t + WINDOW)
+        ]
         a, b = [front(pts[t], s["xy"], i) for i in (1, 2)]
+        if not a or not b:
+            continue
+        context = [
+            participant_context(units, pts[t], ours, foes, side, t, s["xy"], prior, local_events)
+            for side, ours, foes in ((1, a, b), (2, b, a))
+        ]
         for side, our, opp in ((1, a, b), (2, b, a)):
             view = perspective(dict(s, worker_losses=[0, 0]), side)
-            if not our or not opp:
-                continue
             rows.append(
                 {
                     "t": t,
@@ -338,7 +405,8 @@ def pro_file(task):
                     "upgrades": s["upgrades"][side - 1],
                     "opposing": s["upgrades"][2 - side],
                     "evidence": evidence(our, opp, events, side),
-                    "after": consequences(data["events"], t, side, our, opp),
+                    "participants": {"own": context[side - 1], "enemy": context[2 - side]},
+                    "after": consequences(local_events, t, side, our, opp),
                 }
             )
     return {

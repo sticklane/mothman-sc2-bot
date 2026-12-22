@@ -579,6 +579,7 @@ def review(drill, index, coverage=None):
                         "opposing": s["opposing"],
                         "aligned": s in close,
                         "decisions": s["evidence"],
+                        "participants": s.get("participants"),
                         "after": s["after"],
                     }
                     for s in peers
@@ -613,7 +614,7 @@ def compare(out):
         },
     )
 
-    write_report(out, rows, later)
+    write_report(out, rows, later, games=games)
     coverage.write(out, games)
     print(
         "Games",
