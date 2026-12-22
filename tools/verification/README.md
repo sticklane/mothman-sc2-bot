@@ -240,6 +240,30 @@ command records. Contact observations, eligibility decisions and SC2
 acceptance are outside the model. Standalone planning without the
 runtime collector treats the proposed batches as issued.
 
+## Covering a retreat after a camera switch
+
+At loop 164 the main army was retreating. At 168 the camera visited
+reinforcements. Their pass selected a main army Tank by tag but checked
+the reinforcements' squad ID when deciding whether the main army was
+retreating. A Marine inside minimum range triggered Unsiege even though
+an enemy Tank was still trading shots from 12.4 tiles away.
+
+Run `racket tools/verification/check-cover.rkt`. The checker reads the
+view choice and two guards from the controller. It compares them with
+[Cover.lean](Cover.lean) in 1,024 combinations. With an owner lookup and
+a main army view, switching focus alone cannot change this hold decision.
+A visible attacker in mutual range can keep the gun deployed despite a
+second enemy in the blind spot. Once dwell allows release, the close
+enemy alone cannot keep a retreating Tank deployed.
+
+This model takes visibility, weapon reach and the dwell decision as
+inputs. It assumes the squad view is current. It excludes later order
+selection, expiry and execution. The [Tank tests](../../tests/siege-admission-test.rkt)
+exercise actual ranges, cloak, fog and both camera directions.
+[Squad tests](../../tests/squad-abilities-test.rkt) cover another effect
+of using the correct owner. A Lurker already burrowed when tracking starts
+can leave the last remote command for nearby escorts while it has a target.
+
 ## A retreat at a different fight
 
 Five Marines and a Tank were defending against a Banshee when the main

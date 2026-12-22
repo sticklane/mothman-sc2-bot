@@ -25,7 +25,7 @@
          "air-cover.rkt"
          "live-hazards.rkt"
          (only-in "combat-sim.rkt" bunker-manned? point-segment-dist-sq
-                  lookup-sim-unit-profile effective-weapon-range weapon-in-reach?)
+                  lookup-sim-unit-profile sim-unit-profile-speed effective-weapon-range weapon-in-reach?)
          "depot-gate.rkt"
          (only-in "emergency-scan.rkt" spine-scan-point siege-sight-points)
          "concave-positioning.rkt"
@@ -2511,6 +2511,27 @@
      (or (fl< req-e-val SIEGE-FORWARD-UNSIEGE-MIN-ENEMY-VAL)
          (fl>= ally-screen-val (fl* SIEGE-FORWARD-UNSIEGE-SCREEN-RATIO req-e-val)))]))
 
+;; Packing up stops the gun before the Tank can move. Keep covering the
+;; retreat under direct fire while the gun can still hit the attacker.
+(define (tank-exchanging-fire? fp x y)
+  (define gun (lookup-sim-unit-profile 'siege-tank-sieged))
+  (define reach (effective-weapon-range gun #f '()))
+  (fp-grid-ormap-within
+   (frame-perception-enemy-ground-grid fp) x y SIEGE-THREAT-HOLD-RADIUS-TILES
+   (lambda (e d2)
+     (define target (fp-entry-unit e))
+     (define sym (fp-entry-sym e))
+     (and (fl> d2 (fl* 2.2 2.2)) ; physics: exclude the same blind spot as the overrun check
+          (real-enemy-combat-fp-entry? e)
+          (enemy-hash-live-visible? target)
+          (not (eqv? (hash-ref target 'cloak #f) 1)) ; sc2-constant: undetected
+          (not (hash-ref target 'is-shimmer? #f))
+          (weapon-in-reach? gun sym #f d2 reach 0.0)
+          (let ([attacker (lookup-sim-unit-profile sym)])
+            (weapon-in-reach? attacker 'siege-tank-sieged #f d2
+                              (effective-weapon-range attacker #f '()) 0.0))))
+   #:include-bldgs? #f))
+
 (define (lurker-weapon-range seismic?)
   (if seismic? LURKER-BURROW-UPGRADED-RANGE 8.0)) ; physics: base Lurker spine reach
 
@@ -2577,6 +2598,15 @@
       [(and (pair? known-enemy-pts) (pair? (car known-enemy-pts)))
        (values (to-fl (caar known-enemy-pts) map-enemy-x) (to-fl (cdar known-enemy-pts) map-enemy-y))]
       [else (values map-enemy-x map-enemy-y)]))
+  (define (nearby-escort? x y)
+    (fp-grid-ormap-within
+     (frame-perception-ally-all-grid fp) x y lurker-reach
+     (lambda (e _)
+       (and (fp-entry-combat? e) (not (fp-entry-air? e))
+            (in-main? (fp-entry-tag e))
+            (not (lurker-burrowed-pred? (fp-entry-unit e)))
+            (fl> (sim-unit-profile-speed (lookup-sim-unit-profile (fp-entry-sym e))) 0.0)))
+     #:include-bldgs? #f))
   (define (last-mode-frame uid)
     (max (hash-ref mode-ht0d uid -9999)
          (hash-ref sw-ht0d uid -9999)
@@ -2712,16 +2742,19 @@
         (define hold-tank-sieged?
           (or tank-403-blocked?
               (and (eq? unroot-ab 'unsiege)
-                   (not retreating-main?)
-                   (not melee-overrun?)
-                   (or enemy-combat-22? recent-contact-18s?))))
+                   (if retreating-main?
+                       (and vis-enemy-combat-22? (tank-exchanging-fire? fp ux uy))
+                       (and (not melee-overrun?) (or enemy-combat-22? recent-contact-18s?))))))
         (when (and unroot-ab
                    (not (hash-has-key? acted-tags uid))
                    (not hold-tank-sieged?)
                    (not hold-wm-burrowed?)
                    (not (and retreating-main? (eq? unroot-ab 'lurker-unburrow)
-                             (<= 0 pf frame)
-                             (< (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES)
+                             ;; With no burrow history, leave the last remote order
+                             ;; for moving the escorts while this gun is covering them.
+                             (or (and (< pf 0) (= (rem-off-fn) 1) (nearby-escort? ux uy))
+                                 (and (<= 0 pf frame)
+                                      (< (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES)))
                              (lurker-covering-retreat? fp u ux uy lurker-reach effects)))
                    (or melee-overrun?
                        wm-emergency-escape?
@@ -4429,8 +4462,11 @@
               (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
                 (hash-set! mode-ht0d (cons tid 'offscreen-thor-try) frame)))))))
     (when (> rem-off-batches 0)
+      ;; The current camera can belong to a different squad. With an owner
+      ;; lookup this pass still selects the main army, so use its orders.
       (pass-0d-offscreen-unroot!
-       fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
+       fp (or (and owner-lookup main-squad-view) squad-view)
+       budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
        push-target-xy breach-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
        (lambda () rem-off-batches)
        (lurker-weapon-range lurker-seismic0d?) effects

@@ -53,6 +53,26 @@
   (test-suite
    "Wave 63 Lane W63-P1-4: Squad Abilities Widow Mine >= 358f Dwell Enforcement"
 
+   (test-case "An already burrowed Lurker leaves a single remote order for nearby escorts"
+     (define (unburrows? x slots)
+       (define fp
+         (build-frame-perception
+          200 (list (mk-wm-unit 1 'lurker-burrowed 90 90 #:burrowed? #t)
+                    (mk-wm-unit 2 'hydralisk x 90))
+          '() (list (mk-wm-unit 3 'marine 96 90)) '() #:race 'Zerg))
+       (define main (squad-view 'main-army 'retreat '(1 2) #f 90.0 90.0 6.0 #f))
+       (define-values (bs _)
+         (step-squad-abilities!
+          (make-squad-ability-state) fp (squad-view 'home-defense 'stage '() #f 25.0 25.0 0.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame 200 #:cam-x 25.0 #:cam-y 25.0 #:max-offscreen-batches slots)
+          (make-order-ledger) #:max-offscreen-batches slots
+          #:main-squad-view main #:owner-lookup (lambda (_) 'main-army)))
+       (for/or ([b (in-list bs)]) (eq? (tactical-command-batch-ability-sym b) 'lurker-unburrow)))
+     (check-false (unburrows? 88 1))
+     (check-true (unburrows? 88 2))
+     (check-true (unburrows? 65 1)))
+
    (test-case "A home breach recalls idle off-camera Lurkers without needing a main-army vanguard"
      (define (recall #:breach? [breach? #t] #:fresh? [fresh? #f] #:engaged? [engaged? #f])
        (define reg (make-squad-registry))

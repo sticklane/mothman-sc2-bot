@@ -109,3 +109,45 @@
   (check-false (hash-has-key? modes '(2 . offscreen-unroot-try)))
   (define-values (_later retry) (retreat 156))
   (check-equal? (actors retry) '(1 2)))
+
+(test-case "Losing the camera during a firefight preserves covering fire"
+  (define state (make-squad-ability-state))
+  (define (withdraw tick foes [visible? #f] #:visiting [visiting #f] #:main [main 'retreat])
+    (define owner (squad-view 'main-army main '(1) #f 90.0 90.0 6.0 #f))
+    (define focus
+      (if visiting (squad-view 'reinforce-staging visiting '(10) #f 25.0 25.0 6.0 #f) owner))
+    (define fp
+      (build-frame-perception
+       tick (list (unit 1 'siege-tank-sieged 90.0 90.0) (unit 10 'marine 25.0 25.0))
+       '() foes '() #:race 'Terran))
+    (define cam (if visible? 90.0 25.0))
+    (define-values (batches _)
+      (parameterize ([current-siege-requests (make-hasheqv)])
+        (step-squad-abilities!
+         state fp focus
+         (make-default-fairplay-tactical-budget
+          #:frame tick #:cam-x cam #:cam-y cam #:camera-fixated? #t
+          #:max-onscreen-batches 3 #:max-offscreen-batches 4)
+         (make-order-ledger) #:max-batches 3 #:max-offscreen-batches 4
+         #:main-squad-view owner
+         #:owner-lookup (lambda (tag) (if (= tag 1) 'main-army 'reinforce-staging)))))
+    (actors (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) batches)))
+  (define enemy (unit 2 'siege-tank-sieged 102.0 90.0))
+  (check-equal? (withdraw 140 (list enemy) #t) '())
+  (check-equal? (withdraw 144 (list enemy)) '())
+  (check-equal? (withdraw 148 (list (unit 3 'marine 95.5 90.0))) '())
+  (check-equal? (withdraw 152 (list (unit 3 'marine 98.0 90.0))) '(1))
+  (check-equal? (withdraw 156 (list (hash-set enemy 'display-type 2))) '(1))
+  (check-equal? (withdraw 160 (list (hash-set enemy 'cloak 1))) '(1))
+  (check-equal? (withdraw 164 (list (unit 4 'banshee 94.0 90.0))) '(1))
+  (define close (unit 5 'marine 91.0 90.0))
+  (check-equal? (withdraw 168 (list enemy close)) '())
+  (check-equal? (withdraw 172 (list close)) '(1))
+  (check-equal? (withdraw 176 (list (unit 6 'zergling 91.0 90.0))) '(1))
+  (check-equal? (withdraw 180 '()) '(1))
+  (check-equal? (withdraw 184 (list close enemy) #:visiting 'retreat) '())
+  (check-equal? (withdraw 188 (list close enemy) #:visiting 'commit) '())
+  (define outside (unit 3 'marine 98.0 90.0))
+  (check-equal? (withdraw 192 (list outside) #:visiting 'commit) '(1))
+  (check-equal? (withdraw 196 (list outside) #:visiting 'retreat #:main 'commit) '())
+  (check-equal? (withdraw 200 (list enemy) #t) '()))
