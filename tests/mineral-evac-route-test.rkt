@@ -426,6 +426,37 @@
        (define exits (escape-orders #f #:pack (list mine)))
        (check-true (ormap (lambda (p) (and (< (car p) 35.0) (> (cdr p) 44.0))) exits))
        (check-true (ormap (lambda (p) (and (< (car p) 35.0) (< (cdr p) 36.0))) exits))))
+   (test-case "Near a Mine prefer the outward click when both terrain routes are clear"
+     ;; The eastern crossing bends north at the ramp. The initial click
+     ;; can still drag the middle worker toward the Mine beside the line.
+     (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 36.25 'y 36.5 'hp 90 'max-hp 90))
+     (define first-moves (make-hasheqv))
+     (define (record cmd)
+       (define pt (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))
+       (for ([tag (fairplay-unit-cmd-unit-tags cmd)])
+         (hash-ref! first-moves tag (lambda () pt))))
+     (escape-orders #f #:pack (list mine) #:third? #t #:home detour #:wire record)
+     (check-true (near? (hash-ref first-moves 105) 35.0 104.0))
+     ;; A worker beyond trigger range keeps its original clear route.
+     (check-true (near? (hash-ref first-moves 111) 90.0 40.0)))
+   (test-case "Workers straddling a buried Mine leave on their own side"
+     (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 35.0 'y 40.0 'hp 90 'max-hp 90))
+     (define moved (make-hasheqv))
+     (define (spread rt frame obs)
+       (hash-update obs 'ally-units
+                    (lambda (ws)
+                      (for/list ([w ws] [i (in-naturals)])
+                        (hash-set w 'y (if (< i 6)
+                                           (- 38.75 (* i 0.875))
+                                           (+ 41.25 (* (- i 6) 0.875))))))))
+     (define (record cmd)
+       (for ([tag (fairplay-unit-cmd-unit-tags cmd)] #:when (<= 100 tag 111))
+         (hash-ref! moved tag (lambda () (fairplay-unit-cmd-target-y cmd)))))
+     (escape-orders #f #:pack (list mine) #:observe spread #:wire record)
+     (check-equal? (hash-count moved) 12)
+     (for ([tag (in-range 100 112)])
+       (define y (hash-ref moved tag))
+       (check-true (if (< tag 106) (< y 35.0) (> y 45.0)))))
    (test-case "A Mine escape cannot split workers into an occupied exit"
      (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 38.0 'y 40.0 'hp 90 'max-hp 90))
      (for ([y '(31.0 49.0)])

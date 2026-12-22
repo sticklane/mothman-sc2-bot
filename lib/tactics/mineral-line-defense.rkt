@@ -2978,17 +2978,18 @@
      ;; A single MOVE to the spare base can funnel a whole mineral line
      ;; into one missile. Fan out only when the visible Mine threatens
      ;; the group now and both exits lead away from it.
-     (define (mine-escape-groups workers cx cy thx thy)
+     (define (nearest-raid-mine worker cx cy)
        (define stats (sc2-unit-combat-stats 'widow-mine-burrowed))
        (define reach (+ (hash-ref stats 'ground-range) (hash-ref stats 'radius)
-                        (unit-collision-radius (canon-unit-sym (car workers)))))
-       (define mine
-         (fp-grid-nearest
-          raid-enemy-grid cx cy reach #:include-bldgs? #f
-          #:pred (lambda (e)
-                   (and (widow-mine-sym? (fp-entry-sym e))
-                        (not (fp-entry-hallucination? e))
-                        (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))))
+                        (unit-collision-radius (canon-unit-sym worker))))
+       (fp-grid-nearest
+        raid-enemy-grid cx cy reach #:include-bldgs? #f
+        #:pred (lambda (e)
+                 (and (widow-mine-sym? (fp-entry-sym e))
+                      (not (fp-entry-hallucination? e))
+                      (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))))
+     (define (mine-escape-groups workers cx cy thx thy)
+       (define mine (nearest-raid-mine (car workers) cx cy))
        (and mine
             (let* ([mx (fp-entry-x mine)] [my (fp-entry-y mine)]
                    [ax (- cx mx)] [ay (- cy my)]
@@ -3235,7 +3236,7 @@
                        out-intents)))
 
          ;; A clear path from the center can cross fire from one flank.
-         ;; Search once more for that flank, then check each member again.
+         ;; Check each member against both the exact and rounded routes.
          (define (escape-groups workers target)
            (define (stalled? w pt)
              (define wid (hash-ref w 'id))
@@ -3255,14 +3256,58 @@
            (define-values (direct exposed)
              (if occupied? (values '() workers) (partition (lambda (w) (clear? w target)) workers)))
            (define alternate (and (pair? exposed) (escape-destination exposed target)))
-           ;; A rejected member must not rejoin the original batch when
-           ;; the alternate fails too. Reconsider it on the next observation.
+           ;; Keep rejected workers out of the original batch.
            (define split
              (if (and alternate (not (equal? alternate target)))
                  (filter (lambda (w) (clear? w alternate)) exposed)
                  '()))
-           (append (if (pair? direct) (list (cons direct target)) '())
-                   (if (pair? split) (list (cons split alternate)) '())))
+           (cond
+             [(and (pair? direct) (pair? split))
+              ;; Terrain can bend both routes around the same obstacle.
+              ;; When either is clear, keep the opening click pointed
+              ;; away from the closest Mine so a lock leaves the crowd.
+              (define (prefer-alternate? w)
+                (define x (hash-ref w 'x))
+                (define y (hash-ref w 'y))
+                (define mine (nearest-raid-mine w x y))
+                (define (outward pt)
+                  (+ (* (- x (fp-entry-x mine)) (- (car pt) x))
+                     (* (- y (fp-entry-y mine)) (- (cdr pt) y))))
+                (and mine (< (outward target) 0.0) (>= (outward alternate) 0.0)
+                     (clear? w alternate)))
+              (define-values (redirect stay)
+                (if (base-under-mine-quarantine? tid)
+                    (partition prefer-alternate? direct)
+                    (values '() direct)))
+              (append (if (pair? stay) (list (cons stay target)) '())
+                      (list (cons (append redirect split) alternate)))]
+             [(pair? direct) (list (cons direct target))]
+             [(pair? split) (list (cons split alternate))]
+             [(null? (cdr workers)) '()]
+             [else
+              ;; Stranded workers on opposite sides of a threat can have
+              ;; no shared exit. Search from each side of their widest axis
+              ;; and keep the same two selections and per-worker checks.
+              (define (extent key)
+                (define-values (lo hi)
+                  (for/fold ([lo +inf.0] [hi -inf.0]) ([w (in-list workers)])
+                    (define x (hash-ref w key))
+                    (values (min lo x) (max hi x))))
+                (values (- hi lo) (* 0.5 (+ lo hi))))
+              (define-values (width mid-x) (extent 'x))
+              (define-values (height mid-y) (extent 'y))
+              (define-values (a b)
+                (partition (if (> width height)
+                               (lambda (w) (< (hash-ref w 'x) mid-x))
+                               (lambda (w) (< (hash-ref w 'y) mid-y)))
+                           workers))
+              (for/list ([side (in-list (list a b))]
+                         #:when (and (pair? a) (pair? b))
+                         #:do [(define pt (escape-destination side target))]
+                         #:when (and pt (not (equal? pt target)))
+                         #:do [(define ready (filter (lambda (w) (clear? w pt)) side))]
+                         #:when (pair? ready))
+                (cons ready pt))]))
          (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
              (partition (lambda (w)
