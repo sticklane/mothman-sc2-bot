@@ -3554,3 +3554,42 @@ The counts for each phase report contacts where either side showed the
 specified evidence. Categories can overlap. The miner requires a nearby
 casualty and small supported ground armies. Its coverage excludes many
 scouting, air and spell interactions.
+
+## Did the controller change this fight?
+
+Before crediting a win or blaming a regression, run both frozen controllers
+on both sets of saved player observations. This also checks whether a drill
+actually exercised a proposed change. Use paired concurrent arena runs
+captured with `--capture-inputs`. Keep each result beside its replays.
+Supply the exact controller snapshots used in those runs, in the same order
+as the results.
+
+```sh
+python3 -B tools/eval-loop/fight_attribution.py \
+  "$baseline" "$candidate" "$before/result.json" "$after/result.json" \
+  --step 4 > "$study/attribution.json"
+```
+
+The script checks the exercise IDs, source contacts, starts and formations.
+It runs each build from setup on both histories. For each history the build
+that played it must reproduce the unit commands sent to SC2 from release
+until the last observation. The final observation has no following step.
+Command order, grouping, targets and queue flags matter. The proxy can
+suppress setup requests, so the script compares setup between controllers
+separately.
+
+* `reproduction_failed` identifies ticks where the playing build disagreed
+  with the recording. Check the snapshot and capture first.
+* `setup_changed` means the controllers already differed before release.
+* `same_commands` means there is no evidence of a changed unit order on
+  either history. Keep the outcomes in the evaluation. Do not count a
+  different result as evidence that the proposed tactic worked.
+* `different_commands` gives a starting point for inspection. Check
+  `first_by_site` in site order for the first absolute game loop affecting
+  each site's starting units before that site resolved. A null value can
+  still hide an indirect effect such as another group arriving.
+
+Only the first difference on a history uses observations collected before
+that difference could affect the game. Later differences are diagnostic.
+A changed request establishes neither acceptance by SC2 nor an improvement.
+Compare the actual fights, repeat both starts and check other formations.
