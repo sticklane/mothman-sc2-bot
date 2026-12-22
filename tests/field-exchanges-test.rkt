@@ -8,6 +8,7 @@
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
          "../lib/fairplay/camera-scheduler.rkt"
+         (only-in "../lib/fairplay/fairplay-types.rkt" camera-bid-region-id)
          (only-in "../lib/fairplay/human-attention-controller.rkt"
                   salience-req->camera-bid make-pro-fairplay-profile)
          "../lib/perception/frame-perception.rkt"
@@ -782,3 +783,52 @@
                   (list main '(batch-attack-pos (30 31 32 33 34 35) (39.0 . 135.0))))
     (check-equal? (depart 10.0 2) regroup-both)
     (check-equal? (depart 7.5 14) regroup-both)))
+
+(module+ test
+  (test-case "Sustained field rotation leaves jump budget for a new emergency"
+    (define profile (make-pro-fairplay-profile 'Terran))
+    (define start 4000)
+    (define end (+ start (* 3 1344)))
+    (define (longest-gap frames)
+      (apply max (map - (append frames (list end)) (cons start frames))))
+    (for* ([n '(2 3 4 5)] [pending? '(#f #t)] [first-salience '(1.08 1.14)])
+      (define sched (make-camera-scheduler #:initial-x 32.0 #:initial-y 32.0))
+      (define bids
+        (for/list ([i (in-range n)])
+          (field-camera-bid (string->symbol (format "field-~a" i)) (+ 32.0 (* i 30)) 32.0
+                            (if (zero? i) first-salience 1.08) #t 28 (list i))))
+      (define visits
+        (for/list ([frame (in-range start end 4)]
+                   #:do [(define moved? (step-camera-scheduler! sched profile frame bids))
+                         (define ready? (camera-scheduler-fixation-ready? sched profile frame))
+                         (camera-scheduler-notify-screen-status!
+                          sched frame #:fixated? ready? #:did-onscreen-work? ready?
+                          #:has-pending-onscreen-work? pending?)]
+                   #:when moved?)
+          (cons frame (camera-scheduler-focused-region-id sched))))
+      (define label (format "~a fields, pending ~a, priority ~a" n pending? first-salience))
+      ;; The slowest two-field handoff needs 40 loops to clear hysteresis.
+      (check-true (<= (longest-gap (map car visits)) 40) label)
+      (check-true (<= (camera-scheduler-spm-peak sched) 58) label)
+      (for ([bid (in-list bids)])
+        (define times
+          (for/list ([v (in-list visits)] #:when (eq? (cdr v) (camera-bid-region-id bid)))
+            (car v)))
+        (check-true (<= (longest-gap times) (* n 40)) label))
+      (step-camera-scheduler! sched profile (+ end 28)
+                              (list (field-camera-bid 'home-defense 32.0 112.0 1.2 #t 28 '(6))))
+      (check-equal? (camera-scheduler-focused-region-id sched) 'home-defense label)))
+
+  (test-case "A burst of emergency jumps cannot leave a field repaying the entire burst"
+    (define sched (make-camera-scheduler #:initial-x 32.0 #:initial-y 32.0))
+    (define profile (make-pro-fairplay-profile 'Terran))
+    (define (bid id x) (field-camera-bid id x 32.0 1.08 #t 8 (list x)))
+    (for ([frame (in-range 4000 4192 8)] [i (in-naturals)])
+      (define x (if (even? i) 112.0 32.0))
+      (step-camera-scheduler! sched profile frame (list (bid 'home-defense x)))
+      (check-equal? (camera-scheduler-cam-x sched) x)
+      (camera-scheduler-notify-screen-status! sched (+ frame 4) #:fixated? #t))
+    (define fields (list (bid 'field-1 32.0) (bid 'field-2 112.0)))
+    (for ([frame (in-range 4188 4216 4)])
+      (step-camera-scheduler! sched profile frame fields))
+    (check-equal? (camera-scheduler-focused-region-id sched) 'field-2)))

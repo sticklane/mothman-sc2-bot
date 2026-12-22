@@ -364,6 +364,25 @@
   (define kept (prune-spm-window! sched frame))
   (exact->inexact (length kept)))
 
+;; Pace repeated transfers between continuing fights. Check every suffix
+;; ending at the proposed jump so a burst across a minute boundary is
+;; charged exactly once. Keep the initial response fast, then spread
+;; the remaining visits over the minute. History is newest first.
+(define FIELD-RESERVE 4) ; governor-param: same four jumps held for emergencies by routine scheduling
+(define (field-rotation-ready? jumps frame cap)
+  (define limit (exact-floor cap))
+  (define burst (max 1 (quotient limit 6))) ; governor-param: ten seconds of the profile's minute allowance
+  (define rate (- limit FIELD-RESERVE burst))
+  ;; A custom profile with no residual rate still uses the hard cap.
+  (or (not (positive? rate))
+      ;; Emergency and production jumps can exceed the rotation budget.
+      ;; Once a full interval passes, resume at the sustained rate even
+      ;; after such a burst. The independent hard cap always applies.
+      (and (pair? jumps) (>= (* (- frame (car jumps)) rate) FAIRPLAY-LOOPS-PER-MIN))
+      (for/and ([earliest (in-list jumps)] [count (in-naturals 2)])
+        (<= (* (- count burst) FAIRPLAY-LOOPS-PER-MIN)
+            (* (- frame earliest) rate)))))
+
 (define (camera-scheduler-fixation-ready? sched profile frame)
   (>= (- frame (camera-scheduler-last-jump-frame sched))
       (fairplay-profile-post-jump-fixation-loops profile)))
@@ -1272,6 +1291,10 @@
                         (+ (camera-bid-salience best-onscreen) SWITCH-HYSTERESIS-MARGIN)))))
           (cond
             [(and spm-headroom?
+                  (or (not (and (field-camera-bid? best-overall)
+                                (field-camera-bid? best-onscreen)))
+                      (memq best-reg '(home-defense urgent-retreat disengage-retreat))
+                      (field-rotation-ready? (camera-scheduler-spm-jump-frames sched) frame spm-cap))
                   debounce-ok?
                   (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS) ; physics: W54-P0-1 unconditional 16f FP-7 dwell floor on every >=11.5t move
                   (or routine-dwell-done?
