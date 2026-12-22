@@ -135,13 +135,14 @@
     (check-pred positive? (sim-verdict-commit-net-delta (simulate-squad-engagement fighters tall)))
     (check-equal? (sim-verdict-commit-net-delta (simulate-squad-engagement fighters ground)) 0.0)
     (check-pred negative? (sim-verdict-retreat-net-delta (simulate-squad-engagement tall fighters))))
-  ;; The Queen can open immediately against the tall target at eight
+  ;; The Queen can open immediately against the tall target at seven
   ;; tiles. A Roach still has to close, and the Queen's claws cannot
   ;; reach an ordinary ground target at that distance.
-  (define (opening-loss type target)
+  (define (opening-loss type target [x 57.0])
     (sim-verdict-first-contact-loss-frac
-     (simulate-squad-engagement (army 2 type 58.0) target)))
+     (simulate-squad-engagement (army 2 type x) target)))
   (check-equal? (opening-loss 'queen tall) 0.0)
+  (check-pred positive? (opening-loss 'queen tall 58.0))
   (check-pred positive? (opening-loss 'queen ground))
   (check-pred positive? (opening-loss 'roach tall))
   (check-pred negative? (sim-verdict-retreat-net-delta
@@ -1629,19 +1630,35 @@
   (define oracle-u
     (hash-set (mk-unit 13901 'oracle 48.0 36.0 #:hp 100.0 #:max-hp 100.0 #:shield 60.0 #:energy 80.0 #:z 10.0)
               'flying? #t))
-  ;; 2 Queens within 9.0t: 2 * 25.3 = 50.6 AA DPS -> 50.6 * 2.5s = 126.5 >= 0.65 * 160 = 104.0!
+  ;; SC2 reports one hit against air and two against ground.
+  (define queen-profile (lookup-sim-unit-profile 'queen))
+  (check-equal? (sim-unit-profile-air-hits queen-profile) 1)
+  (check-equal? (sim-unit-profile-air-base queen-profile) 9.0)
+  (check-equal? (sim-unit-profile-air-range queen-profile) 7.0)
+  (check-equal? (sim-unit-profile-gnd-hits queen-profile) 2)
+  (check-equal? (sim-unit-profile-gnd-base queen-profile) 4.0)
   (define queens-aa
     (list (mk-unit 13951 'queen 53.5 35.5 #:energy 50.0)
           (mk-unit 13952 'queen 53.5 36.5 #:energy 50.0)))
 
-  ;; Direct spellcaster check: immediate 'oracle-aa-lethality-flee kite directive
-  (define sdirs
+  (define (flight u defenders)
+    (evaluate-fragile-flyer-aa-survival u defenders #:home-x 32.5 #:home-y 32.5))
+  (define (spells u defenders)
     (step-pro-spellcaster-micro!
-     (list oracle-u) queens-aa
+     (list u) defenders
      #:claims (make-spell-claims)
      #:current-frame 4800
      #:ally-buildings home-nexuses
      #:home-x 32.5 #:home-y 32.5))
+  (define injured (hash-set oracle-u 'shield 22.0))
+  (define three (cons (mk-unit 13953 'queen 54.0 36.0 #:energy 50.0) queens-aa))
+  (check-equal? (enemy-aa-air-range (first queens-aa)) 7.0)
+  (check-false (flight oracle-u queens-aa))
+  (check-not-false (flight injured queens-aa))
+  (check-not-false (flight oracle-u three))
+  (check-equal? (spell-directive-pattern-name (car (spells oracle-u three))) 'oracle-aa-lethality-flee)
+  (check-equal? (spell-directive-pattern-name (car (spells oracle-u queens-aa))) 'oracle-aa-lethality-flee)
+  (define sdirs (spells injured queens-aa))
   (check-equal? (length sdirs) 1)
   (check-equal? (spell-directive-pattern-name (car sdirs)) 'oracle-aa-lethality-flee)
   (check-equal? (spell-directive-target-mode (car sdirs)) 'kite)
@@ -1679,6 +1696,52 @@
   (check-true (pair? ora-batches))
   (check-equal? (tactical-command-batch-kind (car ora-batches)) 'batch-move)
   (check-true (< (tactical-command-batch-target-x (car ora-batches)) 48.0)))
+
+(test-case "Oracle partners at a defended mineral line can fire together and then leave"
+  (define (wing shield energy)
+    (for/list ([id '(401 402)] [y '(32.0 33.4)] [sh (list 60.0 shield)] [en (list 68.0 energy)])
+      (hash-set (mk-unit id 'oracle 45.0 y #:shield sh #:energy en #:z 10.0) 'flying? #t)))
+  (define queens (list (mk-unit 501 'queen 35.0 32.0) (mk-unit 502 'queen 35.0 31.0)))
+  (define workers
+    (for/list ([i (in-range 5)])
+      (mk-unit (+ 510 i) 'drone (+ 37.0 (* 0.4 i)) 32.0)))
+  (define defenders (append queens workers))
+  (define (spells group threats)
+    (step-pro-spellcaster-micro! group threats #:claims (make-spell-claims) #:current-frame 5876))
+  (define ready (wing 60.0 168.0))
+  (define (firing group threats)
+    (sort (for/list ([d (in-list (spells group threats))]
+                     #:when (eq? 'pulsar-beam-on (spell-directive-ability d)))
+            (spell-directive-caster-tag d)) <))
+  (check-equal? (firing ready defenders) '(401 402))
+  (check-equal? (firing ready queens) '())
+  (check-equal? (firing (wing 20.0 168.0) defenders) '())
+  (check-equal? (firing (wing 60.0 20.0) defenders) '())
+  (define core (for/list ([i (in-range 6)]) (mk-unit (+ 600 i) 'stalker (+ 50.0 i) 140.0)))
+  (define homes (list (mk-bldg 700 'nexus 37.5 145.5) (mk-bldg 701 'nexus 65.5 149.5)))
+  (define intent (make-default-macro-tactical-intent
+                  #:defend-bases-xy '((37.5 . 145.5) (65.5 . 149.5))
+                  #:primary-objective-xy '(37.5 . 34.5) #:harass-enabled? #t))
+  (define (state reg tick group enemies [bldgs '()])
+    (when (= tick 5876)
+      (for ([u (in-list (append group core))])
+        (define tag (hash-ref u 'tag))
+        (hash-set! (squad-registry-tag-owner reg) tag
+                   (if (eq? (hash-ref u 'type) 'oracle) 'harass-prong-a 'main-army))
+        (hash-set! (squad-registry-tag-assigned-frame reg) tag tick)))
+    (define fp (build-frame-perception tick (append group core) homes enemies bldgs
+                                       #:supply-used 48.0 #:supply-cap 64.0 #:race 'Protoss))
+    (define-values (views _nd _hb) (step-squad-registry! reg fp #f intent))
+    (for/first ([sv (in-list views)] #:when (memv 401 (squad-view-unit-tags sv)))
+      (check-eq? 'harass-prong-a (squad-view-id sv))
+      (squad-view-state sv)))
+  (define reg (make-squad-registry))
+  (check-eq? (state reg 5876 ready defenders) 'commit)
+  (check-eq? (state reg 5880 (wing 42.0 140.0) defenders) 'retreat)
+  (check-eq? (state reg 5884 ready defenders) 'retreat)
+  (check-eq? (state (make-squad-registry) 5876 ready queens) 'retreat)
+  (check-eq? (state (make-squad-registry) 5876 ready defenders
+                    (list (mk-bldg 705 'spore-crawler 37.0 30.0))) 'retreat))
 
 (test-case "Wave 27 (a): 55-supply Terran bio-tank timing vs greedy 5-base Zerg (parity 1.15x) activates cohesive commit push"
   (define terran-bldgs

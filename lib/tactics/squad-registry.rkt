@@ -10240,14 +10240,12 @@
                      [raid-has-air?
                       (define a-rng
                         (case tsym
-                          [(queen) 8.0] ; physics: LotV Queen 8.0t anti-air range
                           [(spore-crawler photon-cannon missile-turret) 7.0] ; physics: 7.0t static AA range
                           [(bunker auto-turret) 6.0] ; physics: 6.0t Terran static AA range
                           [(widow-mine-burrowed) 5.0] ; physics: 5.0t Widow Mine Sentinel Missile range
                           [else (sim-unit-profile-air-range ep)]))
                       (define a-dps
                         (case tsym
-                          [(queen) 25.3] ; physics: LotV Queen 25.35 AA DPS
                           [(spore-crawler) 24.6] ; physics: LotV Spore 24.6 AA DPS
                           [(missile-turret) 39.3] ; physics: LotV Turret 39.3 AA DPS
                           [(photon-cannon) 22.4] ; physics: LotV Cannon 22.4 AA DPS
@@ -10287,12 +10285,38 @@
                (define overwhelmed-115?
                  (and (fl<= min-td HARASS-RETREAT-ENTER-DIST)
                       (fl>= def-ratio HARASS-RAIDER-RETREAT-DEFENDER-MIN)))
+               ;; Let a healthy pair finish a shared worker on approach.
+               ;; Recheck the weaker ship every frame, including on the way
+               ;; out. A lone Oracle cannot finish a fresh Drone in one shot.
+               (define paired-shot?
+                 (and has-oracle? (= (length ents) 2) harass-vis-worker-xy
+                      (within-worker-focus-limit? def-ratio)
+                      (for/and ([he (in-list ents)])
+                        (define u (fp-entry-unit he))
+                        (and (eq? (fp-entry-sym he) 'oracle)
+                             (fl>= (to-fl (hash-ref u 'shield 0.0) 0.0)
+                                   (flmax 45.0 (fl* t-dps-16 2.0))) ; physics: shields cover approach and exit
+                             (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 35.0))) ; physics: beam activation and attack
+                      (not (for/or ([te (in-list near-threats)])
+                             (and (fp-entry-bldg? te) (fp-entry-anti-air? te))))
+                      (fp-grid-ormap-within
+                       (frame-perception-enemy-ground-grid fp) cx cy 9.0 ; physics: beam approach
+                       (lambda (w _d2)
+                         (and (fp-entry-true-worker? w)
+                              (eqv? (hash-ref (fp-entry-unit w) 'display-type 1) 1)
+                              (for/and ([he (in-list ents)])
+                                (fl<= (dist2d (fp-entry-x he) (fp-entry-y he)
+                                              (fp-entry-x w) (fp-entry-y w))
+                                      9.0))))))) ; physics: each ship can close in one beam cycle
                (define enter-trig?
                  (and (fl<= min-td HARASS-RETREAT-ENTER-DIST)
                       (or overwhelmed-115?
                           (and has-oracle?
                                (fl> max-e-rng-16 (fl+ max-h-rng 0.5)) ; physics: AA outranges 4.0t Oracle beam
-                               (fl>= t-dps-16 20.0)) ; physics: >=20 AA DPS (Queen/Spore/Turret/2+ Marines) threatens fragile Oracle
+                               (fl>= (fl* t-dps-16 2.5) ; physics: approach and withdrawal
+                                      (fl* 0.5 (sim-unit-profile-max-shield
+                                                (lookup-sim-unit-profile 'oracle))))
+                               (not paired-shot?))
                           (and (fl> max-e-rng-16 (fl+ max-h-rng 0.5))
                                (fl>= (fl* t-dps-11 2.5) (fl* 0.55 harass-tot-ehp)))))) ; physics: 2.5s incoming DPS >= 55% harasser EHP
                (define exit-clear?

@@ -6128,7 +6128,10 @@
      (define sym (uh-type e))
      (case sym
        [(queen queen-burrowed)
-        (if (or (eq? raw 'queen-burrowed) (uh-burrowed? e)) 0.0 25.3)] ; physics: LotV Queen 2x9 / 0.71s = 25.35 AA DPS
+        ;; The Queen's two-hit ground attack does not apply to air targets.
+        (if (or (eq? raw 'queen-burrowed) (uh-burrowed? e))
+            0.0
+            (safe-fl (hash-ref (cached-unit-combat-stats 'queen) 'air-dps) 0.0))]
        [(spore-crawler)
         (if (eq? raw 'spore-crawler-uprooted) 0.0 24.6)] ; physics: LotV Spore Crawler 15 / 0.61s = 24.6 AA DPS
        [(missile-turret) 39.3] ; physics: LotV Missile Turret 2x12 / 0.61s = 39.3 AA DPS
@@ -6890,7 +6893,7 @@
                     (case (uh-type e)
                       [(marine) 5.0] ; sc2-constant: Marine AA range 5.0t
                       [(hydralisk stalker bunker auto-turret corruptor void-ray ghost battlecruiser) 6.0] ; sc2-constant: 6.0t AA range
-                      [(queen missile-turret spore-crawler photon-cannon cyclone) 7.0] ; sc2-constant: 7.0t AA range
+                      [(missile-turret spore-crawler photon-cannon cyclone) 7.0] ; sc2-constant: 7.0t AA range
                       [(carrier) 8.0] ; sc2-constant: Carrier 8.0t leash
                       [(viking viking-fighter) 9.0] ; sc2-constant: Viking Fighter 9.0t AA range
                       [(thor) 10.0] ; sc2-constant: Thor 10.0t AA range
@@ -6930,10 +6933,26 @@
               (define aa-contested-105? : Boolean
                 (or (>= (length ranged-aa-threats-105) 2) ; governor-param: >=2 ranged AA shooters within 10.5t
                     static-aa-105?))
+              ;; Two beams can kill a Drone before the second shot. Both
+              ;; aircraft must be able to reach the same visible worker.
+              (define paired-beam? : Boolean
+                (and aa-contested-105? (null? static-aa-list-14)
+                     (= (length ranged-aa-threats-105) 2)
+                     (>= sh 45.0) (>= en 35.0) ; physics: beam reserve under fire
+                     (any-unit-within? ally-units ux uy 4.0 ; physics: beam reach
+                       (lambda ([a : Any])
+                         (and (eq? (uh-type a) 'oracle) (not (= (uh-tag a) tag))
+                              (>= (uh-shields a) 45.0) (>= (uh-energy a) 35.0) ; physics: partner reserve
+                              (any-unit-within? enemy-units ux uy 9.0 ; physics: beam approach
+                                (lambda ([e : Any])
+                                  (and (memq (uh-type e) '(drone probe scv))
+                                       (not (dyn-u-snapshot-flag e)) (sc2-enemy-unit-targetable? e)
+                                       (<= (dist2 (uh-x a) (uh-y a) (uh-x e) (uh-y e))
+                                           9.0))))))))) ; physics: partner must reach the same worker
               (define aa-fallback-active? : Boolean
-                (and aa-contested-105?
-                     (or (>= en 75.0) ; pro-data: >=75.0e AA-contested Oracle converts energy into Revelation/Stasis + peel
-                         (< sh 45.0)))) ; physics: <45.0 shields AA-contested Oracle converts energy into Revelation/Stasis + peel
+                (and aa-contested-105? (not paired-beam?)
+                     (or (>= en 75.0) ; pro-data: charged Oracle can convert energy to vision
+                         (< sh 45.0)))) ; physics: avoid another pass on low shields
               (define global-stasis-cd-ready-top? : Boolean
                 (and (= (spell-unit-claim-count claims 'oracle-stasis-global-cd 1 current-frame) 0)
                      (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)))
@@ -6948,6 +6967,8 @@
               (define aa-lethal-flee-dir : (Option spell-directive)
                 (and (pair? aa-flee-threats)
                      (or (>= aa-arc-cnt 3) ; physics: >=3 enemy AA units inside air_range + 1.5t firing arc
+                         (and (>= aa-arc-cnt 2) (not paired-beam?)
+                              (>= (* aa-dps-in-9t 2.5) sh)) ; physics: projected shield break
                          (and (> aa-arc-cnt 0) oracle-sh-dropped?) ; physics: shields/hull dropped inside AA firing arc
                          (and (>= (* aa-dps-in-9t 2.5) (* 0.55 oracle-ehp)) ; physics: 2.5s AA burst >= 55% remaining Oracle EHP
                               (or (> aa-arc-cnt 0)
@@ -7203,7 +7224,7 @@
                      ;; `>= 8` workers in `10.0t` / active AA-contested worker raid down to `shields >= 15`),
                      ;; gated by a 44f (2.0s) per-Oracle command cooldown and suppressed under `aa-fallback-active?`
                      ;; so >=75e / <45sh AA-contested Oracles plant flank Stasis Ward or peel instead of dying!
-                     (and (not aa-fallback-active?)
+                     (and (or (not aa-contested-105?) paired-beam?)
                           (let ([last-beam-cmd-f (hash-ref oracle-beam-cmd-cd-ht tag (lambda () -10000))])
                             (or (< last-beam-cmd-f 0)
                                 (< current-frame last-beam-cmd-f)
@@ -7215,7 +7236,7 @@
                                                            (lambda ([e : Any])
                                                              (and (memq (uh-type e) '(scv probe drone mule)) #t)))]
                                  [aa-near? (any-unit-within? all-enemies ux uy 10.5 enemy-anti-air-or-air-threat?)])
-                            (or (and defend-line? beam-ready?)
+                            (or paired-beam? (and defend-line? beam-ready?)
                                 (and beam-ready?
                                      (>= (count-units-within enemy-units ux uy 7.5 oracle-pulsar-victim?) 2))
                                 (and (>= en 35.0)

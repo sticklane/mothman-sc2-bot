@@ -1989,7 +1989,6 @@
        [(marine) 5.0] ; sc2-constant: Marine AA range 5.0t
        [(hydralisk) 6.0] ; sc2-constant: Hydralisk AA range 6.0t
        [(stalker) 6.0] ; sc2-constant: Stalker AA range 6.0t
-       [(queen) 7.0] ; sc2-constant: Queen AA range 7.0t
        [(missile-turret) 7.0] ; sc2-constant: Missile Turret AA range 7.0t
        [(spore-crawler) 7.0] ; sc2-constant: Spore Crawler AA range 7.0t
        [(photon-cannon) 7.0] ; sc2-constant: Photon Cannon AA range 7.0t
@@ -2027,7 +2026,6 @@
     [else
      (define sym (exact-unit-type e))
      (case sym
-       [(queen) 25.3] ; sc2-constant: Queen AA DPS 25.3
        [(spore-crawler) 24.6] ; sc2-constant: Spore Crawler AA DPS 24.6
        [(missile-turret) 39.3] ; sc2-constant: Missile Turret AA DPS 39.3
        [(photon-cannon) 22.4] ; sc2-constant: Photon Cannon AA DPS 22.4
