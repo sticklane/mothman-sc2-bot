@@ -13,6 +13,7 @@ from choice_report import complete_window
 from drill_choices import group, local_file, review
 from drill_gallery import describe
 from drill_league import BASE, digest, load, write
+from league_practice import comparable, status, verdict
 
 
 def extract(directory, index):
@@ -97,53 +98,6 @@ def extract(directory, index):
     except Exception as exc:  # noqa: BLE001 - keep malformed replay failures in the report
         summary["analysis_error"] = repr(exc)
     return summary
-
-
-def status(row):
-    if (
-        row["end_reason"] in ("early_match_end", "error")
-        or row["win_type"] == "invalid_setup"
-    ):
-        return "incomplete"
-    if row["winner"] not in ("Mothman", "MicroDummy", "Draw"):
-        return "unscored"
-    if not row["allow_macro"] and (
-        row["macro_buildings_built"] or row["macro_workers_trained"]
-    ):
-        return "extra production"
-    if not sum((row["p1_ability_accepted"] or {}).values()):
-        return "no accepted orders"
-    return "played"
-
-
-def verdict(row):
-    # The legacy duel wire format calls player one "Mothman" for all controllers.
-    if status(row) in ("incomplete", "unscored"):
-        return ""
-    return {"Mothman": "win", "MicroDummy": "loss", "Draw": "draw"}[row["winner"]]
-
-
-def comparable(a, b):
-    if status(a) != "played":
-        return "control " + status(a)
-    if status(b) != "played":
-        return status(b)
-    for k in (
-        "id",
-        "duel_seed",
-        "p1_start_xy",
-        "arena_cx",
-        "arena_cy",
-        "p1_start_types",
-        "p2_start_types",
-        "applied_p1_upgrade_ids",
-        "applied_p2_upgrade_ids",
-    ):
-        if a[k] != b[k] or (
-            k in ("duel_seed", "p1_start_xy") and not a[k] and a[k] != 0
-        ):
-            return "different or unknown " + k
-    return "paired"
 
 
 def shared_orders(a, b, *, later=False):

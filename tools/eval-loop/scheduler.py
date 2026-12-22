@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from freeze import ARENA, BASE, REPO, ROOT, daemon, freeze
+from league_practice import credit_league
 from loop import HOME, digest, read
 from pair import make_plan, save
 
@@ -320,6 +321,8 @@ def run(lock):
                     event("intake_error", error=state["intake_error"])
                 check = now + 60
             if now >= probe and "sc2" not in live:
+                if state["drills_first"]:
+                    credit_league(STATE, state, LANES["sc2"], now)
                 state["sc2_blocker"] = admission()
                 probe = now + 120
                 state["next_probe"] = probe
