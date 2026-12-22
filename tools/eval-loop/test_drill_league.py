@@ -1,11 +1,14 @@
 import json
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 
 from drill_gallery import arena
-from drill_league import fixtures
+from drill_league import DuelSlots, fixtures, run, worker_limit
 from league_report import comparable, economy_pair, shared_orders, verdict
 
 
@@ -42,6 +45,88 @@ def sample(action, keys, **changes):
         ],
     }
     return {"windows": [{**window, **changes}]}
+
+
+class WorkerSharingTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.state = {
+            "heartbeat": datetime.fromtimestamp(self.now, UTC).isoformat(),
+            "status": "running",
+            "active": {"cpu": {"lane": "macro"}},
+            "sc2_blocker": "another SC2 container is active",
+            "next_probe": self.now + 120,
+        }
+
+    def test_drain_and_reopen(self):
+        self.assertEqual(worker_limit(12, self.state, self.now), 12)
+        for elapsed in (60, 120, 135):
+            self.assertEqual(worker_limit(12, self.state, self.now + elapsed), 0)
+        self.assertEqual(worker_limit(12, self.state, self.now + 301), 12)
+        for override in (
+            {"disk_blocked": True},
+            {"status": "paused"},
+            {"intake_error": "failed"},
+        ):
+            self.assertEqual(worker_limit(12, self.state | override, self.now + 60), 12)
+
+    def test_running_lane_overrides_probe_and_stale_heartbeat(self):
+        for lane in ("target", "drill", "screen", "confirm", "external", "unknown"):
+            self.state["active"]["sc2"] = {"lane": lane}
+            for elapsed in (10, 100, 400):
+                self.assertEqual(
+                    worker_limit(12, self.state, self.now + elapsed),
+                    4 if lane in ("target", "drill") else 0,
+                )
+
+    def test_lower_limit_waits_for_in_flight_duels_and_then_reuses_slot(self):
+        slots = DuelSlots(9, None)
+        checked = Event()
+        admitted = Event()
+
+        def limit():
+            checked.set()
+            return worker_limit(slots.workers, self.state, self.now)
+
+        def waiting_duel():
+            with slots.claim():
+                admitted.set()
+
+        with ThreadPoolExecutor(1) as pool:
+            with slots.claim():
+                with slots.claim():
+                    # Two duels are running when eight slots are reserved.
+                    self.state["active"]["sc2"] = {"lane": "target"}
+                    slots.limit = limit
+                    pending = pool.submit(waiting_duel)
+                    self.assertTrue(checked.wait(2))
+                    self.assertFalse(admitted.is_set())
+                self.assertEqual(slots.busy, 1)
+                self.assertFalse(admitted.is_set())
+            pending.result(timeout=2)
+            self.assertTrue(admitted.is_set())
+            self.assertEqual(slots.busy, 0)
+
+    def test_resume_skips_results_even_without_admission(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            slots = DuelSlots(12, folder)
+            self.assertEqual(slots.limit(), 0)
+            args = SimpleNamespace(out=folder, slots=slots)
+            result = folder / "case" / "Mothman"
+            result.mkdir(parents=True)
+            (result / "status.json").write_text('{"state": "played"}')
+            self.assertEqual(
+                run(args, {"case": "case"}, "Mothman"), {"state": "played"}
+            )
+            self.state["active"]["sc2"] = {"lane": "target"}
+            (folder / "status.json").write_text(json.dumps(self.state))
+            self.assertEqual(slots.limit(), 4)
+            with self.assertRaises(ValueError), slots.claim():
+                self.assertEqual(slots.busy, 1)
+                raise ValueError("worker failed")
+            self.assertEqual(slots.busy, 0)
+            self.assertEqual(DuelSlots(6, None).limit(), 6)
 
 
 class LeagueTest(unittest.TestCase):
