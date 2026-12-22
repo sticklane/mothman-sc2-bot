@@ -1024,6 +1024,63 @@ BOT_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+BOT_LAUNCHERS = {"cpplinux": [], "python": ["python3"], "nodejs": ["node"], "dotnetcore": ["dotnet"]}
+RACE_CODES = {"Protoss": "P", "Terran": "T", "Zerg": "Z"}
+
+
+def block_production(actions):
+    """Remove macro commands from a no-macro duel, retaining response slots."""
+    blocked = [i for i, a in enumerate(actions)
+               if a.action_raw.unit_command.ability_id in MACRO_ALL_ABILITY_IDS]
+    for i in reversed(blocked):
+        del actions[i]
+    return blocked
+
+
+def control_orders(actions, mode, state):
+    """Ablate unit commands in a single seeded drill. Leave camera and UI actions alone."""
+    blocked = []
+    for index, action in enumerate(actions):
+        if not action.HasField("action_raw") or not action.action_raw.HasField("unit_command"):
+            continue
+        ability = action.action_raw.unit_command.ability_id
+        if mode == "passive" or (state.get("attack_requested") and ability == 16):
+            blocked.append(index)
+        if ability in (23, 3674):
+            state["attack_requested"] = True
+    for index in reversed(blocked):
+        del actions[index]
+    state["suppressed"] = state.get("suppressed", 0) + len(blocked)
+    return blocked
+
+
+def challenger_mount(arena, name, race):
+    bots = arena / "bots"
+    roster = json.loads((bots / "roster.json").read_text())
+    [bot] = [row for row in roster if row["name"] == name]
+    directory = (bots / name).resolve()
+    entry = bot["entrypoint"]
+    if (directory.parent != bots or not name or Path(name).name != name
+            or Path(entry).name != entry or not (directory / entry).is_file()
+            or (directory / entry).is_symlink() or bot["type"] not in BOT_LAUNCHERS):
+        raise ValueError("Invalid ladder bot package")
+    if bot["race"] not in (RACE_CODES[race], "R"):
+        raise ValueError(f"{name} cannot play {race}")
+    return ["-v", f"{directory}:/challenger:ro", "-e",
+            "DRILL_CHALLENGER=" + json.dumps([name, bot["type"], entry])]
+
+
+def challenger_command(config, directory, proxy, opponent):
+    import shutil
+    name, kind, entry = json.loads(config)
+    # Give the ladder package its own disposable writable working directory.
+    shutil.copytree("/challenger", directory, symlinks=True, dirs_exist_ok=True)
+    if kind == "cpplinux":
+        (directory / entry).chmod(0o755)
+    return [*BOT_LAUNCHERS[kind], "./" + entry, "--GamePort", str(proxy),
+            "--LadderServer", "127.0.0.1", "--StartPort", "8090", "--OpponentId", opponent]
+
+
 def build_mothman_bot_cmd(
     bot_name: str,
     proxy_port: int,
@@ -4887,6 +4944,10 @@ def run_single_container(
         "-v", f"{self_script}:/harness/sc2-tactics-arena.py:ro",
         "-v", f"{map_file}:/root/StarCraftII/Maps/{eff_map}:ro",
     ]
+    if getattr(args, "challenger", ""):
+        if args.mode != "duel" or args.opponent != "dummy":
+            raise ValueError("Challengers require a scripted duel")
+        mounts.extend(challenger_mount(arena_dir, args.challenger, race))
     custom_scenarios_in_container = ""
     if getattr(args, "scenarios", ""):
         custom_sc = Path(args.scenarios).resolve()
@@ -4943,6 +5004,8 @@ def run_single_container(
     seed = getattr(args, "duel_seed", None)
     if seed is not None:
         inner_cmd.extend(["--duel-seed", str(seed)])
+        if getattr(args, "command_control", None):
+            inner_cmd.extend(["--command-control", args.command_control])
         if getattr(args, "opening_trial", None):
             inner_cmd.extend(["--opening-trial", args.opening_trial])
     if enemy_race:
@@ -4998,6 +5061,9 @@ def run_single_container(
             raise ValueError("Paired duels require one fresh game per scenario")
         expected = args.paired_starts.get(scenario_ids[0])
         out = launch_paired_duel(cmd, expected, launch)
+    if getattr(args, "challenger", ""):
+        for row in out.get("scenarios", []):
+            row["challenger"] = args.challenger
     if replay_host_path is not None:
         out["replay_path"] = str(replay_host_path)
         for game in out.get("scenarios", []):
@@ -5524,7 +5590,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
         # automatically run a single clean recovery wave for any unrun trailing scenarios so
         # every requested scenario (`66/66`) is always recorded & rendered!
         missing_specs = [s for s in matched_specs if s.id not in by_id_res]
-        if missing_specs:
+        if missing_specs and not getattr(args, "challenger", ""):
             retry_batches = partition_duel_batches(missing_specs, max_batch_size=batch_size, default_map=args.map)
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(max_workers, max(1, len(retry_batches)))
@@ -7082,6 +7148,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         )
                         return bdir
 
+                    challenger = os.environ.get("DRILL_CHALLENGER")
+                    if challenger:
+                        bname1 = json.loads(challenger)[0]
                     bot_dir1 = _prepare_bot_dir(bname1, our_race, bpath1)
                     bot_dir2 = _prepare_bot_dir(bname2, enemy_race, bpath2) if opp_mode == "self" else None
                     playable1 = bot_dir1 / "squad-playable"
@@ -8583,6 +8652,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "macro_buildings_built": macro_metrics["macro_buildings_built"],
                             "macro_workers_trained": macro_metrics["macro_workers_trained"],
                             "macro_ability_cmds": macro_metrics["macro_ability_cmds"],
+                            **({"command_control": args.command_control, "suppressed_orders": dstate.get("suppressed", 0)}
+                               if args.command_control else {}),
+                            **({"blocked_production": dstate.pop("blocked_production", 0)} if challenger else {}),
                             "macro_ability_breakdown": macro_metrics["macro_ability_breakdown"],
                             "concave_arc_width": pos_agg["concave_arc_width"],
                             "role_inversion_pct": pos_agg["role_inversion_pct"],
@@ -8680,12 +8752,37 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         bot_ws = web.WebSocketResponse(max_msg_size=128 * 1024 * 1024)
                         await bot_ws.prepare(http_req)
                         try:
-                            async for msg in bot_ws:
-                                if msg.type != aiohttp.WSMsgType.BINARY:
-                                    continue
+                            initial_frame = True
+                            advance_setup = False
+                            while not bot_ws.closed:
+                                if advance_setup:
+                                    # Drive the empty debug setup internally. A ladder
+                                    # client can resign when all workers are cleared.
+                                    await duel_step(sc2_ws, sc2api_pb2.Request(
+                                        step=sc2api_pb2.RequestStep(count=args.step_size)),
+                                        dstate.get("last_obs_loop", -1))
+                                else:
+                                    msg = await bot_ws.receive()
+                                    if msg.type != aiohttp.WSMsgType.BINARY:
+                                        if msg.type == aiohttp.WSMsgType.TEXT:
+                                            continue
+                                        break
+                                advance_setup = False
                                 req = sc2api_pb2.Request()
                                 req.ParseFromString(msg.data)
 
+                                blocked = []
+                                if challenger and req.HasField("step"):
+                                    req.step.count = args.step_size
+                                if challenger and req.HasField("debug"):
+                                    # Some clients send drawing requests each frame. Never
+                                    # forward debug controls to the game.
+                                    ack = sc2api_pb2.Response(debug=sc2api_pb2.ResponseDebug(),
+                                                             status=sc2api_pb2.in_game)
+                                    if req.HasField("id"):
+                                        ack.id = req.id
+                                    await bot_ws.send_bytes(ack.SerializeToString())
+                                    continue
                                 if dstate["phase"] == "fighting" and dstate["last_obs_sent_ts"] is not None and (req.HasField("action") or req.HasField("step")):
                                     dstate["step_ms_samples"].append((time.monotonic() - float(dstate["last_obs_sent_ts"])) * 1000.0)
                                     dstate["last_obs_sent_ts"] = None
@@ -8699,8 +8796,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             action=sc2api_pb2.ResponseAction(),
                                             status=sc2api_pb2.in_game,
                                         )
+                                        if req.HasField("id"):
+                                            dummy_resp.id = req.id
                                         await bot_ws.send_bytes(dummy_resp.SerializeToString())
                                         continue
+                                    if args.command_control:
+                                        blocked = control_orders(req.action.actions, args.command_control, dstate)
+                                    if challenger and not batch_allow_macro:
+                                        blocked = block_production(req.action.actions)
+                                        dstate["blocked_production"] = dstate.get("blocked_production", 0) + len(blocked)
                                     if dstate["phase"] == "fighting":
                                         if "opening_trial" in dstate:
                                             dstate["opening_trial"].substitute(req.action.actions, dstate["analyzer"])
@@ -8722,7 +8826,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 if req.HasField("join_game"):
                                     dstate["p1_joined"].set()
-                                    resp = await rpc(sc2_ws, make_mp_join(RACE_ENUM.get(our_race, common_pb2.Protoss), bname1))
+                                    join = make_mp_join(RACE_ENUM.get(our_race, common_pb2.Protoss), bname1)
+                                    if challenger:
+                                        join.join_game.options.MergeFrom(req.join_game.options)
+                                        join.join_game.options.raw = True
+                                        join.join_game.options.score = True
+                                        # Both players and terrain analysis need one coordinate system.
+                                        join.join_game.options.raw_crop_to_playable_area = False
+                                        if req.HasField("id"):
+                                            join.id = req.id
+                                    resp = await rpc(sc2_ws, join)
                                     await bot_ws.send_bytes(resp.SerializeToString())
                                     continue
 
@@ -8757,7 +8870,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     await dstate["order_evidence"].observe_results(
                                         dstate, req.action.actions, resp.action.result, rpc, sc2_ws, sc2api_pb2
                                     )
-                                if req.HasField("game_info") and resp.HasField("game_info"):
+                                # Some ladder clients refresh game info every frame.
+                                # Do not overwrite the selected fight site with the open
+                                # field once terrain analysis has already run.
+                                if (req.HasField("game_info") and resp.HasField("game_info")
+                                        and dstate["analyzer"] is None):
                                     an = MapTerrainAnalyzer(resp.game_info)
                                     if args.opening_trial:
                                         # The two formations start up to 5.5 tiles from centre.
@@ -10759,6 +10876,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     )
                                     hide_setup_contacts(dstate, resp.observation.observation)
                                     set_squad_playable(playable1, dstate)
+                                    if challenger:
+                                        if not initial_frame and not duel_playable(dstate) and not dstate["done"].is_set():
+                                            advance_setup = True
+                                            continue
+                                        initial_frame = False
                                     if "contact_types" in dstate:
                                         observe_drill_contact(dstate, resp.observation.observation)
 
@@ -10767,6 +10889,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         resp.observation.observation, rpc, sc2_ws, sc2api_pb2,
                                         recast=scenarios[dstate["scen_idx"]].min_expected_casts > 1,
                                     )
+                                if blocked:
+                                    from s2clientprotocol import error_pb2
+                                    for index in blocked:
+                                        resp.action.result.insert(index, error_pb2.NotSupported)
+                                if challenger and req.HasField("id"):
+                                    resp.id = req.id
                                 payload = resp.SerializeToString()
                                 if capture is not None:
                                     capture.record(resp, payload)
@@ -10847,6 +10975,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         opponent_id=p2_label,
                         allow_macro=batch_allow_macro,
                     )
+                    if challenger:
+                        bot_dir1 = Path(tempfile.mkdtemp(prefix="challenger_"))
+                        bot_cmd1 = challenger_command(challenger, bot_dir1, PROXY_PORT_1, p2_label)
                     bot_log1 = (bot_dir1 / "bot.log").open("wb")
                     bot_proc1 = subprocess.Popen(
                         bot_cmd1, cwd=str(bot_dir1), env=player_env("p1", playable1),
@@ -10854,6 +10985,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     )
                     async def _watch_done_or_crash() -> None:
                         wall_budget = max(240.0, 35.0 * max(1, len(scenarios)))
+                        if challenger:
+                            wall_budget = max(90.0, 45.0 * len(scenarios))
                         deadline = time.monotonic() + wall_budget
                         while not dstate["done"].is_set():
                             if time.monotonic() >= deadline:
@@ -10960,7 +11093,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         },
                         "scenarios": res,
                     }
-                    if dstate["errors"] or not res:
+                    if dstate["errors"] or not res or (challenger and any(r.get("end_reason") == "early_match_end" for r in res)):
                         report["debug_phase"] = dstate["phase"]
                         report["debug_errors"] = dstate["errors"]
                         try:
@@ -11100,6 +11233,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real-SC2_x64 RequestDebug Micro Skirmish Arena 3.0")
     parser.add_argument("--in-container", action="store_true")
+    parser.add_argument("--command-control", choices=("passive", "no-move-after-attack"),
+                        help="Diagnostic only. Block unit commands or block Move after the first attack request.")
     parser.add_argument("--opening-trial", choices=("attack", "retreat"),
                         help="Compare one opening order in isolated seeded dummy duels only")
     parser.add_argument("--duel-seed", type=int, help="SC2 seed for isolated paired duels")
@@ -11113,6 +11248,7 @@ def main() -> int:
     parser.add_argument("--category", default="", help=f"Optional comma-separated filter on scenario category ({', '.join(VALID_CATEGORIES)})")
     parser.add_argument("--race", default="all", help="Protoss | Terran | Zerg | all")
     parser.add_argument("--enemy-race", default="", help="Optional filter on scenario enemy_race")
+    parser.add_argument("--challenger", default="", help="Use a roster bot as player one in a dummy duel")
     parser.add_argument("--scenarios", default="", help="Optional path to arena scenarios JSON catalog (defaults to tools/arena-scenarios.json)")
     parser.add_argument("--scenario", default="", help="Optional case-insensitive substring filter on scenario ID (e.g. 'p04' or 'burrow')")
     parser.add_argument("--terrain", default="", help=f"Optional filter on scenario terrain ({' | '.join(VALID_TERRAINS)})")
@@ -11149,6 +11285,11 @@ def main() -> int:
         parser.error("--capture-inputs requires duel mode and --save-replays-dir")
     if args.duel_seed is not None and (args.mode != "duel" or not 0 < args.duel_seed < 2**32):
         parser.error("--duel-seed requires a duel and a positive uint32")
+    if args.command_control and (
+        not args.duel_seed or args.opponent != "dummy" or not args.scenario_ids
+        or args.opening_trial or args.challenger or args.capture_inputs
+    ):
+        parser.error("Command controls require a seeded Mothman dummy duel without other interventions")
     if args.opening_trial and (not args.duel_seed or args.opponent != "dummy" or not args.scenario_ids):
         parser.error("Opening trials require selected seeded dummy duels")
     if (args.start_file or args.expected_start) and args.duel_seed is None:
