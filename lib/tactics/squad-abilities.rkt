@@ -49,7 +49,7 @@
                   plan-counter-nydus-worm-tactics))
 
 (provide
- current-siege-requests settle-siege-requests!
+ current-siege-requests settle-siege-requests! request-tank-mode!
  STIMPACK-DURATION-FRAMES
  STIMPACK-MIN-HP-FRAC
  SIEGE-ENGAGE-MAX-RANGE
@@ -2135,22 +2135,41 @@
 ;; Use the actual selection for both the retry timer and the siege dwell.
 (define current-siege-requests (make-parameter #f))
 
-(define (record-siege! modes tag frame remote?)
-  (hash-set! modes tag frame)
-  (when remote?
-    (hash-set! modes (cons tag 'offscreen-siege-try) frame))
-  (hash-set! modes (cons tag 'tank-last-contact-f) frame))
+(define (record-siege! modes tag frame route)
+  (case route
+    [(deploy remote-deploy)
+     (hash-set! modes tag frame)
+     (when (eq? route 'remote-deploy)
+       (hash-set! modes (cons tag 'offscreen-siege-try) frame))
+     (hash-set! modes (cons tag 'tank-last-contact-f) frame)]
+    [(remote-exit)
+     (hash-remove! modes (cons tag 'defense-recall-start))
+     (hash-set! modes (cons tag 'offscreen-unroot-try) frame)]
+    [(escape advance clear wave)
+     (hash-set! modes tag frame)
+     (unless (eq? route 'escape)
+       (hash-remove! modes (cons tag 'tank-oor-since)))
+     (when (memq route '(clear wave))
+       (hash-remove! modes (cons tag 'tank-blind-nofire-since)))
+     (when (eq? route 'wave)
+       (hash-set! modes 'commit-oor-leapfrog-last-f frame))]
+    [else (error 'record-siege! "unknown Tank transition ~a" route)]))
 
-(define (request-siege! modes tag frame remote?)
+;; A Tank's observed mode determines the direction for this whole tick.
+(define (request-tank-mode! modes tag frame route)
   (define pending (current-siege-requests))
   (if pending
-      (hash-set! pending tag remote?)
-      (record-siege! modes tag frame remote?)))
+      (hash-set! pending tag route)
+      (record-siege! modes tag frame route)))
+
+(define (request-siege! modes tag frame remote?)
+  (request-tank-mode! modes tag frame (if remote? 'remote-deploy 'deploy)))
 
 (define (settle-siege-requests! pending modes frame emitted-sigs)
-  (for ([(tag remote?) (in-hash pending)]
-        #:when (hash-has-key? emitted-sigs (cons tag 388))) ; sc2-constant: Siege Mode
-    (record-siege! modes tag frame remote?))
+  (for ([(tag route) (in-hash pending)])
+    (define ability (if (memq route '(deploy remote-deploy)) 388 390)) ; sc2-constant: Siege Mode and Unsiege
+    (when (hash-has-key? emitted-sigs (cons tag ability))
+      (record-siege! modes tag frame route)))
   (hash-clear! pending))
 
 (define (pass-0d-offscreen-siege-and-mine!
@@ -2571,14 +2590,17 @@
                (emit-batch! (tactical-command-batch owner 'control-group #f
                                                     'batch-ability-no-target ab tags 0 #f #f #f)))
       (for ([uid (in-list tags)] #:when (hash-has-key? acted-tags uid))
-        (define k (cons uid 'offscreen-unroot-try))
-        (define start (cons uid 'defense-recall-start))
         (cond
-          [(not (eq? owner 'home-defense)) (hash-remove! mode-ht0d start)]
-          [(or (not (hash-has-key? mode-ht0d start))
-               (> (- frame (hash-ref mode-ht0d k -9999)) (* 2 OFFSCREEN-UNROOT-RETRY)))
-           (hash-set! mode-ht0d start frame)])
-        (hash-set! mode-ht0d k frame))))
+          [(eq? ab 'unsiege) (request-tank-mode! mode-ht0d uid frame 'remote-exit)]
+          [else
+           (define k (cons uid 'offscreen-unroot-try))
+           (define start (cons uid 'defense-recall-start))
+           (cond
+             [(not (eq? owner 'home-defense)) (hash-remove! mode-ht0d start)]
+             [(or (not (hash-has-key? mode-ht0d start))
+                  (> (- frame (hash-ref mode-ht0d k -9999)) (* 2 OFFSCREEN-UNROOT-RETRY)))
+              (hash-set! mode-ht0d start frame)])
+           (hash-set! mode-ht0d k frame)]))))
   ;; A reassigned defender has no main-army vanguard to follow. Release
   ;; idle Lurkers only when both the breach and local contacts are distant.
   (define (recall? u uid)
@@ -5498,12 +5520,10 @@
                    (tactical-command-batch sid far-unsiege-sel #t
                                            'batch-ability-no-target 'unsiege
                                            far-idle-unsiege 0 #f #f #f))
-              (mark-mode-toggled! far-idle-unsiege)
-              (when (and enemy-threat-in-24t? (pair? commit-deadzone-unsiege))
-                (hash-set! mode-last-ht 'commit-oor-leapfrog-last-f frame))
-              (for ([tid (in-list far-idle-unsiege)])
-                (hash-remove! mode-last-ht (cons tid 'tank-oor-since))
-                (hash-remove! mode-last-ht (cons tid 'tank-blind-nofire-since))))]
+              (for ([tid (in-list far-idle-unsiege)] #:when (hash-has-key? acted-tags tid))
+                (request-tank-mode! mode-last-ht tid frame
+                                  (if (and enemy-threat-in-24t? (memv tid commit-deadzone-unsiege))
+                                      'wave 'clear))))]
            [else
             (define raw-unsiege-tags
               (for/list ([(tid act) (in-hash tank-lf-plan)]
@@ -5530,9 +5550,8 @@
                      (tactical-command-batch sid (if (= (length unsiege-tags) 1) 'single-caster 'viewport-box) #t
                                              'batch-ability-no-target 'unsiege
                                              unsiege-tags 0 #f #f #f))
-                (mark-mode-toggled! unsiege-tags)
-                (for ([tid (in-list unsiege-tags)])
-                  (hash-remove! mode-last-ht (cons tid 'tank-oor-since)))))
+                (for ([tid (in-list unsiege-tags)] #:when (hash-has-key? acted-tags tid))
+                  (request-tank-mode! mode-last-ht tid frame 'advance))))
             (when (> rem-batches 0)
               (define step-entries
                 (for/list ([(tid act) (in-hash tank-lf-plan)]

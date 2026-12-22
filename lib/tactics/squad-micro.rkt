@@ -7757,7 +7757,7 @@
                 (for ([uid (in-list unsiege-tags)] #:when (hash-has-key? local-acted uid))
                   (hash-set! acted-tags uid #t)
                   (when (squad-ability-state? ability-st)
-                    (hash-set! (squad-ability-state-mode-last-frame-ht ability-st) uid frame))))]))
+                    (request-tank-mode! (squad-ability-state-mode-last-frame-ht ability-st) uid frame 'escape))))]))
 
          ;; W61-P1-3C: Reserve 1 micro batch ahead of air-only & ground wings when >=2 ready Tempests have a 14.5t viewport target
          (define tempest-batch-reserved?

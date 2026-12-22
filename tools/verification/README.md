@@ -1,5 +1,25 @@
 # Controller contracts
 
+Run `bash tools/verification/verify.sh` inside an isolated test snapshot.
+Every checker runs even if an earlier one fails. The Lock On model describes
+an experimental controller. The script reports its disagreements and
+treats a broken proof as a failure. Add `--strict` to require production
+agreement with that experiment too.
+
+Follow one command through the controller when a drill fails.
+
+1. Record what the squad asked for, which tags were selected and what went out.
+2. Check which timers, targets or reservations changed before the next observation.
+3. Reduce an impossible transition to a controller test that fails on the old build.
+4. Prove the rule over the relevant state and inputs. Compare executable
+   predictions with the production functions, including denied and partial orders.
+5. Replay identical observations to find the first changed command.
+   Use fresh paired drills to measure whether that command helped.
+
+A proof about the order history cannot say when to stop covering a retreat.
+Keep observations of actual movement, shots and survival separate from
+controller bookkeeping.
+
 ## Squad withdrawal
 
 A Roach squad sees a second base four frames after starting a retreat from sieged tanks. In the old controller the alternate target could override the withdrawal in retreat mode. In commit mode the withdrawal won. With the same observations the squad switched every four frames and reset its state timer each time.
@@ -198,21 +218,27 @@ attention controller withheld the order. When the camera arrived at 144
 the Tank could move but the timer prevented deployment. The corrected
 controller issued Siege Mode at 152 on the same recorded observations.
 
-Run `racket tools/verification/check-siege.rkt` in a test snapshot.
-[Siege.lean](Siege.lean) proves that any sequence of deployment requests
-without a matching issued order leaves that Tank's history alone.
-Given a matching order, the two modeled timers allow another attempt
-after exactly 36 loops, assuming the clock advances normally. Unroot
-attempts, other mode changes, contact updates and tactical eligibility
-are outside this model.
+Withdrawal had the same failure in reverse. Two Tanks were asked to
+unsiege at loop 140. Only the first was in the control group. The old
+planner started both retry timers. In the
+[controller test](../../tests/siege-admission-test.rkt) the second Tank
+can now retry at 144 while the first waits until 156. Receiving Siege
+Mode instead of Unsiege cannot consume that retry.
 
-The checker compares both Tanks' mode, offscreen retry and contact times
-in 144 combinations of requests and issued orders. The
-[controller test](../../tests/siege-admission-test.rkt) also selects
-one Tank from a pair and retries the other on camera. The live runtime
-collects requests per frame. Standalone planning without that collector
-assumes the batches were issued. Issuance cannot confirm that SC2 accepted
-the command or that deployment was the best move.
+Run `racket tools/verification/check-siege.rkt` in a test snapshot.
+[Siege.lean](Siege.lean) proves that any sequence without a matching
+actor and ability leaves that Tank's modeled history alone. Given a
+matching order and a monotone clock, the three modeled timers allow
+deployment again after 36 loops. The line's shared leapfrog clock advances
+only when at least one Tank assigned to that wave receives Unsiege.
+
+The checker compares seven per-Tank fields and the shared clock across
+1,024 cases. Each Tank has seven request paths plus no request. Each of
+the four possible actor and ability pairs can be present or absent.
+The model assumes one request per Tank per tick and accurate outgoing
+command records. Contact observations, eligibility decisions and SC2
+acceptance are outside the model. Standalone planning without the
+runtime collector treats the proposed batches as issued.
 
 ## A retreat at a different fight
 
