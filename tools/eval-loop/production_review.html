@@ -104,17 +104,55 @@ function otherPeaks(g,k,local){
  return tops[key].filter(name=>!tops[k].includes(name)).map(name=>
   '<br><small>Top 10s · '+unitName(name)+' · '+spanLink(g,name,k,local)+'</small>').join('')
 }
+function amountFor(g,name,k){
+ const s=g.threats?.sources?.[name]
+ if(!s)return 0
+ return k==='kills'?s.units+s.buildings:s[k]??0
+}
+function topAmount(g,k){
+ const name=gameTops(g)[k][0]
+ return name?amountFor(g,name,k):0
+}
+function creditNote(g,k){
+ const missing=amountFor(g,'?',k)
+ if(!missing)return ''
+ const names=gameTops(g)[k]
+ const note=text=>'<br><small class="LOSS">'+missing.toLocaleString('en-US')+' unattributed · '+text+'</small>'
+ if(!names.length)return note('No known attacker')
+ if(names.length>1)return note('Could break the tie')
+ // Bound the effect of assigning every unknown last hit to the same rival.
+ const rival=Math.max(0,...Object.keys(g.threats.sources)
+  .filter(n=>n!=='?'&&n!==names[0]).map(n=>amountFor(g,n,k)))
+ const gap=topAmount(g,k)-rival
+ if(missing>=gap)return note(missing===gap?'Could tie':'Could change the leader')
+ return ''
+}
 function gameLeader(g,k,local){
  const names=gameTops(g)[k]
- if(!names.length)return 'None credited'
+ if(!names.length)return 'None credited'+creditNote(g,k)
  return names.map(name=>{
-  const s=g.threats.sources[name]
-  const amount=k==='kills'?s.units+s.buildings:s[k]
+  const amount=amountFor(g,name,k)
   const label=unitName(name)+' · '+amount.toLocaleString('en-US')
   const total=local?label:'<a href="'+esc(g.key)+'.html#sources">'+label+'</a>'
   const span=spanLink(g,name,k,local)
   return total+(span?'<br><small>Peak '+span+'</small>':'')
- }).join('<br>')+otherPeaks(g,k,local)
+ }).join('<br>')+creditNote(g,k)+otherPeaks(g,k,local)
+}
+const reviewMetrics=['kills','value','workers','early','early_workers']
+function rankedGames(rows,k){
+ if(!k)return rows
+ return [...rows].sort((a,b)=>topAmount(b,k)-topAmount(a,k))
+}
+function compactGames(rows){
+ return table(['Game','Opponent',...reviewMetrics.map(k=>metrics[k])],rows.map(g=>[
+  '<a href="'+esc(g.key)+'.html#sources">'+esc(g.id)+'</a> · '+esc(g.outcome)+'<br>'+esc(g.name)+' · '+esc(g.matchup),
+  esc(g.enemy)+'<br><small>'+esc(g.opening)+'</small>',
+  ...reviewMetrics.map(k=>{
+   const names=gameTops(g)[k]
+   const text=names.length?names.map(unitName).join(' / ')+' · <b>'+topAmount(g,k).toLocaleString('en-US')+'</b>':'None credited'
+   return text+creditNote(g,k)
+  })
+ ]))
 }
 function gameLeaders(g){
  return Object.entries(metrics).map(([k,title])=>title+' · '+gameLeader(g,k,false)).join('<br>')
@@ -318,6 +356,14 @@ if(data.games){
  if(games.some(g=>!g.build_tag))build.add(new Option('Unknown build','?'))
  const panel=document.querySelector('#threats')
  const ranking=document.querySelector('#leaderComparison')
+ const results=document.querySelector('#results')
+ results.insertAdjacentHTML('beforebegin','<h2>Top enemy types by game</h2><label>Sort by <select id="orderBy"><option value="">Most recent</option>'+
+  reviewMetrics.map(k=>'<option value="'+k+'">'+metrics[k]+'</option>').join('')+
+  '</select></label> <label><input type="checkbox" id="fullReview"> Show all game details</label>'+
+  '<p>Open a game for the victims and timing. Sort by the largest total for one enemy type. Warnings show where missing last hits could affect the lead.</p>')
+ const orderBy=document.querySelector('#orderBy')
+ const fullReview=document.querySelector('#fullReview')
+ orderBy.oninput=fullReview.oninput=update
  ranking.insertAdjacentHTML('afterend','<div id="attacks" hidden><h2></h2><label>Rank games by the biggest burst of <select>'+
   Object.values(bursts).map(k=>'<option value="'+k+'">'+metrics[k].toLowerCase()+'</option>').join('')+
   '</select></label><p>Each row covers one enemy type over at most ten seconds, across all locations. The full game rankings below still include every attacker.</p><div></div></div>')
@@ -386,13 +432,18 @@ if(data.games){
   compareSituations(rows)
   defenseTrends(rows)
   document.querySelector('#totals').textContent=['WIN','LOSS','TIE'].map(s=>s+' '+rows.filter(g=>g.outcome===s).length).join(' / ')+ ' · Larvae that became Eggs '+rows.reduce((a,g)=>a+(g.larva_starts||0),0)+' · Training events with multiple producers selected '+rows.reduce((a,g)=>a+(g.grouped_trains||0),0)+' of '+rows.reduce((a,g)=>a+(g.train_commands||0),0)+' · Workers lost after group Moves '+rows.reduce((a,g)=>a+(g.move_losses||0),0)+' including '+rows.reduce((a,g)=>a+(g.move_losses_minute_left||0),0)+' with a minute left · Shared Move bursts '+rows.reduce((a,g)=>a+(g.shared_moves||0),0)+' · Friendly fire casualties '+rows.reduce((a,g)=>a+g.friendly_losses,0)+' including '+rows.reduce((a,g)=>a+g.friendly_workers,0)+' workers · Combined Elo change '+rows.reduce((a,g)=>a+g.delta,0)
+  const ordered=rankedGames(rows,orderBy.value)
+  if(!fullReview.checked){
+   results.innerHTML=compactGames(ordered)
+   return
+  }
   const link=(g,n,anchor)=>n?'<a href="'+esc(g.key)+'.html#'+anchor+'">'+n+'</a>':n??'?'
   function bases(g){
    const [ours,theirs]=g.uncredited_halls
    return link(g,g.bases,'bases')+' / '+link(g,g.halls_destroyed,'bases')+
     (ours||theirs?'<br><a href="'+esc(g.key)+'.html#bases">No enemy credit · ours '+ours+', theirs '+theirs+'</a>':'')
   }
-  document.querySelector('#results').innerHTML=table(['Match','Player','Result','Top enemy sources','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],rows.map(g=>[
+  results.innerHTML=table(['Match','Player','Result','Top enemy sources','Enemy opening','Transport losses (possible cargo / total)','Repeated targets','Eggs from Larvae','Training events with multiple producers / total','Workers lost to enemy / killed','Workers lost / killed in multi-kills','Friendly fire losses (workers)','Top enemy worker killer','Deaths after group Moves (at least 1 min left / all)','Loss bursts','Bases lost / destroyed','Low income periods (total / minerals)','Obstacle orders','Bunker SCVs lost','Group repairs (peak SCVs in 10s)','Air vs ground orders','Morphs vs capital ships','Lurker and Brood Lord morphs killed / starts','Workers without Gather'],ordered.map(g=>[
    '<a href="'+esc(g.key)+'.html">'+esc(g.id)+'</a><br>'+esc(g.matchup)+' '+time(g.sec),esc(g.name)+'<br><small>'+buildLabel(g.build_tag)+'<br>vs '+esc(g.enemy)+(g.enemy_build_tag?'<br>'+buildLabel(g.enemy_build_tag):'')+'</small>','<span class="'+esc(g.outcome)+'">'+esc(g.outcome)+'</span> '+g.delta,
    gameLeaders(g),esc(g.opening),g.transport_losses?link(g,g.possible_cargo,'transports')+' / '+link(g,g.transport_losses,'transports')+(g.subsequent_losses?'<br>'+link(g,g.subsequent_losses,'transports')+' lost afterward':''):'',link(g,g.reversals,'reversals'),g.matchup.startsWith('Z')?link(g,g.larva_starts,'trains'):'',link(g,g.grouped_trains,'trains')+' / '+(g.train_commands??'?'),g.losses+' / '+g.raids,link(g,g.multikill_workers_lost,'combat-splash')+' / '+link(g,g.multikill_workers_killed,'combat-splash'),link(g,g.friendly_losses,'splash')+' ('+g.friendly_workers+')',counts(g.killers).split(', ')[0],link(g,g.move_losses_minute_left,'movement')+' / '+link(g,g.move_losses,'movement'),link(g,g.bursts,'orders'),bases(g),link(g,g.low_income,'mining')+' / '+link(g,g.low_minerals,'minerals'),link(g,g.obstacle_attacks,'obstacles'),link(g,g.bunker_retries,'bunkers'),link(g,g.repair_peak,'repairs'),link(g,g.air_focus,'air'),link(g,g.contested_morphs,'morphs'),link(g,g.morph_deaths,'eggs')+' / '+link(g,g.morph_starts,'eggs'),link(g,g.delayed_workers,'recovery')]))
  }
