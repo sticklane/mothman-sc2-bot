@@ -2,7 +2,7 @@
 
 Use the same frozen bot and player observation path for all conditions.
 Both sides mine. The bot can build and produce during the raid. Opposing
-Queens and spores defend in place. Only the Zerglings receive an attack order.
+Queens can guard a mineral line or respond to the first Drone death.
 """
 import argparse
 import json
@@ -29,7 +29,13 @@ def summarize(rows):
     seen = set().union(*(r["probe_tags"] for r in rows))
     # Probes inside Assimilators temporarily vanish from the unit list.
     dead = set().union(*(r["dead_tags"] for r in rows))
+    response = next((r for r in rows if r.get("queen_order")), None)
+    later = next((r for r in rows if r["age"] == response["age"] + 112), None) if response else None
     return {
+        "queen_order_seconds": round(response["age"] / 22.4, 2) if response else None,
+        "lowest_oracle_health": min(u[2] for r in rows for u in r["oracles"]),
+        "drones_lost_next_5s": response["drones"] - later["drones"] if later else None,
+        "oracles_lost_next_5s": len(response["oracles"]) - len(later["oracles"]) if later else None,
         "probes_added": len(seen.difference(start["probe_tags"])),
         "commands_sent": sum(len(r["all_orders"]) for r in rows),
         "first_oracle_order_seconds": first("orders"),
@@ -46,6 +52,27 @@ def summarize(rows):
         "lings_left": end["lings"],
         "rejected": sum(len(r["rejected"]) for r in rows),
     }
+
+
+def queen_start(enemy, sign, position):
+    # Mirror with the mineral line. The front faces the attacking side.
+    x, y = enemy
+    if position == "reserve":
+        return (x, y - 13 * sign)
+    return (x - 3, y + 3 * sign) if position == "line" else (x, y - 4 * sign)
+
+
+def queen_response(queens, targets, line, casualty):
+    """Use only Zerg observations. A command is no guarantee of weapon range."""
+    if not casualty or not queens:
+        return None
+    nearest = min(targets, key=lambda tag: math.dist(targets[tag], line), default=None)
+    order = dict(ability=23, units=queens)
+    if nearest is None:
+        order.update(x=line[0], y=line[1])
+    else:
+        order.update(target=nearest)
+    return order
 
 
 def play(p, z, pool, root, args):
@@ -134,19 +161,22 @@ def play(p, z, pool, root, args):
     home, enemy = base(p, 59), base(z, 86)
     sign = 1 if enemy[1] > home[1] else -1
     natural = (home[0] + 28, home[1] - sign * 4)
-    expansion = (enemy[0] + 28, enemy[1] + sign * 4)
-    commands = [
-        create_units(59, 1, natural), create_units(86, 2, expansion),
-        create_units(84, 1, (natural[0] + 3, natural[1]), 8),
-        create_units(104, 2, (expansion[0] + 3, expansion[1]), 8),
+    expansion = None if args.single_base else (enemy[0] + 28, enemy[1] + sign * 4)
+    commands = [create_units(59, 1, natural)]
+    if expansion:
+        commands.append(create_units(86, 2, expansion))
+    commands.append(create_units(84, 1, (natural[0] + 3, natural[1]), 8))
+    if expansion:
+        commands.append(create_units(104, 2, (expansion[0] + 3, expansion[1]), 8))
+    commands.extend([
         create_units(73, 1, (natural[0], natural[1] + 5 * sign), 2),
         create_units(311, 1, (natural[0] - 2, natural[1] + 5 * sign)),
         create_units(495, 1, (home[0] + 10, home[1] + 6 * sign), args.oracles),
-    ]
+    ])
     if args.scout:
-        commands.append(create_units(82, 1, expansion))
+        commands.append(create_units(82, 1, expansion or enemy))
     if args.queens:
-        commands.append(create_units(126, 2, (enemy[0], enemy[1] - 4 * sign), args.queens))
+        commands.append(create_units(126, 2, queen_start(enemy, sign, args.queen_position), args.queens))
     if args.spore:
         commands.append(create_units(99, 2, (enemy[0] + 3.5, enemy[1] - .5 * sign)))
     if args.lings:
@@ -155,14 +185,18 @@ def play(p, z, pool, root, args):
     step(8)
     setup(p, 84, home)
     setup(p, 84, natural, True)
-    lines = [setup(z, 104, enemy), setup(z, 104, expansion, True)]
+    lines = [setup(z, 104, enemy)]
+    if expansion:
+        lines.append(setup(z, 104, expansion, True))
     step(8)
     rows = []
+    responded = False
     with controller("/bot", root, DEFAULT, ladder={"bot": "Mothman-P2", "opponent": "OracleDrill", "profile": "auto"}) as bot:
         decide = drive(root, {"p": bot})
         for age in range(0, args.horizon + 1, STEP):
             response = observe(p)
-            ours, theirs = own(response), own(observe(z))
+            defense = observe(z)
+            ours, theirs = own(response), own(defense)
             oracles = [u for u in ours if u.unit_type == 495]
             drones = [u for u in theirs if u.unit_type == 104]
             lings = [u.tag for u in theirs if u.unit_type == 105]
@@ -178,6 +212,16 @@ def play(p, z, pool, root, args):
             if age == args.delay:
                 if lings and issue(z, [dict(ability=23, units=lings, x=natural[0], y=natural[1])]):
                     raise RuntimeError("raid order failed")
+            counter = None
+            if args.queen_position == "reserve" and not responded and age < args.horizon:
+                visible = {u.tag: xy(u) for u in defense.observation.observation.raw_data.units
+                           if u.alliance == 4 and u.display_type == 1 and u.unit_type == 495}
+                counter = queen_response([u.tag for u in theirs if u.unit_type == 126], visible, enemy,
+                                         bool(rows and len(drones) < rows[0]["drones"]))
+                if counter:
+                    if issue(z, [counter]):
+                        raise RuntimeError("Queen response rejected")
+                    responded = True
             oracle_tags = {u.tag for u in oracles}
             # The governor has already charged these commands. Dropping a
             # build here would cause repeated orders and starve later fights.
@@ -186,6 +230,10 @@ def play(p, z, pool, root, args):
             air = [cmd for cmd in orders if oracle_tags.intersection(cmd["units"])]
             rows.append(dict(
                 age=age, drones=len(drones),
+                oracle_tags=[u.tag for u in oracles],
+                contacts=[[u.tag, u.unit_type, *xy(u), u.health] for u in response.observation.observation.raw_data.units
+                          if u.alliance == 4 and u.display_type == 1 and u.unit_type in (86, 99, 104, 126)],
+                queen_order=counter, queen_positions=[xy(u) for u in theirs if u.unit_type == 126],
                 near_drone=any(math.dist(xy(u), xy(w)) <= 4 for u in oracles for w in drones),
                 dead_tags=list(response.observation.observation.raw_data.event.dead_units),
                 probe_tags=sorted(u.tag for u in ours if u.unit_type == 84),
@@ -209,6 +257,8 @@ def main():
     parser.add_argument("--oracles", type=int, choices=(1, 2), default=2)
     parser.add_argument("--lings", type=int, default=6)
     parser.add_argument("--queens", type=int, default=0)
+    parser.add_argument("--single-base", action="store_true", help="Only the Zerg main has a mineral line")
+    parser.add_argument("--queen-position", choices=("front", "line", "reserve"), default="front")
     parser.add_argument("--delay", type=int, default=0)
     parser.add_argument("--scout", action="store_true")
     parser.add_argument("--spore", action="store_true")
@@ -217,6 +267,8 @@ def main():
     if (min(args.lings, args.queens, args.delay) < 0 or args.delay % STEP
             or args.delay >= args.horizon or args.horizon % STEP):
         parser.error("invalid count or horizon")
+    if args.queen_position == "reserve" and not (args.queens and args.single_base):
+        parser.error("reserve requires Queens and a single Zerg base")
     if args.inside:
         from observe_workers import client
         home = Path("/root/StarCraftII")
@@ -241,14 +293,17 @@ def main():
            "--entrypoint", "python3", IMAGE, "-B", "/study/oracle_raid.py",
            "/bot", "/unused", "--inside", "--seed", str(args.seed), "--horizon", str(args.horizon),
            "--lings", str(args.lings), "--queens", str(args.queens), "--oracles", str(args.oracles)]
-    cmd.extend(["--delay", str(args.delay)])
+    cmd.extend(["--delay", str(args.delay), "--queen-position", args.queen_position])
+    if args.single_base:
+        cmd.append("--single-base")
     if args.scout:
         cmd.append("--scout")
     if args.spore:
         cmd.append("--spore")
     result = json.loads(subprocess.check_output(cmd, text=True, timeout=360))
     result["build"] = str(build)
-    result["settings"] = dict(macro=True, seed=args.seed, lings=args.lings, queens=args.queens,
+    result["settings"] = dict(macro=True, initialize_model=True, single_base=args.single_base,
+                              queen_position=args.queen_position, seed=args.seed, lings=args.lings, queens=args.queens,
                               oracles=args.oracles, spore=args.spore, horizon=args.horizon, delay=args.delay, scout=args.scout)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result))

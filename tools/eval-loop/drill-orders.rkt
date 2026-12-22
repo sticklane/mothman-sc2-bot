@@ -49,6 +49,34 @@
           'target (intent-cmd-target-unit-tag i)
           'x (intent-cmd-target-x i) 'y (intent-cmd-target-y i)))
 
+;; A midgame ladder drill skips the opening observations that initialize
+;; the opponent model. Seed it from the first player view, even when
+;; nobody has died. Keep full replays and proxy runs on their usual path.
+(define (initial-view view ladder first? tick)
+  (if (and ladder first? (positive? tick))
+      (hash-set view 'enable-opponent-world-model #t)
+      view))
+
+(module+ test
+  (require rackunit (lib "opponent-world-model.rkt" "lib"))
+  (test-case "An empty expansion can be scouted before any unit dies"
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define view (hash 'frame 5376 'race 'Protoss 'enemy-race 'Zerg 'mineral-harvesters 12
+                       'enemy-x 37.5 'enemy-y 34.5 'enemy-expand-x 65.5 'enemy-expand-y 30.5))
+    (check-eq? view (initial-view view #f #t 5376))
+    (check-eq? view (initial-view view #t #t 0))
+    (check-eq? view (initial-view view #t #f 5380))
+    (define model (rt-opponent-world-model rt))
+    (define (natural)
+      (for/first ([p (in-list (opponent-world-model-pads model))]
+                  #:when (eq? 'enemy-natural (pad-belief-entry-label p)))
+        (pad-belief-entry-state p)))
+    (step-layer1-perception! rt (initial-view view #t #t 5376))
+    (check-eq? (natural) 'unscouted)
+    (define scout (hash 'tag 101 'type 'oracle 'x 65.5 'y 30.5 'flying? #t))
+    (step-layer1-perception! rt (hash-set* view 'frame 5380 'ally-units (list scout)))
+    (check-eq? (natural) 'confirmed-empty)))
+
 (define (run game race include-setup-deaths? macro? since all-groups? reply)
   (define dir (hash-ref game 'path))
   (define feedback (hash-ref game 'feedback_dir #f))
@@ -144,6 +172,7 @@
           (sleep 0.01)
           (wait))))
     path)
+  (define first-view? #t)
   (define (step tick)
     (define raw (sc2-response-observation (response (observation-path tick))))
     (unless (and (= tick (sc2-observation-game-loop raw))
@@ -169,14 +198,16 @@
                      (values (sc2-unit-tag u) u))))
     (define result
       (if live?
-          (step-live-bot-runtime!
-           rt (sc2-observation->runtime-obs-hash
-               obs #:game-info info #:our-player-id side #:configured-race race
-               #:defer-expansions? (zero? tick))
-           #:skip-sexp-roundtrip? #t)
+          (let ([view (sc2-observation->runtime-obs-hash
+                       obs #:game-info info #:our-player-id side #:configured-race race
+                       #:defer-expansions? (zero? tick))])
+            (step-live-bot-runtime!
+             rt (initial-view view ladder first-view? tick)
+             #:skip-sexp-roundtrip? #t))
           (step-live-bot-runtime!
            rt (sc2-observation->runtime-obs-hash
                obs #:game-info info #:our-player-id side #:configured-race race))))
+    (set! first-view? #f)
     (define fp-res (hash-ref result 'fairplay-step-result))
     (cond
       [live?
