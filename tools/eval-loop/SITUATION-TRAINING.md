@@ -3518,3 +3518,39 @@ python3 -B tools/eval-loop/upgrade_pairs.py "$study/probes" --results "$off_repo
 ```
 
 Check `pairs.json` for setup differences, the first recorded unit states, start loop and ability responses. Matching seeds can still produce different starting states. Repeat identical arms to measure drift. To test a tactical choice, keep technology fixed and vary the decision on the same observation. Check target, survival, objective progress and the next exchange before using the example for learning. Recheck successful changes against other enemy responses and simultaneous fights.
+
+## Did the sampled army stay together?
+
+Use `fight_report.py --play` with the replay archive. The CSV includes
+`pro_our_before`, `pro_our_after`, `pro_enemy_before` and `pro_enemy_after`
+for combat contacts. Compare the same 11-tile area 240 loops either side of
+the sample. Missing samples and worker protection drills leave blank cells.
+
+* `same_local` and `same_elsewhere` count matching tracker indices by unit
+  type inside and outside the area. The owner and type must match, with
+  no recorded birth or type change for the index between samples.
+* `unmatched` counts units in the central sample without that evidence.
+  Sparse observations, deaths and morphs can all cause this.
+* `other_local` counts observations in the adjacent sample without a
+  central match in the area. These can include workers and support.
+  They do not establish arrivals or orders.
+
+For example, at loop 10800 in Rogue against herO on Incorporeal LE the
+sample contained five Roaches. At 11040 only one matched locally, alongside
+seven other Roaches, eight Hydralisks and one Zergling. Use the five-Roach
+drill to compare controllers. Score the pro decision separately because
+the static exercise omits the changing army around it.
+
+Run the following from the repository root to review coverage across
+the indexed archive before selecting exercises. The default starts in
+2025. The output below includes 2024 with separate year and patch totals.
+
+```sh
+python3 tools/eval-loop/contact_audit.py ~/sc2-local-arena/contact-history.jsonl --since 2024
+```
+
+Each line covers one mined contact with both players in replay order.
+The counts for each phase report contacts where either side showed the
+specified evidence. Categories can overlap. The miner requires a nearby
+casualty and small supported ground armies. Its coverage excludes many
+scouting, air and spell interactions.

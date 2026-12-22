@@ -315,6 +315,49 @@ def contact_context(game, halls, site):
         yield prefix, min(distances, default=None), local, excess
 
 
+def contact_history(game, samples, site, side):
+    """Compare observed units around the same fixed point, one sample either way."""
+    src = site["source"]
+    if src.get("objective") == "protect_workers":
+        return {}
+    tick = src["loop"]
+
+    def local(t):
+        return {
+            tag: u
+            for tag, u in samples.get(t, {}).items()
+            if u[0] == side and math.dist(src["xy"], u[2:]) <= CONTACT_RADIUS
+        }
+
+    here = local(tick)
+    if not here:
+        return {}
+    history = {}
+    for phase, t in (("before", tick - 240), ("after", tick + 240)):
+        observed = samples.get(t)
+        if not observed:
+            continue
+        # Tracker positions only store the index. Reject possible reuse or
+        # morphs between observations even if the owner and type match.
+        changed = {
+            b[-1] for b in game.get("born", ()) if min(t, tick) < b[0] <= max(t, tick)
+        }
+        matched = {
+            tag
+            for tag, unit in here.items()
+            if tag not in changed and observed.get(tag, ())[:2] == unit[:2]
+        }
+        nearby = local(t)
+        history[phase] = {
+            "loop": t,
+            "same_local": Counter(here[k][1] for k in matched & nearby.keys()),
+            "same_elsewhere": Counter(here[k][1] for k in matched - nearby.keys()),
+            "unmatched": Counter(here[k][1] for k in here.keys() - matched),
+            "other_local": Counter(nearby[k][1] for k in nearby.keys() - matched),
+        }
+    return history
+
+
 def nearby_omissions(samples, site):
     """Count adjacent fighters omitted at the contact boundary, by perspective."""
     src = site["source"]

@@ -253,6 +253,7 @@ def annotate_sources(rows, catalog, folder):
 
     from mine_fights import (
         contact_context,
+        contact_history,
         nearby_omissions,
         outside_support,
         position_samples,
@@ -278,6 +279,13 @@ def annotate_sources(rows, catalog, folder):
             support = outside_support(samples, site)
             for prefix, distance, local, excess in contact_context(game, halls, site):
                 side = row["pro_side"] if prefix == "our" else 3 - row["pro_side"]
+                history = contact_history(game, samples, site, side)
+                for phase in ("before", "after"):
+                    row[f"pro_{prefix}_{phase}"] = (
+                        json.dumps(history[phase], sort_keys=True)
+                        if phase in history
+                        else None
+                    )
                 row[f"pro_{prefix}_outside_support"] = (
                     None
                     if support is None

@@ -906,6 +906,60 @@ class ConcurrentTests(unittest.TestCase):
                 [family + "Level" + str(i) for i in (1, 2, 3)],
             )
 
+    def test_contact_audit_counts_both_perspectives_only_once(self):
+        from io import StringIO
+        from unittest.mock import patch
+        from contact_audit import audit
+
+        g = dict(game(), build=12345)
+        g["positions"].append([480, 1, "Marine", 90, 20, 41])
+        games = {"a": g, "b": dict(g, patch="5.0.16"), "c": dict(g, year=2024)}
+        out = StringIO()
+        with tempfile.TemporaryDirectory() as folder:
+            index = Path(folder) / "players.json"
+            index.write_text(json.dumps({"rows": [{"key": k} for k in "aabc"]}))
+            with patch("contact_audit.load", side_effect=lambda _, k: games[k]), patch(
+                "play_review.standard_start", return_value=True
+            ):
+                rows = audit(Path(folder), out, 2025)
+        self.assertEqual(list(rows), [(2025, "5.0.14")])
+        counts = rows[2025, "5.0.14"]
+        self.assertEqual(counts["games"], 1)
+        self.assertEqual(counts["contacts"], 2)
+        self.assertEqual(counts["after_same_elsewhere"], 1)
+        self.assertEqual(counts["after_other_local"], 1)
+        self.assertEqual(counts["before"], 0)
+        self.assertEqual(len(out.getvalue().splitlines()), 2)
+
+    def test_tracker_continuity_rejects_recycled_and_changed_indices(self):
+        from mine_fights import contact_history, position_samples
+
+        g = game()
+        g["positions"] += [
+            [0, 1, "Marine", 40, 20, 41],
+            [240, 1, "Marine", 40, 20, 43],
+            [240, 1, "Marine", 40, 21, 44],
+            [240, 1, "Marine", 41, 22, 45],
+            [240, 1, "Marine", 40, 23, 46],
+            [480, 1, "Marine", 40, 20, 41],
+            [480, 1, "Marine", 53, 20, 43],
+            [480, 1, "Marine", 40, 21, 44],
+            [480, 2, "Marine", 41, 22, 45],
+            [480, 1, "Marauder", 40, 23, 46],
+            [480, 1, "Medivac", 42, 20, 47],
+        ]
+        g["born"] = [[240, 1, "Marine", 40, 20, 41], [480, 1, "Marine", 40, 21, 44]]
+        site = {"source": {"loop": 240, "xy": [40, 20]}}
+        history = contact_history(g, position_samples(g), site, 1)
+        self.assertEqual(history["before"]["unmatched"], {"Marine": 5})
+        self.assertEqual(history["after"], {
+            "loop": 480,
+            "same_local": {"Marine": 1},
+            "same_elsewhere": {"Marine": 1},
+            "unmatched": {"Marine": 3},
+            "other_local": {"Marine": 1, "Marauder": 1, "Medivac": 1},
+        })
+
     def test_source_audit_detects_missing_fighters_and_base_context(self):
         from unittest.mock import patch
 
@@ -933,6 +987,8 @@ class ConcurrentTests(unittest.TestCase):
         }
         g["positions"].extend(
             [
+                [480, 1, "Marine", 52, 20, 41],
+                [480, 2, "Zergling", 40, 20, 42],
                 [240, 2, "Zergling", 50, 20, 200],
                 [240, 2, "Roach", 53, 20, 201],
                 [240, 1, "SiegeTankSieged", 54, 20, 202],
@@ -940,6 +996,9 @@ class ConcurrentTests(unittest.TestCase):
         )
         with patch("replay_archive.load", return_value=g):
             annotate_sources([row], [self.row], Path("archive"))
+        self.assertIsNone(row["pro_our_before"])
+        self.assertEqual(json.loads(row["pro_our_after"])["same_elsewhere"], {"Marine": 1})
+        self.assertEqual(json.loads(row["pro_enemy_after"])["same_local"], {"Zergling": 1})
         self.assertTrue(row["pro_group_clipped"])
         self.assertEqual(
             json.loads(row["pro_our_outside_support"]), {"SiegeTankSieged": 1}
