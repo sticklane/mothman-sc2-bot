@@ -448,7 +448,7 @@ def first_change(before, after):
 
 
 @contextmanager
-def controller(build, root, case):
+def controller(build, root, case, *, ladder=None):
     proc = subprocess.Popen(
         [
             "racket",
@@ -475,6 +475,9 @@ def controller(build, root, case):
             "interactive": True,
             "proxy_macro": False,
         }
+        if ladder:
+            del game["proxy_macro"]
+            game["ladder"] = ladder
         print(
             json.dumps({"race": case.race, "games": [game]}),
             file=proc.stdin,

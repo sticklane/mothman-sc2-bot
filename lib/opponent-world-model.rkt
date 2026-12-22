@@ -1369,6 +1369,19 @@
       (vector-set! rp 5 (sqrt (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-x enemy-y))))
     (set! cur-ring-pads (sort cur-ring-pads < #:key (lambda (rp) (vector-ref rp 5))))
     (hash-set! ring-st 'ring-pads cur-ring-pads))
+  ;; The first observation can defer expansion solving. Replace its
+  ;; projected natural with the terrain solver's site once it arrives.
+  ;; Never move a scouting observation to a different location.
+  (when (and (not pads-reanchored?) (null? cur-ring-pads) (pair? raw-exp-pads)
+             (hash-has-key? obs 'enemy-exp-x) (hash-has-key? obs 'enemy-exp-y)
+             (for/or ([raw (in-list raw-exp-pads)])
+               (define-values (x y) (extract-pad-xy raw))
+               (and x y (= x enemy-nat-x) (= y enemy-nat-y))))
+    (for ([pad (in-list cur-pads)]
+          #:when (and (eq? (pad-belief-entry-label pad) 'enemy-natural)
+                      (eq? (pad-belief-entry-state pad) 'unscouted)))
+      (set-pad-belief-entry-x! pad enemy-nat-x)
+      (set-pad-belief-entry-y! pad enemy-nat-y)))
   (when (pair? raw-exp-pads)
     (define added? #f)
     (define acc (reverse cur-ring-pads))

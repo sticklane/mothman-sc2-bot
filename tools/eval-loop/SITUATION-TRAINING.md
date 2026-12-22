@@ -3852,3 +3852,21 @@ Only the first difference on a history uses observations collected before
 that difference could affect the game. Later differences are diagnostic.
 A changed request establishes neither acceptance by SC2 nor an improvement.
 Compare the actual fights, repeat both starts and check other formations.
+
+## Can an Oracle raid reach workers while the natural is under attack?
+
+Start with PvZ games against a Hatchery first opening in the offensive histogram. Choose worker kills by Oracle. Compare the same minute and restrict the denominator to games where the attacker was fielded. Also compare the first minute after production so a late first Oracle doesn't look like a failed raid. Check pressure at home and available anti-air in player vision before choosing an intervention.
+
+Use a frozen, arena-ready build with its bundled Racket runtime and the local arena's Podman image and Persephone map. From the repository root, set `BUILD` to the snapshot directory and `OUT` to a directory outside the repository. Run the same set for each build.
+
+```bash
+python3 -B tools/eval-loop/oracle_raid.py "$BUILD" "$OUT/quiet.json" --lings 0
+python3 -B tools/eval-loop/oracle_raid.py "$BUILD" "$OUT/immediate.json"
+python3 -B tools/eval-loop/oracle_raid.py "$BUILD" "$OUT/later.json" --delay 224
+python3 -B tools/eval-loop/oracle_raid.py "$BUILD" "$OUT/defended.json" --spore --queens 2
+python3 -B tools/eval-loop/oracle_raid.py "$BUILD" "$OUT/scouted.json" --spore --scout
+```
+
+This is a synthetic two-player SC2 drill starting at 4:00 with a fresh controller and 20 miners per side. Two Oracles start near home. Two Zealots and an Adept can defend against six Zerglings. The delayed wave also starts farther away. The scout variant adds an Observer at the enemy natural. The bot receives its own observations. Both clients supply scoring data. The harness omits construction and production orders. Queens and the Spore defend the main under normal game AI. Use `--oracles 1` for the first aircraft alone.
+
+Check starting sides in the JSON before comparing trials. A shared seed can still produce mirrored starts. Each row covers four game loops. Arrival means an Oracle center came within four tiles of a mineral patch. Time near Drones uses the same distance to a Drone center, sampled at the start of each interval. Both are proximity measures. A beam order can target the home fight and can fail. Check rejected orders, energy, actual worker deaths and aircraft survival together. Keep the original two-Queen drill as a separate test of close combat.

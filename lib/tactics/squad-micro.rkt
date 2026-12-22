@@ -8831,12 +8831,26 @@
                  (try-emit!
                   (tactical-command-batch sid 'viewport-box #t
                                           'batch-hold 'hold-position h-tags 0 #f #f #f))))))
+       ;; Oracles with the beam off cannot target a unit. Travel as one
+       ;; group until the ability controller arms them or detects danger.
+       (define beam-transit?
+         (and (pair? pool) (eq? st 'commit)
+              (memq sid '(harass-prong-a harass-prong-b))
+              (for/and ([u (in-list pool)])
+                (and (eq? (uh-sym u) 'oracle)
+                     (unit-fragile-caster-leash? u)
+                     (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 25.0))) ; physics: Pulsar Beam activation cost
+              (not (for/or ([e (in-list enemy-entries)])
+                     (unit-can-hit-air? (fp-entry-unit e))))))
+       (when beam-transit?
+         (try-emit-point! 'batch-move 'move (map uh-tag pool)
+                          (squad-record-objective-x sq) (squad-record-objective-y sq)))
        (define moving-shot (phoenix-moving-shot pool enemy-entries))
        (define move-wing?
          (and moving-shot (point-in-safe-viewport? (car moving-shot) (cdr moving-shot))))
        (when move-wing?
          (try-emit-point! 'batch-move 'move (map uh-tag pool) (car moving-shot) (cdr moving-shot)))
-       (when (and (pair? pool) (not move-wing?))
+       (when (and (pair? pool) (not move-wing?) (not beam-transit?))
        (define eff-pos-ctx
          (or pos-ctx-arg
              (build-combat-positioning-context pool (map fp-entry-unit enemy-entries)

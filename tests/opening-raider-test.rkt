@@ -173,14 +173,16 @@
 (for ([home '(far #f)])
   (test-case (format "Approach, target a worker and disengage when reinforcements arrive (home ~a)" home)
     (define step (raid #:home home))
-    (define-values (start priority? approach) (step 1940 #f 2))
+    ;; Test the approach before miners come into view. Visible workers
+    ;; can be targeted immediately, even with the camera elsewhere.
+    (define-values (start priority? approach) (step 1940 #f 2 0))
     (check-eq? start 'commit)
     (check-not-false priority?)
     (check-true (for/or ([cmd (in-list approach)])
                   (and (= 16 (fairplay-unit-cmd-ability-id cmd))
                        (> (fairplay-unit-cmd-target-x cmd) 135.0)
                        (< (fairplay-unit-cmd-target-y cmd) 35.0))))
-    ;; Move into the mineral line. Allow the camera to follow the squad.
+    ;; Reveal the workers, then move into the mineral line.
     (define shots
       (for/list ([frame (in-range 1944 2052 4)])
         (define-values (st _priority? cmds) (step frame (>= frame 1992) 2))
@@ -349,8 +351,10 @@
         (check-eq? state (if (< f 272) 'commit 'retreat))
         (check-equal? (and priority? #t) (< f 272)))
       cmds)
-    (for ([f (in-range 212 236 4)]) (advance f 0.0))
-    (check-true (shoots-worker? (advance 236 0.0)))
+    (for ([f (in-range 212 232 4)]) (advance f 0.0))
+    ;; Adepts fire on first sight. Reapers can lead with a grenade.
+    (define opening (append (advance 232 0.0) (advance 236 0.0)))
+    (check-true (shoots-worker? opening))
     (define move (findf (lambda (c) (= (fairplay-unit-cmd-ability-id c) 16))
                         (advance 240 23.0)))
     (check-not-false move)
@@ -373,8 +377,9 @@
         (check-eq? state 'commit)
         (check-not-false priority?))
       cmds)
-    (for ([f (in-range 212 236 4)]) (advance f))
-    (define first-shot (advance 236))
+    (for ([f (in-range 212 232 4)]) (advance f))
+    (define first-shot (advance 232))
+    (advance 236)
     (check-true (shoots-worker? first-shot))
     ;; The center worker lines up more miners in the closer formation.
     ;; In the farther formation only the near end is within range.
@@ -431,3 +436,33 @@
             (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                  (> (fairplay-unit-cmd-target-x cmd) 142.5)
                  (< (fairplay-unit-cmd-target-y cmd) 33.5)))))))
+
+(test-case "A grounded defense leaves its mining line open to an Oracle wing"
+  (define (destination tower)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Zerg 'frame 5376
+            'base-x 39.0 'base-y 135.0 'enemy-x 142.5 'enemy-y 33.5
+            'minerals 0 'gas 0 'supply-used 12 'supply-cap 24
+            'ally-buildings (list (entity 50 'nexus 39.0 135.0 1500))
+            'ally-units
+            (append (list (entity 201 'zealot 45.0 130.0 100)
+                          (entity 202 'zealot 47.0 130.0 100)
+                          (entity 203 'adept 47.0 134.0 70))
+                    (for/list ([i (in-range 2)])
+                      (hash-set* (entity (+ i 100) 'oracle (+ 45.0 i) 124.0 100)
+                                 'shield 60 'max-shield 60 'energy 50.0 'flying? #t)))
+            'enemy-buildings
+            (list (entity 55 'hatchery 142.5 33.5 1500)
+                  (entity 56 'hatchery 110.5 33.5 1500)
+                  (entity 57 tower 111.0 35.0 300))
+            'enemy-units
+            (for/list ([i (in-range 6)])
+              (entity (+ 700 i) 'drone (+ 108.0 i) 29.0 40))))
+    (step-live-bot-runtime! rt obs)
+    (define reg (tactics-engine-state-registry (rt-tactics-engine-state rt)))
+    (define wing (hash-ref (squad-registry-squads reg) (squad-registry-owner-of reg 100)))
+    (check-eq? (squad-registry-owner-of reg 100) 'harass-prong-a)
+    (squad-record-objective-x wing))
+  (check-= (destination 'spine-crawler) 110.5 6.0)
+  (check-= (destination 'spore-crawler) 142.5 6.0))

@@ -1826,9 +1826,10 @@
       (hash-ref u 'burrowed #f)
       (hash-ref u 'is-burrowed #f)))
 
-(define (pad-known-static-def-count fp owm px py [r 13.0] #:ground-raid? [ground? #f])
+(define (pad-known-static-def-count fp owm px py [r 13.0] #:ground-raid? [ground? #f] #:air-raid? [air? #f])
   (define (relevant? sym)
     (and (memq sym RUNBY-STATIC-DEF-SYMS)
+         (not (and air? (memq sym '(spine-crawler planetary-fortress))))
          (not (and ground? (raid-aa-tower? sym)))))
   (define seen-tags (make-hasheqv))
   (define seen-pts '())
@@ -1851,6 +1852,43 @@
                  (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) px py) r))
         (record! (tracked-enemy-bldg-tag rec) (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec)))))
   cnt)
+
+;; Prefer observed workers. The world model assumes an occupied main
+;; even without a scout, so check the natural before that fallback.
+;; The retreat latch still owns the flight out when anti-air appears.
+(define (oracle-raid-destination fp owm halls home cx cy visited frame)
+  (define grid (frame-perception-enemy-all-grid fp))
+  (define bases
+    (for/list ([th (in-list halls)] #:unless (fp-entry-air? th))
+      (cons (fp-entry-x th) (fp-entry-y th))))
+  (define known
+    (if (or (opponent-world-model? owm) (opponent-world-summary? owm))
+        (owm-confirmed-enemy-base-pts owm) '()))
+  (define natural
+    (and (opponent-world-model? owm)
+         (for/first ([p (in-list (opponent-world-model-pads owm))]
+                     #:when (and (eq? (pad-belief-entry-label p) 'enemy-natural)
+                                 (eq? (pad-belief-entry-state p) 'unscouted)))
+           (cons (pad-belief-entry-x p) (pad-belief-entry-y p)))))
+  (define (open? pt)
+    (define x (car pt))
+    (define y (cdr pt))
+    (and (not (sweep-pad-cleared? visited x y frame))
+         (zero? (pad-known-static-def-count fp owm x y HARASS-RETREAT-ENTER-DIST #:air-raid? #t))
+         (not (fp-grid-ormap-within grid x y HARASS-RETREAT-ENTER-DIST
+                                    (lambda (e _) (fp-entry-anti-air? e))))))
+  (define (mining? pt)
+    (fp-grid-ormap-within grid (car pt) (cdr pt) 12.0 ; physics: mineral line radius
+                          (lambda (e _) (memq (fp-entry-sym e) '(probe scv drone)))))
+  (define exposed (filter open? (remove-duplicates (append bases known))))
+  (define workers (filter mining? exposed))
+  (define target
+    (cond
+      [(pair? workers) (argmin (lambda (p) (dist2d cx cy (car p) (cdr p))) workers)]
+      [(and natural (open? natural)) natural]
+      [(pair? exposed) (argmin (lambda (p) (dist2d cx cy (car p) (cdr p))) exposed)]
+      [else #f]))
+  (and target (compute-behind-mineral-line-harass-xy fp target home target)))
 
 ;; Computes the behind-mineral-line pocket offset for an enemy expansion pad `pad-xy`:
 ;; snaps directly onto the live visible enemy worker cluster centroid within 12.0t when
@@ -9814,6 +9852,10 @@
               [else stage-anchor])]
            [(and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
             air-hunter-prong-target-xy]
+           [(and (eq? sid 'harass-prong-a) (pair? ents)
+                 (for/and ([e (in-list ents)]) (eq? (fp-entry-sym e) 'oracle))
+                 (oracle-raid-destination fp owm global-eths home-xy cx cy v-sweep-ht frame))
+            => values]
            [(and (eq? sid 'harass-prong-b)
                  (if air-hunter-prong-target-xy (or outer-exp-1 outer-exp-2) outer-exp-2))
             (define hb-raw (if air-hunter-prong-target-xy (or outer-exp-1 outer-exp-2) outer-exp-2))

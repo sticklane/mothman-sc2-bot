@@ -214,6 +214,21 @@
      (check-equal? (cover-orders 7.5 #f) group)
      (check-equal? (cover-orders 7.5 101.0 #:state 'commit) group))
 
+   (test-case "An Oracle raid can leave home with Pulsar Beam off"
+     (define (advance? sid energy foes)
+       (define orders
+         (bio-orders '((oracle 40 40) (oracle 41 40)) foes 0.0
+                     #:ally (lambda (u) (hash-set u 'energy energy))
+                     #:sid sid #:race 'Protoss))
+       (for/or ([b (in-list orders)])
+         (and (eq? (tactical-command-batch-kind b) 'batch-move)
+              (equal? (sort (tactical-command-batch-unit-tags b) <) '(1 2))
+              (> (tactical-command-batch-target-y b) 45.0))))
+     (for ([sid '(harass-prong-a harass-prong-b)])
+       (check-true (advance? sid 50.0 '()))
+       (check-false (advance? sid 0.0 '()))
+       (check-false (advance? sid 50.0 '((queen 43 44))))))
+
    (test-case "Defenders keep firing when a worker is closer to the raider"
      (define (retreat? worker-x #:order [order 23] #:second? [second? #f] #:sid [sid 'home-defense])
        (define actions
