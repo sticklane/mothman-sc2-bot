@@ -395,6 +395,10 @@
         (cons (tactical-command-batch-target-x move) (tactical-command-batch-target-y move)))
       (define clear (destination '()))
       (define blocked (destination (units 4 100 50.0 'stalker 80.0)))
+      ;; If the camera is on the other contact and it stays to fight,
+      ;; use the anchor rather than that contact's projected step.
+      (when (equal? camera 135.5)
+        (check-equal? clear '(105.0 . 81.0)))
       (check-true (> (car clear) 45.0))
       (check-true (<= (car blocked) 45.0))
       (check-true (> (abs (- (cdr blocked) 80.0)) 1.0)))
@@ -402,6 +406,20 @@
     (check-equal? (depart #t #f) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t) '((batch-move 1 2 3 4 5)))
     (check-equal? (depart #f #t #:other-gap 6.5) '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    ;; The distant anchor puts the first step just beyond the camera's
+    ;; vertical margin. The minimap must not add the other contact.
+    (check-equal? (depart #f #t #:other-gap 6.5 #:camera 45.0 #:latched? #t) leave)
+    (check-equal? (depart #f #t #:other-gap 6.5 #:camera 125.0 #:latched? #t)
+                  '((batch-move 10 11 12 13 14)))
+    ;; A forced evacuation still recalls both contacts. Use the common
+    ;; anchor at (34,130) and not the visible contact's first step.
+    (define emergency-click #f)
+    (check-equal? (depart #f #t #:other-gap 6.5 #:camera 45.0 #:emergency? #t
+                          #:report (lambda (b) (set! emergency-click b)))
+                  '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    (check-equal? (list (tactical-command-batch-target-x emergency-click)
+                        (tactical-command-batch-target-y emergency-click))
+                  '(33.0 129.0))
     ;; Even before either side fires, the cohort verdict covers several fights.
     (for ([camera '(#f 45.0)])
       (check-equal? (depart #f #t #:other-gap 6.5 #:sid 'main-army #:latched? #t

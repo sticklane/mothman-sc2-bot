@@ -7119,7 +7119,7 @@
 
      (define (try-emit-point! raw-kind0 raw-ab-sym0 raw-tags raw-tx raw-ty
                               #:regroup? [regroup? #f] #:withdraw? [withdraw? #f]
-                              #:local-route? [local-route? #f])
+                              #:local-route? [local-route? #f] #:projected? [projected? #f])
        (define (withdrawal-selection selected)
          (if (and withdraw? (eq? sid 'main-army) (not early-wipe-disengage-arg?))
              (retreat-tags nav-meta sid selected)
@@ -7196,11 +7196,15 @@
                   (if (eq? ab-sym 'urgent-retreat)
                       OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES
                       OFFSCREEN-SQUAD-CADENCE-FRAMES)))
+          ;; When the visible contact stays to fight, a different
+          ;; contact can still withdraw toward the original anchor.
+          (define remote-only?
+            (and projected? (null? (withdrawal-selection tags))))
           (define qx (quantize-minimap eff-tx))
           (define qy (quantize-minimap eff-ty))
-          ;; A minimap order can reach other contacts that also need to retreat.
           (define cg-tags
-            (if (and (not local-route?) (= (length raw-tags) (length vis-units))
+            (if (and (not local-route?) (or (not projected?) remote-only? early-wipe-disengage-arg?)
+                     (= (length raw-tags) (length vis-units))
                      ;; The escort point belongs only to the selected Medivacs.
                      (not (eq? ab-sym 'scan-move))
                      (not (and (eq? kind 'batch-attack-pos) (outside-intercept? qx qy))))
@@ -7226,24 +7230,37 @@
           ;; A camera visit to one fight can expand its minimap order to
           ;; the whole control group. Check the other fights here as well.
           (define selected (if (pair? cg-tags) cg-tags tags))
+          ;; A forced recall can include a second contact. Give it the
+          ;; common destination, never the visible contact's first step.
+          (define shared-anchor?
+            (or remote-only?
+                (and projected? early-wipe-disengage-arg?
+                     (for/or ([t (in-list selected)]) (not (memv t tags))))))
+          (define-values (goal-x goal-y)
+            (if shared-anchor?
+                (clamp-retreat-outside-siege-rings fp (squad-record-anchor-x sq)
+                                                 (squad-record-anchor-y sq) home-x home-y)
+                (values qx qy)))
+          (define target-x (if shared-anchor? (quantize-minimap goal-x) qx))
+          (define target-y (if shared-anchor? (quantize-minimap goal-y) qy))
           (define click-tags
             (if early-wipe-disengage-arg? selected
                 (withdrawal-selection
-                 (field-click-tags fp oledger nav-meta sid selected (cons qx qy) ally-upgrades
+                 (field-click-tags fp oledger nav-meta sid selected (cons target-x target-y) ally-upgrades
                                    #:withdraw? (and withdraw? (not local-route?))
                                    #:rally? (and regroup? (eq? sid 'reinforce-staging))))))
           (define firing-wing
             (and regroup? (eq? sid 'reinforce-staging)
                  (not early-wipe-disengage-arg?) (not force-reinf-move?)
                  (pair? click-tags)
-                 (or (and (regroup-fire? fp nav-meta sid click-tags qx qy ally-upgrades) click-tags)
+                 (or (and (regroup-fire? fp nav-meta sid click-tags target-x target-y ally-upgrades) click-tags)
                      (and (not withdraw?)
-                          (marching-fields fp nav-meta sid click-tags qx qy ally-upgrades)))))
+                          (marching-fields fp nav-meta sid click-tags target-x target-y ally-upgrades)))))
           (define local-step
             (and withdraw? (not early-wipe-disengage-arg?) (eq? kind 'batch-move)
-                 (field-retreat-step fp sv nav-meta click-tags qx qy)))
-          (define dest-x (if local-step (car local-step) qx))
-          (define dest-y (if local-step (cdr local-step) qy))
+                 (field-retreat-step fp sv nav-meta click-tags target-x target-y)))
+          (define dest-x (if local-step (car local-step) target-x))
+          (define dest-y (if local-step (cdr local-step) target-y))
           (define b (tactical-command-batch sid 'control-group #f
                                             (if firing-wing 'batch-attack-pos kind)
                                             (if firing-wing 'attack ab-sym)
@@ -10534,6 +10551,13 @@
                (if (or cohort-retreat-on? retreating-from-artillery?)
                    (clamp-retreat-outside-siege-rings fp tx0 ty0 home-x home-y)
                    (values tx0 ty0)))
+             ;; A step measured from the visible units is only their
+             ;; waypoint. Quantizing it must not recall distant fighters.
+             ;; Leave an emergency dodge or artillery clearance intact.
+             (define projected?
+               (and (or (not early-wipe-disengage-latched?)
+                        (and (not retreating-from-artillery?) (null? hazards)))
+                    (or (not (fl= tx0 raw-tx)) (not (fl= ty0 raw-ty)))))
              (define pure-summons-only?
                (and (pair? enemy-entries)
                     (for/and ([ee (in-list enemy-entries)])
@@ -10796,7 +10820,7 @@
                 (when (pair? retreat-movers)
                   (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move)
                                    (map uh-tag retreat-movers) tx ty #:withdraw? field-withdrawal?
-                                   #:local-route? local-turn))
+                                   #:local-route? local-turn #:projected? projected?))
                 (when (and (> rem 0) (pair? retreat-shooters))
                   (emit-ready-attack-batches! retreat-shooters))]
                [else
@@ -10806,7 +10830,7 @@
                       (emit-ready-attack-batches! retreat-shooters)))
                 (when (and (> rem 0) (pair? retreat-movers))
                   (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty
-                                   #:withdraw? field-withdrawal? #:local-route? local-turn))])])]
+                                   #:withdraw? field-withdrawal? #:local-route? local-turn #:projected? projected?))])])]
 
          [(commit)
           (define enemy-hashes-c (map fp-entry-unit enemy-entries))
