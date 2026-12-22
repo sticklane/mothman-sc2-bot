@@ -2,7 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from blast_windows import captured_windows, measure, playable_ticks
+from blast_windows import captured_windows, measure
+from replay_losses import playable_ticks
 
 
 class BlastWindowsTests(unittest.TestCase):

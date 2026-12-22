@@ -60,15 +60,36 @@ def defenses(folder):
                 continue
             loss = matches[0]
         if 0 <= loss <= workers:
-            results[row["id"]] = workers, loss, mining_summary(row)
+            results[row["id"]] = workers, loss, mining_summary(row, workers)
     return results
 
 
-def mining_summary(row):
+def mining_start(row, workers):
+    line = row.get("mining_line")
+    fields = ("halls", "patches", "geysers", "expected", "workers", "mining", "loop")
+    if (
+        not isinstance(line, dict)
+        or any(type(line.get(k)) is not int or line[k] < 0 for k in fields)
+        or line["loop"] != row.get("start_loop")
+        or line["mining"] > line["workers"]
+    ):
+        return "Start unverified"
+    details = (
+        f'{line["mining"]} of {workers} starting workers mining, '
+        f'{line["patches"]} patches, {line["geysers"]} geysers'
+    )
+    if (line["halls"], line["patches"], line["geysers"]) != (1, 8, 2):
+        return f'Check layout ({line["halls"]} town halls, {details})'
+    if line["workers"] != workers or line["expected"] != workers:
+        return f'Check worker count ({line["mining"]} mining near the base, {workers} in drill)'
+    return details
+
+
+def mining_summary(row, workers):
     minerals = row.get("minerals_gathered")
-    if not isinstance(minerals, (int, float)):
-        return ""
-    parts = [f"{minerals:g} minerals gathered"]
+    parts = [mining_start(row, workers)]
+    if isinstance(minerals, (int, float)):
+        parts.append(f"{minerals:g} minerals gathered")
     if row.get("mining_uptime_basis") == "active-order":
         uptime = row.get("mining_uptime_pct")
         idle = row.get("idle_mineral_carriers_end")
@@ -112,5 +133,5 @@ def panel(rows):
             f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost{income_a}</td><td>{escape(after)} · {b} of {n} lost{income_b}</td></tr>"
         )
     return f"""<h3>What did it cost to defend the mineral line?</h3>
-    <p>Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce.</p>
+    <p>Check that both runs started with the same number of workers mining at a standard base. Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce.</p>
     <table><thead><tr><th>Defense</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(output)}</tbody></table>"""

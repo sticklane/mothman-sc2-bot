@@ -3925,6 +3925,8 @@ Use the defending side's real starting town hall and resource layout. For defens
 
 Measure offsets from the town hall. Positive x points away from the mineral line. The y coordinate runs across the approach. Try an outside approach and a side entrance. In `mining_line`, check the expected worker count, `standard` (one hall, eight live mineral patches and two geysers), and `all_mining` at release. Missing evidence leaves the start unverified. For an attack, the defender's observation shows whether the workers were gathering even when the attacker could not see them. A worker carrying minerals with a return order can have no target tag.
 
+The dashboard compares the starting workers on minerals alongside worker losses and income in paired mineral defenses. It flags a nonstandard layout or a mismatch between workers seen at home and workers in the drill. "Start unverified" means the release observation is missing, incomplete or from a different loop. Keep these runs separate from verified starts when comparing outcomes.
+
 Wall breach drills with home workers start them gathering by default. Set `breach_mining` to false for an idle-worker control. Rerun both builds when comparing with an older idle start.
 
 Parallel production drills warm up the home workers separately from the combat groups. Set `worker_spawn` in the first fight's source to vary the worker count. The production exercises start 16 SCVs on minerals while four fights run elsewhere. The arena rotates the building offsets in quarter turns so positive y points away from the resource line. Inspect construction orders, `mining_end` and minerals collected. A full assignment at the start cannot show whether production pulled everyone off mining.
@@ -3947,6 +3949,18 @@ In simultaneous drills with macro enabled, the aggregate army trade follows the 
 Check each site's first local order alongside `ours_shooters`, `enemy_hp_drop` and the result. A group can fire automatically without a new local command. A group can also concede its position while most members survive. Site order counters stop at resolution. Use the saved command log and starting tags for later actions. Keep the home spawn fixed within a pair since a change of starting corner changes the route to each fight.
 
 The Baneling suite includes a control with workers mining throughout, a group retreat and a two-way split for each defending race. The `p2_worker_exit` script sends groups toward base-relative targets at the first step on or after `after`. At `resume` the surviving workers are available for mining again. Both times are loops since release. Check the actual dispatch, each group's command result and observed motion, and `mining_again` at the last observation. The `confirmed` field requires a successful command and at least one worker moving half a tile closer in each group. Read the full tag lists when comparing partial evacuations. Compare minerals collected across matching durations. Time away from mining can come from the scripted retreat itself.
+
+### Did the targeted spell take effect?
+
+Run this against a duel result saved with `--capture-inputs`. The default pair is Cyclone Lock On (ability 2350, buff 116). Supply both IDs from the captured game build to check another unit-targeted spell with a visible buff.
+
+```bash
+python3 -B tools/eval-loop/spell_evidence.py "$OUT/result.json"
+```
+
+Read the SC2 response for each command separately from the target's status. A result of 1 indicates acceptance, 2 indicates an unsupported command, and 6 means cooldown. A missing result stays unknown. The next sample can fall after the spell ends. Check the two game loops. A missing observation of the target leaves its buff status unknown, even after an accepted command.
+
+`newly_marked_after_success` counts accepted commands whose target changed from visibly unmarked to visibly marked by the next sample. Another caster or autocast can produce the same mark. The report also lists other visible marked enemies at the command loop. Look up the relevant unit tags before attributing a kill or a retreat to a specific caster.
 
 ### Test Banelings against a screen
 

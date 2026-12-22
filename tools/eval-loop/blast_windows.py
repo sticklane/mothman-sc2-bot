@@ -1,7 +1,6 @@
 """Report visible enemy health and shield changes around Baneling deaths in captured duels."""
 
 import argparse
-import hashlib
 import json
 from bisect import bisect_left
 from collections import defaultdict
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from drill_orders import observation
 from observe_workers import WORKERS
-from replay_losses import inputs, parse_losses, report
+from replay_losses import captured_duels, parse_losses, report
 
 STEP = 4
 
@@ -89,42 +88,8 @@ def measure(deaths, ticks, read_health):
     return {"windows": windows, "unobserved_baneling_outcomes": unobserved}
 
 
-def playable_ticks(ticks, start, end):
-    """Duel proxy files use absolute game loops, including pre-release setup."""
-    if (
-        not isinstance(ticks, list)
-        or any(type(t) is not int or t < 0 for t in ticks)
-        or ticks != sorted(set(ticks))
-    ):
-        raise ValueError("Invalid observation loops")
-    playable = [t for t in ticks if start <= t <= end]
-    if not playable:
-        raise ValueError("No playable observations")
-    return playable
-
-
 def captured_windows(path, side):
-    if path.suffix.lower() != ".json":
-        raise ValueError("Expected a captured duel result JSON")
-    scenarios = json.loads(path.read_text())["scenarios"]
-    for row, (replay, drill, start, end) in zip(scenarios, inputs(path), strict=True):
-        folder = path.parent / "replays" / row["duel_inputs"]
-        records = json.loads((folder / "contacts.json").read_text())["games"]
-        sha = hashlib.sha256(replay.read_bytes()).hexdigest()
-        captures = [
-            g
-            for g in records
-            if (g["sha"], g["name"], g["start"], g["side"]) == (sha, drill, start, side)
-        ]
-        if len(captures) != 1:
-            raise ValueError(
-                f"Expected one matching side {side} observation capture for {drill}"
-            )
-        capture = captures[0]
-        if capture["mid"] != f"{sha}-{side}":
-            raise ValueError(f"Unexpected observation directory for {drill}")
-        ticks = playable_ticks(capture["wire_ticks"], start, end)
-        capture = dict(capture, path=folder / capture["mid"])
+    for replay, drill, start, end, capture, ticks in captured_duels(path, side):
         deaths = report(parse_losses(replay), side, start, end)["baneling_outcomes"]
         yield dict(
             replay=str(replay),

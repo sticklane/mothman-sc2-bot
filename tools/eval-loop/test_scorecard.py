@@ -18,7 +18,7 @@ from scorecard import (
     standings,
     summarize,
 )
-from worker_drills import paired_losses, panel, replay_loss
+from worker_drills import mining_start, paired_losses, panel, replay_loss
 
 
 class ReviewTest(unittest.TestCase):
@@ -124,6 +124,30 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(html.count("81.2% mining orders"), 1)
         self.assertIn("4 idle with minerals at end", html)
         self.assertIn("619 loops", html)
+        self.assertEqual(html.count("Start unverified"), 2)
+
+    def test_worker_start_uses_the_release_observation(self):
+        line = {
+            "loop": 76,
+            "halls": 1,
+            "patches": 8,
+            "geysers": 2,
+            "expected": 16,
+            "workers": 16,
+            "mining": 16,
+        }
+        row = {"start_loop": 76, "mining_line": line}
+        self.assertEqual(
+            mining_start(row, 16),
+            "16 of 16 starting workers mining, 8 patches, 2 geysers",
+        )
+        self.assertIn("Check worker count", mining_start(row, 17))
+        line.update(mining=10)
+        self.assertIn("10 of 16", mining_start(row, 16))
+        line.update(geysers=1)
+        self.assertIn("Check layout", mining_start(row, 16))
+        line.update(loop=72)
+        self.assertEqual(mining_start(row, 16), "Start unverified")
 
     def test_wave(self):
         row = {"start_loop": 120, "end_loop": 220, "p2_start_types": {"zergling": 1}}
