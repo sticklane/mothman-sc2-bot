@@ -82,6 +82,13 @@ def mining_start(row, workers):
             lost = end.get("workers_lost") if isinstance(end, dict) else None
             if type(lost) is int and 0 <= lost <= count:
                 details += f" · {lost} lost" if lost < count else " · all starting workers lost"
+            pickup = end.get("transfer_pickups") if isinstance(end, dict) else None
+            if isinstance(pickup, dict):
+                n, left = pickup.get("workers"), pickup.get("surviving")
+                if type(n) is int and type(left) is int and 0 <= left <= n <= count:
+                    details += f" · {n} picked up minerals at the other base"
+                    if left < n:
+                        details += f" ({left} survived)"
             parts.append(f"{site.capitalize()} · {details}")
         return "<br>".join(parts) if total == workers else "Check worker count across both bases"
     return line_start(row.get("mining_line"), row.get("start_loop"), workers)

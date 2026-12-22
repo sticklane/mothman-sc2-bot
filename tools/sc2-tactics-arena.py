@@ -3054,6 +3054,10 @@ class TwoBaseDefense:
         self.errors = []
         self.setup = {}
         self.cohorts = {}
+        self.dispatch = {}
+        self.release_facing = {}
+        self.empty_workers = set()
+        self.transfer_pickups = {key: {} for key in self.centers}
         self.moving_workers = set()
         self.open_pauses = {}
         self.worker_pauses = {key: [] for key in self.centers}
@@ -3168,6 +3172,16 @@ class TwoBaseDefense:
             workers = [u for u in defenders if u.unit_type in WORKER_IDS]
             if any(u.unit_type == UNIT_IDS["shield-battery"] and not u.is_powered for u in defenders):
                 self.errors.append(f"{key} Battery unpowered")
+            # SC2 can vary starting angles even in seeded lobbies. Keep
+            # them as observations alongside the outcome. Compare by
+            # location and type since tags change when a lobby restarts.
+            self.release_facing[key] = [
+                angle for roster in (defenders, attackers)
+                for _, _, _, angle in sorted(
+                    (u.unit_type, u.pos.x, u.pos.y, u.facing)
+                    for u in roster if u.unit_type not in STRUCTURE_IDS
+                )
+            ]
             self.cohorts[key] = {u.tag for u in workers}
             for u in defenders:
                 if u.unit_type not in WORKER_IDS | STRUCTURE_IDS:
@@ -3210,7 +3224,23 @@ class TwoBaseDefense:
         # start loops. Match order targets by map position across lobbies.
         targets = {u.tag: (u.pos.x, u.pos.y) for u in raw
                    if u.unit_type in MINERAL_IDS or u.unit_type in TOWNHALL_IDS}
+        patch_tags = {u.tag for u in raw if u.unit_type in MINERAL_IDS}
         for key, cohort in self.cohorts.items():
+            if loop is not None and key not in self.dispatch:
+                self.errors.append(f"{key} missing worker dispatch")
+            if key in self.dispatch:
+                issued, requested = self.dispatch[key]
+                if set(requested) != cohort or any(tag not in patch_tags for *_, tag in requested.values()):
+                    self.errors.append(f"{key} incomplete worker dispatch")
+                else:
+                    self.setup[key]["dispatch"] = {
+                        "loop": issued,
+                        "orders": sorted((kind, x, y, targets[tag]) for kind, x, y, tag in requested.values()),
+                        "retargeted": sum(
+                            w.orders[0].target_unit_tag != requested[w.tag][-1]
+                            for w in ours if w.tag in cohort and w.orders and w.orders[0].target_unit_tag in patch_tags
+                        ),
+                    }
             self.setup[key]["miners"] = sorted(
                 (w.unit_type, w.pos.x, w.pos.y, w.orders[0].ability_id if w.orders else 0,
                  targets.get(getattr(w.orders[0], "target_unit_tag", 0), ()) if w.orders else ())
@@ -3369,12 +3399,21 @@ class TwoBaseDefense:
         start = elapsed // 224 * 224
         self.samples += 1
         by_tag = {u.tag: u for u in workers}
+        empty = {w.tag for w in workers if not CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)}
         for key, cohort in self.cohorts.items():
             windows = self.windows.setdefault(key, {})
             counts = windows.setdefault(start, Counter())
             for tag in cohort:
                 worker = by_tag.get(tag)
                 self.observe_worker_pause(key, tag, worker, elapsed)
+                # A Gather click can leave a miner walking all the way
+                # across the map. Count a pickup only when the same miner
+                # gains mineral cargo beside the other line's patches.
+                if worker is not None and tag in self.empty_workers and tag not in empty:
+                    site = self.nearest(worker)
+                    if site != key and any(math.dist((worker.pos.x, worker.pos.y), xy) <= 3
+                                           for xy in self.patches[site]):
+                        self.transfer_pickups[key].setdefault(tag, elapsed)
                 if worker is None:
                     counts["absent"] += 1
                 elif not worker.orders:
@@ -3384,12 +3423,19 @@ class TwoBaseDefense:
                     self.active[key] += 1
                 else:
                     counts["other_order"] += 1
+        self.empty_workers = empty
 
     def report(self, alive):
         stats = {}
         for key, cohort in self.cohorts.items():
             stats[key] = {
                 "workers_lost": len(cohort - alive),
+                "release_facing": self.release_facing[key],
+                "transfer_pickups": {
+                    "workers": len(self.transfer_pickups[key]),
+                    "surviving": sum(t in alive for t in self.transfer_pickups[key]),
+                    "first_loop": min(self.transfer_pickups[key].values(), default=None),
+                },
                 "mining_uptime_pct": round(100 * self.active[key] / max(1, len(cohort) * self.samples), 1),
                 "attack_orders": self.orders[key],
                 "guard_cooldown_resets": self.resets[key],
@@ -3805,7 +3851,15 @@ def mineral_slot(index, patches):
     return index // 2 if index < 2 * patches else index % patches
 
 
-def workers_in_spawn_order(workers, patches, hall):
+def mining_spawn_offset(scenario):
+    # In short paired setups SC2 can reassign a miner as soon as it
+    # reaches a busy patch. Start on the approach so the first combat
+    # observation still sees the requested orders. Keep ordinary drills'
+    # longer mining warmup and resource bank unchanged.
+    return 2.65 if scenario.p1_natural_units or scenario.paired_mining else 1.35
+
+
+def workers_in_spawn_order(workers, patches, hall, shift_toward_th=1.35):
     """Recover patch assignments after SC2 nudges overlapping spawn points.
 
     Sorting the two arcs by absolute angle breaks at the west edge. A miner
@@ -3814,7 +3868,7 @@ def workers_in_spawn_order(workers, patches, hall):
     """
     if not patches:
         return list(workers)
-    slots = compute_per_patch_worker_positions(patches, hall, len(workers))
+    slots = compute_per_patch_worker_positions(patches, hall, len(workers), shift_toward_th)
     ranked = sorted(
         (math.hypot(w.pos.x - x, w.pos.y - y), slot, w.pos.x, w.pos.y, w.tag, i)
         for i, w in enumerate(workers) for slot, (x, y) in enumerate(slots)
@@ -10119,7 +10173,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     w_pts = compute_per_patch_worker_positions(
                                                         dstate["p1_main_mineral_positions"],
                                                         dstate["p1_orig_th_pos"],
-                                                        cnt,
+                                                        cnt, mining_spawn_offset(scen),
                                                     )
                                                     for wx, wy in w_pts:
                                                         if an is not None:
@@ -10165,7 +10219,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     )))
                                             for name, count, *_ in scen.p1_natural_units:
                                                 if UNIT_IDS[name] in WORKER_IDS:
-                                                    for wx, wy in compute_per_patch_worker_positions(dual.patches["natural"], (nx, ny), count):
+                                                    for wx, wy in compute_per_patch_worker_positions(dual.patches["natural"], (nx, ny), count, mining_spawn_offset(scen)):
                                                         dbg_wu.append(debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
                                                             unit_type=UNIT_IDS[name], owner=1, pos=common_pb2.Point2D(x=wx, y=wy), quantity=1,
                                                         )))
@@ -10210,16 +10264,17 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 p1_ws_wu = [u for u in p1_ws_wu if dual.nearest(u) == "main"]
                                                 if ntags and natural_workers:
                                                     nx, ny = dual.centers["natural"]
-                                                    natural_workers = workers_in_spawn_order(natural_workers, npos, (nx, ny))
+                                                    natural_workers = workers_in_spawn_order(natural_workers, npos, (nx, ny), mining_spawn_offset(scen))
                                                     gather = [sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
                                                         unit_command=raw_pb2.ActionRawUnitCommand(
                                                             ability_id=3666, target_unit_tag=ntags[mineral_slot(i, len(ntags))], unit_tags=[u.tag],
                                                         )
                                                     )) for i, u in enumerate(natural_workers)]
+                                                    dual.dispatch["natural"] = mining_dispatch(gl, natural_workers, gather)
                                                     await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=gather)))
                                             if p1_ws_wu and mtags1:
                                                 th1_x, th1_y = dstate["p1_orig_th_pos"] or (dstate["arena_cx"], dstate["arena_cy"])
-                                                p1_ws_wu = workers_in_spawn_order(p1_ws_wu, dstate["p1_main_mineral_positions"], (th1_x, th1_y))
+                                                p1_ws_wu = workers_in_spawn_order(p1_ws_wu, dstate["p1_main_mineral_positions"], (th1_x, th1_y), mining_spawn_offset(scen))
                                                 g_wu1 = [
                                                     sc2api_pb2.Action(
                                                         action_raw=raw_pb2.ActionRaw(
@@ -10232,6 +10287,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     )
                                                     for i_w, wu in enumerate(p1_ws_wu)
                                                 ]
+                                                if dual:
+                                                    dual.dispatch["main"] = mining_dispatch(gl, p1_ws_wu, g_wu1)
                                                 if scen.paired_mining:
                                                     # Compare the positions and requested targets before movement.
                                                     # SC2 can move identical assignments differently by combat.

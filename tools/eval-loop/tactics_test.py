@@ -140,6 +140,17 @@ class TacticsTests(unittest.TestCase):
         self.assertIsNone(pair["delta"])
         self.assertIn("two_base_setup differs", pair["comparison"])
 
+    def test_starting_angles_flag_variation_without_change_to_the_fixture_gate(self):
+        base, new = dual_defense(), dual_defense()
+        for row in (base, new):
+            row["two_base"]["main"]["release_facing"] = [1.5, 3.0]
+        [same] = self.pair(report(new), report(base))
+        self.assertNotIn("starting angles", same["diagnostic"])
+        new["two_base"]["main"]["release_facing"][0] = 1.75
+        [pair] = self.pair(report(new), report(base))
+        self.assertIn("starting angles differ or missing at main", pair["diagnostic"])
+        self.assertEqual(pair["delta"], 0)
+
     def test_two_base_start_clock_is_part_of_the_fixture(self):
         row = dual_defense()
         row["start_loop"] = 68

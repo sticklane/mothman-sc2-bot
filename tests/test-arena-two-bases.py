@@ -23,6 +23,8 @@ def unit(tag, kind, x, y=0):
         pos=NS(x=x, y=y),
         alliance=1,
         weapon_cooldown=0.0,
+        facing=0.0,
+        buff_ids=[],
         is_powered=True,
         display_type=1,
         orders=[NS(ability_id=3666)],
@@ -64,6 +66,30 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.workers_in_spawn_order(workers[::-1], patches, hall), workers)
         self.assertEqual(arena.workers_in_spawn_order([], patches, hall), [])
 
+    def test_matching_setups_begin_on_the_approach_to_the_assigned_patch(self):
+        single = replace(self.spec, p1_natural_units=[], p2_natural_units=[])
+        shift = arena.mining_spawn_offset(self.spec)
+        self.assertEqual(shift, arena.mining_spawn_offset(replace(single, paired_mining=True)))
+        self.assertEqual(arena.mining_spawn_offset(single), 1.35)
+        self.assertGreater(shift, arena.mining_spawn_offset(single))
+        patches = [(-7, 0), (-7, 2), (-6, -3)]
+        slots = arena.compute_per_patch_worker_positions(patches, (0, 0), 6, shift)
+        workers = [unit(i, "scv", x, y) for i, (x, y) in enumerate(slots)]
+        self.assertEqual(arena.workers_in_spawn_order(workers[::-1], patches, (0, 0), shift), workers)
+        self.assertEqual(arena.mining_warmup_loops(self.spec), 8)
+
+    def test_release_angles_are_independent_of_tag_and_roster_order(self):
+        self.theirs[0].facing = 1.75
+        self.workers[0].facing = 3.0
+        self.start()
+        before = self.drill.report(set(range(32)))["two_base"]["main"]["release_facing"]
+        self.assertEqual(before[-1], 1.75)
+        self.assertIn(3.0, before)
+        self.ours.reverse()
+        self.theirs.reverse()
+        self.start()
+        self.assertEqual(self.drill.release_facing["main"], before)
+
     def test_each_line_requires_its_own_miners_at_release(self):
         raw = self.halls + self.ours
         for i, x in enumerate((0, 25)):
@@ -75,17 +101,30 @@ class TwoBaseTest(unittest.TestCase):
         for worker in self.workers:
             worker.buff_ids = []
             worker.orders[0].target_unit_tag = 100 if worker.tag < 16 else 110
+        for site, group in (("main", self.workers[:16]), ("natural", self.workers[16:])):
+            self.drill.dispatch[site] = (24, {
+                w.tag: (w.unit_type, w.pos.x, w.pos.y, w.orders[0].target_unit_tag) for w in group
+            })
+        # SC2 can redirect a worker to a different local mineral field.
+        self.workers[0].orders[0].target_unit_tag = 101
         self.drill.start(self.spec, self.ours, self.theirs, raw, True, 36)
         self.assertTrue(self.drill.valid, self.drill.errors)
         for site in ("main", "natural"):
             line = self.drill.setup[site]["mining_line"]
             self.assertEqual((line["loop"], line["mining"]), (36, 16))
             self.assertTrue(line["standard"])
+        before = self.drill.setup["main"]["dispatch"]
+        self.assertEqual((before["loop"], before["retargeted"]), (24, 1))
+        self.assertEqual(before["orders"][0][-1], (4, -5))
+        self.assertEqual(self.drill.setup["natural"]["dispatch"]["retargeted"], 0)
+        self.assertIn((4, -4), [w[-1] for w in self.drill.setup["main"]["miners"]])
+        del self.drill.dispatch["main"][1][1]
         self.workers[16].orders[0].target_unit_tag = 100
         self.workers[17].orders.clear()
         self.drill.start(self.spec, self.ours, self.theirs, raw, True, 36)
         self.assertFalse(self.drill.valid)
         self.assertIn("natural only 14 of 16 workers mining locally", self.drill.errors)
+        self.assertIn("main incomplete worker dispatch", self.drill.errors)
 
     def test_tempest_pair_isolates_the_second_attack(self):
         scenarios = arena.load_scenarios(str(TOOLS / "parallel-guards.json"))
@@ -132,6 +171,27 @@ class TwoBaseTest(unittest.TestCase):
             {"p1_natural_units": []},
         ):
             self.assertTrue(arena.validate_scenarios([replace(spec, **change)]))
+
+    def test_pickup_requires_new_mineral_cargo_at_the_other_line(self):
+        self.start()
+        a, b, c, d = self.workers[:4]
+        a.buff_ids = [271]  # Carrying cargo before leaving home.
+        self.drill.observe(self.workers, 0)
+        for w in (a, b, c):
+            w.pos.x = 32
+        self.drill.observe(self.workers, 4)
+        for w in (b, c, d):
+            w.buff_ids = [272]
+        self.drill.observe(self.workers, 8)
+        self.drill.observe(self.workers, 12)
+        b.buff_ids = []
+        self.drill.observe(self.workers, 16)
+        b.buff_ids = [271]
+        self.drill.observe(self.workers, 20)
+        stats = self.drill.report(set(range(32)) - {c.tag})["two_base"]
+        self.assertEqual(stats["main"]["transfer_pickups"],
+                         {"workers": 2, "surviving": 1, "first_loop": 8})
+        self.assertEqual(stats["natural"]["transfer_pickups"]["workers"], 0)
 
     def test_a_second_line_or_replacements_cannot_mask_a_wipe(self):
         self.start()

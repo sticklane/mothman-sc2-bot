@@ -516,6 +516,14 @@ def summarize(path, baseline=None):
                 else:
                     comparison = "comparable observed fixture"
                     delta = POINTS[result] - POINTS[base_result]
+                    if "two_base_setup" in row:
+                        changed = [
+                            site for site in ("main", "natural")
+                            if row["two_base"][site].get("release_facing")
+                            != base_row["two_base"][site].get("release_facing")
+                        ]
+                        if changed:
+                            diagnostic += " | starting angles differ or missing at " + " and ".join(changed)
             diagnostic += f" | {comparison}"
         summaries.append(
             {
