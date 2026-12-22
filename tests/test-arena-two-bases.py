@@ -192,6 +192,25 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(stats["main"]["transfer_pickups"],
                          {"workers": 2, "surviving": 1, "first_loop": 8})
         self.assertEqual(stats["natural"]["transfer_pickups"]["workers"], 0)
+        self.assertEqual(stats["main"]["local_pickups"], {"workers": 1, "loads": 1})
+
+    def test_gather_orders_and_cargo_already_in_hand_do_not_count_as_new_loads(self):
+        self.start()
+        miner, distant, carrier = self.workers[:3]
+        distant.pos.x = 0
+        carrier.buff_ids = [271]
+        self.drill.observe(self.workers, 0)
+        miner.buff_ids = distant.buff_ids = [271]
+        self.drill.observe(self.workers, 4)
+        self.drill.observe(self.workers, 8)
+        miner.buff_ids = []
+        self.drill.observe(self.workers, 220)
+        miner.buff_ids = [272]
+        self.drill.observe(self.workers, 224)
+        lines = self.drill.report(set(range(32)))["two_base"]
+        self.assertEqual(lines["main"]["local_pickups"], {"workers": 1, "loads": 2})
+        self.assertEqual([w["local_pickups"] for w in lines["main"]["worker_samples"]], [1, 1])
+        self.assertEqual(lines["natural"]["local_pickups"], {"workers": 0, "loads": 0})
 
     def test_a_second_line_or_replacements_cannot_mask_a_wipe(self):
         self.start()
@@ -502,6 +521,7 @@ class TwoBaseTest(unittest.TestCase):
             [
                 {
                     "from_loop": 0,
+                    "local_pickups": 0,
                     "mining": 16,
                     "idle": 0,
                     "other_order": 0,
@@ -509,6 +529,7 @@ class TwoBaseTest(unittest.TestCase):
                 },
                 {
                     "from_loop": 224,
+                    "local_pickups": 0,
                     "mining": 13,
                     "idle": 1,
                     "other_order": 1,

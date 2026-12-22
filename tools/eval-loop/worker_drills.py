@@ -82,6 +82,12 @@ def mining_start(row, workers):
             lost = end.get("workers_lost") if isinstance(end, dict) else None
             if type(lost) is int and 0 <= lost <= count:
                 details += f" · {lost} lost" if lost < count else " · all starting workers lost"
+            local = end.get("local_pickups") if isinstance(end, dict) else None
+            if isinstance(local, dict):
+                miners, loads = local.get("workers"), local.get("loads")
+                if (type(miners) is int and type(loads) is int and 0 <= miners <= count
+                        and miners <= loads and bool(miners) == bool(loads)):
+                    details += f" · {miners} picked up minerals here ({loads} loads)"
             pickup = end.get("transfer_pickups") if isinstance(end, dict) else None
             if isinstance(pickup, dict):
                 n, left = pickup.get("workers"), pickup.get("surviving")

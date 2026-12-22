@@ -3057,6 +3057,7 @@ class TwoBaseDefense:
         self.dispatch = {}
         self.release_facing = {}
         self.empty_workers = set()
+        self.local_miners = {key: set() for key in self.centers}
         self.transfer_pickups = {key: {} for key in self.centers}
         self.moving_workers = set()
         self.open_pauses = {}
@@ -3406,14 +3407,16 @@ class TwoBaseDefense:
             for tag in cohort:
                 worker = by_tag.get(tag)
                 self.observe_worker_pause(key, tag, worker, elapsed)
-                # A Gather click can leave a miner walking all the way
-                # across the map. Count a pickup only when the same miner
-                # gains mineral cargo beside the other line's patches.
+                # Count new cargo near a patch. A worker can carry minerals
+                # through several observations or walk away on a Gather order.
                 if worker is not None and tag in self.empty_workers and tag not in empty:
                     site = self.nearest(worker)
-                    if site != key and any(math.dist((worker.pos.x, worker.pos.y), xy) <= 3
-                                           for xy in self.patches[site]):
-                        self.transfer_pickups[key].setdefault(tag, elapsed)
+                    if any(math.dist((worker.pos.x, worker.pos.y), xy) <= 3 for xy in self.patches[site]):
+                        if site == key:
+                            self.local_miners[key].add(tag)
+                            counts["local_pickups"] += 1
+                        else:
+                            self.transfer_pickups[key].setdefault(tag, elapsed)
                 if worker is None:
                     counts["absent"] += 1
                 elif not worker.orders:
@@ -3431,6 +3434,10 @@ class TwoBaseDefense:
             stats[key] = {
                 "workers_lost": len(cohort - alive),
                 "release_facing": self.release_facing[key],
+                "local_pickups": {
+                    "workers": len(self.local_miners[key]),
+                    "loads": sum(c["local_pickups"] for c in self.windows.get(key, {}).values()),
+                },
                 "transfer_pickups": {
                     "workers": len(self.transfer_pickups[key]),
                     "surviving": sum(t in alive for t in self.transfer_pickups[key]),
@@ -3442,7 +3449,8 @@ class TwoBaseDefense:
                 "pauses_after_move": [p.copy() for p in self.worker_pauses[key]],
                 "first_guard_reset_loop": self.first_reset.get(key),
                 "worker_samples": [
-                    {"from_loop": start, **{k: counts[k] for k in ("mining", "idle", "other_order", "absent")}}
+                    {"from_loop": start, "local_pickups": counts["local_pickups"],
+                     **{k: counts[k] for k in ("mining", "idle", "other_order", "absent")}}
                     for start, counts in self.windows.get(key, {}).items()
                 ],
             }

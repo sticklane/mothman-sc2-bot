@@ -137,6 +137,9 @@ class ReviewTest(unittest.TestCase):
             "natural": dict(workers=16, mining_line=natural),
         })
         row["two_base"] = dict(main={"workers_lost": 18}, natural={"workers_lost": 1})
+        self.assertNotIn("picked up minerals here", mining_start(row, 34))
+        row["two_base"]["natural"]["local_pickups"] = {"workers": 15, "loads": 56}
+        self.assertIn("15 picked up minerals here (56 loads)", mining_start(row, 34))
         row["two_base"]["main"]["transfer_pickups"] = {"workers": 3, "surviving": 0}
         self.assertIn("3 picked up minerals at the other base (0 survived)", mining_start(row, 34))
         self.assertIn("all starting workers lost", mining_start(row, 34))
