@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mothman · Matchup drills</title>
+<style>
+*{box-sizing:border-box}body{max-width:1080px;margin:0 auto;padding:24px 16px 60px;background:#101921;color:#e6eef6;font:16px/1.45 system-ui}
+h1{margin:.25em 0;font-weight:650;font-size:clamp(1.6rem,4vw,2.25rem)}h2{margin:.3em 0 0;font-size:1.15rem}
+p{margin:.4em 0 .8em}small,summary,label,output,.muted{color:#afc3d4}summary,button{cursor:pointer}
+header{max-width:815px}.eyebrow{font-weight:bold;font-size:.8rem;color:#8cdec9;letter-spacing:.1em}
+nav,.controls{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:16px 0}
+.controls{grid-template-columns:1.3fr 1fr 1.1fr 1fr}
+select,input,button{font:inherit;border:1px solid #3b5366;color:#ecf3fa;background:#1b2b3a;border-radius:7px;padding:9px;min-width:0}
+label{font-size:.85rem;min-width:0}select,input{font-size:1rem;width:100%;display:block;margin-top:.3em}
+button[aria-pressed=true]{color:#0f302a;background:#9ce4cd;font-weight:bold}
+main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}
+article{background:#192835;padding:16px;border-radius:10px;overflow-wrap:anywhere}
+.tag{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;color:#92e4ce;font-weight:600;font-size:.84rem}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:right;font-size:.92rem;margin:10px 0}
+td,th{padding:6px 1px;border-bottom:1px solid #35495b}th:first-child{text-align:left}
+th{font-weight:550}td small{display:block}article b{color:#f4ca8c}code{font-size:.82rem;color:#b3c8dd}
+details{margin-top:1em}output{display:block}details p{font-size:.93em}
+@media(max-width:690px){main,.controls{grid-template-columns:1fr}nav{grid-template-columns:repeat(3,1fr)}nav button:last-child{grid-column:1/-1}}
+</style>
+<header><div class="eyebrow">MOTHMAN · DRILL REVIEW</div>
+<h1>Which decisions should we test?</h1>
+<p>Start with a matchup or compare the same decision across races. These are proposed drills. Select a decision or layer to see it across matchups. The first race is ours.</p></header>
+<nav aria-label="Matchups"></nav>
+<div class="controls">
+<label>Decision<select id="family"></select></label>
+<label>Decision owner<select id="layer"></select></label>
+<label>Evidence<select id="status"><option value="">All samples</option></select></label>
+<label>Search<input type="search" placeholder="Unit, ability, opening…" id="search"></label>
+</div>
+<details><summary>How to interpret the evidence</summary>
+<p>Same direction means the bot fell on the same side of the pro rate in both samples. The two samples overlap. The wider sample adds 2024 pro games. A change in direction calls for a patch and build check. N/A means fewer than five matched games on one side or no usable measurement. Sample size alone does not control for army role or position.</p>
+<p>Rates use credited last hits per active unit or building minute. Both groups share the same enemy opening and five-minute phase weights. The counts below rates are distinct replay IDs. Adding older games changes which openings and phases qualify and how both sides are weighted. Values estimate the mineral and gas cost of replacing casualties.</p>
+<p>Percentages show player perspectives. A fielding comparison asks who had completed the type by the cutoff. Ability and first worker kill comparisons start at first appearance and require the next 90 seconds and a readable command stream. Any unit of the type can receive credit for a worker kill. An order can fail. More orders need not mean better play. Check the replay before changing a policy.</p>
+<p>Ranks are suggested testing order within each matchup. The layer and file identify where to investigate. Matchup labels and rates stay outside gameplay code.</p></details>
+<output aria-live="polite"></output><main></main>
+<script>
+const data=/*DATA*/;
+const q=s=>document.querySelector(s)
+const layers={2:'Macro and placement',3:'Squad assignment',4:'Tactical execution'}
+const matches=[...new Set(data.map(r=>r.matchup)),'All']
+let match=matches.includes(location.hash.slice(1))?location.hash.slice(1):'ZvZ'
+function add(el,tag,text,cls){
+ const child=document.createElement(tag);child.textContent=text||''
+ if(cls)child.className=cls
+ el.append(child);return child
+}
+for(const m of matches){
+ const el=add(q('nav'),'button',m)
+ el.onclick=()=>{match=m;location.hash=m;draw()}
+}
+for(const key of ['family','layer']){
+ const sel=q('#'+key)
+ sel.add(new Option(key==='layer'?'All layers':'All decisions',''))
+ for(const v of [...new Set(data.map(r=>r[key]))].sort()){
+  const items=data.filter(r=>r[key]===v)
+  const label=key==='layer'?'L'+v+' · '+layers[v]:v
+  sel.add(new Option(label+' ('+items.length+')',v))
+ }
+ sel.oninput=()=>{if(sel.value){match='All';location.hash=match}draw()}
+}
+for(const status of [...new Set(data.map(r=>r.status))].sort()){
+ q('#status').add(new Option(status,status))
+}
+q('#status').oninput=draw
+function cell(row,side){
+ const col=add(row,'td')
+ if(!side){col.textContent='N/A';return}
+ if('count' in side){
+  col.textContent=(100*side.value).toFixed(1)+'%'
+  add(col,'small',side.count+' of '+side.n)
+ }else{
+  col.textContent=side.value.toFixed(3)
+  add(col,'small',side.n+' games')
+  col.title=side.minutes+' matched active minutes'
+ }
+}
+function card(r){
+ const node=add(q('main'),'article')
+ const tag=add(node,'div',null,'tag')
+ add(tag,'span',r.matchup+' · '+r.rank+' / '+data.filter(k=>k.matchup===r.matchup).length)
+ add(tag,'span',r.family)
+ const what=r.view==='ability'?' · '+r.qualifier:r.view==='fielding'?' · '+(+r.qualifier/60)+' min':''
+ add(node,'h2',r.name+what)
+ add(node,'small',r.metric+(r.opening!=='-'?' · '+r.opening:''))
+ const t=add(node,'table')
+ const head=add(t,'tr')
+ for(const text of ['Pro sample','Mothman','Pro'])add(head,'th',text)
+ for(const [k,v] of [['From 2025',r.recent],['From 2024',r.extended]]){
+  const tr=add(t,'tr');add(tr,'th',k);cell(tr,v?.bot);cell(tr,v?.pro)
+ }
+ add(node,'small',r.status+' · L'+r.layer+' · '+layers[r.layer])
+ add(node,'p',r.hypothesis)
+ const test=add(node,'p');add(test,'b','Drill  ');test.append(r.drill)
+ add(node,'code','lib/'+r.module)
+}
+function draw(){
+ const f=q('#family').value,l=q('#layer').value,term=q('#search').value.trim().toLowerCase()
+ q('main').replaceChildren()
+ q('nav').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.textContent===match))
+ const status=q('#status').value
+ const rows=data.filter(r=>(!status||r.status===status)&&(match==='All'||match===r.matchup)&&(!f||f===r.family)&&(!l||l===r.layer)&&
+  [r.name,r.qualifier,r.opening,r.metric,r.family,r.module,r.drill,r.hypothesis].join(' ').toLowerCase().includes(term))
+ q('output').textContent=rows.length+' proposals in '+new Set(rows.map(r=>r.matchup)).size+' matchups · '+rows.filter(r=>r.recent).length+' with recent comparisons · '+rows.filter(r=>r.status==='Direction changed').length+' changed direction'
+ rows.forEach(card)
+}
+q('#search').oninput=draw
+onhashchange=()=>{if(matches.includes(location.hash.slice(1))){match=location.hash.slice(1);draw()}}
+draw()
+</script></html>

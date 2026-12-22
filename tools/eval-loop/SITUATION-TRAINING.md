@@ -3899,14 +3899,36 @@ For a smaller offline report, run these commands in tools/eval-loop after the pr
 root="$HOME/sc2-local-arena/replay-review-867078a6"
 out="$HOME/sc2-local-arena/eval-loop/runtime/matchups"
 mkdir -p "$out"
-python3 -B matchup_gaps.py --refresh --raw "$out/tracker.jsonl" --output "$out/all" --year 2024
-python3 -B matchup_gaps.py --raw "$out/tracker.jsonl" --output "$out/recent" --year 2025
-python3 -B spell_gaps.py "$root/situations/index.json" "$out/abilities.json" --year 2024
-python3 -B spell_gaps.py "$root/situations/index.json" "$out/recent-abilities.json" --year 2025
-python3 -B matchup_report.py "$out/all/matchup-gaps.json" "$out/abilities.json" "$out/matchups.html" --recent "$out/recent/matchup-gaps.json" "$out/recent-abilities.json"
+python3 -B matchup_gaps.py --refresh --raw "$out/tracker.jsonl" --output "$out/2024" --year 2024
+python3 -B matchup_gaps.py --raw "$out/tracker.jsonl" --output "$out/2025" --year 2025
+python3 -B spell_gaps.py "$root/situations/index.json" "$out/abilities2024.json" --year 2024
+python3 -B spell_gaps.py "$root/situations/index.json" "$out/abilities2025.json" --year 2025
+python3 -B matchup_report.py "$out/2024/matchup-gaps.json" "$out/abilities2024.json" "$out/matchups.html" --recent "$out/2025/matchup-gaps.json" "$out/abilities2025.json"
+python3 -B matchup_opportunities.py "$out" "$out"
 ```
 
 - The histogram weights events by game time. The offline report compares outcomes per active unit or building minute within shared enemy openings and five-minute phases. Fielding counts use fixed checkpoints and games still running. No comparison implies that a particular build must include that unit.
 - First use counts a game once per ability during the first 90 seconds from the first recorded caster type. The game must last through the window. This does not prove the caster survived, had energy or faced an appropriate target. The first worker kill uses the same eligible games and window. It credits any attacker of that type and does not establish that a particular spell caused a kill. Check the engagement and alternatives before changing the controller.
 - A spell target can be a unit, point or self. Selection gaps can sometimes be resolved using a unique caster type from the build-specific ability link. The dashboard labels these cases. A matching tracker event supports a cast or mode change. A Stasis Ward appearing on a tile does not prove anyone triggered it. A missing cast can reflect an unknown link or a same-loop mode transition. Some 2024 Shield Battery commands are unmapped. Check spell_coverage in index.json before treating zeros as evidence.
 - Cache entries retain full commands and standalone tracker events. Only orders enter the command histogram. When a replay's command stream cannot be decoded, its kills and losses remain eligible. Check the patch and map context before combining years. A replay header alone cannot identify all balance overrides.
+
+Open opportunities.html for the drill proposals. The catalog pairs a replay comparison with a hypothesis, a control and a decision owner. The status compares the sign of the gap between two overlapping cohorts. It does not measure improvement. Select a decision to find equivalent tests in other matchups. Keep older-only and reversed gaps out of tuning until a build and patch check explains them.
+
+Trace the first difference on identical observations. If the contact is absent, fix the perception index in Layer 1. If production or placement made the response impossible, inspect Layer 2 and preserve its resource reservations. If the units exist but the wrong squad arrives, inspect Layer 3. If the right squad arrives and switches targets, isolate Layer 4 with the same orders and enemy positions. Only use a learned preference when legal alternatives have matched outcome evidence. Do not turn matchup rates into controller thresholds.
+
+### Test Banelings against a screen
+
+Run once per frozen build with a fresh output directory and distinct snapshot metadata. This set is separate from the default evaluation roster. Compare the first target, splash victims, surviving units and value lost by both sides. Keep the no-screen, dense screen and armed screen controls. Check the local positions in the captured observations before pairing results. A fixed seed alone does not guarantee identical starts.
+
+```bash
+arena="$HOME/sc2-local-arena"
+suite=tools/eval-loop/baneling_screen.json
+mkdir -p "$OUT"
+python3 -B tools/sc2-tactics-arena.py --scenarios "$suite" --validate
+python3 -c 'import json,sys; print(json.dumps({r["id"]:[33.5,138.5] for r in json.load(open(sys.argv[1]))["scenarios"]}))' "$suite" > "$OUT/starts.json"
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$BUILD" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --map AcropolisAIE.SC2Map --mode duel --opponent dummy \
+  --suite all --race all --step-size 4 --duel-seed 1155284125 --workers 2 \
+  --start-file "$OUT/starts.json" --scenarios "$suite" --capture-inputs \
+  --out "$OUT/result.json" --stream-jsonl "$OUT/results.jsonl" --save-replays-dir "$OUT/replays"
+```

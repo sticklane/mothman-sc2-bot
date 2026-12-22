@@ -2850,6 +2850,36 @@
                    "W56-P1-5: Sub-4 Banelings >2.2t from Marines move-roll past Armored Marauders toward Light Marine clump")
      (check-true (> (tactical-command-batch-target-x bn-b) 103.5)
                  "W56-P1-5: Sub-4 Baneling move-roll targets Light Marine clump @(104.5, 100), past front Marauders @(100.5, 100)")
+     ;; A lone light unit must not trigger an attack on the way to a
+     ;; better splash target. A dense screen is itself a good target.
+     (define (screen-order screen-size target-count target-type order)
+       (define reg (make-squad-registry))
+       (for ([t (in-list order)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-state-entered-frame! sq 15000)
+       (define enemies
+         (append (for/list ([i (in-range screen-size)])
+                   (mk-unit (+ 34901 i) 'zergling 100.1 (+ 100.0 (* 0.4 i))))
+                 (for/list ([i (in-range target-count)])
+                   (mk-unit (+ 34911 i) target-type 104.5 (+ 99.0 (* 0.35 i))))))
+       (define fp
+         (build-frame-perception 15020 bn-all (list (mk-bldg 34000 'hatchery 32.0 32.0))
+                                 enemies (list (mk-bldg 34999 'hatchery 108.0 100.0)) #:race 'Zerg))
+       (define orders
+         (step-squad-micro! reg (make-squad-ability-state) fp
+                            (list (squad-view 'main-army 'commit order #f 96.4 99.8 17.0 #f))
+                            bud-bn (make-order-ledger)))
+       (findf (lambda (b) (memv 34001 (tactical-command-batch-unit-tags b))) orders))
+     (for* ([order (in-list (list bn-tags (reverse bn-tags)))]
+            [target (in-list '(drone marine))])
+       (define approach (screen-order 1 8 target order))
+       (check-equal? (tactical-command-batch-kind approach) 'batch-move)
+       (check-equal? (tactical-command-batch-target-x approach) 104.5)
+       (check-equal? (sort (tactical-command-batch-unit-tags approach) <) '(34001 34002))
+       (define contact (screen-order 8 2 target order))
+       (check-equal? (tactical-command-batch-kind contact) 'batch-attack-unit)
+       (check-true (<= 34901 (tactical-command-batch-target-tag contact) 34908)))
      ;; The rear Baneling sees a different Marine first. The leading
      ;; Baneling is already in contact on the far side of the screen.
      (define contact-units
