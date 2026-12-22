@@ -14060,6 +14060,18 @@
                       onbase-tank-sync-muster-hold?
                       (and outer-base-wave-muster-hold? (not own-base-winning-or-equal?)))
                   (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
+                 ;; An unopposed march did not commit us to the fight
+                 ;; we have just discovered. Reassess before the first wrap.
+                 [(and (eq? sid 'main-army) (not own-terr?) active-combat-contact?
+                       (memq eff-rec '(standoff retreat))
+                       (fl< (sim-verdict-commit-net-delta verdict0)
+                            (sim-verdict-retreat-net-delta verdict0))
+                       (let ([prior (squad-record-verdict sq)])
+                         (and prior (eq? (sim-verdict-recommended-action prior) 'commit)
+                              (zero? (sim-verdict-priority-enemy-tag prior))
+                              (fl= (sim-verdict-commit-net-delta prior) 0.0)
+                              (fl= (sim-verdict-retreat-net-delta prior) 0.0))))
+                  (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
                        (>= dwell req-commit-dwell))

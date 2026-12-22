@@ -4847,7 +4847,11 @@
   ;; A staging order still rules out a wrap into a projected wipe.
   (and verdict
        (or (eq? sid 'home-defense)
-           (and (eq? sid 'main-army) (sim-verdict-avoidable-wipe? verdict)))
+           (and (eq? sid 'main-army)
+                (or (sim-verdict-avoidable-wipe? verdict)
+                    (and (eq? (sim-verdict-recommended-action verdict) 'standoff)
+                         (fl< (sim-verdict-commit-net-delta verdict)
+                              (sim-verdict-retreat-net-delta verdict))))))
        (not (eq? (sim-verdict-recommended-action verdict) 'commit))
        (fl< (sim-verdict-trade-ratio verdict) 0.72))) ; governor-param: existing defensive muster threshold
 

@@ -2876,6 +2876,39 @@
        (check-equal? (tactical-command-batch-target-tag hit) 34922
                      "Either squad order should attack the Marine in contact")))
 
+   (test-case "A staged melee group does not wrap into a forecast loss before firing range"
+     (define (play state action frame)
+       (define reg (make-squad-registry))
+       (define army (for/list ([i (in-range 10)])
+                      (mk-unit (+ 36001 i) 'zergling 80.0 (+ 78.0 (* i 0.4)))))
+       (define tags (map (lambda (u) (hash-ref u 'id)) army))
+       (define enemy (for/list ([i (in-range 7)])
+                       (mk-unit (+ 37001 i) 'marine 87.0 (+ 78.0 (* i 0.5)))))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (define v (sim-verdict -200.0 -40.0 0.65 0.60 0.0 9.5 #f action 37001))
+       (for ([tag (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) tag 'main-army))
+       (set-squad-record-state! sq state)
+       (set-squad-record-state-entered-frame! sq frame)
+       (set-squad-record-verdict! sq v)
+       (set-squad-record-anchor-x! sq 74.0)
+       (set-squad-record-anchor-y! sq 80.0)
+       (define fp (build-frame-perception frame army (list (mk-bldg 36000 'hatchery 32.0 32.0))
+                                          enemy '() #:race 'Zerg))
+       (define budget (make-default-fairplay-tactical-budget
+                       #:frame frame #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+                       #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 0))
+       (step-squad-micro! reg (make-squad-ability-state) fp
+                          (list (squad-view 'main-army state tags #f 80.0 80.0 5.0 v))
+                          budget (make-order-ledger)))
+     (define pull (play 'stage 'standoff 16000))
+     (check-equal? (length pull) 1)
+     (check-equal? (tactical-command-batch-kind (car pull)) 'batch-move)
+     (check-true (< (tactical-command-batch-target-x (car pull)) 80.0))
+     (check-equal? (length (tactical-command-batch-unit-tags (car pull))) 10)
+     (define wrap (play 'commit 'commit 16024))
+     (check-equal? (length wrap) 2)
+     (for ([b (in-list wrap)]) (check-true (> (tactical-command-batch-target-x b) 80.0))))
+
    (test-case "A mixed group saves Banelings while Zerglings handle an isolated armored pursuer"
      (define banes
        (for/list ([i (in-range 8)]) (mk-unit (+ 34001 i) 'baneling 66.0 (+ 100.5 (* i 0.5)))))

@@ -102,6 +102,32 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "Reassess the first contact of a march while retaining an ongoing commitment"
+     (define (contact count [engaged? #f])
+       (define reg (make-squad-registry))
+       (define army (mk-many 'roach 16 94 96 2.0))
+       (define base (list (mk-bldg 'hatchery 32 32)))
+       (define intent
+         (make-default-macro-tactical-intent
+          #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+          #:primary-objective-xy '(150.0 . 150.0) #:defend-bases-xy '((32.0 . 32.0))))
+       (define (step t enemies)
+         (define-values (views _a _b)
+           (step-squad-registry!
+            reg (build-frame-perception t army base enemies '()
+                                        #:supply-used 36 #:supply-cap 60 #:race 'Zerg)
+            #f intent))
+         (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) views))
+       (define first (step 208 (if engaged? (mk-many 'marine 8 103 96 1.5) '())))
+       (check-eq? (squad-view-state first) 'commit)
+       (define next (step 212 (mk-many 'marine count 103 96 1.5)))
+       (list (sim-verdict-recommended-action (squad-view-verdict next))
+             (squad-view-state next)))
+     (check-equal? (contact 16) '(commit commit))
+     (check-equal? (contact 32) '(standoff stage))
+     (check-equal? (contact 40) '(retreat retreat))
+     (check-equal? (contact 32 #t) '(standoff commit)))
+
    (test-case "Equal army cost cannot overrule a projected wipe at an outer base"
      (define (defense hp #:last? [last? #f] #:distance [d 12.0])
        (define forces (for/list ([u (mk-many 'zergling 24 50.0 50.0 3.0)]) (hash-set* u 'hp hp 'health hp)))
