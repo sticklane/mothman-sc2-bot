@@ -630,7 +630,8 @@ PYTHONPATH="$HOME/sc2-local-arena/pylibs:$PYTHONPATH" \
 ```
 
 Check `skipped` first. A retry can start on the opposite side even with
-the same seed. Compare survival, minerals gathered and economic passes
+the same seed. Different recorded upgrades also exclude a pair.
+Compare survival, minerals gathered and economic passes
 in matched pairs. A harvest or return order at the end doesn't prove
 the worker delivered minerals.
 
@@ -652,6 +653,37 @@ shields and active order. The report also gives the center distance in map
 tiles to the nearest visible enemy and the nearest completed, powered
 Shield Battery with energy. A visible enemy can be a building. Proximity
 alone does not show weapon reach, healing or the intended target. A worker may have been assigned ordinary mining or a new fight.
+
+Read each worker's `returns` in order. A return starts with an accepted
+Attack after a Move or Gather. Repeated Attack commands count once until
+the next accepted Move or Gather (`exit`), disappearance (`lost`) or
+last observation (`capture_end`). Each observation precedes commands on
+that loop. An exit can still show damage or a new weapon cooldown.
+`observed_attack` records the first subsequent observation with an active
+Attack order. A rise in weapon cooldown suggests the worker swung.
+It cannot confirm damage dealt or identify a target. A drop in combined
+health and shields is recorded separately. A disappearance alone gives
+no measurement of the final hit.
+
+Compare `lost_during_return` with `lost_after_return_exit`. The latter
+counts workers lost after the last exit, even much later. Check the gap
+between that exit and the loss before blaming the attack. Inspect
+`before_loss` for the last visible health, order and enemy distance.
+`lost_without_worker_attack_order` counts losses where no friendly worker
+on the whole map showed Attack in that observation. In multi-base drills
+check the local group in the recording. An active order alone cannot
+establish that anyone was in range.
+
+Use `line_at_enemy_count_change` to separate the approach from the
+cleanup. Each entry gives the first observation or a change in visible
+enemy counts by unit type, with worker count, combined health and shields,
+Attack orders and harvest orders across the map. For a Zergling raid,
+find the first drop from eight or more visible Zerglings (unit type 105)
+to fewer than eight. This is where the mining reserve can change. Compare
+how many workers each side had left at that point and how many it lost
+afterward. Check the actual order change on the same inputs. An enemy
+can leave vision, and the controller may count only nearby attackers.
+A change in visible numbers alone proves neither a kill nor a decision.
 
 Before crediting a reactive change, check `approach_differences`. For
 each pair, the tool compares the release loop, elapsed time to the first

@@ -123,6 +123,11 @@ class WorkerExitTest(unittest.TestCase):
         def side(n):
             return run, None, dict(row, mining_setup={"errors": [], "retargeted": n})
 
+        changed = dict(row, p2_upgrades=["MetabolicBoost"])
+        key = ("raid", 3)
+        dropped = exits.compare({key: side(1)}, {key: (run, None, changed)})
+        self.assertEqual(dropped["skipped"], [[key, ["p2_upgrades"]]])
+        review.assert_not_called()
         review.side_effect = [
             dict(
                 exits.trace(iter([(0, {1: worker(40)})]), {}), minerals=0, passed=False
@@ -204,3 +209,127 @@ class WorkerExitTest(unittest.TestCase):
         info = exits.return_context(hidden + [unit(8), unit(3), unit(5, 1)], (0, 0))
         self.assertEqual(info["nearest_visible_enemy"], {"type": 105, "distance": 3})
         self.assertEqual(info["nearest_powered_battery"], {"energy": 20, "distance": 5})
+
+    def test_repeated_attack_is_one_return_until_next_accepted_exit(self):
+        def state(hp, order, cooldown=0):
+            return {7: (hp, (1, 2), order, (0, 20), cooldown)}
+
+        report = exits.trace(
+            iter(
+                [
+                    (0, state(40, 23)),
+                    (4, state(20, 23, 16)),
+                    (8, state(20, 298, 12)),
+                    (12, state(20, 23, 8)),
+                    (16, state(20, 23, 4)),
+                    (20, state(20, 16)),
+                    (24, state(20, 23, 19)),
+                    (28, state(10, 23, 15)),
+                    (32, {}),
+                ]
+            ),
+            {
+                "4": [command(3666)],
+                "8": [command(23)],
+                "12": [command(16, 9), command(23)],
+                "16": [command(16)],
+                "20": [command(23)],
+                "28": [command(23)],
+            },
+        )
+        self.assertEqual(report["workers_ordered_back_to_attack"], 1)
+        (row,) = report["first_damage"]
+        self.assertEqual(report["return_orders"], 2)
+        self.assertEqual(report["returns_with_cooldown_rise"], 1)
+        self.assertEqual(report["returns_with_observed_attack"], 2)
+        self.assertEqual(report["lost_during_return"], 1)
+        self.assertEqual(report["lost_after_return_exit"], 0)
+        first, second = row["returns"]
+        self.assertEqual((first["tick"], first["observed_attack"]), (8, 12))
+        self.assertEqual((first["end"], first["reason"]), (16, "exit"))
+        self.assertEqual(first["exit_ability"], 16)
+        self.assertEqual(first["cooldown_rises"], [])
+        self.assertNotIn("damage", first)
+        self.assertEqual((second["tick"], second["last_exit"]), (20, 16))
+        self.assertEqual((second["end"], second["reason"]), (32, "lost"))
+        self.assertEqual(second["cooldown_rises"], [24])
+        self.assertEqual(second["damage"], 28)
+        self.assertEqual(second["last_health"], 10)
+        self.assertEqual(row["before_loss"]["workers_attacking"], 1)
+
+    def test_end_of_capture_does_not_confirm_an_attack(self):
+        frames = iter(
+            [
+                (0, {7: worker(40)}),
+                (4, {7: worker(20)}),
+                (8, {7: worker(20, order=298)}),
+            ]
+        )
+        result = exits.trace(frames, {"4": [command(16)], "8": [command(23)]})
+        (event,) = result["first_damage"][0]["returns"]
+        self.assertEqual(event["reason"], "capture_end")
+        self.assertNotIn("observed_attack", event)
+        self.assertIsNone(event["cooldown_rises"])
+
+    def test_death_after_exit_uses_last_observed_orders(self):
+        frames = iter(
+            [
+                (0, {7: worker(40)}),
+                (4, {7: worker(20)}),
+                (8, {7: worker(20, order=298)}),
+                (12, {7: worker(15)}),
+                (16, {7: worker(5, order=298), 9: worker(40, order=16)}),
+                (24, {}),
+            ]
+        )
+        result = exits.trace(
+            frames, {"4": [command(16)], "8": [command(23)], "12": [command(3666)]}
+        )
+        (row,) = result["first_damage"]
+        (event,) = row["returns"]
+        self.assertEqual(event["reason"], "exit")
+        self.assertEqual(event["damage"], 12)
+        self.assertEqual(event["last_health"], 15)
+        self.assertEqual(result["lost_after_return_exit"], 1)
+        self.assertEqual(result["lost_without_worker_attack_order"], 1)
+        self.assertEqual(result["returns_with_damage"], 1)
+        self.assertEqual(row["lost"], 24)
+        self.assertEqual(
+            row["before_loss"],
+            {
+                "tick": 16,
+                "order": 298,
+                "health": 5,
+                "position": (0, 0),
+                "workers": 2,
+                "workers_attacking": 0,
+            },
+        )
+
+    def test_worker_line_at_visible_enemy_changes(self):
+        def unit(kind, alliance=4, visible=1, fake=False):
+            return SimpleNamespace(
+                unit_type=kind,
+                alliance=alliance,
+                display_type=visible,
+                is_hallucination=fake,
+            )
+
+        workers = {7: worker(30), 8: worker(10, order=298)}
+        samples = []
+        pack = [unit(105), unit(105), unit(84, alliance=1), unit(105, fake=True)]
+        exits.sample_line(samples, 0, pack, workers)
+        exits.sample_line(samples, 4, pack, {7: worker(25)})
+        exits.sample_line(
+            samples, 8, [unit(105), unit(105, visible=2)], {7: worker(15)}
+        )
+        exits.sample_line(samples, 12, [unit(110)], {7: worker(10)})
+        exits.sample_line(samples, 16, [], {})
+        self.assertEqual([s["tick"] for s in samples], [0, 8, 12, 16])
+        self.assertEqual(samples[0]["visible_by_type"], {105: 2})
+        self.assertEqual(samples[0]["health_and_shields"], 40)
+        self.assertEqual(samples[0]["attacking"], 1)
+        self.assertEqual(samples[0]["harvesting"], 1)
+        self.assertEqual(samples[1]["workers"], 1)
+        self.assertEqual(samples[1]["visible_by_type"], {105: 1})
+        self.assertEqual(samples[-1]["visible_by_type"], {})
