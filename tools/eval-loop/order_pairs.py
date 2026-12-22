@@ -1,6 +1,7 @@
 """Small, isolated opening-order experiment. Never enters the promotion data."""
 
 import json
+import secrets
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -10,7 +11,8 @@ import drill_worker
 import owm_dataset
 from freeze import index
 from loop import digest, read, require, sha
-from order_score import compare
+from order_score import compare, delivery, first_exchange, same_fixture
+from tactics import _verdict
 
 # Repeated early-defense and open-field starts. Include successful defenses
 # as controls. Selection cannot depend on either arm's result.
@@ -207,8 +209,9 @@ def canonical(row):
         "invalid initial identities",
     )
     slots = {tag: pos for pos, tag in enumerate(tags, start=1)}
-    for field in ("cohort", "observed"):
-        trial[field] = [slots[t] for t in trial[field]]
+    for field in ("cohort", "observed", "translated", "queued"):
+        if field in trial:
+            trial[field] = [slots[t] for t in trial[field]]
     for phase in ("start", "end"):
         for side in ("p1", "p2"):
             for unit in row["fight_snapshots"][phase][side]:
@@ -218,7 +221,90 @@ def canonical(row):
     return row
 
 
+def assigned_outcomes(rows, ids):
+    """Report the assigned policies, including noncompliance, apart from exact pairs."""
+    results, missing = [], {}
+    points = {"win": 1, "draw": 0.5, "loss": 0}
+    for sid in ids:
+        try:
+            a, b = (rows[arm][sid] for arm in ("attack", "retreat"))
+            same_fixture(a, b)
+            result = {"id": sid}
+            for arm, row in (("attack", a), ("retreat", b)):
+                require(
+                    row["scoring_mode"] == "combat"
+                    and not row.get("allow_macro")
+                    and row["opponent_mode"] == "dummy"
+                    and not row.get("fault"),
+                    "invalid trial",
+                )
+                verdict, reason = _verdict(row, row)
+                require(verdict in points, reason)
+                t = row["opening_trial"]
+                require(t["arm"] == arm, "wrong arm")
+                skipped = t.get("skipped")
+                exposure = {
+                    "winner": verdict,
+                    "skipped": skipped,
+                    "offset": t.get("offset"),
+                }
+                if not skipped:
+                    require(
+                        t["ability"] == (23 if arm == "attack" else 16)
+                        and type(t["accepted"]) is bool,
+                        "invalid substitution",
+                    )
+                    cohort, direct, shifted, queued = delivery(t)
+                    exposure.update(
+                        accepted=t["accepted"],
+                        actors=len(cohort),
+                        direct=len(direct),
+                        translated=len(shifted),
+                        queued_only=len(queued),
+                        active_group=t["accepted"] and direct | shifted == cohort,
+                    )
+                    try:
+                        exposure["exchange"] = first_exchange(canonical(row), arm)
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        # An incomplete health sample cannot erase the assigned verdict.
+                        exposure["exchange_missing"] = str(exc)
+                result[arm] = exposure
+            left, right = a["opening_trial"], b["opening_trial"]
+            for key in (
+                "release_layout",
+                "release_facing",
+                "decision_loop",
+                "start_sha256",
+            ):
+                if key in left and key in right:
+                    result["same_" + key] = left[key] == right[key]
+            result["delta"] = (
+                points[result["attack"]["winner"]] - points[result["retreat"]["winner"]]
+            )
+            results.append(result)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            missing[sid] = str(exc)
+    return {
+        "rows": results,
+        "planned": len(ids),
+        "both_active": sum(
+            all(r[arm].get("active_group", False) for arm in ("attack", "retreat"))
+            for r in results
+        ),
+        "missing": missing,
+        "mean_delta": sum(r["delta"] for r in results) / len(ids)
+        if ids and not missing
+        else None,
+    }
+
+
 def analyze(reports, ids):
+    require(ids and len(set(ids)) == len(ids), "empty or repeated scenario ids")
+    for key in ("rev_id", "commit_id", "engine", "map", "map_sha256", "catalog_sha256"):
+        require(
+            reports["attack"].get(key) == reports["retreat"].get(key),
+            "different report " + key,
+        )
     rows = {}
     for arm in ("attack", "retreat"):
         doc = reports[arm]
@@ -252,6 +338,7 @@ def analyze(reports, ids):
             excluded[sid] = str(exc)
     return {
         "scope": "dummy opening order only",
+        "assigned": assigned_outcomes(rows, ids),
         "planned": len(ids),
         "pairs": results,
         "excluded": excluded,
@@ -273,7 +360,9 @@ def run(snapshot, arena, folder, number, workers, *, lane="drill"):
     plan = folder / "plan.json"
     seed = int(digest(["opening", lane, number])[:8], 16) or 1
     arms = ["attack", "retreat"]
-    if number % 2:
+    # Randomize before launch, once per batch. A whole batch shares a
+    # first arm, so its six fixtures are not six independent assignments.
+    if secrets.randbelow(2):
         arms.reverse()
     catalog, ids = plan_batch(snapshot, folder, seed, arms)
     manifest, selected, data = drill_worker.prepare(
@@ -306,6 +395,8 @@ def run(snapshot, arena, folder, number, workers, *, lane="drill"):
         )
         reports[arm] = read(reference)
     result = analyze(reports, ids)
-    result.update(candidate=snapshot.name, seed=seed, order=arms)
+    result.update(
+        candidate=snapshot.name, seed=seed, order=arms, randomized_first_arm=arms[0]
+    )
     drill_worker.write_json(folder / "comparison.json", result)
     return result

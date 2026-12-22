@@ -10757,7 +10757,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
                                     dstate["order_evidence"].observe(resp.observation.observation)
                                     if "opening_trial" in dstate:
-                                        dstate["opening_trial"].observe(resp.observation.observation, COMBAT_IDS)
+                                        dstate["opening_trial"].observe(
+                                            resp.observation.observation, COMBAT_IDS,
+                                            dstate["p2_own_units"], dstate["p2_own_units_loop"],
+                                        )
                                     dstate["last_obs_sent_ts"] = time.monotonic()
                                 if dstate["done"].is_set():
                                     break

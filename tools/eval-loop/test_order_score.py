@@ -203,7 +203,26 @@ class OrderScoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(self.a, self.b)
 
-    def test_no_overrides_or_delayed_orders_even_when_both_match(self):
+    def test_first_step_requires_both_decision_clocks(self):
+        for row in (self.a, self.b):
+            row["opening_trial"].update(
+                offset=4, step=4, decision_loop=24, owner_loop=24
+            )
+        self.assertTrue(compare(self.a, self.b)["executed_both"])
+        self.b["opening_trial"]["owner_loop"] = 20
+        with self.assertRaises(ValueError):
+            compare(self.a, self.b)
+
+    def test_translated_delivery_does_not_replace_direct_order_evidence(self):
+        self.b["opening_trial"].update(observed=[11], translated=[12])
+        result = compare(self.a, self.b)
+        self.assertTrue(result["retreat"]["active_group"])
+        self.assertFalse(result["executed_both"])
+        self.b["opening_trial"].update(queued=[11])
+        with self.assertRaises(ValueError):
+            compare(self.a, self.b)
+
+    def test_no_overrides_or_unverified_delayed_orders_even_when_both_match(self):
         for row in (self.a, self.b):
             row["opening_trial"]["offset"] = 4
         with self.assertRaises(ValueError):

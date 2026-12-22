@@ -100,6 +100,46 @@ class OpeningTest(unittest.TestCase):
         trial.observe(obs, {48})
         self.assertEqual(trial.row["observed"], [])
 
+    def test_first_step_needs_fresh_owners_and_records_the_decision(self):
+        def decide(enemy_loop, hp=38, facing=0, tick=24):
+            trial, obs, actions, _ = self.game("attack")
+            obs.game_loop = tick
+            own, _, foe = obs.raw_data.units
+            own.health = hp
+            foe.facing = facing
+            foe.orders.add(ability_id=23, target_unit_tag=own.tag)
+            trial.observe(obs, {48}, [foe], enemy_loop)
+            trial.substitute(actions, self.terrain)
+            return trial.row
+
+        a = decide(24)
+        self.assertEqual(a["offset"], 4)
+        self.assertEqual(a["inputs"]["own"][0][5], 38)
+        self.assertNotEqual(a["start_sha256"], decide(24, hp=37)["start_sha256"])
+        self.assertNotEqual(a["start_sha256"], decide(24, facing=1)["start_sha256"])
+        self.assertIn("skipped", decide(20))
+        self.assertIn("skipped", decide(28, tick=28))
+
+    def test_unit_offsets_and_queued_waypoints_are_distinct(self):
+        trial, obs, actions, _ = self.game("retreat")
+        trial.substitute(actions, self.terrain)
+        obs.game_loop += 4
+        first, second, _ = obs.raw_data.units
+        point = first.orders.add(ability_id=16).target_world_space_pos
+        point.x, point.y = 31, 40
+        second.orders.add(ability_id=23, target_unit_tag=3)
+        point = second.orders.add(ability_id=16).target_world_space_pos
+        point.x, point.y = 33, 40
+        trial.observe(obs, {48})
+        self.assertEqual(trial.row["translated"], [1])
+        self.assertEqual(trial.row["observed"], [])
+        self.assertEqual(trial.row["queued"], [2])
+        obs.game_loop += 4
+        del second.orders[0]
+        trial.observe(obs, {48})
+        self.assertEqual(trial.row["translated"], [1, 2])
+        self.assertEqual(trial.row["queued"], [])
+
     def test_visible_front_only(self):
         for display in (1, 2):
             trial, _, actions, cmd = self.game("retreat", extra_enemy=display)

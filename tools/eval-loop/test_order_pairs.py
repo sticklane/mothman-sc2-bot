@@ -194,6 +194,33 @@ class OrderPairTests(unittest.TestCase):
                 "opening", order_pairs.analyze(reports, ["opening"])["excluded"]
             )
 
+    def test_assigned_policies_keep_skips_and_different_facing(self):
+        reports = {arm: report(arm) for arm in ("attack", "retreat")}
+        row = reports["retreat"]["scenarios"][0]
+        row["winner"] = "MicroDummy"
+        row["opening_trial"].update(
+            start_sha256="b" * 64, observed=[], translated=[11, 12]
+        )
+        result = order_pairs.analyze(reports, ["opening"])
+        self.assertFalse(result["pairs"])
+        assigned = result["assigned"]
+        self.assertEqual(assigned["mean_delta"], 1)
+        self.assertTrue(assigned["rows"][0]["retreat"]["active_group"])
+        self.assertEqual(assigned["rows"][0]["retreat"]["exchange"]["loops"], 180)
+        self.assertEqual(assigned["both_active"], 1)
+        row["fight_snapshots"]["flags"] = ["p2_stale"]
+        assigned = order_pairs.analyze(reports, ["opening"])["assigned"]
+        self.assertIn("exchange_missing", assigned["rows"][0]["retreat"])
+        self.assertEqual(assigned["mean_delta"], 1)
+        row["opening_trial"] = {"arm": "retreat", "skipped": "existing own orders"}
+        assigned = order_pairs.analyze(reports, ["opening"])["assigned"]
+        self.assertEqual(assigned["mean_delta"], 1)
+        self.assertNotIn("accepted", assigned["rows"][0]["retreat"])
+        row["duel_seed"] += 1
+        assigned = order_pairs.analyze(reports, ["opening"])["assigned"]
+        self.assertIsNone(assigned["mean_delta"])
+        self.assertIn("opening", assigned["missing"])
+
     def test_only_finished_tactics_batches_run_followup(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -242,7 +269,8 @@ class OrderPairTests(unittest.TestCase):
                 patch.object(order_pairs, "PILOT", ("opening",)),
             ):
                 for n in (0, 1):
-                    result = order_pairs.run(snap, root, root / str(n), n, 3)
+                    with patch.object(order_pairs.secrets, "randbelow", return_value=n):
+                        result = order_pairs.run(snap, root, root / str(n), n, 3)
                     first, second = [c.args for c in run.call_args_list[-2:]]
                     self.assertEqual(first[0], second[0])
                     self.assertIsNone(first[-1])

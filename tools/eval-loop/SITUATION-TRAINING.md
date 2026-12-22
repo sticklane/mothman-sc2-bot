@@ -3179,6 +3179,21 @@ Each contact follows the starting units of one fight through movement. Times cou
 
 Check `observed_before_first_order` for events that predate any recorded order to that group, including events visible on the same tick as the first order. A command can only affect later observations. Recheck the first changed command on identical inputs before attributing an improvement to a decision.
 
+## Test an opening attack against a withdrawal
+
+After a regular targeted or rotating drill batch, check the matching folder under `runtime/order-trials`. The experiment keeps the frozen bot, opponent, map, seed and spawn. It substitutes one unqueued group command in an isolated fight against the scripted opponent. The replacement is either an attack toward the visible enemies or a move the same distance away. Neither policy controls later orders. The planned scenarios and running order go into `plan.json` before either side starts.
+
+The intervention can occur on release or one observation step later. For the later command the proxy must see both owners on that decision loop, with every original tag still present. A missing owner, an extra step or unresolved target leaves the original command alone. The decision hash includes initial facing and cooldown, loop, offset, both current forces and queued orders for a delayed decision. Only visible enemies determine the replacement point. The owner snapshots used for scoring still start at release or its first valid sample. Check the offset before comparing exchange durations.
+
+Read `comparison.json` in two ways.
+
+* `pairs` requires matching pre-action states, cohorts, inputs and observation windows. `excluded` records why a fixture missed those checks. `executed_both` keeps the original direct destination test. A shared requested seed does not fix initial facing.
+* `assigned.rows` keeps each valid fixture's two final outcomes, including skipped substitutions and rejected orders. It also records the early exchange when valid. `exchange_missing` explains an unavailable early measurement. Check `same_release_layout`, `same_release_facing` and `same_decision_loop` separately. Identical layouts can have different turn times. Never treat these rows as exact matches or optimal-action labels.
+
+SC2 may shift a unit's point by its offset from the selected group's center. Read `direct` and `translated` for active orders observed within two steps before replacement. Both preserve the original 0.1 tile tolerance. `queued_only` means the command appeared behind another order. `active_group` requires acceptance and observation of every selected actor at either valid point. Actual shots, terrain and later movement still matter.
+
+For batches with `randomized_first_arm`, the order is randomized once per batch. Each complete batch reports `assigned.mean_delta`, the mean attack score minus withdrawal score with one point per win and half a point per draw. A missing or invalid fixture leaves it null. Keep every assignment and count batches as the randomization units. Do not pool builds, call a swing in one batch an improvement, or select only cases where both arms executed. Earlier reports with alternating order do not have this design. These experiments are separate from promotion evidence.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.
