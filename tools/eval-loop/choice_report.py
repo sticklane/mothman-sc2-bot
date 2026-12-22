@@ -7,15 +7,19 @@ from statistics import mean
 from choice_contacts import TECH, WINDOW
 
 
+def complete_window(r):
+    if not r["start_verified"] or not r["after"] or r["window"] != WINDOW:
+        return False
+    if r.get("phase") == "later" and r.get("unlocated") != [{}, {}]:
+        return False
+    return bool(r["evidence"] and r["evidence"]["selected"])
+
+
 def matched_windows(rows):
     """Each local window gets one vote per pro patch, regardless of peer count."""
     for r in rows:
-        if not r["comparable"] or not r["start_verified"] or not r["after"]:
+        if not r["comparable"] or not complete_window(r):
             continue
-        if r.get("phase") == "later":
-            missing = r.get("unlocated")
-            if not missing or len(missing) != 2 or any(u != {} for u in missing):
-                continue
         for p in r["peers"]:
             peers = [e for e in p["examples"] if e["aligned"]]
             if peers:

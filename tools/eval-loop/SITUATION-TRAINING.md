@@ -3214,6 +3214,13 @@ loop 356 with step 4, inspect the commands recorded on loops 357 through
 A null window means the capture cutoff left no next observation.
 
 With a proxy capture, `request_changes` also compares orders over the full interval from release. A kept order has the same loop, actors, ability, target and queue flag. Changing the actor set of a group order removes one request and adds another. Read response codes only on reproduced baseline requests. An added order has no measured response. Ambiguous duplicates have a null code. Unreproduced requests indicate that the baseline missed part of the live stream. Check both accepted and rejected orders before running live trials. For example, a Recall fix should suppress commands to passengers while preserving legal casts outside the spell.
+
+For a known point ability, add `--area ABILITY RADIUS LOOPS` to `drill_orders.py compare` on a live proxy game recorded with `--capture-inputs`. Try `--area 3757 2.5 180` for Nexus Recall or `--area 1036 1.5 64` for Storm. Set `--until` beyond the last cast plus the observation interval. The wire log cannot distinguish a targetless order from a point at the origin. Use only abilities that target a point. Add `--recorded` to see the first changed command window too.
+
+Read `area_orders` by loop and actor set. A timing change produces separate rows. Missing points stay null and duplicate requests are marked ambiguous. The comparison follows visible units whose hull touches any of the three circles at the order or the next observation. Compare position, health, shields and recorded orders at those two samples and across the requested interval. The earlier sample falls at or before the interval start, the final one at or after its end. Missing observations stay null. Only the recorded game has measured outcomes. Overlap cannot prove a hit, evacuation or death.
+
+If a sibling replay is present, the tool checks its SHA-256 and side against the capture directory before joining tracker events. Check `area_replay_sha256` and `tracker`. Disappearing tags can be merges. Check killer credit, positions and completion events. The Archon events include other merges by that player across the map.
+
 Check the unit tags, targets and positions for the build that played the
 replay. If neither reconstruction matches, investigate the discrepancy
 before crediting the change. Check later movement, spell coverage and
@@ -3261,6 +3268,26 @@ python3 -B tools/eval-loop/upgrade_pairs.py "$study/probes"
 ```
 
 An optional `--events` directory can supply decoded tracker and game event arrays in gzip files named by replay SHA-256. Missing files fall back to the source replay for supported builds. The local recording digest must match the gallery. Look in `review.json` under `sources` for excluded games and command coverage. Unsupported builds stay unknown.
+
+To find missing drills, start with `pro_coverage.csv`. Each row counts pro perspectives from one patch, including repeated contacts in the same game. The first failed check explains the gap. `paired` means at least one usable drill. `also_present` counts the closest paired drills that include the named signal, unit or research state. Other units can be present on the pro side. A match does not guarantee the same unit issued an order. Read `pro_windows.csv` to check that actor, the other units, the direction of play and both outcomes. Only windows with a recorded command for a local actor contribute to action counts.
+
+To practice a specific contact, select a unique replay prefix, loop and player from that CSV. This example uses two 2025 fights with different Zealot research. Set `out` to the interaction index as above. The generator writes a scenario file and a source manifest.
+
+```bash
+python3 -B tools/eval-loop/contact_drills.py "$study/pro_windows.csv" "$out" \
+  "$study/contact" pro57a5c5a/11760/1 pro2ca16e0/13680/1
+```
+
+Use `contact/cases.json` in a frozen arena duel with `--capture-inputs`, `--save-replays-dir` and a fresh output directory per opponent. After each run, set `run` to its directory and use the corresponding report and replay paths.
+
+```bash
+python3 -B tools/eval-loop/contact_results.py "$study/contact/sources.json" \
+  "$run/result.json" "$run/replays" "$run/review"
+```
+
+Compare the four-second orders and credited deaths in `contact_results.csv`. Resolve any flags in `check` first. Read `units.csv` for health and shields at the first observation at least 90 loops later. Blank values mean unseen or truncated. The maximum observed drop measures the largest decline in combined health and shields from the initial sample over the whole drill. It misses unseen damage, regeneration between samples and lethal blows. A stalemate can follow an earlier exchange. `abilities.csv` here covers the starting combatants only.
+
+These probes use single field contacts from the supported ground roster. They request the recorded offsets, selected unit research and ground upgrades. The arena can shift units during setup. Terrain, support beyond the sample, prior damage, cooldowns and opponent behavior can change the decision. Keep the generated IDs to exclude their source game from independent comparisons. Treat the pro action as a hypothesis. Repeat the same setup with different decisions and opponent responses before assigning a training reward.
 
 Start with `review.md` and use `windows.csv` to find the clip, front and loop. Each CSV line covers one window and pro patch, or a window without peers. Count a local decision once across patches. The gallery mixes historical versions. Compare current builds on fresh paired runs.
 

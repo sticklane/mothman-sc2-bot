@@ -11,6 +11,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from area_orders import area_orders, attach_tracker
+
 
 def stage(
     dest, replay, race, side, start, step, until, *,
@@ -201,9 +203,8 @@ def recorded_window(game, tick):
     return {"through": following, "commands": commands}
 
 
-def request_changes(game, baseline, candidate):
+def request_changes(game, baseline, candidate, sent):
     """Attribute responses only to requests reproduced by the baseline."""
-    sent = json.loads((Path(game["path"]) / "sent.json").read_text())
     counts = Counter()
     for tick, left, right in zip(game["ticks"], baseline, candidate, strict=True):
         if tick < game["start"]:
@@ -235,7 +236,7 @@ def request_changes(game, baseline, candidate):
     ]
 
 
-def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False):
+def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False, *, area=None):
     rows = []
     for game, a, b in zip(inputs["games"], baseline, candidate, strict=True):
         changes = [
@@ -262,8 +263,14 @@ def compare(inputs, baseline, candidate, setup_deaths="neither", recorded=False)
                 "first": changes[0] if changes else None,
             }
         )
-        if recorded and "proxy_macro" in game:
-            rows[-1]["request_changes"] = request_changes(game, a, b)
+        if area and "proxy_macro" not in game:
+            raise ValueError("area comparisons need a live proxy capture")
+        if (recorded or area) and "proxy_macro" in game:
+            sent = json.loads((Path(game["path"]) / "sent.json").read_text())
+            rows[-1]["request_changes"] = request_changes(game, a, b, sent)
+            if area:
+                rows[-1]["area_orders"] = list(area_orders(game, a, b, sent, observation, *area))
+                rows[-1]["area_replay_sha256"] = attach_tracker(game, rows[-1]["area_orders"])
     return rows
 
 
@@ -939,6 +946,10 @@ def main():
         action="store_true",
         help="show proxy requests or subsequent replay commands for the first difference",
     )
+    check.add_argument(
+        "--area", nargs=3, metavar=("ABILITY", "RADIUS", "LOOPS"),
+        help="follow unit overlap with point commands in a live proxy capture",
+    )
     trace = sub.add_parser(
         "attention", help="trace competing camera requests and orders"
     )
@@ -1102,6 +1113,16 @@ def main():
                     )
         print(json.dumps(rows, indent=2))
         return
+    area = None
+    if args.area:
+        try:
+            area = (int(args.area[0]), float(args.area[1]), int(args.area[2]))
+        except ValueError:
+            check.error("expected an ability ID, radius in tiles and loop count")
+        if not all(math.isfinite(n) and n > 0 for n in area):
+            check.error("area arguments must be positive and finite")
+        if any("proxy_macro" not in g for g in inputs["games"]):
+            check.error("area comparisons need a live proxy capture")
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.map(
             run,
@@ -1111,7 +1132,7 @@ def main():
                 dict(inputs, include_setup_deaths=mode == "both"),
             ),
         )
-    print(json.dumps(compare(inputs, left, right, mode, args.recorded), indent=2))
+    print(json.dumps(compare(inputs, left, right, mode, args.recorded, area=area), indent=2))
 
 
 if __name__ == "__main__":

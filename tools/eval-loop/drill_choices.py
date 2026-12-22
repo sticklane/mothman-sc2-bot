@@ -18,6 +18,7 @@ from choice_contacts import (
     positions,
     pro_index,
 )
+from choice_coverage import Coverage, signals
 from choice_report import write_report
 from clips import _streams
 from drill_comparison import UPGRADES, dice, role, unit
@@ -433,7 +434,9 @@ def neighbors(drill, scenes):
         return
     own, enemy = [Counter(drill[k]) for k in ("own", "enemy")]
     for s in scenes:
-        if drill.get("source") == s["key"]:
+        # Generated field cases carry their original replay in the ID,
+        # including variants with an upgrade probe prefix.
+        if drill.get("source") == s["key"] or f"contact-{s['key']}-" in drill.get("name", ""):
             continue
         if not own.keys() <= s["own"].keys() or not enemy.keys() <= s["enemy"].keys():
             continue
@@ -453,12 +456,6 @@ def outcomes(rows):
     }
 
 
-def signals(s):
-    return set(s["evidence"]["actions"]) | {
-        "product_" + str(k) for k in (s.get("after") or {}).get("products", [])
-    }
-
-
 def action_comparison(drill, peers):
     if not peers:
         return {}
@@ -475,13 +472,22 @@ def action_comparison(drill, peers):
     return result
 
 
-def review(drill, index):
+def review(drill, index, coverage=None):
     groups = defaultdict(dict)
     rejected = Counter()
     local = drill["evidence"]
     parallel = drill.get("active_fronts", 1 + drill["parallel"]) > 1
     for score, s in neighbors(drill, index.get((drill["match"], drill["role"]), ())):
-        if not compatible(drill, s):
+        tech = compatible(drill, s)
+        distance = (
+            abs(local["gap"] - s["evidence"]["gap"])
+            if local and s["evidence"]
+            else math.inf
+        )
+        aligned = parallel == (s["parallel"] > 1) and distance <= 4
+        if coverage is not None:
+            coverage.observe(s, drill, tech, aligned, score, distance)
+        if not tech:
             rejected["research"] += 1
             continue
         if not s["evidence"] or not s["evidence"]["selected"]:
@@ -491,7 +497,6 @@ def review(drill, index):
         game = s["key"]
         # One vote per game, per patch. Prefer the same concurrency, then
         # roster overlap. Selection is independent of which action won.
-        distance = abs(local["gap"] - s["evidence"]["gap"]) if local else math.inf
         rank = (
             parallel == (s["parallel"] > 1),
             distance <= 4,
@@ -574,12 +579,13 @@ def compare(out):
     with gzip.open(out / "pro.gz", "rt") as f:
         games = [json.loads(line) for line in f]
     index = group(games)
+    coverage = Coverage()
     rows = list(map(json.loads, (out / "local.jsonl").read_text().splitlines()))
     for r in rows:
-        r.update(review(r, index))
+        r.update(review(r, index, coverage))
     later = list(map(json.loads, (out / "later.jsonl").read_text().splitlines()))
     for r in later:
-        r.update(review(r, index))
+        r.update(review(r, index, coverage))
     save(
         out / "review.json",
         {
@@ -591,6 +597,7 @@ def compare(out):
     )
 
     write_report(out, rows, later)
+    coverage.write(out, games)
     print(
         "Games",
         len(games),
