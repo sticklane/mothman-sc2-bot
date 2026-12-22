@@ -10,6 +10,7 @@
 (define (breach #:offset-y [offset-y 0.0] #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
                 #:other-front? [other-front? #f] #:flank? [flank? #f]
                 #:scratch [scratch (make-hasheq)]
+                #:patch [patch #f] #:gathering [gathering 0]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
                 #:target [target 0] #:cooldown [cd 0.0] #:energy [energy 50] #:buffs [buffs '()]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
@@ -30,7 +31,7 @@
       (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 40.0 (* 0.4 i))
             'hp (- hp (max 0 (- loss shield))) 'max-hp hp
             'shield (max 0 (- shield loss)) 'max-shield shield
-            'order-ability-id 3666)))
+            'order-ability-id 3666 'order-target-id gathering)))
   (define pack
     (for/list ([i (in-range count)])
       (define enemy-hp (case enemy [(reaper) 60] [(zealot) 100] [else 35]))
@@ -60,7 +61,8 @@
            [else (hasheqv 100 (- now age))])
      #:workers miners #:workers-by-id (frame-perception-ally-by-tag fp)
      #:non-tumor-ally-bldgs bases #:ally-units allies #:enemy-units enemies #:enemy-bldgs '()
-     #:step-mps (list (hash 'id 400 'x 34.0 'y 40.0 'minerals 1500))
+     #:step-mps (list (or patch (hash 'id 400 'x 34.0 'y 40.0 'minerals 1500)))
+     #:legal-mineral? (and patch (lambda (x y minerals) (positive? minerals)))
      #:claimed-builders (seteqv) #:leased-def-set (if leased? (seteqv 100) (seteqv))
      #:proxy-wset-all (seteqv) #:ret-wht (make-hasheqv) #:rel-def-ht (make-hasheqv)
      #:active-scout-wid-now #f #:pending-scout-wid #f #:pre-combat-worker-rush? #f
@@ -107,6 +109,7 @@
     (if other-front?
         (append minerals (for/list ([m minerals]) (hash-set* m 'id (+ 1000 (hash-ref m 'id)) 'x 74.0)))
         minerals))
+  (define expect-walk? (and (eq? enemy 'zergling) (null? (cdr bases))))
   (define sent? #f)
   (define sent-far? #f)
   (for ([f (in-range (- now 48) (+ now 20) 4)])
@@ -145,10 +148,14 @@
         (when (= (fairplay-unit-cmd-ability-id cmd) 16)
           (check-equal? tag 100 "Healthy workers should keep mining"))))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
-          #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+          #:when (and (= (fairplay-unit-cmd-ability-id cmd) (if expect-walk? 3666 16))
                       (memv 100 (fairplay-unit-cmd-unit-tags cmd))))
       (check-true (>= f now))
       (cond
+        [expect-walk?
+         (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
+         (check-eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+         (check-true (<= 8000 (fairplay-unit-cmd-target-unit-tag cmd) 8007))]
         [air?
          (check-true (>= (length (fairplay-unit-cmd-unit-tags cmd)) 4))
          (check-true (> (fairplay-unit-cmd-target-x cmd) 40.0))]
@@ -156,7 +163,7 @@
          (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
          (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))])
       (set! sent? #t)))
-  (check-true sent? (format "~a needs an emitted move before the next volley" race))
+  (check-true sent? (format "~a needs an emitted escape before the next volley" race))
   (when other-front? (check-true sent-far? "The camera must reach the second mineral line")))
 
 ;; Mirror the same incoming wave across the Nexus. Inspect what survives
@@ -995,6 +1002,27 @@
    (test-case "A single base rotates only the worker being hit, before a death"
      (check-equal? (moved (breach)) '(100))
      (check-equal? (moved (breach #:enemy 'zealot #:count 1)) '(100)))
+   (test-case "A trapped miner can gather through allies toward a clear patch"
+     (define mp (hash 'id 401 'x 32.5 'y 40.5 'minerals 1500))
+     (define (walk r)
+       (filter (lambda (i) (= 3666 (mld-intent-spec-ability-id i)))
+               (mineral-line-defense-result-intents r)))
+     (define scratch (make-hasheq))
+     (define r (breach #:patch mp #:scratch scratch))
+     (check-equal? (moved r) '())
+     (check-equal? (map mld-intent-spec-unit-tags (walk r)) '((100)))
+     (check-equal? (map mld-intent-spec-target-unit-tag (walk r)) '(401))
+     (check-equal? (mineral-line-defense-result-pending-raid-commits r) '())
+     (check-equal? (mineral-line-defense-result-intents
+                    (breach #:patch mp #:gathering 401 #:scratch scratch #:frame 2692)) '())
+     (check-equal? (moved (breach #:patch (hash-set mp 'y 40.0))) '(100))
+     (for ([other (list (breach #:patch mp #:count 1)
+                        (breach #:patch mp #:visible? #f)
+                        (breach #:patch mp #:leased? #t)
+                        (breach #:patch mp #:hit? #f #:damage 0)
+                        (breach #:patch (hash-set mp 'minerals 0))
+                        (breach #:patch (hash-set mp 'x 39.0)))])
+       (check-equal? (walk other) '())))
    (test-case "Open ground escape points away from the pack on either side"
      (for ([d '(0.8 -0.8)])
        (define order (car (mineral-line-defense-result-intents (breach #:distance d))))

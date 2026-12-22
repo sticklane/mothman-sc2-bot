@@ -2565,6 +2565,63 @@
             (for/and ([p (in-list active-nuke-pts)])
               (> (dist2d x y (car p) (cdr p)) 13.0)))) ; physics: nuke keep-out
 
+     ;; Wounded miners can gather through a crowd of allied defenders.
+     ;; Recheck the route before letting an active walk finish, even
+     ;; after they have put some distance between themselves and the pack.
+     (define (peel-patch w patches)
+       (define x (hash-ref w 'x))
+       (define y (hash-ref w 'y))
+       (define (onscreen? u)
+         (in-viewport-box? eff-cam-x eff-cam-y (hash-ref u 'x) (hash-ref u 'y) 22.0 15.0))
+       (define (clear? mp)
+         (define tx (hash-ref mp 'x))
+         (define ty (hash-ref mp 'y))
+         (and (exact-positive-integer? (hash-ref mp 'id #f))
+              (legal-mineral? tx ty (or (hash-ref mp 'mineral-contents #f) (hash-ref mp 'minerals 0)))
+              (not (mineral-patch-in-hostile-effect-zone? tx ty zoned-keepout-circles))
+              (not (route-exposed? x y tx ty #:escaping? #t))))
+       (define active
+         (and (memv (hash-ref w 'order-ability-id 0) '(166 295 298 1183 3666))
+              (hash-ref w 'order-target-id #f)))
+       ;; A Move would have to go around a friendly unit in the way.
+       ;; Check the first worker diameter ahead, where a detour costs
+       ;; the time we have left before the next melee hit.
+       (define (blocked? mp)
+         (define dx (- (hash-ref mp 'x) x))
+         (define dy (- (hash-ref mp 'y) y))
+         (define length2 (+ (sqr dx) (sqr dy)))
+         (define r (unit-collision-radius (canon-unit-sym w)))
+         (fp-grid-ormap-within
+          (frame-perception-ally-ground-grid step-fp) x y melee-contact-radius
+          (lambda (a d2)
+            (define dot (+ (* dx (- (fp-entry-x a) x)) (* dy (- (fp-entry-y a) y))))
+            (and (positive? dot) (not (fp-entry-hallucination? a))
+                 (let ([t (min (/ dot length2) (/ (* 2.0 r) (sqrt length2)) 1.0)])
+                   (<= (+ d2 (* t t length2) (* -2.0 t dot))
+                       (sqr (+ r (unit-collision-radius (fp-entry-sym a))))))))
+          #:include-bldgs? #f))
+       (define (new-target)
+         (define pack
+           (filter (lambda (e)
+                     (and (melee-raider? (fp-entry-sym e))
+                          (not (fp-entry-hallucination? e))
+                          (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
+                   (fp-grid-query-radius raid-enemy-grid x y melee-contact-radius #:include-bldgs? #f)))
+         (and (pair? pack) (pair? (cdr pack))
+              (for/fold ([best #f] [gap melee-contact-radius] #:result best)
+                        ([mp (in-list patches)] #:when (onscreen? mp))
+                (define clearance
+                  (for/fold ([d +inf.0]) ([e (in-list pack)])
+                    (min d (dist2d (hash-ref mp 'x) (hash-ref mp 'y) (fp-entry-x e) (fp-entry-y e)))))
+                (if (and (> clearance gap) (blocked? mp) (clear? mp))
+                    (values mp clearance)
+                    (values best gap)))))
+       (and (recently-hit? w) (wounded? w)
+            (or (and active (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
+                     (for/or ([mp (in-list patches)])
+                       (and (eqv? active (hash-ref mp 'id #f)) (clear? mp) 'continue)))
+                (and vp-fix-raid? (onscreen? w) (new-target)))))
+
      ;; Leave a safe stop only for a working base with a clear mining shuttle.
      (define (receiving-line? th)
        (define x (hash-ref th 'x))
@@ -3274,10 +3331,35 @@
               (when (and (vector? wv) (= (vector-ref wv 0) tid) (not (set-member? wounded-set wid)))
                 (hash-remove! raid-evac-worker-ht wid)
                 (when (hash-has-key? workers-by-id wid) (hash-set! rel-def-ht wid frame))))
+            (define walks (make-hasheq))
+            (define can-walk?
+              (and single-line? legal-mineral? (not (base-under-mine-quarantine? tid))
+                   (null? active-nuke-pts)
+                   (andmap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now)))
+            (define (walking? w)
+              (define mp (and can-walk? (peel-patch w (vector-ref bmeta 8))))
+              (when mp
+                (define wid (hash-ref w 'id))
+                (set-add! raid-evac-active-wset wid)
+                (hash-remove! rel-def-ht wid)
+                (reserve-evac-worker! wid tid)
+                (unless (eq? mp 'continue)
+                  (hash-update! walks mp (lambda (ids) (cons wid ids)) null)))
+              mp)
+            (define moving (filter-not walking? rotating))
+            (for ([(mp tags) (in-hash walks)])
+              (set! out-intents
+                    (cons (make-mld-intent
+                           #:source 'macro-scout #:priority 0
+                           #:squad-or-group-id (string->symbol (format "raid-walk-~a" (hash-ref mp 'id)))
+                           #:unit-tags tags #:ability-id 3666 #:target-kind 'unit
+                           #:target-unit-tag (hash-ref mp 'id)
+                           #:target-x (hash-ref mp 'x) #:target-y (hash-ref mp 'y))
+                          out-intents)))
             (define-values (groups fork?)
-              (cond [(null? rotating) (values '() #f)]
-                    [spread? (air-exit-groups lone-air rotating)]
-                    [else (values (list rotating) #f)]))
+              (cond [(null? moving) (values '() #f)]
+                    [spread? (air-exit-groups lone-air moving)]
+                    [else (values (list moving) #f)]))
             (for ([wounded-ws (in-list groups)] [index (in-naturals)])
               (define flank (cond [(not fork?) 0] [(zero? index) 1] [else -1]))
               (define nr (exact->inexact (length raiders-now)))

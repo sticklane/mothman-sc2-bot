@@ -8,7 +8,7 @@
 
 ;; Exercise the handoff between attack assignments and evacuation through
 ;; the action governor. The injected health and position changes are inputs.
-(define (run race side damage)
+(define (run race side damage #:crowded? [crowded? #t])
   (define injured? (= damage 15))
   (define replaced? #f)
   (define returned? #f)
@@ -30,7 +30,8 @@
         (define lost (if (and (= i 7) (>= f 1840)) damage 0))
         (hash 'id (+ 100 i) 'type worker
               'x (x (if (and injured? (= i 7) (>= f 1852)) -6.5 -3.5))
-              'y (+ 36.5 (* i 0.5))
+              'y (if (or crowded? (= i 7)) (+ 36.5 (* i 0.5))
+                     (+ 36.5 (* i 0.5) (if (< i 7) -1.5 1.5)))
               'hp (- (+ hp shield) lost) 'max-hp (+ hp shield)
               'hull-hp (- hp (max 0 (- lost shield))) 'shield (max 0 (- shield lost))
               'order-ability-id (if (< f 1808) 3666 23))))
@@ -62,13 +63,24 @@
          (when (= (length tags) 8) (set! replaced? #t))]
         [else (check-not-false (memv 107 tags))])
       (when (= f 1840)
+        (define walks
+          (for/list ([cmd (in-list cmds)]
+                     #:when (and (= 3666 (fairplay-unit-cmd-ability-id cmd))
+                                 (memv 107 (fairplay-unit-cmd-unit-tags cmd))))
+            cmd))
         (define moves
           (for/list ([cmd (in-list cmds)]
                      #:when (and (= 16 (fairplay-unit-cmd-ability-id cmd))
                                  (memv 107 (fairplay-unit-cmd-unit-tags cmd))))
             cmd))
         (cond
+          [(and injured? crowded?)
+           (check-equal? moves '())
+           (check-equal? (map fairplay-unit-cmd-unit-tags walks) '((107)))
+           (check-eq? (fairplay-unit-cmd-target-kind (car walks)) 'unit)
+           (check-true (<= 8000 (fairplay-unit-cmd-target-unit-tag (car walks)) 8007))]
           [injured?
+           (check-equal? walks '())
            (check-equal? (length moves) 1)
            (check-equal? (fairplay-unit-cmd-unit-tags (car moves)) '(107))
            ;; One retry interval of travel plus minimap snapping should
@@ -92,6 +104,10 @@
 (for* ([race '(Protoss Terran Zerg)] [side '(1 -1)] [damage '(15 5)])
   (test-case (format "~a worker rotation, side ~a, damage ~a" race side damage)
     (run race side damage)))
+
+(for ([side '(1 -1)])
+  (test-case (format "Use Move through an open exit, side ~a" side)
+    (run 'Protoss side 15 #:crowded? #f)))
 
 ;; Start in contact, then cross the eight-attacker threshold with only
 ;; six healthy defenders left. The last two workers are badly wounded.

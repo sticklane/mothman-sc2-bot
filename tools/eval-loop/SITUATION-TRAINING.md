@@ -616,6 +616,31 @@ For diagnosis we replayed all 20 games under player vision, including unmatched 
 
 Evidence is in `checks/escape-2044` under the evaluator runtime. See `comparison`, `resumes-escape-2044.json` and `resumes-verify.json`. Two fresh control drills at seed 5207741 verified live reporting in both attack orientations. They are outside the 20-game analysis.
 
+## Did injured workers actually escape?
+
+Run the same mineral-defense catalog and seeds on both builds with
+`--capture-inputs`. Keep the replays directories beside each arena.json.
+From the repo root, with the protocol bindings on the Python path, run
+
+```sh
+PYTHONPATH="$HOME/sc2-local-arena/pylibs:$PYTHONPATH" \
+  python3 -B tools/eval-loop/worker_exits.py \
+    --before "$baseline"/*/arena.json --after "$candidate"/*/arena.json \
+    > "$out/worker-exits.json"
+```
+
+Check `skipped` first. A retry can start on the opposite side even with
+the same seed. Compare survival, minerals gathered and economic passes
+in matched pairs. A harvest or return order at the end doesn't prove
+the worker delivered minerals.
+
+For each original worker, inspect the first observed drop in health plus
+shields or disappearance. The report records the first accepted Move or
+Gather within 24 loops and displacement 20 loops after that command when
+the observation exists. A response of `none` can include a worker already
+moving or fighting. A Gather can be ordinary mining. Check the target,
+next command and loss time before attributing an escape to mineral walking.
+
 ## Check a defense order against its cost
 
 On Dec 18 the ten batches in `checks/situation-study-q_v3pmuo` covered 39 games. Of 1,673 local visits, 1,248 introduced a new detail or type. Those games added detailed coverage for 97 of 15,414 ladder visits. Only five additions were among 2,101 defenses with other activity. In the entire history, 46 of those defenses had a detailed local match and just nine had one in multiple batches. For Z2 against Terran the counts were one detailed match and zero repeats in 118 such defenses. This is a better reason to schedule targeted practice than the overall novelty rate.
