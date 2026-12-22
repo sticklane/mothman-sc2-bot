@@ -10,8 +10,8 @@ esac
 failed=()
 for check in check-*.rkt; do
   args=()
-  if [[ $check == check-lock.rkt ]]; then
-    echo "Lock On is experimental. Use --strict to require agreement."
+  if [[ $check == check-lock.rkt || $check == check-withdrawal.rkt ]]; then
+    echo "$check is experimental. Use --strict to require agreement."
     args=("${lock_args[@]}")
   fi
   echo "Running $check"

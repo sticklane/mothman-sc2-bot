@@ -1,10 +1,10 @@
 # Controller contracts
 
 Run `bash tools/verification/verify.sh` inside an isolated test snapshot.
-Every checker runs even if an earlier one fails. The Lock On model describes
-an experimental controller. The script reports its disagreements and
+Every checker runs even if an earlier one fails. The Lock On and worker withdrawal
+models describe experiments. The script reports their disagreements and
 treats a broken proof as a failure. Add `--strict` to require production
-agreement with that experiment too.
+agreement with both experiments.
 
 Follow one command through the controller when a drill fails.
 
@@ -374,3 +374,38 @@ artillery or hazards. It checks a tactical batch. Camera admission,
 the duration of a chase after the order, and combat outcomes require
 separate evidence. In particular four Marines can lose to a full-health
 Banshee even when the local forecast recommends committing.
+
+## Workers returning after a raid
+
+In a trial controller for the three-Adept mineral defense drill, four
+SCVs received Gather at loop 144. Eight loops later the planner sent a
+group back to attack when the Adepts stopped outside the mineral line.
+
+`Withdrawal.lean` models a visible ranged group at a single base with a
+guard in range. Once the attackers withdraw, any number of pauses by
+the same group must leave the recall intact while the base stays clear.
+A new attacker cannot inherit that decision. A real threat to the base
+ends it immediately. The next decision still has to pass the ordinary
+worker availability and exposure checks.
+
+`check-withdrawal.rkt` compares 256 short histories against
+`worker-defense-plan`. It varies prior recall, enemy identity, outward
+motion, threats to buildings, patches or another miner, a returning
+worker's mining order and re-entry into the base. Each case ends with a
+pause to expose stale state. The proof covers the abstract transition.
+The traces sample the mapping from game observations. Both leave the
+choice of defense radius, command delivery and survival to drill tests.
+
+The live planner keeps supporting a nearby guard in seven cases where
+the experiment would recall the miners. Releasing workers when the
+model requires defense fails the check even without `--strict`. The
+input number uses bits 0 through 7 in the order listed above. Bit 1
+means the group was replaced. Each bit combination is a constructed
+case, so the disagreement count cannot estimate frequency in matches.
+
+The trial planner matched all 256 cases. In self-play the recall change
+alone passed one of four drills against two of four for the original
+on the same starts and seeds. With an earlier worker pull it passed
+three of six against three of six and gathered 275 fewer minerals.
+Keep the proposal experimental. A follow-up should distinguish a guard
+that can retreat alone from one that will die if the workers leave.
