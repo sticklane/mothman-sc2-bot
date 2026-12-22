@@ -1385,6 +1385,18 @@
      (define m-safe (mk-min 13401 26.0 32.0))  ;; 6.0t <= 13.5t of own Main (32,32) and >19.5t of enemy TH
      (define m-far  (mk-min 13402 45.8 32.0))  ;; 13.8t > 13.5t of own Main -> rejected
      (define m-eth  (mk-min 13403 38.0 32.0))  ;; 12.0t <= 19.5t of proxy enemy TH (50,32) -> rejected
+     ;; The wire supplies zero mineral contents on every other neutral.
+     ;; Put them farther from the attacker so an eligible impostor wins.
+     (define gas (hasheq 'id 13404 'type 'space-platform-geyser 'x 25.5 'y 32.0
+                         'mineral-contents 0 'vespene-contents 2250))
+     (define empty (hash-set (mk-min 13405 25.5 32.0) 'mineral-contents 0))
+     (define rock (hash-set* gas 'type 'destructible-rock 'minerals 0 'id 13406))
+     (define (pick neutrals)
+       (select-mineral-walk-drill-patch neutrals bud-min 32.0 32.0 40.0 32.0))
+     (check-false (pick (list gas empty rock)))
+     (for ([patch (in-list (list m-safe (hash-set (hash-remove m-safe 'mineral-contents) 'minerals 5)))])
+       (check-equal? (pick (list gas empty rock patch)) (vector 13401 26.0 32.0))
+       (check-equal? (pick (list patch rock empty gas)) (vector 13401 26.0 32.0)))
      (define picked-min
        (select-mineral-walk-drill-patch (list m-safe m-far m-eth) bud-min 32.0 32.0 40.0 32.0
                                         #:own-main-nat-pts '((32.0 . 32.0))

@@ -5963,6 +5963,12 @@
              (values br bd))))
      best-r]))
 
+;; Live neutral records include mineral-contents even on geysers and
+;; rocks. Only a positive amount identifies a usable mineral patch.
+(define (live-mineral-patch? u)
+  (define amount (or (hash-ref u 'mineral-contents #f) (hash-ref u 'minerals #f)))
+  (and (real? amount) (positive? amount)))
+
 (define (select-mineral-walk-drill-patch neutral-units budget thx thy ex ey
                                          #:own-main-nat-pts [own-main-nat-pts #f]
                                          #:enemy-th-pts [enemy-th-pts '()])
@@ -5974,13 +5980,7 @@
   (for/fold ([best #f] [best-sc -1e9] #:result best) ; physics: -1e9 score floor
             ([nu (in-list (if (list? neutral-units) neutral-units '()))] #:when (hash? nu))
     (define mid (uh-tag nu))
-    (define sname (string-downcase (symbol->string (uh-sym nu))))
-    (define is-min?
-      (and (> mid 0)
-           (or (real? (hash-ref nu 'mineral-contents #f))
-               (real? (hash-ref nu 'minerals #f))
-               (regexp-match? #rx"mineral" sname))))
-    (if (not is-min?)
+    (if (not (and (> mid 0) (live-mineral-patch? nu)))
         (values best best-sc)
         (let-values ([(mx my) (uh-xy nu thx thy)])
           (define d-th (dist2d mx my thx thy))
@@ -6230,10 +6230,7 @@
              (define-values (msx msy mcnt)
                (for/fold ([sx 0.0] [sy 0.0] [cnt 0])
                          ([nu (in-list (if (list? neutral-units) neutral-units '()))] #:when (hash? nu))
-                 (define sname (string-downcase (symbol->string (uh-sym nu))))
-                 (if (or (real? (hash-ref nu 'mineral-contents #f))
-                         (real? (hash-ref nu 'minerals #f))
-                         (regexp-match? #rx"mineral" sname))
+                 (if (live-mineral-patch? nu)
                      (let-values ([(mx my) (uh-xy nu thx thy)])
                        (if (fl<= (dist2d mx my thx thy) 11.0) ; physics: <=11.0t base mineral-line patches
                            (values (fl+ sx mx) (fl+ sy my) (+ cnt 1))
