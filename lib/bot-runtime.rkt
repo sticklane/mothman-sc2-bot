@@ -130,6 +130,7 @@
  NON-COMBAT-AND-SCOUT-ENEMY-SYMS
  enemy-combat-unit-excluded-sym?
  combat-unit-record?
+ enemy-combat-near?
  l1b-enemy-army-supply-and-workers
  obs-canonical-townhall-coords
  count-canonical-townhalls
@@ -2608,6 +2609,23 @@
               (not (eq? (hash-ref u 'is-hallucination #f) #t))
               (not (eq? (hash-ref u 'hallucination #f) #t))
               (not (eq? (hash-ref u 'hallucination? #f) #t))))))
+
+;; Stop at the first nearby fighter or at the site's threat threshold.
+;; Use the same raw type as combat-unit-record? to preserve mode aliases.
+(define (enemy-combat-near? fp x y radius #:minimum-value [minimum #f]
+                            #:include-queens? [queens? #t])
+  (define total 0.0)
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y radius
+   (lambda (entry _d2)
+     (define u (fp-entry-unit entry))
+     (and (combat-unit-record? u queens?)
+          (or (not minimum)
+              (let ([cp (sc2-unit-total-cost-pair (fast-canonical-unit-sym (unit-type-sym u)) '(100 . 0))])
+                ;; governor-param: minimum 50 per attacker, gas weighted at 1.5
+                (set! total (+ total (max 50.0 (+ (car cp) (* 1.5 (cdr cp))))))
+                (>= total minimum)))))
+   #:include-bldgs? #f))
 
 ;; Private sentinel distinguishing an absent optional hash key from an explicit #f value.
 (define SANITIZE-MISSING (string->uninterned-symbol "sanitize-missing"))
@@ -7403,10 +7421,9 @@
            (not proxy-in-base-redir-now?)
            (find-proxy-spine #f)))
     (define (zero-enemy-combat-within-18t? cx cy)
-      (not (fp-grid-ormap-within
-            (frame-perception-enemy-all-grid step-fp) cx cy 18.0 ; physics: 18.0t zero-enemy combat threat exclusion radius
-            (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (combat-unit-record? (fp-entry-unit ee) #t)))
-            #:include-bldgs? #f)))
+      (not (enemy-combat-near? step-fp cx cy 18.0))) ; physics: building exclusion radius
+    (define (threatened-site? cx cy)
+      (enemy-combat-near? step-fp cx cy 18.0 #:minimum-value 100.0)) ; governor-param: existing construction threat floor
     (define (corpse-site-within-12t? cx cy)
       (for/or ([ds (in-list recent-bldg-death-sites)] #:when (and (vector? ds) (> (vector-ref ds 2) frame)))
         (<= (fast-dist2d cx cy (vector-ref ds 0) (vector-ref ds 1)) 12.0))) ; physics: 12.0t corpse rebuild exclusion radius
@@ -7746,7 +7763,7 @@
               (and (pair? pt)
                    (if unblock-home-only?
                        (outer-th-safe? pt)
-                       (< (enemy-combat-val-within-18t (car pt) (cdr pt)) 100.0)))) ; governor-param: < 100.0 enemy threat floor
+                       (not (threatened-site? (car pt) (cdr pt))))))
             (define nat-th
               (and (> (fast-dist2d base-x base-y nat-x nat-y) 10.0) ; physics: distinct natural base
                    (owned-ready-th-within-14 nat-x nat-y)))
@@ -7872,17 +7889,6 @@
                                           1000.0 0.0) ; governor-param: prefer already-powered outer Nexus first
                                       (fast-dist2d (car pt) (cdr pt) base-x base-y)))
                                  outer-cands)))))))
-    (define (enemy-combat-val-within-18t cx cy)
-      (for/sum ([eu (in-list enemy-units)]
-                #:when (and (hash? eu) (combat-unit-record? eu #t)
-                            (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
-        (if (<= (fast-dist2d cx cy
-                             (exact->inexact (hash-ref eu 'x 9999.0))
-                             (exact->inexact (hash-ref eu 'y 9999.0)))
-                18.0) ; physics: 18.0t live enemy combat threat exclusion radius
-            (let ([cp (sc2-unit-total-cost-pair (fast-canonical-unit-sym (unit-type-sym eu)) '(100 . 0))])
-              (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp))))))
-            0.0)))
     (define (non-def-build-site-unsafe? bsym placement-dir cx cy)
       (define cb (fast-canonical-structure-sym bsym))
       (and (not (eq? placement-dir 'proxy))
@@ -7890,7 +7896,7 @@
                            missile-turret bunker planetary-fortress)))
            (or (and (eq? cb 'pylon) (or (not (zero-enemy-combat-within-18t? cx cy))
                                         (placement:pylon-site-under-fire? step-fp cx cy)))
-               (>= (enemy-combat-val-within-18t cx cy) 100.0) ; governor-param: >=100.0 enemy combat value threat floor
+               (threatened-site? cx cy)
                (corpse-site-within-12t? cx cy))))
     (define (structure-half-width-fb cs)
       (cond
@@ -7986,7 +7992,7 @@
                                  (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
             (define tx (exact->inexact (hash-ref th 'x -9999.0))) ; physics: off-map sentinel
             (define ty (exact->inexact (hash-ref th 'y -9999.0))) ; physics: off-map sentinel
-            (if (and (< (enemy-combat-val-within-18t tx ty) 100.0) ; governor-param: < 100.0 safe base floor
+            (if (and (not (threatened-site? tx ty))
                      (or (not home-only?) (<= (fast-dist2d base-x base-y tx ty) 34.0))) ; physics: <= 34.0t home-clamped perimeter
                 (cons (cons tx ty) acc)
                 acc))
@@ -9229,13 +9235,7 @@
       (and (rt-cheese-committed? rt)
            (not (memq (rt-cheese-phase rt) '(follow-up fallback)))))
     (define (zero-enemy-combat-within-20t? cx cy)
-      (not (for/or ([eu (in-list enemy-units)]
-                    #:when (and (hash? eu) (combat-unit-record? eu #t)
-                                (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
-             (<= (fast-dist2d cx cy
-                              (exact->inexact (hash-ref eu 'x 9999.0)) ; physics: off-map sentinel
-                              (exact->inexact (hash-ref eu 'y 9999.0))) ; physics: off-map sentinel
-                 20.0)))) ; physics: 20.0t enemy combat exclusion for Terran production landing
+      (not (enemy-combat-near? step-fp cx cy 20.0))) ; physics: Terran production landing perimeter
     (define (safe-home-terran-land-point? cx cy)
       (define main-clear-20? (zero-enemy-combat-within-20t? base-x base-y))
       (define site-safe-20? (or (zero-enemy-combat-within-20t? cx cy) (not main-clear-20?)))
@@ -15864,10 +15864,7 @@
                  (memv (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0) '(0 16 17 18 23)) ; physics: 0 idle / 16 move / 17 patrol / 18 hold / 23 scan-move staging
                  (fp2:in-fairplay-viewport? cx-tr cy-tr tx ty)
                  (<= (min-dist-to-own-th tx ty) 30.0) ; physics: <=30.0t home/natural staging perimeter
-                 (not (ormap (lambda (e)
-                               (and (combat-unit-record? e)
-                                    (<= (fast-dist2d tx ty (exact->inexact (hash-ref e 'x 9999.0)) (exact->inexact (hash-ref e 'y 9999.0))) 14.0))) ; physics: 14.0t combat guard
-                             enemy-units)))
+                 (not (enemy-combat-near? step-fp tx ty 14.0 #:include-queens? #f))) ; physics: staging combat guard
         (define pool-set (if (set-member? prong-ab-set tr-id) raid-elig-set prong-ab-set))
         (define cands
           (for/fold ([acc '()]) ([pt (in-set pool-set)])
@@ -16678,11 +16675,7 @@
            (pair? (t2:squad-view-unit-tags msv))
            (let ([mcx (t2:squad-view-centroid-x msv)]
                  [mcy (t2:squad-view-centroid-y msv)])
-             (for/or ([eu (in-list enemy-units)] #:when (and (hash? eu) (combat-unit-record? eu #t)))
-               (<= (fast-dist2d mcx mcy
-                                (exact->inexact (hash-ref eu 'x 9999.0))
-                                (exact->inexact (hash-ref eu 'y 9999.0)))
-                   20.0)))))) ; physics: <=20.0t active main-army combat radius
+             (enemy-combat-near? step-fp mcx mcy 20.0))))) ; physics: active main army combat radius
   (define eff-macro-cam-bids
     (if main-army-combat-20t?
         (map (lambda (cb)
