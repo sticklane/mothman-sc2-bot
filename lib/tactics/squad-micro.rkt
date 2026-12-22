@@ -8169,6 +8169,19 @@
                                           (map uh-tag bane-u) (fp-entry-tag near-le) #f #f #f))]
                 [else
                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag bane-u) lcx lcy)])]
+             ;; Leave a lone armored unit to the ground fighters. Break an
+             ;; existing attack even when only one order fits. Otherwise
+             ;; leave the last order for the fighters and any reserved kite.
+             [(and (pair? gnd-enemies) (null? (cdr gnd-enemies))
+                   (let ([e (car gnd-enemies)])
+                     (and (not (fp-entry-bldg? e))
+                          (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                          (sc2-unit-attr-has-any? (fp-entry-sym e) SC2-UNIT-ATTR-ARMORED)))
+                   (ormap unit-can-hit-ground? core-u))
+              (when (or (>= (- rem reserve-batches) 2)
+                        (for/or ([u (in-list bane-u)])
+                          (memv (hash-ref u 'order-ability-id 0) '(23 3674)))) ; physics: attack orders
+                (try-emit-point! 'batch-move 'move (map uh-tag bane-u) scx scy))]
              [else
               (try-emit-point! 'batch-attack-pos 'attack (map uh-tag bane-u) ex ey)]))
          (when (and (> rem 0) (pair? ling-bane-u))

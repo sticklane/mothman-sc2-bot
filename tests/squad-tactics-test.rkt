@@ -2876,6 +2876,53 @@
        (check-equal? (tactical-command-batch-target-tag hit) 34922
                      "Either squad order should attack the Marine in contact")))
 
+   (test-case "A mixed group saves Banelings while Zerglings handle an isolated armored pursuer"
+     (define banes
+       (for/list ([i (in-range 8)]) (mk-unit (+ 34001 i) 'baneling 66.0 (+ 100.5 (* i 0.5)))))
+     (define lings
+       (for/list ([i (in-range 24)])
+         (mk-unit (+ 34021 i) 'zergling (+ 57.0 (modulo i 4)) (+ 102.0 (quotient i 4)))))
+     (define army (append banes lings))
+     (define tags (map (lambda (u) (hash-ref u 'id)) army))
+     (define (orders sym order [slots 3] [attacking? #f])
+       (define reg (make-squad-registry))
+       (for ([tag (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) tag 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq 'stage)
+       (set-squad-record-state-entered-frame! sq 15000)
+       (define active
+         (if attacking?
+             (append (for/list ([u (in-list banes)]) (hash-set u 'order-ability-id 23)) lings)
+             army))
+       (define fp (build-frame-perception 15024 active (list (mk-bldg 34000 'hatchery 32.0 132.0))
+                                          (list (mk-unit 34901 sym 73.9 97.8)) '() #:race 'Zerg))
+       (define budget (make-default-fairplay-tactical-budget
+                       #:frame 15024 #:cam-x 66.0 #:cam-y 102.0 #:camera-fixated? #t
+                       #:focused-squad-id 'main-army #:max-onscreen-batches slots #:max-offscreen-batches 1))
+       (step-squad-micro! reg (make-squad-ability-state) fp
+                          (list (squad-view 'main-army 'stage order #f 60.2 104.1 24.0 #f))
+                          budget (make-order-ledger)))
+     (define (command bs tag)
+       (findf (lambda (b) (memv tag (tactical-command-batch-unit-tags b))) bs))
+     (for* ([kind '(marauder stalker)] [order (list tags (reverse tags))])
+       (define bs (orders kind order))
+       (define roll (command bs 34001))
+       (check-not-false roll)
+       (check-equal? (tactical-command-batch-kind roll) 'batch-move)
+       (check-equal? (length (tactical-command-batch-unit-tags roll)) 8)
+       (check-true (< (tactical-command-batch-target-x roll) 66.0))
+       (check-not-false (memq (tactical-command-batch-kind (command bs 34021))
+                              '(batch-attack-unit batch-attack-pos))))
+     (define single (orders 'marauder tags 1))
+     (check-equal? (length single) 1)
+     (check-not-false (command single 34021))
+     (define cancel (orders 'marauder tags 1 #t))
+     (check-equal? (length cancel) 1)
+     (check-equal? (tactical-command-batch-kind (command cancel 34001)) 'batch-move)
+     (define light (command (orders 'marine tags) 34001))
+     (check-equal? (tactical-command-batch-kind light) 'batch-move)
+     (check-true (> (tactical-command-batch-target-x light) 66.0)))
+
    ;; --------------------------------------------------------------------------
    ;; 19. Wave 57 Lane 4 (W57-P0-1): Viking 9t vs 6t Air-Kiting & General Capital-Air Standoff
    ;; --------------------------------------------------------------------------
