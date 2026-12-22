@@ -88,6 +88,18 @@ def practice_goal(state):
     return 2 * max(0, latest["finished"] - latest["started"])
 
 
+def drill_floor(state):
+    """Use actual SC2 worker time, including any trials in the last match batch."""
+    matches = [
+        job for lane, job in state["jobs"].items()
+        if lane in LANES["sc2"] and lane not in ("target", "drill")
+        and "finished" in job and "started" in job
+    ]
+    last = max(matches, key=lambda job: job["finished"], default=None)
+    elapsed = last["finished"] - last["started"] if last else 0
+    return max(24 * 3600, 19 * elapsed)
+
+
 def choose(pool, state, now):
     jobs = state["jobs"]
     revision = state["revision"]
@@ -108,6 +120,13 @@ def choose(pool, state, now):
         (k for k in LANES[pool] if due(k)),
         key=lambda k: jobs.get(k, {}).get("started", 0),
     )
+    if pool == "sc2" and state.get("drills_first"):
+        # Backoff, a new snapshot, queued confirmations and catalog rollover
+        # cannot bypass the shared time budget. Never bank extra match slots.
+        if state.get("practice_seconds", 0) < drill_floor(state):
+            return next((k for k in ("target", "drill") if k in ready), None)
+        if "target" in ready:
+            return "target"
     if pool == "sc2" and ready and ready[0] != "confirm":
         practice = [k for k in ("target", "drill") if k in ready]
         matches = [k for k in ready if k not in practice]
@@ -209,6 +228,9 @@ def finish(state, pool, code):
     out = STATE / meta["path"]
     done = code == 0 and (out / "comparison.json").exists()
     job.update(last=str(out), finished=time.time(), exit_code=code)
+    if pool == "sc2" and lane not in ("target", "drill") and state.get("drills_first"):
+        # A failed match attempt still consumed the occasional match slot.
+        state.update(practice_batches=0, practice_seconds=0)
     if done:
         if pool == "sc2":
             elapsed = max(0, job["finished"] - meta.get("start", job["finished"]))
@@ -280,6 +302,8 @@ def run(lock):
                 probe = check = 0
         draining = draining or (STATE / "stop").exists()
         paused = (STATE / "pause").exists()
+        state["drills_first"] = (STATE / "drills-first").exists()
+        state["drill_floor_seconds"] = drill_floor(state) if state["drills_first"] else None
         state.update(
             heartbeat=utc(),
             status="draining" if draining else "paused" if paused else "running",
@@ -315,11 +339,17 @@ def run(lock):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["run", "pause", "resume", "stop", "status"])
+    parser.add_argument("action", choices=["run", "pause", "resume", "stop", "status", "drills-first", "balanced"])
     cmd = parser.parse_args().action
     if HOME != (Path.home() / "sc2-local-arena/eval-loop").resolve():
         sys.exit("Run the installed scheduler under ~/sc2-local-arena/eval-loop")
     STATE.mkdir(exist_ok=True)
+    if cmd == "drills-first":
+        (STATE / "drills-first").touch()
+        return
+    if cmd == "balanced":
+        (STATE / "drills-first").unlink(missing_ok=True)
+        return
     if cmd in ["pause", "stop"]:
         (STATE / cmd).touch()
         return

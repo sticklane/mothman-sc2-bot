@@ -295,6 +295,37 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(s.choose("cpu", state, 86499))
         self.assertEqual(s.choose("cpu", state, 86500), "macro")
 
+    def test_drills_first_spends_time_even_across_catalog_rollover(self):
+        state = self.state
+        state.update(drills_first=True, shard_count=2, practice_batches=1000,
+                     practice_seconds=86399)
+        self.assertEqual(s.choose("sc2", state, 100), "target")
+        state["jobs"]["target"] = {"revision": "r"}
+        self.assertEqual(s.choose("sc2", state, 100), "drill")
+        state["jobs"]["drill"] = {"target": "r", "retry": 101}
+        self.assertIsNone(s.choose("sc2", state, 100))
+        self.assertEqual(s.choose("sc2", state, 101), "drill")
+        state["practice_seconds"] += 1
+        self.assertEqual(s.choose("sc2", state, 101), "screen")
+        state["revision"] = "next"
+        self.assertEqual(s.choose("sc2", state, 101), "target")
+        self.assertEqual(s.choose("cpu", state, 101), "macro")
+
+    def test_drills_first_throttles_confirmations_and_failed_attempts(self):
+        state = self.state
+        state.update(drills_first=True, confirm="r", confirmations=[{"revision":"r"}],
+                     practice_batches=100, practice_seconds=90000)
+        state["jobs"]["target"] = {"revision": "r"}
+        state["jobs"]["screen"] = {"started": 1, "finished": 5401}
+        self.assertEqual(s.drill_floor(state), 19 * 5400)
+        self.assertEqual(s.choose("sc2", state, 100), "drill")
+        state["jobs"]["external"] = {"started": 6000}
+        state["active"]["sc2"] = {"lane":"external", "path":".", "start":6000}
+        with patch.object(s,"event"), patch.object(s.time,"time",return_value=6010):
+            s.finish(state,"sc2",1)
+        self.assertEqual(state["practice_seconds"], 0)
+        self.assertEqual(s.choose("sc2", state, 6011), "drill")
+
     def test_drills_lead_but_matches_keep_rotating(self):
         state = self.state
         with tempfile.TemporaryDirectory() as tmp, patch.object(s, "STATE", Path(tmp)):
