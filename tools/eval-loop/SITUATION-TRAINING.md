@@ -3518,6 +3518,24 @@ Check the leaders for paid unit kills, estimated minerals plus gas lost includin
 
 Check the victims before promoting a change. In a Zerg retreat drill, a Widow Mine killed 13 Zerglings on one route and seven Banelings on another. Estimated losses to the mine rose from 325 to 525. Check first changed orders, survival and whether the group completed its job. A last hit alone cannot show which decision caused the loss.
 
+## Does the whole group clear the mine?
+
+These are controlled variations on the Zerg side of T09. Run the same group against each compiled snapshot in a fresh directory. Use `--group bait` for the original contact, a stronger escort and an Overseer. Use `--group flank` to vary the escort and include a no-mine control. Use `--group route` to change the approach angle and rotate both armies at the opposite spawn. Omit the group to generate all 15 cases.
+
+```bash
+arena="$HOME/sc2-local-arena"
+python3 -B tools/eval-loop/mine_retreat.py "$out" --group route
+python3 -B tools/sc2-tactics-arena.py --capture-inputs --repo-dir "$snapshot" \
+  --arena-dir "$arena" --maps-dir "$arena/maps" --map AcropolisAIE.SC2Map \
+  --mode duel --opponent dummy --suite all --race all --step-size 4 \
+  --duel-seed 1155284125 --workers 3 --scenarios "$out/cases.json" \
+  --start-file "$out/starts.json" --save-replays-dir "$out/replays" \
+  --stream-jsonl "$out/results.jsonl" --out "$out/result.json"
+python3 -B tools/eval-loop/replay_losses.py --side 1 "$out/result.json"
+```
+
+Check the tail of the formation as it turns toward home. Compare Baneling and Zergling casualties, distance toward home and the first changed order on identical observations. An escort can kill a straggler. A Baneling can also detonate without giving the enemy a kill. The local report lists Baneling deaths where the tracker credits the same unit as the killer under `baneling_detonations`. These can include effective attacks. Check the casualties on the other side too. Even with a fixed seed the release loop can vary. A draw over 240 loops can show successful escape without showing that the army could win the fight.
+
 ## Did the change affect the decision?
 
 Start with a single saved tactical duel from local SC2 build 75689. Choose the side, its actual race, the observation step and the first playable loop from the arena result. Use a cutoff after the decision and before the replay ends. This example uses player one in a Zerg drill with a four-loop step, released at loop 124. Run from the repository root with an unused capture folder and two compiled bot snapshots.

@@ -3,8 +3,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from replay_losses import inputs, report
+from replay_losses import inputs, parse_losses, report
 
 
 class ReplayLosses(unittest.TestCase):
@@ -45,6 +46,49 @@ class ReplayLosses(unittest.TestCase):
         self.assertEqual(report(game, 2, 24)["leaders"]["units"], [])
         with self.assertRaises(ValueError):
             report(game, 1, 0, 91)
+
+    def test_detonations_are_separate_from_enemy_kills(self):
+        def stream(path, *, on_tracker_event):
+            for idx, tick, killer, recycle in [
+                (1, 15, 1, 3),
+                (2, 16, 1, 2),
+                (3, 9, 1, 3),
+                (4, 18, 2, 3),
+            ]:
+                unit = {"m_unitTagIndex": idx, "m_unitTagRecycle": 3}
+                on_tracker_event(
+                    {
+                        **unit,
+                        "_event": "tracker.SUnitBornEvent",
+                        "m_controlPlayerId": 1,
+                        "m_unitTypeName": b"Zergling",
+                    }
+                )
+                on_tracker_event(
+                    {
+                        **unit,
+                        "_event": "tracker.SUnitTypeChangeEvent",
+                        "m_unitTypeName": b"Baneling",
+                    }
+                )
+                on_tracker_event(
+                    {
+                        **unit,
+                        "_event": "tracker.SUnitDiedEvent",
+                        "m_killerUnitTagIndex": idx,
+                        "m_killerUnitTagRecycle": recycle,
+                        "m_killerPlayerId": killer,
+                        "_gameloop": tick,
+                    }
+                )
+            return {"buildings": [], "kills": [], "end": 20, "names": ["A", "B"]}
+
+        with patch("replay_losses.parse", stream):
+            game = parse_losses("example")
+        row = report(game, 1, 10)
+        self.assertEqual(row["baneling_detonations"], {"ticks": [15], "value": 75})
+        self.assertEqual(row["sources"], {})
+        self.assertEqual(report(game, 2)["baneling_detonations"]["value"], 0)
 
     def test_match_saved_capture_before_scoring(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -5586,6 +5586,28 @@
   (check-true (> spread-d 2.0)
               (format "W65-P0-1: Bystander spread target (~a t from locked ally) clears 1.75t Sentinel Missile splash (>2.0t)" spread-d))
 
+  ;; No target tag is reported in ordinary player observations. The
+  ;; nearest ally is already inside the trigger and the others can split.
+  (define (splits? buffs cooldown)
+    (define mine
+      (hash-set* (mk-unit 165799 'widow-mine-burrowed 86.0 80.0 #:burrowed? #t)
+                 'cloak 2 'buffs buffs 'weapon-cooldown-frames cooldown))
+    (define fp (build-frame-perception 11300 lk-all (list (mk-bldg 165700 'hatchery 32.0 32.0))
+                                       (list mine) '() #:race 'Zerg))
+    (define reg (make-squad-registry))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg) 'main-army) 'commit)
+    (define batches
+      (step-squad-micro! reg (make-squad-ability-state) fp (list sv-lk65)
+                         (struct-copy fairplay-tactical-budget bud-ov65 [frame 11300]) (make-order-ledger)))
+    (for/or ([b (in-list batches)])
+      (define tags (tactical-command-batch-unit-tags b))
+      (and (eq? (tactical-command-batch-kind b) 'batch-move)
+           (memv 165702 tags) (not (memv 165701 tags)))))
+  (check-true (splits? '() 0.0))
+  (check-true (splits? '(144) 0.0)) ; BypassArmorDebuffThree in build 75689
+  (check-false (splits? '() 25.0))
+  (check-false (splits? '(widow-mine-reloading) 0.0))
+
   ;; (6) Universal stalemate closeout bypasses convoy pacing
   (define fast-stks (for/list ([i (in-range 6)]) (mk-unit (+ 165801 i) 'stalker 110.0 (+ 108.0 (* 0.4 i)))))
   (define slow-cols (for/list ([i (in-range 2)]) (mk-unit (+ 165811 i) 'colossus 94.0 (+ 94.0 (* 0.8 i)))))

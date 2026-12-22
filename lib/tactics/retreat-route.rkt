@@ -233,7 +233,7 @@
 
 ;; Only the next movement step changes. Preserve the registry's rally point
 ;; so a squad resumes its planned route as soon as the lane opens.
-(define (retreat-waypoint fp x y tx ty stride snap [melee? #f])
+(define (retreat-waypoint fp x y tx ty stride snap [melee? #f] #:footprint [footprint 0.0])
   (define dx (- tx x))
   (define dy (- ty y))
   (define distance (sqrt (+ (sqr dx) (sqr dy))))
@@ -246,9 +246,9 @@
      (define nearby (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                          x y (+ stride 10.0))) ; physics: step plus Lurker range
      (define horizon (+ stride lane-radius))
-     (define-values (foes blocked close all-melee? offset ranged pressed?)
+     (define-values (foes blocked close all-melee? offset ranged pressed? screens)
        (for/fold ([foes '()] [blocked 0] [close 0] [all-melee? melee?] [offset lane-radius]
-                  [ranged 0] [pressed? #f])
+                  [ranged 0] [pressed? #f] [screens '()])
                  ([e (in-list nearby)]
                   #:when (and (visible? e) (not (fp-entry-air? e))
                               (fp-entry-combat? e) (ground-threat? e)))
@@ -257,6 +257,17 @@
          (define melee-unit? (and melee? (melee? e)))
          (define forward (ahead p ux uy))
          (define across (abs (- (* (car p) uy) (* (cdr p) ux))))
+         ;; A clear center line can still carry the leading edge of
+         ;; the group into range of a visible shooter.
+         ;; Keep clearing the flank when that edge has just come under
+         ;; fire. Within a single step leave close combat to the escape logic.
+         (define crosses?
+           (and (positive? footprint) (not melee-unit?) (positive? forward)
+                (< stride2 d2 (sqr horizon))
+                (let* ([sym (fp-entry-sym e)]
+                       [reach (+ footprint (unit-collision-radius sym)
+                                 (hash-ref (sc2-unit-combat-stats sym) 'ground-range))])
+                  (< (+ (sqr across) (sqr (max 0.0 (- forward stride)))) (sqr reach)))))
          (values (cons p foes)
                  (if (and (< 0.0 forward (+ stride lane-radius)) (<= across lane-radius))
                      (add1 blocked) blocked)
@@ -264,7 +275,14 @@
                  (and all-melee? melee-unit?)
                  (if (positive? forward) (min offset across) offset)
                  (if (and (not melee-unit?) (<= d2 (sqr horizon))) (add1 ranged) ranged)
-                 (or pressed? (and melee-unit? (<= d2 stride2))))))
+                 (or pressed? (and melee-unit? (<= d2 stride2)))
+                 (if crosses? (cons p screens) screens))))
+     ;; Preserve the existing route around a massed force. For isolated
+     ;; shooters, avoid closing at all on this step. A moving shooter can
+     ;; keep up with a shallow turn and still fire into the rear rank.
+     (define crossing? (and (not pressed?) (< ranged group-size) (pair? screens)))
+     (define (opens? vx vy)
+       (for/and ([p (in-list screens)]) (<= (ahead p vx vy) 0.0)))
      ;; A rally across a cliff can send ground units back through their
      ;; pursuers even when the straight line points away from the fight.
      (define walk (frame-perception-pathing-ref fp))
@@ -276,7 +294,7 @@
             (grid-cell-positive? (walk (exact-floor x) (exact-floor y)))
             (not (walkable-segment? walk x y (* approach ux) (* approach uy)))))
      (and
-      (or cliff? (>= blocked group-size))
+      (or crossing? cliff? (>= blocked group-size))
       ;; Leave artillery and static-defense standoff to the siege logic.
       (not (for/or ([e (in-list nearby)])
              (and (visible? e)
@@ -303,7 +321,10 @@
           (define qx (quantize-minimap px))
           (define qy (quantize-minimap py))
           (if (and opening (> opening (+ score 1e-9)) ; geometry: keep turn order on ties
-                   (or (not cliff?)
+                   (or (not crossing?)
+                       (and (opens? vx vy)
+                            (opens? (- qx x) (- qy y))))
+                   (or (not (or cliff? (and crossing? walk)))
                        (and (walkable-segment? walk x y vx vy)
                             (or (and (= px qx) (= py qy))
                                 (and (walkable-segment? walk x y (- qx x) (- qy y))

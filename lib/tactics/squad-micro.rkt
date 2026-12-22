@@ -339,6 +339,14 @@
          (not (not (or (check-col (hash-ref u 'buffs #f))
                        (check-col (hash-ref u 'buff-ids #f))))))))
 
+;; An opponent's cooldown may be absent. Both the split and the bait
+;; decision must then treat the mine as armed unless reload is explicit.
+(define (enemy-mine-reloading? u)
+  (and (hash? u)
+       (or (fl> (uh-weapon-cooldown-frames u) 0.0)
+           (eq? (hash-ref u 'sentinel-reloading? #f) #t)
+           (uh-has-buff-sym-or-id? u '(widow-mine-reloading) '()))))
+
 (define (uh-stimmed? u [ability-st #f] [frame -1])
   (and (hash? u)
        (or (eq? (hash-ref u 'stimmed? #f) #t)
@@ -4658,6 +4666,20 @@
                            (cons (fp-entry-x ee) (fp-entry-y ee)))))])
          (and cloak-air-xy (cons spore-pts cloak-air-xy)))))
 
+;; Measure the local group once. A straggler more than a step away
+;; must not widen this group's path through a different fight.
+(define (retreat-footprint fp tags cx cy)
+  (for/fold ([radius 0.0]) ([t (in-list tags)])
+    (define u (fp-ally-unit-by-tag fp t))
+    (cond
+      [(or (not u) (uh-flying? u) (mobile-move-excluded-unit? u)) radius]
+      [else
+       (define-values (x y) (uh-xy u cx cy))
+       (define d (dist2d x y cx cy))
+       (if (fl<= d VIEWPORT-EDGE-STEP-TILES)
+           (flmax radius (fl+ d (unit-collision-radius (uh-sym u))))
+           radius)])))
+
 (define (ground-retreat-step fp sv nav-meta tx ty snap)
   (define sid (squad-view-id sv))
   (and fp (eq? (squad-view-state sv) 'retreat)
@@ -4667,7 +4689,9 @@
          (define u (fp-ally-unit-by-tag fp t))
          (and u (not (uh-flying? u)) (not (mobile-move-excluded-unit? u))))
        (retreat-waypoint fp (squad-view-centroid-x sv) (squad-view-centroid-y sv)
-                         tx ty VIEWPORT-EDGE-STEP-TILES snap melee-enemy-entry?)))
+                         tx ty VIEWPORT-EDGE-STEP-TILES snap melee-enemy-entry?
+                         #:footprint (retreat-footprint fp (squad-view-unit-tags sv)
+                                                        (squad-view-centroid-x sv) (squad-view-centroid-y sv)))))
 
 (define LURKER-STANDOFF 12.5) ; physics: upgraded 10t range plus the squad's existing 2.5t clearance
 ;; Clamp any cohort retreat/muster destination strictly outside Tempest 14t (16.5t), Tank 13t (15.5t) & Lurker/Liberator 10t (12.5t) fire rings!
@@ -4873,7 +4897,8 @@
                                   (values sx sy n)))])
                 (and (positive? n)
                      (retreat-waypoint fp (fl/ sx n) (fl/ sy n) tx ty VIEWPORT-EDGE-STEP-TILES
-                                       snap melee-enemy-entry?)))))))
+                                       snap melee-enemy-entry?
+                                       #:footprint (retreat-footprint fp tags (fl/ sx n) (fl/ sy n)))))))))
 
 ;; Keep the route, but allow return fire if the wing is starting
 ;; beside a favorable fight or has come into range on that route.
@@ -8491,13 +8516,8 @@
                   (for/or ([ee (in-list raw-enemy-entries)])
                     (define es (fp-entry-sym ee))
                     (define uh (fp-entry-unit ee))
-                    (define reloading?
-                      (and (hash? uh)
-                           (or (fl> (uh-weapon-cooldown-frames uh) 0.0)
-                               (let ([bs (hash-ref uh 'buffs '())])
-                                 (and (list? bs) (or (memq 'widow-mine-reloading bs) (memv 144 bs))))))) ; physics: SC2 buff 144 WidowMineReloading
                     (and (eq? es 'widow-mine-burrowed)
-                         (not reloading?)
+                         (not (enemy-mine-reloading? uh))
                          (let* ([mx0 (fp-entry-x ee)]
                                 [my0 (fp-entry-y ee)]
                                 [victim
@@ -8583,12 +8603,7 @@
                               (define undetected-wm?
                                 (or (and (hash? uh) (eqv? (hash-ref uh 'cloak 0) 1))
                                     (pair? (undetected-burrowed-mines-near fp (fp-entry-x ee) (fp-entry-y ee) 1.0))))
-                              (define reloading?
-                                (and (hash? uh)
-                                     (or (fl> (uh-weapon-cooldown-frames uh) 0.0)
-                                         (let ([bs (hash-ref uh 'buffs '())])
-                                           (and (list? bs) (or (memq 'widow-mine-reloading bs) (memv 144 bs))))))) ; physics: SC2 buff 144 WidowMineReloading
-                              (if (and is-burr-wm? (not undetected-wm?) (not reloading?))
+                              (if (and is-burr-wm? (not undetected-wm?) (not (enemy-mine-reloading? uh)))
                                   (let* ([mx0 (fp-entry-x ee)]
                                          [my0 (fp-entry-y ee)]
                                          [dv (for/fold ([md 999.0]) ([gu (in-list gnd-candidates)])

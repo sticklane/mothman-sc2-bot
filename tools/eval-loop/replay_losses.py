@@ -5,8 +5,34 @@ import hashlib
 import json
 from pathlib import Path
 
-from loss_sources import loss_sources
+from friendly_fire import Tracker
+from loss_sources import UNITS, loss_sources
 from play_review import FPS, HALLS, parse
+
+
+def parse_losses(path):
+    """Share the tracker stream, keeping self-detonations out of enemy kills."""
+    tracker = Tracker()
+    detonations = []
+
+    def observe(event):
+        tracker.observe(event)
+        if not event["_event"].endswith(".SUnitDiedEvent"):
+            return
+        tag = event["m_unitTagIndex"], event["m_unitTagRecycle"]
+        source = event.get("m_killerUnitTagIndex"), event.get("m_killerUnitTagRecycle")
+        if source != tag:
+            return
+        owner, unit = tracker.dead.get(tag, (None, None))
+        if owner == event.get("m_killerPlayerId") and unit in (
+            "Baneling",
+            "BanelingBurrowed",
+        ):
+            detonations.append((event["_gameloop"], owner))
+
+    game = parse(path, on_tracker_event=observe)
+    game["detonations"] = detonations
+    return game
 
 
 def report(game, side, start=0, end=None):
@@ -29,6 +55,15 @@ def report(game, side, start=0, end=None):
         if start <= tick <= stop
     )
     losses = loss_sources(deaths, halls)
+    ticks = [
+        t
+        for t, owner in game.get("detonations", ())
+        if owner == side and start <= t <= stop
+    ]
+    losses["baneling_detonations"] = {
+        "ticks": ticks,
+        "value": len(ticks) * UNITS["Baneling"],
+    }
     known = {k: v for k, v in losses["sources"].items() if k != "?"}
     leaders = {}
     for key in ("units", "value", "workers", "early"):
@@ -68,7 +103,7 @@ def main():
     args = parser.parse_args()
     for path in args.paths:
         for replay, drill, start, end in inputs(path):
-            game = parse(replay)
+            game = parse_losses(replay)
             for side in (args.side,) if args.side else (1, 2):
                 row = report(game, side, start, end)
                 print(json.dumps(dict(replay=str(replay), drill=drill, **row)))

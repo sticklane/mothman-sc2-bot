@@ -1533,6 +1533,33 @@
        (check-equal? (walk (floor x) (floor y)) 1)
        (check-true (and (>= x 69.0) (> y 70.2)))))
 
+   (test-case "A wide retreat skirts a visible shooter even when the center can pass"
+     (define guard (mk-unit 80101 'marine 74.8 88.0))
+     (for ([cam '(#t #f)])
+       (define (step foes spread)
+         (define (arrange u)
+           (define tight (hash-update u 'x (lambda (x) (+ 85.3 (* 0.75 (- x 85.3))))))
+           (hash-update tight 'y (lambda (y) (+ 88.0 (* spread (- y 88.0))))))
+         (define bs
+           (retreat-orders cam foes #:center '(85.3 . 88.0) #:anchor '(38.0 . 133.0)
+                           #:type 'zergling #:prepare arrange))
+         (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+         (check-equal? (length (tactical-command-batch-unit-tags (car bs))) 12)
+         (cons (tactical-command-batch-target-x (car bs))
+               (tactical-command-batch-target-y (car bs))))
+       ;; A shallow turn still lets the moving shooter catch the rear rank.
+       ;; Keep the first step at least tangent, including the rounded order.
+       (define wide (step (list guard) 2.5))
+       (check-true (and (>= (car wide) 85.3) (> (cdr wide) 88.0)))
+       ;; On the next observation the shooter has caught the edge of
+       ;; the formation. Resuming the homeward diagonal would expose it.
+       (define closer (step (list (mk-unit 80103 'marine 77.0 88.0)) 3.5))
+       (check-true (and (>= (car closer) 85.3) (> (cdr closer) 88.0)))
+       (check-true (< (car (step (list guard) 0.75)) 85.3))
+       (for ([display '(2 3)])
+         (check-true (< (car (step (list (hash-set guard 'display-type display)) 2.5)) 85.3)))
+       (check-true (< (car (step (list (mk-unit 80102 'zealot 74.8 88.0)) 2.5)) 85.3))))
+
    (test-case "Main army sidesteps a blocked retreat with one move, including off camera"
      (define (move cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                    #:center [c '(76.0 . 88.0)] #:type [sym 'roach])
