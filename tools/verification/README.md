@@ -129,3 +129,26 @@ The main army can occupy several places while its center lies in empty terrain. 
 Run `racket tools/verification/check-exchange.rkt` in a test snapshot. [Exchange.lean](Exchange.lean) checks that an unconfirmed death, a still-present unit or a tag outside all observation areas earns zero credit. Overlap cannot multiply a kill. It also checks the staging and exchange rules for one continuous encounter with no earlier latch, expiry or strategic overrides.
 
 The checker runs 144 cases through the tactics engine. They combine three squad layouts, three ship locations, death reports, a ship still visible, friendly losses and the transition from staging to attack. It compares the four-second damage and six-second kill totals for a full-health ship and the resulting emergency withdrawal. [Local combat tests](../../tests/local-combat-loss-test.rkt) also cover partial damage, Stim, stale positions, observer support and three to five fronts. The proofs assume correct observation areas and reported deaths. The decision still uses a squad-wide total, so a favorable fight may mask a loss elsewhere.
+
+## When one retreat covers two fights
+
+In a four-front drill five Roaches were firing on three Stalkers. The
+reinforcement group also included two other fights. At loop 64 the camera
+left and a short group move cancelled the next volley. The destination
+was close enough to bypass the check used for long moves.
+
+Run `racket tools/verification/check-volley.rkt` in a test snapshot.
+[Volley.lean](Volley.lean) models a short group move reaching the selection
+filter for one ranged attacker. An independent contact can keep firing
+during reload while its target remains in range and its own forecast is
+favorable. A change of forecast, lost range or return to one contact lets
+the next withdrawal through. The model assumes that the proposed move is
+otherwise admitted. It excludes emergency overrides, rallying, point
+targets, recent kills and support from another shooter in the same fight.
+
+The checker compares 384 selections against the production filter. It
+varies the order, number of contacts, both forecasts, reach, readiness,
+target and withdrawal flag. [Controller tests](../../tests/field-exchanges-test.rkt)
+exercise the full group and explicit disengagement. The proof cannot
+establish that the forecast was right or that the group should hold
+the position. Compare actual losses and objectives in paired SC2 drills.

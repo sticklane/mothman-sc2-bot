@@ -286,7 +286,7 @@
   (test-case "An ordinary retreat can leave a wing firing on its way home"
     (define (depart favorable? separate? [gap 6.5] #:other-gap [other-gap 4.0]
                     #:sid [sid 'reinforce-staging] #:latched? [latched? #f]
-                    #:camera [camera #f] #:emergency? [emergency? #f]
+                    #:anchor [anchor #f] #:camera [camera #f] #:emergency? [emergency? #f]
                     #:crossing [crossing #f] #:report [report void]
                     #:lead [lead #f] #:previous [previous #f] #:wing [shooters #f])
       (define reg (make-squad-registry))
@@ -305,8 +305,8 @@
                          'field-fights (hasheq sid (delay (for/hasheqv ([t tags])
                                                           (values t (if (< t 10) left right)))))))
       (set-squad-record-state! sq 'retreat)
-      (set-squad-record-anchor-x! sq (if crossing 105.0 34.0))
-      (set-squad-record-anchor-y! sq (if crossing 80.0 130.0))
+      (set-squad-record-anchor-x! sq (or anchor (if crossing 105.0 34.0)))
+      (set-squad-record-anchor-y! sq (if (or anchor crossing) 80.0 130.0))
       (define wing (or shooters (units 5 1 45.0 'marine 45.0)))
       (define fp
         (build-frame-perception
@@ -335,6 +335,21 @@
               #:crossing (units 5 100 51.2 'marine 45.0)
               #:previous (and old-x (units 5 100 old-x 'marine 45.0))))
     (define leave '((batch-move 1 2 3 4 5)))
+    (define (short-retreat #:winning? [winning? #t] #:other? [other? #t]
+                           #:emergency? [emergency? #f] #:order [order 23]
+                           #:gap [gap 4.0] #:target [target 100])
+      (define shooters
+        (for/list ([u (units 5 1 45.0 'roach 145.0 order)])
+          (hash-set* u 'order-target-id target 'engaged-target-tag target
+                     'weapon-cooldown-frames 12.0)))
+      (depart winning? other? gap #:anchor 38.0 #:wing shooters #:emergency? emergency?))
+    (check-equal? (short-retreat) '())
+    (check-equal? (short-retreat #:winning? #f) leave)
+    (check-equal? (short-retreat #:other? #f) leave)
+    (check-equal? (short-retreat #:emergency? #t) '((batch-move 1 2 3 4 5 10 11 12 13 14)))
+    (check-equal? (short-retreat #:target 110) leave)
+    (check-equal? (short-retreat #:gap 8.0) leave)
+    (check-equal? (short-retreat #:order 16) leave)
     (define (volley sym gap #:target [target 100] #:winning? [winning? #t]
                     #:emergency? [emergency? #f])
       (define shooters

@@ -5009,13 +5009,16 @@
              wing))
          (and (pair? ready) (append* ready)))))
 
-(define (field-click-tags fp oledger nav-meta sid eff-tags click ally-upgrades #:rally? [rally? #f])
+(define (field-click-tags fp oledger nav-meta sid eff-tags click ally-upgrades
+                          #:rally? [rally? #f] #:withdraw? [withdraw? #f])
   ;; Keep the support counted by a local forecast with its shooters.
   ;; A move already in progress cannot be stopped just by omitting a click.
   (define plans (field-plans nav-meta sid))
   (cond
     [(and plans click)
      (define local (force plans))
+     (define split-withdrawal?
+       (and withdraw? (eq? sid 'reinforce-staging) (independent-fields nav-meta sid)))
      (define participating (make-hasheqv))
      (define holding (make-hasheq))
      ;; Group the actual selection once, and only if a hold has expired.
@@ -5041,8 +5044,11 @@
            (define-values (x y) (uh-xy u -999.0 -999.0))
            ;; A routine regroup can take the line out of the fight even
            ;; when the destination is inside the simulation radius.
-           (when (fl> (dist2d x y (car click) (cdr click))
-                      (if rally? VIEWPORT-EDGE-STEP-TILES SIM-ENGAGE-HORIZON-TILES))
+           ;; Even a short retreat step can cancel the next volley of
+           ;; a different fight. Require an active attack for that case.
+           (when (or (and split-withdrawal? (memv (hash-ref u 'order-ability-id 0) '(23 3674)))
+                     (fl> (dist2d x y (car click) (cdr click))
+                          (if rally? VIEWPORT-EDGE-STEP-TILES SIM-ENGAGE-HORIZON-TILES)))
              (hash-set! participating t plan)
              ;; A losing forecast is a reason to withdraw. Marching through
              ;; the firing line would cancel a shot without opening distance.
@@ -5638,6 +5644,8 @@
         (define selected
           (if early-wipe-disengage-off? eff-tags
               (field-click-tags fp oledger nav-meta sid eff-tags click ally-upgrades
+                                #:withdraw? (and urgent-retreat-off? (not local-move-only?)
+                                                 (eq? kind 'batch-move))
                                 #:rally? (and (eq? sid 'reinforce-staging) (eq? st 'regroup)
                                               (not movement-required?) (not urgent-retreat-off?)
                                               (not cohort-retreat-off?)))))
@@ -7222,6 +7230,7 @@
             (if early-wipe-disengage-arg? selected
                 (withdrawal-selection
                  (field-click-tags fp oledger nav-meta sid selected (cons qx qy) ally-upgrades
+                                   #:withdraw? (and withdraw? (not local-route?))
                                    #:rally? (and regroup? (eq? sid 'reinforce-staging))))))
           (define firing-wing
             (and regroup? (eq? sid 'reinforce-staging)
