@@ -1,6 +1,9 @@
 #lang racket/base
 (require racket/list rackunit
          "../lib/bot-runtime.rkt"
+         (only-in "../lib/perception/frame-perception.rkt" build-frame-perception)
+         (only-in "../lib/tactics/worker-recall.rkt" stranded-line choose-worker-recall)
+         (only-in "../lib/tactics/recall-control.rkt" nexus-recall-decision-nexus-tag)
          "../lib/fairplay/fairplay-types.rkt")
 
 ;; Put the receiving Nexus on the far side of the attack. Reverse the
@@ -77,6 +80,32 @@
   (check-equal? (raid #:unsafe? #t) 0)
   (check-equal? (raid #:progress 0.98) 0)
   (check-equal? (raid #:patch? #f) 0))
+
+(test-case "A blocked line under a larger army can land at a full Nexus"
+  ;; Six Stalkers match the supply of twelve Probes. A seventh tips
+  ;; the balance, but a safe walk or an unsafe landing still rules out Recall.
+  (check-equal? (raid #:load 16 #:raid-size 6) 0)
+  (check-equal? (raid #:load 17 #:raid-size 7) 1)
+  (check-equal? (raid #:load 17 #:raid-size 7 #:foe-x 28.0) 0)
+  (check-equal? (raid #:load 17 #:raid-size 7 #:unsafe? #t) 0)
+  (check-equal? (raid #:load 17 #:raid-size 7 #:patch? #f) 0)
+  (check-equal? (raid #:load 17 #:raid-size 7 #:energy 49) 0)
+  (check-equal? (raid #:load 17 #:raid-size 7 #:cooldown 10900) 0))
+
+(test-case "Prefer a ready Nexus with room even when a full one is already bound"
+  (define full (hash 'id 200 'type 'nexus 'x 90.0 'y 40.0 'build-progress 1.0
+                     'energy 53 'assigned-harvesters 13 'ideal-harvesters 12))
+  (define probes
+    (for/list ([i (in-range 12)])
+      (hash 'id (+ 100 i) 'type 'probe 'x (+ 34.5 (modulo i 3)) 'y (+ 38.5 (quotient i 3)))))
+  (define (caster energy)
+    (define spare (hash-set* full 'id 201 'y 75.0 'assigned-harvesters 1 'energy energy))
+    (define halls (list full spare))
+    (define fp (build-frame-perception 11000 probes halls '() '() #:race 'Protoss))
+    (nexus-recall-decision-nexus-tag
+     (choose-worker-recall fp (list (stranded-line probes halls)) 11000 -9999 '(200))))
+  (check-equal? (caster 49) 200)
+  (check-equal? (caster 50) 201))
 
 (test-case "A pending cast reserves only passengers and never commits its own stun"
   (define move

@@ -6,7 +6,7 @@
          "recall-control.rkt"
          "recall-geometry.rkt")
 
-(provide rescue-cohort? (struct-out stranded-line) choose-worker-recall)
+(provide mineral-line-has-room? rescue-cohort? (struct-out stranded-line) choose-worker-recall)
 
 ;; Mineral defense owns routes and mining safety. Only report workers
 ;; when no other safe hall can be reached on foot.
@@ -15,6 +15,10 @@
 ;; Creator reselected ten Probes after Recall at IEM 2024 (3b0d7a42). Require
 ;; that many Probes inside one disc, not just on the same mineral line.
 (define minimum-probes 10) ; pro-data: IEM 2024 Probe group
+(define (mineral-line-has-room? th)
+  (< (hash-ref th 'assigned-harvesters 0)
+     (hash-ref th 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE)))
+
 (define (rescue-cohort? miners)
   (and (>= (length miners) minimum-probes)
        (eq? (hash-ref (car miners) 'type #f) 'probe)))
@@ -40,11 +44,13 @@
          (cond
            [(null? ready) (values best saved)]
            [else
-            (define bound-ready (filter (lambda (n) (memv (hash-ref n 'id) bound)) ready))
+            (define direct (filter mineral-line-has-room? ready))
+            (define candidates (if (pair? direct) direct ready))
+            (define bound-ready (filter (lambda (n) (memv (hash-ref n 'id) bound)) candidates))
             (define caster
               (argmax (lambda (n) (- (hash-ref n 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
                                      (hash-ref n 'assigned-harvesters 0)))
-                      (if (pair? bound-ready) bound-ready ready)))
+                      (if (pair? bound-ready) bound-ready candidates)))
             (define-values (x y tags supply value)
               (choose-disc miners '() 2.5 minimum-probes)) ; sc2-constant: Nexus Recall disc
             (if (and x (> supply saved)

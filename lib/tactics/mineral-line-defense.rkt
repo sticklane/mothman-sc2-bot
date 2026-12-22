@@ -2694,18 +2694,19 @@
                 (and vp-fix-raid? (onscreen? w) (new-target)))))
 
      ;; Leave a safe stop only for a working base with a clear mining shuttle.
-     (define (receiving-line? th)
+     (define (working-line? th)
        (define x (hash-ref th 'x))
        (define y (hash-ref th 'y))
        (and (completed-hall? th)
-            (< (hash-ref th 'assigned-harvesters 0)
-               (hash-ref th 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
             (for/or ([mp (in-list (hash-ref patches-by-hall (cons x y) '()))]
                      #:when (usable-patch? mp x y))
               (define mx (hash-ref mp 'x))
               (define my (hash-ref mp 'y))
               (and (not (route-exposed? x y mx my))
                    (not (route-exposed? mx my x y))))))
+
+     (define (receiving-line? th)
+       (and (mineral-line-has-room? th) (working-line? th)))
 
      (define shelter-clearance 12.5) ; physics: local shelter clearance
      (define (safe-exit? px py safe? #:clearance? [clearance? #t])
@@ -2817,14 +2818,14 @@
                #:held-exit held-exit)))
        ;; Assess the whole evacuation once. A local shelter may buy time,
        ;; but it does not establish a way out to another base.
-       (define rescue?
+       (define attackers
          (and assess? (rescue-cohort? miners)
-              (>= (count (lambda (u)
-                           (define sym (canon-unit-sym u))
-                           (and (worker-combat-threat? u sym)
-                                (sc2-unit-can-attack-ground? sym)))
-                         pursuers)
-                  2))) ; physics: multiple ground threats, not a lone harasser
+              (for/list ([e (in-list pursuers)]
+                         #:do [(define sym (canon-unit-sym e))]
+                         #:when (and (worker-combat-threat? e sym)
+                                     (sc2-unit-can-attack-ground? sym)))
+                sym)))
+       (define rescue? (and (pair? attackers) (pair? (cdr attackers))))
        (define alternatives
          (if (or rescue? (not (or local-step shelter)))
              (safer-adj-ths-for tid thx thy) '()))
@@ -2834,7 +2835,13 @@
                         (escape-clear? (hash-ref th 'x) (hash-ref th 'y))))
                  alternatives))
        (when (and rescue? (null? clear-routes))
-         (define receivers (filter receiving-line? alternatives))
+         ;; With no walking route and more attacking supply than trapped
+         ;; workers, a full mineral line can still be a safe landing.
+         ;; Normal transfers continue to require spare mining capacity.
+         (define overwhelmed?
+           (> (for/sum ([sym (in-list attackers)]) (univ-raider-supply sym))
+              (* (length miners) (sc2-unit-on-field-supply 'probe))))
+         (define receivers (filter (if overwhelmed? working-line? receiving-line?) alternatives))
          (when (pair? receivers)
            (set! stranded-lines (cons (stranded-line miners receivers) stranded-lines))))
        ;; Keep nearly finished bases under protection. During an air raid,
