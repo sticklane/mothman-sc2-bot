@@ -2278,6 +2278,11 @@ def mining_spawn_loop(scenario, ready_loop):
     # A late setup still gets the full preparation time and matching checks.
     earliest = ready_loop + 4
     if scenario.paired_mining:
+        # Research delayed the first Gather to loops 124 through 132 in
+        # paired raids at step four. Spawn at 128 so the next observation
+        # dispatches miners at 132. Late lobbies still get the full warmup.
+        if scenario.p1_upgrades or scenario.p2_upgrades:
+            return max(128, earliest)
         # Single-line lobbies at step four were ready through loop 20.
         return max(24, earliest)
     return max(20, earliest) if scenario.p1_natural_units else earliest

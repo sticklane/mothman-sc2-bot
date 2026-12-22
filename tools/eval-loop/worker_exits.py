@@ -20,10 +20,11 @@ FOLLOW = 20
 
 
 def trace(frames, sent):
-    """Frames contain our live workers by tag, with total health, position and order."""
+    """Track health plus shields, position, order and optional (shield, maximum)."""
     start, previous = next(frames)
     cohort = set(previous)
     affected = {}
+    last_exit = {}
 
     # Match the observed approach without relying on tags or enumeration
     # order. Include the first hit, before the worker can react to it.
@@ -66,6 +67,25 @@ def trace(frames, sent):
                 item = affected[tag]
                 if cmd.get("result") != 1:
                     continue
+                # An attack can arrive long after the first response window.
+                # The recorded request establishes an order, not a hit.
+                if ability in GATHER | {16}:
+                    last_exit[tag] = tick
+                if ability == 23 and tag in last_exit and tick > last_exit[tag]:
+                    hp, xy, order, *extra = current[tag]
+                    shield, maximum = extra[0] if extra else (None, None)
+                    attack = {
+                        "tick": tick,
+                        "last_exit": last_exit[tag],
+                        "health": hp,
+                        "position": xy,
+                        "order_at_attack": order,
+                        "shield": shield,
+                        "max_shield": maximum,
+                    }
+                    item.setdefault("first_attack_after_exit", attack)
+                    if maximum and shield == 0:
+                        item.setdefault("attack_without_shields", attack)
                 if item["response"]:
                     if item["issued"] < tick <= item["issued"] + FOLLOW:
                         item.setdefault("next_command", [tick, ability])
@@ -96,7 +116,35 @@ def trace(frames, sent):
         "alive": len(cohort & previous.keys()),
         "harvesting": sum(previous[t][2] in HARVEST for t in cohort & previous.keys()),
         "first_damage": list(affected.values()),
+        "workers_ordered_back_to_attack": sum(
+            "first_attack_after_exit" in item for item in affected.values()
+        ),
+        "workers_ordered_back_without_shields": sum(
+            "attack_without_shields" in item for item in affected.values()
+        ),
     }
+
+
+def return_context(units, position):
+    """Report visible proximity. Distance alone cannot identify an attack target."""
+    nearest = None
+    battery = None
+    for unit in units:
+        if unit.display_type != 1 or unit.is_hallucination:
+            continue
+        gap = dist(position, (unit.pos.x, unit.pos.y))
+        if unit.alliance == 4 and (nearest is None or gap < nearest["distance"]):
+            nearest = {"type": unit.unit_type, "distance": gap}
+        if (
+            unit.alliance == 1
+            and unit.unit_type == 1910  # Shield Battery
+            and unit.is_powered
+            and unit.build_progress >= 1
+            and unit.energy > 0
+            and (battery is None or gap < battery["distance"])
+        ):
+            battery = {"distance": gap, "energy": unit.energy}
+    return {"nearest_visible_enemy": nearest, "nearest_powered_battery": battery}
 
 
 def review(path, row):
@@ -116,6 +164,7 @@ def review(path, row):
                             u.health + u.shield,
                             (u.pos.x, u.pos.y),
                             u.orders[0].ability_id if u.orders else 0,
+                            (u.shield, u.shield_max),
                         )
                         for u in units
                         if u.alliance == 1 and u.unit_type in WORKERS
@@ -130,6 +179,18 @@ def review(path, row):
         or result["workers"] - result["alive"] != row["workers_lost"]
     ):
         raise ValueError(f"{root}: incomplete worker capture or losses disagree")
+    # Read only the few relevant snapshots again. Keep the first return
+    # and the first shieldless return separately if they occur on different ticks.
+    returns = {}
+    for item in result["first_damage"]:
+        for key in ("first_attack_after_exit", "attack_without_shields"):
+            if key in item:
+                event = item[key]
+                returns.setdefault(event["tick"], {})[item["tag"]] = event
+    for tick, workers in returns.items():
+        units = observation(game, tick).observation.raw_data.units
+        for event in workers.values():
+            event.update(return_context(units, event["position"]))
     return dict(
         result,
         source=str(path),
@@ -222,7 +283,15 @@ def compare(before, after):
     totals = {
         arm: {
             k: sum(p[arm][k] for p in pairs)
-            for k in ("workers", "alive", "harvesting", "minerals", "passed")
+            for k in (
+                "workers",
+                "alive",
+                "harvesting",
+                "minerals",
+                "passed",
+                "workers_ordered_back_to_attack",
+                "workers_ordered_back_without_shields",
+            )
         }
         for arm in ("before", "after")
     }

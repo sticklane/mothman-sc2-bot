@@ -641,6 +641,18 @@ the observation exists. A response of `none` can include a worker already
 moving or fighting. A Gather can be ordinary mining. Check the target,
 next command and loss time before attributing an escape to mineral walking.
 
+Follow injured workers through the next fight. `workers_ordered_back_to_attack`
+counts original workers given an accepted Attack after an accepted Move or
+Gather following first damage. `workers_ordered_back_without_shields` counts
+those with at least one such attack at zero shields on a unit with positive
+shield capacity. Both counts include returns after the 24-loop response window.
+Each worker counts once per drill. Inspect `first_attack_after_exit` and
+`attack_without_shields` for the command loop, last Move or Gather, health,
+shields and active order. The report also gives the center distance in map
+tiles to the nearest visible enemy and the nearest completed, powered
+Shield Battery with energy. A visible enemy can be a building. Proximity
+alone does not show weapon reach, healing or the intended target. A worker may have been assigned ordinary mining or a new fight.
+
 Before crediting a reactive change, check `approach_differences`. For
 each pair, the tool compares the release loop, elapsed time to the first
 injury or disappearance, and the first elapsed loop where worker states
@@ -650,7 +662,10 @@ differences count. Identical worker states alone cannot establish equal
 enemy positions, targets or controller state.
 
 For an isolated one-base raid, set `paired_mining` to true in both copies
-of the scenario. This uses a shorter warmup and captures patch assignments,
+of the scenario. In paired drills with upgrades, the runner waits until at
+least loop 128 to spawn workers. With a four-loop step, ordinary on-time
+starts issue Gather at 132 and begin combat at 144. Late research can still
+shift the start. Paired mining uses a shorter warmup and captures patch assignments,
 both armies and the dispatch loop. The report flags differences and setup
 errors. Keep these runs separate from the default warmup. Totals retain
 all pairs with the same scenario, seed, spawn and protocol, including

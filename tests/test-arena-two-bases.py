@@ -168,6 +168,13 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.mining_spawn_loop(scen, 8), 24)
         self.assertEqual(arena.mining_spawn_loop(scen, 24), 28)
         self.assertEqual(arena.mining_warmup_loops(scen), 8)
+        for upgrades in ({"p1_upgrades": ["Blink"]}, {"p2_upgrades": ["Stimpack"]}):
+            upgraded = replace(scen, **upgrades)
+            for ready in (116, 120, 124):
+                self.assertEqual(arena.mining_spawn_loop(upgraded, ready), 128)
+            self.assertEqual(arena.mining_spawn_loop(upgraded, 132), 136)
+            self.assertEqual(arena.mining_warmup_loops(upgraded), 8)
+            self.assertEqual(arena.mining_spawn_loop(replace(upgraded, paired_mining=False), 116), 120)
 
         def setup(offset=0, target=66, fresh=True):
             w = unit(1 + offset, "probe", -4)

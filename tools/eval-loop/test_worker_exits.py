@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import worker_exits as exits
@@ -139,3 +140,67 @@ class WorkerExitTest(unittest.TestCase):
         )
         self.assertEqual(report["pairs_with_approach_differences"], 1)
         self.assertEqual(report["totals"]["before"]["workers"], 1)
+
+    def test_reentry_after_quiet_window_counts_each_shielded_worker_once(self):
+        def check(shield, maximum):
+            def state(hp, order):
+                return {7: (*worker(hp, order=order), (shield, maximum))}
+
+            frames = iter(
+                [
+                    (0, state(40, 23)),
+                    (4, state(20, 23)),
+                    (36, state(20, 23)),
+                    (60, state(20, 298)),
+                    (68, state(20, 298)),
+                    (72, state(20, 23)),
+                    (80, {}),
+                ]
+            )
+            return exits.trace(
+                frames,
+                {
+                    "36": [command(3666)],
+                    "60": [command(23, 9)],
+                    "68": [command(23)],
+                    "72": [command(23)],
+                },
+            )
+
+        report = check(0, 20)
+        self.assertEqual(report["workers_ordered_back_to_attack"], 1)
+        self.assertEqual(report["workers_ordered_back_without_shields"], 1)
+        row = report["first_damage"][0]
+        self.assertEqual(row["response"], "none")
+        self.assertEqual(row["attack_without_shields"]["tick"], 68)
+        self.assertEqual(row["attack_without_shields"]["last_exit"], 36)
+        self.assertFalse(row["alive"])
+        self.assertEqual(check(1, 20)["workers_ordered_back_without_shields"], 0)
+        self.assertEqual(check(0, 0)["workers_ordered_back_without_shields"], 0)
+
+    def test_return_context_uses_visible_units_and_live_batteries(self):
+        def unit(x, team=4, visible=1, fake=False, power=True, energy=20, progress=1):
+            return SimpleNamespace(
+                display_type=visible,
+                alliance=team,
+                unit_type=1910 if team == 1 else 105,
+                is_hallucination=fake,
+                is_powered=power,
+                energy=energy,
+                build_progress=progress,
+                pos=SimpleNamespace(x=x, y=0),
+            )
+
+        hidden = [
+            unit(0, visible=2),
+            unit(0, fake=True),
+            unit(1, 1, power=False),
+            unit(2, 1, energy=0),
+            unit(1, 1, progress=0.4),
+        ]
+        info = exits.return_context(hidden, (0, 0))
+        self.assertIsNone(info["nearest_visible_enemy"])
+        self.assertIsNone(info["nearest_powered_battery"])
+        info = exits.return_context(hidden + [unit(8), unit(3), unit(5, 1)], (0, 0))
+        self.assertEqual(info["nearest_visible_enemy"], {"type": 105, "distance": 3})
+        self.assertEqual(info["nearest_powered_battery"], {"energy": 20, "distance": 5})
