@@ -1277,11 +1277,11 @@
                           (fairplay-profile-min-crisis-dwell-loops profile)))
                  (>= (- frame (camera-scheduler-last-crisis-override-frame sched))
                      (fairplay-profile-crisis-override-cd-loops profile))))
-          ;; A split evacuation can take two selections. Return to the
-          ;; Nova as soon as the last group is sent or this visit expires.
+          ;; A split evacuation can take two selections. Allow a ready
+          ;; click exactly at expiry without renewing the visit.
           (define finishing-evacuation?
             (and is-nova-crisis-jump? evacuation-pending?
-                 (not timer-dwell-done?)
+                 (<= frame (camera-scheduler-dwell-until-frame sched))
                  (eq? cur-focused-reg0 'raid-evac)))
           (define beats-onscreen?
             (and (not finishing-evacuation?)

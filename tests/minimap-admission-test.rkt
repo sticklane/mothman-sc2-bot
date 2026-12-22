@@ -65,10 +65,25 @@
     (cons (hasheq 'id 42 'type 'disruptor-phased 'x 30.0 'y 110.0 'hp 1 'max-hp 1)
           (for/list ([tag miners])
             (hasheq 'id tag 'type 'probe 'x 91.0 'y 40.0 'order-ability-id 298))))
-  (define (trial region urgent? score [mode #f])
+  (define (trial region urgent? score [mode #f] #:slot-at [slot-at #f] #:repeat-first? [repeat-first? #f])
+    (define profile
+      (if slot-at (make-pro-fairplay-profile 'Protoss #:rolling-60s-epm-cap 2)
+          (make-pro-fairplay-profile 'Protoss)))
     (define ctrl
       (make-human-attention-controller #:initial-cam-x 30.0 #:initial-cam-y 110.0
-                                       #:profile (make-pro-fairplay-profile 'Protoss)))
+                                       #:profile profile))
+    ;; Place an earlier order in the rolling window so the second
+    ;; selection must wait for it to expire.
+    (when slot-at
+      (define frame (- slot-at FAIRPLAY-LOOPS-PER-MIN))
+      (define probe (hasheq 'id 80 'type 'probe 'x 30.0 'y 110.0 'hp 20))
+      (define result
+        (step-human-attention-controller!
+         ctrl (build-frame-perception frame (list probe) '() '() '() #:race 'Protoss) frame
+         (list (make-intent-cmd #:source 'macro-scout #:priority 0 #:squad-or-group-id 'worker-scout
+                                #:unit-tags '(80) #:ability-id 16 #:target-kind 'point
+                                #:target-x 35.0 #:target-y 110.0)) '()))
+      (check-equal? (length (fairplay-step-result-wire-unit-commands result)) 1))
     (define moved '())
     (define sent '())
     (for ([frame (in-range 1600 1648 4)])
@@ -88,7 +103,12 @@
             '()))
       (define response
         (step-human-attention-controller!
-         ctrl fp frame orders
+         ctrl fp frame
+         (if (and repeat-first? (pair? sent) (pair? orders))
+             (cons (make-intent-cmd #:source 'macro-scout #:priority 0 #:squad-or-group-id 'raid-evac-52
+                                    #:unit-tags (take miners 14) #:ability-id 16 #:target-kind 'point
+                                    #:target-x 65.0 #:target-y 42.0) orders)
+             orders)
          (list (camera-bid 'nova-ball 30.0 110.0 0.99 #t 50)
                (camera-bid region 91.0 40.0 score urgent? 16))))
       (define fb (fairplay-step-result-feedback response))
@@ -101,6 +121,12 @@
   (check-equal? (trial 'raid-evac #t 1.24) '(((1608 raid-evac) (1616 nova-ball)) (1612)))
   (check-equal? (trial 'raid-evac #t 1.24 'split)
                 '(((1608 raid-evac) (1620 nova-ball)) (1616 1612)))
+  (check-equal? (trial 'raid-evac #t 1.24 'split #:slot-at 1624)
+                '(((1608 raid-evac) (1628 nova-ball)) (1624 1612)))
+  (check-equal? (trial 'raid-evac #t 1.24 'split #:slot-at 1624 #:repeat-first? #t)
+                '(((1608 raid-evac) (1628 nova-ball)) (1624 1612)))
+  (check-equal? (trial 'raid-evac #t 1.24 'split #:slot-at 1628)
+                '(((1608 raid-evac) (1624 nova-ball)) (1612)))
   ;; Even a stale request must yield once the original visit expires.
   (check-equal? (car (trial 'raid-evac #t 1.24 'repeat))
                 '((1608 raid-evac) (1624 nova-ball)))

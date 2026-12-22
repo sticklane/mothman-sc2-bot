@@ -1976,6 +1976,13 @@
 
   ;; The destination may be on the minimap. The workers still need to
   ;; be selectable here. A camera request alone is not a pending order.
+  ;; At expiry only a fresh, affordable minimap route merits a final
+  ;; selection. Check every group so a repeat cannot hide the next split.
+  (define (ready-evacuation? it)
+    (and fix0?
+         (not (in-fairplay-viewport? cam-x0 cam-y0 (intent-cmd-target-x it) (intent-cmd-target-y it)))
+         (selection-batcher-minimap-ready? sb (intent-cmd-squad-or-group-id it) prof frame)
+         (selection-batcher-can-order-at? sb prof frame (intent-cmd-unit-tags it))))
   (define evacuation-pending?
     (and fp-live-units? (eq? (camera-scheduler-focused-region-id sched) 'raid-evac)
          (for/or ([it (in-list intents)])
@@ -1987,7 +1994,9 @@
                 (for/and ([tag (in-list (intent-cmd-unit-tags it))])
                   (define-values (x y ok?)
                     (fp-rec-xy (hash-ref (frame-perception-ally-by-tag fp) tag #f)))
-                  (and ok? (in-fairplay-viewport? cam-x0 cam-y0 x y)))))))
+                  (and ok? (in-fairplay-viewport? cam-x0 cam-y0 x y)))
+                (or (positive? (camera-scheduler-dwell-remaining-loops sched frame))
+                    (ready-evacuation? it))))))
 
   ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
   (define wire-cam
