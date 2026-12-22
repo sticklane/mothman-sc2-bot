@@ -51,7 +51,7 @@
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          make-worker-charge-check
-         harass-defender-count builder-contact? worker-defense-count!
+         harass-defender-count builder-contact? worker-defense-count! last-line-overrun?
          rotating-defender? make-worker-volley-check
          worker-defense-targets
          worker-rush-contact worker-rush-melee
@@ -204,6 +204,33 @@
 (define (recent-damage? w frame hits)
   (define last-hit (hash-ref hits (hash-ref w 'id 0) #f))
   (and last-hit (<= 0 (- frame last-hit) (SC2-SECONDS->FRAMES 2.14)))) ; physics: 48 loops of damage history
+
+;; A wave can run past the home guard. Let healthy miners join the
+;; existing defense leases only after contact at the last mining line.
+(define (last-line-overrun? fp enemies supply hits defenders)
+  (define halls (frame-perception-ally-completed-ths fp))
+  (and (pair? halls) (null? (cdr halls))
+       (pair? enemies)
+       ;; Do not send the group back to mining at supply parity
+       ;; while the same melee fight is still in contact.
+       (or (pair? defenders)
+           (> (* (length enemies) (sc2-unit-on-field-supply 'zergling)) supply))
+       (for/and ([e (in-list enemies)])
+         (and (eq? (canon-unit-sym e) 'zergling)
+              (eqv? (hash-ref e 'display-type 1) 1)
+              (not (rec-hallucination? e))))
+       (for/or ([e (in-list enemies)])
+         (fp-grid-ormap-within
+          (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
+          melee-contact-radius
+          (lambda (a _d2)
+            (and (fp-entry-true-worker? a)
+                 (or (memv (fp-entry-tag a) defenders)
+                     (recent-damage? (fp-entry-unit a) (frame-perception-frame fp) hits))
+                 (<= (dist2d (fp-entry-x a) (fp-entry-y a)
+                             (hash-ref (car halls) 'x) (hash-ref (car halls) 'y))
+                     SC2-BASE-RESOURCE-RADIUS)))
+          #:include-bldgs? #f))))
 
 (define (worker-volley-damage e sym w)
   (compute-exact-hit-damage-vs-target

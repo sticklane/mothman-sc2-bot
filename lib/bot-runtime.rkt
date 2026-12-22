@@ -13390,7 +13390,8 @@
     (cond
       [(and (not rush-cleared?) (not midgame-multi-base-evac-preferred?)
             (not zerg-prepool-staging-pocket-hold?)
-            (< eff-home-def-sup worker-def-sup-cap)
+            (or (< eff-home-def-sup worker-def-sup-cap)
+                (mld:last-line-overrun? step-fp eff-in-base-enemies eff-home-def-sup ally-dmg-frame-ht prev-sticky-def-tags))
             (or builder-target (pair? eff-in-base-enemies)
                 zerg-prepool-all-evac?
                 (and active-worker-rush-hold? (not pre-combat-worker-rush?) (pair? prev-sticky-def-tags)))

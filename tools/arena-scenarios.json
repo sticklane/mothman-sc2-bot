@@ -17449,6 +17449,157 @@
       "max_loops": 720
     },
     {
+      "id": "sc2-pvz-m02b-speedling-wall-probe-defense",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "use_main_base": true,
+      "patterns": [
+        "pvz-wall-door-hold",
+        "speedling-flood-defense",
+        "shield-battery-hold",
+        "probe-defense"
+      ],
+      "p2_upgrades": [
+        "MetabolicBoost"
+      ],
+      "description": "Defend the same gap as M02 against Speedlings that prioritize visible Probes. Score minerals gathered, worker losses and attacking units killed.",
+      "p1_units": [
+        [
+          "probe",
+          12,
+          -3.2,
+          0.0
+        ],
+        [
+          "pylon",
+          1,
+          2.2,
+          -2.5
+        ],
+        [
+          "gateway",
+          1,
+          4.2,
+          -2.2
+        ],
+        [
+          "cybernetics-core",
+          1,
+          4.2,
+          2.2
+        ],
+        [
+          "shield-battery",
+          1,
+          2.6,
+          0.0
+        ],
+        [
+          "adept",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "stalker",
+          2,
+          2.8,
+          0.5
+        ]
+      ],
+      "p2_units": [
+        [
+          "zergling",
+          18,
+          9.0,
+          0.0
+        ]
+      ],
+      "max_loops": 720,
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540.0
+    },
+    {
+      "id": "sc2-pvz-m02-speedling-flood-incomplete-wall-hold-raid",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "tier": "canonical",
+      "category": "early-rush-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "use_main_base": true,
+      "patterns": [
+        "pvz-wall-door-hold",
+        "speedling-flood-defense",
+        "shield-battery-hold",
+        "probe-defense"
+      ],
+      "p2_upgrades": [
+        "MetabolicBoost"
+      ],
+      "description": "Speedlings attack the Pylon until a defender intercepts them. Check whether the wall guard can reach the fight and protect the mineral line.",
+      "p1_units": [
+        [
+          "probe",
+          12,
+          -3.2,
+          0.0
+        ],
+        [
+          "pylon",
+          1,
+          2.2,
+          -2.5
+        ],
+        [
+          "gateway",
+          1,
+          4.2,
+          -2.2
+        ],
+        [
+          "cybernetics-core",
+          1,
+          4.2,
+          2.2
+        ],
+        [
+          "shield-battery",
+          1,
+          2.6,
+          0.0
+        ],
+        [
+          "adept",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "stalker",
+          2,
+          2.8,
+          0.5
+        ]
+      ],
+      "p2_units": [
+        [
+          "zergling",
+          18,
+          9.0,
+          0.0
+        ]
+      ],
+      "max_loops": 720,
+      "p2_raid_target": "pylon"
+    },
+    {
       "id": "sc2-def-rd23-pvt-marine-mineral-defense",
       "our_race": "Protoss",
       "enemy_race": "Terran",

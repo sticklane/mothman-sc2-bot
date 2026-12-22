@@ -882,7 +882,19 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 324)
+        self.assertEqual(len(specs), 326)
+        wall = next(s for s in specs if s.id == "sc2-pvz-m02-speedling-flood-incomplete-wall-hold")
+        raid = next(s for s in specs if s.id == "sc2-pvz-m02b-speedling-wall-probe-defense")
+        pylon = next(s for s in specs if s.id == wall.id + "-raid")
+        self.assertEqual(pylon.p2_raid_target, "pylon")
+        self.assertEqual(pylon.scoring_mode, "combat")
+        self.assertEqual(wall.scoring_mode, "combat")
+        self.assertEqual(raid.scoring_mode, "mineral-defense")
+        self.assertTrue(raid.use_main_base)
+        self.assertEqual(raid.pass_net_econ_min, 540)
+        for field in ("p1_units", "p2_units", "p2_upgrades", "terrain", "max_loops"):
+            self.assertEqual(getattr(wall, field), getattr(raid, field))
+            self.assertEqual(getattr(wall, field), getattr(pylon, field))
         ladder = [s for s in specs if "ladder-defense" in s.patterns]
         self.assertEqual({s.id for s in ladder}, {
             "sc2-def-rd36-pvp-stalker-immortal-defense",

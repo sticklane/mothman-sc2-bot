@@ -258,6 +258,32 @@
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "A last mining line can fight through supply parity while Zerglings stay in contact"
+     (define main (hash 'id 100 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
+     (define miner (hash 'id 10 'type 'probe 'x 35.0 'y 40.0 'hp 20.0 'shield 5.0))
+     (define (overrun? #:n [n 14] #:previous [previous '()] #:hits [hits (hasheqv 10 296)]
+                       #:extra [extra #hasheq()] #:other? [other? #f] #:x [x 34.0])
+       (define enemies
+         (for/list ([i (in-range n)])
+           (for/fold ([e (hash 'id (+ 200 i) 'type 'zergling 'x x 'y (+ 40.0 i) 'hp 35.0)])
+                     ([(k v) (in-hash extra)])
+             (hash-set e k v))))
+       (define bases
+         (if other? (list main (hash-set* main 'id 101 'x 80.0)) (list main)))
+       (define fp (build-frame-perception 300 (list miner) bases enemies '() #:race 'Protoss))
+       (last-line-overrun? fp enemies 6.0 hits previous))
+     (check-true (overrun?))
+     (check-false (overrun? #:n 12))
+     (check-true (overrun? #:n 12 #:previous '(10)))
+     (check-true (overrun? #:n 12 #:previous '(10) #:hits #hasheqv()))
+     (check-false (overrun? #:n 12 #:previous '(11) #:hits #hasheqv()))
+     (check-false (overrun? #:n 12 #:previous '(10) #:x 30.0))
+     (check-false (overrun? #:hits (hasheqv 10 100)))
+     (check-false (overrun? #:other? #t))
+     (check-false (overrun? #:extra (hash 'type 'baneling)))
+     (check-false (overrun? #:extra (hash 'hallucination? #t)))
+     (check-false (overrun? #:extra (hash 'display-type 2))))
+
    (test-case "A visible withdrawal releases the mineral line before the fog timeout"
      (for ([mode '(clear turned still lost new)])
        (with-check-info (['motion mode]) (check-withdrawal mode))))

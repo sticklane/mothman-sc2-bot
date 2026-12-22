@@ -180,6 +180,47 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Shielded home defenders hold a narrow gap between shots against melee"
+     (define (orders #:energy [energy 80.0] #:corner [y 42.98] #:cd [cd 24.0]
+                     #:power? [power? #t] #:shield [shield 80] #:threat [threat 'zergling] #:breach? [breach? #f])
+       (define tags '(300 301))
+       (define allies
+         (list (mk-unit 300 'stalker 49.44 44.18 #:cd cd)
+               (mk-unit 301 'stalker 49.45 y #:cd cd #:shield shield)))
+       (define buildings
+         (list (mk-bldg 302 'nexus 52.5 43.5)
+               (mk-bldg 303 'cybernetics-core 47.5 44.5)
+               (hash-set* (mk-bldg 304 'shield-battery 48.0 47.0)
+                          'powered? power? 'energy energy)))
+       (define enemies
+         (for/list ([i (in-range 6)])
+           (mk-unit (+ 400 i) (if (zero? i) threat 'zergling) (- 47.0 (* 0.5 i)) 41.0)))
+       (define reg (make-squad-registry))
+       (for ([tag tags]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-objective-x! sq 47.0)
+       (set-squad-record-objective-y! sq 41.0)
+       (step-squad-micro!
+        reg (make-squad-ability-state)
+        (build-frame-perception
+         188 (if breach? (cons (mk-unit 305 'probe 47.5 41.0) allies) allies)
+         buildings enemies '() #:race 'Protoss)
+        (list (squad-view 'home-defense 'commit tags #f 49.45 43.58 4.0 #f))
+        (make-default-fairplay-tactical-budget
+         #:frame 188 #:cam-x 49.5 #:cam-y 43.5 #:camera-fixated? #t
+         #:focused-squad-id 'home-defense #:max-onscreen-batches 4)
+        (make-order-ledger)))
+     (define (kinds bs) (map tactical-command-batch-kind bs))
+     (define safe (orders))
+     (check-equal? (kinds safe) '(batch-hold))
+     (check-equal? (sort (tactical-command-batch-unit-tags (car safe)) <) '(300 301))
+     (for ([bs (list (orders #:power? #f) (orders #:energy 0.0) (orders #:corner 42.0)
+                     (orders #:breach? #t) (orders #:shield 0.0)
+                     (orders #:threat 'baneling) (orders #:threat 'roach))])
+       (check-false (memq 'batch-hold (kinds bs))))
+     (check-not-false (memq 'batch-attack-unit (kinds (orders #:cd 0.0)))))
+
    (test-case "Planning on another front does not end a visible Cyclone tether"
      (define cy (mk-unit 11 'cyclone 100 100))
      (define foe (mk-unit 31 'stalker 105 100))

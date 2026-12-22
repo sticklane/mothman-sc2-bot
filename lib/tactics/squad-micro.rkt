@@ -32,7 +32,7 @@
          (only-in "disruptor-micro.rkt" disruptor-recharged? DISRUPTOR-MAX-REACH-RANGE)
          "live-hazards.rkt"
          "observer-flight.rkt"
-         (only-in "battery-rally.rkt" battery-kite-waypoint)
+         (only-in "battery-rally.rkt" battery-kite-waypoint ready-battery?)
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   MORPH-LIBERATOR-AG-ABILITY-ID
@@ -1669,6 +1669,42 @@
          (not (fp-entry-hallucination? ee))
          (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
          (not (eqv? (hash-ref (fp-entry-unit ee) 'cloak 0) 1))))) ; sc2-constant: undetected cloak
+
+;; A cooldown step out of a one-body gap can expose the entire
+;; mineral line. Keep each shielded shooter between the two faces
+;; while it has both a shot and a working battery in reach.
+(define (covered-gap? fp u enemies)
+  (define sym (uh-sym u))
+  (define-values (x y) (uh-xy u 0.0 0.0))
+  (define r (unit-collision-radius sym))
+  (define g (frame-perception-ally-all-grid fp))
+  (and (memq sym '(stalker adept immortal))
+       (positive? (hash-ref u 'shield 0.0))
+       (for/or ([e (in-list enemies)] #:when (fp-entry-combat? e))
+         (<= (dist2d x y (fp-entry-x e) (fp-entry-y e))
+             (+ r (unit-max-range u) (unit-collision-radius (fp-entry-sym e)))))
+       (fp-grid-ormap-within g x y 6.0 ; physics: Shield Battery recharge range
+         (lambda (e _)
+           (and (eq? (fp-entry-sym e) 'shield-battery)
+                (fp-entry-ready-ally? e) (ready-battery? (fp-entry-unit e)))))
+       (let ([walls
+              (for/list ([e (in-list (fp-grid-query-radius g x y 4.0))] ; physics: town hall half-width and defender
+                         #:when (and (fp-entry-bldg? e) (not (fp-entry-air? e))
+                                     (fp-entry-ready-ally? e)))
+                (define dx (- (fp-entry-x e) x))
+                (define dy (- (fp-entry-y e) y))
+                (define h (wall-structure-footprint-radius (fp-entry-sym e)))
+                ;; Count contact at a corner even when the center has
+                ;; just crossed the end of the building face.
+                (define ax (abs dx))
+                (define ay (abs dy))
+                (and (<= (dist2d 0.0 0.0 (max 0.0 (- ax h)) (max 0.0 (- ay h))) r)
+                     (cond
+                       [(> ax ay) (if (< dx 0) 'left 'right)]
+                       [(> ay ax) (if (< dy 0) 'down 'up)]
+                       [else #f])))])
+         (or (and (memq 'left walls) (memq 'right walls) #t)
+             (and (memq 'down walls) (memq 'up walls) #t)))))
 
 (struct shooter (tag x y reach speed radius cooldown))
 
@@ -9322,7 +9358,15 @@
             (define scale (fl/ SHARED-KITE-STEP-TILES (flmax SHARED-KITE-STEP-TILES d)))
             (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
                              (fl+ scx (fl* scale dx)) (fl+ scy (fl* scale dy)))]
-           [hold-backline-only?
+           [(or hold-backline-only?
+                (and (eq? sid 'home-defense) (null? hazards)
+                     (pair? (frame-perception-ally-static-def fp))
+                     (ordinary-melee-pursuit? enemy-entries)
+                     ;; Once raiders reach workers, free the shooters to follow.
+                     (not (for/or ([e (in-list enemy-entries)])
+                            (melee-in-mineral-line? fp e)))
+                     (for/and ([u (in-list final-cooling-units)])
+                       (covered-gap? fp u enemy-entries))))
             (define hold-tags
               (for/list ([cu (in-list final-cooling-units)]
                          #:when (not (memv 18 (unit-order-ability-ids-micro cu)))) ; physics: SC2 18 HOLD_POSITION
