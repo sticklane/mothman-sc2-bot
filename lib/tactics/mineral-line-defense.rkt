@@ -401,6 +401,7 @@
     (hash-remove! l2s 'v2-raid-prev-worker-pos-ht)
     (hash-remove! l2s 'raid-move-origins)
     (hash-remove! l2s 'raid-crossings)
+    (hash-remove! l2s 'shelter-departures)
     (hash-remove! l2s 'v2-recent-worker-death-sites)
     (hash-remove! l2s 'v2-mine-quarantine-ht)
     (hash-remove! l2s 'v2-recent-dropship-near-th-ht)
@@ -1232,6 +1233,11 @@
   ;; A worker can leave its origin and then get pinned at the exit.
   ;; Carry the sample forward only while following the same issued move.
   (define previous-crossings (hash-ref raid-evac-l2s 'raid-crossings #hasheqv()))
+  ;; A proposal alone cannot authorize a crossing. Match it against the
+  ;; exact per-worker commit from the governor and the observed order.
+  (define previous-departures (hash-ref raid-evac-l2s 'shelter-departures #hasheqv()))
+  (define departures (make-hasheqv))
+  (hash-set! raid-evac-l2s 'shelter-departures departures)
   (define crossings (make-hasheqv))
   (hash-set! raid-evac-l2s 'raid-crossings crossings)
   (define (pinned? wid order x y w)
@@ -3123,9 +3129,41 @@
                                   (safe-fl (hash-ref w 'x thx) thx)
                                   (safe-fl (hash-ref w 'y thy) thy)
                                   22.0 15.0)))
+         ;; An idle group sheltering behind minerals has no mining route.
+         ;; Compare a crossing past one slow shooter with the force at home.
+         (define (can-cross? w tx ty)
+           (define guard #f)
+           (define (blocks? entry)
+             (define e (fp-entry-unit entry))
+             (define sym (fp-entry-sym entry))
+             (cond
+               [guard (not (eq? guard entry))]
+               [(or (fp-entry-bldg? entry) (fp-entry-air? entry)
+                    (not (can-rotate-past? e (list w)))) #t]
+               [else
+                ;; Estimate time across the weapon diameter at worker speed.
+                ;; Assume an immediate shot and no healing on the way out.
+                (define miner (canon-unit-sym w))
+                (define reach (+ (hash-ref (sc2-unit-combat-stats sym) 'ground-range)
+                                 (unit-collision-radius miner) (unit-collision-radius sym)))
+                (define seconds (/ (* 2.0 reach) (hash-ref (sc2-unit-combat-stats miner) 'speed)))
+                (define shots (add1 (floor (/ seconds (sc2-weapon-spec-period (sc2-ground-weapon sym))))))
+                (set! guard entry)
+                (>= (* shots (worker-volley-damage e sym w)) (rec-total-hp-sh w))]))
+           ;; The actual click may land on a different side of a ramp.
+           ;; Share the guard across both paths and all their bends.
+           (define (safe? x y)
+             (and (not (worker-pursuit? x y))
+                  (not (exposed? (hash-ref w 'x) (hash-ref w 'y) x y
+                                 #:include-workers? #t #:threat? blocks?))))
+           (and (safe? tx ty) (safe? (minimap-coordinate tx) (minimap-coordinate ty))))
+         (define working-exits
+           (delay (for/list ([h (in-list (safer-adj-ths-for tid thx thy))] #:when (working-line? h))
+                    (cons (hash-ref h 'x) (hash-ref h 'y)))))
          (define due-ws '())
          (define stopped-ws '())
          (define sheltered '())
+         (define waiting-at-cover '())
          (define danger-radius
            (if (ormap (lambda (e) (long-range-raid-sym? (canon-unit-sym e))) raiders-now)
                14.5
@@ -3154,9 +3192,19 @@
                 ;; A confirmed move into new fire cannot wait for the
                 ;; normal group retry, even when the new shelter is near.
                 (define active (and (not clearing?) (active-destination w tid)))
-                (define stalled-crossing? (and active in-danger-zone? (pinned? wid wv wx wy w)))
+                (define from-cover? (and active (equal? wv (hash-ref previous-departures wid #f))))
+                (define stalled-crossing?
+                  (and active (or in-danger-zone? from-cover?) (pinned? wid wv wx wy w)))
+                ;; A resumed Move is subject to the same exposure test on
+                ;; every frame. A stall or new threat ends the exception.
+                (define departing?
+                  (and from-cover? (not stalled-crossing?)
+                       (not (base-under-mine-quarantine? tid))
+                       (member active (force working-exits))
+                       (can-cross? w (hash-ref w 'order-target-x) (hash-ref w 'order-target-y))))
+                (when departing? (hash-set! departures wid wv))
                 (define cut-off?
-                  (and active in-danger-zone?
+                  (and active in-danger-zone? (not departing?)
                        (route-exposed? wx wy (hash-ref w 'order-target-x) (hash-ref w 'order-target-y)
                                        #:escaping? #t)))
                 (define retry?
@@ -3193,7 +3241,7 @@
                                   (clear? x y))
                              (and (not (clear? dx-tgt dy-tgt)) (safe-exit? x y clear?))))))
                 (define due-cmd?
-                  (and retry? in-danger-zone? (or (not crossing?) stalled-crossing?)
+                  (and retry? in-danger-zone? (not departing?) (or (not crossing?) stalled-crossing?)
                        ;; A nearby idle worker has arrived. A miner with an
                        ;; active shuttle can still walk back into the raid.
                        (or cut-off? (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
@@ -3218,20 +3266,26 @@
                               (>= eff-cf 0) (>= (vector-length wv) 4)
                               (real? (vector-ref wv 2)) (real? (vector-ref wv 3))
                               (>= (- frame eff-cf) (SC2-SECONDS->FRAMES group-retry-sec))
-                              (not (set-member? safe-arrivals wid))
-                              (not (raid-point-has-enemy? wx wy danger-radius)))
+                              (not (set-member? safe-arrivals wid)))
                      (define tx (vector-ref wv 2))
                      (define ty (vector-ref wv 3))
                      (define hall (cons tx ty))
                      (define nearby? (<= (dist2d wx wy tx ty) 4.0)) ; physics: arrival radius
-                     (when (if (hash-has-key? patches-by-hall hall)
-                               (and (not in-danger-zone?)
-                                    (or (and (zero? w-ab) (not nearby?))
-                                        (and active
-                                             (or (not (member hall (force clear-halls)))
-                                                 (route-exposed? wx wy tx ty)))))
-                               (and (zero? w-ab) nearby?))
-                       (set! sheltered (cons w sheltered))))
+                     (define quiet? (not (raid-point-has-enemy? wx wy danger-radius)))
+                     (cond
+                       [(hash-has-key? patches-by-hall hall)
+                        (when (and quiet? (not in-danger-zone?)
+                                   (or (and (zero? w-ab) (not nearby?))
+                                       (and active
+                                            (or (not (member hall (force clear-halls)))
+                                                (route-exposed? wx wy tx ty)))))
+                          (set! sheltered (cons w sheltered)))]
+                       [(and (zero? w-ab) nearby?)
+                        ;; Include the exposed side in the group route check.
+                        ;; Pursued stragglers outside the line have their own exit.
+                        (when (or quiet? in-danger-zone?)
+                          (set! waiting-at-cover (cons w waiting-at-cover)))
+                        (when quiet? (set! sheltered (cons w sheltered)))]))
                    (when due-cmd?
                      ;; A gather changes the worker's collision behavior.
                      ;; Keep its actual patch while the route is safe, even
@@ -3357,7 +3411,30 @@
                          #:do [(define ready (filter (lambda (w) (clear? w pt)) side))]
                          #:when (pair? ready))
                 (cons ready pt))]))
-         (define (dispatch-escape! due-ws dst-xy suffix)
+         ;; Avoid peeling off a few workers and drawing fire into the
+         ;; rest of the line. Wait until most can leave together.
+         (define (together? group)
+           (and (pair? group) (pair? (cdr group)) (> (* 2 (length group)) (length local-ws))))
+         (define (leave-shelter ws)
+           (define pressure
+             (for/sum ([e (in-list (vector-ref bmeta 6))]
+                       #:do [(define sym (canon-unit-sym e))]
+                       #:when (and (worker-combat-threat? e sym)
+                                   (sc2-unit-can-attack-ground? sym)
+                                   (not (sc2-unit-is-flying-sym? sym))))
+               (sc2-unit-on-field-supply sym)))
+           (and (together? ws) (< (length ws) pressure)
+                (not (base-under-mine-quarantine? tid))
+                (let-values ([(x y) (worker-group-origin home-grid ws)])
+                  (define pursuit? (make-intercept-check (canon-unit-sym (car ws))
+                                                         (vector-ref bmeta 6) x y group-retry-sec))
+                  (for/or ([pt (in-list (force working-exits))]
+                           #:do [(define tx (car pt)) (define ty (cdr pt))]
+                           #:when (and (> (dist2d x y tx ty) SC2-BASE-RESOURCE-RADIUS)
+                                       (not (and pursuit? (pursuit? tx ty)))))
+                    (define ready (filter (lambda (w) (can-cross? w tx ty)) ws))
+                    (and (together? ready) (cons ready pt))))))
+         (define (dispatch-escape! due-ws dst-xy suffix #:from-cover? [from-cover? #f])
            (define-values (on-vp-ws off-vp-ws)
              (partition selectable? due-ws))
            (define nd (exact->inexact (length due-ws)))
@@ -3379,7 +3456,11 @@
              (or (and (pair? (cdr ws))
                       (base-under-mine-quarantine? tid)
                       (mine-escape-groups ws wcx wcy thx thy))
-                 (escape-groups ws dst-xy)))
+                 (if from-cover?
+                     ;; The two possible clicks were checked for each tag.
+                     (if (together? ws)
+                         (list (cons ws dst-xy)) '())
+                     (escape-groups ws dst-xy))))
            (define groups (and on-vp-imminent? (plans on-vp-ws)))
            (cond
              [(pair? groups)
@@ -3398,6 +3479,8 @@
                 (define tx (cadr group))
                 (define ty (cddr group))
                 (for ([ewid (in-list evac-tags)])
+                  (when from-cover?
+                    (hash-set! departures ewid (vector tid frame tx ty)))
                   (set! out-raid-commits (cons (vector ewid tid tx ty) out-raid-commits)))
                 (set! out-intents
                       (cons (make-mld-intent
@@ -3424,6 +3507,10 @@
              (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy sheltered
                                   #:raiders raiders-now #:pursuers (vector-ref bmeta 6)
                                   #:from-shelter? #t))
+           (unless target
+             (define escape
+               (and (pair? waiting-at-cover) (leave-shelter waiting-at-cover)))
+             (when escape (dispatch-escape! (car escape) (cdr escape) "-resume" #:from-cover? #t)))
            (when target
              (define ready
                (for/list ([w (in-list sheltered)]
@@ -3664,7 +3751,11 @@
        (define (raid-pending? wid)
          (define prior (hash-ref raid-evac-worker-ht wid #f))
          (and prior (<= 0 (vector-ref prior 1) frame)
-              (< (- frame (vector-ref prior 1)) (SC2-SECONDS->FRAMES worker-retry-sec))))
+              ;; Keep the transfer check from reversing a departure that
+              ;; already passed this frame's route check outside the line.
+              ;; An uncommitted proposal never owns the observed order.
+              (or (eq? prior (hash-ref departures wid #f))
+                  (< (- frame (vector-ref prior 1)) (SC2-SECONDS->FRAMES worker-retry-sec)))))
        (define escapes (worker-escapes step-fp map-grids workers effects ret-wht available? proposed
                                        #:coordinate minimap-coordinate
                                        #:patches step-mps #:halls ready-gnd-ths

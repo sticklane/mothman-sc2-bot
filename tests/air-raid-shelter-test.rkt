@@ -9,6 +9,7 @@
                   #:two-raiders? [two-raiders? #f] #:chase [chase #f] #:hidden? [hidden? #f] #:edge? [edge? #f]
                   #:arrive? [arrive? #f] #:power [powered? #t] #:crossfire? [crossfire? #f]
                   #:contact-gap? [gap? #f] #:receiving? [receiving? #f] #:third [third #f]
+                  #:wave [wave 0] #:guards [guards #f] #:wounded [wounded 0] #:reinforce? [reinforce? #f]
                   #:blocked? [blocked? #f] #:reopen? [reopen? #f] #:finish? [finish? #f])
   (define-values (worker hall)
     (case race [(Zerg) (values 'drone 'hatchery)] [(Terran) (values 'scv 'command-center)]
@@ -64,6 +65,7 @@
   (define arrived
     (for/list ([w (in-list workers)])
       (hash-set* w 'x (if (and edge? (= (hash-ref w 'id) 104)) 47.5 51.0)
+                 'hp (if (< (hash-ref w 'id) (+ 100 wounded)) 20 40)
                  'order-ability-id 0)))
   (define departure #f)
   (define mining? #f)
@@ -82,7 +84,14 @@
   ;; the west. Keep the workers still so any second departure is visible.
   (define (opposition f)
     (cond [(and blocked? (or (not reopen?) (< f 11132)))
-           (cons (point 535 'marine 72.0 40.0 45) enemies)]
+           (append (or guards (list (point 535 'marine 72.0 40.0 45)))
+                   (if (and reinforce? departure (>= f (+ departure 4)))
+                       (list (point 536 'marine 72.0 41.0 45)) '())
+                   (if (>= f 11052)
+                       (for/list ([i (in-range wave)])
+                         (point (+ 600 i) 'marine 36.0 (+ 36.0 (* i 0.5)) 45))
+                       '())
+                   enemies)]
           [(and gap? (<= 11052 f 11088)) '()]
           [(and chase (>= f 11116))
            (list (hash-set* (car enemies) 'x chase 'cloak (if hidden? 1 2)))]
@@ -105,7 +114,7 @@
       (when (and finish? (> (fairplay-unit-cmd-target-x cmd) 85.0))
         (unless departure (set! departure f)))
       (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
-  (when finish? (check-true mining?))
+  (when (and finish? (not reinforce?)) (check-true mining?))
   (check-not-equal? targets '())
   targets)
 
@@ -268,6 +277,32 @@
   (check-true (reaches? (path #f #f)))
   (check-false (reaches? (path #t #f)))
   (check-true (reaches? (path #t #t))))
+
+(test-case "A surrounded group can leave temporary cover through limited fire"
+  (define guard (hash 'id 535 'type 'marine 'x 72.0 'y 40.0 'hp 45 'max-hp 45))
+  (define (crosses? guards [wave 16] [wounded 0])
+    (define path (retreat 'Zerg 'spore-crawler #:arrive? #t #:receiving? #t #:blocked? #t
+                          #:wave wave #:guards guards #:wounded wounded))
+    (check-= (caar path) 51.0 1.0)
+    (for/or ([p (in-list path)]) (< (abs (- (car p) 90.0)) 1.0)))
+  (check-true (crosses? (list guard)))
+  (check-false (crosses? (list guard) 1))
+  (check-false (crosses? (list guard) 16 6))
+  (check-true (crosses? (list guard) 16 5))
+  (check-false (crosses? (list guard (hash-set guard 'id 536))))
+  (check-false (crosses? (list (hash-set guard 'type 'hellion))))
+  (check-false (crosses? (list (hash-set guard 'buffs '(stimpack))))))
+
+(test-case "A confirmed departure continues past one guard and turns for a second"
+  (define (turns-back? reinforce?)
+    (define path
+      (retreat 'Zerg 'spore-crawler #:arrive? #t #:receiving? #t #:finish? #t
+               #:blocked? #t #:wave 16 #:reinforce? reinforce?))
+    (define crossing (memf (lambda (p) (> (car p) 85.0)) path))
+    (check-not-false crossing)
+    (for/or ([p (in-list (cdr crossing))]) (< (car p) 75.0)))
+  (check-false (turns-back? #f))
+  (check-true (turns-back? #t)))
 
 (test-case "A sheltered group finishes the crossing and mines while the Banshee stays"
   (define path (retreat 'Zerg 'spore-crawler #:arrive? #t #:receiving? #t #:finish? #t))
