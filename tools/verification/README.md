@@ -44,6 +44,37 @@ The proof shows that either admission path preserves the bound on each previousl
 
 [Field exchange tests](../../tests/field-exchanges-test.rkt) exercise the scheduler over three minutes of two to five concurrent fights, with and without pending work, balanced and unequal priorities, and a burst of emergency visits. They check both camera gaps and time between visits to each individual location.
 
+## Lock On and command delivery
+
+The production planner can start a Cyclone tether and its full cooldown when it proposes a cast. In the smallest example, the bot proposes Lock On against target 31. The command never leaves the planner. The tracker immediately reports target 31 with 135 loops of cooldown. That can change the next movement order on another camera visit.
+
+Run the comparison in a test snapshot with Racket and Lean. The first command reports differences. The second exits with a failure on any difference. Until the tracker changes, expect the strict check to fail.
+
+```sh
+racket tools/verification/check-lock.rkt
+racket tools/verification/check-lock.rkt --strict
+```
+
+[LockOn.lean](LockOn.lean) defines the proposed contract for one caster and one requested target.
+
+| Current state | Evidence | Next state |
+| --- | --- | --- |
+| Any | Planner proposes a cast | Unchanged |
+| Idle | Already firing on a marked target | Watch, suppress a redundant cast |
+| Any | Caster and target in final Lock On command | Pending |
+| Pending | Intact contact, target mark and matching engagement or attack order, 1 to 8 loops after emission | Active |
+| Pending | Broken contact or 36 loops elapsed | Idle |
+| Watch | Lost mark or broken contact | Idle |
+| Active | Lost mark or broken contact | Cooling, keep any remaining cooldown |
+
+Lean proves that no sequence of proposals, automatic fire and observations can start a tether or its cooldown from idle without emission. It checks the confirmation window, pending timeout and release on lost contact. Cooling represents a record with its target cleared. The model abstracts away countdown arithmetic, camera selection and later reuse of the caster. The 8 and 36 loop windows are trial parameters.
+
+[The checker](check-lock.rkt) asks Lean for expected results and actually calls the Racket planner, observation update and tracker. It varies time, emission, target mark, caster death and four order or engagement patterns. Each case starts fresh. The emitted cases can call a tracker implementation that exports `record-cyclone-lock-issued!` with tracker, actor tag, target tag and frame. Without that hook, the two paths are indistinguishable to the current planner. This comparison covers observable state after one observation. It cannot establish equivalence for every trace.
+
+The planner at 79d919f30d48 disagreed in 218 of 224 constructed cases, including all 112 dropped proposals. These cases deliberately stress the boundary. They do not measure incidence in games. An experimental implementation agreed on all cases. Across 13 paired multi-front drills with matched starts, it improved accepted manual casts from 6 to 13 out of 29 attempts per build. It won 33 of 52 positions against 34 for control. The sample includes repeated starts. Keep the experimental movement and suppression changes out of play until tested separately.
+
+A target mark does not identify its owner. In 793 archived manual requests with follow-up observations, 66 of 94 accepted casts and none of 699 rejected ones had both a matching caster and a marked target within the next two four-loop observations. Check direct action results before relying on this proxy. A missing observation can hide a successful cast.
+
 ## Design and next step
 
 [Anthropic's Rattle](https://github.com/anthropics/rattle) uses contracts and proofs in [AnTT](https://github.com/anthropics/rattle/tree/main/antt). It is an unmaintained research preview. [Anthropic and Theorem](https://www.anthropic.com/research/formal-verification) separately used existing tests to specify safety properties under explicit assumptions. Here a real controller test motivates the contract, Racket supplies the priority order, and [Lean checks the proof](https://lean-lang.org/doc/reference/latest/ValidatingProofs/).
