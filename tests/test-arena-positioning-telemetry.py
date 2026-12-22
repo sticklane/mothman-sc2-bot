@@ -42,6 +42,33 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.arena = _load_arena_module()
 
+    def test_replay_origin_keeps_map_axes_and_checks_the_actual_structure(self):
+        a = self.arena
+        spec = a.SkirmishSpec("contact", "Protoss", "Terran", "replay contact",
+                              [("nexus", 1, 0, 0)], [("marine", 1, -7, 3)],
+                              map="Replay.SC2Map", terrain="natural-expand",
+                              replay_origin=[117.5, 28.5])
+        terrain = a.MapTerrainAnalyzer.__new__(a.MapTerrainAnalyzer)
+        terrain.w = terrain.h = 180
+        terrain.snap_pathable = lambda x, y, **_: (x, y)
+        terrain.sites = {"natural-expand": a.ArenaSite("natural-expand", 120, 60)}
+        self.assertFalse(a.validate_scenarios([spec]))
+        self.assertEqual(terrain.resolve_spawn_point(spec, "marine", -7, 3), (110.5, 31.5))
+        site = terrain.scenario_site(spec)
+        nexus = _mk_proto_unit(a.UNIT_IDS["nexus"], 117.5, 28.5)
+        self.assertFalse(a.formation_check(spec, site, [nexus], [])["displaced"])
+        nexus.pos.x += 5
+        self.assertTrue(a.formation_check(spec, site, [nexus], [])["displaced"])
+        spec.replay_origin = [181, 95]
+        with self.assertRaises(ValueError):
+            terrain.scenario_site(spec)
+        for invalid in ([True, 9], [0, 1], [42], ["x", "y"]):
+            spec.replay_origin = invalid
+            self.assertTrue(a.validate_scenarios([spec]))
+        spec.replay_origin = [20, 20]
+        spec.map = ""
+        self.assertTrue(a.validate_scenarios([spec]))
+
     def test_surviving_hp_loss_ignores_dead_units_and_later_summons(self):
         units = [
             types.SimpleNamespace(tag=1, health=55, shield=10),

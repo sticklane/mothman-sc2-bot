@@ -680,6 +680,27 @@
                       (cons (rec-x hall hx) (rec-y hall hy)))))]
          [else #f])))
 
+(define (remember-forward-cargo! reg fp home-xy home-breach? previous-cargo)
+  (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
+  ;; Once the first passenger lands, the ship is no longer detached.
+  ;; Retain its mission only for passengers continuously aboard that ship.
+  (cond
+    [(or home-breach? (null? (frame-perception-ally-transports fp)))
+     (hash-remove! v-sweep-ht 'forward-cargo)]
+    [else
+     (define cargo (make-hasheqv))
+     (for ([u (in-list (frame-perception-ally-transports fp))]
+           #:when (pair? (hash-ref u 'passengers '())))
+       (define tag (or (hash-ref u 'id #f) (hash-ref u 'tag 0)))
+       (when (eq? (squad-registry-owner-of reg tag) 'detectors-support)
+         (define outbound? (squad-registry-drop-objective reg fp u (car home-xy) (cdr home-xy)))
+         (for ([passenger (in-list (hash-ref u 'passengers))] #:when (hash? passenger))
+           (define t (or (hash-ref passenger 'id #f) (hash-ref passenger 'tag 0)))
+           (when (and (exact-positive-integer? t)
+                      (or outbound? (equal? tag (hash-ref previous-cargo t #f))))
+             (hash-set! cargo t tag)))))
+     (hash-set! v-sweep-ht 'forward-cargo cargo)]))
+
 (define (squad-registry-tags-for reg squad-id)
   (sort
    (for/list ([(t sid) (in-hash (squad-registry-tag-owner reg))]
@@ -5315,9 +5336,13 @@
     (for/sum ([ee (in-list eligible-entries)])
       (if (and (not (recon-only-entry? ee)) (hash-ref HARASS-CANDIDATE-SYMS (fp-entry-sym ee) #f)) 1 0)))
   (define cur-harass-sup 0.0)
+  (define raid-member #f)
   (for ([(t sid) (in-hash (squad-registry-tag-owner reg))])
     (when (or (eq? sid 'harass-prong-a) (eq? sid 'harass-prong-b))
       (define ee (hash-ref alive-map t #f))
+      (when (and ee (eq? sid 'harass-prong-a)
+                 (or (not raid-member) (< t (fp-entry-tag raid-member))))
+        (set! raid-member ee))
       (when ee (set! cur-harass-sup (fl+ cur-harass-sup (fp-entry-sup ee))))))
 
   (define home-has-stealth-threat?
@@ -5969,6 +5994,20 @@
   (for ([vt (in-list (hash-keys viper-consume-ht))])
     (unless (hash-has-key? alive-map vt)
       (hash-remove! viper-consume-ht vt)))
+  ;; A detached delivery can have a destination before its crew has a
+  ;; raid squad. Follow actual passenger tags through a staggered unload.
+  (define previous-cargo (hash-ref v-sweep-ht 'forward-cargo #hasheqv()))
+  (define (landed-raider? ee)
+    (define carrier (hash-ref previous-cargo (fp-entry-tag ee) #f))
+    (define ship (and carrier (hash-ref alive-map carrier #f)))
+    (and ship (not home-breach?)
+         (eq? (squad-registry-owner-of reg carrier) 'detectors-support)
+         (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                       (fp-entry-x ship) (fp-entry-y ship)) 12.0) ; physics: drop radius
+         (for/or ([hall (in-list (frame-perception-enemy-ths fp))])
+           (and (not (enemy-rec-flying? hall))
+                (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                              (rec-x hall) (rec-y hall)) 22.0))))) ; physics: raid perimeter
   (define raid-tr-ht
     (hash-ref! v-sweep-ht 'raid-transport-tags (lambda () (make-hasheqv))))
   (for ([kt (in-list (hash-keys raid-tr-ht))])
@@ -6478,10 +6517,17 @@
               (not near-main-escort-prism?)
               (pair? base-pts)
               (fl> (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) 32.0) ; physics: >32.0t forward drop/flank warp zone
-              (for/or ([(tr-t tr-sid) (in-hash raid-tr-ht)])
-                (define tr-e (hash-ref alive-map tr-t #f))
-                (and tr-e (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (fp-entry-x tr-e) (fp-entry-y tr-e)) 12.0) ; physics: 12.0t drop/prism radius
-                     tr-sid))))
+              (or (and (landed-raider? ee)
+                       ;; Do not merge separate landings across the map.
+                       (or (not raid-member)
+                           (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                                         (fp-entry-x raid-member) (fp-entry-y raid-member))
+                                 CONVOY-LINK-DIST-TILES))
+                       'harass-prong-a)
+                  (for/or ([(tr-t tr-sid) (in-hash raid-tr-ht)])
+                    (define tr-e (hash-ref alive-map tr-t #f))
+                    (and tr-e (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (fp-entry-x tr-e) (fp-entry-y tr-e)) 12.0) ; physics: 12.0t drop/prism radius
+                         tr-sid)))))
        (cond
          [(unit-staging-hold? ee)
           (assign-tag! reg tag 'reinforce-staging frame)]
@@ -6490,6 +6536,8 @@
          [(or skirmish-mode? near-main-escort-prism?)
           (assign-tag! reg tag 'main-army frame)]
          [near-raid-prong
+          (when (and (not raid-member) (eq? near-raid-prong 'harass-prong-a))
+            (set! raid-member ee))
           (assign-tag! reg tag near-raid-prong frame)]
          [(and pre10m-bypass-raider-window?
                (macro-tactical-intent-harass-enabled? intent)
@@ -10357,9 +10405,14 @@
                (define new-latched?
                  (cond
                    [prev-latched?
-                    ;; Hold retreat latch until BOTH dist >= 24.0t AND >= 64f mode dwell satisfied!
-                    (not (and exit-clear?
-                              (>= (- frame prev-lf) HARASS-MODE-MIN-DWELL-FRAMES)))]
+                    ;; During a staggered landing the first fighter can be
+                    ;; outmatched. Reassess when the rest arrive in person.
+                    ;; Keep the ordinary dwell and every active threat veto.
+                    (not (and (>= (- frame prev-lf) HARASS-MODE-MIN-DWELL-FRAMES)
+                              (or exit-clear?
+                                  (and (not enter-trig?)
+                                       (within-worker-focus-limit? def-ratio)
+                                       (ormap landed-raider? ents)))))]
                    [else
                     ;; Enter retreat immediately when >=1.15x defenders arrive or <=11.0t lethal danger!
                     (and enter-trig?
@@ -14624,6 +14677,7 @@
 
   (define views (reverse views-rev))
   (verify-squad-partition-disjoint! reg views)
+  (remember-forward-cargo! reg fp home-xy home-breach? previous-cargo)
 
   (define needs-det?
     (and (zero? (length (frame-perception-ally-detectors fp)))

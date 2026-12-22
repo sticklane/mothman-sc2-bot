@@ -2088,6 +2088,7 @@ class SkirmishSpec:
     two_base_setup_loop: int = 0
     p2_hall_focus_loops: int | None = None
     start_like: str = ""  # Use the observed spawn of a related paired duel.
+    replay_origin: list | None = None  # Map coordinates, offsets use the original map axes.
 
 
 @dataclass
@@ -2125,7 +2126,9 @@ def formation_check(scen, site, ours, theirs):
                 distance = min(math.dist((u.pos.x, u.pos.y), xy) for xy in targets)
                 # Allow normal packing around a shared spawn point. A unit
                 # more than a local fight away can no longer join its group.
-                if distance > 12:
+                # A snapped objective at another expansion invalidates
+                # replay geometry even if it remains within fighting range.
+                if distance > (1 if scen.replay_origin and u.unit_type in STRUCTURE_IDS else 12):
                     errors.append(dict(side=side, unit_type=u.unit_type, x=u.pos.x, y=u.pos.y,
                                        distance=round(distance, 2)))
     return dict(center=[site.cx, site.cy], displaced=errors)
@@ -4117,6 +4120,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             breach_mining=sc.get("breach_mining", False),
             breach_hold=sc.get("breach_hold", False),
             breach_anchor=sc.get("breach_anchor"),
+            replay_origin=sc.get("replay_origin"),
             p2_breach=sc.get("p2_breach"),
             p2_raid_secondary=sc.get("p2_raid_secondary", ""),
             p2_raid_target=sc.get("p2_raid_target", ""),
@@ -4362,6 +4366,13 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             pmin = float(s.non_combat_params.get("pass_score_min", 70.0))
             if pmin <= 0.0 or pmin > 100.0:
                 errs.append(f"{s.id}: non_combat_params.pass_score_min={pmin} out of (0, 100]")
+        if s.replay_origin is not None:
+            if (not s.map or s.terrain not in ("open", "natural-expand")
+                    or s.scoring_mode != "combat" or s.use_main_base or s.use_p2_main_base
+                    or s.breach_anchor or s.fights or s.non_combat_params.get("p2_natural")
+                    or not isinstance(s.replay_origin, list) or len(s.replay_origin) != 2
+                    or not all(type(v) in (int, float) and 0 < v < 512 for v in s.replay_origin)):
+                errs.append(f"{s.id}: replay_origin needs a fixed map and one combat site with two coordinates")
         if s.map and not s.map.endswith(".SC2Map"):
             errs.append(f"{s.id}: map override {s.map!r} must end with '.SC2Map'")
         if s.use_main_base and s.use_p2_main_base:
@@ -5514,6 +5525,13 @@ def run_host_driver(args: argparse.Namespace) -> int:
         s for s in matched_specs
         if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
     ]
+    fixed = [s for s in matched_specs if s.replay_origin is not None]
+    if fixed:
+        errors = validate_scenarios(matched_specs)
+        if errors:
+            raise ValueError(errors[0])
+        if args.mode != "duel":
+            raise ValueError("replay_origin requires --mode duel")
     if raids:
         if args.mode != "duel" or opp_mode != "dummy":
             raise ValueError("structure raids and shield overrides require --mode duel --opponent dummy")
@@ -6712,6 +6730,11 @@ class MapTerrainAnalyzer:
         return site, mtags, mpos
 
     def scenario_site(self, scen):
+        if scen.replay_origin is not None:
+            x, y = scen.replay_origin
+            if not (0 < x < self.w and 0 < y < self.h):
+                raise ValueError(f"{scen.id}: replay origin outside map")
+            return ArenaSite(scen.terrain, x, y)
         site = self.sites.get(scen.terrain) or self.sites["open"]
         if getattr(self, "_formation_spec", None) is scen:
             return self._formation_site
@@ -10318,7 +10341,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         ):
                                             if scen.fights:
                                                 dstate["concurrent"].start(p1u, p2u, gl, obs.raw_data.units)
-                                            if open_formation(scen):
+                                            if scen.replay_origin is not None or open_formation(scen):
                                                 dstate["formation_check"] = formation_check(
                                                     scen, _site_for_scen(scen), p1u, p2u
                                                 )

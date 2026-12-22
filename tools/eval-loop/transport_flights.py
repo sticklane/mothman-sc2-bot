@@ -24,7 +24,7 @@ OFFSETS = {"far": (-4, 5), "near": (3, 3), "intercept": (2, -4),
            "covered": (-2, 5), "marine": (-4, -4), "queen": (-5, 3)}
 
 
-def build(out, shifted=False):
+def build(out, shifted=False, *, landing=False):
     path = Path(__file__).resolve().parents[1] / "arena-scenarios.json"
     source = json.loads(path.read_text())["scenarios"]
     rows = []
@@ -40,6 +40,17 @@ def build(out, shifted=False):
         rows.append(dict(original, id="flight-" + name + suffix, description="Loaded transport approach " + name,
                          max_loops=372, fast_core=False, p2_units=units,
                          p1_loaded_transports=[dict(transport, dx=distance + dx, dy=dy)]))
+    if landing:
+        if not shifted:
+            raise ValueError("landing controls use the shifted entry")
+        marine, = [row for row in rows if row["id"] == "flight-marine-offset"]
+        workers, defender = marine["p2_units"]
+        rows = [marine]
+        for name, n, x, y in (("pair", 2, 18, -4), ("near", 1, 8, -1),
+                              ("none", 0, 0, 0), ("pack", 4, 18, 0),
+                              ("left", 1, 15, -7), ("rear", 1, 15, 6)):
+            guards = [[defender[0], n, x, y]] if n else []
+            rows.append(dict(marine, id="entry-" + name, p2_units=[workers, *guards]))
     out.mkdir(exist_ok=True, parents=True)
     (out / "cases.json").write_text(json.dumps(dict(schema_version=3, scenarios=rows)))
     starts = {r["id"]: [33.5, 138.5] for r in rows}
@@ -48,7 +59,8 @@ def build(out, shifted=False):
 
 def measure(game):
     start = game["start"]
-    result = dict(id=game["name"], boost=None, first_exit=None, empty=None, ship_lost=None)
+    result = dict(id=game["name"], boost=None, first_exit=None, empty=None, ship_lost=None,
+                  first_worker_order=None, first_defender_order=None)
     for tick in game["ticks"]:
         if tick < start:
             continue
@@ -65,7 +77,17 @@ def measure(game):
                           passengers=sorted(u.unit_type for u in ship.passengers))
         elapsed = tick - start
         own = {u.tag: u for u in units if u.alliance == 1}
-        for passenger in cargo:
+        # Only a current, targeted attack against an observed unit counts.
+        # The order can persist across observations and does not prove a hit.
+        foes = {u.tag: u.unit_type for u in units if u.alliance == 4}
+        for passenger in sorted(cargo):
+            orders = getattr(own.get(passenger), "orders", ())
+            if orders and orders[0].ability_id in (23, 3674):
+                target_type = foes.get(orders[0].target_unit_tag)
+                if target_type in (45, 84, 104) and result["first_worker_order"] is None:
+                    result["first_worker_order"] = elapsed
+                if target_type in (74, 126) and result["first_defender_order"] is None:
+                    result["first_defender_order"] = elapsed
             if passenger in own and result["first_exit"] is None:
                 pos = own[passenger].pos
                 result.update(first_exit=elapsed, exit_to_hall=round(math.dist((pos.x, pos.y), target), 2))
@@ -105,11 +127,11 @@ def review(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["build", "shift", "review"])
+    parser.add_argument("action", choices=["build", "shift", "landing", "review"])
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()
-    if args.action in ("build", "shift"):
-        build(args.folder, args.action == "shift")
+    if args.action != "review":
+        build(args.folder, args.action != "build", landing=args.action == "landing")
     else:
         for report in review(args.folder):
             print(json.dumps(report))

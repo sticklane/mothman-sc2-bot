@@ -3952,3 +3952,27 @@ PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python python3 -B tools/eval-loop/transpo
 The six layouts vary cargo, distance and anti-air coverage. Release starts with passengers already aboard. Times are the first observed game loop relative to release. Boost requires the speed buff. A passenger exit requires the original passenger tag on the map. Empty cargo and ship disappearance are recorded separately. Exit distance is measured to the enemy town hall, which can be several tiles from the workers. Examine both worker kills and the whole trade. Clearing an armed defender can matter more than landing close to workers. Check ship health, cargo and start coordinates across trials. A seed fixes the intended geometry but loading can move the transport.
 
 Check the ship's actual squad and objective before changing a route. A loaded rescue near a battle needs a safe release. An isolated delivery can have a distant goal before the local worker line is visible. The fleet planner can propose orders for more transports than can act. Test a rejected proposal, an issued command and an observed effect separately. During setup the duel proxy can discard commands after the bot has emitted them.
+
+### Check the handoff after landing
+
+Run the transport commands above with `landing` in place of `build`. Hold the Marine cargo and entry angle fixed while varying the defenders. Keep the original approach from the six departure drills as another comparison. Check the first fighter, the arrival that changes the local balance and the last passenger. First worker and defender orders refer to the first observed targeted attack by an original passenger. The defenders in these layouts are Stalkers and Queens. An attack order alone cannot establish a hit. Record ships that turned back with the passengers separately from failed attacks on the ground.
+
+### Reconstruct a defense at the replay coordinates
+
+A map can have two plausible natural expansions. Use `replay_origin` in a single combat drill with a fixed map and open or natural terrain to place both armies relative to a recorded location. Offsets follow the map axes. Check actual spawn locations in the captures because SC2 can separate overlapping units. The arena flags structures displaced more than one tile and units displaced more than twelve tiles from the nearest requested spawn of their type.
+
+For PvT replay 5221244, set BUILD to a frozen bot and OUT to a fresh directory. From the repository root run
+
+```bash
+arena="$HOME/sc2-local-arena"
+python3 -B tools/eval-loop/natural_defense.py "$OUT" --replay "$arena/replay-review-867078a6/5221244.SC2Replay"
+python3 -B tools/sc2-tactics-arena.py --scenarios "$OUT/cases.json" --validate
+python3 -B tools/sc2-tactics-arena.py --repo-dir "$BUILD" --arena-dir "$arena" \
+  --maps-dir "$arena/maps" --map MagannathaAIE_v2.SC2Map --mode duel --opponent dummy \
+  --suite all --race all --step-size 4 --duel-seed 1155284125 --workers 2 \
+  --start-file "$OUT/starts.json" --scenarios "$OUT/cases.json" --capture-inputs \
+  --out "$OUT/result.json" --stream-jsonl "$OUT/results.jsonl" --save-replays-dir "$OUT/replays"
+python3 -B tools/eval-loop/natural_defense.py "$OUT" --score-report "$OUT/result.json"
+```
+
+The drill starts with 17 attackers and six defenders observed at loop 15120. Four additional defender positions are estimates. Two Tanks start sieged in positions observed at 15360. The controls move only the defenders or remove only the Tanks. The dummy uses its own orders. Starting health and weapon cooldowns use arena defaults. Sentries and High Templars start with 75 energy. Check `evidence.json` for the reconstruction. Compare accepted spell orders, actual damage and objective survival separately. The optional summary score assigns 50 points for keeping the Nexus, 20 for keeping the Warp Gate, 20 for the fraction of defender value retained and 10 for the fraction of attacking value removed. These weights express a preference for saving the base. They have no Elo calibration.

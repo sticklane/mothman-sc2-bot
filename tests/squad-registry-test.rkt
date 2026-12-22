@@ -102,6 +102,45 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "A forward drop belongs to the raid only after confirmed disembarkation"
+     (define (run defenders #:reset? [reset? #f] #:home? [home? #f] #:unrelated? [unrelated? #f])
+       (define reg (make-squad-registry))
+       (define x (if home? 34.0 130.0))
+       (define ship (mk-unit 'medivac x 120))
+       (define crew (mk-many 'marine 8 x 120 1.0))
+       (define replacement (mk-unit 'marine x 120))
+       (define base (list (mk-bldg 'command-center 32 120)))
+       (define target (list (mk-bldg 'nexus 144 120)))
+       (define foes (append (mk-many 'probe 12 141 118 1.0)
+                            (mk-many 'stalker defenders 135 120 1.0)))
+       (define intent
+         (make-default-macro-tactical-intent
+          #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+          #:primary-objective-xy '(144.0 . 120.0) #:defend-bases-xy '((32.0 . 120.0))))
+       (define (step n)
+         (define cargo (drop crew n))
+         (define allies
+           (cons (hash-set* ship 'passengers cargo 'cargo-space-taken (length cargo))
+                 (if (and unrelated? (> n 0)) (list replacement) (take crew n))))
+         (define-values (views _a _b)
+           (step-squad-registry!
+            reg (build-frame-perception (+ 200 (* 16 n)) allies base foes target
+                                        #:race 'Terran #:supply-used 10 #:supply-cap 15)
+            #f intent))
+         (define (sid u) (squad-registry-owner-of reg (hash-ref u 'id)))
+         (define raid (findf (lambda (s) (eq? (squad-view-id s) 'harass-prong-a)) views))
+         (list (map sid (cdr allies)) (and raid (squad-view-state raid))))
+       (step 0)
+       (when reset? (reset-squad-registry! reg))
+       (if (or reset? home? unrelated?) (step 1)
+           (for/list ([n (in-range 1 9)]) (step n))))
+     (define wave (run 1))
+     (check-equal? (first wave) '((harass-prong-a) retreat))
+     (check-equal? (last wave) (list (make-list 8 'harass-prong-a) 'commit))
+     (check-eq? (second (last (run 4))) 'retreat)
+     (for ([r (in-list (list (run 1 #:reset? #t) (run 1 #:home? #t) (run 1 #:unrelated? #t)))])
+       (check-false (member 'harass-prong-a (first r)))))
+
    (test-case "Reassess the first contact of a march while retaining an ongoing commitment"
      (define (contact count [engaged? #f])
        (define reg (make-squad-registry))
