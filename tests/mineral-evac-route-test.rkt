@@ -2,7 +2,7 @@
 
 (require racket/list rackunit rackunit/text-ui
          "../lib/bot-runtime.rkt"
-         (only-in "../lib/fairplay/human-attention-controller.rkt" current-attention-observer)
+         (only-in "../lib/fairplay/human-attention-controller.rkt" current-attention-observer reset-human-attention-controller!)
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/perception/worker-route.rkt"
@@ -439,6 +439,24 @@
      (check-true (near? (hash-ref first-moves 105) 35.0 104.0))
      ;; A worker beyond trigger range keeps its original clear route.
      (check-true (near? (hash-ref first-moves 111) 90.0 40.0)))
+   (test-case "Two exits include the outside miner when the entire flank can take its route"
+     (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 34.5 'y 40.5 'hp 90 'max-hp 90))
+     (define (spread rt frame obs)
+       (hash-update obs 'ally-units
+                    (lambda (ws)
+                      (for/list ([w ws] [i (in-naturals)])
+                        (hash-set* w 'x (+ 33.0 (modulo i 4)) 'y (+ 39.0 (quotient i 4)))))))
+     ;; The eastern crossing is open to only three of the four northern
+     ;; workers. A single click toward the northern hall takes all four.
+     (define groups '())
+     (define (record cmd)
+       (define tags (filter (lambda (tag) (<= 100 tag 111)) (fairplay-unit-cmd-unit-tags cmd)))
+       (when (and (pair? tags) (< (length groups) 2))
+         (set! groups (cons (cons (sort tags <) (fairplay-unit-cmd-target-y cmd)) groups))))
+     (escape-orders #f #:pack (list mine) #:third? #t #:home detour #:observe spread #:wire record)
+     (check-equal? (sort (append-map car groups) <) (range 100 112))
+     (check-true (for/or ([g groups])
+                   (and (equal? (car g) '(108 109 110 111)) (> (cdr g) 100.0)))))
    (test-case "Workers straddling a buried Mine leave on their own side"
      (define mine (hash 'id 310 'type 'widow-mine-burrowed 'x 35.0 'y 40.0 'hp 90 'max-hp 90))
      (define moved (make-hasheqv))
@@ -610,9 +628,14 @@
      (check-true (near? (car pts) 90.0 40.0))
      (check-true (and turned (< first-order turned (+ first-order 48)))))
    (test-case "Leave a temporary escape when the crossing opens before the group retry"
-     (for ([mining? '(#t #f)])
+     (for ([mining? '(#t #f #t)] [remote? '(#f #f #t)])
        (define sent #f)
        (define redirected #f)
+       (define checked? #f)
+       (define (inspect frame x y ready? intents explicit orders sync tours result)
+         (when (and remote? sent (= frame (+ sent 12)))
+           (set! checked? #t)
+           (check-false (for/or ([bid explicit]) (eq? (camera-bid-region-id bid) 'raid-evac)))))
        (define cannon
          (hash 'id 450 'type 'photon-cannon 'build-progress 1.0 'x 61.0 'y 40.0))
        (define (observe rt f obs)
@@ -622,6 +645,11 @@
            (unless sent (set! sent (vector-ref prior 1)))
            (when (and (not redirected) (= (vector-ref prior 2) 90.0))
              (set! redirected (vector-ref prior 1))))
+         ;; An optional shortcut can wait for the next visit to the miners.
+         (when (and sent remote? (memv (- f sent) '(12 20)))
+           (define cx (if (= (- f sent) 12) 90.0 35.0))
+           (reset-human-attention-controller! (rt-attention-controller rt)
+                                              #:initial-cam-x cx #:initial-cam-y 40.0))
          ;; Keep the corridor guarded for the first two observations after
          ;; the temporary move. Echo only orders confirmed on the wire.
          (hash-set* obs
@@ -639,7 +667,10 @@
                           (hash-set* w 'order-ability-id 16 'order-target-x (vector-ref cmd 2)
                                      'order-target-y (vector-ref cmd 3))
                           w))))
-       (define pts (escape-orders 30.0 #:observe observe))
+       (define pts
+         (parameterize ([current-attention-observer inspect])
+           (escape-orders 30.0 #:observe observe)))
+       (when remote? (check-true checked?))
        (check-false (near? (car pts) 90.0 40.0))
        (check-not-false (ormap (lambda (p) (near? p 90.0 40.0)) (cdr pts)))
        (check-true (and sent redirected (<= (+ sent 12) redirected)))

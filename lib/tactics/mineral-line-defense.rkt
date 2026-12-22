@@ -3095,6 +3095,12 @@
          (define transfer-open?
            (delay (and (member dst-xy (force clear-halls))
                        (hash-has-key? patches-by-hall dst-xy))))
+         (define (selectable? w)
+           (and vp-fix-raid?
+                (in-viewport-box? eff-cam-x eff-cam-y
+                                  (safe-fl (hash-ref w 'x thx) thx)
+                                  (safe-fl (hash-ref w 'y thy) thy)
+                                  22.0 15.0)))
          (define due-ws '())
          (define stopped-ws '())
          (define sheltered '())
@@ -3134,7 +3140,11 @@
                 (define retry?
                   (and (not clearing?)
                        (or cut-off?
+                           ;; A newly clear mining route can improve a safe
+                           ;; escape. Use the current view for an early turn.
+                           ;; Keep urgent visits for a cut-off or stalled move.
                            (and active in-danger-zone?
+                                (or stalled-crossing? (selectable? w))
                                 (not (hash-has-key? patches-by-hall active))
                                 (force transfer-open?)
                                 (not (move-exposed? wx wy dx-tgt dy-tgt)))
@@ -3255,12 +3265,29 @@
            (define occupied? (worker-pursuit? (car target) (cdr target)))
            (define-values (direct exposed)
              (if occupied? (values '() workers) (partition (lambda (w) (clear? w target)) workers)))
-           (define alternate (and (pair? exposed) (escape-destination exposed target)))
-           ;; Keep rejected workers out of the original batch.
-           (define split
-             (if (and alternate (not (equal? alternate target)))
-                 (filter (lambda (w) (clear? w alternate)) exposed)
-                 '()))
+           (define second (and (pair? exposed) (escape-destination exposed target)))
+           (define-values (ready blocked)
+             (if (and second (not (equal? second target)))
+                 (partition (lambda (w) (clear? w second)) exposed)
+                 (values '() exposed)))
+           ;; A miner already moving on the opposite side of a hazard
+           ;; can need a retry. Do not let it shift the search origin for
+           ;; workers still waiting for their first safe click.
+           (define waiting
+             (and (pair? ready)
+                  (filter-not (lambda (w) (active-destination w tid)) blocked)))
+           (define shared
+             (and (pair? waiting)
+                  (let ([pt (escape-destination waiting)])
+                    (and pt (not (equal? pt target)) (not (equal? pt second))
+                         (safe-exit? (car pt) (cdr pt)
+                                     (lambda (x y) (not (worker-pursuit? x y)))
+                                     #:clearance? #f)
+                         (andmap (lambda (w) (clear? w pt)) ready)
+                         (andmap (lambda (w) (clear? w pt)) waiting)
+                         pt))))
+           (define alternate (or shared second))
+           (define split (if shared (append ready waiting) ready))
            (cond
              [(and (pair? direct) (pair? split))
               ;; Terrain can bend both routes around the same obstacle.
@@ -3310,14 +3337,7 @@
                 (cons ready pt))]))
          (define (dispatch-escape! due-ws dst-xy suffix)
            (define-values (on-vp-ws off-vp-ws)
-             (partition (lambda (w)
-                          (and vp-fix-raid?
-                               (in-viewport-box?
-                                eff-cam-x eff-cam-y
-                                (safe-fl (hash-ref w 'x thx) thx)
-                                (safe-fl (hash-ref w 'y thy) thy)
-                                22.0 15.0)))
-                        due-ws))
+             (partition selectable? due-ws))
            (define nd (exact->inexact (length due-ws)))
            (define wcx (/ (for/sum ([w (in-list due-ws)]) (safe-fl (hash-ref w 'x mcx) mcx)) nd))
            (define wcy (/ (for/sum ([w (in-list due-ws)]) (safe-fl (hash-ref w 'y mcy) mcy)) nd))
