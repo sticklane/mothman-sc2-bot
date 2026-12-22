@@ -4179,8 +4179,8 @@
 ;; Attribute the same observed exchange to both sides. Use live maximum
 ;; health for upgrades such as Combat Shield. A new Stim consumes health
 ;; even when enemy hits land during the very same observation interval.
-(struct contact-health (value fraction maximum stim-cost x y))
-(define (observe-contact-health entry)
+(struct contact-health (value fraction maximum stim-cost local?))
+(define (observe-contact-health entry [local? #t])
   (define sym (fp-entry-sym entry))
   (define u (fp-entry-unit entry))
   (define profile (lookup-sim-unit-profile sym))
@@ -4193,8 +4193,45 @@
           [(not (fp-stim-active? u)) 0.0]
           [(eq? sym 'marine) 10.0] ; physics: Marine Stim health cost
           [else 20.0])) ; physics: Marauder Stim health cost
-  (contact-health (sim-unit-profile-value profile) fraction maximum cost
-                  (fp-entry-x entry) (fp-entry-y entry)))
+  (contact-health (sim-unit-profile-value profile) fraction maximum cost local?))
+
+(define (tracked-fighter? entry)
+  (define sym (fp-entry-sym entry))
+  (not (or (hash-ref DETECTOR-OR-SUPPORT-SYMS sym #f)
+           (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS sym #f))))
+
+;; Both loss windows count the whole squad. A dispersed squad can have
+;; several fights and nothing at its midpoint. Scan each occupied area
+;; once. A tag inside several observation circles still earns one kill.
+(define (squad-contacts fp entries cx cy)
+  (define contacts (make-hasheqv))
+  (define (observe x y)
+    (fp-grid-for-each-within
+     (frame-perception-enemy-all-grid fp) x y 26.0 ; physics: local combat observation radius
+     (lambda (e d2)
+       (when (and (not (fp-entry-bldg? e)) (fp-entry-combat? e)
+                  (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1) ; physics: visible
+                  (not (entry-is-hallucination? e)))
+         (define close? (fl<= d2 (fl* 24.0 24.0))) ; physics: visible kill attribution radius
+         (define prev (hash-ref contacts (fp-entry-tag e) #f))
+         (when (or (not prev) (and close? (not (contact-health-local? prev))))
+           (hash-set! contacts (fp-entry-tag e) (observe-contact-health e close?)))))))
+  (cond
+    [(null? entries) (void)]
+    [(for/and ([e (in-list entries)])
+       (fl<= (dist2d cx cy (fp-entry-x e) (fp-entry-y e)) OFFBASE-DRIP-FEED-LOCAL-RADIUS))
+     (observe cx cy)]
+    [else
+     (define seen (make-hasheqv))
+     (for ([e (in-list (sort entries < #:key fp-entry-tag))]
+           #:unless (hash-has-key? seen (fp-entry-tag e)))
+       (define x (fp-entry-x e))
+       (define y (fp-entry-y e))
+       (observe x y)
+       (fp-grid-for-each-within
+        (frame-perception-ally-all-grid fp) x y OFFBASE-DRIP-FEED-LOCAL-RADIUS
+        (lambda (a _) (hash-set! seen (fp-entry-tag a) #t))))])
+  contacts)
 
 (define (contact-damage before after)
   (define drop (flmax 0.0 (fl- (contact-health-fraction before) (contact-health-fraction after))))
@@ -10772,6 +10809,8 @@
        (define p80-believed-parity
          (fl/ squad-est-val (flmax 150.0 contested-p80-val)))
 
+       (define loss-roster (delay (filter tracked-fighter? ents)))
+       (define contacts-at-fights (delay (squad-contacts fp (force loss-roster) cx cy)))
        ;; Rolling 4.0s (90f) off-base telescoping EHP+death loss tracker for early negative-slope disengage
        (define-values (squad-total-lost-4s squad-ally-lost-4s squad-dead-4s squad-enemy-lost-4s)
          (if (not (and (eq? sid 'main-army) (not skirmish-mode?)))
@@ -10783,18 +10822,9 @@
                     [prev4-events (if (vector? prev4) (vector-ref prev4 2) '())]
                     [prev4-contact? (and (vector? prev4) (>= (vector-length prev4) 4) (eq? (vector-ref prev4 3) #t))]
                     [cur4-ally (make-hasheqv)]
-                    [cur4-enemy (make-hasheqv)]
-                    [eg-4s (frame-perception-enemy-all-grid fp)])
-               (for ([ae (in-list ents)])
-                 (define asym (fp-entry-sym ae))
-                 (when (and (not (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f))
-                            (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f)))
-                   (hash-set! cur4-ally (fp-entry-tag ae) (observe-contact-health ae))))
-               (for ([ee (in-list (fp-grid-query-radius eg-4s cx cy 26.0))]) ; physics: 26.0t local enemy attrition scan
-                 (when (and (not (fp-entry-bldg? ee))
-                            (fp-entry-combat? ee)
-                            (not (entry-is-hallucination? ee)))
-                   (hash-set! cur4-enemy (fp-entry-tag ee) (observe-contact-health ee))))
+                    [cur4-enemy (force contacts-at-fights)])
+               (for ([ae (in-list (force loss-roster))])
+                 (hash-set! cur4-ally (fp-entry-tag ae) (observe-contact-health ae)))
                (define in-contact-4s?
                  (and (not own-terr?)
                       (not home-breach?)
@@ -10822,8 +10852,7 @@
                                  [cvec
                                   (define-values (_total combat) (contact-damage erec cvec))
                                   (values de (fl+ se combat))]
-                                 [(and (local-kill? etag)
-                                       (fl<= (dist2d (contact-health-x erec) (contact-health-y erec) cx cy) 24.0)) ; physics: <=24.0t visible kill attribution
+                                 [(and (contact-health-local? erec) (local-kill? etag))
                                   (values (fl+ de (fl* (contact-health-value erec) (contact-health-fraction erec))) se)]
                                  [else (values de se)]))
                              (values 0.0 0.0)))
@@ -11934,10 +11963,8 @@
        (define pf-melee-suicide-hold?
          (and raw-pf-melee-suicide? (not fortified-redirect-xy)))
 
-       ;; W50-P1-5A & W52-P0-3: Rolling 6-second (134f) local combat loss & exchange ratio tracker (#5187141, #5186383, #5186386)
-       ;; Immediately triggers batched hard-disengage ('retreat for 5.0s hysteresis) whenever a committed
-       ;; 'main-army OR 'home-defense squad (including 'defend-rush/'defend) loses >=30% local value in 6s
-       ;; at <0.50x local exchange ratio, bypassing ONLY when core Main TH is critically breached (<=10t).
+       ;; Compare confirmed kills with lost value over the rolling
+       ;; six-second window before latching an emergency withdrawal.
        (define early-wipe-disengage-active?
          (if (not (and (memq sid '(main-army home-defense)) (not skirmish-mode?)))
              #f
@@ -11951,22 +11978,11 @@
                     [prev-in-fight? (and (vector? prev-trk) (>= (vector-length prev-trk) 5) (eq? (vector-ref prev-trk 4) #t))]
                     [cur-ally-ht (make-hasheqv)]
                     [cur-combat-val
-                     (for/fold ([cv 0.0]) ([ae (in-list ents)])
-                       (define asym (fp-entry-sym ae))
-                       (if (or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
-                               (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
-                           cv
-                           (let ([uval (sim-unit-profile-value (lookup-sim-unit-profile asym))])
-                             (hash-set! cur-ally-ht (fp-entry-tag ae) uval)
-                             (fl+ cv uval))))]
-                    [eg-6s (frame-perception-enemy-all-grid fp)]
-                    [cur-enemy-ht (make-hasheqv)])
-               (for ([ee (in-list (fp-grid-query-radius eg-6s cx cy 26.0))]) ; physics: 26.0t local combat enemy tracking radius
-                 (when (and (not (fp-entry-bldg? ee))
-                            (fp-entry-combat? ee)
-                            (not (entry-is-hallucination? ee)))
-                   (define eval0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))
-                   (hash-set! cur-enemy-ht (fp-entry-tag ee) (vector eval0 (fp-entry-x ee) (fp-entry-y ee)))))
+                     (for/fold ([cv 0.0]) ([ae (in-list (force loss-roster))])
+                       (define uval (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ae))))
+                       (hash-set! cur-ally-ht (fp-entry-tag ae) uval)
+                       (fl+ cv uval))]
+                    [cur-enemy-ht (force contacts-at-fights)])
                (define in-fight-6s? (or active-combat-contact? (fl<= vanguard-enemy-dist 22.0))) ; physics: 22.0t active engagement attribution band
                (define wipe-eligible-prev-state?
                  (or (eq? prev-state 'commit)
@@ -11975,15 +11991,18 @@
                      (and (eq? sid 'main-army)
                           (eq? posture 'defend-rush)
                           (memq prev-state '(stage regroup)))))
+               ;; The first exchange can land while the squad is still
+               ;; staging. Record both sides of that trade. Only eligible
+               ;; states may start the emergency withdrawal below.
                (define-values (step-my-lost step-e-killed)
-                 (if (and (hash? prev-ally-ht) prev-in-fight? in-fight-6s? wipe-eligible-prev-state?)
+                 (if (and (hash? prev-ally-ht) prev-in-fight? in-fight-6s?
+                          (or wipe-eligible-prev-state? (eq? prev-state 'stage)))
                      (let* ([ml (for/fold ([s 0.0]) ([(utag uval) (in-hash prev-ally-ht)])
                                   (if (not (fp-ally-unit-by-tag fp utag)) (fl+ s uval) s))]
                             [tag-ek (if (hash? prev-enemy-ht)
                                         (for/fold ([s 0.0]) ([(etag erec) (in-hash prev-enemy-ht)])
-                                          (if (and (local-kill? etag)
-                                                   (fl<= (dist2d (vector-ref erec 1) (vector-ref erec 2) cx cy) 24.0)) ; physics: <=24.0t visible combat kill radius
-                                              (fl+ s (vector-ref erec 0))
+                                          (if (and (contact-health-local? erec) (local-kill? etag))
+                                              (fl+ s (contact-health-value erec))
                                               s))
                                         0.0)])
                        (values ml tag-ek))
@@ -12013,7 +12032,7 @@
                    (if (eq? (fp-entry-sym ae) 'siege-tank-sieged) (+ c 1) c)))
                (define local-e-val-6s
                  (for/fold ([ev 0.0]) ([(_etag erec) (in-hash cur-enemy-ht)])
-                   (fl+ ev (vector-ref erec 0))))
+                   (fl+ ev (contact-health-value erec))))
                (define dominant-siege-line?
                  (and (>= own-sieged-tank-cnt 3) ; physics: >=3 anchored friendly Sieged Tanks hold firing line
                       (fl>= cur-combat-val (fl* 2.0 (flmax 1.0 local-e-val-6s))))) ; physics: >=2.0x remaining army value over local enemies
