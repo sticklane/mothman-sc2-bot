@@ -921,6 +921,8 @@ def publish(root):
     verified = {r["id"]: r["verified_losses"] for r in reviewed}
     reference = pro_losses(root.parent / "eval-loop/runtime/play", root / "pro-loss-cache")
     index = {"pro": reference, "games": reviewed, "errors": errors, "coverage": coverage, "gaps": gaps}
+    from spell_review import attach
+    attach(index, files, root.parent / "eval-loop/runtime/play", root / "spell-cache")
     save(folder / "index.json", encode(index))
     save(folder / "index.html", template.replace("/*DATA*/", encode(index)))
     print(

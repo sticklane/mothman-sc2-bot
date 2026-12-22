@@ -3888,3 +3888,25 @@ Use runs with both `initialize_model` and `macro` enabled. A fresh midgame contr
 The reserve starts 13 tiles toward the attacking side. After the first Drone death, the Queens focus the visible Oracle closest to the Hatchery or attack-move to the base if neither is visible. Inspect `queen_order` for the actual target. The lowest Oracle health records the minimum observed hull health across the entire raid, excluding shields. Check deaths separately because destroyed units disappear. The five-second counts exclude the triggering death. They are null without a response or without five seconds of follow-up. A response requires a successful hit, so report the share of raids that triggered one. Positions for all Queens are for scoring only. Match attack targets against `contacts` from Protoss vision. Each contact records tag, type ID, x, y and health. Match the parallel `oracle_tags` and `oracles` lists within each frame.
 
 The replay script uses eligible PvZ games against Hatchery first since 2025, with an Oracle before 5:00. It looks for the first order before 6:00 with at least two Queens selected alone targeting an Oracle within 17 tiles of a Zerg Hatchery site already started. Selection does not prove weapon range. Offsets in `hits` are game loops relative to that order. Count only Oracle kills of Drones and deaths of Oracles within 14 tiles of the target point, up to 112 loops on either side. Keep zero offsets separate. A null contact means no matching order was found. A null hit list means follow-up was too short. An empty list means no qualifying local death. Count decoder errors separately. Pro orders can precede any casualty. Compare the preceding damage and positions before using a pro example to judge a drill.
+
+## Compare all nine matchups
+
+The production review groups perspectives by the races that played. A Random bot that rolled Zerg against Protoss belongs in ZvP. Open the histogram on the production review page, choose a matchup, then switch between damage dealt and damage received. Select spell commands to inspect target types, points and the order on the replay clock. Keep both pro perspectives in the input. Offensive kills use the opponent's casualty stream in the same replay.
+
+For a smaller offline report, run these commands in tools/eval-loop after the production review refresh. The first pass reads the archive. The second reuses its tracker facts for a more recent comparison. Change the output directory to preserve a previous result.
+
+```bash
+root="$HOME/sc2-local-arena/replay-review-867078a6"
+out="$HOME/sc2-local-arena/eval-loop/runtime/matchups"
+mkdir -p "$out"
+python3 -B matchup_gaps.py --refresh --raw "$out/tracker.jsonl" --output "$out/all" --year 2024
+python3 -B matchup_gaps.py --raw "$out/tracker.jsonl" --output "$out/recent" --year 2025
+python3 -B spell_gaps.py "$root/situations/index.json" "$out/abilities.json" --year 2024
+python3 -B spell_gaps.py "$root/situations/index.json" "$out/recent-abilities.json" --year 2025
+python3 -B matchup_report.py "$out/all/matchup-gaps.json" "$out/abilities.json" "$out/matchups.html" --recent "$out/recent/matchup-gaps.json" "$out/recent-abilities.json"
+```
+
+- The histogram weights events by game time. The offline report compares outcomes per active unit or building minute within shared enemy openings and five-minute phases. Fielding counts use fixed checkpoints and games still running. No comparison implies that a particular build must include that unit.
+- First use counts a game once per ability during the first 90 seconds from the first recorded caster type. The game must last through the window. This does not prove the caster survived, had energy or faced an appropriate target. Check the engagement and alternatives before changing the controller.
+- A spell target can be a unit, point or self. Selection gaps can sometimes be resolved using a unique caster type from the build-specific ability link. The dashboard labels these cases. A matching tracker event supports a cast or mode change. A Stasis Ward appearing on a tile does not prove anyone triggered it. A missing cast can reflect an unknown link or a same-loop mode transition. Some 2024 Shield Battery commands are unmapped. Check spell_coverage in index.json before treating zeros as evidence.
+- Cache entries retain full commands and standalone tracker events. Only orders enter the command histogram. When a replay's command stream cannot be decoded, its kills and losses remain eligible. Check the patch and map context before combining years. A replay header alone cannot identify all balance overrides.

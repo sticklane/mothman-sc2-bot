@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mothman · Matchup comparisons</title>
+<style>
+*{box-sizing:border-box}body{margin:2em auto;padding:0 16px;max-width:840px;background:#111a23;color:#f1f6fc;font:16px/1.45 system-ui}
+h1{font-size:1.65em;margin-bottom:4px}p{margin:.5em 0 1em}small,summary,label,#scope,p{color:#b5c5d7}
+nav{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:16px 0}select,input,button{background:#223445;color:inherit;border:1px solid #41566b;padding:9px;border-radius:6px;font:inherit}
+select,input[type=search]{display:block;width:100%;margin:4px 0 10px}button{cursor:pointer}button[aria-pressed=true]{background:#9ce3cf;color:#10252d;font-weight:bold}
+article{padding:12px 0;border-bottom:1px solid #344658}article div{display:grid;grid-template-columns:3em 1fr 5em;gap:8px;align-items:center;font-variant-numeric:tabular-nums;font-size:.94em}
+article small{display:block;margin:3px 0 7px}i{background:#94e7d1;border-radius:2px;height:9px}div+div i{background:#f6bd76}
+output{display:block;color:#becde0;font-size:.88em;margin-top:12px}span{text-align:right}
+</style>
+<h1>Where does play differ?</h1>
+<label>Professional games<select id="years"></select></label>
+<p id="scope"></p>
+<nav aria-label="Our race versus their race"></nav>
+<label>Compare<select id="metric"></select></label>
+<label>Find a unit, ability, target or opening<input type="search" placeholder="Oracle, Stasis Ward, SCV…" id="query"></label>
+<label><input type="checkbox" id="support" checked> At least 10 games on each side</label>
+<p id="notes"></p>
+<details><summary>How to read the comparisons</summary>
+<p>Each pair of bars uses its own scale. Rows rank by absolute rate difference multiplied by the smaller game count. Large differences can reflect distinct plans or game versions. Check the replay before assigning a cause.</p>
+<p>Combat rates compare groups with the same enemy opening and five-minute game phase, weighted by the smaller exposure in each group. Each group needs five distinct replay IDs per side. Kill credit goes to the last hit. Production and spell counts use player perspectives. Spells require a decoded selection or a unique caster type for the ability on that build. Ability orders can fail. A point on the map does not identify the unit affected.</p>
+</details>
+<output aria-live="polite"></output><main></main>
+<script>
+const cohorts=/*DATA*/;
+const labels={offense_workers:'Workers killed',defense_workers:'Workers lost to each attacker',offense_buildings:'Buildings destroyed',defense_buildings:'Buildings lost to each attacker',asset_losses:'Own units and buildings lost',fielding:'Units and buildings completed',spells:'Ability orders',targets:'Ability orders by unit target',offense_halls:'Town halls destroyed',defense_halls:'Town halls lost',offense_value:'Estimated value destroyed',defense_value:'Estimated value lost',offense_kills:'All kills',defense_kills:'All losses by attacker'}
+const el=s=>document.querySelector(s)
+cohorts.forEach((c,i)=>el('#years').add(new Option('From '+c.year+' · '+c.files.pro+' pro replays',i)))
+let match='PvZ'
+for(const a of 'PTZ')for(const b of 'PTZ'){
+ const button=document.createElement('button')
+ button.textContent=a+'v'+b
+ button.onclick=()=>{match=button.textContent;render()}
+ el('nav').append(button)
+}
+for(const [k,v] of Object.entries(labels))el('#metric').add(new Option(v,k))
+function render(){
+ const data=cohorts[+el('#years').value]
+ el('#scope').textContent='First race is ours. '+data.files.bot+' bot replays. The patches differ. Compare both periods when the sample is small.'
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.textContent===match))
+ const metric=el('#metric').value,q=el('#query').value.trim().toLowerCase(),min=el('#support').checked?10:1
+ const field=metric==='fielding',spell=['spells','targets'].includes(metric),pct=field||spell
+ const unit=metric.startsWith('defense')?'enemy attacker':metric==='asset_losses'?'unit or building':'attacker'
+ el('#notes').textContent=field?'Share of games that reached the cutoff with at least one completed by then.':spell?
+ 'Share with an order within '+data.seconds+' seconds of the first recorded caster. Only games lasting through the window count.':
+ labels[metric]+' per minute each '+unit+' was active.'
+ const rank=r=>Math.abs(r[4]-r[5])*Math.min(r[6],r[7])
+ const rows=data.rows.filter(r=>r[0]===match&&r[1]===metric&&Math.min(r[6],r[7])>=min&&
+  (r[2]+' '+r[3]).toLowerCase().includes(q)&&(r[4]||r[5])).sort((a,b)=>rank(b)-rank(a))
+ el('output').textContent=rows.length?rows.length+' comparisons':'No matching observations. Try another metric or lower the sample minimum.'
+ const main=el('main');main.replaceChildren()
+ for(const r of rows){
+  const card=document.createElement('article')
+  function add(node,tag,text){const x=document.createElement(tag);x.textContent=text;node.append(x);return x}
+  add(card,'strong',r[2]);add(card,'small',r[3])
+  for(const i of [0,1]){
+   const d=add(card,'div',null);add(d,'b',i?'Pro':'Bot')
+   add(d,'i',null).style.width=(100*r[4+i]/Math.max(r[4],r[5]))+'%'
+   add(d,'span',pct?(100*r[4+i]).toFixed(1)+'%':r[4+i].toFixed(3))
+  }
+  add(card,'small',[0,1].map(i=>(i?'Pro ':'Bot ')+(pct?r[8+i]+' of '+r[6+i]:r[6+i]+' games, '+Math.round(r[8+i])+' min')).join(' · '))
+  main.append(card)
+ }
+}
+for(const s of ['#metric','#support','#query','#years'])el(s).oninput=render
+render()
+</script></html>
