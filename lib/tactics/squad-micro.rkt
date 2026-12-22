@@ -29,6 +29,7 @@
          "obstacle-clearing.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
+         (only-in "disruptor-micro.rkt" disruptor-recharged? DISRUPTOR-MAX-REACH-RANGE)
          "live-hazards.rkt"
          "observer-flight.rkt"
          (only-in "battery-rally.rkt" battery-kite-waypoint)
@@ -858,8 +859,16 @@
                                  near-tags)))
      (append others (cons primary-view (cdr reqs)))]))
 
+(define (nova-visit-axis caster target span)
+  ;; Center the approach, keeping the caster inside the same 1.5 tile
+  ;; viewport margin used for Nova point commands.
+  (define room (flmax 0.0 (fl- (fl* 0.5 span) 1.5)))
+  (fl+ caster (flmax (fl- 0.0 room) (flmin room (fl* 0.5 (fl- target caster))))))
+
 (define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f]
                                        #:defense-recall-state [recall-st ability-st]
+                                       #:nova-tracker [nova-tracker #f]
+                                       #:camera-budget [camera-budget #f]
                                        #:cam-xy [cam-xy #f] #:nav-meta [nav-meta #f])
   (define frame (frame-perception-frame fp))
   (reset-w73-micro-tables-if-rollback! frame)
@@ -950,7 +959,7 @@
              (and (hash? u)
                   (let ([usym (uh-sym u)])
                     (and (memq usym '(viper siege-tank-sieged lurker-mp-burrowed lurker-burrowed
-                                      liberator-ag widow-mine-burrowed oracle warp-prism))
+                                      liberator-ag widow-mine-burrowed oracle warp-prism disruptor))
                          (not (unit-busy-in-fp? fp t))
                          (let-values ([(ux uy) (uh-xy u cx cy)])
                            (define ubuffs (let ([v (hash-ref u 'buffs '())]) (if (list? v) v '())))
@@ -982,8 +991,29 @@
                              (and home-under-breach? (eq? sid 'home-defense)
                                   (fl> u-edist LURKER-UNBURROW-CLEARANCE)
                                   (stalled-lurker-recall? recall-st u frame)))
+                           ;; An observer can keep the targets visible while the caster
+                           ;; withdraws beyond the camera. Revisit after recharge and
+                           ;; let the normal viewport planner choose movement or a cast.
+                           (define nova-return?
+                             (and (eq? usym 'disruptor) nova-tracker camera-budget
+                                  (not (point-in-budget-viewport? camera-budget ux uy))
+                                  (not home-under-breach?)
+                                  (fl> u-edist DISRUPTOR-MAX-REACH-RANGE)
+                                  u-ne (not (fp-entry-air? u-ne))
+                                  (not (fp-entry-hallucination? u-ne))
+                                  (eqv? (hash-ref (fp-entry-unit u-ne) 'display-type 1) 1)
+                                  (sc2-enemy-unit-targetable? (fp-entry-unit u-ne))
+                                  (disruptor-recharged? nova-tracker u frame)))
+                           (define (visit)
+                             (if nova-return?
+                                 (list (nova-visit-axis ux (fp-entry-x u-ne)
+                                                       (fairplay-tactical-budget-viewport-w camera-budget))
+                                       (nova-visit-axis uy (fp-entry-y u-ne)
+                                                       (fairplay-tactical-budget-viewport-h camera-budget))
+                                       #f #t)
+                                 (list ux uy viper-consume-ready? recall?)))
                            (define needs-visit?
-                             (or viper-consume-ready? recall?
+                             (or viper-consume-ready? recall? nova-return?
                                  escort-prism-needs-pocket?
                                  (and (memq usym '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed liberator-ag))
                                       (fl> u-edist 20.0)) ; physics: >20.0t stranded siege unit needs non-crisis viewport unsiege
@@ -1001,11 +1031,11 @@
                                   (hash-set! stranded-cam-pending-ht t (cons ux uy))
                                   (cond
                                     [(<= (- frame prev-f) 8) ; physics: 8f fixation sub-step continuation window
-                                     (list ux uy viper-consume-ready? recall?)]
+                                     (visit)]
                                     [(>= (- frame prev-f) 180) ; governor-param: >=180f (8.0s) cooldown prevents camera starvation
                                      (when cam-arrived?
                                        (hash-set! stranded-cam-last-ht t frame))
-                                     (list ux uy viper-consume-ready? recall?)]
+                                     (visit)]
                                     [else #f])))))))))
          ;; Compute active armed-enemy range envelope for Law 3 camera salience (covers range-13/14 Tempests/Tanks even in 'stage)
          (define local-e-cands (fp-grid-query-radius e-grid cx cy 28.0)) ; physics: 28t engagement & artillery camera scan
@@ -1170,7 +1200,7 @@
          (if stranded-siege-xy
              (cons (camera-salience-request
                     'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
-                    (cond [(fourth stranded-siege-xy) 1.12] ; governor-param: urgent recall below a 1.14 high-stakes battle
+                    (cond [(fourth stranded-siege-xy) 1.12] ; governor-param: urgent revisit below a 1.14 high-stakes battle
                           [(third stranded-siege-xy) 0.99] ; governor-param: urgent Viper Consume recharge glance
                           [else 0.94]) ; governor-param: independent stranded-siege backup bid
                     (or (third stranded-siege-xy) (fourth stranded-siege-xy)) 20)

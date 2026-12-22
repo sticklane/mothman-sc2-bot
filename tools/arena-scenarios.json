@@ -10543,6 +10543,50 @@
       "min_expected_casts": 2
     },
     {
+      "id": "sc2-spl-sp03c-pvz-nova-vertical",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "tier": "canonical",
+      "category": "spellcasters",
+      "fast_core": false,
+      "source": "match-forensics",
+      "terrain": "open",
+      "patterns": [
+        "disruptor-purification-nova",
+        "anti-lurker-siege"
+      ],
+      "p1_upgrades": [],
+      "p2_upgrades": [],
+      "description": "Approach the burrowed line from below. Keep the Observer in range and return for the second Nova.",
+      "p1_units": [
+        [
+          "disruptor",
+          1,
+          0,
+          -6
+        ],
+        [
+          "observer",
+          1,
+          -1,
+          -2
+        ]
+      ],
+      "p2_units": [
+        [
+          "lurker-mp-burrowed",
+          4,
+          0,
+          5
+        ]
+      ],
+      "max_loops": 1120,
+      "expected_abilities": [
+        2346
+      ],
+      "min_expected_casts": 2
+    },
+    {
       "id": "sc2-spl-sp04-tvp-ghost-emp-vs-archon-ht-chargelot",
       "our_race": "Terran",
       "enemy_race": "Protoss",

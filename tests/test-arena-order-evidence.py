@@ -28,6 +28,12 @@ class TestRecast(unittest.TestCase):
         cases = {s.id: s for s in arena.load_scenarios(str(catalog))}
         original = cases["sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra"]
         repeat = cases["sc2-spl-sp03b-pvz-nova-recharge"]
+        vertical = cases["sc2-spl-sp03c-pvz-nova-vertical"]
+        self.assertEqual(vertical.min_expected_casts, repeat.min_expected_casts)
+        self.assertEqual(vertical.max_loops, repeat.max_loops)
+        for side in ("p1_units", "p2_units"):
+            self.assertEqual([tuple(u) for u in getattr(vertical, side)],
+                             [(name, n, -y, x) for name, n, x, y in getattr(repeat, side)])
         self.assertEqual(repeat.min_expected_casts, 2)
         self.assertGreater(repeat.max_loops, 480 + 49)
         self.assertEqual(arena.validate_scenarios([repeat]), [])

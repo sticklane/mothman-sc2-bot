@@ -495,6 +495,8 @@
      (define cam-reqs
        (compute-squad-camera-requests fp squad-views home-breach? effects
                                       #:defense-recall-state ab-st
+                                      #:nova-tracker (squad-ability-state-disruptor-tracker ab-st)
+                                      #:camera-budget budget
                                       #:nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f)))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger

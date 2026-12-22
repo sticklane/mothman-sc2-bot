@@ -3185,7 +3185,7 @@ Look for cooldown rejections in each run's `diagnostics.json` or the paired `com
 
 For a single caster the report shows the previous accepted single-unit order, the rejected order, the next observed offer before or at the next request, and that request's response. These are absolute game loops for the same unit tag and exact ability ID. An empty offer means there was no positive sample in that interval. A group response does not establish success for each caster. Use the recorded observations to confirm execution, targets and damage.
 
-Use `sc2-spl-sp03b-pvz-nova-recharge` to isolate the second Nova. It starts one Disruptor and an Observer against four burrowed Lurkers. Compare with the larger `sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra` fight. Drills requiring multiple casts query abilities every step and keep the fight running through quiet cooldowns until elimination or the scenario limit. Keep the cast count separate from how many Lurkers survived.
+Use `sc2-spl-sp03b-pvz-nova-recharge` to isolate the second Nova. It starts one Disruptor and an Observer against four burrowed Lurkers. Rotate the same start 90 degrees with `sc2-spl-sp03c-pvz-nova-vertical`. The camera covers fewer tiles vertically. The approach and direction of retreat relative to home can also change. Compare with the larger `sc2-spl-sp03-pvz-disruptor-nova-vs-lurker-hydra` fight. Drills requiring multiple casts query abilities every step and keep the fight running through quiet cooldowns until elimination or the scenario limit. Keep the cast count separate from how many Lurkers survived.
 
 ## Test an opening attack against a withdrawal
 

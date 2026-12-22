@@ -28,7 +28,7 @@
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
          (only-in "../lib/tactics/disruptor-micro.rkt" disruptor-tracker-friendly-cooldown
-                  DISRUPTOR-NOVA-COOLDOWN-FRAMES)
+                  record-disruptor-cooldown! DISRUPTOR-NOVA-COOLDOWN-FRAMES)
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
@@ -159,6 +159,44 @@
    ;; --------------------------------------------------------------------------
    ;; 1. Friendly Purification Nova (`disruptor-phased`) Self-Splash Dodge
    ;; --------------------------------------------------------------------------
+   (test-case "Revisit an idle Disruptor after recharge with a visible ground contact"
+     (define st (make-squad-ability-state))
+     (define tracker (squad-ability-state-disruptor-tracker st))
+     (define dis (mk-unit 7201 'disruptor 78.0 68.0))
+     (define target (mk-unit 7202 'lurker-burrowed 85.0 88.0))
+     (define camera (cons 78.0 89.0))
+     (define (visit frame [enemy target] [caster dis] [breach? #f] [cam camera])
+       (define fp (build-frame-perception frame (list caster) '() (if enemy (list enemy) '())
+                                          '() #:race 'Protoss))
+       (define budget
+         (make-default-fairplay-tactical-budget #:frame frame #:cam-x (car cam) #:cam-y (cdr cam)
+                                                 #:viewport-w 24.0 #:viewport-h 18.0))
+       (define sv (squad-view 'reinforce-staging 'retreat '(7201) #f 78.0 68.0 3.0 #f))
+       (findf (lambda (req) (eq? (camera-salience-request-squad-id req) 'stranded-siege))
+              (compute-squad-camera-requests fp (list sv) breach?
+                                             #:nova-tracker tracker #:camera-budget budget #:cam-xy cam)))
+     (define ready (+ 24 DISRUPTOR-NOVA-COOLDOWN-FRAMES 1))
+     (check-false (visit 24))
+     (record-disruptor-cooldown! tracker 7201 24)
+     (check-false (visit (sub1 ready)))
+     (check-false (visit ready #f))
+     (check-false (visit ready (hash-set target 'display-type 2)))
+     (check-false (visit ready (mk-unit 7202 'mutalisk 85.0 88.0 #:flying? #t)))
+     (check-false (visit ready (hash-set target 'y 72.0)))
+     (check-false (visit ready target (hash-set dis 'orders '(16))))
+     (check-false (visit ready target dis #t))
+     (define req (visit ready))
+     (check-not-false req)
+     (check-equal? (list (camera-salience-request-focus-x req) (camera-salience-request-focus-y req))
+                   '(81.5 75.5))
+     ;; A withheld camera request cannot spend the visit.
+     (check-not-false (visit (+ ready 12)))
+     (check-false (visit (+ ready 16) target dis #f (cons 81.5 75.5)))
+     ;; Once in range, leave the cast to normal combat focus.
+     (define close (visit (+ ready 32) (hash-set* target 'x 78.0 'y 80.0)))
+     (check-false close)
+     (check-false (visit (+ ready DISRUPTOR-NOVA-COOLDOWN-FRAMES))))
+
    (test-case "A Nova begins cooling on execution, one loop after the decision"
      (define st (make-squad-ability-state))
      (define dis (mk-unit 1201 'disruptor 50.0 50.0))

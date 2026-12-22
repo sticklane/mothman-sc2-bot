@@ -461,6 +461,7 @@
  disruptor-tracker-enemy-active-nova-frames
  disruptor-tracker-friendly-cooldown
  record-disruptor-cooldown!
+ disruptor-recharged?
  disruptor-tracker-stalker-blink-cooldown
  disruptor-tracker-nova-velocity
 
@@ -1587,6 +1588,16 @@
       explicit-not-ready?
       (> tracker-cd 0)
       (explicit-nova-order? u)))
+
+;; A fresh reinforcement has no previous engagement to revisit.
+(: disruptor-recharged? (-> disruptor-tactical-tracker Any Integer Boolean))
+(define (disruptor-recharged? tr u frame)
+  ;; Retire old engagements after one missed firing cycle.
+  (define deadline
+    (hash-ref (disruptor-tactical-tracker-friendly-casters tr) (unit-tag-int u) (lambda () #f)))
+  (and deadline
+       (< frame (+ deadline DISRUPTOR-NOVA-COOLDOWN-FRAMES))
+       (not (caster-on-cooldown? u tr frame))))
 
 ;; Plan optimal Purification Nova (`2346`) casts for ready friendly Disruptors:
 ;; - Ground non-structure non-`disruptor-phased` enemies only
