@@ -350,6 +350,12 @@ On the verified local build, the reader checks Move orders anywhere from 10 seco
 
 The two rows overlap. Repeated orders extend the observed time at risk. Report both follow-ups and the number of games. In this sample all 34 redirect deaths came from just three games. Only count complete windows. Check `excluded` and `incomplete_moves` before comparing studies. Replay hashes, player side, command availability and build matter. These records are useful for finding cases. They do not establish that changing destination is harmful.
 
+### Check which build will play
+
+Read `eval-loop/runtime/release/status.json` on the arena host. Remaining drill time counts completed batches. The scheduler can still choose more drills or a confirmation after that minimum.
+
+While a coverage-v2 trial has no attempts, the release timer picks up new gameplay from committed main. Tooling changes keep the queued build. The worker claims fixtures under the publisher's lock, then releases the lock before launching SC2. Both builds stay fixed from the first claim, even when a job fails or scores zero valid pairs. Check `release/trials/runs/*/job.json` and `release/trials/events.jsonl` before interpreting a zero count. The promotion check still needs 48 verified pairs.
+
 ### Check the opponent opening before tracing a score change
 
 Run this on the arena host from the repository root. The terminal prints the counts and the pairs whose scores changed. The JSON retains every selected pair, including unchanged wins, errors and replay paths.

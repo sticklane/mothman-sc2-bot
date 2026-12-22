@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +27,7 @@ class RolloutTests(unittest.TestCase):
         release.save(self.state / "trial.json", self.trial)
         self.paired = {
             "pairs": 48,
+            "runs": 2,
             "eligible": True,
             "reasons": [],
             "gained": 8,
@@ -63,6 +65,77 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("defense", message)
         rollout.after_batch(self.state)
         self.assertEqual(read(self.state / "status.json")["message"], message)
+
+    def queue(self):
+        self.trial["sampling"] = rollout.COVERAGE
+        release.save(self.state / "trial.json", self.trial)
+        self.paired.update(
+            pairs=0, runs=0, gained=0, lost=0, eligible=False, reasons=["need games"]
+        )
+
+    def test_only_unstarted_gameplay_changes_refresh_the_queue(self):
+        self.queue()
+        with patch("rollout.freeze", return_value=Path("latest")) as freeze:
+            for source in ("original", "new"):
+                with patch("rollout.release.gameplay", return_value=source):
+                    self.assertEqual(self.advance(), "hold")
+            freeze.assert_not_called()
+            self.assertEqual(self.advance(), "hold")
+            trial = read(self.state / "trial.json")
+            self.assertEqual(trial["candidate"], "latest")
+            self.assertEqual(trial["baseline"], "old")
+            self.assertEqual(trial["head"], "b" * 40)
+            self.assertEqual(read(self.state / "decision.json")["trial"], trial)
+            self.assertEqual(self.advance(), "hold")
+            freeze.assert_called_once()
+
+    def test_in_flight_or_failed_job_pins_both_builds_without_a_valid_pair(self):
+        self.queue()
+        root = self.state / "trials"
+        job = root / "runs/1-screen/job.json"
+        release.save(job, self.trial)
+        with patch("rollout.freeze") as freeze:
+            self.assertEqual(self.advance(), "hold")
+            job.unlink()
+            event = dict(self.trial, event="failed")
+            (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+            self.assertEqual(self.advance(), "hold")
+            freeze.assert_not_called()
+        self.assertEqual(read(self.state / "trial.json"), self.trial)
+
+    def test_excluded_or_unscored_runs_and_legacy_policy_pin_the_build(self):
+        with patch("rollout.freeze") as freeze:
+            for fields in ({"runs": 1}, {"excluded": {"invalid_pairs": 1}}, {}):
+                self.queue()
+                self.paired.update(excluded={})
+                self.paired.update(fields)
+                if not fields:
+                    self.trial["sampling"] = "coverage-v1"
+                    release.save(self.state / "trial.json", self.trial)
+                self.assertEqual(self.advance(), "hold")
+            freeze.assert_not_called()
+
+    def test_revert_to_attempted_snapshot_keeps_the_queue(self):
+        self.queue()
+        release.save(
+            self.state / "trials/runs/1-screen/job.json",
+            dict(self.trial, candidate="attempted"),
+        )
+        with patch("rollout.freeze", return_value=Path("attempted")):
+            self.assertEqual(self.advance(), "hold")
+        self.assertEqual(read(self.state / "trial.json"), self.trial)
+
+    def test_remaining_drill_time_is_a_minimum(self):
+        status = {
+            "drills_first": True,
+            "drill_floor_seconds": 86400,
+            "practice_seconds": 82799,
+        }
+        release.save(self.state.parent / "status.json", status)
+        self.assertIn("1h 1m", rollout.practice_remaining(self.state))
+        status.update(practice_seconds=86401)
+        release.save(self.state.parent / "status.json", status)
+        self.assertEqual(rollout.practice_remaining(self.state), "")
 
     def test_holds_one_change_while_main_moves(self):
         self.paired.update(pairs=16, eligible=False, reasons=["need games"])

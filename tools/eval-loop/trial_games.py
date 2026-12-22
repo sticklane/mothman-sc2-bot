@@ -1,5 +1,6 @@
 """Run paired external fixtures against two fixed release snapshots."""
 
+import fcntl
 import json
 import re
 import time
@@ -218,7 +219,20 @@ def after_external(source, snapshots, run_pair):
     config = release / "trial.json"
     if release.is_symlink() or not config.is_file() or config.is_symlink():
         return
-    trial = read(config)
+    if read(config).get("active") is not True:
+        return
+    # The publisher holds this lock while selecting a candidate. Claim the
+    # fixtures against that same revision, then release it before launching SC2.
+    with (release / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        claim = claim_fixtures(source, snapshots, release)
+    if claim is None:
+        return
+    run_trial(release, run_pair, *claim)
+
+
+def claim_fixtures(source, snapshots, release):
+    trial = read(release / "trial.json")
     if trial.get("active") is not True:
         return
     stamp, _, lane = source.name.partition("-")
@@ -293,6 +307,12 @@ def after_external(source, snapshots, run_pair):
         "revision": trial["candidate"],
     }
     (folder / "job.json").write_text(json.dumps(job, indent=2) + "\n")
+
+    return job, snaps, folder, fixtures
+
+
+def run_trial(release, run_pair, job, snaps, folder, fixtures):
+    trials = release / "trials"
 
     def record(event, code):
         with (trials / "events.jsonl").open("a") as log:

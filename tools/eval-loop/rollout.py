@@ -1,6 +1,8 @@
 """Keep one reference and one challenger fixed while ordinary development continues."""
 
 import fcntl
+import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -76,14 +78,28 @@ def record(state, trial, reference):
     return report
 
 
-def trial_progress(trial, local):
+def practice_remaining(state):
+    path = state.parent / "status.json"
+    if not path.is_file():
+        return ""
+    status = read(path)
+    if not status.get("drills_first") or not status.get("drill_floor_seconds"):
+        return ""
+    seconds = status["drill_floor_seconds"] - status.get("practice_seconds", 0)
+    if seconds <= 0:
+        return ""
+    hours, minutes = divmod(math.ceil(seconds / 60), 60)
+    return f" Another {hours}h {minutes}m of drill time is required before the next match batch."
+
+
+def trial_progress(state, trial, local):
     slots = "screening or external"
     if trial.get("sampling") == COVERAGE:
         slots = "screening, external, attack or defense"
     return (
         f"Build {trial['head'][:12]} · {local['pairs']}/{SAMPLE} verified pairs · "
         f"{local['gained']} improved and {local['lost']} worsened. "
-        f"Paired games run after {slots} batches."
+        f"Paired games run after {slots} batches.{practice_remaining(state)}"
     )
 
 
@@ -106,7 +122,7 @@ def after_batch(state):
             f"{local['gained']} improved and {local['lost']} worsened. "
         )
         if local["pairs"] < SAMPLE and trial["active"]:
-            message = trial_progress(trial, local)
+            message = trial_progress(state, trial, local)
         elif report["reasons"]:
             message += report["reasons"][0]
         else:
@@ -114,39 +130,71 @@ def after_batch(state):
         release.save(state / "status.json", {"at": release.now(), "message": message})
 
 
+def attempted(state, baseline):
+    """Include in-flight jobs and failed attempts even when no pair scored."""
+    trials = state / "trials"
+    jobs = (read(p) for p in (trials / "runs").glob("*/job.json"))
+    seen = {job["candidate"] for job in jobs if job["baseline"] == baseline}
+    log = trials / "events.jsonl"
+    if log.is_file():
+        with log.open() as stream:
+            for line in stream:
+                event = json.loads(line)
+                if event.get("baseline") == baseline:
+                    seen.add(event["candidate"])
+    return seen
+
+
+def unplayed(state, trial):
+    local = promotion.evaluate(state / "trials", trial["candidate"], trial["baseline"])
+    return not (local["pairs"] or local["runs"] or local["excluded"])
+
+
 def advance(state, source, head):
-    """Select a frozen change once. Keep the last decision visible between checks."""
+    """Follow committed gameplay until the first fixture claim under the release lock."""
     path = state / "trial.json"
     trial = read(path) if path.is_file() else {}
     reference = read(state / "reference.json")
     fingerprint = release.gameplay(source)
     if trial.get("baseline") != reference["snapshot"]:
         trial = {}
-    if not trial.get("active") and not trial.get("qualified"):
-        if fingerprint in {
-            reference["source"],
-            trial.get("source"),
-            reference.get("challenger_source"),
-        }:
-            return "hold", "Waiting for a different gameplay change"
-        snap = freeze(source)
-        require(
-            release.gameplay(snap) == fingerprint, "snapshot does not match release"
-        )
-        trial = {
-            "active": True,
-            "sampling": COVERAGE,
-            "candidate": snap.name,
-            "baseline": reference["snapshot"],
-            "source": fingerprint,
-            "head": head,
-        }
-        release.save(path, trial)
+    changed = fingerprint not in {
+        reference["source"],
+        trial.get("source"),
+        reference.get("challenger_source"),
+    }
+    waiting = not trial.get("active") and not trial.get("qualified")
+    if waiting and not changed:
+        return "hold", "Waiting for a different gameplay change"
+    queued = (
+        trial.get("active")
+        and not trial.get("qualified")
+        and trial.get("sampling") == COVERAGE
+    )
+    if changed and (waiting or queued):
+        seen = attempted(state, reference["snapshot"])
+        if waiting or (trial["candidate"] not in seen and unplayed(state, trial)):
+            snap = freeze(source)
+            require(
+                release.gameplay(snap) == fingerprint, "snapshot does not match release"
+            )
+            if snap.name not in seen:
+                trial = {
+                    "active": True,
+                    "sampling": COVERAGE,
+                    "candidate": snap.name,
+                    "baseline": reference["snapshot"],
+                    "source": fingerprint,
+                    "head": head,
+                }
+                release.save(path, trial)
+            elif waiting:
+                return "hold", "Waiting for an untested gameplay change"
     report = record(state, trial, reference)
     local = report["local"]
     if not report["eligible"]:
         if trial["active"] and local["pairs"] < SAMPLE:
-            return "hold", trial_progress(trial, local)
+            return "hold", trial_progress(state, trial, local)
         return (
             "hold",
             f"{local['pairs']}/{SAMPLE} matched games. {report['reasons'][0]}",

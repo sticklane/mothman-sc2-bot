@@ -1,5 +1,6 @@
 """The regular SC2 worker owns at most one additional pair, on frozen inputs."""
 
+import fcntl
 import json
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pair
+import trial_games
 from ladder_worker import match_limits
 from loop import digest, read
 
@@ -139,6 +141,32 @@ class TrialGames(unittest.TestCase):
             self.assertTrue(Path(event["path"]).is_absolute())
             for arm, snap in self.fixed:
                 self.assertEqual(event[arm], snap.name)
+
+    def test_publisher_and_worker_serialize_claim_only(self):
+        lock_path = self.config.parent / "lock"
+        claim = trial_games.claim_fixtures
+        run = trial_games.run_trial
+        steps = []
+
+        def claiming(*args):
+            with lock_path.open("a") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            steps.append("claim")
+            return claim(*args)
+
+        def running(release, run_pair, job, snaps, folder, fixtures):
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(read(folder / "job.json"), job)
+            steps.append("run")
+            return run(release, run_pair, job, snaps, folder, fixtures)
+
+        with (
+            patch.object(trial_games, "claim_fixtures", claiming),
+            patch.object(trial_games, "run_trial", running),
+        ):
+            self.batch()
+        self.assertEqual(steps, ["claim", "run"])
 
     def test_failures_leave_regular_comparison_intact(self):
         self.fail = True
@@ -357,17 +385,17 @@ class TrialGames(unittest.TestCase):
 
         plan, _ = self.coverage_plan()
         trial = dict(self.trial, sampling=COVERAGE)
+        original = pair.arena_pair
         for i, lane in enumerate(("attack", "defense")):
             source = self.runtime / "runs" / f"{300 + i}-{lane}"
             source.mkdir(parents=True)
-            job = dict(lane=lane, plan=str(plan), number=i)
+            job = {"lane": lane, "plan": str(plan), "number": i}
             pair.save(source / "job.json", job)
             pair.save(source / "comparison.json", {"delta": 1 if i else -1})
             own = {"bot": "Mothman-PC", "opponent": "Mothman-Z2", "map": "A"}
             pair.save(source / "fixtures.json", {"game_minutes": 30, "matches": [own]})
             folder = self.trials / "runs" / source.name
             expected = coverage_batch(self.runtime, job, trial, [], 48)
-            original = pair.arena_pair
 
             def run_trial(*args, **kwargs):
                 if "trial_fixtures" in kwargs:
