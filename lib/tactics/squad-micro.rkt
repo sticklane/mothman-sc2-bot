@@ -6809,6 +6809,25 @@
                      (memv (hash-ref u 'order-ability-id 0) '(23 3674)) ; physics: attack
                      (in-reach? x y) (not (in-reach? kx ky))))))))
 
+;; Keep the fallback on the near side of the hall. A click inside the
+;; footprint can stop the defenders before the next attack is ready.
+(define (hall-kite-waypoint fp units x y tx ty)
+  (and (for/and ([u (in-list units)])
+         (and (not (uh-flying? u)) (> (unit-max-range u) 1.5)))
+       (for/or ([hall (in-list (frame-perception-ally-ths fp))]
+                #:unless (uh-flying? hall))
+         (define-values (hx hy) (uh-xy hall 0.0 0.0))
+         (define h (wall-structure-footprint-radius (uh-sym hall)))
+         (and (< (max (abs (- hx tx)) (abs (- hy ty))) h)
+              (let* ([clear (+ h (for/fold ([r 0.0]) ([u (in-list units)])
+                                   (max r (unit-collision-radius (uh-sym u)))))]
+                     [dx (- x hx)] [dy (- y hy)]
+                     [cx (+ hx (if (negative? dx) (- clear) clear))]
+                     [cy (+ hy (if (negative? dy) (- clear) clear))])
+                (and (>= (max (abs dx) (abs dy)) clear)
+                     (positive? (+ (* (- cx x) (- tx x)) (* (- cy y) (- ty y))))
+                     (cons (clamp-playable cx) (clamp-playable cy))))))))
+
 ;; An idle line can acquire a closing enemy before the next micro step.
 ;; Recheck on each observation. Never issue a shot on projected range.
 (define (closing-into-range? fp ee p x y reach-g reach-a)
@@ -9508,7 +9527,9 @@
                   (and (eq? sid 'home-defense)
                        (for/and ([u (in-list final-cooling-units)])
                          (memq (uh-sym u) '(stalker adept immortal)))
-                       (battery-kite-waypoint fp enemy-entries mcx mcy kx ky SHARED-KITE-STEP-TILES))))
+                       (battery-kite-waypoint fp enemy-entries mcx mcy kx ky SHARED-KITE-STEP-TILES))
+                  (and (eq? sid 'home-defense) (zero? lcnt) (null? hazards)
+                       (hall-kite-waypoint fp final-cooling-units mcx mcy kx ky))))
             (unless (and holding-field? (not step) (fl= kx kx0) (fl= ky ky0)
                          (keep-field-volley? final-cooling-units enemy-entries kx ky ally-upgrades
                                              (hash-ref nav-meta 'local-kill? #f)))

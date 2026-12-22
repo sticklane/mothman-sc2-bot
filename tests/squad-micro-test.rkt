@@ -181,7 +181,7 @@
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
    (test-case "A passing shade cannot turn a kite step toward the attacking Adepts"
-     (define (orders kind cd rear)
+     (define (orders kind cd rear #:hall-x [hx 40.0] #:hall-y [hy 40.0])
        (define terran? (eq? kind 'marine))
        (define tags '(1 2))
        (define guns
@@ -200,7 +200,7 @@
          (step-squad-micro!
           reg (make-squad-ability-state)
           (build-frame-perception
-           1680 guns (list (mk-bldg 77 (if terran? 'command-center 'hatchery) 40.0 40.0))
+           1680 guns (list (mk-bldg 77 (if terran? 'command-center 'hatchery) hx hy))
            (append (if rear (line rear 401 43.0) '()) (line 'adept 300 48.0))
            '() #:race (if terran? 'Terran 'Zerg))
           (list (squad-view 'home-defense 'commit tags #f 44.0 40.5 7.0 #f))
@@ -214,6 +214,14 @@
        (define back (orders kind 12.0 #f))
        (check-equal? (tactical-command-batch-kind back) 'batch-move)
        (check-true (< (tactical-command-batch-target-x back) 44.0))
+       ;; A direct backward step would end inside the town hall.
+       ;; Clear the near corner on the same side as the defenders.
+       (check-true (> (tactical-command-batch-target-x back) 42.5))
+       (check-true (> (tactical-command-batch-target-y back) 42.5))
+       (define below (orders kind 12.0 #f #:hall-y 41.0))
+       (check-true (< (tactical-command-batch-target-y below) 38.5))
+       (define clear (orders kind 12.0 #f #:hall-x 36.0))
+       (check-equal? (tactical-command-batch-target-y clear) 40.5)
        (check-equal? (orders kind 12.0 'adept-phase-shift) back)
        (check-equal? (orders kind 0.0 'adept-phase-shift) (orders kind 0.0 #f))
        ;; Actual melee contact and AoE evasion must still affect the waypoint.
