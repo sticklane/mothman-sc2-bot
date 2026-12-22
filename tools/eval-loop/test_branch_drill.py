@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace as Record
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import branch_drill as drill
 
@@ -125,7 +125,9 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(orders, [{"ability": 23, "target": 8, "units": [19, 20]}])
 
     def test_wounded_raider_leaves_without_steering_the_other_attackers(self):
-        case = drill.defense(Record(adepts=3, withdraw_hp=40))
+        case = drill.defense(
+            Record(adepts=3, withdraw_hp=40, shade=False, guards_first=False)
+        )
         self.assertEqual((case.race, case.miners, case.worker), ("Terran", 16, 45))
         first, second = unit(1, 2, kind=45), unit(2, 8, kind=45)
         wounded = unit(3, 30, 2, 311)
@@ -151,7 +153,9 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_visible_raiders_and_guard_health_are_separate_from_worker_survival(self):
-        case = drill.defense(Record(adepts=2, withdraw_hp=70))
+        case = drill.defense(
+            Record(adepts=2, withdraw_hp=70, shade=False, guards_first=False)
+        )
         obs = response(unit(1, kind=45)).observation.observation
         hidden = unit(5, 4, 2, 311)
         hidden.display_type = 2
@@ -172,11 +176,27 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(trace["guards"][2]["cooldown"], 7)
         self.assertEqual(set(trace["scvs"]), {1})
 
+    def test_raiders_focus_guards_only_when_requested_and_visible(self):
+        case = drill.defense(
+            Record(adepts=1, withdraw_hp=0, shade=False, guards_first=True)
+        )
+        worker = unit(7, 1, kind=45)
+        guard = unit(8, 3, kind=48)
+        obs = Record(raw_data=Record(units=[unit(1, 0, 2, 311), worker, guard]))
+        self.assertEqual(drill.raid_order(obs, case)[0]["target"], 8)
+        self.assertEqual(
+            drill.raid_order(obs, case._replace(guards_first=False))[0]["target"], 7
+        )
+        guard.display_type = 2
+        self.assertEqual(drill.raid_order(obs, case)[0]["target"], 7)
+
     def test_invalid_drill_combinations_fail_before_launch(self):
         for flags in (
             ["--lings", "4", "--adepts", "3"],
             ["--adepts", "0"],
             ["--omit-moves"],
+            ["--shade"],
+            ["--guards-first"],
             ["--adepts", "3", "--no-battery"],
             ["--withdraw-hp", "10"],
             ["--adepts", "3", "--withdraw-hp", "140"],
@@ -207,7 +227,9 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_only_one_guard_move_is_removed_and_both_repeats_must_match(self):
-        case = drill.defense(Record(adepts=3, withdraw_hp=0))
+        case = drill.defense(
+            Record(adepts=3, withdraw_hp=0, shade=False, guards_first=False)
+        )
         move = {"ability": 16, "units": [1]}
         attack = {"ability": 23, "units": [1]}
         mixed = {"ability": 16, "units": [1, 7]}
@@ -281,3 +303,40 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected["status"], "rejected_original")
         self.assertEqual(rejected["rejection"], {"offset": 4, "orders": [3]})
         self.assertNotIn("omitted", rejected)
+
+    async def test_shades_cross_the_line_and_cancel_on_the_original_timeline(self):
+        case = drill.defense(
+            Record(adepts=2, withdraw_hp=0, shade=True, guards_first=False)
+        )
+        obs = response(unit(7, kind=45), 0).observation.observation
+        hidden = unit(25, 1, 2, 801)
+        hidden.display_type = 2
+        obs.raw_data.units.extend(
+            [unit(6, 3, 2, 311), unit(5, 3, 2, 311), unit(23, 2, 2, 801), hidden]
+        )
+        self.assertEqual(set(drill.details(obs, case)["shades"]), {23})
+        self.assertNotIn(
+            "shades", drill.details(obs, case._replace(shade=False, guards_first=False))
+        )
+
+        def step(age):
+            return drill.raid_step(obs, case, (12, 4), (1, 2), age)
+
+        attack = {"ability": 23, "units": [5, 6], "target": 7}
+        self.assertEqual(
+            step(drill.CANCEL_AT - drill.STEP),
+            [attack, {"ability": 16, "units": [23], "x": 1, "y": 2}],
+        )
+        self.assertEqual(step(drill.CANCEL_AT), [{"ability": 2594, "units": [5, 6]}])
+        self.assertEqual(step(drill.CANCEL_AT + drill.STEP), [attack])
+
+        game = drill.Game.__new__(drill.Game)
+        game.raid_age = drill.CANCEL_AT
+        game.api = Record(RequestQuickSave=object, RequestQuickLoad=object)
+        game.call = AsyncMock()
+        game.observe = AsyncMock(return_value=response(unit(7), 0))
+        await game.save()
+        for _ in range(2):
+            game.raid_age = drill.HORIZON
+            await game.load()
+            self.assertEqual(step(game.raid_age), [{"ability": 2594, "units": [5, 6]}])

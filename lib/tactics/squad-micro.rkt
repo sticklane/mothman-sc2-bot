@@ -7394,6 +7394,9 @@
                             (eq? (hash-ref uh 'alliance #f) 'neutral)
                             (eq? (hash-ref uh 'destructible? #f) #t))))
                  (and (not neutral-rock?)
+                      ;; A projection has no body to target or kite away from.
+                      ;; Keep the raw perception grid intact for hazard and shade tracking.
+                      (sc2-enemy-unit-targetable? (fp-entry-sym ee))
                       ;; A remembered structure cannot displace a live intercept.
                       (or (not (or defending-breach? (fp-entry-air? ee))) (live-weapon-contact? ee))
                       (intercept-contact? ee)

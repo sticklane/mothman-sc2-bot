@@ -664,6 +664,37 @@ check a shot. The script issues the raid much earlier than in a normal
 game. Check the influence of opening mining rules before drawing a
 conclusion about a ladder loss.
 
+### What happens when the attackers focus the defenders?
+
+Add `--guards-first` to either Adept run. Each attack order targets the
+nearest visible Marine to the pack's center while one is available. The
+pack then switches to SCVs. Check when each guard takes damage, when
+the next shot lands and when the workers come under fire. If no Adept
+actually retreats, runs with and without a withdrawal threshold may be
+identical. Count that response once.
+
+### Did a shade change the retreat direction?
+
+Run the same Adept commands with `--shade`. The raiders cast Psionic
+Transfer at release. Their shades cross the mineral line while the
+Adepts attack. At 112 loops after release the script orders visible
+Adepts to cancel, then resumes the normal raid. This timing is a drill
+setting. The fixture does not test a completed teleport.
+
+Check `shades` and `raiders` separately in the trace. Compare the movement
+of reloading defenders when the shades pass behind them. A shade can
+signal a future threat to workers. It cannot hit a defender. Look for a
+step toward the attacking Adepts that exposes a defender to another shot.
+The [controller test](../../tests/squad-micro-test.rkt) compares this
+with a real melee unit behind the same defenders and a grenade nearby.
+
+SC2 resets the clock on reload. The runner restores the elapsed raid
+time so the cancel order stays at the same point in the fight. When the
+save precedes cancellation, check for ability 2594 at `tick + elapsed`
+equal to 256. Inspect both the order and the following observations.
+
+### Did one step interrupt fire?
+
 To test whether a specific step interrupted fire, append `--omit-moves`
 to either Adept command. For each Marine-only Move after the controllers
 diverge, the runner reloads twice. It removes only that order, replays
@@ -683,6 +714,8 @@ cooldown rise can precede damage. The `branch` observations include the
 engagement, target order and attacker response. These windows can
 overlap. Never sum shots across them or assume a live controller would
 issue the same later orders. Test a proposed rule in fresh paired fights.
+
+### What does the comparison verify?
 
 Both bots see the same observations until their unit commands differ.
 At that point SC2 saves the fight and both runtimes retain their history.

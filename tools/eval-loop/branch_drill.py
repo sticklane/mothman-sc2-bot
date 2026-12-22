@@ -24,6 +24,10 @@ MOVE_WINDOW = 28
 RELEASE = 144
 PROBE, LING = 84, 105
 SCV, MARINE, ADEPT = 45, 48, 311
+SHADE = 801
+CAST_SHADE = 2544
+CANCEL_SHADE = 2594
+CANCEL_AT = 112  # Fixture timing in loops from release, before the transfer.
 
 
 class Defense(NamedTuple):
@@ -34,6 +38,8 @@ class Defense(NamedTuple):
     attacker: int
     count: int
     withdraw_hp: int = 0
+    shade: bool = False
+    guards_first: bool = False
 
 
 DEFAULT = Defense("Protoss", PROBE, 59, 12, LING, 22)
@@ -41,7 +47,17 @@ DEFAULT = Defense("Protoss", PROBE, 59, 12, LING, 22)
 
 def defense(args):
     if args.adepts is not None:
-        return Defense("Terran", SCV, 18, 16, ADEPT, args.adepts, args.withdraw_hp)
+        return Defense(
+            "Terran",
+            SCV,
+            18,
+            16,
+            ADEPT,
+            args.adepts,
+            args.withdraw_hp,
+            args.shade,
+            args.guards_first,
+        )
     return DEFAULT._replace(count=args.lings)
 
 
@@ -107,6 +123,7 @@ def details(obs, case):
         "scvs": units(obs, 1, SCV),
         "guards": units(obs, 1, MARINE),
         "raiders": units(obs, 2, ADEPT),
+        **({"shades": units(obs, 2, SHADE)} if case.shade else {}),
     }
 
 
@@ -126,9 +143,10 @@ def units(obs, owner, kind):
 
 
 def raid_order(obs, case=DEFAULT, retreat=None):
-    """Send wounded attackers back and focus the rest on the nearest worker."""
+    """Send wounded attackers back and focus the rest on the nearest priority target."""
     pack = visible(obs, 2, case.attacker)
-    workers = visible(obs, 1, case.worker)
+    guards = visible(obs, 1, MARINE) if case.guards_first else []
+    targets = guards or visible(obs, 1, case.worker)
     orders = []
     if case.withdraw_hp:
         # The healthier attackers keep pressuring the line. Use current
@@ -138,12 +156,12 @@ def raid_order(obs, case=DEFAULT, retreat=None):
             x, y = retreat
             orders.append({"ability": 16, "units": leaving, "x": x, "y": y})
             pack = [u for u in pack if u.health + u.shield > case.withdraw_hp]
-    if not workers or not pack:
+    if not targets or not pack:
         return orders
     x = sum(u.pos.x for u in pack) / len(pack)
     y = sum(u.pos.y for u in pack) / len(pack)
     target = min(
-        workers,
+        targets,
         key=lambda u: (
             math.hypot(u.pos.x - x, u.pos.y - y),
             u.health + u.shield,
@@ -153,6 +171,19 @@ def raid_order(obs, case=DEFAULT, retreat=None):
     return orders + [
         {"ability": 23, "units": sorted(u.tag for u in pack), "target": target.tag}
     ]
+
+
+def raid_step(obs, case, retreat, base, age):
+    if not case.shade or age > CANCEL_AT:
+        return raid_order(obs, case, retreat)
+    if age == CANCEL_AT:
+        tags = sorted(u.tag for u in visible(obs, 2, ADEPT))
+        return [{"ability": CANCEL_SHADE, "units": tags}] if tags else []
+    shades = sorted(u.tag for u in visible(obs, 2, SHADE))
+    orders = raid_order(obs, case, retreat)
+    if shades:
+        orders.append({"ability": 16, "units": shades, "x": base[0], "y": base[1]})
+    return orders
 
 
 async def compare(game, controllers, response, case=DEFAULT, *, omissions=False):
@@ -444,6 +475,7 @@ def drive(root, clients):
 class Game:
     def __init__(self, ws, case):
         self.case = case
+        self.raid_age = 0
         from s2clientprotocol import sc2api_pb2
 
         self.ws = ws
@@ -463,9 +495,12 @@ class Game:
         return self.response
 
     async def save(self):
+        self.saved_age = self.raid_age
         await self.call(quick_save=self.api.RequestQuickSave())
 
     async def load(self):
+        # SC2 resets the clock on reload. The raid keeps its original timeline.
+        self.raid_age = self.saved_age
         await self.call(quick_load=self.api.RequestQuickLoad())
         response = await self.observe()
         if response.observation.observation.game_loop != 0:
@@ -531,11 +566,23 @@ class Game:
             self.rejected.append(dict(cmd, result=code, target_type=target))
 
     async def advance(self, orders, count):
-        self.raid_orders = raid_order(
-            self.response.observation.observation, self.case, self.retreat
+        self.raid_orders = raid_step(
+            self.response.observation.observation,
+            self.case,
+            self.retreat,
+            self.base,
+            self.raid_age,
         )
         await self.send(orders + self.raid_orders, len(orders))
-        return await self.observe(count)
+        response = await self.observe(count)
+        self.raid_age += count
+        if (
+            self.case.shade
+            and self.raid_age == STEP
+            and not visible(response.observation.observation, 2, SHADE)
+        ):
+            raise RuntimeError("no shade observed after cast")
+        return response
 
     async def setup(self, args, root):
         from s2clientprotocol import common_pb2 as c
@@ -682,6 +729,18 @@ async def run(args, root):
                     or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
                 ):
                     raise RuntimeError("incomplete starting roster or release clock")
+                if case.shade:
+                    tags = sorted(u.tag for u in visible(obs, 2, ADEPT))
+                    await game.send(
+                        [
+                            {
+                                "ability": CAST_SHADE,
+                                "units": tags,
+                                "x": game.base[0],
+                                "y": game.base[1],
+                            }
+                        ]
+                    )
                 return dict(
                     await compare(
                         game, step, game.response, case, omissions=args.omit_moves
@@ -732,6 +791,10 @@ def launch(args):
         cmd.extend(["--lings", str(args.lings)])
     if args.no_battery:
         cmd.append("--no-battery")
+    if args.guards_first:
+        cmd.append("--guards-first")
+    if args.shade:
+        cmd.append("--shade")
     if args.omit_moves:
         cmd.append("--omit-moves")
     data = subprocess.check_output(
@@ -768,7 +831,21 @@ def main():
         action="store_true",
         help="Replay each Marine-only Move omission twice over 28 loops (requires --adepts)",
     )
+    parser.add_argument(
+        "--shade",
+        action="store_true",
+        help="Cast toward the mineral line and cancel after 112 loops (requires --adepts)",
+    )
+    parser.add_argument(
+        "--guards-first",
+        action="store_true",
+        help="Focus Marines while visible, then attack SCVs (requires --adepts)",
+    )
     args = parser.parse_args()
+    if args.guards_first and args.adepts is None:
+        parser.error("--guards-first requires --adepts")
+    if args.shade and args.adepts is None:
+        parser.error("--shade requires --adepts")
     if args.omit_moves and args.adepts is None:
         parser.error("--omit-moves requires --adepts")
     if not (0 < args.seed < 2**32 and 0 < defense(args).count <= 40):
@@ -804,6 +881,10 @@ def main():
         result.update(seed=args.seed, horizon=HORIZON)
         if args.adepts is not None:
             result.update(adepts=args.adepts, withdraw_hp=args.withdraw_hp)
+            if args.guards_first:
+                result.update(guards_first=True)
+            if args.shade:
+                result.update(shade_cancel_at=CANCEL_AT)
         else:
             result.update(lings=args.lings, battery=not args.no_battery)
     elif args.before and args.after:

@@ -180,6 +180,47 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "A passing shade cannot turn a kite step toward the attacking Adepts"
+     (define (orders kind cd rear)
+       (define terran? (eq? kind 'marine))
+       (define tags '(1 2))
+       (define guns
+         (for/list ([tag tags])
+           (hash-set* (mk-unit tag kind 44.0 (+ 39.0 tag) #:cd cd)
+                      'engaged-target-tag 300 'order-ability-id 23 'order-target-id 300)))
+       (define (line sym first x)
+         (for/list ([i (in-range 3)]) (mk-unit (+ first i) sym x (+ 39.5 i))))
+       (define reg (make-squad-registry))
+       (for ([tag tags]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
+       (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
+       (set-squad-record-state! sq 'commit)
+       (set-squad-record-objective-x! sq 48.0)
+       (set-squad-record-objective-y! sq 40.0)
+       (define batches
+         (step-squad-micro!
+          reg (make-squad-ability-state)
+          (build-frame-perception
+           1680 guns (list (mk-bldg 77 (if terran? 'command-center 'hatchery) 40.0 40.0))
+           (append (if rear (line rear 401 43.0) '()) (line 'adept 300 48.0))
+           '() #:race (if terran? 'Terran 'Zerg))
+          (list (squad-view 'home-defense 'commit tags #f 44.0 40.5 7.0 #f))
+          (make-default-fairplay-tactical-budget
+           #:frame 1680 #:cam-x 43.0 #:cam-y 40.0 #:camera-fixated? #t
+           #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 0)
+          (make-order-ledger)))
+       (check-equal? (length batches) 1)
+       (car batches))
+     (for ([kind '(marine hydralisk)])
+       (define back (orders kind 12.0 #f))
+       (check-equal? (tactical-command-batch-kind back) 'batch-move)
+       (check-true (< (tactical-command-batch-target-x back) 44.0))
+       (check-equal? (orders kind 12.0 'adept-phase-shift) back)
+       (check-equal? (orders kind 0.0 'adept-phase-shift) (orders kind 0.0 #f))
+       ;; Actual melee contact and AoE evasion must still affect the waypoint.
+       (check-true (> (tactical-command-batch-target-x (orders kind 12.0 'zergling)) 44.0))
+       (check-not-equal? (tactical-command-batch-target-y (orders kind 12.0 'kd8-charge))
+                         (tactical-command-batch-target-y back))))
+
    (test-case "Shielded home defenders hold a narrow gap between shots against melee"
      (define (orders #:pylon [pylon #f] #:energy [energy 80.0] #:corner [y 42.98] #:cd [cd 24.0]
                      #:power? [power? #t] #:shield [shield 80] #:threat [threat 'zergling] #:breach? [breach? #f])
