@@ -1,0 +1,266 @@
+"""Recreate a ranged squad's first contact and score movement between shots."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+from assault_study import frames, replay, score
+from native_duel import run_duel, validate_front_evidence
+from native_match import resolve_map
+from native_opening import sha256
+
+MAP = "AcropolisAIE.SC2Map"
+# Player vision at loop 4304, Mothman-TR vs Mothman-XR, game 10.
+# The six Marines and three Zealots within 12 tiles of (81, 88).
+CONTACT = (
+    (48, 78.94, 89.49),
+    (48, 79.56, 89.19),
+    (48, 77.13, 90.17),
+    (73, 89.05, 85.56),
+    (73, 88.10, 85.93),
+    (73, 87.18, 86.28),
+    (48, 79.67, 89.87),
+    (48, 81.25, 88.60),
+    (48, 77.78, 89.92),
+)
+# Friendly type and count, enemy type and count.
+VARIANTS = {
+    "sweep": (48, 6, 105, 9),
+    "stalkers": (74, 3, 73, 3),
+    "low": (48, 4, 73, 2),
+    "roaches": (110, 4, 73, 3),
+    "equal": (48, 6, 48, 6),
+    "lead": (48, 9, 73, 2),
+    "zealots": (73, 3, 105, 8),
+    "range": (48, 6, 74, 3),
+}
+RACE = {48: "Terran", 73: "Protoss", 74: "Protoss", 110: "Zerg"}
+
+
+def scenario(key, start=40):
+    name, side = key.split("-")
+    if side not in ("nw", "se"):
+        raise ValueError("expected a northwest or southeast start")
+    mirror = side == "se"
+    home = [142.5, 33.5] if mirror else [33.5, 138.5]
+    natural = [142.5, 58.5] if mirror else [33.5, 113.5]
+    front = []
+
+    def place(ally, kind, count, x, y, delay=0):
+        if mirror:
+            x, y = 176 - x, 172 - y
+        front.append(
+            {
+                "ally": ally,
+                "tick": start + delay,
+                "kind": kind,
+                "count": count,
+                "dx": round(x - home[0], 2),
+                "dy": round(y - home[1], 2),
+            }
+        )
+
+    if name in ("road", "roadplus", "roadraid"):
+        for kind, x, y in CONTACT:
+            place(kind == 48, kind, 1, x, y)
+        if name == "roadplus":
+            place(False, 74, 1, 91, 85)
+        if name == "roadraid":
+            place(False, 73, 2, 35, 136, 56)
+    else:
+        kind, count, enemy, defenders = VARIANTS[name]
+        place(True, kind, count, 79, 89)
+        place(False, enemy, defenders, 86, 86)
+    return {
+        "home": home,
+        "natural": natural,
+        "front": front,
+        "focus": False,
+        "waves": [],
+    }
+
+
+def seed_for(key):
+    return 6791 if key.endswith("-se") else 6795
+
+
+def cycles(samples, kind, squad):
+    previous = {}
+    ordered = set()
+    shots = []
+    moves = []
+    for frame in samples:
+        units = {
+            u[0]: u
+            for u in frame.get("units", ())
+            if not u[1] and u[2] == kind and u[0] in squad
+        }
+        for tag, u in units.items():
+            if u[6] > previous.get(tag, u[6]) + 0.5:
+                shots.append((frame["tick"], tag))
+        previous = {tag: u[6] for tag, u in units.items()}
+        for cmd in frame["commands"]:
+            if cmd["source"] != 2 or cmd["code"] != 1:
+                continue
+            if cmd["ability"] == 23:
+                ordered.update(tag for tag in cmd["tags"] if tag in units)
+            if cmd["ability"] == 16:
+                for tag in cmd["tags"]:
+                    if tag in units and units[tag][6] > 0:
+                        moves.append((frame["tick"], tag, units[tag][6]))
+    if not shots:
+        raise ValueError("no observed firing cycle")
+    if not ordered.intersection(tag for _, tag in shots):
+        raise ValueError("no observed shooter received an attack order")
+    return {
+        "cooldown_rises": len(shots),
+        "reload_moves": len(moves),
+        "first_reload_move": moves[0] if moves else None,
+        "shooters": len({tag for _, tag in shots}),
+    }
+
+
+def by_location(kills, spec, side):
+    # Attribute deaths by their location, independent of the killer or camera.
+    home = spec["home"]
+    squad = [w for w in spec["front"] if w["ally"]]
+    front = [
+        origin + sum(w[axis] for w in squad) / len(squad)
+        for origin, axis in zip(home, ("dx", "dy"), strict=True)
+    ]
+    zones = {"home": [], "front": []}
+    for death in kills:
+        pos = death[3:5]
+        zone = "home" if math.dist(pos, home) < math.dist(pos, front) else "front"
+        zones[zone].append(death)
+    return {
+        zone: {"own": score(rows, side), "enemy": score(rows, 3 - side)}
+        for zone, rows in zones.items()
+    }
+
+
+def review(path, limit=480, start=40):
+    match = json.loads(path.read_bytes())
+    host, guest = match["host"], match["guest"]
+    spec = scenario(path.stem, start)
+    raid = path.with_suffix(".raid")
+    kind = spec["front"][0]["kind"]
+    if (
+        json.loads(raid.read_bytes()) != spec
+        or sha256(raid) != host["raid_sha256"]
+        or host["raid_sha256"] != guest["raid_sha256"]
+        or host["opponent_binary_sha256"] != guest["binary_sha256"]
+        or guest["opponent_binary_sha256"] != host["binary_sha256"]
+        or guest["player_id"] != 3 - host["player_id"]
+        or guest["race"] != "Zerg"
+        or guest["end_tick"] != limit
+        or guest["result"] != "Limit"
+        or guest["map_sha256"] != host["map_sha256"]
+        or guest["seed"] != host["seed"]
+        or host["seed"] != seed_for(path.stem)
+        or host["map"] != MAP
+        or host["race"] != RACE[kind]
+        or host["loop_limit"] != limit
+        or host["stats"]["rejected"]
+        or host["stats"]["delayed_errors"]
+    ):
+        raise ValueError("unexpected scenario or rejected orders")
+    validate_front_evidence(guest["raid"], spec["front"])
+    game = replay(host)
+    side = host["player_id"]
+    if math.dist(game["bases"][str(side)][1:], spec["home"]) > 1:
+        raise ValueError("reversed spawn")
+    samples = frames(host)
+    expected = sum(w["count"] for w in spec["front"] if w["ally"])
+    index = start // 4 + 1
+    existing = {u[0] for u in samples[index - 1]["units"]}
+    squad = {
+        u[0] for u in samples[index]["units"] if not u[1] and u[2] == kind
+    } - existing
+    if len(squad) != expected:
+        raise ValueError("missing friendly units after spawn")
+    return cycles(samples[index:], kind, squad) | {
+        "start": start,
+        "locations": by_location(game["kills"], spec, side),
+        "own": score(game["kills"], side),
+        "enemy": score(game["kills"], 3 - side),
+        "events": host["stats"]["charged_events"],
+        "workers_ordered": host["stats"]["workers_ordered"],
+        "economy": [
+            {k: row[k] for k in ("tick", "workers", "used", "cap")}
+            for row in host["checkpoints"]
+        ],
+        "minerals": host["score"]["collected_minerals"],
+        "replay": host["replay_path"],
+        "binary": host["binary_sha256"],
+        "settings": {
+            k: host[k]
+            for k in (
+                "seed",
+                "map_sha256",
+                "opponent_binary_sha256",
+                "caps",
+                "gas",
+                "expand",
+                "race",
+                "loop_limit",
+            )
+        },
+    }
+
+
+def run(binary, raider, arena, out, key, limit, start):
+    spec = scenario(key, start)
+    out.mkdir(parents=True, exist_ok=True)
+    raid = out / f"{key}.raid"
+    path = out / f"{key}.json"
+    if path.exists() or raid.exists():
+        raise FileExistsError("choose a fresh output directory")
+    raid.write_text(json.dumps(spec))
+    match = run_duel(
+        binary,
+        resolve_map(arena, MAP),
+        host_race=RACE[spec["front"][0]["kind"]],
+        guest_race="Zerg",
+        seed=seed_for(key),
+        loop_limit=limit,
+        gas=True,
+        expand=True,
+        study_from=4,
+        raid=raid,
+        guest_binary=raider,
+        replay=path.with_suffix(".SC2Replay"),
+    )
+    path.write_text(json.dumps(match))
+    return review(path, limit, start)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("arena", "raider", "control", "candidate", "output"):
+        parser.add_argument(arg, type=Path)
+    parser.add_argument("case")
+    parser.add_argument("--loops", type=int, choices=(480, 1344), default=480)
+    parser.add_argument("--start", type=int, choices=(40, 896), default=40)
+    args = parser.parse_args()
+    if args.start >= args.loops:
+        parser.error("a later fight needs --loops 1344")
+    root = args.output.resolve()
+    if not root.is_relative_to(args.arena.resolve()):
+        parser.error("use an output directory under the arena")
+    rows = [
+        run(
+            binary.resolve(),
+            args.raider.resolve(),
+            args.arena.resolve(),
+            root / arm,
+            args.case,
+            args.loops,
+            args.start,
+        )
+        for arm, binary in (("control", args.control), ("candidate", args.candidate))
+    ]
+    if rows[0]["settings"] != rows[1]["settings"]:
+        raise ValueError("settings differ between arms")
+    print(json.dumps(rows, indent=2))

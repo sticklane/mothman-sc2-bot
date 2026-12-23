@@ -110,7 +110,7 @@ impl Wave {
 }
 
 fn is_front_defender(kind: u32) -> bool {
-    matches!(kind, BURROWED_LURKER | 107 | 105)
+    matches!(kind, BURROWED_LURKER | 107 | 105 | 48 | 73 | 74 | 110)
 }
 
 impl Raid {

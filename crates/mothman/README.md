@@ -990,6 +990,35 @@ python3 -B tools/eval-loop/native_standings.py --summary "$SUMMARY" \
   --run-id "$RUN_ID" --at "$AT"
 ```
 
+### Measure movement between shots
+
+Recreate the six Marines and three Zealots from the first contact in
+game 10 of the Acropolis round robin. The drill uses their positions
+at loop 4304. SC2 supplies fresh units and health. The opponent is a
+scripted local client. Both sides of the comparison use the same raider.
+
+```bash
+for case in road-nw road-se roadplus-nw roadraid-nw stalkers-se roaches-nw sweep-se equal-nw; do
+  python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+    "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/drills" "$case"
+done
+```
+
+Use a fresh output directory under the arena for each repetition. The
+suffix selects the starting corner. Roadplus adds a Stalker. Roadraid
+places two extra Zealots near the mining base 56 loops after contact starts.
+Other cases swap the squads to test speed, reach and numbers. Both arms end at loop
+480 and save the trace and replay. Use `--loops 1344` to follow the
+next production cycle. Add `--start 896` to move both fights later in
+the opening. Deaths are grouped by the closer location, the town hall
+or the initial squad position. This split works for the two fixed
+locations in this drill. Check the timing of the first move,
+cooldown rises, losses on both sides, charged events, worker orders and
+minerals collected. Check the supply and worker snapshots when a surviving
+unit could prevent another worker from starting. Cooldown rises approximate
+shots by the original squad. A move during reload can have other causes. Unit values estimate resource losses.
+Repeat both arms because identical seeds can give different fights.
+
 ### Regroup after losing the front
 
 Run the same drill on the parent and candidate binaries. A forward group
