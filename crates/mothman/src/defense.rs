@@ -52,6 +52,7 @@ pub enum Directive {
     CoordinatedFire,
     Intercept,
     PursueWorker,
+    MaintainAttack,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -126,6 +127,10 @@ pub(crate) fn plan_frame(
             {
                 proposals.push(move_proposal(vec![tag], point));
             }
+        } else if directive == Directive::MaintainAttack {
+            // The operation verified the active attack. Hazard movement
+            // above still takes precedence, including during a reload.
+            continue;
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));
         } else if matches!(unit.kind, 74 | 83 | 311)
@@ -743,7 +748,7 @@ fn focus<'a>(
         .map(|(enemy, ready, _, _, _)| (enemy, ready))
 }
 
-fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
+pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
     let weapon = weapon_range(kind, enemy);
     let reach = f64::from(weapon + unit.radius + enemy.radius);
     let distance = distance_sq(xy(unit), xy(enemy));

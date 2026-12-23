@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations/objective.rs",
+        "maintain_attack",
+        "not (not supported || not workers || unsupported || not viable)",
+    ),
+    (
+        "bin/matchplay/pool.rs",
+        "select_pool",
+        "not (not automatic || not zerg || not declared_protoss)",
+    ),
+    (
         "defense/skirmish.rs",
         "may_break_chase",
         "not (not unit_attack || not mobile || shared || queued)",

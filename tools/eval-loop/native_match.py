@@ -95,6 +95,7 @@ def run_match(
     pursue_worker=False,
     yield_ground=False,
     break_chase=False,
+    finish_site=False,
     at_opponent=False,
 ):
     model_modes = {
@@ -110,6 +111,8 @@ def run_match(
     model_flag, model_dir = selected[0] if selected else (None, None)
     if reinforce_models is not None and not twelve_pool:
         raise ValueError("--reinforce-models requires --twelve-pool")
+    if type(finish_site) is not bool:
+        raise ValueError("finish_site requires a boolean")
     policies = (
         counterattack,
         detachment,
@@ -235,6 +238,7 @@ def run_match(
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
         *(["--batch-waves"] if batch_waves else []),
+        *(["--finish-site"] if finish_site else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -308,6 +312,7 @@ def run_match(
             ("pursue_worker", pursue_worker),
             ("yield_ground", yield_ground),
             ("break_chase", break_chase),
+            ("finish_site", finish_site),
         ):
             if value or key in report:
                 expected[key] = value
@@ -437,6 +442,11 @@ def main():
         action="store_true",
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
+    parser.add_argument(
+        "--finish-site",
+        action="store_true",
+        help="Keep supported attacks on an exposed town hall during worker contact",
+    )
     policy.add_argument(
         "--break-chase",
         action="store_true",
@@ -486,6 +496,7 @@ def main():
             pursue_worker=args.pursue_worker,
             yield_ground=args.yield_ground,
             break_chase=args.break_chase,
+            finish_site=args.finish_site,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

@@ -12,6 +12,8 @@ _NATIVE_EXPERIMENTS = {
     "native_archive_smoke.py",
     "native_duel.py",
     "native_match.py",
+    "objective_capture.py",
+    "test_objective_capture.py",
     "pull_drill.py",
     "pull_review.py",
     "siege_drill.py",

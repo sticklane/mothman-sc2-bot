@@ -56,6 +56,12 @@ pub struct State {
     pub release: Option<u32>,
 }
 
+// Automatic routing only applies to the experimental XC profile. The
+// opponent input is the declared lobby race, never a hidden Random draw.
+pub fn select_pool(automatic: bool, zerg: bool, declared_protoss: bool) -> bool {
+    automatic && zerg && declared_protoss
+}
+
 pub fn must_defend(workers: bool, cannons: bool, unsafe_now: bool, late_rush: bool) -> bool {
     workers || cannons || unsafe_now || late_rush
 }

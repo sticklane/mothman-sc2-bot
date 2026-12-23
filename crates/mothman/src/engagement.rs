@@ -157,6 +157,39 @@ pub(crate) fn can_finish_raid(
     Some(finish <= endurance)
 }
 
+/// Test sustained damage against both current vitals and construction
+/// during the attackers' estimated lifetime. Rates use SC2 game seconds.
+/// Full maximum life and shields over the whole build give a conservative
+/// estimate because the structure starts with some life already present.
+pub fn can_finish_site(
+    actors: &[&Unit],
+    defenders: &[&Unit],
+    site: &Unit,
+    data: &UnitData,
+    progress_per_second: Option<f32>,
+) -> Option<bool> {
+    if site.progress >= 1. {
+        return can_finish_raid(actors, defenders, site, data);
+    }
+    let rate = progress_per_second?;
+    if actors.is_empty()
+        || defenders.is_empty()
+        || !rate.is_finite()
+        || rate < 0.
+        || !(0.0..1.0).contains(&site.progress)
+        || site.health_max <= 0.
+    {
+        return None;
+    }
+    let (_, endurance) = exposure(defenders, actors, data)?;
+    let growth = (rate * endurance).min(1. - site.progress);
+    let mut future = site.clone();
+    future.health += growth * site.health_max;
+    future.shield += growth * site.shield_max;
+    let (finish, _) = exposure(actors, &[&future], data)?;
+    Some(finish <= endurance)
+}
+
 /// Unsupported contacts remain undecided. In particular, a missing or
 /// spell-only weapon profile must never be treated as a harmless enemy.
 pub fn estimate(allies: &[&Unit], enemies: &[&Unit], data: &UnitData) -> Option<Exchange> {

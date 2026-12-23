@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-seven current Rust functions whose syntax is shared with Rattle
+extracts twenty-nine current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -202,9 +202,12 @@ and allow the model to defer a replacement Drone.
 Three more check when to approach a defender, end a raid and retain a
 worker target. Only the existing worker target can qualify for retention
 with a follow-up queued. The intercept option requires a single order.
-The last contract checks that breaking a chase requires an attack on a
+Another contract checks that breaking a chase requires an attack on a
 mobile unit, no shared target and no queued follow-up. It assumes the
 caller supplied those facts. It does not check movement distance or timing.
+Two more check the conditions for choosing an automatic 12 Pool and
+for keeping a group on its current objective. They assume the declared
+opponent race, group support and damage estimates are correct.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -549,6 +552,34 @@ orders and caps the step at the estimated distance the unit can travel in
 half its remaining cooldown. The options are mutually exclusive. Both
 are disabled by default.
 
+### Check whether attackers should finish a town hall
+
+Add `--finish-site` to the treatment side of a native computer match.
+Hold the other flags fixed. Check the first changed order in
+`pull_review.py` and look at the attackers at that site.
+
+```bash
+python3 -B tools/eval-loop/objective_capture.py "$RUN/g0.json" "$RUN/g1.json" \
+  --objective-tag 4358668289 --from-tick 3556 --through-tick 3864 > "$RUN/local.json"
+```
+
+This example uses a visible natural Nexus in an Incorporeal opening.
+Choose the tag and interval from the actual study when testing another
+game. Each frame includes the original command batch for context.
+The local unit list and retained actors are scoped to the selected site.
+Recent captures also show construction progress, health and shields.
+Use the replay tracker to distinguish a destroyed base from lost vision.
+
+The operation groups attackers already in reach with a single attack on
+the same unarmed town hall. It excludes units claimed by other proposals.
+When workers are in reach, the operation estimates whether the group can
+finish under continued fire from those workers and any escorts. Incomplete
+buildings need consecutive visible observations. The estimate allows for
+growth up to completion. It assumes sustained fire, stable construction
+speed and no blocking. Incoming spells and future reinforcements can
+invalidate the estimate. The tactical controller can still evade a hazard.
+Other units stay with their previous group. The experiment defaults off.
+
 ### Check repeated tactical results
 
 ```bash
@@ -586,8 +617,15 @@ X or Z. Add `--name Mothman-T2` to the build command to test the Terran
 v2 launcher and set `zip` to the resulting `Mothman-T2.zip`. The same
 suffix works for the other three races. A v2 alias changes the launcher
 identity and keeps the chosen native policy. The experimental ZC launcher
-below has a fixed opening. Other C profiles and automatic selection are
-still unavailable.
+below has a fixed opening. A separate XC experiment selects an opening
+at game start. PC, TC and production C selection are still unavailable.
+
+Use `--ladder-bot-id` in place of `--name` to select a v1 or v2 entry.
+For example, ID 1508 selects X2. Omitting `--profile-source` in that mode
+uses the matching tracked base archive. Unknown and Version C IDs fail.
+The manifest and launcher dry run record the chosen ID. This selects the
+package identity and budgets. It does not reproduce v2 strategy or upload
+anything to the ladder.
 Run the extracted named launcher with `--dry-run` to check the bundled
 digests and read its profile without starting SC2. The default smoke runs
 1,024 loops on loopback with gas and expansion disabled in the default
@@ -626,6 +664,30 @@ python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
     --replay "$RUN/zc.SC2Replay" > "$RUN/zc.json"
 python3 -B tools/eval-loop/pool_review.py "$RUN/zc.json" --player guest --require-launch
 ```
+
+To check the experimental XC selector, start a Random guest and declare
+the host race. The first friendly town hall resolves the guest race. The
+only special opening available is 12 Pool when Zerg faces a declared
+Protoss opponent. The guest uses the standard gas and expansion plan
+for an unknown or Random opponent and all other matchups. The protocol
+decoder ignores the opponent's actual race. It never consumes the
+opponent ID as race evidence.
+
+```bash
+python3 -B crates/mothman/tools/native_archive.py --binary "$RUN/matchplay" \
+    --profile-source ladder/Mothman-X.zip --output-dir "$RUN/native" \
+    --name Mothman-XC --cheese-profile auto --gas --expand
+zip="$RUN/native/Mothman-XC.zip"
+digest=$(sha256sum "$zip" | cut -d' ' -f1)
+python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
+    --archive-sha256 "$digest" --xc-against Protoss --seed 790 \
+    --replay "$RUN/xc.SC2Replay" > "$RUN/xc.json"
+```
+
+Check `guest.race`, `guest.opponent_requested` and `xc_selection` for each run.
+The same seed can draw a different race. The smoke requires an accepted
+Pool order at 12 supply and a subsequent Zergling wave when selected.
+The fallback check rejects evidence of an activated cheese opening.
 
 The production profile policies, cheese variants and full release checks
 are still required before deployment.

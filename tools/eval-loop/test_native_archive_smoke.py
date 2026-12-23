@@ -37,6 +37,8 @@ class NativeArchiveSmokeTests(unittest.TestCase):
         config = {"BotName": name, "BotRace": race, "BotPath": name}
         if name == "Mothman-ZC":
             config.update(CheeseMode=True, CheeseProfile="zvp-12pool-ling-flood")
+        if name == "Mothman-XC":
+            config.update(CheeseMode=True, CheeseProfile="auto")
         members = {
             name: b'#!/bin/sh\nexec ./matchplay "$@"\n',
             "matchplay": self.binary if binary is None else binary,
@@ -85,6 +87,32 @@ class NativeArchiveSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "archive manifest"):
             extract_archive(self.archive, digest, self.root)
         self.assertFalse((self.root / "matchplay").exists())
+
+    def test_auto_archive_requires_explicit_binding_and_correct_profile(self):
+        self.manifest.update(
+            name="Mothman-XC",
+            cheese_profile="auto",
+            cheese_mode=True,
+            policy={"gas": True, "expand": True, "auto_opening": True},
+        )
+        digest = self.write_archive()
+        for opts in (
+            {},
+            {"experimental_12_pool": True},
+            {"experimental_12_pool": True, "automatic": True},
+        ):
+            with self.assertRaises(ValueError):
+                extract_archive(self.archive, digest, self.root, **opts)
+        self.manifest.update(cheese_profile="zvp-12pool-ling-flood")
+        with self.assertRaisesRegex(ValueError, "automatic XC"):
+            extract_archive(
+                self.archive, self.write_archive(), self.root, automatic=True
+            )
+        self.manifest.update(cheese_profile="auto")
+        entry, _ = extract_archive(
+            self.archive, self.write_archive(), self.root, automatic=True
+        )
+        self.assertEqual(entry.name, "Mothman-XC")
 
     def test_passes_read_only_archive_to_duel_and_records_both_players(self):
         self.manifest["policy"] = {"gas": True, "expand": True}

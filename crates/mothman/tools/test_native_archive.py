@@ -280,6 +280,98 @@ class NativeArchiveTests(unittest.TestCase):
         config, _ = native_archive.load_profile(self.source, name="Mothman-X2")
         self.assertEqual(config, self.config)
 
+    def test_ladder_ids_select_exact_release_names_and_use_the_matching_base_archive(
+        self,
+    ):
+        identities = {
+            1458: ("Mothman-Z", "Zerg"),
+            1459: ("Mothman-T", "Terran"),
+            1460: ("Mothman-P", "Protoss"),
+            1461: ("Mothman-X", "Random"),
+            1505: ("Mothman-Z2", "Zerg"),
+            1506: ("Mothman-T2", "Terran"),
+            1507: ("Mothman-P2", "Protoss"),
+            1508: ("Mothman-X2", "Random"),
+        }
+        with (
+            patch.object(native_archive, "LADDER_SOURCE", self.root),
+            patch.object(
+                native_archive, "load_binary", return_value=self.binary.read_bytes()
+            ),
+            patch.object(
+                native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
+            ),
+        ):
+            for bot_id, (name, race) in identities.items():
+                with self.subTest(bot_id=bot_id):
+                    base = name.removesuffix("2")
+                    self.source = self.root / f"{base}.zip"
+                    self.config.update(BotName=base, BotRace=race)
+                    self.write_profile()
+                    result = native_archive.build_archive(
+                        self.binary, None, self.output, ladder_bot_id=bot_id
+                    )
+                    with zipfile.ZipFile(result) as archive:
+                        manifest = json.loads(archive.read("native_manifest.json"))
+                        config = json.loads(archive.read("config.json"))
+                        entry = self.root / name
+                        entry.write_bytes(archive.read(name))
+                        if bot_id == 1508:
+                            archive.extractall(self.root)
+                            entry.chmod(0o755)
+                            preview = subprocess.run(
+                                [entry, "--dry-run"],
+                                check=True,
+                                capture_output=True,
+                                timeout=5,
+                            )
+                            self.assertEqual(
+                                json.loads(preview.stdout)["ladder_bot_id"], bot_id
+                            )
+                    self.assertEqual(result.name, f"{name}.zip")
+                    self.assertEqual(
+                        config, {"BotName": name, "BotRace": race, "BotPath": name}
+                    )
+                    self.assertEqual(manifest["ladder_bot_id"], bot_id)
+                    self.assertEqual(manifest["profile_archive_config"], self.config)
+                    self.assertEqual(
+                        manifest["policy"], {"gas": False, "expand": False}
+                    )
+
+    def test_ladder_selection_fails_closed_for_unknown_cheese_and_conflicting_sources(
+        self,
+    ):
+        self.write_profile()
+        for bot_id in (1457, 1518, 1519, 1520, 1521, 9123, True, "1461"):
+            with (
+                self.subTest(bot_id=bot_id),
+                self.assertRaisesRegex(ValueError, "ladder bot ID"),
+            ):
+                native_archive.build_archive(
+                    self.binary, self.source, self.output, ladder_bot_id=bot_id
+                )
+        with self.assertRaisesRegex(ValueError, "choose either"):
+            native_archive.build_archive(
+                self.binary,
+                self.source,
+                self.output,
+                ladder_bot_id=1461,
+                name="Mothman-X",
+            )
+        with self.assertRaisesRegex(ValueError, "must match the source profile"):
+            native_archive.build_archive(
+                self.binary, self.source, self.output, ladder_bot_id=1505
+            )
+        with self.assertRaisesRegex(ValueError, "--cheese-profile requires --name"):
+            native_archive.build_archive(
+                self.binary,
+                self.source,
+                self.output,
+                ladder_bot_id=1461,
+                cheese_profile="auto",
+            )
+        self.assertFalse(self.output.exists())
+
     def test_explicit_zc_profile_binds_manager_launcher_to_twelve_pool(self):
         self.config.update(
             BotName="Mothman-Z", BotRace="Zerg", BotPath="bots/Mothman-Z.rkt"
@@ -397,6 +489,78 @@ class NativeArchiveTests(unittest.TestCase):
                         self.binary, self.source, self.output, **common
                     )
         self.assertFalse(self.output.exists())
+
+    def test_auto_cheese_profile_is_explicit_and_uses_only_its_matching_base_profile(
+        self,
+    ):
+        with (
+            patch.object(
+                native_archive, "load_binary", return_value=self.binary.read_bytes()
+            ),
+            patch.object(
+                native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
+            ),
+        ):
+            name = "Mothman-XC"
+            self.write_profile()
+            options = {
+                "name": name,
+                "gas": True,
+                "expand": True,
+                "cheese_profile": "auto",
+            }
+            for overrides in (
+                {"gas": False},
+                {"expand": False},
+                {"name": "Mothman-X2"},
+                {"cheese_profile": None},
+                {"cheese_profile": native_archive.CHEESE_PROFILE},
+            ):
+                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                    native_archive.build_archive(
+                        self.binary, self.source, self.output, **(options | overrides)
+                    )
+            result = native_archive.build_archive(
+                self.binary, self.source, self.output, **options
+            )
+            extracted = self.root / name
+            with zipfile.ZipFile(result) as archive:
+                manifest = json.loads(archive.read("native_manifest.json"))
+                config = json.loads(archive.read("config.json"))
+                archive.extractall(extracted)
+            self.assertEqual(
+                manifest["policy"], {"gas": True, "expand": True, "auto_opening": True}
+            )
+            self.assertEqual(manifest["cheese_profile"], "auto")
+            self.assertNotIn("ladder_bot_id", manifest)
+            self.assertEqual(
+                config,
+                {
+                    "BotName": name,
+                    "BotRace": "Random",
+                    "BotPath": name,
+                    "CheeseMode": True,
+                    "CheeseProfile": "auto",
+                },
+            )
+            entry = extracted / name
+            entry.chmod(0o755)
+            launched = subprocess.run(
+                [entry, "--GamePort", "5002"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(launched.returncode, 19)
+            self.assertIn("--auto-opening", launched.stdout.splitlines())
+            self.assertNotIn("--twelve-pool", launched.stdout.splitlines())
+            self.config.update(BotName="Mothman-Z", BotRace="Zerg")
+            self.write_profile()
+            with self.assertRaisesRegex(ValueError, "must match the source profile"):
+                native_archive.build_archive(
+                    self.binary, self.source, self.output, **options
+                )
 
     def test_rejects_caps_that_cannot_be_selected_for_random(self):
         source = self.root / "fairplay-types.rkt"

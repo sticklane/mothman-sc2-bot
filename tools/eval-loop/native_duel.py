@@ -74,6 +74,7 @@ def validate_archive_policy(policy):
         or (
             policy.keys() != {"gas", "expand"}
             and policy != {"gas": True, "expand": True, "twelve_pool": True}
+            and policy != {"gas": True, "expand": True, "auto_opening": True}
         )
         or any(type(enabled) is not bool for enabled in policy.values())
     ):
@@ -88,6 +89,8 @@ def validate_guest_policy(policy, race):
         and race != "Zerg"
     ):
         raise ValueError("12 Pool archive requires Zerg")
+    if policy and policy.get("auto_opening") and race != "Random":
+        raise ValueError("automatic XC archive requires Random")
 
 
 def validate(
@@ -126,8 +129,15 @@ def validate(
             expected["batch_waves"] = batching
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
+        if isinstance(report, dict) and "auto_opening" in report:
+            expected["auto_opening"] = False
         if mode == "join" and guest_archive_policy is not None:
             expected.update(guest_archive_policy)
+            if guest_archive_policy.get("auto_opening") and isinstance(report, dict):
+                expected["opponent_requested"] = host_race
+                expected["twelve_pool"] = (
+                    report.get("race") == "Zerg" and host_race == "Protoss"
+                )
         if not isinstance(report, dict) or any(
             type(report.get(key)) is not type(value) or report[key] != value
             for key, value in expected.items()

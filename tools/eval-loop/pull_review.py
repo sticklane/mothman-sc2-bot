@@ -181,6 +181,7 @@ def review(before, after, *, center, radius=14, start=None, end=None):
                 "pursue_worker": m.get("pursue_worker", False),
                 "yield_ground": m.get("yield_ground", False),
                 "break_chase": m.get("break_chase", False),
+                "finish_site": m.get("finish_site", False),
             }
             for m in (before, after)
         ],

@@ -148,7 +148,9 @@ pub fn play(
         caps,
         limit,
         use_gas,
-        twelve_pool,
+        twelve_pool: fixed_pool,
+        auto_opening,
+        finish_site,
         batch_waves,
         expand,
         neural,
@@ -168,11 +170,8 @@ pub fn play(
     let mut runtime = Runtime::new(caps)?;
     let mut game = mode.connect(port, &requested)?;
     let (map, data) = game.load()?;
-    let mut pool = if twelve_pool {
-        Some(pool::State::new(game.upgrade(66)?))
-    } else {
-        None
-    };
+    let opponent = game.opponent_requested();
+    let mut pool = None;
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
@@ -187,6 +186,9 @@ pub fn play(
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
     let mut stats = Stats::default();
+    let mut construction = operations::objective::Progress::default();
+    let mut first_retention = None;
+    let mut retained_frames = 0u32;
     let mut expected = 0u32;
     let mut race = None;
     let mut checkpoints = vec![];
@@ -221,12 +223,23 @@ pub fn play(
             study.observe(&world);
         }
         if race.is_none() {
-            race = Some(starting_race(&world)?);
+            let own = starting_race(&world)?;
+            if requested != "Random" && format!("{own:?}") != requested {
+                return Err("unexpected starting race".into());
+            }
+            if fixed_pool
+                || pool::select_pool(
+                    auto_opening,
+                    own == WorkerRace::Zerg,
+                    opponent == Some(mothman::transport::game::Sc2Race::Protoss),
+                )
+            {
+                pool = Some(pool::State::new(game.upgrade(66)?));
+            }
+            race = Some(own);
         }
         let race = race.ok_or("missing initial race")?;
-        if requested != "Random" && format!("{race:?}") != requested {
-            return Err("unexpected starting race".into());
-        }
+        let twelve_pool = pool.is_some();
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
         }
@@ -360,9 +373,21 @@ pub fn play(
                 tags: queens.to_vec(),
             });
         }
-        let directives = directive
-            .filter(|_| study_start.is_none_or(|start| world.tick >= start))
-            .map(|directive| (operations::ARMY, directive));
+        let active = study_start.is_none_or(|start| world.tick >= start);
+        let mut directives = Vec::new();
+        if let Some(policy) = directive.filter(|_| active) {
+            directives.push((operations::ARMY, policy));
+        }
+        if finish_site && active && construction.assign(&world, &data, &mut groups, &external) {
+            directives.push((operations::objective::FINISHERS, Directive::MaintainAttack));
+            if let Some(trace) = study.as_mut()
+                && let Some(group) = groups.last()
+            {
+                trace.maintain(&group.tags);
+            }
+            retained_frames += 1;
+            first_retention.get_or_insert(world.tick);
+        }
         let batch = runtime.step_with_directives(
             FrameInput {
                 world: &world,
@@ -463,7 +488,8 @@ pub fn play(
     }
     game.close()?;
     let mut report = json!({
-        "twelve_pool":twelve_pool, "batch_waves":batch_waves,
+        "twelve_pool":pool.is_some(), "batch_waves":batch_waves,
+        "auto_opening":auto_opening, "opponent_requested":opponent.map(|r| format!("{r:?}")),
         "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
@@ -481,6 +507,11 @@ pub fn play(
             "reinforce_models"
         }] = json!(true);
         report["strategy"] = serde_json::Value::Array(strategy_rows);
+    }
+    if finish_site {
+        report["finish_site"] = json!(true);
+        report["retained_frames"] = json!(retained_frames);
+        report["first_retention"] = json!(first_retention);
     }
     if directive == Some(Directive::BreakChase) {
         report["break_chase"] = json!(true);

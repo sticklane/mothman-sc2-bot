@@ -191,6 +191,8 @@ struct Response {
     join: Option<Joined>,
     #[prost(message, optional, tag = "3")]
     restart: Option<Restarted>,
+    #[prost(message, optional, tag = "9")]
+    roster: Option<Roster>,
     #[prost(message, optional, tag = "10")]
     observation: Option<ObservationResponse>,
     #[prost(message, optional, tag = "12")]
@@ -202,6 +204,48 @@ struct Response {
     #[prost(message, optional, tag = "20")]
     debug: Option<()>,
 }
+// Omit PlayerInfo.race_actual. A Random opponent stays unknown at launch.
+#[derive(Message)]
+struct Roster {
+    #[prost(message, repeated, tag = "3")]
+    players: Vec<Participant>,
+}
+
+#[derive(Message)]
+struct Participant {
+    #[prost(uint32, tag = "1")]
+    id: u32,
+    #[prost(uint32, tag = "2")]
+    kind: u32,
+    #[prost(uint32, tag = "3")]
+    requested: u32,
+}
+
+impl Roster {
+    fn opponent(&self, owner: u32) -> Option<Sc2Race> {
+        let mut playing = self.players.iter().filter(|p| matches!(p.kind, 1 | 2));
+        let (a, b) = (playing.next()?, playing.next()?);
+        if playing.next().is_some() || a.id == b.id || a.id == 0 || b.id == 0 {
+            return None;
+        }
+        let other = if a.id == owner {
+            b
+        } else if b.id == owner {
+            a
+        } else {
+            return None;
+        };
+        [
+            Sc2Race::Terran,
+            Sc2Race::Zerg,
+            Sc2Race::Protoss,
+            Sc2Race::Random,
+        ]
+        .into_iter()
+        .find(|&race| race as u32 == other.requested)
+    }
+}
+
 #[derive(Message)]
 struct SavedReplay {
     #[prost(bytes = "vec", optional, tag = "1")]
@@ -387,6 +431,7 @@ pub struct LocalGame {
     client: Client,
     id: u32,
     owner: u32,
+    opponent_requested: Option<Sc2Race>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -727,6 +772,7 @@ impl LocalGame {
             client: Client::connect(port)?,
             id: 0,
             owner: 0,
+            opponent_requested: None,
         })
     }
 
@@ -776,7 +822,9 @@ impl LocalGame {
     }
 
     pub fn load(&mut self) -> Result<(MapInfo, UnitData)> {
-        let map = MapInfo::decode(&self.call(Call::Info(()))?.0)?;
+        let (bytes, response) = self.call(Call::Info(()))?;
+        let map = MapInfo::decode(&bytes)?;
+        self.opponent_requested = response.roster.and_then(|r| r.opponent(self.owner));
         let data = UnitData::decode(
             &self
                 .call(Call::Data(Data {
@@ -812,6 +860,10 @@ impl LocalGame {
             );
         }
         Ok(())
+    }
+
+    pub fn opponent_requested(&self) -> Option<Sc2Race> {
+        self.opponent_requested
     }
 
     pub fn player_id(&self) -> u32 {
@@ -929,6 +981,25 @@ mod tests {
         for missing in [&[][..], &[122, 0], &[122, 2, 10, 0]] {
             assert!(replay_data(Response::decode(missing).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn requested_race_ignores_hidden_random_draw_and_observers() {
+        let bytes: &[u8] = &[
+            74, 26, 26, 6, 8, 1, 16, 1, 24, 3, 26, 8, 8, 2, 16, 2, 24, 4, 32, 3, 26, 6, 8, 3, 16,
+            3, 24, 2,
+        ];
+        let mut roster = Response::decode(bytes).unwrap().roster.unwrap();
+        assert_eq!(roster.opponent(1), Some(Sc2Race::Random));
+        assert_eq!(roster.opponent(2), Some(Sc2Race::Protoss));
+        assert_eq!(roster.opponent(3), None);
+        roster.players[2].kind = 1;
+        assert_eq!(roster.opponent(1), None);
+        roster.players.pop();
+        roster.players[1].requested = 0;
+        assert_eq!(roster.opponent(1), None);
+        roster.players[1].id = 1;
+        assert_eq!(roster.opponent(1), None);
     }
 
     #[test]

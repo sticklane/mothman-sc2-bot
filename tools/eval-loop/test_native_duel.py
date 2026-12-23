@@ -47,6 +47,44 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_xc_uses_declared_opponent_and_observed_own_race(self):
+        policy = {"gas": True, "expand": True, "auto_opening": True}
+        for opponent in ("Protoss", "Terran", "Zerg", "Random"):
+            for actual in ("Protoss", "Terran", "Zerg"):
+                host, guest = reports()
+                host.update(
+                    requested=opponent,
+                    race="Protoss" if opponent == "Random" else opponent,
+                )
+                selected = opponent == "Protoss" and actual == "Zerg"
+                guest.update(
+                    requested="Random",
+                    race=actual,
+                    opponent_requested=opponent,
+                    twelve_pool=selected,
+                    **policy,
+                )
+
+                def check(host=host, guest=guest, opponent=opponent):
+                    validate(
+                        lines(host, guest),
+                        opponent,
+                        "Random",
+                        CAPS,
+                        1024,
+                        OPTIONS,
+                        guest_archive_policy=policy,
+                    )
+
+                with self.subTest(opponent=opponent, actual=actual):
+                    check()
+                    guest["twelve_pool"] = not selected
+                    with self.assertRaises(ValueError):
+                        check()
+                    guest.update(twelve_pool=selected, opponent_requested="unknown")
+                    with self.assertRaises(ValueError):
+                        check()
+
     def test_only_the_bound_zerg_guest_can_report_a_pool(self):
         host, guest = reports()
         policy = {"gas": True, "expand": True, "twelve_pool": True}

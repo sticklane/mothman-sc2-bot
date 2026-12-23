@@ -34,6 +34,8 @@ pub(super) struct Launch {
     pub reinforce_models: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
+    pub auto_opening: bool,
+    pub finish_site: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub directive: Option<Directive>,
@@ -112,6 +114,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             reinforce_models: false,
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
+            auto_opening: opts.auto_opening,
+            finish_site: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
             directive: opts.intercept.then_some(Directive::Intercept),
@@ -139,6 +143,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let finish_site = flag("--finish-site");
     let batch_waves = flag("--batch-waves");
     let twelve_pool = flag("--twelve-pool");
     if batch_waves && !twelve_pool {
@@ -189,7 +194,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
@@ -225,6 +230,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         reinforce_models,
         cohesion,
         twelve_pool,
+        auto_opening: false,
+        finish_site,
         batch_waves,
         study_start,
         directive,

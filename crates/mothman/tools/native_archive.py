@@ -22,10 +22,29 @@ RACES = {
 }
 V2_NAMES = {f"{name}2": name for name in RACES}
 CHEESE_NAME = "Mothman-ZC"
+RANDOM_CHEESE_NAME = "Mothman-XC"
 CHEESE_PROFILE = "zvp-12pool-ling-flood"
-FAIRPLAY_SOURCE = (
-    Path(__file__).resolve().parents[3] / "lib/fairplay/fairplay-types.rkt"
-)
+AUTO_PROFILE = "auto"
+STRATEGY = {
+    None: "Native matchplay. Racket v1, v2, and cheese strategies are not included.",
+    CHEESE_PROFILE: "Experimental native 12 Pool. The chosen opening runs without matchup selection.",
+    AUTO_PROFILE: "Experimental matchup selection. Use native 12 Pool in ZvP and standard play otherwise.",
+}
+# Active v1 and v2 slots in .github/workflows/deploy-aiarena.yml.
+LADDER_NAMES = {
+    1458: "Mothman-Z",
+    1459: "Mothman-T",
+    1460: "Mothman-P",
+    1461: "Mothman-X",
+    1505: "Mothman-Z2",
+    1506: "Mothman-T2",
+    1507: "Mothman-P2",
+    1508: "Mothman-X2",
+}
+LADDER_CHEESE_IDS = {1518, 1519, 1520, 1521}
+ROOT = Path(__file__).resolve().parents[3]
+LADDER_SOURCE = ROOT / "ladder"
+FAIRPLAY_SOURCE = ROOT / "lib/fairplay/fairplay-types.rkt"
 PROFILE_FIELDS = {"BotName", "BotRace", "BotPath", "BuildVersion", "BuildTimestampUtc"}
 CONFIG_NAMES = ("config.json", "bot_config.json")
 CAP_PROGRAM = """
@@ -55,7 +74,19 @@ def unique_object(pairs):
     return result
 
 
-def load_profile(source, *, name=None):
+def ladder_name(bot_id):
+    if type(bot_id) is not int:
+        raise ValueError("ladder bot ID must be an integer")
+    if bot_id in LADDER_CHEESE_IDS:
+        raise ValueError(
+            f"ladder bot ID {bot_id} has no supported native release profile"
+        )
+    if bot_id not in LADDER_NAMES:
+        raise ValueError(f"unsupported ladder bot ID {bot_id}")
+    return LADDER_NAMES[bot_id]
+
+
+def load_profile(source, *, name=None, cheese_profile=None):
     with source.open("rb") as stream, zipfile.ZipFile(stream) as archive:
         configs = []
         for member in CONFIG_NAMES:
@@ -86,6 +117,8 @@ def load_profile(source, *, name=None):
         valid_names = {source_name, f"{base}2"}
         if source_name == "Mothman-Z":
             valid_names.add(CHEESE_NAME)
+        if source_name == "Mothman-X" and cheese_profile == AUTO_PROFILE:
+            valid_names.add(RANDOM_CHEESE_NAME)
         if name is not None and name not in valid_names:
             raise ValueError(
                 "archive name must match the source profile or a supported alias"
@@ -184,6 +217,8 @@ def launcher(manifest, config_data, manifest_data):
     }
     if "cheese_profile" in manifest:
         report["cheese_profile"] = manifest["cheese_profile"]
+    if "ladder_bot_id" in manifest:
+        report["ladder_bot_id"] = manifest["ladder_bot_id"]
     checksums = "\n".join(
         [
             f"{manifest['matchplay_sha256']}  matchplay",
@@ -249,25 +284,39 @@ def build_archive(
     gas=False,
     expand=False,
     cheese_profile=None,
+    ladder_bot_id=None,
 ):
     policy = {"gas": gas, "expand": expand}
     if any(type(enabled) is not bool for enabled in policy.values()):
         raise ValueError("native archive policy flags must be booleans")
-    profile, profile_digest = load_profile(profile_source, name=name)
+    if ladder_bot_id is not None:
+        if name is not None:
+            raise ValueError("choose either --ladder-bot-id or --name")
+        name = ladder_name(ladder_bot_id)
+        if profile_source is None:
+            profile_source = LADDER_SOURCE / f"{V2_NAMES.get(name, name)}.zip"
+    if profile_source is None:
+        raise ValueError("--profile-source is required without --ladder-bot-id")
+    profile, profile_digest = load_profile(
+        profile_source, name=name, cheese_profile=cheese_profile
+    )
     name = profile["BotName"] if name is None else name
     race = profile["BotRace"]
     cheese = {}
-    if name == CHEESE_NAME:
-        if cheese_profile != CHEESE_PROFILE:
-            raise ValueError(
-                f"{CHEESE_NAME} requires --cheese-profile {CHEESE_PROFILE}"
-            )
+    if name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
+        required_profile = CHEESE_PROFILE if name == CHEESE_NAME else AUTO_PROFILE
+        if cheese_profile != required_profile:
+            raise ValueError(f"{name} requires --cheese-profile {required_profile}")
         if not (gas and expand):
-            raise ValueError(f"{CHEESE_NAME} requires --gas and --expand")
-        policy["twelve_pool"] = True
+            raise ValueError(f"{name} requires --gas and --expand")
+        policy["auto_opening" if cheese_profile == AUTO_PROFILE else "twelve_pool"] = (
+            True
+        )
         cheese = {"cheese_mode": True, "cheese_profile": cheese_profile}
     elif cheese_profile is not None:
-        raise ValueError(f"--cheese-profile requires --name {CHEESE_NAME}")
+        raise ValueError(
+            f"--cheese-profile requires --name {CHEESE_NAME} or {RANDOM_CHEESE_NAME}"
+        )
     fairplay_digest = digest(fairplay_source.read_bytes())
     fairplay_name, caps = load_caps(fairplay_source, race)
     if digest(fairplay_source.read_bytes()) != fairplay_digest:
@@ -280,11 +329,7 @@ def build_archive(
     manifest = {
         "format_version": 1,
         "scope": "Local loopback guest prototype",
-        "strategy": (
-            "Experimental native 12 Pool. The chosen opening runs without matchup selection."
-            if cheese
-            else "Native matchplay. Racket v1, v2, and cheese strategies are not included."
-        ),
+        "strategy": STRATEGY[cheese_profile],
         "name": name,
         "race": race,
         "matchplay_sha256": digest(binary_data),
@@ -296,6 +341,8 @@ def build_archive(
         "policy": policy,
         **cheese,
     }
+    if ladder_bot_id is not None:
+        manifest["ladder_bot_id"] = ladder_bot_id
     manifest_data = json_bytes(manifest)
     output_dir.mkdir(parents=True, exist_ok=True)
     destination = output_dir / f"{name}.zip"
@@ -320,16 +367,24 @@ def main():
         "--binary", type=Path, required=True, help="frozen musl matchplay"
     )
     parser.add_argument(
-        "--profile-source", type=Path, required=True, help="existing ladder ZIP"
+        "--profile-source",
+        type=Path,
+        help="existing ladder ZIP (derived from --ladder-bot-id when omitted)",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument(
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument(
         "--name",
-        choices=(*RACES, *V2_NAMES, CHEESE_NAME),
-        help="archive entry point name, including a same-race v2 alias or experimental ZC",
+        choices=(*RACES, *V2_NAMES, CHEESE_NAME, RANDOM_CHEESE_NAME),
+        help="archive entry point name, including a same-race v2 alias or experimental ZC/XC",
+    )
+    identity.add_argument(
+        "--ladder-bot-id", type=int, help="active v1 or v2 AI Arena bot ID"
     )
     parser.add_argument(
-        "--cheese-profile", choices=(CHEESE_PROFILE,), help="explicit opening for ZC"
+        "--cheese-profile",
+        choices=(CHEESE_PROFILE, AUTO_PROFILE),
+        help="fixed 12 Pool for ZC or matchup selection for XC",
     )
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
@@ -337,6 +392,8 @@ def main():
         "--expand", action="store_true", help="bake in native expansion"
     )
     args = parser.parse_args()
+    if args.profile_source is None and args.ladder_bot_id is None:
+        parser.error("--profile-source is required without --ladder-bot-id")
     try:
         print(
             build_archive(
@@ -348,6 +405,7 @@ def main():
                 gas=args.gas,
                 expand=args.expand,
                 cheese_profile=args.cheese_profile,
+                ladder_bot_id=args.ladder_bot_id,
             )
         )
     except (

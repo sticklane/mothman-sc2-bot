@@ -14,6 +14,8 @@ use std::{
 
 #[path = "operations/cohesion.rs"]
 mod cohesion;
+#[path = "operations/objective.rs"]
+pub(super) mod objective;
 
 use cohesion::Cohesion;
 
@@ -645,6 +647,94 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    fn finish_fixture() -> (World, UnitData, Vec<Group>) {
+        use mothman::world::Weapon;
+        let (mut w, mut d, _) = fixture();
+        let shooter = d.units.get_mut(&48).unwrap();
+        shooter.weapons.push(Weapon {
+            attacks: 1,
+            target_type: 1,
+            damage: 6.,
+            speed: 1.,
+            range: 5.,
+            ..Default::default()
+        });
+        let mut worker = shooter.clone();
+        worker.ground_range = 0.2;
+        d.units.insert(84, worker);
+        w.enemies.insert(9, unit(9, 18, 5., 2.));
+        w.enemies.insert(10, unit(10, 84, 2.1, 2.));
+        let order = Order {
+            ability: 23,
+            target: 9,
+            point: None,
+        };
+        for tag in [2, 3, 4, 5] {
+            w.allies.get_mut(&tag).unwrap().orders.push(order.clone());
+        }
+        w.allies.get_mut(&3).unwrap().cooldown = 9.;
+        w.allies.get_mut(&4).unwrap().orders.push(order);
+        w.allies.get_mut(&5).unwrap().x = 12.;
+        let groups = vec![Group {
+            id: ARMY,
+            value: 2,
+            tags: vec![2, 3, 4, 5],
+        }];
+        (w, d, groups)
+    }
+
+    #[test]
+    fn finishers_exclude_queues_and_other_fronts_and_release_on_loss_of_contact() {
+        let (mut w, d, mut groups) = finish_fixture();
+        let army = groups.clone();
+        assert!(objective::Progress::default().assign(&w, &d, &mut groups, &[]));
+        assert_eq!(groups[0].tags, [4, 5]);
+        assert_eq!(groups[1].tags, [2, 3]);
+        assert_eq!(groups[1].id, objective::FINISHERS);
+        let mut external = Vec::new();
+        attack_route(&mut external, (10., 10.), vec![2]);
+        assert!(!objective::Progress::default().assign(&w, &d, &mut army.clone(), &external));
+        w.enemies.get_mut(&10).unwrap().x = 15.;
+        assert!(!objective::Progress::default().assign(&w, &d, &mut army.clone(), &[]));
+        w.enemies.get_mut(&10).unwrap().x = 2.1;
+        w.enemies.remove(&9);
+        assert!(!objective::Progress::default().assign(&w, &d, &mut army.clone(), &[]));
+    }
+
+    #[test]
+    fn construction_growth_can_reverse_a_finish_and_requires_current_vision() {
+        let (mut w, d, groups) = finish_fixture();
+        let mut history = objective::Progress::default();
+        let site = w.enemies.get_mut(&9).unwrap();
+        site.health_max = 1000.;
+        site.progress = 0.2;
+        assert!(!history.assign(&w, &d, &mut groups.clone(), &[]));
+        w.tick += 4;
+        w.enemies.get_mut(&9).unwrap().progress = 0.21;
+        assert!(!history.assign(&w, &d, &mut groups.clone(), &[]));
+        w.tick += 4;
+        w.enemies.get_mut(&9).unwrap().progress = 0.2101;
+        assert!(history.assign(&w, &d, &mut groups.clone(), &[]));
+        let site = w.enemies.remove(&9).unwrap();
+        w.tick += 4;
+        assert!(!history.assign(&w, &d, &mut groups.clone(), &[]));
+        w.enemies.insert(9, site);
+        w.tick += 4;
+        assert!(!history.assign(&w, &d, &mut groups.clone(), &[]));
+    }
+
+    #[test]
+    fn finishers_reconsider_when_pressure_outpaces_remaining_damage() {
+        let (mut w, mut d, groups) = finish_fixture();
+        w.enemies.insert(11, unit(11, 48, 4., 3.));
+        assert!(objective::Progress::default().assign(&w, &d, &mut groups.clone(), &[]));
+        w.enemies.get_mut(&9).unwrap().health = 150.;
+        assert!(!objective::Progress::default().assign(&w, &d, &mut groups.clone(), &[]));
+        w.enemies.get_mut(&9).unwrap().health = 20.;
+        d.units.get_mut(&84).unwrap().weapons.clear();
+        assert!(!objective::Progress::default().assign(&w, &d, &mut groups.clone(), &[]));
     }
 
     #[test]

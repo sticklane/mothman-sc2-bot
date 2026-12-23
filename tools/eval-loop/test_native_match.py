@@ -302,6 +302,21 @@ class NativeMatch(unittest.TestCase):
             run_match(*self.arguments(), counterattack=True)
             self.assertEqual(launch.call_args.args[0][-1], "--counterattack")
 
+    def test_objective_assignment_is_independent_of_chase_policy(self):
+        with patch(
+            "native_match.subprocess.run",
+            return_value=self.response(break_chase=True, finish_site=True),
+        ) as launch:
+            run_match(*self.arguments(), break_chase=True, finish_site=True)
+        self.assertEqual(
+            launch.call_args.args[0][-2:], ["--finish-site", "--break-chase"]
+        )
+        with (
+            patch("native_match.subprocess.run", return_value=self.response()),
+            self.assertRaises(ValueError),
+        ):
+            run_match(*self.arguments(), finish_site=True)
+
     def test_intercept_is_explicit_and_reported(self):
         with patch("native_match.subprocess.run") as launch:
             launch.return_value = self.response()

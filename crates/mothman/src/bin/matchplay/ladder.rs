@@ -17,6 +17,7 @@ pub struct Options {
     pub expand: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
+    pub auto_opening: bool,
     pub batch_waves: bool,
     pub intercept: bool,
 }
@@ -72,7 +73,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 value(&mut args, flag)?;
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
-            | "--intercept" => {}
+            | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -102,6 +103,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     };
 
     let twelve_pool = seen.contains("--twelve-pool");
+    let auto_opening = seen.contains("--auto-opening");
+    if auto_opening
+        && (race.as_deref() != Some("Random")
+            || !seen.contains("--gas")
+            || !seen.contains("--expand")
+            || seen.contains("--cohesion")
+            || twelve_pool)
+    {
+        return Err(
+            "automatic XC opening requires Random, gas and expansion without a fixed policy".into(),
+        );
+    }
     let batch_waves = seen.contains("--batch-waves");
     if batch_waves && !twelve_pool {
         return Err("--batch-waves requires --twelve-pool".into());
@@ -115,6 +128,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion".into());
     }
     Ok(Options {
+        auto_opening,
         twelve_pool,
         batch_waves,
         port,
@@ -178,6 +192,23 @@ mod tests {
         args.push("--expand");
         assert!(opts(&args).unwrap().twelve_pool);
         args.push("--cohesion");
+        assert!(opts(&args).is_err());
+    }
+
+    #[test]
+    fn automatic_opening_is_an_explicit_random_profile() {
+        let mut args = BASE.to_vec();
+        args[5] = "Random";
+        args.extend(["--auto-opening", "--gas"]);
+        assert!(opts(&args).is_err());
+        args.push("--expand");
+        assert!(opts(&args).unwrap().auto_opening);
+        for flag in ["--twelve-pool", "--cohesion", "--batch-waves"] {
+            args.push(flag);
+            assert!(opts(&args).is_err());
+            args.pop();
+        }
+        args[5] = "Zerg";
         assert!(opts(&args).is_err());
     }
 

@@ -27,6 +27,10 @@ struct Frame {
     units: Option<Vec<UnitSample>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     queued: Vec<(u64, Vec<u32>)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    town_halls: Vec<(u64, f32, f32, f32, f32, f32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    maintained: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -95,7 +99,26 @@ impl Study {
             }
             queued.sort_unstable_by_key(|entry| entry.0);
         }
+        let mut town_halls = Vec::new();
+        if units.is_some() {
+            for u in world.enemies.values().filter(|u| {
+                matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+                    && mothman::perception::enemy_visible(world, u)
+            }) {
+                town_halls.push((
+                    u.tag,
+                    u.progress,
+                    u.health,
+                    u.health_max,
+                    u.shield,
+                    u.shield_max,
+                ));
+            }
+            town_halls.sort_unstable_by_key(|entry| entry.0);
+        }
         self.frames.push(Frame {
+            town_halls,
+            maintained: Vec::new(),
             queued,
             neutral_tags: format!("{:016x}", raw.finish()),
             tick: world.tick,
@@ -103,6 +126,12 @@ impl Study {
             commands: Vec::new(),
             units,
         });
+    }
+
+    pub fn maintain(&mut self, tags: &[u64]) {
+        if let Some(last) = self.frames.last_mut() {
+            last.maintained.extend_from_slice(tags);
+        }
     }
 
     pub fn record(&mut self, batch: &Batch, ack: &ActionAck) {
