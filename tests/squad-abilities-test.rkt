@@ -180,6 +180,45 @@
      (check-equal? (aim (list near covered (hash-set (mk-wm-unit 13 'zergling 72 72)
                                                      'display-type 2))) 74.0))
 
+   (test-case "Recheck defensive pursuit before teleport without cancelling an escape"
+     (define (cancel [more '()] #:mode [mode 'defend] #:state [state 'commit]
+                     #:st [st (make-squad-ability-state)] #:on [on 4] #:off [off 4] #:view? [view? #t]
+                     #:age [age 132] #:second-x [x 71] #:enemy [e (mk-wm-unit 11 'reaper 74 70)])
+       (define modes (squad-ability-state-mode-last-frame-ht st))
+       (hash-set! modes 'last-adept-shade-cast-frame (- 2000 age))
+       (hash-set! modes 'last-adept-shade-mode mode)
+       (for ([tag '(1 2)]) (hash-set! modes (cons tag 'adept-shade) (- 2000 age)))
+       (define party
+         (list (mk-wm-unit 1 'adept 70 70) (mk-wm-unit 2 'adept x 70)
+               (mk-wm-unit 3 'adept 68 70)
+               (mk-wm-unit 4 'adept-phase-shift 70 61)
+               (mk-wm-unit 5 'adept-phase-shift 71 61)))
+       (define-values (bs _)
+         (step-squad-abilities!
+          st (build-frame-perception 2000 party (list (mk-wm-unit 6 'nexus 67 70))
+                                     (cons e more) '() #:race 'Protoss)
+          (squad-view 'home-defense state '(1 2 3) #f 70.0 70.0 3.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame 2000 #:cam-x 70.0 #:cam-y 70.0 #:camera-fixated? view?
+           #:max-onscreen-batches on #:max-offscreen-batches off)
+          (make-order-ledger) #:max-batches on #:max-offscreen-batches off))
+       (for/or ([b (in-list bs)])
+         (and (eq? (tactical-command-batch-ability-sym b) 'cancel-adept-phase-shift)
+              (sort (tactical-command-batch-unit-tags b) <))))
+     (define retry (make-squad-ability-state))
+     (check-false (cancel #:st retry #:view? #f #:off 0))
+     (check-equal? (cancel #:st retry #:on 0 #:off 1) '(1 2))
+     (check-false (cancel #:st retry))
+     (check-equal? (cancel) '(1 2))
+     (check-equal? (cancel #:enemy (mk-wm-unit 11 'zergling 74 70)) '(1 2))
+     (check-false (cancel #:second-x 65))
+     (check-false (cancel (list (mk-wm-unit 12 'marine 75 61))))
+     (check-false (cancel #:state 'retreat))
+     (check-false (cancel #:mode 'escape))
+     (check-false (cancel #:age 80))
+     (check-false (cancel #:enemy (hash-set (mk-wm-unit 11 'reaper 74 70) 'display-type 2)))
+     (check-false (cancel #:enemy (mk-wm-unit 11 'mutalisk 74 70))))
+
    (test-case "A retreat redirects an offensive shade and keeps a safe return open"
      (define adepts (for/list ([i (in-range 3)]) (mk-wm-unit (+ 71 i) 'adept 80 (+ 79 i))))
      (define guards (list (mk-wm-unit 81 'stalker 86 79) (mk-wm-unit 82 'stalker 86 81)))

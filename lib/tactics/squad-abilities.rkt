@@ -418,7 +418,7 @@
                      (and (memq asym '(unknown unit other))
                           (let ([su (fp-entry-unit ae)])
                             (and (hash? su)
-                                 (equal? (or (hash-ref su 'unit_type #f) (hash-ref su 'unit-type 0)) 311)))))) ; physics: SC2 311 AdeptPhaseShift
+                                 (equal? (or (hash-ref su 'unit_type #f) (hash-ref su 'unit-type 0)) 801)))))) ; physics: SC2 801 AdeptPhaseShift
             (define su (fp-entry-unit ae))
             (if (hash? su)
                 (let* ([stag (fp-entry-tag ae)]
@@ -445,17 +445,43 @@
            (hash-remove! shade-birth-ht k))))
      (reverse shades)]))
 
+(define (shade-raider? e)
+  (define sym (fp-entry-sym e))
+  (and (fp-entry-combat? e) (not (fp-entry-air? e)) (not (fp-entry-bldg? e))
+       (not (fp-entry-hallucination? e))
+       (enemy-hash-live-visible? (fp-entry-unit e))
+       (not (eqv? (hash-ref (fp-entry-unit e) 'cloak 0) 1))
+       (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+       (sc2-unit-can-attack-ground? sym)))
+
+;; A pursuit cast can outlive the raid's approach. Keep the firing line
+;; only if all casters have shots and none of the shades would have one.
+(define (defensive-shade-loses-contact? fp adepts shades)
+  (define (in-contact? x y)
+    (fp-grid-ormap-within
+     (frame-perception-enemy-all-grid fp) x y
+     8.5 ; physics: Adept reach plus both collision radii
+     (lambda (e d2)
+       (and (shade-raider? e)
+            (ground-weapon-reaches? 'adept (fp-entry-sym e) d2)))))
+  (and (for/and ([u (in-list adepts)])
+         (define-values (x y) (uh-xy u 0.0 0.0))
+         (in-contact? x y))
+       (not (for/or ([sv (in-list shades)])
+              (in-contact? (vector-ref sv 1) (vector-ref sv 2))))))
+
 (define (check-terminal-adept-shade-cancel! fp mode-ht squad-view budget frame live-shades acted-tags emit-batch! owner-sid-for
-                                          home-x home-y parent-tags)
+                                          home-x home-y parent-tags viewport-available?)
   (define term-shades
     (filter (lambda (sv)
               (define age (- frame (vector-ref sv 3)))
               (and (>= age 116) (<= age 152))) ; physics: 116..152f terminal window before 160f teleport
             live-shades))
+  (define mode (hash-ref mode-ht 'last-adept-shade-mode 'harass))
   (define cancel-key (cons 'last-adept-shade-cancel-frame (squad-view-id squad-view)))
   (cond
     [(or (null? term-shades)
-         (memq (hash-ref mode-ht 'last-adept-shade-mode 'harass) '(escape defend))
+         (eq? mode 'escape)
          (<= (- frame (hash-ref mode-ht cancel-key -9999)) 40)) ; pro-data: 40f per-squad cancel debounce
      #f]
     [else
@@ -465,8 +491,27 @@
          (if (and u (eq? (uh-sym u) 'adept) (not (hash-has-key? acted-tags t)))
              (cons u acc)
              acc)))
+     (define (cancel!)
+       (define tags (reverse (map uh-tag squad-adepts)))
+       (define use-vp?
+         (and viewport-available? (fairplay-tactical-budget-camera-fixated? budget)
+              (for/and ([u (in-list squad-adepts)])
+                (define-values (x y) (uh-xy u home-x home-y))
+                (point-in-budget-viewport? budget x y))))
+       ;; A rejected request must not suppress retries during the remaining window.
+       (and (emit-batch!
+             (tactical-command-batch (owner-sid-for (car tags))
+                                     (if use-vp? 'viewport-type-click 'control-group)
+                                     use-vp?
+                                     'batch-ability-no-target 'cancel-adept-phase-shift
+                                     tags 0 #f #f #f))
+            (begin (hash-set! mode-ht cancel-key frame) #t)))
      (cond
        [(null? squad-adepts) #f]
+       [(eq? mode 'defend)
+        (and (not (eq? (squad-view-state squad-view) 'retreat))
+             (defensive-shade-loses-contact? fp squad-adepts term-shades)
+             (cancel!))]
        [else
         (define fn-s (exact->inexact (length term-shades)))
         (define shx (fl/ (for/fold ([s 0.0]) ([v (in-list term-shades)]) (fl+ s (vector-ref v 1))) fn-s))
@@ -498,29 +543,12 @@
           (and (fl< (dist2d shx shy home-x home-y) (dist2d acx acy home-x home-y))
                (zero? sdef-sh)
                (or (fl= e-val-sh 0.0) (fl< e-val-sh e-val-par))))
-        (if (and (not lethal-parent-surround?)
-                 (or (fl> e-val-sh (fl* 1.10 pack-val))
-                     (>= sdef-sh 2)
-                     (and (eq? (squad-view-state squad-view) 'retreat)
-                          (not safer-return?))))
-            (let* ([fix? (fairplay-tactical-budget-camera-fixated? budget)]
-                   [all-tags (reverse (map uh-tag squad-adepts))]
-                   [on-tags (if fix?
-                                (filter (lambda (t)
-                                          (define u (fp-ally-unit-by-tag fp t))
-                                          (and u (let-values ([(ux uy) (uh-xy u acx acy)])
-                                                   (point-in-budget-viewport? budget ux uy))))
-                                        all-tags)
-                                '())]
-                   [use-vp? (= (length on-tags) (length all-tags))])
-              (hash-set! mode-ht cancel-key frame)
-              (emit-batch!
-               (tactical-command-batch (owner-sid-for (car all-tags))
-                                       (if use-vp? 'viewport-type-click 'control-group)
-                                       use-vp?
-                                       'batch-ability-no-target 'cancel-adept-phase-shift
-                                       all-tags 0 #f #f #f)))
-            #f)])]))
+        (and (not lethal-parent-surround?)
+             (or (fl> e-val-sh (fl* 1.10 pack-val))
+                 (>= sdef-sh 2)
+                 (and (eq? (squad-view-state squad-view) 'retreat)
+                      (not safer-return?)))
+             (cancel!))])]))
 
 (define (uh-hp-frac u)
   (if (not (hash? u))
@@ -1940,12 +1968,7 @@
                  (and (eq? touching? contact?)
                       (or (< d distance)
                           (and (= d distance) (or (not best) (< (fp-entry-tag e) (fp-entry-tag best)))))))
-             (fp-entry-combat? e) (not (fp-entry-air? e)) (not (fp-entry-bldg? e))
-             (not (fp-entry-hallucination? e))
-             (enemy-hash-live-visible? (fp-entry-unit e))
-             (not (eqv? (hash-ref (fp-entry-unit e) 'cloak 0) 1))
-             (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
-             (sc2-unit-can-attack-ground? sym)
+             (shade-raider? e)
              (<= (hash-ref (sc2-unit-combat-stats sym) 'ground-range) 1.5) ; physics: melee reach
              (zero? (hash-ref (sc2-unit-combat-stats sym) 'splash-radius))
              (ground-attacker-in-return-range? fp e leaving))
@@ -4361,7 +4384,7 @@
            (hash-remove! mode-ht0b (cons cid 'oracle-beam-since))
            (hash-remove! mode-ht0b (cons cid 'oracle-beam-off-try))]))))
 
-  ;; Global Hotkey Pass 0c: Sync active Adept Shades (311) & Terminal Window Cancel (2594, GLOBAL-HOTKEY-NONE-IDS)
+  ;; Global Hotkey Pass 0c: Sync active Adept Shades (801) & Terminal Window Cancel (2594, GLOBAL-HOTKEY-NONE-IDS)
   (define live-adept-shades
     (if (frame-perception? fp)
         (sync-live-adept-shades! fp
@@ -4383,11 +4406,12 @@
                                    (and unit (eq? (uh-sym unit) 'adept)))))
              tag))))
   (define adept-shade-cancelled-this-step?
-    (and (> rem-batches 0)
+    (and (or (> rem-batches 0) (> rem-off-batches 0))
          (pair? shade-parents)
          (check-terminal-adept-shade-cancel!
           fp (squad-ability-state-mode-last-frame-ht st) squad-view budget frame
-          live-adept-shades acted-tags emit-batch! owner-sid-for map-home-x map-home-y shade-parents)))
+          live-adept-shades acted-tags emit-batch! owner-sid-for map-home-x map-home-y shade-parents
+          (> rem-batches 0))))
 
   ;; Global Hotkey Pass 0d: Off-Screen Bound-CG NoTarget Reflexes (Sentry GS, SiegeTank, WidowMine, Lurker, ThorAP, Unroot, Prism, Overseer)
   (when (and (> rem-off-batches 0) (frame-perception? fp))
