@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from native_duel import run_duel
+from native_duel import run_duel, validate_archive_policy
 from native_match import RACES
 from native_opening import MAP, resolve_map
 
@@ -22,6 +22,7 @@ MANIFEST = "native_manifest.json"
 BINARY = "matchplay"
 NAMES = {f"Mothman-{race[0] if race != 'Random' else 'X'}": race for race in RACES}
 CAP_KEYS = ("apm", "epm", "burst_apm")
+DEFAULT_POLICY = {"gas": False, "expand": False}
 
 
 def unique_object(pairs):
@@ -82,6 +83,7 @@ def extract_archive(source, expected_sha256, directory):
             )
         ):
             raise ValueError("invalid archive caps")
+        validate_archive_policy(manifest.get("policy", DEFAULT_POLICY))
         binary = archive.read(BINARY)
         if hashlib.sha256(binary).hexdigest() != manifest.get("matchplay_sha256"):
             raise ValueError("matchplay SHA-256 disagrees with the archive manifest")
@@ -94,7 +96,16 @@ def extract_archive(source, expected_sha256, directory):
     return directory / entry, manifest
 
 
-def smoke(binary, map_path, archive, archive_sha256, *, replay=None):
+def smoke(
+    binary,
+    map_path,
+    archive,
+    archive_sha256,
+    *,
+    replay=None,
+    loop_limit=LOOP_LIMIT,
+    timeout=180,
+):
     with tempfile.TemporaryDirectory(
         dir=archive.resolve().parent, prefix=".native-smoke-"
     ) as root:
@@ -103,14 +114,16 @@ def smoke(binary, map_path, archive, archive_sha256, *, replay=None):
             binary,
             map_path,
             guest_race=manifest["race"],
-            loop_limit=LOOP_LIMIT,
+            loop_limit=loop_limit,
+            timeout=timeout,
             guest_archive_entry=entry,
             guest_archive_caps=tuple(manifest["caps"][key] for key in CAP_KEYS),
+            guest_archive_policy=manifest.get("policy", DEFAULT_POLICY),
             replay=replay,
         )
         if any(
             report[player]["result"] != "Limit"
-            or report[player]["end_tick"] != LOOP_LIMIT
+            or report[player]["end_tick"] != loop_limit
             for player in ("host", "guest")
         ):
             raise ValueError("both archive smoke players must reach the loop limit")
@@ -134,6 +147,8 @@ def main():
     )
     parser.add_argument("--map", default=MAP)
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--loop-limit", type=int, default=LOOP_LIMIT)
+    parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
     try:
         report = smoke(
@@ -142,6 +157,8 @@ def main():
             args.archive,
             args.archive_sha256,
             replay=args.replay,
+            loop_limit=args.loop_limit,
+            timeout=args.timeout,
         )
     except (ValueError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

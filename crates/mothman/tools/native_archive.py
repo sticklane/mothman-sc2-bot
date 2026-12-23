@@ -147,6 +147,8 @@ def launcher(manifest, config_data, manifest_data):
     name, race = manifest["name"], manifest["race"]
     caps = manifest["caps"]
     apm, epm, burst = (caps[key] for key in ("apm", "epm", "burst_apm"))
+    policy = manifest["policy"]
+    policy_args = "".join(f" --{flag}" for flag, enabled in policy.items() if enabled)
     report = json.dumps(
         {
             "status": "DRY_RUN_OK",
@@ -157,6 +159,7 @@ def launcher(manifest, config_data, manifest_data):
             "cheese_mode": False,
             "fairplay_profile": manifest["fairplay_profile"],
             "caps": caps,
+            "policy": policy,
             "matchplay_sha256": manifest["matchplay_sha256"],
         }
     )
@@ -200,7 +203,7 @@ done
 if [ ! -x ./matchplay ]; then
   chmod u+x ./matchplay
 fi
-exec ./matchplay --race {race} --caps {apm} {epm} {burst} "$@"
+exec ./matchplay --race {race} --caps {apm} {epm} {burst}{policy_args} "$@"
 """.encode("ascii")
 
 
@@ -215,7 +218,18 @@ def json_bytes(data):
     return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def build_archive(binary, profile_source, output_dir, fairplay_source=FAIRPLAY_SOURCE):
+def build_archive(
+    binary,
+    profile_source,
+    output_dir,
+    fairplay_source=FAIRPLAY_SOURCE,
+    *,
+    gas=False,
+    expand=False,
+):
+    policy = {"gas": gas, "expand": expand}
+    if any(type(enabled) is not bool for enabled in policy.values()):
+        raise ValueError("native archive policy flags must be booleans")
     profile, profile_digest = load_profile(profile_source)
     name, race = profile["BotName"], profile["BotRace"]
     fairplay_digest = digest(fairplay_source.read_bytes())
@@ -227,7 +241,7 @@ def build_archive(binary, profile_source, output_dir, fairplay_source=FAIRPLAY_S
     manifest = {
         "format_version": 1,
         "scope": "Local loopback guest prototype",
-        "strategy": "Native matchplay defaults. Racket v1, v2, and cheese strategies are not included.",
+        "strategy": "Native matchplay. Racket v1, v2, and cheese strategies are not included.",
         "name": name,
         "race": race,
         "matchplay_sha256": digest(binary_data),
@@ -236,6 +250,7 @@ def build_archive(binary, profile_source, output_dir, fairplay_source=FAIRPLAY_S
         "fairplay_source_sha256": fairplay_digest,
         "fairplay_profile": fairplay_name,
         "caps": dict(zip(("apm", "epm", "burst_apm"), map(float, caps))),
+        "policy": policy,
     }
     manifest_data = json_bytes(manifest)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -265,11 +280,20 @@ def main():
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
+    parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
+    parser.add_argument(
+        "--expand", action="store_true", help="bake in native expansion"
+    )
     args = parser.parse_args()
     try:
         print(
             build_archive(
-                args.binary, args.profile_source, args.output_dir, args.fairplay_source
+                args.binary,
+                args.profile_source,
+                args.output_dir,
+                args.fairplay_source,
+                gas=args.gas,
+                expand=args.expand,
             )
         )
     except (

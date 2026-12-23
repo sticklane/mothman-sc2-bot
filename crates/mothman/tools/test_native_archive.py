@@ -80,6 +80,7 @@ class NativeArchiveTests(unittest.TestCase):
             self.assertEqual(
                 manifest["caps"], {"apm": 540, "epm": 260, "burst_apm": 900}
             )
+            self.assertEqual(manifest["policy"], {"gas": False, "expand": False})
             self.assertEqual(manifest["profile_archive_config"], self.config)
             self.assertEqual(
                 manifest["profile_archive_sha256"],
@@ -133,7 +134,9 @@ class NativeArchiveTests(unittest.TestCase):
         with patch.object(
             native_archive, "load_binary", return_value=self.binary.read_bytes()
         ):
-            result = native_archive.build_archive(self.binary, self.source, self.output)
+            result = native_archive.build_archive(
+                self.binary, self.source, self.output, gas=True, expand=True
+            )
         extracted = self.root / "extracted archive"
         with zipfile.ZipFile(result) as archive:
             archive.extractall(extracted)
@@ -163,12 +166,18 @@ class NativeArchiveTests(unittest.TestCase):
                 "cheese_mode": False,
                 "fairplay_profile": "pro-balanced-2026",
                 "caps": {"apm": 540, "epm": 260, "burst_apm": 900},
+                "policy": {"gas": True, "expand": True},
                 "matchplay_sha256": hashlib.sha256(
                     self.binary.read_bytes()
                 ).hexdigest(),
             },
         )
         self.assertFalse((extracted / "matchplay").stat().st_mode & 0o100)
+        launch = preview("--GamePort", "5002")
+        self.assertEqual(launch.returncode, 19, launch.stderr)
+        self.assertEqual(
+            launch.stdout.splitlines()[-4:], ["--gas", "--expand", "--GamePort", "5002"]
+        )
         for member in (
             "matchplay",
             "config.json",

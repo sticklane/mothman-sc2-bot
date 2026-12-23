@@ -62,6 +62,16 @@ cat "$scratch/host.json" "$scratch/guest.json"
 """
 
 
+def validate_archive_policy(policy):
+    if (
+        not isinstance(policy, dict)
+        or policy.keys() != {"gas", "expand"}
+        or any(type(enabled) is not bool for enabled in policy.values())
+    ):
+        raise ValueError("invalid archive policy")
+    return policy
+
+
 def validate(
     stdout,
     host_race,
@@ -72,6 +82,7 @@ def validate(
     host_cohesion=False,
     study_from=None,
     guest_archive_caps=None,
+    guest_archive_policy=None,
 ):
     records = stdout.splitlines()
     if len(records) != 2:
@@ -89,6 +100,8 @@ def validate(
         }
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
+        if mode == "join" and guest_archive_policy is not None:
+            expected.update(guest_archive_policy)
         if not isinstance(report, dict) or any(
             type(report.get(key)) is not type(value) or report[key] != value
             for key, value in expected.items()
@@ -143,6 +156,7 @@ def run_duel(
     host_cohesion=False,
     guest_archive_entry=None,
     guest_archive_caps=None,
+    guest_archive_policy=None,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if (
@@ -171,24 +185,30 @@ def run_duel(
     archive_entry = (
         Path(guest_archive_entry).resolve() if guest_archive_entry is not None else None
     )
-    if (archive_entry is None) != (guest_archive_caps is None) or (
-        archive_entry is not None
-        and (
-            guest_binary is not None
-            or host_cohesion
-            or any(options.values())
-            or study_from is not None
-            or len(guest_archive_caps) != 3
-            or any(
-                type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0
-                for cap in guest_archive_caps
+    if (
+        (archive_entry is None) != (guest_archive_caps is None)
+        or (archive_entry is None and guest_archive_policy is not None)
+        or (
+            archive_entry is not None
+            and (
+                guest_binary is not None
+                or host_cohesion
+                or any(options.values())
+                or study_from is not None
+                or len(guest_archive_caps) != 3
+                or any(
+                    type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0
+                    for cap in guest_archive_caps
+                )
+                or ":" in str(archive_entry)
+                or not archive_entry.is_file()
+                or not os.access(archive_entry, os.X_OK)
             )
-            or ":" in str(archive_entry)
-            or not archive_entry.is_file()
-            or not os.access(archive_entry, os.X_OK)
         )
     ):
         raise ValueError("invalid archive guest settings")
+    if guest_archive_policy is not None:
+        validate_archive_policy(guest_archive_policy)
     arena = Path(map_path).parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), Path(map_path).resolve()
     guest = binary if guest_binary is None else Path(guest_binary).resolve()
@@ -280,6 +300,7 @@ def run_duel(
             host_cohesion,
             study_from,
             guest_archive_caps,
+            guest_archive_policy,
         )
         if (
             sha256(guest) != guest_digest

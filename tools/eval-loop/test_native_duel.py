@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from duel_review import review
+from duel_review import economy, review
 from native_duel import RUN_DUEL, run_duel, validate
 
 CAPS = (540, 260, 900)
@@ -188,6 +188,37 @@ class NativeDuelTest(unittest.TestCase):
             guest["replay_sha256"] = "wrong"
             with self.assertRaisesRegex(ValueError, "metadata"):
                 review(duel)
+
+    def test_economy_uses_guest_events_and_observation_clock(self):
+        stats = {"expansion_complete": 40, "first_advanced": 48, "first_gas_income": 36}
+        guest = {
+            "player_id": 2,
+            "race": "Protoss",
+            "gas": True,
+            "expand": True,
+            "stats": stats,
+            "end_tick": 64,
+        }
+        game = {
+            "buildings": [
+                [0, 2, "Nexus", 1, 1, 0],
+                [8, 1, "Nexus", 5, 5, 34],
+                [8, 2, "Nexus", 4, 4, 38],
+                [4, 2, "Assimilator", 4, 1, 31],
+            ],
+            "born": [[37, 1, "Stalker"], [45, 2, "Stalker"]],
+        }
+        self.assertEqual(economy(guest, game)["completed"], 38)
+        for key, tick in [
+            ("expansion_complete", 36),
+            ("first_advanced", 49),
+            ("first_gas_income", 28),
+        ]:
+            with self.assertRaises(ValueError):
+                economy({**guest, "stats": {**stats, key: tick}}, game)
+        game["buildings"][2][5] = None
+        with self.assertRaisesRegex(ValueError, "expansion"):
+            economy(guest, game)
 
     def test_timeout_cleans_up_the_same_container(self):
         with TemporaryDirectory() as root:

@@ -15,7 +15,63 @@ def lobby_seed(path):
         return data["m_syncLobbyState"]["m_lobbyState"]["m_randomSeed"]
 
 
-def review(duel):
+def economy(guest, game):
+    """Check a gas opening and second base against events from this player."""
+    hall, gas, advanced = {
+        "Terran": ("CommandCenter", "Refinery", "Reaper"),
+        "Protoss": ("Nexus", "Assimilator", "Stalker"),
+        "Zerg": ("Hatchery", "Extractor", "Roach"),
+    }[guest["race"]]
+    side = guest["player_id"]
+    stats = guest["stats"]
+    if guest.get("gas") is not True or guest.get("expand") is not True:
+        raise ValueError("expected gas and expansion enabled for the guest")
+
+    def completed(kind):
+        return min(
+            (
+                row[5]
+                for row in game["buildings"]
+                if row[1] == side
+                and row[2] == kind
+                and row[0] > 0
+                and row[5] is not None
+            ),
+            default=None,
+        )
+
+    expansion = completed(hall)
+    extractor = completed(gas)
+    first = min(
+        (row[0] for row in game["born"] if row[1] == side and row[2] == advanced),
+        default=None,
+    )
+    for event, key in ((expansion, "expansion_complete"), (first, "first_advanced")):
+        observed = stats.get(key)
+        if (
+            event is None
+            or type(observed) is not int
+            or not 0 <= observed - event < 4
+            or observed > guest["end_tick"]
+        ):
+            raise ValueError(f"missing or mismatched guest {key}")
+    income = stats.get("first_gas_income")
+    if extractor is None or type(income) is not int or not extractor <= income < first:
+        raise ValueError(
+            "guest gas income must follow a completed gas building and precede the combat unit"
+        )
+    return {
+        "expansion": hall,
+        "completed": expansion,
+        "gas_building": gas,
+        "gas_completed": extractor,
+        "income_observed": income,
+        "unit": advanced,
+        "born": first,
+    }
+
+
+def review(duel, *, require_economy=False):
     host, guest = duel["host"], duel["guest"]
     if (
         host["mode"] != "host"
@@ -63,18 +119,24 @@ def review(duel):
             "cohesion": actor["cohesion"],
             "losses": score(game["kills"], side),
         }
+    if require_economy:
+        result["guest"]["economy"] = economy(guest, game)
     return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="+")
+    parser.add_argument("--require-economy", action="store_true")
+    args = parser.parse_args()
     try:
         print(
             json.dumps(
                 [
-                    review(json.loads(p.read_text()))
-                    for p in parser.parse_args().reports
+                    review(
+                        json.loads(p.read_text()), require_economy=args.require_economy
+                    )
+                    for p in args.reports
                 ],
                 indent=2,
             )

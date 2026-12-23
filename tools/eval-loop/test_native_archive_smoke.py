@@ -69,15 +69,21 @@ class NativeArchiveSmokeTests(unittest.TestCase):
         self.assertFalse((self.root / "matchplay").exists())
 
     def test_passes_read_only_archive_to_duel_and_records_both_players(self):
+        self.manifest["policy"] = {"gas": True, "expand": True}
         digest = self.write_archive()
+        loop_limit = 4096
+        timeout = 240
+        guest_policy = self.manifest["policy"].copy()
 
         def launch(command, **kwargs):
             self.assertIn("--pull=never", command)
             self.assertEqual(command[command.index("--network") + 1], "none")
             entrypoint = command.index("/bot-archive/Mothman-X")
             self.assertEqual(
-                command[entrypoint + 1 : entrypoint + 4], ["", "1024", "--caps"]
+                command[entrypoint + 1 : entrypoint + 4],
+                ["", str(loop_limit), "--caps"],
             )
+            self.assertEqual(kwargs["timeout"], timeout)
             mount = next(item for item in command if item.endswith(":/bot-archive:ro"))
             self.assertEqual(
                 (Path(mount.split(":")[0]) / "matchplay").read_bytes(), self.binary
@@ -94,10 +100,12 @@ class NativeArchiveSmokeTests(unittest.TestCase):
             self.assertIn('--loop-limit "$archive_loop_limit"', archive_line)
             self.assertNotIn("--race", archive_line)
             self.assertNotIn("--caps", archive_line)
+            self.assertNotIn("--gas", command)
+            self.assertNotIn("--expand", command)
             common = {
                 "result": "Limit",
-                "end_tick": 1024,
-                "loop_limit": 1024,
+                "end_tick": loop_limit,
+                "loop_limit": loop_limit,
                 "gas": False,
                 "expand": False,
                 "cohesion": False,
@@ -115,6 +123,7 @@ class NativeArchiveSmokeTests(unittest.TestCase):
             }
             guest = {
                 **common,
+                **guest_policy,
                 "caps": list(self.manifest["caps"].values()),
                 "player_id": 2,
                 "requested": "Random",
@@ -126,17 +135,50 @@ class NativeArchiveSmokeTests(unittest.TestCase):
             )
 
         with patch("native_duel.subprocess.run", side_effect=launch) as execute:
-            report = smoke(self.host, self.map_path, self.archive, digest)
-        execute.assert_called_once()
+            report = smoke(
+                self.host,
+                self.map_path,
+                self.archive,
+                digest,
+                loop_limit=loop_limit,
+                timeout=timeout,
+            )
+            execute.assert_called_once()
+            guest_policy["expand"] = False
+            with self.assertRaisesRegex(ValueError, "join report does not match"):
+                smoke(
+                    self.host,
+                    self.map_path,
+                    self.archive,
+                    digest,
+                    loop_limit=loop_limit,
+                    timeout=timeout,
+                )
         self.assertEqual(report["archive_sha256"], digest)
         self.assertEqual(
             report["guest"]["binary_sha256"], self.manifest["matchplay_sha256"]
         )
         self.assertEqual(report["guest"]["race"], "Zerg")
+        self.assertTrue(report["guest"]["gas"])
+        self.assertFalse(report["host"]["gas"])
         self.assertEqual(
             report["host"]["opponent_binary_sha256"], report["guest"]["binary_sha256"]
         )
         self.assertFalse(list(self.root.glob(".native-smoke-*")))
+
+    def test_rejects_malformed_archive_policy_before_extracting(self):
+        for policy in (
+            None,
+            {"gas": True},
+            {"gas": 1, "expand": False},
+            {"gas": True, "expand": False, "cohesion": True},
+        ):
+            with self.subTest(policy=policy):
+                self.manifest["policy"] = policy
+                digest = self.write_archive()
+                with self.assertRaisesRegex(ValueError, "invalid archive policy"):
+                    extract_archive(self.archive, digest, self.root)
+                self.assertFalse((self.root / "matchplay").exists())
 
     def test_rejects_archive_entry_with_ambiguous_binary_override(self):
         digest = self.write_archive()
