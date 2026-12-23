@@ -50,6 +50,7 @@ pub enum Directive {
     SteadyFire,
     CoordinatedFire,
     Intercept,
+    PursueWorker,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -187,7 +188,7 @@ pub(crate) fn plan_frame(
             assigned_targets.insert(enemy.tag);
         }
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
-        if directive == Directive::Intercept
+        if matches!(directive, Directive::Intercept | Directive::PursueWorker)
             && data
                 .units
                 .get(&enemy.kind)
@@ -201,7 +202,12 @@ pub(crate) fn plan_frame(
                 hazards: &hazards,
                 group: group_tags,
             }
-            .redirect(enemy, &mut tags, &mut proposals);
+            .redirect(
+                enemy,
+                &mut tags,
+                &mut proposals,
+                directive == Directive::PursueWorker,
+            );
         }
         if let Some(exposure) = &collateral {
             exposure.redirect(frame, data, &enemies, enemy, &mut tags, &mut proposals);
@@ -290,11 +296,10 @@ pub(crate) fn plan_frame(
             }
         }
     }
-    if directive == Directive::Yield
-        && let Some(order) =
-            skirmish::fallback(frame, data, map, tags, &enemies, &hazards, &proposals)
-    {
-        proposals.push(order);
+    if directive == Directive::Yield {
+        proposals.extend(skirmish::fallback(
+            frame, data, map, tags, &enemies, &hazards, &proposals,
+        ));
     }
     if directive == Directive::Reinforce {
         proposals.extend(skirmish::support(
@@ -839,6 +844,7 @@ fn battery_step(
         .min_by(|&a, &b| distance_sq(a, xy(battery)).total_cmp(&distance_sq(b, xy(battery))))
 }
 
+#[derive(Clone)]
 struct Hazard {
     point: Point,
     radius: f64,
@@ -1178,8 +1184,7 @@ mod assault_tests {
         assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
     }
 
-    #[test]
-    fn protect_an_injured_member_without_interfering_with_a_finish_or_queued_work() {
+    fn building_duel() -> (World, UnitData) {
         let mut world = World::default();
         let mut data = UnitData::default();
         data.units.insert(
@@ -1219,6 +1224,61 @@ mod assault_tests {
         world.allies.insert(2, unit(2, 1, 5., 4.));
         world.enemies.insert(3, unit(3, 2, 4., 5.5));
         world.enemies.insert(4, unit(4, 1, 6., 4.));
+        (world, data)
+    }
+
+    #[test]
+    fn keep_the_worker_and_its_follow_up_only_for_a_safe_short_approach() {
+        let (mut world, mut data) = building_duel();
+        data.units.insert(84, data.units[&1].clone());
+        world.enemies.get_mut(&4).unwrap().kind = 84;
+        world.allies.get_mut(&1).unwrap().orders = vec![
+            Order {
+                ability: ATTACK,
+                target: 4,
+                point: None,
+            },
+            Order {
+                ability: MOVE,
+                target: 0,
+                point: Some((8., 7.)),
+            },
+        ];
+        let retargets = |w: &World, path, directive| {
+            plan_frame(
+                &FramePerception::new(w),
+                &data,
+                &terrain(path),
+                &[1, 2],
+                directive,
+            )
+            .iter()
+            .any(|p| p.tags.contains(&1) && p.order.target == 3)
+        };
+        let keep = Directive::PursueWorker;
+        assert!(retargets(&world, true, Directive::Hold));
+        assert!(retargets(&world, true, Directive::Intercept));
+        assert!(retargets(&world, true, keep));
+        let support = world.allies[&1].orders[0].clone();
+        world.allies.get_mut(&2).unwrap().orders.push(support);
+        assert!(!retargets(&world, true, keep));
+        world.allies.get_mut(&2).unwrap().x = 30.;
+        assert!(retargets(&world, true, keep));
+        world.allies.get_mut(&2).unwrap().x = 5.;
+        assert!(retargets(&world, false, keep));
+        world.enemies.get_mut(&4).unwrap().x = 10.;
+        assert!(retargets(&world, true, keep));
+        world.enemies.get_mut(&4).unwrap().x = 6.;
+        world.enemies.get_mut(&3).unwrap().health = 1.;
+        assert!(retargets(&world, true, keep));
+        world.enemies.get_mut(&3).unwrap().health = 35.;
+        world.allies.get_mut(&1).unwrap().orders[0].target = 7;
+        assert!(retargets(&world, true, keep));
+    }
+
+    #[test]
+    fn protect_an_injured_member_without_interfering_with_a_finish_or_queued_work() {
+        let (mut world, data) = building_duel();
         let target = |w: &World, directive, path, tags: &[u64]| {
             plan_frame(
                 &FramePerception::new(w),

@@ -1,0 +1,47 @@
+{
+  "map": "AcropolisAIE.SC2Map",
+  "map_sha256": "2dc8a933a4d1f2bae0c2c56813b7775083c8b056c93f8eb79e672dd662f71190",
+  "race": "Zerg",
+  "opponent": "Protoss",
+  "seed": 1155284125,
+  "caps": [
+    540,
+    260,
+    900
+  ],
+  "difficulty": 7,
+  "gas": true,
+  "expand": true,
+  "limit": 1200,
+  "study_from": 4,
+  "anchor": [
+    33.5,
+    138.5
+  ],
+  "waves": [
+    {
+      "ally": true,
+      "count": 10,
+      "dx": 6.0,
+      "dy": -3.0,
+      "kind": 105,
+      "tick": 504
+    },
+    {
+      "ally": true,
+      "count": 2,
+      "dx": 9.600000000000001,
+      "dy": -4.800000000000001,
+      "kind": 105,
+      "tick": 744
+    },
+    {
+      "ally": false,
+      "count": 1,
+      "dx": 5.0,
+      "dy": 4.0,
+      "kind": 73,
+      "tick": 644
+    }
+  ]
+}

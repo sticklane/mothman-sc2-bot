@@ -10,33 +10,82 @@ pub(super) fn fallback(
     enemies: &[&Unit],
     hazards: &[Hazard],
     prior: &[Proposal],
-) -> Option<Proposal> {
+) -> Vec<Proposal> {
     let world = frame.world;
-    let allies: Vec<_> = tags.iter().filter_map(|t| world.allies.get(t)).collect();
-    let mut threats = vec![];
+    let mut remaining: Vec<_> = tags.iter().filter_map(|t| world.allies.get(t)).collect();
+    let mut obstacles = hazards.to_vec();
+    let mut opponents = Vec::new();
     for &enemy in enemies {
         if !targetable(enemy) || enemy.health <= 0. {
             continue;
         }
-        let foe = data.units.get(&enemy.kind)?;
-        if allies.iter().any(|a| {
-            let reach = weapon_range(foe, a).max(
-                data.units
-                    .get(&a.kind)
-                    .map_or(0., |kind| weapon_range(kind, enemy)),
-            );
-            distance_sq(xy(a), xy(enemy))
-                <= (f64::from(a.radius + enemy.radius + reach) + STRIDE).powi(2)
-        }) {
-            threats.push(enemy);
+        let Some(foe) = data.units.get(&enemy.kind) else {
+            return Vec::new();
+        };
+        // A bare bunker profile cannot tell us whether it has a garrison.
+        // Leave it and armed emplacements in the conservative estimator.
+        if foe.structure
+            && enemy.kind != 24
+            && foe.weapons.is_empty()
+            && foe.ground_range == 0.
+            && foe.air_range == 0.
+        {
+            if !enemy.flying {
+                obstacles.push(Hazard {
+                    point: xy(enemy),
+                    radius: f64::from(enemy.radius),
+                });
+            }
+        } else {
+            opponents.push(enemy);
         }
     }
-    let exchange = crate::engagement::estimate(&allies, &threats, data)?;
+    let near = |a: &Unit, enemy: &Unit| {
+        let reach = weapon_range(&data.units[&enemy.kind], a).max(
+            data.units
+                .get(&a.kind)
+                .map_or(0., |k| weapon_range(k, enemy)),
+        );
+        distance_sq(xy(a), xy(enemy))
+            <= (f64::from(a.radius + enemy.radius + reach) + STRIDE).powi(2)
+    };
+    // Connect both sides through local weapon contacts. Each unit can
+    // contribute to one exchange, even when it can reach several targets.
+    let mut proposals = Vec::new();
+    while let Some(first) = remaining.pop() {
+        let mut allies = vec![first];
+        let mut threats = Vec::new();
+        let mut i = 0;
+        while i < allies.len() {
+            let actor = allies[i];
+            for enemy in opponents.extract_if(.., |e| near(actor, e)) {
+                threats.push(enemy);
+                allies.extend(remaining.extract_if(.., |a| near(a, enemy)));
+            }
+            i += 1;
+        }
+        if let Some(proposal) = withdraw(world, data, map, &allies, &threats, &obstacles, prior) {
+            proposals.push(proposal);
+        }
+    }
+    proposals
+}
+
+fn withdraw(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    allies: &[&Unit],
+    threats: &[&Unit],
+    hazards: &[Hazard],
+    prior: &[Proposal],
+) -> Option<Proposal> {
+    let exchange = crate::engagement::estimate(allies, threats, data)?;
     if !exchange.prefer_exit(true) {
         return None;
     }
     let mut actors = vec![];
-    for a in allies {
+    for &a in allies {
         let committed = prior.iter().any(|p| p.tags.contains(&a.tag))
             || a.orders.len() > 1
             || a.orders

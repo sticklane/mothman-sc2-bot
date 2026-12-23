@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-five current Rust functions whose syntax is shared with Rattle
+extracts twenty-six current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -199,8 +199,10 @@ live Racket predictor through reentry, a death and expiry.
 Five contracts cover the 12 Pool opening. They check when to continue
 a wave, admit reinforcements, switch to defense, lift the worker cap
 and allow the model to defer a replacement Drone.
-Two more check the conditions for approaching a defender and ending
-a raid. A drill must still check which enemies SC2 actually made visible,
+Three more check when to approach a defender, end a raid and retain a
+worker target. Only the existing worker target can qualify for retention
+with a follow-up queued. The intercept option requires a single order.
+A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
@@ -468,6 +470,55 @@ estimates and the end of a drill gives no winner. In a native duel use
 `--host-batch-waves` with `--host-twelve-pool` for a separate transfer
 check. Multiplayer lobby seeds may differ even with the same request.
 
+### Test a raid while the opponent is mining
+
+Use the frozen static siege binary in a new output directory. The computer
+plays normally at its starting base. The drill places ten allied Zerglings,
+a defending Zealot and two later Zerglings relative to that base. The
+opponent controls the Probes. A worker pull is possible in this setup and
+is never prescribed. The local setup checks the start location and map hash.
+Only the drill reads the spawn offset. No worker or building orders come
+from the fixture.
+
+```bash
+spec=tools/eval-loop/worker-pull.json
+python3 -B tools/eval-loop/pull_drill.py "$spec" "$RUN/siege" "$RUN/pursue"
+python3 -B tools/eval-loop/pull_drill.py "$spec" "$RUN/siege" "$RUN/step" --yield-ground
+python3 -B tools/eval-loop/pull_drill.py "$spec" "$RUN/siege" "$RUN/shift" --yield-ground --dy 1
+```
+
+Each run saves its spec, both player traces, two replays and
+`comparison.json`. Check the observation digest and neutral identities
+through the first different command. A null match flag means there was
+no command difference. The study records ordered ability IDs for allied
+units with multiple orders. Review the current target and follow-up before
+classifying an overwrite. Missing queue data in older traces is inconclusive.
+To inspect another location or a shorter window, run the same reviewer on
+a pair of native computer games.
+
+```bash
+python3 -B tools/eval-loop/pull_review.py "$RUN/step/control.json" "$RUN/step/yield.json" \
+    --center 33.5 138.5 --from-tick 504 --through-tick 900
+```
+
+The computer match flags select separate experiments. `--pursue-worker`
+declines a switch to an unarmed structure when the old target is a visible
+worker just beyond reach, another local ally is targeting it, the path is
+clear and the volley cannot confirm a structure kill. It leaves queued
+orders intact. `--yield-ground` allows a short step on cooldown in a losing
+exchange. A chain of nearby attackers and defenders defines one fight.
+Separate fights get their own estimates and destinations. Unarmed buildings
+block movement without contributing to a mobile exchange. Bunkers and
+armed buildings keep the estimate conservative. The computer option allows
+yielding without a recent damage requirement. In the formation drill the
+operation also checks pressure. Both experiments stay off by default.
+
+The SC2 tracker measures enemy-credited deaths by location. Income rates
+cover the whole player. Player vision supplies the visible units, target
+tags and town hall vitals. Losing sight of a building cannot confirm a kill.
+Debug spawns require the recorded live observations for inspection. Do not
+rely on replay playback alone to reconstruct them.
+
 ### Check an experimental native package
 
 ```bash
@@ -485,8 +536,9 @@ The local launcher imports the race and three fair-play budgets for P, T,
 X or Z. Add `--name Mothman-T2` to the build command to test the Terran
 v2 launcher and set `zip` to the resulting `Mothman-T2.zip`. The same
 suffix works for the other three races. A v2 alias changes the launcher
-identity and keeps the chosen native policy. The C entries need separate
-cheese playbooks and are excluded.
+identity and keeps the chosen native policy. The experimental ZC launcher
+below has a fixed opening. Other C profiles and automatic selection are
+still unavailable.
 Run the extracted named launcher with `--dry-run` to check the bundled
 digests and read its profile without starting SC2. The default smoke runs
 1,024 loops on loopback with gas and expansion disabled in the default
@@ -504,6 +556,26 @@ The two players and the saved replay must agree on the outcome. Omit
 python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
     --archive-sha256 "$digest" --terminal --require-economy --timeout 600 \
     --replay "$RUN/terminal.SC2Replay" > "$RUN/terminal.json"
+```
+
+### Verify a fixed ZC opening as the managed guest
+
+This local package uses the Zerg budget and the explicit 12 Pool book.
+It runs that opening regardless of opponent. The smoke test supplies a
+Protoss host and checks the guest's accepted orders. The second command
+after packaging checks replay evidence for Pool construction and the
+number of live Zerglings when the first wave departed.
+
+```bash
+python3 -B crates/mothman/tools/native_archive.py --binary "$RUN/matchplay" \
+    --profile-source ladder/Mothman-Z.zip --output-dir "$RUN/native" \
+    --name Mothman-ZC --cheese-profile zvp-12pool-ling-flood --gas --expand
+zip="$RUN/native/Mothman-ZC.zip"
+digest=$(sha256sum "$zip" | cut -d' ' -f1)
+python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
+    --archive-sha256 "$digest" --experimental-12-pool --map AcropolisAIE.SC2Map \
+    --replay "$RUN/zc.SC2Replay" > "$RUN/zc.json"
+python3 -B tools/eval-loop/pool_review.py "$RUN/zc.json" --player guest --require-launch
 ```
 
 The production profile policies, cheese variants and full release checks

@@ -129,6 +129,7 @@ def run(
     recall=False,
     reserve=False,
     steady=False,
+    at_opponent=False,
 ):
     level = resolve_map(arena, spec["map"])
     if sha256(level) != spec["map_sha256"]:
@@ -174,16 +175,34 @@ def run(
             shelter=name == "shelter",
             reserve=reserve if steady else name == "reserve",
             steady=name == "steady",
+            at_opponent=at_opponent,
             replay=out / f"{name}.SC2Replay",
         )
-        if report["siege"]["home"] != spec["home"]:
+        setup = report["siege"]
+        if setup["home"] != spec["home"]:
             raise ValueError("source base differs from the drill start")
-        report["source_replay"] = spec["source_replay"]
-        (out / f"{name}.json").write_text(json.dumps(report))
+        anchor = setup.get("anchor")
+        if at_opponent and (
+            setup.get("at_opponent") is not True
+            or not isinstance(anchor, list)
+            or len(anchor) != 2
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in anchor)
+            or anchor == setup["home"]
+        ):
+            raise ValueError("missing opponent wave anchor")
+        return name, report
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         experiment = "steady" if steady else "reserve" if reserve else "shelter"
-        list(pool.map(arm, ("baseline", experiment)))
+        reports = list(pool.map(arm, ("baseline", experiment)))
+    if (
+        at_opponent
+        and reports[0][1]["siege"]["anchor"] != reports[1][1]["siege"]["anchor"]
+    ):
+        raise ValueError("opponent wave anchor differs between drill arms")
+    for name, report in reports:
+        report["source_replay"] = spec["source_replay"]
+        (out / f"{name}.json").write_text(json.dumps(report))
 
 
 def main():
@@ -214,6 +233,11 @@ def main():
         help="compare reload targeting with the same reserve and recall settings",
     )
     pair.add_argument("--recall", action="store_true")
+    pair.add_argument(
+        "--at-opponent",
+        action="store_true",
+        help="treat wave offsets as relative to the unique opponent map start",
+    )
     pair.add_argument("--race", choices=["Terran", "Protoss", "Zerg"])
     args = parser.parse_args()
     if args.mode == "mine":
@@ -238,6 +262,7 @@ def main():
             recall=args.recall,
             reserve=args.reserve,
             steady=args.steady,
+            at_opponent=args.at_opponent,
         )
 
 

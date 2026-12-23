@@ -280,6 +280,124 @@ class NativeArchiveTests(unittest.TestCase):
         config, _ = native_archive.load_profile(self.source, name="Mothman-X2")
         self.assertEqual(config, self.config)
 
+    def test_explicit_zc_profile_binds_manager_launcher_to_twelve_pool(self):
+        self.config.update(
+            BotName="Mothman-Z", BotRace="Zerg", BotPath="bots/Mothman-Z.rkt"
+        )
+        self.write_profile()
+        profile = "zvp-12pool-ling-flood"
+        with patch.object(
+            native_archive, "load_binary", return_value=self.binary.read_bytes()
+        ):
+            result = native_archive.build_archive(
+                self.binary,
+                self.source,
+                self.output,
+                name="Mothman-ZC",
+                gas=True,
+                expand=True,
+                cheese_profile=profile,
+            )
+        self.assertEqual(result.name, "Mothman-ZC.zip")
+        config = {
+            "BotName": "Mothman-ZC",
+            "BotPath": "Mothman-ZC",
+            "BotRace": "Zerg",
+            "CheeseMode": True,
+            "CheeseProfile": profile,
+        }
+        extracted = self.root / "zc"
+        with zipfile.ZipFile(result) as archive:
+            for member in native_archive.CONFIG_NAMES:
+                self.assertEqual(json.loads(archive.read(member)), config)
+            manifest = json.loads(archive.read("native_manifest.json"))
+            archive.extractall(extracted)
+        self.assertEqual(manifest["profile_archive_config"], self.config)
+        self.assertEqual(manifest["name"], "Mothman-ZC")
+        self.assertEqual(manifest["race"], "Zerg")
+        self.assertIs(manifest["cheese_mode"], True)
+        self.assertEqual(manifest["cheese_profile"], profile)
+        self.assertEqual(
+            manifest["policy"], {"gas": True, "expand": True, "twelve_pool": True}
+        )
+
+        entry = extracted / "Mothman-ZC"
+        entry.chmod(0o755)
+        run = subprocess.run(
+            [entry, "--dry-run"], check=True, capture_output=True, text=True, timeout=5
+        )
+        preview = json.loads(run.stdout)
+        self.assertEqual(preview["bot_name"], manifest["name"])
+        self.assertEqual(preview["resolved_race"], manifest["race"])
+        self.assertIs(preview["started_as_random"], False)
+        for key in ("cheese_mode", "cheese_profile", "policy", "caps"):
+            self.assertEqual(preview[key], manifest[key])
+
+        manager_args = ["--GamePort", "5002", "--OpponentId", "opaque id"]
+        run = subprocess.run(
+            [entry, *manager_args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(run.returncode, 19, run.stderr)
+        self.assertEqual(
+            run.stdout.splitlines(),
+            [
+                str(extracted),
+                "--race",
+                "Zerg",
+                "--caps",
+                "540.0",
+                "260.0",
+                "900.0",
+                "--gas",
+                "--expand",
+                "--twelve-pool",
+                *manager_args,
+            ],
+        )
+
+    def test_cheese_requires_explicit_supported_profile_and_flags(self):
+        common = {
+            "name": "Mothman-ZC",
+            "gas": True,
+            "expand": True,
+            "cheese_profile": "zvp-12pool-ling-flood",
+        }
+        self.config.update(BotName="Mothman-Z", BotRace="Zerg")
+        self.write_profile()
+        for overrides in (
+            {"name": None},
+            {"name": "Mothman-Z2"},
+            {"name": "Mothman-XC"},
+            {"name": "Mothman-PC"},
+            {"name": "Mothman-TC"},
+            {"cheese_profile": None},
+            {"cheese_profile": "auto"},
+            {"cheese_profile": "zvz-12pool-proxy-spine"},
+            {"gas": False},
+            {"expand": False},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                native_archive.build_archive(
+                    self.binary, self.source, self.output, **(common | overrides)
+                )
+        for source_name, race in (
+            ("Mothman-X", "Random"),
+            ("Mothman-Z2", "Zerg"),
+            ("Mothman-Z", "Terran"),
+        ):
+            with self.subTest(source_name=source_name, race=race):
+                self.config.update(BotName=source_name, BotRace=race)
+                self.write_profile()
+                with self.assertRaises(ValueError):
+                    native_archive.build_archive(
+                        self.binary, self.source, self.output, **common
+                    )
+        self.assertFalse(self.output.exists())
+
     def test_rejects_caps_that_cannot_be_selected_for_random(self):
         source = self.root / "fairplay-types.rkt"
         original = native_archive.FAIRPLAY_SOURCE.read_text()

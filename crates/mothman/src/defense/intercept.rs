@@ -11,6 +11,17 @@ pub fn can_intercept(finish: bool, threatened: bool, safe_step: bool) -> bool {
     !finish && threatened && safe_step
 }
 
+/// Only an existing target can be retained with follow-up orders.
+pub fn eligible_target(
+    keep_worker: bool,
+    worker: bool,
+    same: bool,
+    on_structure: bool,
+    queued: bool,
+) -> bool {
+    (keep_worker && worker && same) || (!keep_worker && !queued && (same || on_structure))
+}
+
 pub(super) struct Contact<'a> {
     pub world: &'a World,
     pub data: &'a UnitData,
@@ -21,7 +32,42 @@ pub(super) struct Contact<'a> {
 }
 
 impl Contact<'_> {
-    pub fn redirect(&self, building: &Unit, tags: &mut Vec<u64>, proposals: &mut Vec<Proposal>) {
+    // Use local support, not the global number of units in the group.
+    fn supported(&self, actor: &Unit, worker: &Unit) -> bool {
+        self.group
+            .iter()
+            .filter_map(|t| self.world.allies.get(t))
+            .any(|ally| {
+                if actor.tag == ally.tag
+                    || ally.health <= 0.
+                    || ally.hallucination
+                    || ally.lifted()
+                    || !ally.orders.first().is_some_and(|o| {
+                        matches!(o.ability, ATTACK | 3674) && o.target == worker.tag
+                    })
+                {
+                    return false;
+                }
+                let Some(kind) = self.data.units.get(&ally.kind) else {
+                    return false;
+                };
+                let range = weapon_range(kind, worker);
+                let contact = f64::from(range + ally.radius + worker.radius);
+                range > 0.
+                    && (in_reach(ally, kind, worker)
+                        || (kind.movement_speed > 0.
+                            && distance_sq(xy(ally), xy(worker)) <= (contact + STRIDE).powi(2)
+                            && distance_sq(xy(ally), xy(worker)) > contact.powi(2)))
+            })
+    }
+
+    pub fn redirect(
+        &self,
+        building: &Unit,
+        tags: &mut Vec<u64>,
+        proposals: &mut Vec<Proposal>,
+        keep_worker: bool,
+    ) {
         // Intervene only in an existing duel. Let the ordinary focus
         // policy handle first shots and the decision to finish a building.
         let volley: Vec<_> = tags.iter().map(|tag| &self.world.allies[tag]).collect();
@@ -33,7 +79,7 @@ impl Contact<'_> {
             if unit.flying || kind.movement_speed <= 0. {
                 return true;
             }
-            let [order] = unit.orders.as_slice() else {
+            let Some(order) = unit.orders.first() else {
                 return true;
             };
             if !matches!(order.ability, ATTACK | 3674) || order.target == 0 {
@@ -48,8 +94,13 @@ impl Contact<'_> {
                     let Some(foe) = self.data.units.get(&enemy.kind) else {
                         return false;
                     };
-                    if (prior != building.tag && prior != enemy.tag)
-                        || foe.structure
+                    if !eligible_target(
+                        keep_worker,
+                        crate::perception::worker(enemy),
+                        prior == enemy.tag,
+                        prior == building.tag,
+                        unit.orders.len() > 1,
+                    ) || foe.structure
                         || !targetable(enemy)
                         || foe.ground_range <= 0.
                         || weapon_range(kind, enemy) <= 0.
@@ -63,6 +114,18 @@ impl Contact<'_> {
                         return false;
                     }
                     let end = step(start, direction(start, xy(enemy)), gap);
+                    let clear = Hazard {
+                        point: xy(building),
+                        radius: f64::from(building.radius),
+                    };
+                    let safe = walkable(self.map, start, end)
+                        && opens_hazards(start, end, unit, self.hazards)
+                        && opens_hazards(start, end, unit, &[clear]);
+                    // Decline the retarget. Keep the existing attack and its
+                    // queued follow-ups without issuing a fresh command.
+                    if keep_worker {
+                        return !finish && safe && self.supported(unit, enemy);
+                    }
                     let threatened = self
                         .group
                         .iter()
@@ -75,13 +138,6 @@ impl Contact<'_> {
                                 && ally.health + ally.shield < ally.health_max + ally.shield_max
                                 && in_reach(enemy, foe, ally)
                         });
-                    let clear = Hazard {
-                        point: xy(building),
-                        radius: f64::from(building.radius),
-                    };
-                    let safe = walkable(self.map, start, end)
-                        && opens_hazards(start, end, unit, self.hazards)
-                        && opens_hazards(start, end, unit, &[clear]);
                     can_intercept(finish, threatened, safe)
                 })
                 .min_by(|a, b| {

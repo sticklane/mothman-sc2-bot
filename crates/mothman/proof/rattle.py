@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense/intercept.rs",
+        "eligible_target",
+        "(same || on_structure) && (keep_worker || not queued) && (not keep_worker || (worker && same))",
+    ),
+    (
         "bin/matchplay/strategy.rs",
         "allow_replacement_delay",
         "not (not enabled || not capped || not reinforcing || not one_short || threatened)",

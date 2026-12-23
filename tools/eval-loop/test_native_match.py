@@ -315,9 +315,21 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*self.arguments())
 
+    def test_pursuit_requires_matching_receipt_and_spawn_requires_waves(self):
+        with patch("native_match.subprocess.run") as launch:
+            with self.assertRaisesRegex(ValueError, "at_opponent"):
+                run_match(*self.arguments(), at_opponent=True)
+            launch.assert_not_called()
+            launch.return_value = self.response()
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), pursue_worker=True)
+            launch.return_value = self.response(pursue_worker=True)
+            run_match(*self.arguments(), pursue_worker=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--pursue-worker")
+
     def test_intercept_rejects_conflicting_policies(self):
         with patch("native_match.subprocess.run") as launch:
-            for other in ("counterattack", "detachment", "steady"):
+            for other in ("counterattack", "detachment", "steady", "pursue_worker"):
                 with (
                     self.subTest(other=other),
                     self.assertRaisesRegex(

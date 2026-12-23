@@ -434,9 +434,8 @@ fn runtime_consumes_real_observation_loops() {
     assert!(count > 0);
 }
 
-#[test]
-fn skirmish_only_moves_the_permitted_reloader_and_returns_control() {
-    let (mut world, mut data, groups) = fights(2);
+fn losing_skirmishes() -> (World, UnitData, Vec<Group>) {
+    let (world, mut data, groups) = fights(2);
     for &(id, damage) in &[(311, 4.), (49, 16.)] {
         let kind = data.units.get_mut(&id).unwrap();
         kind.movement_speed = 3.;
@@ -449,6 +448,93 @@ fn skirmish_only_moves_the_permitted_reloader_and_returns_control() {
             ..Default::default()
         });
     }
+    (world, data, groups)
+}
+
+#[test]
+fn yielding_separates_two_fronts_and_keeps_passive_buildings_out_of_the_exchange() {
+    let (mut world, mut data, mut groups) = losing_skirmishes();
+    groups.truncate(1);
+    groups[0].tags.push(2);
+    for ally in world.allies.values_mut() {
+        ally.cooldown = 18.;
+    }
+    world.allies.get_mut(&2).unwrap().y = 14.;
+    world.enemies.get_mut(&102).unwrap().y = 14.;
+    data.units.insert(
+        59,
+        UnitType {
+            structure: true,
+            ..Default::default()
+        },
+    );
+    data.units.insert(
+        24,
+        UnitType {
+            structure: true,
+            ..Default::default()
+        },
+    );
+    world.enemies.insert(
+        103,
+        Unit {
+            tag: 103,
+            kind: 59,
+            x: 8.,
+            y: 5.,
+            health: 1000.,
+            radius: 2.,
+            ..Default::default()
+        },
+    );
+    let movers = |world: &World| {
+        let mut rt = runtime(10);
+        let map = map();
+        let batch = rt
+            .step_with_directives(
+                FrameInput {
+                    world,
+                    data: &data,
+                    map: &map,
+                    groups: &groups,
+                    external: &[],
+                    camera: None,
+                    request_id: 1,
+                },
+                &[(1, mothman::defense::Directive::Yield)],
+            )
+            .unwrap();
+        let mut ids = Vec::new();
+        for action in batch.actions() {
+            if let Action::UnitCommand {
+                ability: 16,
+                tags,
+                target: Target::Point { x, y },
+                ..
+            } = action
+            {
+                assert_eq!(tags.len(), 1);
+                let actor = &world.allies[&tags[0]];
+                assert!((actor.x - x).hypot(actor.y - y) < 3.);
+                assert!((x - 8.).hypot(y - 5.) >= 2.5);
+                ids.push(tags[0]);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(movers(&world), [1, 2]);
+    // A possible garrison blocks the local estimate only.
+    world.enemies.get_mut(&103).unwrap().kind = 24;
+    assert_eq!(movers(&world), [2]);
+    world.enemies.get_mut(&103).unwrap().kind = 59;
+    world.enemies.get_mut(&102).unwrap().health = 1.;
+    assert_eq!(movers(&world), [1]);
+}
+
+#[test]
+fn skirmish_only_moves_the_permitted_reloader_and_returns_control() {
+    let (mut world, data, groups) = losing_skirmishes();
     let map = map();
     let run = |rt: &mut Runtime, world: &World, permitted: &[u32]| {
         rt.step_traced_with_directives(

@@ -25,6 +25,8 @@ struct Frame {
     commands: Vec<Command>,
     #[serde(skip_serializing_if = "Option::is_none")]
     units: Option<Vec<UnitSample>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    queued: Vec<(u64, Vec<u32>)>,
 }
 
 #[derive(Serialize)]
@@ -82,7 +84,16 @@ impl Study {
         for tag in tags {
             raw.write_u64(tag);
         }
+        // A first target alone hides attack-move and return orders behind it.
+        let mut queued = Vec::new();
+        if units.is_some() {
+            for unit in world.allies.values().filter(|u| u.orders.len() > 1) {
+                queued.push((unit.tag, unit.orders.iter().map(|o| o.ability).collect()));
+            }
+            queued.sort_unstable_by_key(|entry| entry.0);
+        }
         self.frames.push(Frame {
+            queued,
             neutral_tags: format!("{:016x}", raw.finish()),
             tick: world.tick,
             digest: digest(world),
@@ -252,6 +263,33 @@ mod tests {
         assert_eq!(digest(&a), digest(&b));
         b.neutral.get_mut(&2).unwrap().mineral_contents = 5;
         assert_ne!(digest(&a), digest(&b));
+    }
+
+    #[test]
+    fn queued_orders_are_visible_only_during_the_requested_window() {
+        let mut study = Study::new(4, 8).unwrap();
+        let mut world = World::default();
+        let order = |ability| mothman::world::Order {
+            ability,
+            ..Default::default()
+        };
+        world.allies.insert(
+            17,
+            Unit {
+                tag: 17,
+                orders: vec![order(23), order(16)],
+                ..Default::default()
+            },
+        );
+        study.observe(&world);
+        world.tick = 4;
+        study.observe(&world);
+        let doc = serde_json::to_value(study).unwrap();
+        assert!(doc["frames"][0].get("queued").is_none());
+        assert_eq!(
+            doc["frames"][1]["queued"],
+            serde_json::json!([[17, [23, 16]]])
+        );
     }
 
     #[test]

@@ -130,6 +130,7 @@ class SiegeDrill(unittest.TestCase):
             ("default", {}, False),
             ("targeting", {"steady": True, "reserve": True, "recall": True}, True),
             ("holding", {"reserve": True, "recall": True}, True),
+            ("opponent", {"at_opponent": True}, False),
             (
                 "selected",
                 {
@@ -148,6 +149,8 @@ class SiegeDrill(unittest.TestCase):
                     return {
                         "siege": {
                             "home": HOME,
+                            "anchor": [80.5, 90.5] if kwargs["at_opponent"] else None,
+                            "at_opponent": kwargs["at_opponent"],
                             "shelter": kwargs["shelter"],
                             "recall": kwargs.get("recall", False),
                         }
@@ -175,6 +178,7 @@ class SiegeDrill(unittest.TestCase):
                     )
                     self.assertIs(kwargs["steady"], arm == "steady")
                     self.assertIs(kwargs["shelter"], arm == "shelter")
+                    self.assertIs(kwargs["at_opponent"], name == "opponent")
                     self.assertEqual(
                         args,
                         (
@@ -211,3 +215,34 @@ class SiegeDrill(unittest.TestCase):
                     saved = json.loads((out / f"{arm}.json").read_text())
                     self.assertEqual(saved["source_replay"], spec["source_replay"])
                 self.assertEqual(json.loads((out / "source.json").read_text()), spec)
+
+    def test_run_requires_the_same_confirmed_opponent_anchor_in_both_arms(self):
+        spec = dict(
+            self.match,
+            start=4,
+            end=12,
+            waves=[{"tick": 4, "kind": 74, "count": 1, "dx": 3.0, "dy": -3.0}],
+            home=HOME,
+            source_replay=self.match["replay_sha256"],
+        )
+        for name, expected, second in (
+            ("missing", "missing opponent wave anchor", None),
+            ("wrong", "opponent wave anchor differs", [81.5, 90.5]),
+        ):
+            with self.subTest(name=name), patch("siege_drill.run_match") as run_match:
+
+                def report(*args, second_anchor=second, **kwargs):
+                    anchor = second_anchor if kwargs["shelter"] else [80.5, 90.5]
+                    return {
+                        "siege": {"home": HOME, "at_opponent": True, "anchor": anchor}
+                    }
+
+                run_match.side_effect = report
+                with self.assertRaisesRegex(ValueError, expected):
+                    run(
+                        spec,
+                        self.binary,
+                        self.arena,
+                        self.arena / name,
+                        at_opponent=True,
+                    )

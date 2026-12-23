@@ -31,7 +31,7 @@ use mothman::{
     },
     runtime::{FrameInput, Runtime},
     transport::game::{LocalGame, MatchObservation},
-    world::{UnitData, World},
+    world::{MapInfo, UnitData, World},
 };
 use serde::Serialize;
 use serde_json::json;
@@ -139,7 +139,7 @@ pub fn play(
         reserve,
         steady,
     }: Experiment,
-    mut setup: impl FnMut(&mut LocalGame, &World, &UnitData) -> Result<(), Box<dyn Error>>,
+    mut setup: impl FnMut(&mut LocalGame, &World, &UnitData, &MapInfo) -> Result<(), Box<dyn Error>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let launch::Launch {
         port,
@@ -156,24 +156,12 @@ pub fn play(
         reinforce_models,
         cohesion,
         study_start,
-        counterattack,
-        detachment,
-        intercept,
+        mut directive,
     } = launch::parse(args)?;
-    let directive = if steady {
-        if counterattack || detachment || intercept {
-            return Err("choose one combat directive".into());
-        }
-        Some(mothman::defense::Directive::SteadyFire)
-    } else if counterattack {
-        Some(mothman::defense::Directive::Assault)
-    } else if detachment {
-        Some(mothman::defense::Directive::Detachment)
-    } else if intercept {
-        Some(mothman::defense::Directive::Intercept)
-    } else {
-        None
-    };
+    use mothman::defense::Directive;
+    if steady && directive.replace(Directive::SteadyFire).is_some() {
+        return Err("choose one combat directive".into());
+    }
     let mut study = study_start
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
@@ -463,7 +451,7 @@ pub fn play(
             }
             stats.record(world.tick, receipt);
         }
-        setup(&mut game, &world, &data)?;
+        setup(&mut game, &world, &data, &map)?;
         game.advance(4)?;
         expected += 4;
     };
@@ -479,7 +467,7 @@ pub fn play(
         "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
-        "gas":use_gas,"counterattack":counterattack,"detachment":detachment,
+        "gas":use_gas,"counterattack":directive==Some(Directive::Assault),"detachment":directive==Some(Directive::Detachment),
         "caps":[caps.apm,caps.epm,caps.burst_apm],
         "loop_limit":limit,"end_tick":end_tick,"result":result,
         "player_id":player_id,"player_results":results,"stats":stats,
@@ -494,7 +482,13 @@ pub fn play(
         }] = json!(true);
         report["strategy"] = serde_json::Value::Array(strategy_rows);
     }
-    if intercept {
+    if directive == Some(Directive::Yield) {
+        report["yield_ground"] = json!(true);
+    }
+    if directive == Some(Directive::PursueWorker) {
+        report["pursue_worker"] = json!(true);
+    }
+    if directive == Some(Directive::Intercept) {
         report["intercept"] = json!(true);
     }
     if let Some(study) = study {

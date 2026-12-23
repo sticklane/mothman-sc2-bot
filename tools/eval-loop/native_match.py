@@ -92,6 +92,9 @@ def run_match(
     steady=False,
     twelve_pool=False,
     batch_waves=False,
+    pursue_worker=False,
+    yield_ground=False,
+    at_opponent=False,
 ):
     model_modes = {
         "--models": models,
@@ -106,7 +109,7 @@ def run_match(
     model_flag, model_dir = selected[0] if selected else (None, None)
     if reinforce_models is not None and not twelve_pool:
         raise ValueError("--reinforce-models requires --twelve-pool")
-    policies = counterattack, detachment, intercept, steady
+    policies = counterattack, detachment, intercept, steady, pursue_worker, yield_ground
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
@@ -125,6 +128,8 @@ def run_match(
         raise ValueError(
             "12 Pool requires ZvP with gas and expansion and no cohesion or expansion timing override"
         )
+    if type(at_opponent) is not bool or (at_opponent and waves is None):
+        raise ValueError("at_opponent requires siege waves")
     if steady and waves is None:
         raise ValueError("steady requires siege waves")
     if type(reserve) is not bool or (reserve and waves is None):
@@ -225,11 +230,14 @@ def run_match(
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
         *(["--intercept"] if intercept else []),
+        *(["--pursue-worker"] if pursue_worker else []),
+        *(["--yield-ground"] if yield_ground else []),
         *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
         *(["--reserve"] if reserve else []),
         *(["--steady"] if steady else []),
+        *(["--at-opponent"] if at_opponent else []),
     ]
     with replay_capture(command, replay, arena) as capture:
         try:
@@ -260,6 +268,7 @@ def run_match(
             setup = report.get("siege", {})
             if (
                 setup.get("steady", False) is not steady
+                or setup.get("at_opponent", False) is not at_opponent
                 or setup.get("reserve", False) is not reserve
                 or setup.get("recall", False) is not recall
                 or setup.get("shelter") is not shelter
@@ -286,6 +295,8 @@ def run_match(
             ("twelve_pool", twelve_pool),
             ("batch_waves", batch_waves),
             ("intercept", intercept),
+            ("pursue_worker", pursue_worker),
+            ("yield_ground", yield_ground),
         ):
             if value or key in report:
                 expected[key] = value
@@ -416,6 +427,16 @@ def main():
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
     policy.add_argument(
+        "--yield-ground",
+        action="store_true",
+        help="Try to step away during a losing exchange on cooldown",
+    )
+    policy.add_argument(
+        "--pursue-worker",
+        action="store_true",
+        help="Keep a nearby worker target when a structure can wait",
+    )
+    policy.add_argument(
         "--intercept",
         action="store_true",
         help="Let assault groups intercept nearby defenders while attacking unarmed buildings",
@@ -446,6 +467,8 @@ def main():
             batch_waves=args.batch_waves,
             detachment=args.detachment,
             intercept=args.intercept,
+            pursue_worker=args.pursue_worker,
+            yield_ground=args.yield_ground,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

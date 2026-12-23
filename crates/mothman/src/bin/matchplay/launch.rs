@@ -1,6 +1,18 @@
 //! The guest has no map, seed or create-game path. All modes run the
 //! same observation, arbitration and acknowledgement loop.
 use super::ladder;
+use mothman::defense::Directive;
+
+fn combat_flag(flag: &str) -> Option<Directive> {
+    match flag {
+        "--intercept" => Some(Directive::Intercept),
+        "--counterattack" => Some(Directive::Assault),
+        "--detachment" => Some(Directive::Detachment),
+        "--pursue-worker" => Some(Directive::PursueWorker),
+        "--yield-ground" => Some(Directive::Yield),
+        _ => None,
+    }
+}
 use mothman::{
     scheduler::Caps,
     transport::game::{Difficulty, LocalGame, Sc2Race},
@@ -23,9 +35,7 @@ pub(super) struct Launch {
     pub twelve_pool: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
-    pub counterattack: bool,
-    pub detachment: bool,
-    pub intercept: bool,
+    pub directive: Option<Directive>,
 }
 
 pub(super) enum Mode {
@@ -103,22 +113,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             twelve_pool: opts.twelve_pool,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
-            counterattack: false,
-            detachment: false,
-            intercept: opts.intercept,
+            directive: opts.intercept.then_some(Directive::Intercept),
         });
     }
-    let counterattack = args.last().is_some_and(|s| s == "--counterattack");
-    let detachment = args.last().is_some_and(|s| s == "--detachment");
-    let intercept = args.last().is_some_and(|s| s == "--intercept");
-    if counterattack || detachment || intercept {
+    let directive = args.last().and_then(|s| combat_flag(s));
+    if directive.is_some() {
         args.pop();
-        if args.last().is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "--counterattack" | "--detachment" | "--intercept"
-            )
-        }) {
+        if args.last().and_then(|s| combat_flag(s)).is_some() {
             return Err("choose one combat directive".into());
         }
     }
@@ -187,7 +188,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground]"
                 .into(),
         );
     };
@@ -225,9 +226,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         twelve_pool,
         batch_waves,
         study_start,
-        counterattack,
-        detachment,
-        intercept,
+        directive,
     })
 }
 
@@ -258,7 +257,13 @@ mod tests {
         let cfg = options(
             "5001 Map.SC2Map Random 789 540 260 900 Zerg 2 5600 --gas --expand --models --cohesion --study-from 3700 --detachment",
         );
-        assert!(cfg.use_gas && cfg.expand && cfg.neural && cfg.cohesion && cfg.detachment);
+        assert!(
+            cfg.use_gas
+                && cfg.expand
+                && cfg.neural
+                && cfg.cohesion
+                && cfg.directive == Some(Directive::Detachment)
+        );
         assert_eq!(cfg.study_start, Some(3700));
         let mut report = json!({});
         cfg.mode.annotate(&mut report);
@@ -333,9 +338,22 @@ mod tests {
     #[test]
     fn computer_intercept_is_opt_in_and_exclusive() {
         let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600";
-        assert!(!options(base).intercept);
-        assert!(options(&format!("{base} --study-from 3320 --intercept")).intercept);
-        for other in ["--counterattack", "--detachment", "--intercept"] {
+        assert_eq!(options(base).directive, None);
+        assert_eq!(
+            options(&format!("{base} --study-from 3320 --intercept")).directive,
+            Some(Directive::Intercept)
+        );
+        assert_eq!(
+            options(&format!("{base} --pursue-worker")).directive,
+            Some(Directive::PursueWorker)
+        );
+        for other in [
+            "--counterattack",
+            "--detachment",
+            "--intercept",
+            "--pursue-worker",
+            "--yield-ground",
+        ] {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
         }

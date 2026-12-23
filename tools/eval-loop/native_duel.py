@@ -71,11 +71,23 @@ cat "$scratch/host.json" "$scratch/guest.json"
 def validate_archive_policy(policy):
     if (
         not isinstance(policy, dict)
-        or policy.keys() != {"gas", "expand"}
+        or (
+            policy.keys() != {"gas", "expand"}
+            and policy != {"gas": True, "expand": True, "twelve_pool": True}
+        )
         or any(type(enabled) is not bool for enabled in policy.values())
     ):
         raise ValueError("invalid archive policy")
     return policy
+
+
+def validate_guest_policy(policy, race):
+    if (
+        policy is not None
+        and validate_archive_policy(policy).get("twelve_pool")
+        and race != "Zerg"
+    ):
+        raise ValueError("12 Pool archive requires Zerg")
 
 
 def validate(
@@ -92,6 +104,7 @@ def validate(
     host_twelve_pool=False,
     host_batch_waves=False,
 ):
+    validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
     if len(records) != 2:
         raise ValueError("expected one JSON line from each duel participant")
@@ -106,8 +119,8 @@ def validate(
             "loop_limit": loop_limit,
             **options,
         }
-        if host_twelve_pool:
-            expected["twelve_pool"] = mode == "host"
+        if host_twelve_pool or (isinstance(report, dict) and "twelve_pool" in report):
+            expected["twelve_pool"] = mode == "host" and host_twelve_pool
         batching = mode == "host" and host_batch_waves
         if batching or (isinstance(report, dict) and "batch_waves" in report):
             expected["batch_waves"] = batching
@@ -237,8 +250,7 @@ def run_duel(
         )
     ):
         raise ValueError("invalid archive guest settings")
-    if guest_archive_policy is not None:
-        validate_archive_policy(guest_archive_policy)
+    validate_guest_policy(guest_archive_policy, guest_race)
     arena = Path(map_path).parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), Path(map_path).resolve()
     guest = binary if guest_binary is None else Path(guest_binary).resolve()

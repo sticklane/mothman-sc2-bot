@@ -21,6 +21,8 @@ RACES = {
     "Mothman-Z": "Zerg",
 }
 V2_NAMES = {f"{name}2": name for name in RACES}
+CHEESE_NAME = "Mothman-ZC"
+CHEESE_PROFILE = "zvp-12pool-ling-flood"
 FAIRPLAY_SOURCE = (
     Path(__file__).resolve().parents[3] / "lib/fairplay/fairplay-types.rkt"
 )
@@ -81,9 +83,12 @@ def load_profile(source, *, name=None):
             raise ValueError(
                 "native v2 profile sources require their matching explicit name"
             )
-        if name is not None and name not in (source_name, f"{base}2"):
+        valid_names = {source_name, f"{base}2"}
+        if source_name == "Mothman-Z":
+            valid_names.add(CHEESE_NAME)
+        if name is not None and name not in valid_names:
             raise ValueError(
-                "archive name must match the source profile or its v2 alias"
+                "archive name must match the source profile or a supported alias"
             )
         if (
             race != RACES[base]
@@ -162,21 +167,23 @@ def launcher(manifest, config_data, manifest_data):
     caps = manifest["caps"]
     apm, epm, burst = (caps[key] for key in ("apm", "epm", "burst_apm"))
     policy = manifest["policy"]
-    policy_args = "".join(f" --{flag}" for flag, enabled in policy.items() if enabled)
-    report = json.dumps(
-        {
-            "status": "DRY_RUN_OK",
-            "engine": "rust_native_matchplay",
-            "bot_name": name,
-            "resolved_race": race,
-            "started_as_random": race == "Random",
-            "cheese_mode": False,
-            "fairplay_profile": manifest["fairplay_profile"],
-            "caps": caps,
-            "policy": policy,
-            "matchplay_sha256": manifest["matchplay_sha256"],
-        }
+    policy_args = "".join(
+        f" --{flag.replace('_', '-')}" for flag, enabled in policy.items() if enabled
     )
+    report = {
+        "status": "DRY_RUN_OK",
+        "engine": "rust_native_matchplay",
+        "bot_name": name,
+        "resolved_race": race,
+        "started_as_random": race == "Random",
+        "cheese_mode": manifest.get("cheese_mode", False),
+        "fairplay_profile": manifest["fairplay_profile"],
+        "caps": caps,
+        "policy": policy,
+        "matchplay_sha256": manifest["matchplay_sha256"],
+    }
+    if "cheese_profile" in manifest:
+        report["cheese_profile"] = manifest["cheese_profile"]
     checksums = "\n".join(
         [
             f"{manifest['matchplay_sha256']}  matchplay",
@@ -209,7 +216,7 @@ NATIVE_CHECKSUMS
       printf '%s\\n' 'native archive: profile metadata or matchplay digest mismatch' >&2
       exit 1
     fi
-    printf '%s\\n' {shlex.quote(report)}
+    printf '%s\\n' {shlex.quote(json.dumps(report))}
     exit
   fi
 done
@@ -241,6 +248,7 @@ def build_archive(
     name=None,
     gas=False,
     expand=False,
+    cheese_profile=None,
 ):
     policy = {"gas": gas, "expand": expand}
     if any(type(enabled) is not bool for enabled in policy.values()):
@@ -248,16 +256,35 @@ def build_archive(
     profile, profile_digest = load_profile(profile_source, name=name)
     name = profile["BotName"] if name is None else name
     race = profile["BotRace"]
+    cheese = {}
+    if name == CHEESE_NAME:
+        if cheese_profile != CHEESE_PROFILE:
+            raise ValueError(
+                f"{CHEESE_NAME} requires --cheese-profile {CHEESE_PROFILE}"
+            )
+        if not (gas and expand):
+            raise ValueError(f"{CHEESE_NAME} requires --gas and --expand")
+        policy["twelve_pool"] = True
+        cheese = {"cheese_mode": True, "cheese_profile": cheese_profile}
+    elif cheese_profile is not None:
+        raise ValueError(f"--cheese-profile requires --name {CHEESE_NAME}")
     fairplay_digest = digest(fairplay_source.read_bytes())
     fairplay_name, caps = load_caps(fairplay_source, race)
     if digest(fairplay_source.read_bytes()) != fairplay_digest:
         raise ValueError("fairplay source changed during export")
     binary_data = load_binary(binary)
-    config_data = json_bytes({"BotName": name, "BotRace": race, "BotPath": name})
+    config = {"BotName": name, "BotRace": race, "BotPath": name}
+    if cheese:
+        config.update(CheeseMode=True, CheeseProfile=cheese["cheese_profile"])
+    config_data = json_bytes(config)
     manifest = {
         "format_version": 1,
         "scope": "Local loopback guest prototype",
-        "strategy": "Native matchplay. Racket v1, v2, and cheese strategies are not included.",
+        "strategy": (
+            "Experimental native 12 Pool. The chosen opening runs without matchup selection."
+            if cheese
+            else "Native matchplay. Racket v1, v2, and cheese strategies are not included."
+        ),
         "name": name,
         "race": race,
         "matchplay_sha256": digest(binary_data),
@@ -267,6 +294,7 @@ def build_archive(
         "fairplay_profile": fairplay_name,
         "caps": dict(zip(("apm", "epm", "burst_apm"), map(float, caps))),
         "policy": policy,
+        **cheese,
     }
     manifest_data = json_bytes(manifest)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -297,8 +325,11 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--name",
-        choices=(*RACES, *V2_NAMES),
-        help="archive entry point name, including an explicit same-race v2 alias",
+        choices=(*RACES, *V2_NAMES, CHEESE_NAME),
+        help="archive entry point name, including a same-race v2 alias or experimental ZC",
+    )
+    parser.add_argument(
+        "--cheese-profile", choices=(CHEESE_PROFILE,), help="explicit opening for ZC"
     )
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
@@ -316,6 +347,7 @@ def main():
                 name=args.name,
                 gas=args.gas,
                 expand=args.expand,
+                cheese_profile=args.cheese_profile,
             )
         )
     except (

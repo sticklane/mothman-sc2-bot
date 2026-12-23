@@ -24,10 +24,15 @@ struct Setup {
     recall: bool,
     reserve: bool,
     steady: bool,
+    at_opponent: bool,
 }
 fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|s| s.starts_with('-')) || args.len() < 14 {
         return Err("siege requires a computer match and a study window".into());
+    }
+    let at_opponent = args.last().is_some_and(|v| v == "--at-opponent");
+    if at_opponent {
+        args.pop();
     }
     let steady = args.last().is_some_and(|v| v == "--steady");
     if steady {
@@ -47,7 +52,10 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     }
     let encoded = args.pop().ok_or("missing waves")?;
     if args.pop().as_deref() != Some("--waves") || encoded.len() > 16384 {
-        return Err("expected --waves JSON [--shelter] [--recall] [--reserve] [--steady]".into());
+        return Err(
+            "expected --waves JSON [--shelter] [--recall] [--reserve] [--steady] [--at-opponent]"
+                .into(),
+        );
     }
     let waves: Vec<Wave> = serde_json::from_str(&encoded)?;
     let start = args
@@ -55,7 +63,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         .find(|w| w[0] == "--study-from")
         .ok_or("missing --study-from")?[1]
         .parse::<u32>()?;
-    let limit = args[9].parse::<u32>()?;
+    let limit = args.get(9).ok_or("missing loop limit")?.parse::<u32>()?;
     if waves.is_empty()
         || waves.iter().all(|w| w.ally)
         || waves.len() > 64
@@ -78,7 +86,20 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         recall,
         reserve,
         steady,
+        at_opponent,
     })
+}
+
+fn opponent_start(home: (f32, f32), starts: &[(f32, f32)]) -> Result<(f32, f32), &'static str> {
+    // GameInfo can include the own start. Use the same exclusion distance as threats.
+    let mut other = starts
+        .iter()
+        .copied()
+        .filter(|&(x, y)| (home.0 - x).hypot(home.1 - y) > 20.0);
+    match (other.next(), other.next()) {
+        (Some(start), None) if start.0.is_finite() && start.1.is_finite() => Ok(start),
+        _ => Err("--at-opponent requires one unique opponent map start"),
+    }
 }
 
 #[cfg(not(test))]
@@ -91,8 +112,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recall,
         reserve,
         steady,
+        at_opponent,
     } = parse(&mut args)?;
     let mut home = None;
+    let mut anchor = None;
     let pool_pressure = args.iter().any(|s| s == "--twelve-pool");
     let mut count = 0;
     let mut report = player::play(
@@ -103,15 +126,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reserve,
             steady,
         },
-        |game, world, data| {
+        |game, world, data, map| {
             if world.tick == 0 {
                 home = world
                     .allies
                     .values()
                     .find(|u| matches!(u.kind, 18 | 59 | 86))
                     .map(|u| (u.x, u.y));
+                let start = home.ok_or("missing initial base")?;
+                anchor = Some(if at_opponent {
+                    opponent_start(start, &map.start_locations)?
+                } else {
+                    start
+                });
             }
-            let (x, y) = home.ok_or("missing initial base")?;
+            let (x, y) = anchor.ok_or("missing initial base")?;
             let mut spawns = vec![];
             for wave in waves.iter().filter(|w| w.tick == world.tick) {
                 // Only the local 12 Pool drill can place an opposing proxy.
@@ -148,6 +177,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("game ended before last wave".into());
     }
     report["siege"] = serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"reserve":reserve,"steady":steady,"home":home});
+    if at_opponent {
+        report["siege"]["at_opponent"] = serde_json::json!(true);
+        report["siege"]["anchor"] = serde_json::json!(anchor);
+    }
     println!("{report}");
     Ok(())
 }
@@ -173,10 +206,15 @@ mod tests {
         assert!(
             !setup.steady
                 && !setup.reserve
+                && !setup.at_opponent
                 && setup.shelter
                 && setup.recall
                 && setup.waves.len() == 1
         );
+        let mut opponent = args(row);
+        opponent.extend(["--steady".to_owned(), "--at-opponent".to_owned()]);
+        let setup = parse(&mut opponent).unwrap();
+        assert!(setup.at_opponent && setup.steady);
         for bad in [
             row.replace("800", "796"),
             row.replace("800", "802"),
@@ -189,5 +227,15 @@ mod tests {
         let mut guest = args(row);
         guest[0] = "--GamePort".to_owned();
         assert!(parse(&mut guest).is_err());
+    }
+
+    #[test]
+    fn anchors_only_when_one_other_start_is_available() {
+        let own = (10.5, 12.5);
+        let other = (80.5, 65.5);
+        assert_eq!(opponent_start(own, &[other]), Ok(other));
+        assert_eq!(opponent_start(own, &[own, other]), Ok(other));
+        assert!(opponent_start(own, &[own]).is_err());
+        assert!(opponent_start(own, &[own, other, (60.5, 18.5)]).is_err());
     }
 }

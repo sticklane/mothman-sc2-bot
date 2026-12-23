@@ -35,6 +35,8 @@ class NativeArchiveSmokeTests(unittest.TestCase):
     def write_archive(self, *, unexpected=None, binary=None):
         name, race = self.manifest["name"], self.manifest["race"]
         config = {"BotName": name, "BotRace": race, "BotPath": name}
+        if name == "Mothman-ZC":
+            config.update(CheeseMode=True, CheeseProfile="zvp-12pool-ling-flood")
         members = {
             name: b'#!/bin/sh\nexec ./matchplay "$@"\n',
             "matchplay": self.binary if binary is None else binary,
@@ -195,6 +197,99 @@ class NativeArchiveSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid archive policy"):
                     extract_archive(self.archive, digest, self.root)
                 self.assertFalse((self.root / "matchplay").exists())
+
+    def test_requires_explicit_12_pool_archive_and_matching_profile(self):
+        with self.assertRaisesRegex(ValueError, "supported archive entry"):
+            extract_archive(
+                self.archive, self.write_archive(), self.root, experimental_12_pool=True
+            )
+        self.manifest.update(
+            name="Mothman-ZC",
+            race="Zerg",
+            cheese_mode=True,
+            cheese_profile="zvp-12pool-ling-flood",
+            policy={"gas": True, "expand": True, "twelve_pool": True},
+        )
+        with self.assertRaisesRegex(ValueError, "supported archive entry"):
+            extract_archive(self.archive, self.write_archive(), self.root)
+        with self.subTest("missing profile"):
+            self.manifest["cheese_profile"] = "unknown"
+            with self.assertRaisesRegex(
+                ValueError, "missing the experimental 12 Pool profile"
+            ):
+                extract_archive(
+                    self.archive,
+                    self.write_archive(),
+                    self.root,
+                    experimental_12_pool=True,
+                )
+        with self.subTest("standard policy"):
+            self.manifest["cheese_profile"] = "zvp-12pool-ling-flood"
+            del self.manifest["policy"]["twelve_pool"]
+            with self.assertRaisesRegex(
+                ValueError, "missing the experimental 12 Pool profile"
+            ):
+                extract_archive(
+                    self.archive,
+                    self.write_archive(),
+                    self.root,
+                    experimental_12_pool=True,
+                )
+        self.assertFalse((self.root / "matchplay").exists())
+
+    def test_verifies_12_pool_actions_against_protoss(self):
+        self.manifest.update(
+            name="Mothman-ZC",
+            race="Zerg",
+            cheese_mode=True,
+            cheese_profile="zvp-12pool-ling-flood",
+            policy={"gas": True, "expand": True, "twelve_pool": True},
+        )
+        digest = self.write_archive()
+        pool = {"tick": 372, "food_used": 12, "live_drones": 12}
+        launch = {"tick": 2316, "live_lings": 10, "ordered_lings": 9}
+
+        def check(stats, *, flag=True):
+            host = {"race": "Protoss", "result": "Limit", "end_tick": 4096}
+            guest = {
+                "race": "Zerg",
+                "twelve_pool": flag,
+                "result": "Limit",
+                "end_tick": 4096,
+                "binary_sha256": self.manifest["matchplay_sha256"],
+                "stats": stats,
+            }
+            with patch(
+                "native_archive_smoke.run_duel",
+                return_value={"host": host, "guest": guest},
+            ) as duel:
+                report = smoke(
+                    self.host,
+                    self.map_path,
+                    self.archive,
+                    digest,
+                    experimental_12_pool=True,
+                )
+                kwargs = duel.call_args.kwargs
+                self.assertEqual(kwargs["guest_archive_entry"].name, "Mothman-ZC")
+                self.assertEqual(kwargs["host_race"], "Protoss")
+                self.assertEqual(kwargs["guest_race"], "Zerg")
+                self.assertEqual(kwargs["loop_limit"], 4096)
+                self.assertEqual(
+                    kwargs["guest_archive_policy"], self.manifest["policy"]
+                )
+                return report["twelve_pool_evidence"]
+
+        stats = {"pool_order": pool, "cheese_launch": launch}
+        self.assertEqual(check(stats), {"pool_order": pool, "wave_launch": launch})
+        with self.assertRaisesRegex(ValueError, "experimental 12 Pool guest"):
+            check(stats, flag=False)
+        with self.assertRaisesRegex(ValueError, "accepted Spawning Pool order"):
+            check(dict(stats, pool_order=dict(pool, food_used=16)))
+        with self.assertRaisesRegex(ValueError, "accepted Zergling wave launch"):
+            check({"pool_order": pool})
+        with self.assertRaisesRegex(ValueError, "accepted Zergling wave launch"):
+            check(dict(stats, cheese_launch=dict(launch, tick=pool["tick"])))
 
     def test_requires_replay_and_explicit_terminal_economy_review(self):
         digest = self.write_archive()

@@ -47,6 +47,37 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_only_the_bound_zerg_guest_can_report_a_pool(self):
+        host, guest = reports()
+        policy = {"gas": True, "expand": True, "twelve_pool": True}
+        guest.update(requested="Zerg", race="Zerg", **policy)
+
+        def check(binding, race="Zerg"):
+            validate(
+                lines(host, guest),
+                "Terran",
+                race,
+                CAPS,
+                1024,
+                OPTIONS,
+                guest_archive_policy=binding,
+            )
+
+        check(policy)
+        with self.assertRaisesRegex(ValueError, "requires Zerg"):
+            check(policy, "Random")
+        for changed in (
+            {"gas": True, "expand": True},
+            policy | {"gas": False},
+            policy | {"twelve_pool": 1},
+            policy | {"extra": True},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check(changed)
+        guest["twelve_pool"] = False
+        with self.assertRaisesRegex(ValueError, "join report"):
+            check(policy)
+
     def test_pool_only_changes_host_and_requires_explicit_zvp(self):
         with TemporaryDirectory() as root:
             binary, map_path = self.files(root)
@@ -140,6 +171,10 @@ class NativeDuelTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'if [ "$1" = --host ]; then\n'
                 "    echo 'mothman: duel created' >&2\n"
+                # Like a real host, stay alive until the guest has started.
+                "    while [ ! -e joined ]; do sleep 0.01; done\n"
+                "else\n"
+                "    touch joined\n"
                 "fi\n"
                 "printf '%s ' \"$@\"\n"
                 "echo\n"
@@ -178,6 +213,7 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(guest[-2:], ["--gas", "--expand"])
             self.assertNotIn("--twelve-pool", guest)
             self.assertNotIn("--batch-waves", guest)
+            (Path(root) / "joined").unlink()
             command[-4:-2] = ["", "1024"]
             result = subprocess.run(command, check=True, **run_options)
             guest = result.stdout.splitlines()[1].split()
