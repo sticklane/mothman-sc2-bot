@@ -115,6 +115,7 @@ pub struct Experiment {
     pub shelter: bool,
     pub recall: bool,
     pub reserve: bool,
+    pub steady: bool,
 }
 
 pub fn play(
@@ -123,6 +124,7 @@ pub fn play(
         shelter,
         recall,
         reserve,
+        steady,
     }: Experiment,
     mut setup: impl FnMut(&mut LocalGame, &World, &UnitData) -> Result<(), Box<dyn Error>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -140,7 +142,12 @@ pub fn play(
         counterattack,
         detachment,
     } = launch::parse(args)?;
-    let directive = if counterattack {
+    let directive = if steady {
+        if counterattack || detachment {
+            return Err("choose one combat directive".into());
+        }
+        Some(mothman::defense::Directive::SteadyFire)
+    } else if counterattack {
         Some(mothman::defense::Directive::Assault)
     } else if detachment {
         Some(mothman::defense::Directive::Detachment)

@@ -23,10 +23,15 @@ struct Setup {
     shelter: bool,
     recall: bool,
     reserve: bool,
+    steady: bool,
 }
 fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|s| s.starts_with('-')) || args.len() < 14 {
         return Err("siege requires a computer match and a study window".into());
+    }
+    let steady = args.last().is_some_and(|v| v == "--steady");
+    if steady {
+        args.pop();
     }
     let reserve = args.last().is_some_and(|v| v == "--reserve");
     if reserve {
@@ -42,7 +47,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     }
     let encoded = args.pop().ok_or("missing waves")?;
     if args.pop().as_deref() != Some("--waves") || encoded.len() > 16384 {
-        return Err("expected --waves JSON [--shelter] [--recall] [--reserve]".into());
+        return Err("expected --waves JSON [--shelter] [--recall] [--reserve] [--steady]".into());
     }
     let waves: Vec<Wave> = serde_json::from_str(&encoded)?;
     let start = args
@@ -72,6 +77,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         shelter,
         recall,
         reserve,
+        steady,
     })
 }
 
@@ -84,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shelter,
         recall,
         reserve,
+        steady,
     } = parse(&mut args)?;
     let mut home = None;
     let mut count = 0;
@@ -93,6 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shelter,
             recall,
             reserve,
+            steady,
         },
         |game, world, data| {
             if world.tick == 0 {
@@ -135,7 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if count != waves.len() {
         return Err("game ended before last wave".into());
     }
-    report["siege"] = serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"reserve":reserve,"home":home});
+    report["siege"] = serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"reserve":reserve,"steady":steady,"home":home});
     println!("{report}");
     Ok(())
 }
@@ -158,7 +166,13 @@ mod tests {
         let mut both = args(row);
         both.extend(["--shelter".to_owned(), "--recall".to_owned()]);
         let setup = parse(&mut both).unwrap();
-        assert!(!setup.reserve && setup.shelter && setup.recall && setup.waves.len() == 1);
+        assert!(
+            !setup.steady
+                && !setup.reserve
+                && setup.shelter
+                && setup.recall
+                && setup.waves.len() == 1
+        );
         for bad in [
             row.replace("800", "796"),
             row.replace("800", "802"),

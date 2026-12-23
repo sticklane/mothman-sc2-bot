@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifteen current Rust functions whose syntax is shared with Rattle
+extracts sixteen current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -170,6 +170,8 @@ The ordinary ledger still checks minerals and settles the purchase.
 The recall contract requires an idle unit or an owned outbound order,
 a compatible weapon and no local engagement. Rust tests check how the
 caller recognizes one accepted route and excludes queues and changed targets.
+The targeting contract checks when a unit may keep aiming through a reload.
+Its inputs include visibility, weapon reach and relative health with shields.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -325,22 +327,59 @@ python3 -B tools/eval-loop/siege_review.py --reserve \
     "$RUN/home/baseline.json" "$RUN/home/reserve.json"
 ```
 
+### Test rapid target changes
+
+The steady-fire experiment lets a unit keep aiming during a reload if
+its current target remains visible, armed, in reach and lower in combined
+health and shields than the proposed replacement. Ready fire and hazard
+escapes still take priority. This is an experiment in the combat controller.
+The ordinary player and packaged guests keep their existing policy.
+
+```bash
+python3 -B tools/eval-loop/siege_drill.py run "$RUN/waves.json" \
+    "$RUN/siege" "$RUN/aim" --limit 11648 --offset 1.5 --recall --reserve --steady
+python3 -B tools/eval-loop/siege_review.py --steady \
+    "$RUN/aim/baseline.json" "$RUN/aim/steady.json"
+for arm in baseline steady
+do
+    python3 -B tools/eval-loop/target_switches.py "$RUN/aim/$arm.json" \
+        --start 6384 --end 6552 --output "$RUN/aim/$arm-switches.json"
+done
+```
+
+With `--steady`, both arms use the requested recall and reserve settings.
+The first changed order must remove a target switch during a reload.
+For matched follow-up, pass the same repeated `--actor TAG` and `--enemy TAG`
+arguments in both arms after checking identities. By default the tool
+selects the actors involved in each run's switch attempts and their command
+groups. Those sets can differ. A cooldown increase relative to expected
+decay suggests a shot. It cannot identify which hit caused an HP change.
+Check the replay for deaths and follow the encounter until the base recovers
+or falls. To test the same policy in pro formations, use
+`study_formations.py --alternative steady-fire` with the inputs below.
+
 ### Check an experimental native package
 
 ```bash
 python3 -B crates/mothman/tools/native_archive.py --binary "$RUN/matchplay" \
-    --profile-source ladder/Mothman-T.zip --output-dir "$RUN/native"
+    --profile-source ladder/Mothman-T.zip --output-dir "$RUN/native" --gas --expand
 zip="$RUN/native/Mothman-T.zip"
 digest=$(sha256sum "$zip" | cut -d' ' -f1)
 python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
-    --archive-sha256 "$digest" --replay "$RUN/guest.SC2Replay" > "$RUN/guest.json"
-python3 -B tools/eval-loop/duel_review.py "$RUN/guest.json"
+    --archive-sha256 "$digest" --loop-limit 6608 --timeout 240 \
+    --replay "$RUN/guest.SC2Replay" > "$RUN/guest.json"
+python3 -B tools/eval-loop/duel_review.py --require-economy "$RUN/guest.json"
 ```
 
 The local launcher imports the race and fair-play budgets for P, T, X or Z.
 Run the extracted named launcher with `--dry-run` to check the bundled
-digests and read its profile without starting SC2. The guest smoke checks
-1,024 loops on loopback. It exercises the native mineral opening only.
+digests and read its profile without starting SC2. The default smoke runs
+1,024 loops on loopback with gas and expansion disabled in the default
+package. The example enables both for the guest alone. The review matches
+second base completion and the first gas unit to replay events within the
+four-loop observation interval. It also checks that the reported gas income
+follows completion of the gas building. A terminal result before the
+requested cap fails this startup test.
 The production profile policies, cheese variants and full release checks
 are still required before deployment.
 
@@ -900,7 +939,10 @@ an attacker unaccounted for.
 Extract small early encounters from the reviewed tracker cache. Both
 commands accept all nine ordered matchups and default to TvT. The first
 race is ours. The second identifies the replay opponents whose units we
-spawn. The SC2 computer still starts with a random race. To read raw
+spawn. The SC2 computer still starts with a random race. The local drill looks
+for equal elevation at the center and spawn points when SC2 provides a
+terrain grid. This reduces accidental high ground. Missing units still
+invalidate the paired trial. To read raw
 replays, add `--pack DIRECTORY` to the miner. Only replays indexed in
 the reviewed cache qualify. Use separate directories for each sample.
 

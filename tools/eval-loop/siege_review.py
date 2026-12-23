@@ -99,7 +99,7 @@ def point_attack(command):
     )
 
 
-def reserve_reductions(before, after, tick, home):
+def reductions(before, after, tick, home, *, steady=False, actors=None):
     """Match commands in sequence, allowing only withheld outbound actors."""
     old, new = [], []
     index = 0
@@ -108,17 +108,32 @@ def reserve_reductions(before, after, tick, home):
         if command == next_command:
             index += 1
             continue
-        if not point_attack(command) or command["code"] != 1:
+        if command["code"] != 1:
             break
-        point = re.search(
-            r"target: Point \{ x: ([-+0-9.eE]+), y: ([-+0-9.eE]+) \}", command["action"]
-        )
-        if (
-            point is None
-            or math.dist(home, tuple(map(float, point.groups()))) <= RECALL_HOME_RADIUS
-        ):
-            break
+        if steady:
+            if not (
+                command["source"] == 2
+                and command["ability"] == 23
+                and command["target"]
+                and command["tags"]
+                and "queue: false" in command["action"]
+            ):
+                break
+        else:
+            if not point_attack(command):
+                break
+            point = re.search(
+                r"target: Point \{ x: ([-+0-9.eE]+), y: ([-+0-9.eE]+) \}",
+                command["action"],
+            )
+            if (
+                point is None
+                or math.dist(home, tuple(map(float, point.groups())))
+                <= RECALL_HOME_RADIUS
+            ):
+                break
         old.append(command)
+        omitted = set(command["tags"])
         if next_command is not None:
             tags = next_command["tags"]
             kept = [tag for tag in command["tags"] if tag in tags]
@@ -132,17 +147,37 @@ def reserve_reductions(before, after, tick, home):
             if kept and len(kept) < len(command["tags"]) and reduced == next_command:
                 new.append(next_command)
                 index += 1
+                omitted.difference_update(kept)
+        if steady and not any(
+            tag in actors
+            and actors[tag][6] > 0
+            and actors[tag][7]
+            and actors[tag][7] != command["target"]
+            for tag in omitted
+        ):
+            break
     else:
         if index == len(after):
             return old, new
+    kind = "reload" if steady else "outbound"
     raise ValueError(
-        f"first changed commands did not reduce accepted outbound attacks at {tick}"
+        f"first changed commands did not reduce accepted {kind} attacks at {tick}"
     )
 
 
-def first_change(base, shelter, start, end, *, recall=False, reserve=False, home=None):
+def first_change(
+    base, shelter, start, end, *, recall=False, reserve=False, steady=False, home=None
+):
     decision = "army attack moves" if recall else "construction"
-    key = "reserve" if reserve else "recall" if recall else "shelter"
+    key = (
+        "steady"
+        if steady
+        else "reserve"
+        if reserve
+        else "recall"
+        if recall
+        else "shelter"
+    )
     churn = 0
     for tick, a in base.items():
         if tick > end:
@@ -153,8 +188,17 @@ def first_change(base, shelter, start, end, *, recall=False, reserve=False, home
             raise ValueError(f"observation changed before any command at {tick}")
         if a["commands"] == b["commands"]:
             continue
-        if reserve:
-            old, new = reserve_reductions(a["commands"], b["commands"], tick, home)
+        if reserve or steady:
+            if steady and tick < start:
+                raise ValueError("reload policy changed orders before the study")
+            old, new = reductions(
+                a["commands"],
+                b["commands"],
+                tick,
+                home,
+                steady=steady,
+                actors={u[0]: u for u in a.get("units", []) if not u[1]},
+            )
             return {
                 "tick": tick,
                 "base": old,
@@ -312,7 +356,7 @@ def end_state(match, samples, game, start, end, home):
     }
 
 
-def compare(base, shelter, *, recall=False, reserve=False):
+def compare(base, shelter, *, recall=False, reserve=False, steady=False):
     """Verify a matched prefix before comparing local replay and trace evidence."""
     for field in SETTINGS:
         if base.get(field) != shelter.get(field):
@@ -322,13 +366,21 @@ def compare(base, shelter, *, recall=False, reserve=False):
         or "seed" not in base
     ):
         raise ValueError("missing map, seed or frozen binary identity")
-    if recall and reserve:
+    if sum((recall, reserve, steady)) > 1:
         raise ValueError("compare one intervention at a time")
     a, b = base["siege"], shelter["siege"]
-    key = "reserve" if reserve else "recall" if recall else "shelter"
+    key = (
+        "steady"
+        if steady
+        else "reserve"
+        if reserve
+        else "recall"
+        if recall
+        else "shelter"
+    )
     if a.get(key, False) is not False or b.get(key, False) is not True:
         raise ValueError(f"expected {key} off in baseline and on in experiment")
-    switches = ("shelter", "recall", "reserve")
+    switches = ("shelter", "recall", "reserve", "steady")
     settings = {}
     for fixed in switches:
         if fixed != key:
@@ -352,7 +404,7 @@ def compare(base, shelter, *, recall=False, reserve=False):
     x, y = trace(base), trace(shelter)
     end = max(x.keys() & y.keys())
     change = first_change(
-        x, y, first_wave, end, recall=recall, reserve=reserve, home=home
+        x, y, first_wave, end, recall=recall, reserve=reserve, steady=steady, home=home
     )
     if change["tick"] is None and (
         x.keys() != y.keys() or base["result"] != shelter["result"]
@@ -395,12 +447,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--recall", action="store_true")
     modes.add_argument("--reserve", action="store_true")
+    modes.add_argument("--steady", action="store_true")
     args = parser.parse_args()
     result = compare(
         json.loads(args.base.read_text()),
         json.loads(args.experiment.read_text()),
         recall=args.recall,
         reserve=args.reserve,
+        steady=args.steady,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
 

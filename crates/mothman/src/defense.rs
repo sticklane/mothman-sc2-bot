@@ -45,6 +45,7 @@ pub enum Directive {
     Reinforce,
     SplitFire,
     FocusFire,
+    SteadyFire,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -171,6 +172,12 @@ pub(crate) fn plan_frame(
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
         if let Some(exposure) = &collateral {
             exposure.redirect(frame, data, &enemies, enemy, &mut tags, &mut proposals);
+        }
+        if directive == Directive::SteadyFire {
+            tags.retain(|tag| {
+                let unit = &world.allies[tag];
+                !keep_aim(world, data, unit, enemy)
+            });
         }
         if split_fire {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
@@ -594,6 +601,41 @@ fn pursue_worker_threat(
     })
 }
 
+/// Keep aim on a lower-health threat during the final part of a reload. A ready
+/// attacker and a unit whose target has left reach may immediately retarget.
+pub fn hold_aim(reloading: bool, active: bool, reachable: bool, armed: bool, weaker: bool) -> bool {
+    reloading && active && reachable && armed && weaker
+}
+
+fn keep_aim(world: &World, data: &UnitData, unit: &Unit, next: &Unit) -> bool {
+    let Some(order) = unit.orders.first() else {
+        return false;
+    };
+    if order.target == next.tag || !matches!(order.ability, ATTACK | 3674) {
+        return false;
+    }
+    let Some(target) = world.enemies.get(&order.target) else {
+        return false;
+    };
+    let active = target.tag != 0
+        && target.health > 0.0
+        && !target.hallucination
+        && target.cloak != 1
+        && targetable(target)
+        && crate::perception::enemy_visible(world, target);
+    let armed = data
+        .units
+        .get(&target.kind)
+        .is_some_and(|kind| weapon_range(kind, unit) > 0.0);
+    hold_aim(
+        unit.cooldown > 0.0,
+        active,
+        in_reach(unit, &data.units[&unit.kind], target),
+        armed,
+        target.health + target.shield < next.health + next.shield,
+    )
+}
+
 fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
@@ -965,6 +1007,84 @@ mod assault_tests {
         ];
         raw.extend([if passable { 255 } else { 0 }; 32]);
         MapInfo::decode(&raw).unwrap()
+    }
+
+    #[test]
+    fn steady_fire_only_keeps_a_live_threat_until_the_weapon_is_ready() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        for k in [48, 74] {
+            data.units.insert(
+                k,
+                UnitType {
+                    ground_range: 5.0,
+                    ..Default::default()
+                },
+            );
+        }
+        for tag in [3, 4] {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 74,
+                    health: if tag == 3 { 40.0 } else { 45.0 },
+                    x: if tag == 3 { 6.0 } else { 5.0 },
+                    y: 4.0,
+                    ..Default::default()
+                },
+            );
+        }
+        for tag in [1, 2] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 48,
+                    x: if tag == 1 { 4. } else { 0.5 },
+                    y: 4.,
+                    health: 45.,
+                    cooldown: if tag == 1 { 3.5 } else { 0. },
+                    orders: vec![Order {
+                        ability: 3674,
+                        target: 3,
+                        point: None,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let map = terrain(true);
+        let plan = |w: &World, d: &UnitData, mode| {
+            plan_frame(&FramePerception::new(w), d, &map, &[1, 2], mode)
+        };
+        assert_eq!(plan(&world, &data, Directive::Hold)[0].tags, [1, 2]);
+        let kept = plan(&world, &data, Directive::SteadyFire);
+        assert_eq!(kept[0].order.target, 4);
+        assert_eq!(kept[0].tags, [2]);
+        world.enemies.get_mut(&3).unwrap().shield = 5.;
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+        world.enemies.get_mut(&3).unwrap().shield = 0.;
+        world.allies.get_mut(&1).unwrap().cooldown = 0.;
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+        world.allies.get_mut(&1).unwrap().cooldown = 3.5;
+        world.enemies.get_mut(&3).unwrap().x = 10.;
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+        world.enemies.get_mut(&3).unwrap().x = 6.;
+        world.enemies.get_mut(&3).unwrap().cloak = 1;
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+        world.enemies.get_mut(&3).unwrap().cloak = 0;
+        world.enemies.get_mut(&3).unwrap().kind = 18;
+        data.units.insert(
+            18,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+        world.enemies.remove(&3);
+        assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
     }
 
     #[test]

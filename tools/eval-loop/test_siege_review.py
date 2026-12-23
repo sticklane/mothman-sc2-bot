@@ -30,6 +30,37 @@ def attack(tags, *, x=30, queue="false", code=1):
 
 
 class SiegeReview(unittest.TestCase):
+    def test_steady_requires_an_active_reloading_unit_switching_target(self):
+        def order(tags):
+            return {
+                **attack(tags),
+                "target": 12,
+                "action": f"UnitCommand {{ ability: 23, target: Unit(12), tags: {tags}, queue: false }}",
+            }
+
+        def compare_orders(cooldown, old, new, start=4):
+            a = frame(4, [order([100, 101])])
+            a["units"] = [
+                [100, False, 48, 4, 5, 45, cooldown, old],
+                [101, False, 48, 5, 6, 45, 0, 12],
+            ]
+            b = {**a, "commands": new}
+            return first_change({4: a}, {4: b}, start, 4, steady=True)
+
+        self.assertEqual(compare_orders(3, 11, [])["tick"], 4)
+        self.assertEqual(
+            compare_orders(3, 11, [order([101])])["steady"], [order([101])]
+        )
+        for args in [
+            (0, 11, []),
+            (3, 12, []),
+            (3, None, []),
+            (3, 11, [order([102])]),
+            (3, 11, [], 8),
+        ]:
+            with self.assertRaises(ValueError):
+                compare_orders(*args)
+
     def test_reserve_comparison_accepts_pre_wave_reduction_without_unit_samples(self):
         common = {
             "map": "Map",

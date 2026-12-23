@@ -168,13 +168,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "reinforce"
             | "split-fire"
             | "focus-fire"
+            | "steady-fire"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
         || alternative.is_some_and(|mode| {
             study.is_none()
                 || !matches!(
                     mode,
-                    "assess" | "skirmish" | "reinforce" | "passive" | "split-fire" | "focus-fire"
+                    "assess"
+                        | "skirmish"
+                        | "reinforce"
+                        | "passive"
+                        | "split-fire"
+                        | "focus-fire"
+                        | "steady-fire"
                 )
         })
         || ((matches!(policy, "assist" | "assist-skirmish") || approach) && raid_spec.is_none())
@@ -688,8 +695,12 @@ fn run(
         }
         let directives: Vec<_> = planned
             .iter()
-            .filter(|g| matches!(policy, "split-fire" | "focus-fire") || pressure.affects(&g.tags))
+            .filter(|g| {
+                matches!(policy, "split-fire" | "focus-fire" | "steady-fire")
+                    || pressure.affects(&g.tags)
+            })
             .filter_map(|group| match policy {
+                "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
                 "skirmish" | "assist-skirmish" => Some((group.id, Directive::Yield)),

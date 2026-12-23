@@ -86,7 +86,10 @@ def run_match(
     shelter=False,
     recall=False,
     reserve=False,
+    steady=False,
 ):
+    if type(steady) is not bool or (steady and waves is None):
+        raise ValueError("steady requires siege waves")
     if type(reserve) is not bool or (reserve and waves is None):
         raise ValueError("reserve requires siege waves")
     if type(recall) is not bool or (recall and waves is None):
@@ -192,6 +195,7 @@ def run_match(
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
         *(["--reserve"] if reserve else []),
+        *(["--steady"] if steady else []),
     ]
     with replay_capture(command, replay, arena) as capture:
         try:
@@ -221,7 +225,8 @@ def run_match(
         if waves is not None:
             setup = report.get("siege", {})
             if (
-                setup.get("reserve", False) is not reserve
+                setup.get("steady", False) is not steady
+                or setup.get("reserve", False) is not reserve
                 or setup.get("recall", False) is not recall
                 or setup.get("shelter") is not shelter
                 or setup.get("waves") != waves

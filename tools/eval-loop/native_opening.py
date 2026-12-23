@@ -23,6 +23,7 @@ STUDY_ALTERNATIVES = (
     "passive",
     "split-fire",
     "focus-fire",
+    "steady-fire",
 )
 RUN_OPENING = """
 set -eu
