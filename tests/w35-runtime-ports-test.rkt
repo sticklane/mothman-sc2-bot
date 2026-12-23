@@ -401,7 +401,8 @@
           ;; when the target moves into the gap between the two groups.
           (hash 'id 205 'type 'immortal 'x 124.5 'y 120.0 'hp 200.0 'shield 100.0 'build-progress 1.0)
           (hash 'id 210 'type 'archon   'x 120.5 'y 120.5 'hp 10.0  'shield 350.0 'build-progress 1.0 'is-hallucination #t)
-          (hash 'id 211 'type 'phoenix  'x 120.0 'y 120.0 'hp 120.0 'shield 60.0  'build-progress 1.0 'is-hallucination #t 'flying? #t)))
+          (hash 'id 211 'type 'phoenix  'x 120.0 'y 120.0 'hp 120.0 'shield 60.0  'build-progress 1.0 'is-hallucination #t 'flying? #t)
+          (hash 'id 212 'type 'archon   'x 110.0 'y 120.0 'hp 10.0  'shield 350.0 'build-progress 1.0 'is-hallucination #t)))
   (define enemies
     (for/list ([i (in-range 10)])
       (hash 'id (+ 900 i) 'type 'colossus 'x (+ 126.0 (* 0.4 i)) 'y 121.0 'hp 200.0 'shield 150.0)))
@@ -432,19 +433,28 @@
     (define acts (hash-ref res 'actions '()))
     (when (ormap (lambda (a) (and (list? a) (>= (length a) 3) (eq? (car a) 'cast-spell) (eq? (third a) 'mass-recall))) acts)
       (set! recall-fired? #t)))
-  (check-true recall-fired? "Expected Nexus 100 to emit mass-recall (3757) once camera fixates on (120, 120)")
+  (check-true recall-fired? "Expected Nexus 100 to emit mass-recall (3757)")
   (define l2s (rt-l2-scratch rt))
-  (check-true (> (hash-ref l2s 'v2-last-nexus-recall-loop -1) 0))
+  (define cast-loop (hash-ref l2s 'v2-last-nexus-recall-loop -1))
+  (check-true (>= cast-loop 5000))
   (define stun-ht (hash-ref l2s 'v2-active-recall-stun-until-by-tag (hasheqv)))
-  (for ([id '(201 202 203 204 205)])
-    (check-true (hash-has-key? stun-ht id) (format "Recall missed ~a" id)))
-  (check-false (hash-has-key? stun-ht 210))
-  ;; A Nova near the shifted center leaves the original cast available.
-  (define nova (hash 'id 777 'type 'disruptor-phased 'type-id 733 'x 135.0 'y 120.0 'hp 1.0))
-  (define guarded
+  ;; The cast reserves every passenger in the disc, including the two
+  ;; hallucinations inside it. The distant Archon remains free to move.
+  (check-equal? (sort (hash-keys stun-ht) <) '(201 202 203 204 205 210 211))
+  (for ([until (in-hash-values stun-ht)])
+    (check-equal? until (+ cast-loop 108)))
+  ;; Only real units contribute to the decision to cast and its target.
+  (define (plan units)
     (evaluate-protoss-nexus-strategic-recall
      #:loop 5000 #:base-x 40.0 #:base-y 40.0 #:ally-bldgs (list nx)
-     #:ally-units (cons nova allies) #:enemy-units enemies #:bound-cg4-tags '(100)))
+     #:ally-units units #:enemy-units enemies #:bound-cg4-tags '(100)))
+  (define planned (plan allies))
+  (check-equal? planned (plan (filter (lambda (u) (not (hash-ref u 'is-hallucination #f))) allies)))
+  (check-equal? (sort (nexus-recall-decision-captured-tags planned) <) '(201 202 203 204 205))
+  (check-equal? (nexus-recall-decision-captured-supply planned) 20.0)
+  ;; A Nova near the shifted center leaves the original cast available.
+  (define nova (hash 'id 777 'type 'disruptor-phased 'type-id 733 'x 135.0 'y 120.0 'hp 1.0))
+  (define guarded (plan (cons nova allies)))
   (check-equal? (sort (nexus-recall-decision-captured-tags guarded) <) '(201 202 203 204)))
 
 (test-case "End-to-end step-live-bot-runtime! Zerg Spine uproot (1725) and XelNaga Watchtower scout hold"

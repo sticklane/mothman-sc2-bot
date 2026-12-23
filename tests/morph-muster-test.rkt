@@ -17,7 +17,8 @@
           (+ 124.0 (* 0.3 i)) (if (and split? (>= i 6)) 81.0 48.0)))
   (define buildings
     (list (unit 1 'hatchery 124.0 48.0) (unit 2 'spawning-pool 127.0 52.0)
-          (unit 3 'baneling-nest 120.0 45.0) (unit 4 'extractor 131.0 51.0)))
+          (unit 3 'baneling-nest 120.0 45.0)
+          (hash-set (unit 4 'extractor 131.0 51.0) 'assigned-harvesters 3)))
   (hasheq 'frame frame 'race 'Zerg 'enemy-race 'Zerg
           'minerals (if (< frame 3450) 80 150) 'gas 160 'supply-used 22 'supply-cap 30
           'base-x 124.0 'base-y 48.0 'natural-x 95.0 'natural-y 50.0
@@ -28,7 +29,12 @@
               (cons (hash-set (unit 7 'hatchery 95.0 50.0) 'build-progress 0.11) buildings))
           'ally-units
           (append (list (unit 5 'overlord 100.0 148.0) (unit 6 'overlord 120.0 45.0))
-                  (for/list ([i (in-range 15)]) (unit (+ 50 i) 'drone (+ 120.0 (* 0.3 i)) 47.0))
+                  ;; Replaying idle workers every step would spend the command
+                  ;; budget reassigning all 15 Drones before the wave can leave.
+                  (for/list ([i (in-range 15)])
+                    (hash-set* (unit (+ 50 i) 'drone (+ 120.0 (* 0.3 i)) 47.0)
+                               'order-ability-id 3666
+                               'order-target-tag (if (< i 12) (+ 20 (modulo i 8)) 4)))
                   (build-list size fighter))
           'enemy-buildings (list (unit 11 'hatchery 124.0 159.0) (unit 12 'hatchery 95.0 157.0))
           'enemy-units
@@ -66,7 +72,12 @@
   (define after
     (append* (for/list ([f (in-range 3824 4000 8)]) (orders rt (opening f)))))
   (check-eq? (rt-cheese-phase rt) 'commit)
-  (check-true (ormap forward? after)))
+  (check-true (ormap forward? after))
+  ;; A scout or an isolated escort cannot stand in for the whole attack.
+  (check-equal?
+   (sort (remove-duplicates
+          (append-map fairplay-unit-cmd-unit-tags (filter forward? after))) <)
+   (range 80 94)))
 
 (test-case "A distant escort cannot release the attack"
   (define rt (new-game))
