@@ -372,12 +372,68 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         guard.display_type = 2
         self.assertEqual(drill.raid_order(obs, case)[0]["target"], 7)
 
+    async def test_stale_target_requires_observed_death_and_checks_retry(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        obs = response(unit(10, 5))
+        obs.SerializeToString = Mock(return_value=b"frame")
+        game = Record(response=obs, order_keys=drill.Game.order_keys,
+                      submit=AsyncMock(side_effect=[[162], [1]]), observe=AsyncMock())
+        runtime = Record(plan=Mock(side_effect=lambda tick, tags, orders: orders))
+        result = {"after": {"reaper_deaths": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            check = await drill.stale_target_check(Path(tmp), game, runtime, result)
+            self.assertEqual(check["status"], "unavailable")
+            game.submit.assert_not_called()
+            result["after"]["reaper_deaths"] = {88: 16}
+            check = await drill.stale_target_check(Path(tmp), game, runtime, result)
+        self.assertEqual(check, {"status": "verified", "target": 88, "actor": 10, "results": [162, 1]})
+        self.assertEqual(game.submit.await_count, 2)
+
+    async def test_dispatch_isolated_from_scripted_raiders(self):
+        game = object.__new__(drill.Game)
+        game.separate_raid = True
+        game.submit = AsyncMock(side_effect=[[1], [1]])
+        player = {"ability": 23, "units": [1], "target": 2}
+        raider = {"ability": 23, "units": [2], "target": 1}
+        runtime = object()
+        await game.send([player, raider], 1, runtime=runtime)
+        self.assertEqual([call.args for call in game.submit.await_args_list],
+                         [([player], runtime), ([raider],)])
+        game.separate_raid = False
+        with self.assertRaises(RuntimeError):
+            await game.send([player, raider], 1, runtime=runtime)
+
+    async def test_dispatch_forwards_request_and_real_response_including_rejection(self):
+        try:
+            from s2clientprotocol import sc2api_pb2 as sc
+        except ImportError:
+            self.skipTest("requires the arena SC2 client")
+        response = sc.Response(id=152)
+        response.action.result.extend([1, 2])
+        ws = Record(send_bytes=AsyncMock(), receive_bytes=AsyncMock(return_value=response.SerializeToString()))
+        game = drill.Game(ws, drill.DEFAULT)
+        received = []
+        payload = sc.Request(id=152, action=sc.RequestAction()).SerializeToString()
+        runtime = Record(pending=True, request_bytes=payload, acknowledge=received.append)
+        self.assertEqual(await game.submit([{}, {}], runtime), [1, 2])
+        self.assertEqual(received, [response])
+        ws.send_bytes.assert_awaited_once_with(payload)
+        with self.assertRaises(RuntimeError):
+            await game.submit([], runtime)
+
     def test_invalid_drill_combinations_fail_before_launch(self):
         for flags in (
             ["--lings", "4", "--adepts", "3"],
             ["--flank"],
             ["--rust-guards", "binary"],
             ["--keep-guard-spells"],
+            ["--check-stale-target"],
+            ["--dispatch-caps", "1", "1", "1"],
+            ["--rust-guards", "binary", "--reapers", "6", "--dispatch-caps", "1", "1", "1"],
+            ["--rust-guards", "binary", "--reapers", "6", "--from-release", "--dispatch-caps", "nan", "2", "3"],
             ["--reapers", "1", "--split"],
             ["--split"],
             ["--reapers", "8", "--adepts", "3"],

@@ -303,6 +303,7 @@ async def compare(
     omissions=False,
     from_release=False,
     horizon=None,
+    runtime=None,
 ):
     """Continue matching controllers from the same observations and runtime history."""
     if horizon is None:
@@ -371,7 +372,10 @@ async def compare(
                         else controllers(response, tick + elapsed, (side,))
                     )
                     actions.append(out[side])
-                response = await game.advance(actions[index], STEP)
+                if runtime and side == "after" and not repeat:
+                    response = await game.advance(actions[index], STEP, runtime=runtime)
+                else:
+                    response = await game.advance(actions[index], STEP)
                 if repeat:
                     if any(
                         trace[index][k] != v for k, v in command_results(game).items()
@@ -617,7 +621,7 @@ def guard_assignment(obs, orders, keep_spells):
     return sorted(u.tag for u in visible(obs, 1, ADEPT) if u.tag not in casting)
 
 
-def drive(root, clients, guards=None, *, keep_spells=False):
+def drive(root, clients, guards=None, *, keep_spells=False, runtime=None):
     def step(response, tick, sides):
         if response.observation.observation.game_loop != tick:
             raise RuntimeError("controller clock mismatch")
@@ -625,8 +629,12 @@ def drive(root, clients, guards=None, *, keep_spells=False):
         for side in sides:
             print(tick, file=clients[side].stdin, flush=True)
         commands = {side: json.loads(clients[side].stdout.readline()) for side in sides}
-        if guards and "after" in commands and tick >= RELEASE:
+        if (guards or runtime) and "after" in commands and tick >= RELEASE:
             tags = guard_assignment(response.observation.observation, commands["after"], keep_spells)
+            if runtime:
+                others = assign_guards(commands["after"], tags, [])
+                commands["after"] = runtime.plan(tick, tags, others)
+                return commands
             print(json.dumps({"tick": tick, "tags": tags}), file=guards.stdin, flush=True)
             replacement = json.loads(guards.stdout.readline())
             for cmd in replacement:
@@ -641,6 +649,7 @@ def drive(root, clients, guards=None, *, keep_spells=False):
 class Game:
     def __init__(self, ws, case):
         self.case = case
+        self.separate_raid = False
         self.raid_age = 0
         from s2clientprotocol import sc2api_pb2
 
@@ -676,13 +685,19 @@ class Game:
     def rejection_keys(rejected):
         return [(command_key(row), row["result"], row["target_type"]) for row in rejected]
 
-    async def send(self, commands, bot_count=None):
+    async def submit(self, commands, runtime=None):
         from s2clientprotocol import raw_pb2
 
-        self.rejected = []
-        self.fallback = False
+        if runtime:
+            if runtime.pending != bool(commands):
+                raise RuntimeError("pending Rust request does not match the action count")
+            if runtime.pending:
+                await self.ws.send_bytes(runtime.request_bytes)
+                response = self.api.Response.FromString(await self.ws.receive_bytes(timeout=20))
+                runtime.acknowledge(response)
+                return list(response.action.result)
         if not commands:
-            return
+            return []
         request = self.api.RequestAction()
         for cmd in commands:
             order = raw_pb2.ActionRawUnitCommand(
@@ -696,7 +711,20 @@ class Game:
             elif target is not None:
                 order.target_unit_tag = target
             request.actions.add().action_raw.unit_command.CopyFrom(order)
-        codes = (await self.call(action=request)).action.result
+        return list((await self.call(action=request)).action.result)
+
+    async def send(self, commands, bot_count=None, *, runtime=None):
+        self.rejected = []
+        self.fallback = False
+        if self.separate_raid and bot_count is not None:
+            # Keep scripted raiders out of the player's request and reply.
+            # Both branches and all restarts use the same split at the same loop.
+            codes = await self.submit(commands[:bot_count], runtime)
+            codes.extend(await self.submit(commands[bot_count:]))
+        else:
+            if runtime:
+                raise RuntimeError("Rust dispatch needs a separate scripted opponent")
+            codes = await self.submit(commands)
         for i, (code, cmd) in enumerate(zip(codes, commands, strict=True)):
             if code == 1:
                 continue
@@ -734,7 +762,7 @@ class Game:
             )
             self.rejected.append(dict(cmd, result=code, target_type=target))
 
-    async def advance(self, orders, count):
+    async def advance(self, orders, count, *, runtime=None):
         self.raid_orders = raid_step(
             self.response.observation.observation,
             self.case,
@@ -742,7 +770,7 @@ class Game:
             self.base,
             self.raid_age,
         )
-        await self.send(orders + self.raid_orders, len(orders))
+        await self.send(orders + self.raid_orders, len(orders), runtime=runtime)
         response = await self.observe(count)
         self.raid_age += count
         if (
@@ -946,6 +974,33 @@ class Game:
             )
 
 
+async def stale_target_check(root, game, runtime, result):
+    """Exercise rejection and retry after recording both scored trajectories."""
+    deaths = result["after"]["reaper_deaths"]
+    obs = game.response.observation.observation
+    workers = visible(obs, 1, PROBE)
+    if not deaths or not workers:
+        return {"status": "unavailable"}
+    target = min(deaths)
+    worker = min(workers, key=lambda u: u.tag)
+    commands = [
+        {"ability": 23, "units": [worker.tag], "target": target},
+        {"ability": 16, "units": [worker.tag], "x": worker.pos.x, "y": worker.pos.y},
+    ]
+    codes = []
+    for order in commands:
+        tick = game.response.observation.observation.game_loop
+        (root / f"{tick}.pb").write_bytes(game.response.SerializeToString())
+        batch = runtime.plan(tick, [], [order])
+        if game.order_keys(batch) != game.order_keys([order]):
+            raise RuntimeError("post-drill probe did not reach the wire")
+        code, = await game.submit(batch, runtime)
+        codes.append(code)
+        await game.observe(STEP)
+    return {"status": "verified" if codes[0] != 1 and codes[1] == 1 else "inconclusive",
+            "target": target, "actor": worker.tag, "results": codes}
+
+
 async def run(args, root):
     import aiohttp
 
@@ -969,15 +1024,19 @@ async def run(args, root):
                     name: stack.enter_context(controller("/" + name, root, case))
                     for name in ("before", "after")
                 }
-                guards = None
-                if args.rust_guards:
+                guards = runtime = None
+                if args.dispatch_caps:
+                    from rust_dispatch import dispatch
+                    runtime = stack.enter_context(dispatch(args.rust_guards, root, tuple(args.dispatch_caps)))
+                    game.separate_raid = True
+                elif args.rust_guards:
                     guards = stack.enter_context(subprocess.Popen(
                         [args.rust_guards, root], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, text=True,
                     ))
-                step = drive(root, clients, guards, keep_spells=args.keep_guard_spells)
+                step = drive(root, clients, guards, keep_spells=args.keep_guard_spells, runtime=runtime)
                 await game.release(step, clients)
-                return dict(
+                result = dict(
                     await compare(
                         game,
                         step,
@@ -986,10 +1045,18 @@ async def run(args, root):
                         omissions=args.omit_moves,
                         from_release=args.from_release,
                         horizon=args.horizon,
+                        runtime=runtime,
                     ),
                     spawn=start,
                     mining_line=game.mining_line,
+                    **({"dispatch": runtime.summary(), "caps": args.dispatch_caps} if runtime else {}),
                 )
+                if args.check_stale_target and result["status"] == "verified":
+                    # Use a fresh budget after the final replay. Keep this receipt
+                    # separate from the measured player and attacker commands.
+                    with dispatch(args.rust_guards, root, tuple(args.dispatch_caps)) as probe:
+                        result["stale_target"] = await stale_target_check(root, game, probe, result)
+                return result
 
 
 def launch(args):
@@ -1012,6 +1079,8 @@ def launch(args):
     rust_guards = args.rust_guards.resolve() if args.rust_guards else None
     if rust_guards:
         bindings.append((rust_guards, "/study/guards"))
+    if args.dispatch_caps:
+        bindings.append((Path(__file__).with_name("rust_dispatch.py").resolve(), "/study/rust_dispatch.py"))
     for path, _ in bindings:
         if not path.exists():
             raise FileNotFoundError(path)
@@ -1043,6 +1112,10 @@ def launch(args):
         cmd.extend(["--rust-guards", "/study/guards"])
         if args.keep_guard_spells:
             cmd.append("--keep-guard-spells")
+        if args.dispatch_caps:
+            cmd.extend(["--dispatch-caps", *map(str, args.dispatch_caps)])
+            if args.check_stale_target:
+                cmd.append("--check-stale-target")
     if args.split:
         cmd.append("--split")
     if args.flank:
@@ -1083,6 +1156,10 @@ def main():
     )
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--check-stale-target", action="store_true",
+                        help="After scoring, try a dead target and then a valid move")
+    parser.add_argument("--dispatch-caps", nargs=3, type=float, metavar=("APM", "EPM", "BURST_APM"),
+                        help="Use Rust for combined scheduling, SC2 requests and responses")
     parser.add_argument("--keep-guard-spells", action="store_true",
                         help="Keep any Shade casts from the candidate controller")
     parser.add_argument("--rust-guards", type=Path,
@@ -1137,6 +1214,11 @@ def main():
         help="Measured loops after the comparison starts (default 400)",
     )
     args = parser.parse_args()
+    if args.check_stale_target and not args.dispatch_caps:
+        parser.error("--check-stale-target requires --dispatch-caps")
+    if args.dispatch_caps and (not args.rust_guards or not args.from_release
+                               or any(not math.isfinite(c) or c <= 0 for c in args.dispatch_caps)):
+        parser.error("--dispatch-caps requires positive rates, --rust-guards and --from-release")
     if args.keep_guard_spells and not args.rust_guards:
         parser.error("--keep-guard-spells requires --rust-guards")
     if args.rust_guards and args.reapers is None:

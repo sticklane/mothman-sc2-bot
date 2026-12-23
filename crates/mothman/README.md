@@ -46,7 +46,7 @@ export PLTCOMPILEDROOTS="$TMPDIR:"
 cargo fmt --manifest-path crates/mothman/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/mothman/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/mothman/Cargo.toml -- --include-ignored
-python3 -B -m unittest test_branch_drill test_drill_orders
+python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch
 cargo xtask benchmark "$MOTHMAN_TIMELINE"
 cargo xtask replay --first-divergence "$MOTHMAN_TIMELINE" \
     "$CAPTURE/timelinesplit389.json" "$CAPTURE/timelineresume392.json"
@@ -102,7 +102,7 @@ cargo xtask drill reaper-defense "$BASE" "$BASE" --rust-guards "$RUN/guards" \
 cargo xtask compare "$RUN/flank.json"
 ```
 
-The Python harness controls the game, scripted raiders and action transport.
+In the example above the Python harness controls the game, scripted raiders and action transport.
 Racket controls worker orders on both sides. The candidate assigns Adepts
 to Rust, except on ticks where the optional spell flag retains a Racket
 Shade cast. Without that flag the Rust guards do not cast. This tests
@@ -113,7 +113,39 @@ builds, duplicate starts, failed restarts and rejected commands. A missing
 enemy can be out of vision. Count confirmed deaths using SC2 events and
 report the number of trials that supplied those events.
 
-Before promotion, connect the shared runtime to live responses, check
+## Send the combined orders through Rust
+
+Build the dispatch binary and run the same fixture. These rates come from
+the default pro fairplay profile in the Racket bot.
+
+```bash
+cargo +nightly-2026-08-15 build --locked --release --bin dispatch \
+    --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/dispatch" "$RUN/dispatch"
+cargo xtask drill reaper-defense "$BASE" "$BASE" --rust-guards "$RUN/dispatch" \
+    --dispatch-caps 540 260 900 --keep-guard-spells --check-stale-target \
+    --seed 1155284125 --reapers 7 --flank --split --from-release \
+    --horizon 560 > "$RUN/dispatch.json"
+cargo xtask compare "$RUN/dispatch.json"
+```
+
+The Rust process reads each raw observation from release onward. It plans
+defense, combines those proposals with the already admitted Racket worker
+and spell orders, and schedules a single batch. For this experiment each
+group costs one event and has equal value. The rolling Rust windows start
+empty at release. The existing Racket controllers also saw the setup frames.
+Python checks each outgoing selection and relays the encoded Rust request
+unchanged. Both arms send the scripted raiders separately on the same loop.
+Only the original candidate trajectory uses the live dispatcher. Restarts
+play back recorded actions and require matching states and results.
+
+The optional stale target check runs after scoring, using a new dispatcher
+and a worker that survived. It tries to attack a confirmed dead Reaper,
+then issues a move. The check reports the two result codes separately. If
+no dead target or worker exists, the check reports that it was unavailable.
+Only a rejection followed by success qualifies as verified.
+
+Before promotion, integrate live macro and belief updates, check
 simultaneous locations in real SC2, and cover all nine matchups, Random,
 variant and cheese profiles. Retain the existing release gates and verify
 all twelve live entries before retiring any Racket implementation.

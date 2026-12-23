@@ -18,6 +18,8 @@ struct Trial {
     rust_guards: String,
     rust_guards_sha256: Option<String>,
     keep_guard_spells: bool,
+    caps: Option<[f64; 3]>,
+    dispatch: Option<Receipts>,
     from_release: bool,
     start: State,
     before: State,
@@ -25,6 +27,25 @@ struct Trial {
     trace: Pair,
     rejected: Vec<Value>,
     first_order_change: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Receipts {
+    plans: usize,
+    requests: usize,
+    commands: usize,
+    accepted: usize,
+    rejected: usize,
+}
+
+impl Receipts {
+    fn agrees(&self, frames: &[Frame]) -> bool {
+        self.plans == frames.len()
+            && self.requests == frames.iter().filter(|f| !f.orders.is_empty()).count()
+            && self.commands == frames.iter().map(|f| f.orders.len()).sum::<usize>()
+            && self.accepted == self.commands
+            && self.rejected == 0
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,12 +115,20 @@ pub(super) fn summarize(paths: &[String]) -> Result<()> {
         if t.status != "verified" || !t.from_release || !t.rejected.is_empty() {
             return Err(format!("unverified or incomplete pair in {path}").into());
         }
+        if t.dispatch.is_some() != t.caps.is_some()
+            || t.dispatch
+                .as_ref()
+                .is_some_and(|d| !d.agrees(&t.trace.after))
+        {
+            return Err(format!("missing or inconsistent Rust acknowledgements in {path}").into());
+        }
         let identity = (
             t.before_build,
             t.after_build,
             t.rust_guards,
             t.rust_guards_sha256,
             t.keep_guard_spells,
+            t.caps,
             t.horizon,
         );
         if build.get_or_insert(identity.clone()) != &identity {
@@ -164,4 +193,28 @@ fn subtracts_the_starting_bank_and_rejects_short_traces() {
         (s.workers_lost, s.mineral_change, s.guards_lost),
         (1, 230, 2)
     );
+}
+
+#[test]
+fn receipt_totals_must_agree_with_every_emitted_batch() {
+    let mut d = Receipts {
+        plans: 1,
+        requests: 1,
+        commands: 2,
+        accepted: 2,
+        rejected: 0,
+    };
+    let frames = [Frame {
+        elapsed: 0,
+        rejected: vec![],
+        raid_fallback: false,
+        orders: vec![json!({}), json!({})],
+    }];
+    assert!(d.agrees(&frames));
+    d.requests = 2;
+    assert!(!d.agrees(&frames));
+    d.requests = 1;
+    d.accepted = 1;
+    d.rejected = 1;
+    assert!(!d.agrees(&frames));
 }
