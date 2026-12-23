@@ -21,6 +21,7 @@ from drill_orders import (
     observation,
     plan,
     recorded_window,
+    reload_turns,
     response_history,
     selection_summary,
     shared_moves,
@@ -33,6 +34,47 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_reload_turns_require_three_accepted_orders_and_one_observed_reload(self):
+        def cmd(ability, target=0):
+            return dict(ability=ability, units=[7], target=target, x=3.1, y=1,
+                        result=1, queued=False)
+        requests = [cmd(16), cmd(23, 99), cmd(16)]
+        frames = [dict(tick=i * 4, proposals=[dict(c, group="guards", source="tactics")])
+                  for i, c in enumerate(requests)]
+        frames[0]["proposals"][0]["x"] = 3.0999999046325684
+        recorded = dict(source="proxy_requests", different_ticks=[], frames=[
+            dict(tick=i * 4, commands=[c]) for i, c in enumerate(requests)])
+        cooldown = [16, 12, 8]
+        orders = [None, SimpleNamespace(ability_id=16, target_unit_tag=0),
+                  SimpleNamespace(ability_id=23, target_unit_tag=99)]
+
+        def sample(game, tick):
+            i = tick // 4
+            unit = SimpleNamespace(owner=1, tag=7, unit_type=311, pos=SimpleNamespace(x=1, y=2),
+                                   health=70, shield=30, weapon_cooldown=cooldown[i],
+                                   orders=[orders[i]] if orders[i] else [])
+            return SimpleNamespace(observation=SimpleNamespace(raw_data=SimpleNamespace(units=[unit])))
+
+        def turns():
+            with patch("drill_orders.observation", sample):
+                return list(reload_turns({"side": 1}, frames, recorded))
+
+        event, = turns()
+        self.assertEqual(event["tag"], 7)
+        self.assertEqual([o["tick"] for o in event["orders"]], [0, 4, 8])
+        self.assertEqual(event["orders"][0]["matching_proposals"], [["tactics", "guards"]])
+        recorded["different_ticks"] = [4]
+        self.assertIsNone(turns()[0]["orders"][2]["matching_proposals"])
+        for extra in ({"result": 2}, {"queued": True}, {"units": [3]}, {"target": 12}):
+            recorded["frames"][1]["commands"] = [dict(requests[1], **extra)]
+            self.assertEqual(turns(), [])
+        recorded["frames"][1]["commands"] = [requests[1]]
+        for cooldown in ([8, 4, 2], [16, 0, 12], [16, 12, 28]):
+            self.assertEqual(turns(), [])
+        cooldown = [16, 12, 8]
+        orders[1] = None
+        self.assertEqual(turns(), [])
+
     def test_order_comparison_is_local_and_skips_missing_or_finished_ticks(self):
         move = {
             "ability": 16,

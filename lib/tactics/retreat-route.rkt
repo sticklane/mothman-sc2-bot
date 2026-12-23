@@ -7,7 +7,7 @@
          "../perception/frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
+(provide clear-kite-step? covered-kite-waypoint withdrawal-step retreat-waypoint swarm-kite-waypoint
          artillery-exit ground-march-step walkable-segment?
          OFFSCREEN-MINIMAP-GRID-TILES VIEWPORT-EDGE-STEP-TILES quantize-minimap)
 
@@ -391,6 +391,15 @@
 ;; the whole segment still opens distance from the nearby pursuers.
 (define kite-arcs (side-turns 4)) ; geometry: stay in the rear half-plane
 (define reload-arcs (cons (cons 1.0 0.0) kite-arcs))
+(define (clear-kite-step? fp x y dx dy stride)
+  (define walk (frame-perception-pathing-ref fp))
+  (and (or (not walk) (walkable-segment? walk x y dx dy))
+       (not (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) x y (+ lane-radius stride)
+              (lambda (e _)
+                (and (visible? e) (ground-threat? e)
+                     (positive? (+ (* (- (fp-entry-x e) x) dx)
+                                   (* (- (fp-entry-y e) y) dy)))))))))
+
 (define (covered-kite-waypoint fp entries x y tx ty stride bx by #:from-hold? [from-hold? #f])
   (define dx (- tx x))
   (define dy (- ty y))

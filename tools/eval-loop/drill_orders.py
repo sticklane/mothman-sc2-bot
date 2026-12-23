@@ -895,6 +895,65 @@ def compare_recorded(game, frames):
     }
 
 
+def reload_turns(game, frames, recorded):
+    """Find accepted Move, targeted Attack, Move sequences inside one reload.
+
+    An attack during cooldown can intentionally close distance. Review the
+    route and target before attributing a mistake. An observed order alone
+    can also be automatic target acquisition, with no new request.
+    """
+    if recorded["source"] != "proxy_requests":
+        raise ValueError("reload turns require recorded proxy requests")
+    trace = {f["tick"]: f for f in frames}
+    history = {}
+    # A different controller can emit the same command later by coincidence.
+    diverged = min(recorded["different_ticks"], default=math.inf)
+    for frame in recorded["frames"]:
+        tick = frame["tick"]
+        units = None
+        for cmd in frame["commands"]:
+            if cmd.get("result") != 1 or cmd["queued"]:
+                continue
+            if units is None:
+                raw = observation(game, tick).observation.raw_data
+                units = {u.tag: u for u in raw.units if u.owner == game["side"]}
+            for tag in cmd["units"]:
+                u = units.get(tag)
+                move = cmd["ability"] == 16 and not cmd["target"]
+                attack = cmd["ability"] in (23, 3674) and cmd["target"]
+                if not u or not (move or attack) or u.weapon_cooldown <= 0:
+                    history.pop(tag, None)
+                    continue
+                order = u.orders[0] if u.orders else None
+                row = {
+                    "tick": tick, "ability": cmd["ability"], "target": cmd["target"],
+                    "point": [cmd["x"], cmd["y"]] if move else None,
+                    "xy": [u.pos.x, u.pos.y], "hp_shields": u.health + u.shield,
+                    "cooldown": u.weapon_cooldown,
+                    "active_order": order.ability_id if order else None,
+                    "active_target": order.target_unit_tag if order else None,
+                    "matching_proposals": [
+                        [p["source"], p["group"]] for p in trace[tick]["proposals"]
+                        if p["ability"] == cmd["ability"] and tag in p["units"]
+                        and p["target"] == cmd["target"]
+                        and (attack or struct.pack("<ff", p["x"] or 0, p["y"] or 0)
+                             == struct.pack("<ff", cmd["x"], cmd["y"]))
+                    ] if tick < diverged else None,
+                }
+                recent = history.get(tag, [])
+                history[tag] = [*recent[-1:], row]
+                if not move or len(recent) < 2:
+                    continue
+                a, b = recent
+                if (a["ability"] == 16 and b["target"]
+                        and a["tick"] < b["tick"] < tick < a["tick"] + a["cooldown"]
+                        and a["cooldown"] > b["cooldown"] > row["cooldown"]
+                        and b["active_order"] == 16
+                        and row["active_order"] in (23, 3674)
+                        and row["active_target"] == b["target"]):
+                    yield {"tag": tag, "type": u.unit_type, "orders": [a, b, row]}
+
+
 def attack_history(game, frames):
     """Compare reconstructed decisions with original observations at that tick."""
     attacks, moves = {}, {}
@@ -1174,6 +1233,8 @@ def main():
                 row["responses"] = response_history(game, row["frames"], args.response_source)
             if args.attack_history:
                 row["attack_history"] = list(attack_history(game, row["frames"]))
+                if args.recorded and row["recorded"]["source"] == "proxy_requests":
+                    row["reload_turns"] = list(reload_turns(game, row["frames"], row["recorded"]))
             row["separate_retreats"] = args.separate_retreats
             row["preserve_wings"] = args.preserve_wings
             if args.sites:

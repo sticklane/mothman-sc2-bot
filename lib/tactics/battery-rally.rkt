@@ -3,9 +3,9 @@
 (require racket/math
          "../perception/frame-perception.rkt"
          "rally-point.rkt"
-         (only-in "retreat-route.rkt" covered-kite-waypoint))
+         (only-in "retreat-route.rkt" clear-kite-step? covered-kite-waypoint))
 
-(provide battery-kite-waypoint battery-rally battery-line-outnumbered? ready-battery?)
+(provide finishing-battery-step? battery-kite-waypoint battery-rally battery-line-outnumbered? ready-battery?)
 
 (define (ready-battery? u)
   (and (hash-ref u 'powered? (hash-ref u 'is-powered #t))
@@ -69,3 +69,21 @@
               (covered-kite-waypoint fp entries x y tx ty stride
                                      (fp-entry-x battery) (fp-entry-y battery)
                                      #:from-hold? from-hold?)))))
+
+;; Keep an observed short Move into live beam range through the reload.
+;; A new threat across the path or a lost Battery releases the order.
+(define (finishing-battery-step? fp u stride)
+  (define tx (hash-ref u 'order-target-x #f))
+  (define ty (hash-ref u 'order-target-y #f))
+  (and (eqv? (hash-ref u 'order-ability-id 0) 16)
+       (real? tx) (real? ty)
+       (let* ([x (hash-ref u 'x)] [y (hash-ref u 'y)]
+              [dx (- tx x)] [dy (- ty y)])
+         (and (< 0 (+ (sqr dx) (sqr dy)) (sqr stride))
+              (fp-grid-ormap-within (frame-perception-ally-all-grid fp) tx ty
+                (+ 6.0 (hash-ref u 'radius 0.0)) ; physics: beam reaches the near edge of the guard
+                (lambda (e d2)
+                  (and (eq? (fp-entry-sym e) 'shield-battery)
+                       (fp-entry-ready-ally? e) (ready-battery? (fp-entry-unit e))
+                       (< d2 (+ (sqr (- x (fp-entry-x e))) (sqr (- y (fp-entry-y e))))))))
+              (clear-kite-step? fp x y dx dy stride)))))

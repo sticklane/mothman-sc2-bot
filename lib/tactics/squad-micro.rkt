@@ -32,7 +32,7 @@
          (only-in "disruptor-micro.rkt" disruptor-recharged? DISRUPTOR-MAX-REACH-RANGE)
          "live-hazards.rkt"
          "observer-flight.rkt"
-         (only-in "battery-rally.rkt" battery-kite-waypoint ready-battery?)
+         (only-in "battery-rally.rkt" finishing-battery-step? battery-kite-waypoint ready-battery?)
          (only-in "transport-drop-micro.rkt" MORPH-WARP-PRISM-PHASING-ABILITY-ID)
          (only-in "unit-mode-micro.rkt"
                   MORPH-LIBERATOR-AG-ABILITY-ID
@@ -9499,47 +9499,66 @@
                 [else
                  (values ready-units cooling-units #t)])])))
 
-       ;; Shorter range normally favors holding the firing line. A damaged
-       ;; group can use its shared reload to return to Battery range if
-       ;; the step opens space from all the nearby attackers.
-       (define recharge-step
-         (and (eq? sid 'home-defense) (null? hazards)
-              (pair? final-ready-units) (null? final-cooling-units)
-              (pair? (frame-perception-ally-static-def fp))
-              (for/and ([u (in-list final-ready-units)])
+       ;; An outranged guard can use its reload to return to support
+       ;; without waiting for the other defenders to finish their shots.
+       (define-values (reload-guards shooters)
+         (if (and (eq? sid 'home-defense) (null? hazards)
+                  (pair? (frame-perception-ally-static-def fp)))
+             (partition
+              (lambda (u)
                 (and (memq (uh-sym u) '(stalker adept immortal))
                      (fl> max-enemy-gnd-rng (unit-max-range u))
                      (fl> (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)))
-              (for/or ([u (in-list final-ready-units)])
-                (define shields (sim-unit-profile-max-shield (lookup-sim-unit-profile (uh-sym u))))
-                (< (hash-ref u 'shield shields) shields))
+              final-ready-units)
+             (values '() final-ready-units)))
+       (define (missing-shields? u)
+         (define full (sim-unit-profile-max-shield (lookup-sim-unit-profile (uh-sym u))))
+         (< (hash-ref u 'shield full) full))
+       (define recharge-step
+         (and (pair? reload-guards)
+              (or (null? shooters) (> rem 1))
+              (ormap missing-shields? reload-guards)
               (let ()
                 (define-values (sx sy)
-                  (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list final-ready-units)])
+                  (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list reload-guards)])
                     (define-values (x y) (uh-xy u scx scy))
                     (values (fl+ sx x) (fl+ sy y))))
-                (define n (exact->inexact (length final-ready-units)))
+                (define n (exact->inexact (length reload-guards)))
                 (define x (fl/ sx n))
                 (define y (fl/ sy n))
                 ;; Do not turn a short reload into a cross-line regroup.
-                (and (for/and ([u (in-list final-ready-units)])
+                (and (for/and ([u (in-list reload-guards)])
                        (define-values (ux uy) (uh-xy u scx scy))
                        (fl<= (dist2d ux uy x y) SHARED-KITE-STEP-TILES))
                      (battery-kite-waypoint fp enemy-entries x y (fl- x fux) (fl- y fuy)
                                             SHARED-KITE-STEP-TILES #:from-hold? #t)))))
-       (when recharge-step
-         (try-emit-point! 'batch-move 'move (map uh-tag final-ready-units)
-                          (car recharge-step) (cdr recharge-step)))
-       (when (and (pair? final-ready-units) (not recharge-step))
+       ;; An attack for the ready shooters must not turn a guard around
+       ;; halfway through a safe reload step. A fresh escape still wins.
+       (define firing-line
+         (cond [recharge-step shooters]
+               [(null? reload-guards) final-ready-units]
+               [else
+                (define finishing
+                  (for/hasheq ([u (in-list reload-guards)]
+                               #:when (and (missing-shields? u)
+                                           (finishing-battery-step? fp u SHARED-KITE-STEP-TILES)))
+                    (values u #t)))
+                (filter-not (lambda (u) (hash-has-key? finishing u)) final-ready-units)]))
+       (when (pair? firing-line)
          (emit-ready-attack-batches!
-          final-ready-units
-          (if (or (pair? final-cooling-units)
+          firing-line
+          (if (or recharge-step
+                  (pair? final-cooling-units)
                   (pair? dive-inward-units)
                   (pair? unloaded-escort-prisms)
                   (pair? escort-detector-units)
                   (pair? extra-support-det-units))
               1 ; governor-param: reserve 1 batch for active stutter-step / Colossus rear-leash / escort Prism / Detector
               0))) ; physics: 0 reserved batches when no secondary cohort is active
+
+       (when (and recharge-step (> rem 0))
+         (try-emit-point! 'batch-move 'move (map uh-tag reload-guards)
+                          (car recharge-step) (cdr recharge-step)))
 
        (when (and (> rem 0)
                   (pair? dive-inward-units)

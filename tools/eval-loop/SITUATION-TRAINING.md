@@ -3416,6 +3416,17 @@ the actual spawn, start loop and tracking duration, then check each
 site's outcome, losses and mining. A drop in shared moves alone does
 not show that a group should have stayed in the fight.
 
+For a captured duel, combine `--recorded` and `--attack-history` on
+`drill_orders.py attention` to find `reload_turns`. Each row follows one
+unit through an accepted Move, targeted Attack and another Move before
+the first weapon cooldown expired. The second and third observations
+must show the previous order type, including the attack target. This
+excludes many automatic target changes and queued or rejected requests.
+The attack can still be a deliberate approach. Inspect the unit's route,
+health and nearby threats. Check `matching_proposals` for possible
+controller owners. An empty list means no exact match and null means
+reconstructed commands already diverged from the capture.
+
 Add `--attack-history` to read the original unit orders and weapon cooldowns
 at every proposed direct attack. Compare `observed_same_attack`,
 `observed_moving` and `observed_reloading` with `observed`. Verify that
