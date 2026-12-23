@@ -15,7 +15,7 @@ pub struct FirstSupply {
     pub start_cap: u32,
     due_at: u32,
     provider: u32,
-    capacity: u32,
+    pub capacity: u32,
     accepted: Option<u32>,
     observed: Option<u32>,
     completed: Option<u32>,
@@ -193,6 +193,7 @@ pub fn receipts(
 }
 
 pub enum PurchasePlan<'a> {
+    Building(BuildingReservation<'a>),
     Supply(SupplyReservation<'a>),
     Workers(WorkerReservation<'a>),
 }
@@ -200,6 +201,7 @@ pub enum PurchasePlan<'a> {
 impl PurchasePlan<'_> {
     pub fn commands(&self) -> Vec<(ProductionSlot, Action)> {
         match self {
+            Self::Building(r) => vec![(r.slot(), r.action())],
             Self::Supply(r) => vec![(r.slot(), r.action())],
             Self::Workers(r) => r.commands().collect(),
         }
@@ -207,6 +209,12 @@ impl PurchasePlan<'_> {
 
     pub fn settle(self, slots: &[ProductionSlot]) -> Result<(), &'static str> {
         match self {
+            Self::Building(r) => {
+                if !slots.is_empty() && slots != [r.slot()] {
+                    return Err("invalid building receipt");
+                }
+                r.commit(!slots.is_empty());
+            }
             Self::Supply(r) => {
                 let admitted = slots == [r.slot()];
                 if !admitted && !slots.is_empty() {

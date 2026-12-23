@@ -1,4 +1,6 @@
 //! Native local SC2 opening and combat drills.
+#[path = "opening/building.rs"]
+mod building;
 #[path = "opening/mining.rs"]
 mod mining;
 #[path = "opening/production.rs"]
@@ -38,11 +40,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--first-supply [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--first-supply [--first-production] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut first_supply = false;
+    let mut first_production = false;
     let mut recover_workers = false;
     let mut formation = None;
     let mut study = None;
@@ -51,6 +54,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(flag) = options.next() {
         if flag == "--recover-workers" {
             recover_workers = true;
+            continue;
+        }
+        if flag == "--first-production" {
+            first_production = true;
+            first_supply = true;
             continue;
         }
         if flag == "--first-supply" {
@@ -87,17 +95,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "skirmish"
             | "reinforce"
             | "split-fire"
+            | "focus-fire"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
         || alternative.is_some_and(|mode| {
             study.is_none()
                 || !matches!(
                     mode,
-                    "assess" | "skirmish" | "reinforce" | "passive" | "split-fire"
+                    "assess" | "skirmish" | "reinforce" | "passive" | "split-fire" | "focus-fire"
                 )
         })
         || (recover_workers && !first_supply)
-        || horizon > if first_supply { 1800 } else { 560 }
+        || horizon
+            > if first_production {
+                4000
+            } else if first_supply {
+                1800
+            } else {
+                560
+            }
         || !horizon.is_multiple_of(4)
         || n > 5
         || (first_supply && n != 0)
@@ -130,6 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         skip,
         horizon,
         first_supply,
+        first_production,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -184,6 +201,7 @@ struct Trial<'a> {
     skip: usize,
     horizon: u32,
     first_supply: bool,
+    first_production: bool,
     recover_workers: bool,
 }
 
@@ -202,6 +220,7 @@ fn run(
         skip,
         horizon,
         first_supply,
+        first_production,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -253,8 +272,18 @@ fn run(
     } else {
         None
     };
-    let target = supply.as_ref().map_or(start + 1, |s| s.start_cap + 1);
-    let limit = if first_supply { 1800 } else { 560 };
+    let target = supply.as_ref().map_or(start + 1, |s| {
+        s.start_cap + if first_production { s.capacity } else { 1 }
+    });
+    let mut construction = building::FirstBuilding::default();
+    let mut structures = mothman::owm::EnemyStructureHistory::default();
+    let limit = if first_production {
+        4000
+    } else if first_supply {
+        1800
+    } else {
+        560
+    };
     let mut workers_accepted = 0u32;
     let mut issued = None;
     let mut completed = None;
@@ -292,17 +321,35 @@ fn run(
             f.observe(&world);
         }
         let enemy_workers = history.observe(&world, &data);
+        let enemy_structures = structures.observe(&world, &data);
+        let building = if first_production {
+            let frame = ProductionBuilding::observe(&world, &data, OpeningBuilding::first(race))
+                .ok_or("missing production data")?;
+            construction.observe(&world, &frame)?;
+            Some(frame)
+        } else {
+            None
+        };
+        let consumed = u32::from(construction.started.is_some() && race == WorkerRace::Zerg);
+        let ordered_workers = start + workers_accepted - consumed;
         let provider = if let Some(state) = supply.as_mut() {
             let current =
                 SupplyProduction::observe(&world, &data, race).ok_or("missing supply data")?;
             state.observe(&world, current.ability());
             mining.holds_builder = state.builder_busy(race);
+            if construction.accepted.is_some() {
+                mining.holds_builder = match race {
+                    WorkerRace::Terran => construction.completed.is_none(),
+                    WorkerRace::Protoss | WorkerRace::Zerg => construction.started.is_none(),
+                };
+            }
             mining.observe(&world, worker);
             Some(current)
         } else {
             None
         };
         if count(&world) == target
+            && (!first_production || construction.completed.is_some())
             && issued.is_some()
             && supply.as_ref().is_none_or(FirstSupply::finished)
         {
@@ -311,10 +358,11 @@ fn run(
         if completed.is_some() && world.tick >= horizon && moves > 0 {
             if fronts.len() != n
                 || fronts.iter().any(|f| f.camera_visits == 0)
-                || workers_accepted != target - start
+                || ordered_workers != target
                 || charged
                     != workers_accepted
                         + u32::from(first_supply)
+                        + u32::from(first_production)
                         + mining.accepted.len() as u32
                         + fronts.iter().map(|f| f.commands).sum::<u32>()
             {
@@ -327,7 +375,8 @@ fn run(
             return Ok(
                 json!({"status":"verified","race":format!("{race:?}"),"requested":requested,
                 "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,"end_tick":world.tick,"initial_score":initial_score,"score":world.score,
-                "enemy_workers":enemy_workers,"mining":first_supply.then_some(&mining),"recover_workers":recover_workers,"first_supply":supply,"food_cap":world.food_cap,"worker_orders":workers_accepted, "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
+                "enemy_workers":enemy_workers,"enemy_structures":enemy_structures,
+                "first_production": first_production.then_some(&construction), "consumed_workers":consumed,"mining":first_supply.then_some(&mining),"recover_workers":recover_workers,"first_supply":supply,"food_cap":world.food_cap,"worker_orders":workers_accepted, "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":issued,"completed":completed,"camera_moves":moves,"charged_events":charged}),
             );
         }
@@ -342,13 +391,17 @@ fn run(
             },
             production
                 .open_slots()
-                .chain(provider.iter().flat_map(SupplyProduction::open_slots)),
+                .chain(provider.iter().flat_map(SupplyProduction::open_slots))
+                .chain(building.iter().flat_map(ProductionBuilding::open_slots)),
             production.occupied_producers(),
             [],
         );
         // While the first provider is due, save for it. Only an accepted
         // order releases that hold. Pending capacity never funds a worker.
         let due = supply.as_ref().is_some_and(|state| state.due(&world));
+        let building_due = building
+            .as_ref()
+            .filter(|b| construction.accepted.is_none() && world.food_used >= b.trigger_supply());
         let reservation = if due {
             let provider = provider.as_ref().ok_or("missing provider")?;
             let cost = provider.price();
@@ -365,15 +418,18 @@ fn run(
                     .and_then(|target| provider.reserve(&mut ledger, target))
                     .map(PurchasePlan::Supply)
             }
+        } else if let Some(next) = building_due {
+            construction
+                .reserve(game, &world, &data, next, &mut ledger)?
+                .map(PurchasePlan::Building)
         } else {
             production
                 .reserve_workers(
                     &mut ledger,
                     WorkerPlan {
                         target,
-                        priority: if production.workers_including_orders()
-                            < start + workers_accepted
-                            || start + workers_accepted >= target
+                        priority: if production.workers_including_orders() < ordered_workers
+                            || ordered_workers >= target
                         {
                             WorkerPriority::Paused
                         } else {
@@ -438,8 +494,9 @@ fn run(
         }
         let directives: Vec<_> = planned
             .iter()
-            .filter(|g| policy == "split-fire" || pressure.affects(&g.tags))
+            .filter(|g| matches!(policy, "split-fire" | "focus-fire") || pressure.affects(&g.tags))
             .filter_map(|group| match policy {
+                "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
                 "skirmish" => Some((group.id, Directive::Yield)),
                 "reinforce" => Some((group.id, Directive::Reinforce)),
@@ -506,6 +563,11 @@ fn run(
                         .as_mut()
                         .ok_or("missing supply admission")?
                         .record(SupplyEvent::AcceptedOrder, world.tick);
+                } else if building_due.is_some() {
+                    construction.accepted = Some(world.tick);
+                    mining.builder = construction.builder;
+                    mining.builder_resumed = None;
+                    mining.holds_builder = true;
                 } else {
                     workers_accepted += admitted.len() as u32;
                     issued.get_or_insert(world.tick);
@@ -541,7 +603,7 @@ fn run(
         world = next;
     }
     Err(format!(
-        "opening incomplete from {issued:?}, {moves} camera moves, {charged} charged events, {workers_accepted} workers admitted, {} complete, {supply:?}",count(&world)
+        "opening incomplete from {issued:?}, {moves} camera moves, {charged} charged events, {workers_accepted} workers admitted, {} complete, {supply:?}, {construction:?}",count(&world)
     )
     .into())
 }

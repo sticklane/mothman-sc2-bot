@@ -1,0 +1,282 @@
+use mothman::{
+    actions::{Action, Target},
+    economy::{
+        BuildingPlacement, BuildingProgress, OpeningBuilding, ProducerTag, ProductionBuilding,
+        ResourceLedger, Resources, SupplyProduction, SupplyTarget, WorkerObservation,
+        WorkerProduction, WorkerRace,
+    },
+    world::{Order, Unit, UnitData, UnitType, World},
+};
+
+fn resources(minerals: u32, supply_halves: u32) -> Resources {
+    Resources {
+        minerals,
+        gas: 0,
+        supply_halves,
+    }
+}
+
+fn unit(tag: u64, kind: u32, progress: f32, x: f32, y: f32) -> Unit {
+    Unit {
+        tag,
+        kind,
+        health: 100.0,
+        progress,
+        x,
+        y,
+        ..Unit::default()
+    }
+}
+
+fn world(units: impl IntoIterator<Item = Unit>) -> World {
+    World {
+        allies: units.into_iter().map(|u| (u.tag, u)).collect(),
+        ..World::default()
+    }
+}
+
+fn catalog() -> UnitData {
+    UnitData {
+        units: [
+            (19, 319, 100, 8.0, 0.0, true),
+            (21, 321, 150, 0.0, 0.0, true),
+            (60, 881, 100, 8.0, 0.0, true),
+            (62, 883, 150, 0.0, 0.0, true),
+            (86, 1152, 350, 6.0, 0.0, true),
+            (89, 1155, 250, 0.0, 0.0, true),
+            (104, 1342, 50, 0.0, 1.0, false),
+        ]
+        .into_iter()
+        .map(
+            |(id, ability, mineral_cost, food_provided, food_required, structure)| {
+                (
+                    id,
+                    UnitType {
+                        ability,
+                        mineral_cost,
+                        food_provided,
+                        food_required,
+                        structure,
+                        ..UnitType::default()
+                    },
+                )
+            },
+        )
+        .collect(),
+    }
+}
+
+fn site(builder: u64) -> BuildingPlacement {
+    BuildingPlacement {
+        builder: ProducerTag(builder),
+        x: 25.5,
+        y: 30.5,
+    }
+}
+
+fn ledger(b: &ProductionBuilding, minerals: u32) -> ResourceLedger {
+    ResourceLedger::new(resources(minerals, 4), b.open_slots(), [], [])
+}
+
+#[test]
+fn recipe_thresholds_prerequisites_and_price_agree_with_each_race() {
+    let data = catalog();
+    for (race, building, kind, builder, prerequisite, minerals, ability) in [
+        (
+            WorkerRace::Terran,
+            OpeningBuilding::Barracks,
+            21,
+            45,
+            47,
+            150,
+            321,
+        ),
+        (
+            WorkerRace::Protoss,
+            OpeningBuilding::Gateway,
+            62,
+            84,
+            60,
+            150,
+            883,
+        ),
+        (
+            WorkerRace::Zerg,
+            OpeningBuilding::Hatchery,
+            86,
+            104,
+            86,
+            300,
+            1152,
+        ),
+    ] {
+        let mut world = world([
+            unit(1, builder, 1.0, 24.0, 26.0),
+            unit(2, prerequisite, 0.5, 10.0, 10.0),
+        ]);
+        assert_eq!(OpeningBuilding::first(race), building);
+        let waiting = ProductionBuilding::observe(&world, &data, building).unwrap();
+        if race != WorkerRace::Zerg {
+            assert!(!waiting.prerequisites_ready());
+            assert!(
+                waiting
+                    .reserve(&mut ledger(&waiting, minerals), site(1))
+                    .is_none()
+            );
+        }
+        world.allies.get_mut(&2).unwrap().progress = 1.0;
+        let ready = ProductionBuilding::observe(&world, &data, building).unwrap();
+        assert_eq!(ready.trigger_supply(), 16);
+        assert_eq!(ready.kind(), kind);
+        assert_eq!(ready.price(), resources(minerals, 0));
+        assert_eq!(ready.consumes_worker(), race == WorkerRace::Zerg);
+        assert!(ready.prerequisites_ready());
+        assert!(
+            ready
+                .reserve(&mut ledger(&ready, minerals - 1), site(1))
+                .is_none()
+        );
+        let mut ledger = ledger(&ready, minerals);
+        let reservation = ready.reserve(&mut ledger, site(1)).unwrap();
+        assert_eq!(
+            reservation.action(),
+            Action::UnitCommand {
+                ability,
+                target: Target::Point { x: 25.5, y: 30.5 },
+                tags: vec![1],
+                queue: false,
+            }
+        );
+        reservation.commit(true);
+        assert_eq!(ledger.available(), resources(0, 4));
+    }
+    let pool = ProductionBuilding::observe(&World::default(), &data, OpeningBuilding::SpawningPool)
+        .unwrap();
+    assert_eq!(pool.trigger_supply(), 17);
+    assert_eq!(pool.price(), resources(200, 0));
+    assert!(!pool.prerequisites_ready());
+}
+
+#[test]
+fn build_order_is_not_start_and_drone_disappearance_needs_a_matching_foundation() {
+    let data = catalog();
+    let mut world = world([unit(1, 104, 1.0, 24.0, 26.0), unit(2, 86, 1.0, 9.5, 10.0)]);
+    let b = ProductionBuilding::observe(&world, &data, OpeningBuilding::Hatchery).unwrap();
+    let placement = site(1);
+    assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
+    let mut ledger = ledger(&b, 400);
+    b.reserve(&mut ledger, placement).unwrap().commit(true);
+    assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
+    assert_eq!(ledger.available(), resources(100, 4));
+
+    world.allies.get_mut(&1).unwrap().orders.push(Order {
+        ability: 1152,
+        target: 0,
+        point: Some((30.5, 30.5)),
+    });
+    assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
+    world.allies.get_mut(&1).unwrap().orders[0].point = Some((placement.x, placement.y));
+    assert_eq!(b.progress(&world, placement), BuildingProgress::Ordered);
+    assert!(
+        ProductionBuilding::observe(&world, &data, OpeningBuilding::Hatchery)
+            .unwrap()
+            .observed_pending()
+    );
+    let workers = |w: &World| {
+        WorkerProduction::observe(
+            w,
+            &data,
+            WorkerRace::Zerg,
+            WorkerObservation::default(),
+            |_| 0,
+        )
+        .unwrap()
+        .workers_including_orders()
+    };
+    assert_eq!(workers(&world), 1);
+
+    world.allies.remove(&1);
+    assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
+    world
+        .allies
+        .insert(7, unit(7, 86, 0.1, placement.x, placement.y));
+    assert_eq!(
+        b.progress(&world, placement),
+        BuildingProgress::Started { tag: 7 }
+    );
+    assert_eq!(workers(&world), 0);
+    world.allies.get_mut(&7).unwrap().progress = 0.9995;
+    assert_eq!(
+        b.progress(&world, placement),
+        BuildingProgress::Started { tag: 7 }
+    );
+    world.allies.get_mut(&7).unwrap().progress = 1.0;
+    assert_eq!(
+        b.progress(&world, placement),
+        BuildingProgress::Complete { tag: 7 }
+    );
+    let refreshed = ProductionBuilding::observe(&world, &data, OpeningBuilding::Hatchery).unwrap();
+    assert!(refreshed.reserve(&mut ledger, placement).is_none());
+}
+
+#[test]
+fn rejected_builds_release_builder_and_admitted_supply_claims_exclude_builds() {
+    let data = catalog();
+    let world = world([
+        unit(1, 45, 1.0, 24.0, 26.0),
+        unit(2, 45, 1.0, 23.0, 26.0),
+        Unit {
+            orders: vec![Order {
+                ability: 23,
+                ..Order::default()
+            }],
+            ..unit(3, 45, 1.0, 23.0, 26.0)
+        },
+        unit(4, 19, 1.0, 21.0, 20.0),
+        unit(5, 45, 1.0, 21.0, 22.0),
+    ]);
+    let b = ProductionBuilding::observe(&world, &data, OpeningBuilding::Barracks).unwrap();
+    let supply = SupplyProduction::observe(&world, &data, WorkerRace::Terran).unwrap();
+    let mut ledger = ResourceLedger::new(
+        resources(500, 4),
+        b.open_slots().chain(supply.open_slots()),
+        [],
+        [],
+    );
+    assert!(b.reserve(&mut ledger, site(3)).is_none());
+    b.reserve(&mut ledger, site(1)).unwrap().commit(false);
+    assert_eq!(ledger.available(), resources(500, 4));
+
+    supply
+        .reserve(
+            &mut ledger,
+            SupplyTarget::Placement {
+                builder: ProducerTag(1),
+                x: 23.0,
+                y: 25.0,
+            },
+        )
+        .unwrap()
+        .commit(true);
+    assert!(b.reserve(&mut ledger, site(1)).is_none());
+    b.reserve(&mut ledger, site(2)).unwrap().commit(true);
+    assert_eq!(ledger.available(), resources(250, 4));
+    assert!(b.reserve(&mut ledger, site(5)).is_none());
+}
+
+#[test]
+#[ignore = "requires captured SC2 ResponseData at MOTHMAN_WORKER_GAME_DATA"]
+fn captured_game_data_prices_incremental_zerg_costs_and_ground_builds() {
+    let path = std::env::var_os("MOTHMAN_WORKER_GAME_DATA").expect("set MOTHMAN_WORKER_GAME_DATA");
+    let data = UnitData::decode(&std::fs::read(path).unwrap()).unwrap();
+    for (building, ability, minerals) in [
+        (OpeningBuilding::Barracks, 321, 150),
+        (OpeningBuilding::Gateway, 883, 150),
+        (OpeningBuilding::Hatchery, 1152, 300),
+        (OpeningBuilding::SpawningPool, 1155, 200),
+    ] {
+        let plan = ProductionBuilding::observe(&World::default(), &data, building).unwrap();
+        assert_eq!(plan.ability(), ability);
+        assert_eq!(plan.price(), resources(minerals, 0));
+    }
+}

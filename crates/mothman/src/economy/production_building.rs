@@ -1,0 +1,357 @@
+//! First production structures in builds/{terran,protoss,zerg}.
+
+use crate::{
+    actions::{Action, Target},
+    world::{Unit, UnitData, World},
+};
+
+use super::{
+    Claim, ProducerTag, ProductionSlot, Purchase, Reservation, ResourceLedger, Resources,
+    WorkerRace,
+};
+
+const COMPLETE_PROGRESS: f32 = 1.0;
+// A build order and its foundation use the validated placement center. The
+// tolerance also accepts terrain snapping to an adjacent half-cell.
+const SITE_TOLERANCE: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningBuilding {
+    Barracks,
+    Gateway,
+    Hatchery,
+    SpawningPool,
+}
+
+impl OpeningBuilding {
+    pub fn first(race: WorkerRace) -> Self {
+        match race {
+            WorkerRace::Terran => Self::Barracks,
+            WorkerRace::Protoss => Self::Gateway,
+            WorkerRace::Zerg => Self::Hatchery,
+        }
+    }
+
+    pub fn trigger_supply(self) -> u32 {
+        // All nine standard macro recipes use 16 for the first building.
+        // The three Zerg recipes give the later pool a 17-supply trigger.
+        match self {
+            Self::SpawningPool => 17,
+            _ => 16,
+        }
+    }
+
+    fn kind(self) -> u32 {
+        match self {
+            Self::Barracks => 21,
+            Self::Gateway => 62,
+            Self::Hatchery => 86,
+            Self::SpawningPool => 89,
+        }
+    }
+
+    fn builder_kind(self) -> u32 {
+        match self {
+            Self::Barracks => 45,
+            Self::Gateway => 84,
+            Self::Hatchery | Self::SpawningPool => 104,
+        }
+    }
+
+    pub fn consumes_worker(self) -> bool {
+        matches!(self, Self::Hatchery | Self::SpawningPool)
+    }
+
+    fn matches_structure(self, kind: u32) -> bool {
+        match self {
+            Self::Gateway => matches!(kind, 62 | 133),
+            Self::Hatchery => matches!(kind, 86 | 100 | 101),
+            _ => kind == self.kind(),
+        }
+    }
+
+    fn prerequisite(self, unit: &Unit) -> bool {
+        match self {
+            Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
+            Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
+            Self::Hatchery => true,
+            Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
+        }
+    }
+}
+
+/// The caller validated this builder, route and placement against the latest
+/// observation. In particular, Gateway placement must be powered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildingPlacement {
+    pub builder: ProducerTag,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Physical evidence for this placement. Pending is the absence of matching
+/// evidence in this observation. The caller reconciles the action reply and
+/// retries and keeps the request pending through the first delayed frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildingProgress {
+    Pending,
+    Ordered,
+    Started { tag: u64 },
+    Complete { tag: u64 },
+}
+
+#[derive(Debug)]
+pub struct ProductionBuilding {
+    building: OpeningBuilding,
+    ability: u32,
+    price: Resources,
+    prerequisites_ready: bool,
+    observed_pending: bool,
+    goal_already_complete: bool,
+    producers: Vec<ProductionSlot>,
+}
+
+impl ProductionBuilding {
+    pub fn observe(world: &World, data: &UnitData, building: OpeningBuilding) -> Option<Self> {
+        let kind = data.units.get(&building.kind())?;
+        if !kind.structure || kind.ability == 0 || kind.ability > i32::MAX as u32 {
+            return None;
+        }
+        let (minerals, gas) = if building.consumes_worker() {
+            // UnitTypeData reports cumulative costs. Racket's live overlay
+            // subtracts the consumed Drone for the actual build command.
+            let drone = data.units.get(&building.builder_kind())?;
+            if drone.mineral_cost == 0 {
+                return None;
+            }
+            (
+                kind.mineral_cost.checked_sub(drone.mineral_cost)?,
+                kind.vespene_cost.checked_sub(drone.vespene_cost)?,
+            )
+        } else {
+            (kind.mineral_cost, kind.vespene_cost)
+        };
+        if minerals == 0 && gas == 0 {
+            return None;
+        }
+
+        let mut prerequisites_ready = building == OpeningBuilding::Hatchery;
+        let mut observed_pending = false;
+        let mut complete = 0;
+        let mut producers = Vec::new();
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            let ready = unit.progress >= COMPLETE_PROGRESS && !unit.flying;
+            prerequisites_ready |= ready && building.prerequisite(unit);
+            if building.matches_structure(unit.kind) {
+                if ready {
+                    complete += 1;
+                } else if unit.progress < COMPLETE_PROGRESS {
+                    observed_pending = true;
+                }
+            }
+            if unit.kind == building.builder_kind() && ready {
+                observed_pending |= unit
+                    .orders
+                    .iter()
+                    .any(|order| order.ability == kind.ability);
+                if available_builder(world, unit) {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        producers.sort_unstable_by_key(|s| s.producer.0);
+        // The opening starts with one Hatchery. Its second one is the target.
+        let goal_already_complete = complete > u32::from(building == OpeningBuilding::Hatchery);
+        Some(Self {
+            building,
+            ability: kind.ability,
+            price: Resources {
+                minerals,
+                gas,
+                supply_halves: 0,
+            },
+            prerequisites_ready,
+            observed_pending,
+            goal_already_complete,
+            producers,
+        })
+    }
+
+    pub fn ability(&self) -> u32 {
+        self.ability
+    }
+    pub fn kind(&self) -> u32 {
+        self.building.kind()
+    }
+    pub fn trigger_supply(&self) -> u32 {
+        self.building.trigger_supply()
+    }
+    pub fn consumes_worker(&self) -> bool {
+        self.building.consumes_worker()
+    }
+    pub fn price(&self) -> Resources {
+        self.price
+    }
+    pub fn prerequisites_ready(&self) -> bool {
+        self.prerequisites_ready
+    }
+    pub fn observed_pending(&self) -> bool {
+        self.observed_pending
+    }
+
+    /// Open builder slots share IDs with supply and other worker construction.
+    pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
+        self.producers.iter().copied()
+    }
+
+    pub fn producer_tags(&self) -> impl Iterator<Item = ProducerTag> + '_ {
+        self.open_slots().map(|slot| slot.producer)
+    }
+
+    /// Observe the reserved command's builder order or owned structure at its
+    /// site. Installation of an accepted raw order alone never means started.
+    /// A Zerg morph remains observable after its Drone is consumed.
+    pub fn progress(&self, world: &World, placement: BuildingPlacement) -> BuildingProgress {
+        let matches_site = |x: f32, y: f32| {
+            (placement.x - x).abs() <= SITE_TOLERANCE && (placement.y - y).abs() <= SITE_TOLERANCE
+        };
+        let foundation = world
+            .allies
+            .iter()
+            .filter(|&(tag, unit)| {
+                alive(world, *tag, unit)
+                    && !unit.flying
+                    && self.building.matches_structure(unit.kind)
+                    && matches_site(unit.x, unit.y)
+                    && unit.progress.is_finite()
+            })
+            .min_by_key(|(tag, _)| **tag);
+        if let Some((&tag, unit)) = foundation {
+            return if unit.progress >= COMPLETE_PROGRESS {
+                BuildingProgress::Complete { tag }
+            } else {
+                BuildingProgress::Started { tag }
+            };
+        }
+        if world.allies.get(&placement.builder.0).is_some_and(|unit| {
+            alive(world, placement.builder.0, unit)
+                && unit.kind == self.building.builder_kind()
+                && unit.orders.iter().any(|order| {
+                    order.ability == self.ability
+                        && order.point.is_some_and(|(x, y)| matches_site(x, y))
+                })
+        }) {
+            BuildingProgress::Ordered
+        } else {
+            BuildingProgress::Pending
+        }
+    }
+
+    pub fn reserve<'a>(
+        &self,
+        ledger: &'a mut ResourceLedger,
+        placement: BuildingPlacement,
+    ) -> Option<BuildingReservation<'a>> {
+        if !self.prerequisites_ready
+            || self.observed_pending
+            || self.goal_already_complete
+            || ledger.opening_buildings_committed.contains(&self.kind())
+            || !placement.x.is_finite()
+            || !placement.y.is_finite()
+        {
+            return None;
+        }
+        let index = self
+            .producers
+            .binary_search_by_key(&placement.builder.0, |slot| slot.producer.0)
+            .ok()?;
+        let reservation = ledger.reserve(Purchase {
+            price: self.price,
+            count: 1,
+            candidates: &self.producers[index..=index],
+            claim: Claim::Producer,
+            upgrade: None,
+        })?;
+        Some(BuildingReservation {
+            reservation,
+            kind: self.kind(),
+            ability: self.ability,
+            placement,
+        })
+    }
+}
+
+#[must_use = "settle with the building command's admission result"]
+#[derive(Debug)]
+pub struct BuildingReservation<'a> {
+    reservation: Reservation<'a>,
+    kind: u32,
+    ability: u32,
+    placement: BuildingPlacement,
+}
+
+impl BuildingReservation<'_> {
+    pub fn placement(&self) -> BuildingPlacement {
+        self.placement
+    }
+
+    pub fn slot(&self) -> ProductionSlot {
+        self.reservation.slots()[0]
+    }
+
+    pub fn action(&self) -> Action {
+        Action::UnitCommand {
+            ability: self.ability,
+            target: Target::Point {
+                x: self.placement.x,
+                y: self.placement.y,
+            },
+            tags: vec![self.placement.builder.0],
+            queue: false,
+        }
+    }
+
+    pub fn commit(self, admitted: bool) {
+        if admitted {
+            let slot = self.slot();
+            let ledger = self
+                .reservation
+                .settle(&[slot])
+                .expect("the receipt uses the reserved builder");
+            ledger.opening_buildings_committed.insert(self.kind);
+        }
+    }
+}
+
+fn alive(world: &World, tag: u64, unit: &Unit) -> bool {
+    tag != 0
+        && tag == unit.tag
+        && unit.health.is_finite()
+        && unit.health > 0.0
+        && !unit.hallucination
+        && !world.dead_units.contains(&tag)
+}
+
+fn available_builder(world: &World, worker: &Unit) -> bool {
+    worker.orders.iter().all(|order| match order.ability {
+        // Generic and race-specific mining orders, including return trips.
+        295 | 296 | 298 | 299 | 1183 | 1184 | 3666 | 3667 => true,
+        1 => {
+            world
+                .neutral
+                .get(&order.target)
+                .is_some_and(|u| u.mineral_contents > 0)
+                || world
+                    .allies
+                    .get(&order.target)
+                    .is_some_and(|u| matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132))
+        }
+        _ => false,
+    })
+}

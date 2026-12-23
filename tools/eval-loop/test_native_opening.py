@@ -56,6 +56,23 @@ class Launcher(unittest.TestCase):
             self.assertIn("--recover-workers", run.call_args.args[0])
             self.assertIn("1400", run.call_args.args[0])
 
+    def test_first_production_includes_supply_and_excludes_debug_spawns(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 789, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout=json.dumps({"status": "verified"})),
+        ) as run:
+            run_opening(*args, first_production=True, recover_workers=True)
+            command = run.call_args.args[0]
+            self.assertIn("--first-supply", command)
+            self.assertIn("--first-production", command)
+            self.assertIn("--recover-workers", command)
+            with self.assertRaises(ValueError):
+                run_opening(*args, first_production=True, fronts=1)
+            self.assertEqual(run.call_count, 1)
+
     def test_timeout_cleans_only_named_game(self):
         import sys
 

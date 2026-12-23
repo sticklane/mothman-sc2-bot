@@ -251,7 +251,7 @@ class StudyFormations(unittest.TestCase):
         self.assertEqual(self.study(skirmish_runner, alternative="skirmish"), skirmish)
         self.assertEqual(default.call_count, 2)
         self.assertEqual(skirmish_runner.call_count, 2)
-        for mode in ("passive", "split-fire"):
+        for mode in ("passive", "split-fire", "focus-fire"):
             alternative = self.study(fake, alternative=mode)
             self.assertEqual(alternative["errors"], 0)
             pair = alternative["trials"][0]["comparison"]["paired_deltas"][0]

@@ -1,7 +1,8 @@
 from std.Bool use Bool, false, true
 from std.Path use refl, ◌≡◌
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from native.Nat use mul-le-mul_left
+from native.Bool use ltb, ltb-eq-true_iff
 
 data Intent : Type 0 where
   routine : Intent
@@ -195,3 +196,24 @@ unfolding reloadStep
 keepCommitment false exposed hazard = refl
 keepCommitment true false hazard = refl
 keepCommitment true true hazard = refl
+
+-- Exposure is measured in quarter hits. These facts apply to the
+-- selection decision, conditional on the supplied measurements.
+
+saferShot : ℕ → ℕ → Bool → Bool → Bool
+saferShot current alt false reachable = false
+saferShot current alt true false = false
+saferShot current alt true true = ltb alt current
+
+lowerExposure : (current alt : ℕ) → saferShot current alt true true ≡ true → alt < current
+unfolding saferShot
+lowerExposure current alt hit = (ltb-eq-true_iff alt current).0 hit
+
+noUnreachable : (current alt : ℕ) → (armed : Bool) → saferShot current alt armed false ≡ false
+unfolding saferShot
+noUnreachable current alt false = refl
+noUnreachable current alt true = refl
+
+noUnarmed : (current alt : ℕ) → (reachable : Bool) → saferShot current alt false reachable ≡ false
+unfolding saferShot
+noUnarmed current alt reachable = refl

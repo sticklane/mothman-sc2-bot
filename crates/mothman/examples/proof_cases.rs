@@ -79,4 +79,16 @@ fn main() {
         println!("\nstep{i} : reloadStep {reloading} {exposed} {busy} {hazard} ≡ {result}");
         println!("unfolding reloadStep\nstep{i} = refl");
     }
+    for (i, (current, alt)) in [(0, 0), (0, 1), (1, 0), (u32::MAX, u32::MAX - 1)]
+        .into_iter()
+        .enumerate()
+    {
+        for j in 0..4 {
+            let (armed, reachable) = (j & 2 != 0, j & 1 != 0);
+            let result = mothman::defense::safer_shot(current, alt, armed, reachable);
+            let n = i * 4 + j;
+            println!("\nshot{n} : saferShot {current} {alt} {armed} {reachable} ≡ {result}");
+            println!("unfolding saferShot\nshot{n} = refl");
+        }
+    }
 }

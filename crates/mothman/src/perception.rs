@@ -32,6 +32,7 @@ struct Bucket<'a> {
 pub struct FramePerception<'a> {
     pub(crate) world: &'a World,
     pub(crate) max_worker_radius: f32,
+    pub(crate) max_ally_radius: f32,
     pub(crate) max_enemy_radius: f32,
     cells: HashMap<Cell, Bucket<'a>>,
 }
@@ -39,9 +40,11 @@ pub struct FramePerception<'a> {
 impl<'a> FramePerception<'a> {
     pub fn new(world: &'a World) -> Self {
         let mut max_worker_radius = 0f32;
+        let mut max_ally_radius = 0f32;
         let mut max_enemy_radius = 0f32;
         let mut cells = HashMap::<Cell, Bucket<'a>>::new();
         for unit in world.allies.values().filter(|unit| positioned(unit)) {
+            max_ally_radius = max_ally_radius.max(unit.radius);
             if worker(unit) {
                 max_worker_radius = max_worker_radius.max(unit.radius);
             }
@@ -63,6 +66,7 @@ impl<'a> FramePerception<'a> {
             world,
             cells,
             max_worker_radius,
+            max_ally_radius,
             max_enemy_radius,
         }
     }

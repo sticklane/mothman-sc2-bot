@@ -21,7 +21,8 @@ test "$(grep -c '^waypoint[0-9]* :' "$work/src/Lib.antt")" -eq 8
 test "$(grep -c '^exit[0-9]* :' "$work/src/Lib.antt")" -eq 16
 test "$(grep -c '^supply[0-9]* :' "$work/src/Lib.antt")" -eq 12
 test "$(grep -c '^step[0-9]* :' "$work/src/Lib.antt")" -eq 16
+test "$(grep -c '^shot[0-9]* :' "$work/src/Lib.antt")" -eq 16
 cd "$work"
 antt check src
 antt-core --allow-native-ext nat --show mothman.protected "$ANTT_CACHE_DIR" > "$work/checked"
-echo 'AnTT checked the order and budget invariants, 32 decisions, 64 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions and 16 reload decisions. Core checked the proof cache.'
+echo 'AnTT checked the order and budget invariants, 32 decisions, 64 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions, 16 reload decisions and 16 splash comparisons. Core checked the proof cache.'

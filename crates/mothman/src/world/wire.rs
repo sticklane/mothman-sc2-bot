@@ -259,6 +259,10 @@ pub(super) struct UnitType {
     pub ability: u32,
     #[prost(float, tag = "18")]
     pub food_provided: f32,
+    #[prost(bool, tag = "19")]
+    pub has_vespene: bool,
+    #[prost(bool, tag = "20")]
+    pub has_minerals: bool,
 }
 
 #[derive(Message)]

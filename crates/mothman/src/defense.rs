@@ -1,6 +1,8 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
 mod skirmish;
+mod splash;
+pub use splash::safer_shot;
 mod split_fire;
 use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units};
@@ -36,6 +38,7 @@ pub enum Directive {
     Yield,
     Reinforce,
     SplitFire,
+    FocusFire,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -115,6 +118,9 @@ pub(crate) fn plan_frame(
     }
 
     let split_fire = directive == Directive::SplitFire;
+    let collateral = (!matches!(directive, Directive::FocusFire | Directive::SplitFire)
+        && shooters.iter().any(|(unit, _)| unit.kind == 32))
+    .then(|| splash::Exposure::new(frame, &enemies));
     let mut assigned_targets = BTreeSet::new();
     while let Some((enemy, mut ready)) = focus(
         data,
@@ -129,6 +135,9 @@ pub(crate) fn plan_frame(
             assigned_targets.insert(enemy.tag);
         }
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
+        if let Some(exposure) = &collateral {
+            exposure.redirect(frame, data, &enemies, enemy, &mut tags, &mut proposals);
+        }
         if split_fire {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
         }

@@ -29,6 +29,8 @@ the Lean models as independent references while migrating each controller.
 * `economy` reserves physical production slots and settles admitted work
   against minerals, gas and half-supply. Worker production matches
   Larvae or grounded town halls to orders and prices them from game data.
+  Construction shares the same ledger and reserves a builder. The cost
+  of a Zerg building excludes the consumed Drone's purchase price.
   The caller supplies strategic targets, protected budgets, safety flags
   and any commands still awaiting confirmation.
 * `features`, `neural` and `owm` port the Goal Cortex inputs, its forward
@@ -40,8 +42,10 @@ the Lean models as independent references while migrating each controller.
   blends scouting, economic and combat evidence with the network prediction.
   `EnemyWorkerHistory` tracks sightings under player vision, discounts old
   evidence and distinguishes likely Drone morphs from confirmed deaths.
-  The opening reports this evidence. Scouting history for other units,
-  analytic estimates and live strategic directives remain incomplete.
+  `EnemyStructureHistory` remembers buildings across fog, reconciles
+  related forms and distinguishes reported deaths from structures missing
+  under direct vision. The opening reports both histories. Snapshot
+  ingestion, tech inference and live strategic directives remain incomplete.
 
 ## Test and replay
 
@@ -106,7 +110,11 @@ The checker creates a fresh project, checks the AnTT proofs and asks
 decision, acknowledgement, release, queue, reload and supply checks cover each
 combination of inputs to those finite Rust functions. The reload proof
 rules out a recovery step when a weapon is ready or the unit is committed
-to another action. The supply model
+to another action. For deployed tanks, the AnTT comparison requires
+a reachable armed alternative with strictly lower estimated exposure.
+Sixteen Rust comparisons include equal exposure and the u32 upper bound.
+This check assumes accurate inputs. It cannot predict where a unit will
+be when a shot lands. The supply model
 requires acceptance, an observed start and an increase in capacity, in
 order. The caller must associate the observations with the right order. Release applies per unit. An
 unsent or rejected withdrawal leaves that unit under control. The window
@@ -137,6 +145,7 @@ for race in Terran Zerg Protoss Random
 do
     drill=(cargo xtask drill opening "$RUN/opening" --seed 789 --race "$race" --caps 540 260 900)
     "${drill[@]}" --first-supply > "$RUN/$race-supply.json"
+    "${drill[@]}" --first-production --recover-workers > "$RUN/$race-production.json"
     "${drill[@]}" --fronts 5 > "$RUN/$race-all.json"
     for site in 1 2 3 4 5
     do
@@ -156,6 +165,21 @@ has grown and a worker beyond the starting cap has completed. The report
 separates the order receipt, first observed egg or foundation and cap
 increase. Run this with a normal starting army because debug spawns
 consume supply.
+
+Use `--first-production` to include the first 16-supply production
+building in the standard openings. This option includes first supply
+and continues worker production to the cap that first provider unlocked.
+It waits for a completed Barracks, Gateway or second Hatchery and checks
+that worker orders reconcile with the live count after Drone consumption.
+The `first_production` record separates acceptance, a matching builder
+order when observed, the foundation and its completion. A missing Drone
+alone cannot establish a start.
+
+The placement search checks three-tile home footprints for Protoss and
+Terran. Zerg tests half-tile centers near a separate mineral line with gas.
+SC2 validates the actual placements. This drill ends after the building
+and worker checks. It does not play the rest of the opening or reproduce
+a matchup-specific wall, proxy or cheese plan.
 
 For a paired mining test, run `--first-supply --observe-until 1400` with
 and without `--recover-workers` on the same seed. Compare minerals at the
@@ -194,6 +218,15 @@ keeps fighting if those units have at least an even exchange. It abstains
 on stationary weapons and missing attack profiles. This estimate omits
 movement, healing, spells, upgrades, deaths during the exchange and
 the value of holding ground.
+
+For deployed tanks, `defend` estimates friendly ground units caught in
+the three splash rings used by the local unit tester. A full hit counts
+as four quarter hits. A tank can redirect from the original focus target
+to a strictly safer armed enemy in range. Other shooters keep their
+assignments. Equally safe targets favor an existing attack, then the
+lowest tag. Automatic fire and movement can still cause friendly losses.
+Use `--alternative focus-fire` to compare the previous group targeting.
+Here a negative adjusted trade delta favors the new default.
 
 The experimental `split-fire` policy directs an estimated lethal volley
 at each target, assigning remaining ready shooters to other targets. It
@@ -275,7 +308,7 @@ from a tracker sample. Each batch reuses an SC2 connection and restarts
 the game with a fresh runtime for each policy. An incomplete visible
 roster fails the pair. Review the failed cases in `summary.json` before
 using any aggregate. Choices are `assess` (default), `skirmish`,
-`reinforce`, `split-fire` and `passive`.
+`reinforce`, `split-fire`, `focus-fire` and `passive`.
 
 Use `net_trade_including_friendly_fire` for new studies. It subtracts
 ordinary losses and friendly fire from enemy resources destroyed. SC2
