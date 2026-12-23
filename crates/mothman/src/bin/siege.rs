@@ -93,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         steady,
     } = parse(&mut args)?;
     let mut home = None;
+    let pool_pressure = args.iter().any(|s| s == "--twelve-pool");
     let mut count = 0;
     let mut report = player::play(
         args,
@@ -113,10 +114,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (x, y) = home.ok_or("missing initial base")?;
             let mut spawns = vec![];
             for wave in waves.iter().filter(|w| w.tick == world.tick) {
-                if !data
-                    .units
-                    .get(&wave.kind)
-                    .is_some_and(|k| !k.structure && k.ground_range > 0.)
+                // Only the local 12 Pool drill can place an opposing proxy.
+                let proxy = !wave.ally && matches!(wave.kind, 60 | 66) && pool_pressure;
+                if !proxy
+                    && !data
+                        .units
+                        .get(&wave.kind)
+                        .is_some_and(|k| !k.structure && k.ground_range > 0.)
                 {
                     return Err("expected a mobile ground attacker".into());
                 }

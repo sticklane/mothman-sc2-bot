@@ -36,6 +36,9 @@ pub struct Operations {
     proposed: Option<Point>,
     home: Option<Point>,
     departed: bool,
+    wave: Option<(u32, u32, u32)>,
+    wave_aborted: bool,
+    wave_routes: Vec<Candidate>,
     structures: BTreeMap<u64, Structure>,
     objective: Option<Point>,
     visited: Vec<Point>,
@@ -48,15 +51,52 @@ pub fn continue_assault(active: bool, alive: bool, assembled: bool) -> bool {
     (active || assembled) && alive
 }
 
+/// Start a wave only when its live supply and game loop reach the thresholds.
+/// A launched wave can continue as long as its unit kind has survivors.
+pub fn continue_wave(
+    active: bool,
+    supply_halves: u32,
+    required_halves: u32,
+    tick: u32,
+    earliest_tick: u32,
+) -> bool {
+    supply_halves > 0 && (active || (supply_halves >= required_halves && tick >= earliest_tick))
+}
+
 /// An interrupted route must be our own and the unit must be free to fight.
 pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> bool {
     (idle || outbound) && capable && !engaged
 }
 
 impl Operations {
+    /// Check whether an accepted army action starts the current wave.
+    pub fn is_wave_launch(&self, action: &Action) -> bool {
+        !self.departed && self.matches_wave_route(action)
+    }
+
+    fn matches_wave_route(&self, action: &Action) -> bool {
+        let Action::UnitCommand {
+            ability,
+            target,
+            tags,
+            queue: false,
+        } = action
+        else {
+            return false;
+        };
+        !tags.is_empty()
+            && self.wave_routes.iter().any(|route| {
+                route.ability == *ability
+                    && route.target == *target
+                    && tags.iter().all(|tag| route.tags.contains(tag))
+            })
+    }
+
     // Remember only accepted strategic attack moves. Micro, queued orders,
     // and a return to base all relinquish ownership of the outbound route.
     pub fn record(&mut self, action: &Action, army: bool) {
+        let wave_route = army && self.matches_wave_route(action);
+        self.departed |= wave_route;
         if let Action::UnitCommand {
             tags,
             ability,
@@ -70,7 +110,7 @@ impl Operations {
                     && !queue
                     && *ability == ATTACK
                     && let Target::Point { x, y } = target
-                    && self.proposed == Some((*x, *y))
+                    && (wave_route || self.proposed == Some((*x, *y)))
                 {
                     self.outbound.insert(*tag, (*x, *y));
                 }
@@ -100,7 +140,7 @@ impl Operations {
         });
         let Some(base) = self.home else { return false };
         // Restrict the alert to a visible attacker in reach of a home building.
-        let Some(threat) = visible
+        let threat = visible
             .iter()
             .copied()
             .filter(|enemy| {
@@ -122,28 +162,32 @@ impl Operations {
                 distance(base, xy(a))
                     .total_cmp(&distance(base, xy(b)))
                     .then_with(|| a.tag.cmp(&b.tag))
-            })
+            });
+        let Some(goal) = threat
+            .map(xy)
+            .or_else(|| self.wave_aborted.then_some(base))
+            .and_then(|point| approach(map, point, force.iter().any(|u| !u.flying)))
         else {
-            return false;
-        };
-        let Some(goal) = approach(map, xy(threat), force.iter().any(|u| !u.flying)) else {
             return false;
         };
         let tags = force
             .iter()
             .filter(|u| {
                 let kind = &data.units[&u.kind];
-                let capable = if threat.flying {
-                    kind.air_range > 0.0
-                } else {
-                    kind.ground_range > 0.0
-                };
+                let capable = threat.is_none_or(|threat| {
+                    if threat.flying {
+                        kind.air_range > 0.0
+                    } else {
+                        kind.ground_range > 0.0
+                    }
+                });
                 can_recall(
                     u.orders.is_empty(),
                     self.outbound.contains_key(&u.tag),
                     in_local_combat(u, data, visible),
                     capable,
                 ) && distance(xy(u), goal) > 0.25
+                    && (threat.is_some() || distance(xy(u), base) > HOME_RADIUS)
             })
             .map(|u| u.tag)
             .collect();
@@ -185,6 +229,23 @@ impl Operations {
         }
     }
 
+    /// Set the required unit kind, minimum supply in halves, and first game loop.
+    pub fn set_wave(&mut self, wave: Option<(u32, u32, u32)>) {
+        self.wave_aborted = false;
+        if self.wave != wave {
+            self.wave = wave;
+            self.departed = false;
+            self.wave_routes.clear();
+        }
+    }
+
+    /// Keep the army on home defense until the next wave policy is set.
+    pub fn abort_wave(&mut self) {
+        self.wave_aborted = true;
+        self.departed = false;
+        self.wave_routes.clear();
+    }
+
     pub fn plan(
         &mut self,
         world: &World,
@@ -194,6 +255,7 @@ impl Operations {
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
         self.proposed = None;
+        self.wave_routes.clear();
         self.home = self.home.or_else(|| home(world));
         self.observe_structures(world, data);
         let mut force: Vec<_> = army
@@ -212,16 +274,24 @@ impl Operations {
             .collect();
         force.sort_unstable_by_key(|u| u.tag);
         force.dedup_by_key(|u| u.tag);
-        let supply = force
-            .iter()
-            .map(|u| data.units[&u.kind].food_required)
-            .sum::<f32>();
-        self.departed =
-            continue_assault(self.departed, !force.is_empty(), supply >= DEPARTURE_SUPPLY);
-        if force.is_empty() {
+        let wave_lost = self
+            .wave
+            .is_some_and(|(kind, _, _)| !force.iter().any(|u| u.kind == kind));
+        if self.wave.is_none() && !self.wave_aborted {
+            let supply = force
+                .iter()
+                .map(|u| data.units[&u.kind].food_required)
+                .sum::<f32>();
+            self.departed =
+                continue_assault(self.departed, !force.is_empty(), supply >= DEPARTURE_SUPPLY);
+        }
+        if force.is_empty() || wave_lost {
+            self.departed = false;
             if let Some(cohesion) = &mut self.cohesion {
                 *cohesion = Cohesion::default();
             }
+        }
+        if force.is_empty() {
             return Vec::new();
         }
         let groups = vec![Group {
@@ -229,7 +299,8 @@ impl Operations {
             value: 2,
             tags: force.iter().map(|u| u.tag).collect(),
         }];
-        if !self.departed && !self.recall {
+        let recall = self.recall || self.wave.is_some() || self.wave_aborted;
+        if !self.departed && !recall {
             return groups;
         }
 
@@ -239,16 +310,36 @@ impl Operations {
             .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
             .collect();
 
-        if self.recall
-            && (self.defend(world, data, map, &force, &visible, external) || !self.departed)
+        if recall
+            && (self.defend(world, data, map, &force, &visible, external) || self.wave_aborted)
         {
+            return groups;
+        }
+        if !self.departed && self.wave.is_none() {
             return groups;
         }
         if self.reserve {
             self.hold_reserve(&mut force, data);
-            if force.is_empty() {
+        }
+        if let Some((kind, required_halves, earliest_tick)) = self.wave {
+            force.retain(|u| u.kind == kind);
+            let supply = force
+                .iter()
+                .map(|u| data.units[&u.kind].food_required)
+                .sum::<f32>();
+            let supply_halves = (supply * 2.0).round() as u32;
+            if !continue_wave(
+                self.departed,
+                supply_halves,
+                required_halves,
+                world.tick,
+                earliest_tick,
+            ) {
                 return groups;
             }
+        }
+        if force.is_empty() {
+            return groups;
         }
         let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
         let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
@@ -298,6 +389,7 @@ impl Operations {
         };
 
         let goal = (x, y);
+        let prior_candidates = external.len();
         if let Some(cohesion) = &mut self.cohesion {
             cohesion.plan(&force, data, map, &visible, goal, external);
         } else {
@@ -308,10 +400,14 @@ impl Operations {
                 })
                 .map(|unit| unit.tag)
                 .collect();
-            if self.recall {
+            if recall {
                 self.proposed = Some(goal);
             }
             attack_route(external, goal, tags);
+        }
+        if self.wave.is_some() {
+            self.wave_routes
+                .extend_from_slice(&external[prior_candidates..]);
         }
         groups
     }
@@ -608,6 +704,126 @@ mod tests {
         ops.plan(&world, &data, &map, &[2], &mut orders);
         assert_eq!(orders[0].tags, [2]);
         assert!(!ops.departed);
+    }
+
+    fn ling_wave() -> (World, UnitData, MapInfo, Vec<u64>) {
+        let (mut world, mut data, map) = fixture();
+        let mut ling = data.units[&48].clone();
+        ling.food_required = 0.5;
+        data.units.insert(105, ling);
+        let mut queen = data.units[&48].clone();
+        queen.food_required = 2.0;
+        data.units.insert(126, queen);
+        for tag in 2..=11 {
+            world.allies.insert(tag, unit(tag, 105, 2.0, tag as f32));
+        }
+        world.allies.insert(12, unit(12, 126, 3.0, 3.0));
+        (world, data, map, (2..=12).collect())
+    }
+
+    fn action_for(candidate: &Candidate) -> Action {
+        Action::UnitCommand {
+            ability: candidate.ability,
+            target: candidate.target,
+            tags: candidate.tags.clone(),
+            queue: false,
+        }
+    }
+
+    #[test]
+    fn wave_requires_time_and_live_lings_then_reassembles_after_they_die() {
+        let (mut world, data, map, army) = ling_wave();
+        let mut ops = Operations::default();
+        let wave = Some((105, 10, 2128));
+        let mut orders = Vec::new();
+        ops.set_wave(wave);
+        world.tick = 2127;
+        let groups = ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(groups[0].tags, army);
+        assert!(orders.is_empty());
+
+        world.tick = 2128;
+        world.allies.get_mut(&11).unwrap().hallucination = true;
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+
+        world.allies.get_mut(&11).unwrap().hallucination = false;
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, (2..=11).collect::<Vec<_>>());
+        let launch = action_for(&orders[0]);
+        assert!(ops.is_wave_launch(&launch));
+
+        world.dead_units.extend(3..=11);
+        ops.set_wave(wave);
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+
+        world.dead_units.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        ops.record(&action_for(&orders[0]), true);
+        assert!(!ops.is_wave_launch(&launch));
+
+        world.dead_units.extend(3..=11);
+        ops.set_wave(wave);
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, [2]);
+
+        world.dead_units.push(2);
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+        world.allies.insert(13, unit(13, 105, 2.0, 2.0));
+        ops.plan(&world, &data, &map, &[12, 13], &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn wave_defends_before_launch_and_recalls_to_home_on_abort() {
+        let (mut world, data, map, army) = ling_wave();
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        ops.set_wave(Some((105, 10, 2128)));
+        world.enemies.insert(20, unit(20, 48, 4.0, 1.0));
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].target, Target::Point { x: 4.0, y: 1.0 });
+        assert!(!ops.is_wave_launch(&action_for(&orders[0])));
+        assert!(!ops.departed);
+
+        orders.clear();
+        world.tick = 2128;
+        world.enemies.clear();
+        for tag in 2..=11 {
+            world.allies.insert(tag, unit(tag, 105, 12.0, 12.0));
+        }
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        ops.record(&action_for(&orders[0]), true);
+        for tag in 2..=11 {
+            world.allies.get_mut(&tag).unwrap().orders.push(Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some((14.0, 14.0)),
+            });
+        }
+
+        orders.clear();
+        ops.set_wave(None);
+        ops.abort_wave();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, (2..=11).collect::<Vec<_>>());
+        assert_eq!(orders[0].target, Target::Point { x: 1.0, y: 1.0 });
+        assert!(!ops.is_wave_launch(&action_for(&orders[0])));
+        ops.record(&action_for(&orders[0]), true);
+
+        orders.clear();
+        ops.set_wave(None);
+        for tag in 2..=11 {
+            world.allies.insert(tag, unit(tag, 105, 2.0, 2.0));
+        }
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, army);
+        assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
     }
 
     #[test]

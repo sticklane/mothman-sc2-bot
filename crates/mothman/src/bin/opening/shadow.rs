@@ -190,6 +190,7 @@ impl Shadow {
             Some(PurchasePlan::Workers(_)) => "worker",
             Some(PurchasePlan::Supply(_)) => "supply",
             Some(PurchasePlan::Army(_)) => "army",
+            Some(PurchasePlan::Research(_, _)) => "research",
             Some(PurchasePlan::Gas(_)) => "gas",
             Some(PurchasePlan::Building(_, _)) => "building",
             None => "none",

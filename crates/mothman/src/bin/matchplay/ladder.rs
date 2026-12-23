@@ -16,6 +16,7 @@ pub struct Options {
     pub gas: bool,
     pub expand: bool,
     pub cohesion: bool,
+    pub twelve_pool: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -68,7 +69,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--expand" | "--cohesion" => {}
+            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -97,7 +98,17 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         (None, None) => None,
     };
 
+    let twelve_pool = seen.contains("--twelve-pool");
+    if twelve_pool
+        && (race.as_deref() != Some("Zerg")
+            || !seen.contains("--expand")
+            || !seen.contains("--gas")
+            || seen.contains("--cohesion"))
+    {
+        return Err("12 Pool requires Zerg, gas and expansion without cohesion".into());
+    }
     Ok(Options {
+        twelve_pool,
         port,
         start_port,
         race: race.ok_or("missing --race")?,
@@ -144,6 +155,21 @@ mod tests {
 
     fn opts(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_enable_the_pool_with_its_required_producers() {
+        let mut args = BASE.to_vec();
+        args.push("--twelve-pool");
+        assert!(opts(&args).is_err());
+        args[5] = "Zerg";
+        assert!(opts(&args).is_err());
+        args.push("--gas");
+        assert!(opts(&args).is_err());
+        args.push("--expand");
+        assert!(opts(&args).unwrap().twelve_pool);
+        args.push("--cohesion");
+        assert!(opts(&args).is_err());
     }
 
     #[test]

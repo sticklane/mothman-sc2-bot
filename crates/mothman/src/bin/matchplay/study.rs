@@ -158,6 +158,7 @@ fn digest(world: &World) -> String {
         action_errors,
         score,
         visibility_map,
+        upgrades,
     } = world;
     let mut digest = Digest(DefaultHasher::new());
     write!(
@@ -188,7 +189,7 @@ fn digest(world: &World) -> String {
     }
     write!(
         digest,
-        "{effects:?}{dead_units:?}{action_errors:?}{score:?}{visibility_map:?}",
+        "{effects:?}{upgrades:?}{dead_units:?}{action_errors:?}{score:?}{visibility_map:?}",
     )
     .unwrap();
     format!("{:016x}", digest.0.finish())

@@ -18,6 +18,7 @@ pub(super) struct Launch {
     pub expand: bool,
     pub neural: bool,
     pub cohesion: bool,
+    pub twelve_pool: bool,
     pub study_start: Option<u32>,
     pub counterattack: bool,
     pub detachment: bool,
@@ -93,6 +94,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             expand: opts.expand,
             neural: false,
             cohesion: opts.cohesion,
+            twelve_pool: opts.twelve_pool,
             study_start: opts.study_start,
             counterattack: false,
             detachment: false,
@@ -118,6 +120,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let twelve_pool = flag("--twelve-pool");
     let cohesion = flag("--cohesion");
     let neural = flag("--models");
     let expand = flag("--expand");
@@ -142,10 +145,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion] [--study-from TICK] [--counterattack | --detachment]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool] [--study-from TICK] [--counterattack | --detachment]"
                 .into(),
         );
     };
+    if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
+        return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
     let seed = seed.parse::<u32>()?;
     let limit = limit.parse::<u32>()?;
     if limit == 0 || !limit.is_multiple_of(4) || seed == 0 {
@@ -172,6 +178,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         expand,
         neural,
         cohesion,
+        twelve_pool,
         study_start,
         counterattack,
         detachment,

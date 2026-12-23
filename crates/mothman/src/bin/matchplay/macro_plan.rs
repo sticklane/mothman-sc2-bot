@@ -13,6 +13,7 @@ use std::error::Error;
 
 pub struct Frame {
     pub(super) shelter: bool,
+    pub(super) opening: Option<super::pool::Opening>,
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
@@ -98,6 +99,7 @@ impl Frame {
         };
         Ok(Self {
             shelter: false,
+            opening: None,
             natural,
             gas,
             research,
@@ -114,11 +116,37 @@ impl Frame {
         })
     }
 
+    fn upgrade_slot(&self, world: &World) -> Option<ProductionSlot> {
+        let opening = self.opening?;
+        if opening.research_pending || opening.speed_done {
+            return None;
+        }
+        world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == 89
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && u.orders.is_empty()
+                    && !u.lifted()
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .map(|u| u.tag)
+            .min()
+            .map(|tag| ProductionSlot {
+                producer: ProducerTag(tag),
+                index: 0,
+            })
+    }
+
     pub fn ledger(&self, world: &World) -> ResourceLedger {
         ResourceLedger::new(
             Resources::opening_bank(world, Some(&self.combat)),
             self.workers
                 .open_slots()
+                .chain(self.upgrade_slot(world))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
@@ -140,7 +168,7 @@ impl Frame {
                         .iter()
                         .flat_map(CombatProduction::occupied_producers),
                 ),
-            [],
+            world.upgrades.iter().copied().map(UpgradeId),
         )
     }
 
@@ -167,7 +195,23 @@ impl Frame {
         let has_home = world.allies.values().any(|u| {
             matches!(u.kind, 18 | 59 | 86) && u.health > 0. && u.progress >= 1. && !u.flying
         });
-        let first_due = world.food_cap <= 15 && first.due(world);
+        let mut first_due = world.food_cap <= 15 && first.due(world);
+        let mut wave_due = false;
+        if let Some(opening) = self.opening {
+            let book = opening.book;
+            // Commit the pool before training Drones or reserving an Overlord.
+            if self.sites == 0 && !self.building.observed_pending() && has_home {
+                if bank.minerals < self.building.price().minerals {
+                    return Ok(None);
+                }
+                return Ok(FirstBuilding::default()
+                    .reserve(game, world, data, &self.building, book.pool_supply, ledger)?
+                    .map(|r| PurchasePlan::Building(self.tech, r)));
+            }
+            first_due = world.food_cap <= 15
+                && (world.food_used >= book.overlord_supply || world.food_used >= world.food_cap);
+            wave_due = opening.started < book.first_lings;
+        }
         if has_home
             && world.food_cap < 200
             && !self.supply.observed_pending()
@@ -200,6 +244,13 @@ impl Frame {
         let need_first = self.sites == 0
             && (world.food_used >= trigger
                 || self.workers.workers_including_orders() >= self.workers_wanted);
+        if wave_due
+            && self.combat.open_slots().next().is_some()
+            && self.combat.prerequisites_ready()
+            && bank.supply_halves >= self.combat.price().supply_halves
+        {
+            return Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army));
+        }
         if build_natural
             && let Some(site) = &self.natural
             && let Some(place) =
@@ -210,6 +261,9 @@ impl Frame {
             }));
         }
         if let Some(gas) = &self.gas
+            && self
+                .opening
+                .is_none_or(|o| !wave_due && world.food_used >= o.book.gas_supply)
             && has_home
             && self.sites > 0
         {
@@ -221,7 +275,8 @@ impl Frame {
             {
                 return Ok(gas.reserve(ledger).map(PurchasePlan::Gas));
             }
-            if gas.completed()
+            if self.opening.is_none()
+                && gas.completed()
                 && let Some((tech, structure)) = &self.research
                 && !structure.goal_already_complete()
                 && !structure.observed_pending()
@@ -266,7 +321,35 @@ impl Frame {
             }
             // No safe construction this frame. Keep producing from surviving sites.
         }
+        if let Some(o) = self.opening
+            && world.food_used >= o.book.speed_supply
+            && let Some(slot) = self.upgrade_slot(world)
+            && bank.gas >= o.speed.gas
+        {
+            let price = Resources {
+                minerals: o.speed.minerals,
+                gas: o.speed.gas,
+                supply_halves: 0,
+            };
+            return Ok(ledger
+                .reserve(Purchase {
+                    price,
+                    count: 1,
+                    candidates: &[slot],
+                    claim: Claim::Producer,
+                    upgrade: Some(UpgradeId(o.speed.id)),
+                })
+                .map(|r| PurchasePlan::Research(r, o.speed)));
+        }
         if let Some(plan) = &self.queen
+            && self.opening.is_none_or(|o| {
+                !wave_due
+                    && world.food_used >= o.book.queen_supply
+                    && self
+                        .gas
+                        .as_ref()
+                        .is_some_and(|g| g.observed_pending() || g.completed())
+            })
             && plan.completed_units() == 0
             && !plan.observed_pending()
             && plan.open_slots().next().is_some()
@@ -296,6 +379,19 @@ impl Frame {
                     },
                 )
                 .map(PurchasePlan::Workers));
+        }
+        if let Some(o) = self.opening {
+            // Keep rebuilding losses until a wave has actually left. Never
+            // substitute an advanced unit while committed to the opening.
+            return Ok(
+                if o.started < o.book.total_lings
+                    || self.combat.completed_units() < o.book.first_lings
+                {
+                    self.combat.reserve_idle(ledger).map(PurchasePlan::Army)
+                } else {
+                    None
+                },
+            );
         }
         if let Some(army) = &self.advanced
             && prefer_advanced(

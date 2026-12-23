@@ -287,6 +287,7 @@ pub fn receipts(
 }
 
 pub enum PurchasePlan<'a> {
+    Research(Reservation<'a>, crate::world::Upgrade),
     Building(OpeningBuilding, BuildingReservation<'a>),
     Gas(GasReservation<'a>),
     Army(CombatReservation<'a>),
@@ -296,6 +297,7 @@ pub enum PurchasePlan<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
+    Research(UpgradeId),
     Workers(u32),
     Supply(ProducerTag),
     Building(OpeningBuilding),
@@ -306,6 +308,18 @@ pub enum Admission {
 impl PurchasePlan<'_> {
     pub fn commands(&self) -> Vec<(ProductionSlot, Action)> {
         match self {
+            Self::Research(r, upgrade) => {
+                let slot = r.slots()[0];
+                vec![(
+                    slot,
+                    Action::UnitCommand {
+                        ability: upgrade.ability,
+                        tags: vec![slot.producer.0],
+                        target: crate::actions::Target::None,
+                        queue: false,
+                    },
+                )]
+            }
             Self::Army(r) => vec![(r.slot(), r.action())],
             Self::Gas(r) => vec![(r.slot(), r.action())],
             Self::Building(_, r) => vec![(r.slot(), r.action())],
@@ -322,6 +336,11 @@ impl PurchasePlan<'_> {
             _ => Err("invalid production receipt"),
         };
         match self {
+            Self::Research(r, upgrade) => {
+                let accepted = single(r.slots()[0])?;
+                r.commit(slots).map_err(|_| "invalid research receipt")?;
+                Ok(accepted.then_some(Admission::Research(UpgradeId(upgrade.id))))
+            }
             Self::Workers(r) => {
                 r.commit(slots).map_err(|_| "invalid worker receipt")?;
                 Ok((!slots.is_empty()).then_some(Admission::Workers(slots.len() as u32)))
@@ -364,6 +383,56 @@ impl PurchasePlan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn research_receipts_require_the_selected_producer_and_charge_once() {
+        let pool = ProductionSlot {
+            producer: ProducerTag(7),
+            index: 0,
+        };
+        let upgrade = crate::world::Upgrade {
+            id: 66,
+            minerals: 100,
+            gas: 100,
+            ability: 1253,
+        };
+        let cost = Resources {
+            minerals: 100,
+            gas: 100,
+            supply_halves: 0,
+        };
+        let mut ledger = ResourceLedger::new(cost, [pool], [], []);
+        let purchase = Purchase {
+            price: cost,
+            count: 1,
+            candidates: &[pool],
+            claim: Claim::Producer,
+            upgrade: Some(UpgradeId(66)),
+        };
+        for receipt in [
+            vec![],
+            vec![ProductionSlot {
+                producer: ProducerTag(8),
+                index: 0,
+            }],
+            vec![pool],
+        ] {
+            let plan = PurchasePlan::Research(ledger.reserve(purchase).unwrap(), upgrade);
+            let (slots, orders) = proposals(Some(&plan)).unwrap();
+            assert_eq!(slots, [pool]);
+            assert_eq!(orders[0].ability, 1253);
+            assert_eq!(orders[0].tags, [7]);
+            let settled = plan.settle(&receipt);
+            if receipt.is_empty() {
+                assert_eq!(settled, Ok(None));
+            } else if receipt[0] != pool {
+                assert!(settled.is_err());
+            } else {
+                assert_eq!(settled, Ok(Some(Admission::Research(UpgradeId(66)))));
+            }
+        }
+        assert_eq!(ledger.available(), Resources::default());
+    }
+
     #[test]
     fn sites_avoid_the_mineral_line_and_stay_on_grid() {
         let mut w = World::default();

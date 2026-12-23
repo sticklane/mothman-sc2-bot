@@ -89,6 +89,8 @@ struct Options {
 }
 #[derive(Message)]
 struct Data {
+    #[prost(bool, tag = "3")]
+    upgrades: bool,
     #[prost(bool, tag = "1")]
     abilities: bool,
     #[prost(bool, tag = "2")]
@@ -732,10 +734,22 @@ impl LocalGame {
                 .call(Call::Data(Data {
                     units: true,
                     abilities: true,
+                    upgrades: false,
                 }))?
                 .0,
         )?;
         Ok((map, data))
+    }
+
+    pub fn upgrade(&mut self, id: u32) -> Result<crate::world::Upgrade> {
+        let bytes = self
+            .call(Call::Data(Data {
+                units: false,
+                abilities: false,
+                upgrades: true,
+            }))?
+            .0;
+        Ok(crate::world::Upgrade::decode(&bytes, id)?)
     }
 
     pub fn restart(&mut self) -> Result<()> {

@@ -10,6 +10,21 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
+    (
+        "bin/matchplay/pool.rs",
+        "release_cap",
+        "not (ltb tick deadline) || (started && expanded && not (ltb tick pivot))",
+    ),
+    (
+        "bin/matchplay/pool.rs",
+        "must_defend",
+        "workers || cannons || unsafe_now || late_rush",
+    ),
+    (
+        "bin/matchplay/operations.rs",
+        "continue_wave",
+        "ltb 0 supply_halves && (active || (not (ltb supply_halves required_halves) && not (ltb tick earliest_tick)))",
+    ),
     ("owm/contacts.rs", "keep_contact", "not dead && not (ltb limit age)"),
     (
         "defense.rs",

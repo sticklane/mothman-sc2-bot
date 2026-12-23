@@ -27,14 +27,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
-guest_bin=$6 host_cohesion=$7 archive_loop_limit=$8
+guest_bin=$6 host_option=$7 archive_loop_limit=$8
 shift 8
 mkdir "$scratch/host" "$scratch/guest"
 "$engine" -listen 127.0.0.1 -port 5001 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/host" >"$scratch/host-engine.log" 2>&1 &
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_cohesion:+"$host_cohesion"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -83,6 +83,7 @@ def validate(
     study_from=None,
     guest_archive_caps=None,
     guest_archive_policy=None,
+    host_twelve_pool=False,
 ):
     records = stdout.splitlines()
     if len(records) != 2:
@@ -98,6 +99,8 @@ def validate(
             "loop_limit": loop_limit,
             **options,
         }
+        if host_twelve_pool:
+            expected["twelve_pool"] = mode == "host"
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
         if mode == "join" and guest_archive_policy is not None:
@@ -157,10 +160,24 @@ def run_duel(
     guest_archive_entry=None,
     guest_archive_caps=None,
     guest_archive_policy=None,
+    host_twelve_pool=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if (
-        type(host_cohesion) is not bool
+        type(host_twelve_pool) is not bool
+        or (
+            host_twelve_pool
+            and (
+                host_race != "Zerg"
+                or guest_race != "Protoss"
+                or not gas
+                or not expand
+                or cohesion
+                or host_cohesion
+                or guest_archive_policy is not None
+            )
+        )
+        or type(host_cohesion) is not bool
         or (host_cohesion and cohesion)
         or any(type(value) is not bool for value in options.values())
         or host_race not in RACES
@@ -264,7 +281,9 @@ def run_duel(
         host_race,
         guest_race,
         guest_command,
-        "--cohesion" if host_cohesion else "",
+        "--cohesion"
+        if host_cohesion
+        else ("--twelve-pool" if host_twelve_pool else ""),
         str(loop_limit) if archive_entry is not None else "",
         "--caps",
         *map(str, caps),
@@ -301,6 +320,7 @@ def run_duel(
             study_from,
             guest_archive_caps,
             guest_archive_policy,
+            host_twelve_pool,
         )
         if (
             sha256(guest) != guest_digest
@@ -351,6 +371,7 @@ def main():
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--study-from", type=int)
     parser.add_argument("--host-cohesion", action="store_true")
+    parser.add_argument("--host-twelve-pool", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts eighteen current Rust functions whose syntax is shared with Rattle
+extracts twenty-one current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -196,6 +196,9 @@ support from other attackers. Rust tests cover how the caller counts them.
 The contact contract requires a live tag and a sighting within the inclusive
 age limit. The integration test compares the resulting army value with the
 live Racket predictor through reentry, a death and expiry.
+Three contracts cover the 12 Pool opening. They check when to continue
+a wave, when observed threats require defense and when to lift the worker
+cap. A drill must still check which enemies SC2 actually made visible.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -389,6 +392,46 @@ Count a squadmate once and only within weapon reach. Lifted units and
 ground units escaping an impact zone provide no support. Equal counts
 use the ordinary focus decision. Compare several seeds, inspect each
 front and check whether extra kills persist beyond the first cutoff.
+
+### Audit a ZvP 12 Pool opening
+
+The local Zerg host can try the 12 Pool against a Protoss guest. The
+opening uses the ordinary spending ledger. Regenerate the embedded book
+from the Racket build after changing its steps. The exporter rejects
+unsupported changes. A normal Rust build reads the checked-in JSON.
+
+```bash
+ARENA="$HOME/sc2-local-arena"
+RUN=$(mktemp -d "$ARENA/pool.XXXXXX")
+export CARGO_TARGET_DIR="$ARENA/native-target"
+racket crates/mothman/tools/export-pool.rkt > "$RUN/pool.json"
+cmp "$RUN/pool.json" crates/mothman/src/bin/matchplay/pool.json
+cargo +nightly-2026-08-15 build --release --locked --bin matchplay --bin siege \
+    --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/"{matchplay,siege} "$RUN/"
+python3 -B tools/eval-loop/native_duel.py "$RUN/matchplay" \
+    --host-race Zerg --guest-race Protoss --map AcropolisAIE.SC2Map \
+    --seed 1155284125 --loop-limit 8400 --timeout 300 --caps 540 260 900 \
+    --gas --expand --host-twelve-pool --replay "$RUN/attack.SC2Replay" > "$RUN/attack.json"
+python3 -B tools/eval-loop/pool_review.py "$RUN/attack.json" --require-launch
+python3 -B tools/eval-loop/pool_pressure.py "$RUN/siege" "$RUN/pressure"
+```
+
+Repeat the duel without `--host-twelve-pool` using new output paths and
+omit `--require-launch` for the control. Check starting locations in the
+reviews before comparing results. A shared seed can still give different
+starts. Compare the first eligible replay loop with the first accepted
+wave order. Only live Zerglings count toward the launch. The 14 Drone cap
+can stay in effect after the opening ends. Check `worker_cap_release`
+separately from `opening_exit`.
+
+The separate siege drills test a worker rush, a cannon rush, an unsafe
+natural and a later attack. Each checks new visible units and the exit
+decision. If terrain displaces the late wave, inspect the observations
+and rerun with `--case rush --late-offset DX DY` in a new directory.
+These tests cover the decision to leave the opening. The native fallback
+uses ordinary Zerg production and has only a subset of the Racket threat
+detectors and follow-up builds. Ladder profiles still use Racket.
 
 ### Check an experimental native package
 

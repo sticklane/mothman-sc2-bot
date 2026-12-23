@@ -87,7 +87,22 @@ def run_match(
     recall=False,
     reserve=False,
     steady=False,
+    twelve_pool=False,
 ):
+    if type(twelve_pool) is not bool or (
+        twelve_pool
+        and (
+            race != "Zerg"
+            or opponent != "Protoss"
+            or not gas
+            or not expand
+            or cohesion
+            or models is not None
+        )
+    ):
+        raise ValueError(
+            "12 Pool requires ZvP with gas and expansion and no cohesion or model overrides"
+        )
     if type(steady) is not bool or (steady and waves is None):
         raise ValueError("steady requires siege waves")
     if type(reserve) is not bool or (reserve and waves is None):
@@ -188,6 +203,7 @@ def run_match(
         *(["--expand"] if expand else []),
         *(["--models"] if models is not None else []),
         *(["--cohesion"] if cohesion else []),
+        *(["--twelve-pool"] if twelve_pool else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -247,6 +263,7 @@ def run_match(
             ("expand", expand),
             ("neural", models is not None),
             ("cohesion", cohesion),
+            ("twelve_pool", twelve_pool),
         ):
             if value or key in report:
                 expected[key] = value
@@ -343,6 +360,7 @@ def main():
         action="store_true",
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
+    parser.add_argument("--twelve-pool", action="store_true")
     args = parser.parse_args()
     try:
         report = run_match(
@@ -361,6 +379,7 @@ def main():
             expand=args.expand,
             models=args.models,
             cohesion=args.cohesion,
+            twelve_pool=args.twelve_pool,
             detachment=args.detachment,
             study_from=args.study_from,
         )

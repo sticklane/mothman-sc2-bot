@@ -46,6 +46,43 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_pool_only_changes_host_and_requires_explicit_zvp(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            host, guest = reports()
+            host.update(
+                requested="Zerg",
+                race="Zerg",
+                expand=True,
+                cohesion=False,
+                twelve_pool=True,
+            )
+            guest.update(expand=True, cohesion=False, twelve_pool=False)
+            options = {
+                "host_race": "Zerg",
+                "host_twelve_pool": True,
+                "gas": True,
+                "expand": True,
+            }
+            with patch("native_duel.subprocess.run") as execute:
+                execute.return_value.stdout = lines(host, guest)
+                run_duel(binary, map_path, **options)
+                self.assertEqual(execute.call_args.args[0].count("--twelve-pool"), 1)
+                guest["twelve_pool"] = True
+                execute.return_value.stdout = lines(host, guest)
+                with self.assertRaises(ValueError):
+                    run_duel(binary, map_path, **options)
+                for bad in (
+                    {"host_race": "Terran"},
+                    {"guest_race": "Zerg"},
+                    {"gas": False},
+                    {"expand": False},
+                    {"cohesion": True},
+                ):
+                    with self.assertRaises(ValueError):
+                        run_duel(binary, map_path, **(options | bad))
+                self.assertEqual(execute.call_count, 2)
+
     def test_validate_rejects_wrong_slot_settings_or_missing_record(self):
         host, guest = reports()
         self.assertEqual(

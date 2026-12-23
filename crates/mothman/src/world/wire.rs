@@ -118,7 +118,15 @@ pub(super) struct PlayerCommon {
 }
 
 #[derive(Message)]
+pub(super) struct PlayerRaw {
+    #[prost(uint32, repeated, packed = "false", tag = "3")]
+    pub upgrades: Vec<u32>,
+}
+
+#[derive(Message)]
 pub(super) struct ObservationRaw {
+    #[prost(message, optional, tag = "1")]
+    pub player: Option<PlayerRaw>,
     #[prost(message, repeated, tag = "2")]
     pub units: Vec<Unit>,
     #[prost(message, optional, tag = "3")]
@@ -236,7 +244,21 @@ pub(super) enum Target {
 }
 
 #[derive(Message)]
+pub(super) struct Upgrade {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(uint32, tag = "3")]
+    pub minerals: u32,
+    #[prost(uint32, tag = "4")]
+    pub gas: u32,
+    #[prost(uint32, tag = "6")]
+    pub ability: u32,
+}
+
+#[derive(Message)]
 pub(super) struct ResponseData {
+    #[prost(message, repeated, tag = "3")]
+    pub upgrades: Vec<Upgrade>,
     #[prost(message, repeated, tag = "2")]
     pub units: Vec<UnitType>,
 }

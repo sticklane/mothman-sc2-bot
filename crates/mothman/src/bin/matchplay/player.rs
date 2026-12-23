@@ -12,8 +12,12 @@ mod macro_plan;
 mod natural;
 #[path = "operations.rs"]
 mod operations;
+#[path = "pool.rs"]
+mod pool;
 #[path = "study.rs"]
 mod study;
+#[path = "threats.rs"]
+mod threats;
 
 use mothman::{
     actions::Action,
@@ -33,6 +37,10 @@ use std::{collections::BTreeMap, env, error::Error, fs::File, io::Write};
 
 #[derive(Default, Serialize)]
 struct Stats {
+    cheese_launch: Option<serde_json::Value>,
+    pool_order: Option<serde_json::Value>,
+    speed_order: Option<u32>,
+    speed_complete: Option<u32>,
     first_contact: Option<u32>,
     first_army: Option<u32>,
     peak_army: usize,
@@ -67,6 +75,9 @@ struct Stats {
 impl Stats {
     fn record(&mut self, tick: u32, receipt: Admission) {
         match receipt {
+            Admission::Research(_) => {
+                self.speed_order.get_or_insert(tick);
+            }
             Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
             Admission::Gas { .. } => {
                 self.gas_orders += 1;
@@ -135,6 +146,7 @@ pub fn play(
         caps,
         limit,
         use_gas,
+        twelve_pool,
         expand,
         neural,
         cohesion,
@@ -160,6 +172,11 @@ pub fn play(
     let mut runtime = Runtime::new(caps)?;
     let mut game = mode.connect(port, &requested)?;
     let (map, data) = game.load()?;
+    let mut pool = if twelve_pool {
+        Some(pool::State::new(game.upgrade(66)?))
+    } else {
+        None
+    };
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.recall = recall;
     operations.reserve = reserve;
@@ -226,6 +243,22 @@ pub fn play(
         let mut frame =
             macro_plan::Frame::observe(&world, &data, race, use_gas, expand, occupancy.hidden)?;
         frame.shelter = shelter;
+        if let Some(state) = pool.as_mut() {
+            let danger = threats::observe(&world, &data, &map);
+            frame.opening =
+                state.update(&world, danger, &mut stats, frame.combat.units_per_command());
+            if let Some(cap) = state.worker_cap(&world, &data, stats.first_army.is_some()) {
+                frame.workers_wanted = frame
+                    .workers_wanted
+                    .min(cap.saturating_sub(occupancy.hidden));
+            }
+            state.configure(
+                &mut operations,
+                world.tick,
+                danger,
+                stats.cheese_launch.is_some(),
+            );
+        }
         let mut army = frame.combat.completed_tags().to_vec();
         if let Some(advanced) = &frame.advanced {
             let tags = advanced.completed_tags();
@@ -344,7 +377,15 @@ pub fn play(
                 .zip(batch.origins())
                 .zip(&ack.results)
             {
-                if recall && result.accepted() {
+                if twelve_pool
+                    && result.accepted()
+                    && origin.is_some_and(|o| o.source == operations::ARMY)
+                    && operations.is_wave_launch(action)
+                    && let Action::UnitCommand { tags, .. } = action
+                {
+                    stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
+                }
+                if (recall || twelve_pool) && result.accepted() {
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
                 if !result.accepted() {
@@ -384,6 +425,17 @@ pub fn play(
             {
                 planner.accepted(admitted[0].producer.0);
             }
+            if let Some(state) = pool.as_mut() {
+                match &receipt {
+                    Admission::Building(mothman::economy::OpeningBuilding::SpawningPool) => {
+                        stats.pool_order.get_or_insert_with(||json!({"tick":world.tick,"food_used":world.food_used,"live_drones":world.allies.values().filter(|u|u.kind==104 && u.health>0. && u.progress>=1.).count()}));
+                    }
+                    Admission::Research(_) => {
+                        state.research_accepted(admitted[0].producer.0, world.tick)
+                    }
+                    _ => {}
+                }
+            }
             stats.record(world.tick, receipt);
         }
         setup(&mut game, &world, &data)?;
@@ -398,6 +450,7 @@ pub fn play(
     }
     game.close()?;
     let mut report = json!({
+        "twelve_pool":twelve_pool, "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
         "gas":use_gas,"counterattack":counterattack,"detachment":detachment,

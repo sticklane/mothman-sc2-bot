@@ -178,6 +178,7 @@ pub struct World {
     pub enemies: HashMap<u64, Unit>,
     pub neutral: HashMap<u64, Unit>,
     pub effects: Vec<Effect>,
+    pub upgrades: Vec<u32>,
     pub dead_units: Vec<u64>,
     pub action_errors: Vec<ActionError>,
     pub score: Option<PlayerScore>,
@@ -229,6 +230,7 @@ impl World {
                     radius: effect.radius,
                 })
                 .collect(),
+            upgrades: raw.player.map_or_else(Vec::new, |p| p.upgrades),
             dead_units: raw.event.map_or_else(Vec::new, |event| event.dead_units),
             action_errors: response
                 .action_errors
@@ -389,6 +391,32 @@ pub struct Weapon {
 #[derive(Debug, Clone, Default)]
 pub struct UnitData {
     pub units: HashMap<u32, UnitType>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Upgrade {
+    pub id: u32,
+    pub ability: u32,
+    pub minerals: u32,
+    pub gas: u32,
+}
+
+impl Upgrade {
+    pub fn decode(bytes: &[u8], id: u32) -> Result<Self, DecodeError> {
+        let u = wire::Response::decode(bytes)?
+            .data
+            .ok_or(DecodeError::Missing("upgrade data"))?
+            .upgrades
+            .into_iter()
+            .find(|u| u.id == id && u.ability != 0 && (u.minerals > 0 || u.gas > 0))
+            .ok_or(DecodeError::Missing("paid upgrade"))?;
+        Ok(Self {
+            id,
+            ability: u.ability,
+            minerals: u.minerals,
+            gas: u.gas,
+        })
+    }
 }
 
 impl UnitData {
