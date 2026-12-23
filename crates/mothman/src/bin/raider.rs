@@ -114,7 +114,7 @@ impl Wave {
 }
 
 fn is_front_defender(kind: u32) -> bool {
-    matches!(kind, BURROWED_LURKER | 107 | 105 | 48 | 73 | 74 | 110)
+    matches!(kind, BURROWED_LURKER | 32 | 107 | 105 | 48 | 73 | 74 | 110)
 }
 
 impl Raid {
@@ -619,6 +619,8 @@ mod tests {
             assert!(raid.validate(16, "Zerg").is_err());
             raid.front.as_mut().unwrap()[1].ally = true;
         }
+        raid.front.as_mut().unwrap()[0].kind = 32;
+        assert!(raid.validate(16, "Zerg").is_ok());
         raid.front.as_mut().unwrap()[1].kind = 129;
         raid.front.as_mut().unwrap()[1].ally = false;
         assert!(raid.validate(16, "Zerg").is_err());

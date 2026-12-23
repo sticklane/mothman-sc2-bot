@@ -6,6 +6,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
+import artillery_drill
 from assault_study import frames, replay, score
 from construction_contact import construction
 from duel_review import lobby_seed
@@ -94,6 +95,8 @@ def supply_sites(name):
 
 def host_race(key, spec):
     name = key.split("-")[0]
+    if name in artillery_drill.CASES:
+        return "Terran"
     return HOME[name][0] if name in HOME else RACE[spec["front"][0]["kind"]]
 
 
@@ -120,7 +123,9 @@ def scenario(key, start=40):
             }
         )
 
-    if name in SUPPLY_CASES:
+    if name in artillery_drill.CASES:
+        artillery_drill.setup(name, place)
+    elif name in SUPPLY_CASES:
         for x, y in supply_sites(name):
             place(True, SUPPLY_CASES[name], 1, 176 - x, 172 - y)
         if name.endswith("raid"):
@@ -461,7 +466,6 @@ def review(path, limit=480, start=40, *, track_build=False):
     supply = name in SUPPLY_CASES
     spec = scenario(path.stem, start)
     raid = path.with_suffix(".raid")
-    kind = spec["front"][0]["kind"]
     if (
         json.loads(raid.read_bytes()) != spec
         or sha256(raid) != host["raid_sha256"]
@@ -493,10 +497,16 @@ def review(path, limit=480, start=40, *, track_build=False):
     samples = frames(host)
     expected = sum(w["count"] for w in spec["front"] if w["ally"])
     index = start // 4 + 1
-    existing = {u[0] for u in samples[index - 1]["units"]}
-    squad = {
-        u[0] for u in samples[index]["units"] if not u[1] and u[2] == kind
-    } - existing
+    metrics = {"lobby_seed": lobby_seed(host["replay_path"])}
+    if name in artillery_drill.CASES:
+        kind = 48
+        squad, metrics["artillery"] = artillery_drill.review(samples, spec, game, side)
+    else:
+        kind = spec["front"][0]["kind"]
+        existing = {u[0] for u in samples[index - 1]["units"]}
+        squad = {
+            u[0] for u in samples[index]["units"] if not u[1] and u[2] == kind
+        } - existing
     if len(squad) != expected:
         raise ValueError("missing friendly units after spawn")
     if supply:
@@ -508,7 +518,6 @@ def review(path, limit=480, start=40, *, track_build=False):
         actual_sites = {(u[3], u[4]) for u in samples[index]["units"] if u[0] in squad}
         if actual_sites != expected_sites:
             raise ValueError("SC2 displaced a supply drill blocker")
-    metrics = {"lobby_seed": lobby_seed(host["replay_path"])}
     if "shadow" in host:
         metrics["shadow"] = host["shadow"]
     if track_build or supply:

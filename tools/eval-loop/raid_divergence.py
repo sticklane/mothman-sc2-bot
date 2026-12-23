@@ -1,9 +1,10 @@
-"""Find where two recorded mineral line drills first diverged."""
+"""Find where two recorded raid or artillery drills first diverged."""
 
 import argparse
 import json
 from pathlib import Path
 
+import artillery_drill
 from assault_study import frames
 from reload_drill import RAIDS, front_center, location, review, scenario
 
@@ -60,7 +61,8 @@ def compare(left, right, spec):
 
 
 def compare_files(control, candidate):
-    if control.stem != candidate.stem or control.stem.split("-")[0] not in RAIDS:
+    cases = RAIDS | artillery_drill.CASES
+    if control.stem != candidate.stem or control.stem.split("-")[0] not in cases:
         raise ValueError("expected the same raid and spawn")
     paths = control, candidate
     hosts = [json.loads(p.read_bytes())["host"] for p in paths]

@@ -1107,6 +1107,32 @@ controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
 
+### Approach a screened Siege Tank
+
+These Acropolis drills use the Tank, screening Marine and two approaching
+Marines from loop 6960 of a local Mothman-TR versus Mothman-TC game.
+They start at full health and use the standard Terran policy. Support is
+synthetic. The opponent uses SC2 auto attacks.
+
+* `gunpair` adds two trailing Marines.
+* `gunopen` removes the Tank from that setup.
+* `gunrelief` adds two more Marines 128 loops after the first four.
+* `gunwave` sends twelve trailing Marines with the initial pair.
+
+Use `-se` for the recorded side and `-nw` for the mirror.
+
+```bash
+python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+  "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/guns" gunwave-se --shadow
+python3 -B tools/eval-loop/raid_divergence.py \
+  "$RUN/guns/control/gunwave-se.json" "$RUN/guns/candidate/gunwave-se.json"
+```
+
+Compare the Tank death loop, Marine losses, and charged events. The
+`artillery` report separates first player contact from visibility of the
+Tank's terrain cell. A lethal volley counts deaths credited to one
+deployed Tank in a single loop. Shots without kills are absent.
+
 ### Compare two builds on the same observations
 
 The seed sent to SC2 can differ from the seed recorded in a multiplayer
