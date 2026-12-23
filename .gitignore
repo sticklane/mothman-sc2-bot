@@ -41,3 +41,6 @@ ladder/.cache/init_probe/
 
 # Local builds of the Rust runtime
 crates/mothman/target/
+
+# Wire tests run from the test directory can emit local match telemetry.
+/tests/data/racket_native_match_telemetry.jsonl

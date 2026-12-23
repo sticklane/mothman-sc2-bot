@@ -11613,6 +11613,28 @@
                                            (equal? (sc2-raw-unit-command-unit-tags c) '(98211))))
                           l58-cmds-rec-home)))
 
+  ;; A lifted Marine cannot attack, but a squadmate can still fire at the same target.
+  (let ()
+    (define lifted (mk-l58-u 98221 48 1 56.0 55.0 #:hp 45.0 #:fly #t #:buffs '(5)))
+    (define released (mk-l58-u 98221 48 1 56.0 55.0 #:hp 45.0))
+    (define squadmate (mk-l58-u 98222 48 1 55.5 55.0 #:hp 45.0))
+    (define adept (mk-l58-u 98229 311 4 59.0 55.0 #:hp 70.0 #:buffs '(116)))
+    (define (attacks frame actors marine)
+      (for/list ([cmd (in-list
+                       (translate-bot-actions->sc2-raw-commands
+                        (list (list 'attack-unit actors 98229))
+                        (make-test-obs frame 200 100 (list marine squadmate adept))))]
+                 #:when (and (sc2-raw-unit-command? cmd)
+                             (= (sc2-raw-unit-command-ability-id cmd) 23)))
+        (list (sc2-raw-unit-command-target-unit-tag cmd)
+              (sc2-raw-unit-command-unit-tags cmd))))
+    (check-eqv "graviton-beam-prunes-lifted-marine-from-mixed-attack"
+               (attacks 6164 '(98221 98222) lifted) '((98229 (98222))))
+    (check-eqv "graviton-beam-withholds-attack-when-no-actor-remains"
+               (attacks 6168 '(98221) lifted) '())
+    (check-eqv "graviton-beam-release-restores-marine-attack"
+               (attacks 6172 '(98221) released) '((98229 (98221)))))
+
   ;; (16e + 16f) SCV Repair damaged-only guard (`28:TooMuchLife`) & Nexus Energy Recharge `4126` (`<=15t`, `>=50e`)
   (define l58-scv1    (mk-l58-u 98301 45 1 30.0 30.0 #:hp 45.0   #:hp-max 45.0   #:en 0.0 #:en-max 0.0))
   (define l58-scv2    (mk-l58-u 98302 45 1 31.0 30.0 #:hp 45.0   #:hp-max 45.0   #:en 0.0 #:en-max 0.0))
