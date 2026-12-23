@@ -94,6 +94,19 @@ def stalled_workers(line, count, lost):
     return text
 
 
+def deliveries(end, kind, miners):
+    evidence = end.get(kind + "_deposits")
+    if not isinstance(evidence, dict) or not miners:
+        return ""
+    n, loads = evidence.get("workers"), evidence.get("loads")
+    if (type(n) is not int or type(loads) is not int or not 0 <= n <= miners
+            or loads < n or bool(n) != bool(loads)):
+        return ""
+    if not n:
+        return " · no delivery confirmed"
+    return f" · {n} delivered ({loads} {'load' if loads == 1 else 'loads'})"
+
+
 def mining_start(row, workers):
     setup = row.get("two_base_setup")
     if isinstance(setup, dict):
@@ -118,6 +131,7 @@ def mining_start(row, workers):
                 if (type(miners) is int and type(loads) is int and 0 <= miners <= count
                         and miners <= loads and bool(miners) == bool(loads)):
                     details += f" · {miners} picked up minerals here ({loads} loads)"
+                    details += deliveries(end, "local", miners)
             pickup = end.get("transfer_pickups") if isinstance(end, dict) else None
             if isinstance(pickup, dict):
                 n, left = pickup.get("workers"), pickup.get("surviving")
@@ -125,6 +139,7 @@ def mining_start(row, workers):
                     details += f" · {n} picked up minerals at the other base"
                     if left < n:
                         details += f" ({left} survived)"
+                    details += deliveries(end, "transfer", n)
             if type(lost) is int and 0 <= lost <= count:
                 details += stalled_workers(end, count, lost)
             parts.append(f"{site.capitalize()} · {details}")
@@ -209,5 +224,5 @@ def panel(rows):
             f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost{income_a}</td><td>{escape(after)} · {b} of {n} lost{income_b}</td></tr>"
         )
     return f"""<h3>What did it cost to defend the mineral line?</h3>
-    <p>Check that both runs started with the same number of workers mining at a standard base. Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce. Damage during a pause counts only between two idle observations after a move.</p>
+    <p>Check that both runs started with the same number of workers mining at a standard base. Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders. A delivery requires a new load returned to a live town hall and a rise in collected minerals. Damage during a pause counts only between two idle observations after a move.</p>
     <table><thead><tr><th>Defense</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(output)}</tbody></table>"""

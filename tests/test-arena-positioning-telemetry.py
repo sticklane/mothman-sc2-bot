@@ -709,7 +709,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
     def test_worker_drills_outlast_debug_casualties_even_after_delayed_clear(self):
         ready = self.arena.duel_setup_ready
         for mode in ("fights", "p2_breach", "p2_raid_secondary"):
-            spec = types.SimpleNamespace(home_workers=True, two_base_setup_loop=0,
+            spec = types.SimpleNamespace(home_workers=True, two_base_setup_loop=0, p1_natural_units=[],
                                          p2_natural_withdraw=False, fights=[], p2_breach=None)
             setattr(spec, mode, True)
             state = {"phase_start_loop": 4, "p2_clear_ok": True}
@@ -725,7 +725,7 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
 
     def test_combat_only_keeps_existing_setup_timing(self):
         state = {"phase_start_loop": 4, "p2_clear_ok": True}
-        spec = types.SimpleNamespace(home_workers=False, two_base_setup_loop=0,
+        spec = types.SimpleNamespace(home_workers=False, two_base_setup_loop=0, p1_natural_units=[],
                                      p2_natural_withdraw=False, fights=[1], p2_breach=None)
         self.assertFalse(self.arena.duel_setup_ready(spec, state, 16, []))
         self.assertTrue(self.arena.duel_setup_ready(spec, state, 20, []))

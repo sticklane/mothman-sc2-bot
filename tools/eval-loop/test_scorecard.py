@@ -142,6 +142,13 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("15 picked up minerals here (56 loads)", mining_start(row, 34))
         row["two_base"]["main"]["transfer_pickups"] = {"workers": 3, "surviving": 0}
         self.assertIn("3 picked up minerals at the other base (0 survived)", mining_start(row, 34))
+        self.assertNotIn("delivered", mining_start(row, 34))
+        row["two_base"]["main"]["transfer_deposits"] = dict(workers=0, loads=0)
+        row["two_base"]["natural"]["local_deposits"] = dict(workers=14, loads=51)
+        self.assertIn("no delivery confirmed", mining_start(row, 34))
+        self.assertIn("14 delivered (51 loads)", mining_start(row, 34))
+        row["two_base"]["natural"]["local_deposits"]["workers"] = 16
+        self.assertNotIn("delivered", mining_start(row, 34))
         self.assertIn("all starting workers lost", mining_start(row, 34))
         self.assertIn("1 lost", mining_start(row, 34))
         self.assertIn("Main · 18 of 18", mining_start(row, 34))

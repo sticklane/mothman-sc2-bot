@@ -3059,6 +3059,10 @@ class TwoBaseDefense:
         self.empty_workers = set()
         self.local_miners = {key: set() for key in self.centers}
         self.transfer_pickups = {key: {} for key in self.centers}
+        self.cargo = {}
+        self.last_income_sample = None
+        self.delivery_samples = 0
+        self.deposits = {key: {"local": {}, "transfer": {}} for key in self.centers}
         self.moving_workers = set()
         self.open_pauses = {}
         self.worker_pauses = {key: [] for key in self.centers}
@@ -3384,7 +3388,7 @@ class TwoBaseDefense:
                     event["first_drop_loop"] = elapsed
         self.open_pauses[tag] = event, hp
 
-    def observe(self, workers, elapsed, allies=()):
+    def observe(self, workers, elapsed, allies=(), *, raw=(), minerals=None, step=None):
         # Count observed cooldown rises by starting line. Attack commands
         # can be cancelled, and a cooldown rise does not prove a hit.
         current = {}
@@ -3401,6 +3405,20 @@ class TwoBaseDefense:
         self.samples += 1
         by_tag = {u.tag: u for u in workers}
         empty = {w.tag for w in workers if not CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)}
+        # A pickup only earns income after a worker returns the load. Keep
+        # the pickup site until the worker disappears or loses its cargo.
+        previous = self.last_income_sample
+        self.last_income_sample = (elapsed, minerals) if minerals is not None else None
+        continuous = previous and minerals is not None and elapsed - previous[0] == step
+        if continuous:
+            self.delivery_samples += 1
+        else:
+            self.cargo.clear()
+        # A score increase corroborates the frame, never one worker's yield.
+        halls = {}
+        if continuous and minerals > previous[1] and self.cargo:
+            halls = {h.tag: h for h in raw if h.alliance == 1 and h.unit_type in TOWNHALL_IDS
+                     and not h.is_flying and h.build_progress >= 1 and h.health > 0}
         for key, cohort in self.cohorts.items():
             windows = self.windows.setdefault(key, {})
             counts = windows.setdefault(start, Counter())
@@ -3412,11 +3430,27 @@ class TwoBaseDefense:
                 if worker is not None and tag in self.empty_workers and tag not in empty:
                     site = self.nearest(worker)
                     if any(math.dist((worker.pos.x, worker.pos.y), xy) <= 3 for xy in self.patches[site]):
+                        if continuous:
+                            self.cargo[tag] = (site, None)
                         if site == key:
                             self.local_miners[key].add(tag)
                             counts["local_pickups"] += 1
                         else:
                             self.transfer_pickups[key].setdefault(tag, elapsed)
+                if tag in self.cargo:
+                    site, target = self.cargo.pop(tag)
+                    if worker is not None and tag not in empty:
+                        order = worker.orders[0] if worker.orders else None
+                        returning = order and order.ability_id in (296, 299, 1184, 3667)
+                        self.cargo[tag] = (site, getattr(order, "target_unit_tag", None) if returning else None)
+                    elif worker is not None and target in halls:
+                        hall = halls[target]
+                        # Allow the 5x5 hall footprint and one step of movement.
+                        if (math.dist(self.centers[site], (hall.pos.x, hall.pos.y)) < 1
+                                and math.dist((worker.pos.x, worker.pos.y), (hall.pos.x, hall.pos.y)) <= 4):
+                            kind = "local" if site == key else "transfer"
+                            record = self.deposits[key][kind].setdefault(tag, [elapsed, 0])
+                            record[1] += 1
                 if worker is None:
                     counts["absent"] += 1
                 elif not worker.orders:
@@ -3454,6 +3488,13 @@ class TwoBaseDefense:
                     for start, counts in self.windows.get(key, {}).items()
                 ],
             }
+            if self.delivery_samples:
+                for kind, deliveries in self.deposits[key].items():
+                    stats[key][kind + "_deposits"] = {
+                        "workers": len(deliveries),
+                        "loads": sum(n for _, n in deliveries.values()),
+                        "first_loop": min((t for t, _ in deliveries.values()), default=None),
+                    }
         errors = list(self.errors)
         if not self.samples:
             errors.append("missing mining observations")
@@ -3738,6 +3779,10 @@ def duel_setup_ready(scen, state, loop, remaining):
     earliest = state["phase_start_loop"] + 4
     if scen:
         earliest = max(earliest, scen.two_base_setup_loop)
+        # Two working lines cannot exist during the first 15 seconds.
+        # Wait out the opening assignment lock before spawning either line.
+        if scen.p1_natural_units:
+            earliest = max(earliest, math.floor(15 * 22.4) + 1)
         if scen.p2_natural_withdraw or scen.fights or scen.p2_breach:
             # Both controllers clear asynchronously. Align short combat starts.
             earliest = max(earliest, 20)
@@ -11028,7 +11073,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["econ_seen_worker_tags"].update(cur_wtags)
                                                 dstate["econ_cur_worker_tags"] = cur_wtags
                                                 if dstate.get("dual"):
-                                                    dstate["dual"].observe(cur_ws, gl - dstate["fight_start_loop"], p1u)
+                                                    dstate["dual"].observe(
+                                                        cur_ws, gl - dstate["fight_start_loop"], p1u,
+                                                        raw=obs.raw_data.units, step=args.step_size,
+                                                        minerals=dstate["econ_cur_minerals"] if obs.HasField("score") else None)
                                                     dstate["dual"].observe_halls(obs.raw_data.units, obs.raw_data.event.dead_units,
                                                                                  gl - dstate["fight_start_loop"])
                                                     dstate["dual"].evidence(obs.raw_data.units, cur_ws,

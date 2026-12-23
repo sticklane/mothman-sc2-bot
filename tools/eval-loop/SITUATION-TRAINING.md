@@ -315,6 +315,14 @@ The first two comparisons reuse controls. Their matched subsets differ. Keep the
 
 ## Two bases under attack
 
+### Check when mining actually restarts
+
+Start both sides of a two-base comparison with the same arena runner. The runner waits until the first 15 seconds have passed before spawning workers. The bot protects its initial patch assignments through loop 336. Running two mature lines during the opening can make a returning worker wait for that lock to expire. A later configured setup still takes precedence. Compare actual release loops, mining orders and positions. Keep earlier runs separate.
+
+For each starting workforce, compare local and transferred workers in the two_base results. A pickup means a worker gained mineral cargo near the patches. A delivery requires consecutive observations of that load through a Return order targeting the working hall at the pickup site, then an empty worker beside that hall as collected minerals increase. The first_loop values are measured from combat release. A missing worker, a gap in observations or an unknown return target can hide a real delivery. Keep the game score for total mineral income. Older captures can lack delivery counts.
+
+In the Dec 22 guarded crossing check, all workers started mining. Stopping one empty Probe at a full natural after combat release exposed a failure to choose another patch when the path to the vacant main was guarded. With the change the Probe delivered four local loads during the 25-second exercise. Both builds delivered three at the main with the crossing clear. This controlled check is separate from the ordinary raid pool. See checks/guarded-1842/report.md for the matched captures and limitations.
+
 ### Why this is the next experiment
 
 In the Dec 18 study `checks/situation-study-2iw7b4ek`, 1,248 of 1,673 visits across 39 local games had a new type or detail. The same ten batches added detailed matches for only five ladder defenses with concurrent activity. In the full local history, just 46 of 2,122 such ladder visits had a detailed match and nine had matches in two or more batches. High novelty alone would give us little reason to practice this common weakness.
@@ -568,7 +576,7 @@ done
 
 The two bot snapshots differ only in `lib/tactics/squad-micro.rkt`. Both use the same test runner. The original warmup let workers switch patches before the attack. Even with the same spawn and setup loop, two of the three previous current-bot comparisons had different worker positions. Treat the earlier 24 versus 23 worker total as a diagnostic only.
 
-The new runner waits until at least loop 20 to spawn workers in a fresh two-base drill. It gives them eight loops to start mining, as in the withdrawal drills. It records each worker's position, active ability and target coordinates at setup. Comparing these fields excludes unequal starts even when the clock matches. With a 48-loop warmup all eight pairs from seeds 5207729 through 5207732 failed this check. With eight loops, six of eight pairs from 5207733 through 5207736 passed. Do not pool results from different warmups.
+That experiment waited until at least loop 20 to spawn workers in a fresh two-base drill. It gave them eight loops to start mining, as in the withdrawal drills. The runner records each worker's position, active ability and target coordinates at setup. Comparing these fields excludes unequal starts even when the clock matches. With a 48-loop warmup all eight pairs from seeds 5207729 through 5207732 failed this check. With eight loops, six of eight pairs from 5207733 through 5207736 passed. Do not pool results from different warmups.
 
 **What changed in the fights**
 

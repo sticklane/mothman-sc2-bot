@@ -134,6 +134,18 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(replace(dual, id=shelter.id, description=shelter.description,
                                  p2_natural_units=[]), shelter)
 
+    def test_two_lines_start_after_the_opening_split_and_respect_later_schedules(self):
+        ready = arena.duel_setup_ready
+        for spec in (self.spec, replace(self.spec, p2_natural_units=[])):
+            state = {"phase_start_loop": 4, "p2_clear_ok": True}
+            self.assertFalse(ready(spec, state, 336, []))
+            self.assertTrue(ready(spec, state, 340, []))
+            late = replace(spec, two_base_setup_loop=2700)
+            self.assertFalse(ready(late, state, 2696, []))
+            self.assertTrue(ready(late, state, 2700, []))
+            state["p2_clear_ok"] = False
+            self.assertFalse(ready(spec, state, 2704, []))
+
     def test_only_shelter_can_leave_the_natural_unopposed(self):
         empty = replace(self.spec, p2_natural_units=[])
         self.assertTrue(arena.validate_scenarios([empty]))
@@ -211,6 +223,61 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(lines["main"]["local_pickups"], {"workers": 1, "loads": 2})
         self.assertEqual([w["local_pickups"] for w in lines["main"]["worker_samples"]], [1, 1])
         self.assertEqual(lines["natural"]["local_pickups"], {"workers": 0, "loads": 0})
+
+    def sample_income(self, elapsed, minerals=0, workers=None):
+        for hall in self.halls:
+            hall.is_flying, hall.health, hall.build_progress = False, 1000, 1
+        self.drill.observe(self.workers if workers is None else workers, elapsed,
+                           raw=self.halls, minerals=minerals, step=4)
+
+    def test_only_fresh_loads_delivered_to_the_mining_hall_count(self):
+        self.start()
+        local, transfer, stale = self.workers[:3]
+        stale.buff_ids = [271]
+        stale.orders = [NS(ability_id=296, target_unit_tag=50)]
+        self.sample_income(0)
+        for tick in (4, 12):
+            local.pos.x, transfer.pos.x = -6, 31
+            local.buff_ids, transfer.buff_ids = [271], [272]
+            local.orders = [NS(ability_id=299, target_unit_tag=50)]
+            transfer.orders = [NS(ability_id=1184, target_unit_tag=51)]
+            self.sample_income(tick, tick - 4)
+            local.pos.x, transfer.pos.x, stale.pos.x = -3, 28, -3
+            local.buff_ids = transfer.buff_ids = stale.buff_ids = []
+            self.sample_income(tick + 4, tick + 4)
+        result = self.drill.report(set(range(32)))["two_base"]
+        for kind in ("local_deposits", "transfer_deposits"):
+            self.assertEqual(result["main"][kind], dict(workers=1, loads=2, first_loop=8))
+            self.assertEqual(result["natural"][kind], dict(workers=0, loads=0, first_loop=None))
+
+    def test_cargo_disappearing_without_a_verified_return_is_not_income(self):
+        self.start()
+        absent, wrong, far, stopped, unconfirmed, enemy, missed, lost = self.workers[:8]
+        self.sample_income(0)
+        for w in self.workers[:8]:
+            w.buff_ids = [271]
+            w.orders = [NS(ability_id=3667, target_unit_tag=50)]
+        wrong.orders = [NS(ability_id=3667, target_unit_tag=51)]
+        stopped.orders = []
+        enemy.pos.x = 32
+        enemy.orders = [NS(ability_id=3667, target_unit_tag=51)]
+        self.sample_income(4)
+        for w in (absent, wrong, far, stopped, enemy):
+            w.buff_ids = []
+        far.pos.x, enemy.pos.x = -7, 28
+        self.halls[1].alliance = 4
+        self.sample_income(8, 5, self.workers[1:])
+        unconfirmed.buff_ids = []
+        self.sample_income(12, 5)
+        lost.buff_ids = []
+        self.halls.clear()
+        self.sample_income(16, 10)
+        self.halls.append(unit(50, "nexus", 0))
+        missed.buff_ids = []
+        self.sample_income(24, 15)
+        stats = self.drill.report(set(range(32)))["two_base"]["main"]
+        self.assertEqual(stats["local_deposits"]["loads"], 0)
+        self.assertEqual(stats["transfer_deposits"]["loads"], 0)
 
     def test_a_second_line_or_replacements_cannot_mask_a_wipe(self):
         self.start()
