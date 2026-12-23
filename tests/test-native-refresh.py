@@ -1,0 +1,177 @@
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import native_refresh as refresh
+
+
+class RefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.plan = json.loads((refresh.DIRECTORY / "plan.json").read_bytes())
+        self.action = "refresh-" + self.plan["source"][:12]
+        self.revert = self.action.replace("refresh-", "restore-")
+        self.bots = {
+            n: {
+                "id": i,
+                "name": n,
+                "type": "cpplinux",
+                "user": 3871,
+                "plays_race": {"label": n[8].replace("X", "R")},
+                "bot_zip_updated": "initial",
+                "bot_zip_md5hash": self.plan["previous"][n]["md5"],
+            }
+            for n, i in refresh.SLOTS.items()
+        }
+        self.inactive = set()
+        self.calls = []
+
+    def get(self, path):
+        if path.startswith("bots/?"):
+            rows = list(self.bots.values())
+        else:
+            bot = int(path.split("bot=")[1].split("&")[0])
+            rows = [{"bot": bot, "competition": 38, "active": bot not in self.inactive}]
+        return {"next": None, "count": len(rows), "results": rows}
+
+    def upload(self, number, path):
+        self.assertEqual(number, refresh.RUST[path.stem])
+        self.calls.append(number)
+        bot = self.bots[path.stem]
+        bot["bot_zip_updated"] = str(len(self.calls))
+        bot["bot_zip_md5hash"] = refresh.fingerprint(path)["md5"]
+
+    def publish(self, action=None, upload=None):
+        refresh.publish(
+            refresh.DIRECTORY, action or self.action, self.get, upload or self.upload
+        )
+
+    def test_resume_and_rollback_only_update_the_eight_rust_slots(self):
+        def interrupted(number, path):
+            self.upload(number, path)
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.publish(upload=interrupted)
+        self.publish()
+        self.publish()
+        self.assertCountEqual(self.calls, refresh.RUST.values())
+        self.publish(self.revert)
+        self.assertEqual(len(self.calls), 16)
+        for name, bot in self.bots.items():
+            self.assertEqual(bot["bot_zip_md5hash"], self.plan["previous"][name]["md5"])
+
+    def test_preflight_refuses_unknown_versions_and_inactive_rush(self):
+        self.inactive.add(1605)
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.inactive.clear()
+        self.bots["Mothman-ZC"]["bot_zip_md5hash"] = "0" * 32
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.assertFalse(self.calls)
+
+    def test_drift_after_upload_prevents_second_write(self):
+        def drift(number, path):
+            self.upload(number, path)
+            self.bots["Mothman-P2"]["bot_zip_updated"] = "changed"
+
+        with self.assertRaisesRegex(ValueError, "Roster mismatch"):
+            self.publish(upload=drift)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_bad_revision_or_missing_rollback_stops_before_upload(self):
+        with self.assertRaises(ValueError):
+            self.publish("refresh-stale")
+        (self.root / "plan.json").write_text(json.dumps(self.plan))
+        with self.assertRaises(ValueError):
+            refresh.publish(self.root, self.action, self.get, self.upload)
+        self.assertFalse(self.calls)
+
+    def test_sync_preserves_benchmark_and_racket_sources(self):
+        prior = {n: self.bots[n]["bot_zip_md5hash"] for n in refresh.ROSTER}
+        reference = {
+            "md5": prior,
+            "uploads": dict.fromkeys(prior, "initial"),
+            "snapshot": "fixed",
+            "racket_sources": {"Mothman-X": "racket"},
+        }
+        file = self.root / "reference.json"
+        file.write_text(json.dumps(reference))
+        self.publish()
+        ratings = {
+            "competition_id": 38,
+            "bots": [
+                {
+                    "name": n,
+                    "id": b["id"],
+                    "md5": b["bot_zip_md5hash"],
+                    "updated": b["bot_zip_updated"],
+                    "active": True,
+                }
+                for n, b in self.bots.items()
+            ],
+        }
+        refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+        updated = json.loads(file.read_bytes())
+        self.assertEqual(updated["snapshot"], "fixed")
+        self.assertEqual(updated["racket_sources"], reference["racket_sources"])
+        self.assertEqual(updated["md5"].keys(), prior.keys())
+        self.assertEqual(
+            updated["md5"]["Mothman-Z"], self.bots["Mothman-Z"]["bot_zip_md5hash"]
+        )
+        ratings["bots"].pop()
+        with self.assertRaises(ValueError):
+            refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+
+    def test_dispatch_never_requests_games_or_modifies_bot_data(self):
+        workflow = refresh.ROOT / ".github/workflows/deploy-aiarena.yml"
+        script = self.root / "workflow.py"
+        script.write_text(
+            textwrap.dedent(
+                workflow.read_text()
+                .split("python3 - <<'PY'\n", 1)[1]
+                .rsplit("\n          PY", 1)[0]
+            )
+        )
+
+        def curl(command, **kwargs):
+            endpoint = command[-1].split("/api/")[1]
+            if "PATCH" in command:
+                self.assertNotIn("bot_data_enabled=true", command)
+                number = int(endpoint.split("/")[1])
+                path = Path(next(s[9:] for s in command if s.startswith("bot_zip=@")))
+                self.upload(number, path)
+                return subprocess.CompletedProcess(command, 28, "000")
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps(self.get(endpoint)) + "\n200"
+            )
+
+        with (
+            patch.dict(
+                os.environ,
+                EVENT_NAME="workflow_dispatch",
+                GITHUB_REF="refs/heads/main",
+                NATIVE_ACTION=self.action,
+                AIARENA_API_TOKEN="fixture",
+            ),
+            patch("subprocess.run", side_effect=curl),
+            self.assertRaises(SystemExit) as exited,
+        ):
+            runpy.run_path(str(script), run_name="__main__")
+        self.assertEqual(exited.exception.code, 0)
+        self.assertCountEqual(self.calls, refresh.RUST.values())
+
+
+if __name__ == "__main__":
+    unittest.main()

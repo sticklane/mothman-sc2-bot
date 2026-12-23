@@ -120,18 +120,19 @@ def mutation(data, field):
 
 
 def verify_archive(path, name):
-    race = native_archive.RACES[name[:-1]]
-    profile = native_archive.RUSH_PROFILE
-    config = {
-        "BotName": name,
-        "BotRace": race,
-        "BotPath": name,
-        "CheeseMode": True,
-        "CheeseProfile": profile,
-    }
+    rush = name in RUSH_RACES
+    race = native_archive.RACES[name[:-1] if rush else name]
+    config = {"BotName": name, "BotRace": race, "BotPath": name}
+    if rush:
+        config.update(CheeseMode=True, CheeseProfile=native_archive.RUSH_PROFILE)
+        policy = RUSH_POLICY
+    else:
+        policy = native_archive.standard_policy(
+            race, gas=True, expand=True, support_tech=True, wait_for_support=True
+        )
     expected = {name, "matchplay", "native_manifest.json", *native_archive.CONFIG_NAMES}
     if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError(f"Expected a regular rush archive for {name}")
+        raise ValueError(f"Expected a regular native archive for {name}")
     package = path.read_bytes()
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
         entries = archive.infolist()
@@ -158,11 +159,12 @@ def verify_archive(path, name):
             or manifest.get("format_version") != 1
             or manifest.get("name") != name
             or manifest.get("race") != race
-            or manifest.get("cheese_mode") is not True
-            or manifest.get("cheese_profile") != profile
-            or manifest.get("policy") != RUSH_POLICY
+            or manifest.get("cheese_mode", False) is not rush
+            or manifest.get("cheese_profile") != config.get("CheeseProfile")
+            or manifest.get("policy") != policy
             or any(value is not True for value in manifest["policy"].values())
-            or "ladder_bot_id" in manifest
+            or (rush and "ladder_bot_id" in manifest)
+            or (not rush and manifest.get("ladder_bot_id") != ROSTER[name])
         ):
             raise ValueError(f"Invalid registration metadata for {name}")
         fairplay, caps = native_archive.load_caps(native_archive.FAIRPLAY_SOURCE, race)
@@ -173,7 +175,7 @@ def verify_archive(path, name):
         ):
             raise ValueError(f"Unexpected fairplay caps for {name}")
         manifest["caps"] = expected_caps
-        manifest["policy"] = RUSH_POLICY
+        manifest["policy"] = policy
         if archive.read(name) != native_archive.launcher(
             manifest, config_data, manifest_data
         ):

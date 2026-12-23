@@ -1,0 +1,266 @@
+"""Refresh the eight existing Rust entries while keeping the Racket controls fixed."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+from tools.native_deploy import ROOT, ROSTER
+from tools.native_register import OWNER, is_active, page, verify_archive
+from tools.native_rollout import V1_SLOTS
+
+RUSH = {f"Mothman-{race}R": 1602 + i for i, race in enumerate("ZTPX")}
+SLOTS = ROSTER | RUSH
+RUST = {name: bot for bot, (name, _) in V1_SLOTS.items()} | RUSH
+CONTROLS = SLOTS.keys() - RUST.keys()
+DIRECTORY = ROOT / "ladder/refresh"
+
+
+def fingerprint(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing regular package {path}")
+    data = path.read_bytes()
+    return {
+        "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def snapshot(ratings):
+    bots = {b["name"]: b for b in ratings["bots"]}
+    if (
+        ratings["competition_id"] != 38
+        or len(ratings["bots"]) != len(SLOTS)
+        or bots.keys() != SLOTS.keys()
+        or any(
+            b["id"] != SLOTS[n]
+            or b["active"] is not True
+            or not b["updated"]
+            or not re.fullmatch("[0-9a-f]{32}", b["md5"])
+            for n, b in bots.items()
+        )
+    ):
+        raise ValueError("Expected the sixteen active competition 38 slots")
+    return bots
+
+
+def check_matches(results, expected):
+    sys.path.insert(0, str(ROOT / "tools/eval-loop"))
+    from native_round_robin import review_match
+
+    if results["mothman_mode"] != "zip" or results["archive_sha256"] != expected:
+        raise ValueError("Match archives differ from the staged packages")
+    seen = set()
+    for row in results["matches"]:
+        name = row["bot1"]
+        rush = name in RUSH
+        opponent = name[:-1] + "C" if rush else name + "2"
+        report = row["our_telemetry"]
+        if (
+            name not in RUST
+            or name in seen
+            or row["bot2"] != opponent
+            or row["exit_code"] != 0
+            or row["timed_out"]
+            or row["raw_result"] not in ("Tie", "Player1Win", "Player2Win")
+            or report.get("rush_goal", False) is not rush
+            or not report["stats"]["charged_events"]
+            or report["stats"]["rejected"]
+            or not 0 <= row["game_steps"] - report["end_tick"] < 4
+            or (row["raw_result"] == "Tie" and row["game_steps"] < 8064)
+            or report["result"] not in ("Limit", "Victory", "Defeat", "Tie")
+        ):
+            raise ValueError(f"Unverified paired match for {name}")
+        task = {"bot": name, "opponent": opponent, "map": row["map"]}
+        review_match(
+            Path(results["run_dir"]).resolve(), task, row, results["max_game_time"]
+        )
+        if report["stats"]["delayed_errors"]:
+            print(name, "delayed actions", report["stats"]["delayed_errors"])
+        seen.add(name)
+    if seen != RUST.keys():
+        raise ValueError("Missing matched Rust packages")
+
+
+def stage(source, ratings, before, after, results, destination):
+    if not re.fullmatch("[0-9a-f]{40}", source):
+        raise ValueError("Supply the full tested source revision")
+    bots = snapshot(ratings)
+    old = {n: fingerprint(before / f"{n}.zip") for n in SLOTS}
+    new = {n: fingerprint(after / f"{n}.zip") for n in SLOTS}
+    for name, bot in bots.items():
+        if old[name]["md5"] != bot["md5"] or (
+            name in CONTROLS and old[name] != new[name]
+        ):
+            raise ValueError(f"Unexpected baseline or changed control {name}")
+    check_matches(results, {n: item["sha256"] for n, item in new.items()})
+    destination.mkdir()
+    for group, directory in (("previous", before), ("candidate", after)):
+        (destination / group).mkdir()
+        for name in RUST:
+            shutil.copyfile(
+                directory / f"{name}.zip", destination / group / f"{name}.zip"
+            )
+    plan = {"source": source, "previous": old, "candidate": new}
+    (destination / "plan.json").write_text(
+        json.dumps(plan, sort_keys=True, indent=2) + "\n"
+    )
+    action = "refresh-" + source[:12]
+    select(destination, action, smoke=True)
+    print(action)
+
+
+def select(folder, action, *, smoke=False):
+    plan = json.loads((folder / "plan.json").read_bytes())
+    source = plan["source"]
+    if not re.fullmatch("[0-9a-f]{40}", source) or action not in {
+        "refresh-" + source[:12],
+        "restore-" + source[:12],
+    }:
+        raise ValueError("Expected the staged Rust release revision")
+    previous, candidate = plan["previous"], plan["candidate"]
+    for group in (previous, candidate):
+        if group.keys() != SLOTS.keys() or any(
+            not re.fullmatch("[0-9a-f]{32}", pin["md5"])
+            or not re.fullmatch("[0-9a-f]{64}", pin["sha256"])
+            for pin in group.values()
+        ):
+            raise ValueError("Incomplete release fingerprints")
+    if any(previous[n] != candidate[n] for n in CONTROLS):
+        raise ValueError("Refresh would change a Racket control")
+    binaries = set()
+    for name in RUST:
+        manifests = []
+        for group in ("previous", "candidate"):
+            path = folder / group / f"{name}.zip"
+            if path.parent.is_symlink() or fingerprint(path) != plan[group][name]:
+                raise ValueError(f"Unpinned {group} archive for {name}")
+            if smoke:
+                verify_archive(path, name)
+            with zipfile.ZipFile(path) as z:
+                manifest = json.loads(z.read("native_manifest.json"))
+            binary = manifest.pop("matchplay_sha256")
+            if group == "candidate":
+                binaries.add(binary)
+            manifests.append(manifest)
+        if manifests[0] != manifests[1]:
+            raise ValueError(f"Refresh changed the profile of {name}")
+    if len(binaries) != 1:
+        raise ValueError("Expected one shared candidate executable")
+    rollback = action.startswith("restore-")
+    paths = {
+        n: folder / ("previous" if rollback else "candidate") / f"{n}.zip" for n in RUST
+    }
+    old, new = ({n: group[n]["md5"] for n in SLOTS} for group in (previous, candidate))
+    return (new, old, paths) if rollback else (old, new, paths)
+
+
+def live(get, *, participation):
+    rows = {}
+    for bot in page(get, f"bots/?user={OWNER}&limit=100"):
+        name, number = bot["name"], bot["id"]
+        if name not in SLOTS and number not in SLOTS.values():
+            continue
+        race = name[len("Mothman-")].replace("X", "R")
+        if (
+            SLOTS.get(name) != number
+            or name in rows
+            or bot.get("user") != OWNER
+            or bot["type"] != "cpplinux"
+            or bot["plays_race"]["label"] != race
+            or not bot["bot_zip_updated"]
+            or (participation and not is_active(get, number))
+        ):
+            raise ValueError(f"Unexpected live identity or inactive slot {name}")
+        rows[name] = bot["bot_zip_md5hash"], bot["bot_zip_updated"]
+    if rows.keys() != SLOTS.keys():
+        raise ValueError("Incomplete owner roster")
+    return rows
+
+
+def publish(folder, action, get, upload):
+    old, new, paths = select(folder, action)
+    current = live(get, participation=True)
+    # An interrupted release can leave either pinned version in each Rust slot.
+    for name, (digest, _) in current.items():
+        if digest not in (old[name], new[name]):
+            raise ValueError(f"Unknown live version of {name}")
+    for name, path in paths.items():
+        if current[name][0] == new[name]:
+            continue
+        upload(RUST[name], path)
+        observed = live(get, participation=False)
+        if observed[name][0] != new[name] or any(
+            observed[n] != current[n] for n in SLOTS if n != name
+        ):
+            raise ValueError(f"Roster mismatch after updating {name}")
+        current = observed
+        print("Verified", name, *current[name], flush=True)
+    if live(get, participation=True) != current:
+        raise ValueError("Roster changed during final readback")
+    print("Verified all 16 entries active and all eight Racket controls unchanged")
+
+
+def sync(folder, action, ratings, state):
+    old, new, _ = select(folder, action)
+    observed = snapshot(ratings)
+    if any(observed[n]["md5"] != new[n] for n in SLOTS):
+        raise ValueError("Readback does not match the requested release")
+    # The Racket release service owns a 12-slot reference. The full 16-slot
+    # snapshot remains in ratings. Do not move its benchmark or source pins.
+    with (state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (state / "pending.json").exists():
+            raise ValueError("Finish the pending release first")
+        ref = state / "reference.json"
+        current = json.loads(ref.read_bytes())
+        if current["md5"] not in [
+            {n: hashes[n] for n in ROSTER} for hashes in (old, new)
+        ]:
+            raise ValueError("Unexpected reference state")
+        for n in CONTROLS:
+            if observed[n]["updated"] != current["uploads"][n]:
+                raise ValueError(f"Reuploaded Racket control {n}")
+        for n in ROSTER:
+            current["md5"][n] = new[n]
+            current["uploads"][n] = observed[n]["updated"]
+        tmp = ref.with_suffix(".new")
+        tmp.write_text(json.dumps(current, indent=2) + "\n")
+        tmp.replace(ref)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    prep = commands.add_parser("stage")
+    prep.add_argument("source")
+    for key in ("ratings", "before", "after", "results", "destination"):
+        prep.add_argument(key, type=Path)
+    commands.add_parser("check").add_argument("action")
+    record = commands.add_parser("sync")
+    record.add_argument("action")
+    record.add_argument("ratings", type=Path)
+    record.add_argument("state", type=Path)
+    args = parser.parse_args()
+    if args.command == "check":
+        select(DIRECTORY, args.action, smoke=True)
+    elif args.command == "stage":
+        stage(
+            args.source,
+            json.loads(args.ratings.read_bytes()),
+            args.before,
+            args.after,
+            json.loads(args.results.read_bytes()),
+            args.destination,
+        )
+    else:
+        sync(DIRECTORY, args.action, json.loads(args.ratings.read_bytes()), args.state)
+
+
+if __name__ == "__main__":
+    main()

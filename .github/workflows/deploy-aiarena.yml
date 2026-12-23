@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       native_action:
-        description: "Choose register-rush, deploy-v1, rollback-v1 or a single v1 ID such as deploy-1458. Overrides other inputs."
+        description: "Rust refresh-<revision> or restore-<revision> uses 12 hex digits. Also accepts register-rush, deploy-v1, rollback-v1 or a single v1 ID."
         required: false
         default: ""
       bots:
@@ -60,6 +60,8 @@ jobs:
           fi
           if [ "$NATIVE_ACTION" = register-rush ]; then
             python3 -B -m tools.native_register --check
+          elif [[ "$NATIVE_ACTION" == refresh-* || "$NATIVE_ACTION" == restore-* ]]; then
+            python3 -B -m tools.native_refresh check "$NATIVE_ACTION"
           else
             python3 -B -m tools.native_deploy "$NATIVE_ACTION"
           fi
@@ -322,6 +324,8 @@ jobs:
                   subprocess.run([sys.executable, "-B", "-m", "tools.native_register"], check=True)
                   sys.exit(0)
 
+              refresh = action.startswith(("refresh-", "restore-"))
+
               def upload_once(bot_id, path):
                   # An interrupted PATCH can still succeed. The roster readback
                   # below is authoritative even when curl did not get a response.
@@ -329,12 +333,17 @@ jobs:
                       "curl", "-sS", "--max-time", "180", "-o", os.devnull,
                       "-w", "%{http_code}", "-X", "PATCH",
                       "-H", f"Authorization: Token {token}",
-                      "-F", f"bot_zip=@{path}", "-F", "bot_data_enabled=true",
+                      "-F", f"bot_zip=@{path}",
+                      *([] if refresh else ["-F", "bot_data_enabled=true"]),
                       f"https://aiarena.net/api/bots/{bot_id}/",
                   ], text=True, capture_output=True)
                   print(f"Single PATCH #{bot_id} curl={result.returncode} HTTP={result.stdout}")
 
-              publish(Path.cwd(), action, api_get, upload_once)
+              if refresh:
+                  from tools import native_refresh
+                  native_refresh.publish(native_refresh.DIRECTORY, action, api_get, upload_once)
+              else:
+                  publish(Path.cwd(), action, api_get, upload_once)
               sys.exit(0)
 
           if event_name == "workflow_dispatch":

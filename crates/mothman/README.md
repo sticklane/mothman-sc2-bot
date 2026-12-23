@@ -1561,6 +1561,52 @@ activation. It will not replace a different upload. Run
 tracked archives in `ladder/rush` offline. The status readback covers
 the twelve pre-existing entries and four rush entries.
 
+### Refresh the eight Rust entries
+
+Use `tools.native_refresh` once the four standard and four rush entries
+already run Rust. Keep a verified copy of all 16 current ZIPs in
+`BEFORE` and the matching competition 38 ratings snapshot in `RATINGS`.
+Build one static Linux executable at `SOURCE`, the full gameplay commit.
+Replace only the Rust ZIPs in a separate copy called `AFTER`. Preserve
+each launcher's profile, race, flags and caps.
+
+Run eight local ZIP games with `--record-archives` and at least 8064
+loops. Put each Rust entry first against its same-race Racket control,
+pairing standard with v2 and rush with C. Use the same settings as the
+round robin above. Keep the replays in the run directory. Staging checks
+the exact packages and replays, reports delayed action errors and tests
+both versions of all eight launchers.
+
+```bash
+PYTHONPATH="$ARENA/pylibs" python3 -B -m tools.native_refresh stage \
+  "$SOURCE" "$RATINGS" "$BEFORE" "$AFTER" "$RESULTS_JSON" "$RUN/refresh"
+cp -r "$RUN/refresh/." ladder/refresh/
+action="refresh-${SOURCE:0:12}"
+python3 -B -m tools.native_refresh check "$action"
+```
+
+Review the plan and include the candidate and previous ZIPs on main.
+The nested packages require a manual dispatch. To restore the previous
+Rust versions use `restore-` with the same 12 digits. The workflow checks
+all 16 slots before and after the operation. Each upload changes only
+one ZIP. After an interruption, the same action skips entries already
+at the requested version. A different checksum stops the release.
+
+```bash
+gh workflow run deploy-aiarena.yml --ref main -f native_action="$action" \
+  -f request_matches=0 -f activate_competition=false
+```
+
+Fetch fresh standings and verify them against the requested ZIPs as
+above. Use that new snapshot for `READBACK`. The release service keeps
+its 12 original slots, Racket benchmark and separate source checksums.
+The ratings snapshot tracks all 16 slots.
+
+```bash
+python3 -B -m tools.native_refresh sync "$action" "$READBACK" \
+  "$ARENA/eval-loop/runtime/release"
+```
+
 ### Rehearse an independent v1 change
 
 Use one numeric v1 ID, its exact previous Racket archive and a complete
