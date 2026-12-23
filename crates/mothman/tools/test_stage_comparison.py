@@ -1,0 +1,122 @@
+import hashlib
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import native_archive
+import stage_comparison
+import stage_native_v1
+
+
+class StageComparisonTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="mothman-comparison-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.map = root / "TestMap.SC2Map"
+        self.map.write_bytes(b"MPQ\x1a test map")
+        self.slots = root / "slots"
+        self.destination = root / "comparison"
+        self.reference = root / "reference.json"
+        self.controls = root / "controls"
+        self.controls.mkdir()
+        binary = root / "matchplay"
+        binary.write_bytes(b"#!/bin/sh\nexit 41\n")
+        binary.chmod(0o755)
+
+        reference = {}
+        for name, race in native_archive.RACES.items():
+            source = self.controls / f"{name}.zip"
+            config = {"BotName": name, "BotRace": race, "BotPath": f"bots/{name}.rkt"}
+            with zipfile.ZipFile(source, "w") as archive:
+                for member in native_archive.CONFIG_NAMES:
+                    archive.writestr(member, json.dumps(config))
+                archive.writestr(name, b"Racket control")
+                archive.writestr("run.py", stage_comparison.RUNNER_NAMES)
+            target = f"{name}2"
+            rebuilt = root / f"{target}.zip"
+            stage_comparison.rebuild_v2(source, rebuilt, name, target)
+            for bot, path in ((name, source), (target, rebuilt)):
+                reference[bot] = hashlib.md5(
+                    path.read_bytes(), usedforsecurity=False
+                ).hexdigest()
+        self.reference.write_bytes(
+            native_archive.json_bytes({"snapshot": "release", "md5": reference})
+        )
+
+        patcher = patch.object(native_archive, "LADDER_SOURCE", self.controls)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with (
+            patch.object(native_archive, "load_binary", side_effect=Path.read_bytes),
+            patch.object(
+                native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
+            ),
+        ):
+            stage_native_v1.stage(binary, self.slots)
+
+    def test_stages_matched_v1_and_v2_packages_and_map(self):
+        output = stage_comparison.stage(
+            self.slots, self.destination, self.reference, self.map, seed=23
+        )
+        report = json.loads(output.read_bytes())
+        matches = json.loads((self.destination / "matches.json").read_bytes())
+        self.assertEqual([match["random_seed"] for match in matches], [23, 24, 25, 26])
+        self.assertEqual(
+            [match["bot"] for match in matches], list(stage_comparison.MATCH_ORDER)
+        )
+        self.assertEqual(
+            (self.destination / "maps" / self.map.name).read_bytes(),
+            self.map.read_bytes(),
+        )
+        self.assertEqual(len(list((self.destination / "ladder").iterdir())), 8)
+        for match in matches:
+            name = match["bot"]
+            target = match["opponent"]
+            self.assertEqual(target, f"{name}2")
+            self.assertEqual(match["map"], self.map.stem)
+            slot = report["slots"][name]
+            self.assertEqual(slot["rust_dry_run"]["status"], "DRY_RUN_OK")
+            with zipfile.ZipFile(self.destination / slot["racket_archive"]) as archive:
+                self.assertIn(target, archive.namelist())
+                self.assertNotIn(name, archive.namelist())
+                self.assertEqual(
+                    json.loads(archive.read("config.json"))["BotName"], target
+                )
+                self.assertTrue(
+                    archive.read("run.py").startswith(f'("{target}",'.encode())
+                )
+        with self.assertRaises(FileExistsError):
+            stage_comparison.stage(
+                self.slots, self.destination, self.reference, self.map
+            )
+
+    def test_rejects_a_tampered_native_zip_before_publishing(self):
+        archive = self.slots / "Mothman-P.zip"
+        archive.write_bytes(archive.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(ValueError, "Rust archive SHA-256 mismatch"):
+            stage_comparison.stage(
+                self.slots, self.destination, self.reference, self.map
+            )
+        self.assertFalse(self.destination.exists())
+
+    def test_rejects_mismatched_source_or_rebuilt_release_md5(self):
+        original = json.loads(self.reference.read_bytes())
+        for name in ("Mothman-P", "Mothman-P2"):
+            with self.subTest(name=name):
+                modified = {"md5": original["md5"] | {name: "0" * 32}}
+                self.reference.write_bytes(native_archive.json_bytes(modified))
+                with self.assertRaisesRegex(
+                    ValueError, f"{name}: release reference MD5 mismatch"
+                ):
+                    stage_comparison.stage(
+                        self.slots, self.destination, self.reference, self.map
+                    )
+                self.assertFalse(self.destination.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

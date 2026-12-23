@@ -4,6 +4,9 @@ use crate::economy::WorkerRace;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
+pub mod observation;
+pub mod receipts;
+pub mod symbols;
 pub mod transitions;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]

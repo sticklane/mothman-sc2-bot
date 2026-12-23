@@ -64,6 +64,48 @@ def publish_replay(capture, replay):
     return {"replay_path": str(replay), "replay_sha256": replay_digest}
 
 
+def validate_book_trace(report, requested):
+    if requested is None:
+        if "book_trace" in report:
+            raise ValueError("unexpected shadow book")
+        return
+    rows = report.get("book_trace")
+    frames = report["study"].get("frames")
+    if not isinstance(rows, list) or not rows or not isinstance(frames, list):
+        raise ValueError("missing book study")
+    active = requested
+    handoff = False
+    for i, row in enumerate(rows):
+        tick = i * 4
+        if (
+            handoff
+            or tick > report["end_tick"]
+            or (tick == report["end_tick"] and report["result"] == "Limit")
+            or not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or row["id"].lower() != active.lower()
+            or row.get("world", {}).get("frame") != tick
+            or i >= len(frames)
+            or frames[i].get("tick") != tick
+        ):
+            raise ValueError("invalid book history")
+        front = row["front"]
+        active = front["active_id"]
+        handoff = front["handoff"]
+        if not isinstance(active, str) or not active or type(handoff) is not bool:
+            raise ValueError("invalid book transition")
+        keys = ("ability", "code", "tags", "queue")
+        issued = [
+            {k: c[k] for k in keys}
+            for c in frames[i]["commands"]
+            if c.get("source") == 1
+        ]
+        if issued != [{k: c[k] for k in keys} for c in row["orders"]]:
+            raise ValueError("book production differs from study")
+    if not handoff and len(rows) * 4 < report["end_tick"]:
+        raise ValueError("truncated book history")
+
+
 def run_match(
     binary,
     map_path,
@@ -109,7 +151,20 @@ def run_match(
     pair_budget=False,
     split_fire=False,
     mineral_support=False,
+    shadow_book=None,
+    book_gas=None,
 ):
+    if book_gas is not None and (shadow_book is not None or not gas):
+        raise ValueError("book gas requires gas and excludes shadow mode")
+    book_id = shadow_book if book_gas is None else book_gas
+    if book_id is not None and (
+        not isinstance(book_id, str)
+        or not book_id.strip()
+        or study_from is None
+        or race == "Random"
+        or opponent == "Random"
+    ):
+        raise ValueError("shadow book requires declared races and a study")
     if type(mineral_support) is not bool:
         raise TypeError("mineral_support must be a boolean")
     model_modes = {
@@ -329,6 +384,8 @@ def run_match(
         *(["--split-fire"] if split_fire else []),
         *(["--pylon-only"] if pylon_only else []),
         *(["--mineral-support"] if mineral_support else []),
+        *(["--shadow-book", shadow_book] if shadow_book is not None else []),
+        *(["--book-gas", book_gas] if book_gas is not None else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -466,6 +523,11 @@ def run_match(
             or (result == "Limit" and end != loop_limit)
         ):
             raise ValueError("invalid native match race, end tick or result")
+        validate_book_trace(report, book_id)
+        if (book_gas is not None and report.get("book_gas") is not True) or (
+            book_gas is None and "book_gas" in report
+        ):
+            raise ValueError("book gas setting differs")
         if (
             shadow_models is not None
             or reinforce_models is not None
@@ -588,6 +650,12 @@ def main():
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument("--split-fire", action="store_true")
+    parser.add_argument(
+        "--shadow-book", help="Trace one matching playbook without changing decisions"
+    )
+    parser.add_argument(
+        "--book-gas", help="Try an eligible gas step while supply production is blocked"
+    )
     parser.add_argument("--mineral-support", action="store_true")
     parser.add_argument(
         "--finish-site",
@@ -666,6 +734,8 @@ def main():
             split_fire=args.split_fire,
             waves=waves,
             mineral_support=args.mineral_support,
+            shadow_book=args.shadow_book,
+            book_gas=args.book_gas,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

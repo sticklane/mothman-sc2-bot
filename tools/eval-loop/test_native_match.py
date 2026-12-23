@@ -381,6 +381,54 @@ class NativeMatch(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason):
                     run_match(*args, **options)
 
+    def test_shadow_book_requires_matching_production_history(self):
+        args = list(self.arguments())
+        args[2], args[5] = "Zerg", "Protoss"
+        book = "zvp-12pool-ling-flood"
+        frames = [{"tick": 0, "commands": []}]
+        trace = [
+            {
+                "world": {"frame": 0},
+                "id": book,
+                "front": {"active_id": book, "handoff": True},
+                "orders": [],
+            }
+        ]
+
+        def reply(**kw):
+            return self.response(
+                requested="Zerg",
+                opponent="Protoss",
+                gas=True,
+                study={"start": 4, "frames": frames},
+                book_trace=trace,
+                **kw,
+            )
+
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = reply()
+            run_match(*args, gas=True, study_from=4, shadow_book=book)
+            self.assertEqual(
+                launch.call_args.args[0][-4:],
+                ["--shadow-book", book, "--study-from", "4"],
+            )
+            with self.assertRaisesRegex(ValueError, "book gas"):
+                run_match(*args, gas=True, study_from=4, book_gas=book)
+            launch.return_value = reply(book_gas=True)
+            run_match(*args, gas=True, study_from=4, book_gas=book)
+            with self.assertRaisesRegex(ValueError, "book gas"):
+                run_match(*args, gas=True, study_from=4, shadow_book=book)
+            trace[0]["front"]["handoff"] = False
+            launch.return_value = reply()
+            with self.assertRaisesRegex(ValueError, "truncated book"):
+                run_match(*args, gas=True, study_from=4, shadow_book=book)
+            frames[0]["commands"].append(
+                {"source": 1, "ability": 1155, "tags": [1], "queue": False, "code": 1}
+            )
+            launch.return_value = reply()
+            with self.assertRaisesRegex(ValueError, "production differs"):
+                run_match(*args, gas=True, study_from=4, shadow_book=book)
+
     def test_delayed_study_settings(self):
         with patch(
             "native_match.subprocess.run",

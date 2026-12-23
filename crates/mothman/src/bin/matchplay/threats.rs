@@ -1,5 +1,6 @@
 //! Player-visible evidence for the ZvP 12 Pool abort branches.
 
+use mothman::books::transitions::ScoutSignals;
 use mothman::{
     perception::enemy_visible,
     world::{MapInfo, Unit, UnitData, UnitType, World},
@@ -46,6 +47,10 @@ pub fn observe(world: &World, data: &UnitData, map: &MapInfo) -> Threats {
 }
 
 fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats {
+    signals(world, data, starts).0
+}
+
+pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, ScoutSignals) {
     let mut halls: Vec<_> = world
         .allies
         .values()
@@ -53,7 +58,7 @@ fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats 
         .collect();
     halls.sort_unstable_by_key(|unit| unit.tag);
     let Some(&main) = halls.first() else {
-        return Threats::default();
+        return Default::default();
     };
     let other_starts = starts
         .iter()
@@ -180,7 +185,7 @@ fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats 
                 && ((world.tick <= EARLY_THREE_PRODUCERS_END && production >= 3)
                     || (world.tick <= EARLY_FOUR_PRODUCERS_END && production >= 4)));
 
-    Threats {
+    let threats = Threats {
         workers: worker_contact && total_combat_supply <= 4.0,
         cannons,
         unsafe_natural: natural_contested || home_breach,
@@ -189,7 +194,17 @@ fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats 
             || home_breach
             || (one_base && (proxy || unit_signature || early_attack))
             || mass_production,
-    }
+    };
+    let scouts = ScoutSignals {
+        enemy_worker_rush: threats.workers,
+        enemy_cannon_rush: cannons,
+        enemy_early_pool: early_pool,
+        enemy_proxy_or_missing_prod: proxy,
+        enemy_one_base_allin: one_base && (unit_signature || early_attack || mass_production),
+        // A contested natural alone does not prove that its footprint is blocked.
+        ..ScoutSignals::default()
+    };
+    (threats, scouts)
 }
 
 fn live(world: &World, unit: &Unit) -> bool {

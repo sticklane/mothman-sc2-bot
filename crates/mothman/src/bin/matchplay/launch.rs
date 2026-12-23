@@ -45,6 +45,8 @@ pub(super) struct Launch {
     pub pair_budget: bool,
     pub pylon_only: bool,
     pub finish_site: bool,
+    pub book_gas: bool,
+    pub shadow_book: Option<&'static mothman::books::Playbook>,
     pub mineral_support: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -135,6 +137,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             pair_budget: opts.pair_budget,
             pylon_only: opts.pylon_only,
             finish_site: false,
+            book_gas: false,
+            shadow_book: None,
             mineral_support: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -156,6 +160,21 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         let tick = args.pop().expect("study tick present").parse::<u32>()?;
         args.pop();
         Some(tick)
+    } else {
+        None
+    };
+    let book_gas = args.len() >= 2 && args[args.len() - 2] == "--book-gas";
+    let shadow_book = if book_gas || (args.len() >= 2 && args[args.len() - 2] == "--shadow-book") {
+        let id = args.pop().expect("book id present");
+        args.pop();
+        if study_start.is_none() {
+            return Err("book diagnostics require --study-from".into());
+        }
+        Some(
+            mothman::books::catalog()
+                .lookup(&id)
+                .ok_or("unknown shadow book")?,
+        )
     } else {
         None
     };
@@ -229,10 +248,19 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
+    if let Some(book) = shadow_book {
+        if book_gas && (!use_gas || (twelve_pool && book.id != "zvp-12pool-ling-flood")) {
+            return Err("book gas requires gas mining and a matching opening".into());
+        }
+        let (own, enemy) = book.matchup.races();
+        if *requested != format!("{own:?}") || *opponent != format!("{enemy:?}") {
+            return Err("shadow book requires matching declared races".into());
+        }
+    }
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
     }
@@ -310,6 +338,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         twelve_pool,
         auto_opening: false,
         finish_site,
+        book_gas,
+        shadow_book,
         mineral_support,
         guard_expansion,
         early_pair,
@@ -335,6 +365,27 @@ mod tests {
     use super::*;
     fn options(args: &str) -> Launch {
         parse(args.split_whitespace().map(String::from).collect()).unwrap()
+    }
+
+    #[test]
+    fn shadow_book_is_scoped_to_the_declared_matchup_and_local_study() {
+        let local = "5001 Map Zerg 789 540 260 900 Protoss 1 4200";
+        let valid = format!("{local} --shadow-book zvp-12pool-ling-flood --study-from 4");
+        assert!(options(&valid).shadow_book.is_some());
+        assert!(!options(&valid).book_gas);
+        let gas = valid.replace("--shadow-book", "--gas --book-gas");
+        assert!(options(&gas).book_gas);
+        for invalid in [
+            valid.replace("Protoss", "Terran"),
+            valid.replace("--shadow-book", "--book-gas"),
+            gas.replace("--gas", "--gas --expand --twelve-pool").replace("zvp-12pool-ling-flood", "zvp-19d-speedling-roach-ravager"),
+            valid.replace("Zerg", "Random"),
+            valid.replace(" --study-from 4", ""),
+            valid.replace("zvp-12pool-ling-flood", "unknown"),
+            "--GamePort 5002 --StartPort 5100 --race Zerg --caps 540 260 900 --shadow-book zvp-12pool-ling-flood --study-from 4".to_owned(),
+        ] {
+            assert!(parse(invalid.split_whitespace().map(String::from).collect()).is_err());
+        }
     }
 
     #[test]

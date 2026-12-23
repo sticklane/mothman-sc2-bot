@@ -2,6 +2,8 @@
 //! Only the separate siege executable supplies a scenario setup callback.
 #[path = "battery.rs"]
 mod battery;
+#[path = "book_trace.rs"]
+mod book_trace;
 #[path = "chrono.rs"]
 mod chrono;
 #[path = "inject.rs"]
@@ -173,6 +175,8 @@ pub fn play(
         expand,
         neural,
         mineral_support,
+        book_gas,
+        shadow_book,
         shadow_models,
         reinforce_models,
         cohesion,
@@ -191,6 +195,7 @@ pub fn play(
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
     let mut pool = None;
+    let mut books = shadow_book.map(book_trace::Trace::new);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
@@ -299,8 +304,30 @@ pub fn play(
         }
         frame.pair_budget = pair_budget && matches!(advanced_orders, 1 | 3);
         frame.pair_due = early_pair && first_pair.len() < 2;
+        let danger = if let Some(trace) = &mut books {
+            let (danger, scouts) = threats::signals(&world, &data, &map.start_locations);
+            if world.tick < limit {
+                trace.observe(
+                    &world,
+                    &data,
+                    occupancy.hidden,
+                    !danger.unsafe_natural,
+                    scouts,
+                );
+                frame.book_gas_due = book_gas
+                    && study_start.is_some_and(|start| world.tick >= start)
+                    && frame
+                        .gas
+                        .as_ref()
+                        .is_some_and(|gas| trace.ready(gas.ability()));
+            }
+            danger
+        } else if pool.is_some() {
+            threats::observe(&world, &data, &map)
+        } else {
+            threats::Threats::default()
+        };
         if let Some(state) = pool.as_mut() {
-            let danger = threats::observe(&world, &data, &map);
             frame.opening =
                 state.update(&world, danger, &mut stats, frame.combat.units_per_command());
             if let Some(cap) = state.worker_cap(&world, &data, stats.first_army.is_some()) {
@@ -533,6 +560,14 @@ pub fn play(
                 .zip(batch.origins())
                 .zip(&ack.results)
             {
+                if let Some(trace) = &mut books {
+                    trace.record(
+                        &world,
+                        action,
+                        origin.is_some_and(|o| o.source == 1),
+                        result.0,
+                    );
+                }
                 if twelve_pool
                     && result.accepted()
                     && origin.is_some_and(|o| o.source == operations::ARMY)
@@ -673,6 +708,12 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     mode.annotate(&mut report);
+    if let Some(trace) = books {
+        report["book_trace"] = trace.finish();
+        if book_gas {
+            report["book_gas"] = json!(true);
+        }
+    }
     if mineral_support {
         report["mineral_support"] = json!(true);
     }

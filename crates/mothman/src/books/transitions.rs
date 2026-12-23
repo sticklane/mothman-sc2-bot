@@ -6,7 +6,7 @@ use super::{BranchAction, CountBasis, Expr, Playbook, Step, StepKind, SwapAddon,
 
 pub type Counts = BTreeMap<String, u32>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct BookWorld {
     pub frame: u32,
     pub minerals: u32,
@@ -25,7 +25,7 @@ pub struct BookWorld {
     pub natural_safe: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ScoutSignals {
     pub enemy_worker_rush: bool,
     pub enemy_early_pool: bool,

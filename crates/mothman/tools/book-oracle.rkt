@@ -88,6 +88,16 @@
           'researched_upgrades (map symbol->string researched)
           'pending_upgrades (map symbol->string pending) 'natural_safe safe?))
 
+(provide front->json make-scouts scout-keys opponent)
+
+(define (front->json front)
+  (hasheq 'active_id (symbol->string (bo-playbook-id (bo-front-result-active-playbook front)))
+          'branch_reason (json-option (bo-front-result-branched-reason front))
+          'forced_posture (json-option (bo-front-result-forced-posture front))
+          'handoff (bo-front-result-handoff-active? front)
+          'steps (map bo-step-index (bo-front-result-frontier-steps front))
+          'gas_pull (bo-front-result-active-gas-pull-count front)))
+
 (define (emit book label world [flags '()])
   (define scouts (and flags (make-scouts flags)))
   (define front (evaluate-bo-step-front book world scouts))
@@ -96,12 +106,7 @@
            'label label
            'world (world->json world)
            'scouts (scouts->json scouts flags)
-           'front (hasheq 'active_id (symbol->string (bo-playbook-id (bo-front-result-active-playbook front)))
-                          'branch_reason (json-option (bo-front-result-branched-reason front))
-                          'forced_posture (json-option (bo-front-result-forced-posture front))
-                          'handoff (bo-front-result-handoff-active? front)
-                          'steps (map bo-step-index (bo-front-result-frontier-steps front))
-                          'gas_pull (bo-front-result-active-gas-pull-count front))
+           'front (front->json front)
            'readiness
            (for/list ([step (in-list (bo-playbook-steps book))])
              (list (and (bo-step-trigger-ready? step world) #t)

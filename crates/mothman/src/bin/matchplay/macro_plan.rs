@@ -49,7 +49,14 @@ fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
     })
 }
 
+/// A blocked supply purchase can coexist with a funded purchase from a
+/// different producer. Never borrow minerals reserved for the provider.
+pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool) -> bool {
+    ready && blocked && funded && !pending
+}
+
 pub struct Frame {
+    pub(super) book_gas_due: bool,
     pub(super) pair_due: bool,
     pub(super) pair_supply: bool,
     pub(super) pair_budget: bool,
@@ -141,6 +148,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            book_gas_due: false,
             pair_due: false,
             pair_supply: false,
             pair_budget: false,
@@ -275,6 +283,22 @@ impl Frame {
         {
             if bank.minerals < self.supply.price().minerals {
                 return Ok(None);
+            }
+            if let Some(gas) = &self.gas
+                && self.sites > 0
+                && !wave_due
+                && parallel_purchase(
+                    self.book_gas_due,
+                    self.supply.open_slots().next().is_none(),
+                    bank.minerals - self.supply.price().minerals >= gas.price().minerals
+                        && bank.gas.saturating_sub(self.supply.price().gas) >= gas.price().gas,
+                    gas_receipt.is_some_and(|tick| world.tick.saturating_sub(tick) <= 4)
+                        || gas.observed_pending()
+                        || gas.completed(),
+                )
+                && gas.open_slots().next().is_some()
+            {
+                return Ok(gas.reserve(ledger).map(PurchasePlan::Gas));
             }
             let mut state = first;
             let target = if let Some(support) = &self.battery
@@ -580,6 +604,15 @@ mod tests {
         w.allies.get_mut(&1).unwrap().progress = 0.99;
         w.dead_units.push(1);
         assert!(!incoming_supply(&w, &data, 4));
+    }
+
+    #[test]
+    fn keep_supply_priority_and_do_not_duplicate_a_gas_claim() {
+        assert!(parallel_purchase(true, true, true, false));
+        assert!(!parallel_purchase(true, true, true, true));
+        assert!(!parallel_purchase(false, true, true, false));
+        assert!(!parallel_purchase(true, false, true, false));
+        assert!(!parallel_purchase(true, true, false, false));
     }
 
     #[test]

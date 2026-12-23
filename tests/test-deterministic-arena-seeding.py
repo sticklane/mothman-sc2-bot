@@ -10,6 +10,7 @@ import py_compile
 import sys
 import tempfile
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
 from unittest import mock
@@ -450,6 +451,30 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
         self.assertIn("P:1N/1S(50%N)", txt)
         self.assertIn("Z:1N/0S(100%N)", txt)
         self.assertIn("T:0N/1S(0%N)", txt)
+
+
+class FrozenControlTests(unittest.TestCase):
+    def test_v2_requires_its_own_archive_and_preserves_identity(self):
+        runner = _load_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ladder").mkdir()
+            for suffix in "PTZX":
+                base = "Mothman-" + suffix
+                name = base + "2"
+                self.assertIsNone(runner.mothman_variant(name, "source"))
+                self.assertEqual(runner.mothman_variant(name, "zip")["race"],
+                                 runner.MOTHMAN_VARIANTS[base]["race"])
+                with zipfile.ZipFile(root / "ladder" / (base + ".zip"), "w") as archive:
+                    archive.writestr(base, "candidate")
+                with self.assertRaisesRegex(RuntimeError, "Missing Mothman zip"):
+                    runner.stage_mothman_cache(name, "zip", root, root)
+                with zipfile.ZipFile(root / "ladder" / (name + ".zip"), "w") as archive:
+                    archive.writestr(name, "control")
+                staged = runner.stage_mothman_cache(name, "zip", root, root)
+                self.assertEqual((staged / name).read_text(), "control")
+                with self.assertRaisesRegex(ValueError, "cheese profile"):
+                    runner.stage_mothman_cache(name, "zip", root, root, "auto")
 
 
 if __name__ == "__main__":

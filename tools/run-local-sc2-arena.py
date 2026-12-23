@@ -62,6 +62,19 @@ MOTHMAN_VARIANTS: dict[str, dict[str, Any]] = {
     "Mothman-XC": {"race": "R", "race_full": "Random", "bot_path": "bots/Mothman-R.rkt", "base_zip": "Mothman-X", "cheese_mode": True, "cheese_profile": "auto"},
 }
 
+# A v2 archive is an independent frozen control. Never fall back to the
+# now possibly native v1 package, or infer a v2 policy from its source tree.
+V2_ARCHIVES = {
+    name + "2": meta for name, meta in MOTHMAN_VARIANTS.items() if not meta["cheese_mode"]
+}
+
+
+def mothman_variant(name: str, mode: str) -> dict[str, Any] | None:
+    if mode == "zip" and name in V2_ARCHIVES:
+        return V2_ARCHIVES[name]
+    return MOTHMAN_VARIANTS.get(name)
+
+
 CHEESE_DEFAULT_MAX_GAME_TIME = 16128  # 12m (12 * 60 * 22.4 loops)
 STANDARD_DEFAULT_MAX_GAME_TIME = 33600  # 25m (25 * 60 * 22.4 loops)
 
@@ -958,9 +971,11 @@ def stage_mothman_cache(
     repo_dir: Path,
     cheese_profile: str | None = None,
 ) -> Path:
-    if bot_name not in MOTHMAN_VARIANTS:
+    meta = mothman_variant(bot_name, mode)
+    if meta is None:
         raise ValueError(f"Unknown Mothman variant: {bot_name}")
-    meta = MOTHMAN_VARIANTS[bot_name]
+    if bot_name in V2_ARCHIVES and cheese_profile:
+        raise ValueError("Cannot override a frozen v2 archive with a cheese profile")
     is_cheese = bool(meta.get("cheese_mode", False)) or bool(cheese_profile)
     eff_profile = (cheese_profile or str(meta.get("cheese_profile") or "") or ("auto" if is_cheese else "")).strip()
     cache_sub = f"{bot_name}__{sanitize_slug(eff_profile)}" if (is_cheese and eff_profile and eff_profile != "auto") else bot_name
@@ -2182,8 +2197,7 @@ def resolve_bot_spec(
     stage_mothman: bool = True,
     cheese_profile: str | None = None,
 ) -> BotSpec:
-    if name in MOTHMAN_VARIANTS:
-        meta = MOTHMAN_VARIANTS[name]
+    if (meta := mothman_variant(name, mothman_mode)) is not None:
         is_cheese = bool(meta.get("cheese_mode", False)) or bool(cheese_profile)
         eff_profile = (cheese_profile or str(meta.get("cheese_profile") or "") or ("auto" if is_cheese else "")).strip()
         src_dir: Path | None = None

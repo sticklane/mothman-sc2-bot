@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-four current Rust functions whose syntax is shared with Rattle
+extracts forty-five current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -195,7 +195,9 @@ One contract retains a detected intrusion across gaps in vision until
 friendly army supply appears. Another requires a survivable volley and
 no overlapping hazard before a moving miner can ignore recent damage.
 A stationary miner must also have the shield buffer. The proxy cleanup
-contract only releases unplaced builds assigned to a proxy site.
+contract only releases unplaced builds assigned to a proxy site. A separate
+contract checks that a parallel purchase needs a ready step, a blocked
+supply provider, funding for both and no previous claim.
 A separate contract limits saving to an eligible, defended expansion
 inside the reserve window while short of minerals and outside an opening.
 The early Pool contract keeps a warning until peaceful evidence clears it.
@@ -833,9 +835,57 @@ cmp "$RUN/books.json" crates/mothman/src/books.json
 cargo test --manifest-path crates/mothman/Cargo.toml --locked --test books -- --include-ignored
 ```
 
-This is offline coverage. A live controller still needs to reconcile
-SC2 orders, allocate builders and producers, place structures and choose
-when to abandon an attack based on losses.
+### Check a book against live production
+
+Use a frozen local matchplay binary. A shadow book follows its own
+branches until handoff and cannot issue orders. Run the same seed once
+without the trace to check that observations and commands agree.
+
+```bash
+args=("$RUN/matchplay" --race Zerg --opponent Protoss --seed 789 --difficulty 1
+      --caps 540 260 900 --map AcropolisAIE.SC2Map --gas --expand --twelve-pool
+      --loop-limit 6000 --study-from 4)
+book=zvp-12pool-ling-flood
+for arm in plain shadow gas; do
+    extra=()
+    if [[ $arm == shadow ]]; then extra=(--shadow-book "$book"); fi
+    if [[ $arm == gas ]]; then extra=(--book-gas "$book"); fi
+    python3 -B tools/eval-loop/native_match.py "${args[@]}" "${extra[@]}" \
+        --replay "$RUN/$arm.SC2Replay" > "$RUN/$arm.json"
+done
+racket crates/mothman/tools/check-books.rkt "$RUN/shadow.json" "$RUN/gas.json"
+python3 -B tools/eval-loop/book_review.py "$RUN/shadow.json" --control "$RUN/plain.json"
+python3 -B tools/eval-loop/book_gas_review.py "$RUN/shadow.json" "$RUN/gas.json"
+```
+
+The gas experiment uses the book to authorize a gas purchase only when
+the provider has no open slot and both purchases are funded. A Drone
+can start an Extractor during a Larva shortage. The existing ledger and
+scheduler still approve the builder, target and price. Keep the option
+off for ordinary openings until the change improves combat consistently.
+
+For other openings omit `--twelve-pool` and pass the declared races for
+the selected book. The ordinary controller keeps its own strategy.
+A ready step means its trigger and prerequisites hold. Affordability
+does not establish that a producer, placement or command slot is free.
+
+`books::observation` counts player-visible units, orders, upgrades and
+foundations. It corrects net production for confirmed deaths of previously
+counted units. An unobserved loss or cancellation can still mask a start.
+The receipt tracker projects accepted book orders until the observation
+catches up or the order fails. A successful replacement clears the old
+claim for that actor. The Racket checker recomputes decisions on the
+normalized inputs. It does not independently reconstruct those inputs.
+Current scout signals cover visible worker, cannon, pool, proxy and
+one-base attack evidence. Double gas, air or cloak and footprint
+blockage remain unset. Broader live building, placement, production and
+attack decisions still require dedicated execution support.
+
+The symbol catalog comes from the Racket actuator tables and a frozen
+SC2 ResponseData capture. Regenerate for a patch with
+`racket crates/mothman/tools/export-symbols.rkt "$MOTHMAN_WEAPON_DATA" > "$RUN/symbols.json"`.
+Check the catalog against `crates/mothman/src/books/symbols.json` and
+run the book tests before updating it.
 
 Compare routing with the workflow, packaged races and Racket registry.
 The runtime test also checks seed derivation and race changes around the
@@ -844,6 +894,37 @@ The runtime test also checks seed derivation and race changes around the
 ```bash
 cargo test --manifest-path crates/mothman/Cargo.toml --locked --test profiles -- --include-ignored
 ```
+
+### Play all four Rust v1 packages against recorded Racket v2 controls
+
+Set `ARENA` to the local arena root and `RUN` to a fresh directory under
+it containing a frozen static `matchplay`. Use an isolated directory for
+the comparison. The scripts check the v1 source and regenerated v2
+archive hashes against the recorded Racket release. They leave the
+tracked archives and live competition entries unchanged.
+
+```bash
+python3 -B crates/mothman/tools/stage_native_v1.py "$RUN/matchplay" "$RUN/slots"
+python3 -B crates/mothman/tools/stage_comparison.py "$RUN/slots" "$RUN/versus" \
+    --reference "$ARENA/eval-loop/runtime/release/reference.json" \
+    --map "$ARENA/maps/AcropolisAIE.SC2Map" --seed 6791
+python3 -B tools/run-local-sc2-arena.py --repo-dir "$RUN/versus" --arena-dir "$RUN/versus" \
+    --roster "$ARENA/bots/roster.json" --match-file "$RUN/versus/matches.json" \
+    --mothman-mode zip --maps all --container-runtime podman --network none \
+    --concurrency 4 --schedule-order sequential --max-game-time 33600 \
+    --timeout-sec 540 --run-id comparison
+```
+
+Read `runs/comparison/results.json` under the comparison directory. A
+tie at the cap is a censored result. Check the actual race rolled by
+each Random player. The proxy times the interval from observation to
+the next action or step request. That interval includes protocol and
+query costs. Compare those timings separately from game outcomes.
+The deployment workflow derives v2 and cheese packages from the same
+tracked v1 archives. Keep Rust trial packages separate from those
+inputs so deploying or restoring one cohort leaves the others intact.
+
+### Select an individual package
 
 Use `--ladder-bot-id` in place of `--name` to select a v1 or v2 entry.
 For example, ID 1508 selects X2. Omitting `--profile-source` in that mode
