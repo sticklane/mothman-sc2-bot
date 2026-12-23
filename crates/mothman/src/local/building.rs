@@ -118,16 +118,10 @@ impl FirstBuilding {
         let Some(&first) = points.first() else {
             return Ok(None);
         };
-        let distance_from_first = |p: &ProducerTag| distance(first, &world.allies[&p.0]);
-        let Some(builder) = building
+        let candidates = building
             .producer_tags()
-            .filter(|p| !route_expansion || can_leave_line(world, &world.allies[&p.0]))
-            .min_by(|a, b| {
-                distance_from_first(a)
-                    .total_cmp(&distance_from_first(b))
-                    .then(a.0.cmp(&b.0))
-            })
-        else {
+            .filter(|p| !route_expansion || can_leave_line(world, &world.allies[&p.0]));
+        let Some(builder) = nearby_builder(world, first, candidates) else {
             return Ok(None);
         };
         let answers = game.placements(building.ability(), builder.0, &points)?;
@@ -336,6 +330,37 @@ fn ground_threats(world: &World, data: &UnitData) -> Vec<GroundThreat> {
 }
 
 // Long trips should not take a gas worker, discard cargo, or replace a queue.
+// Leave active gas trips intact when a local alternative can build.
+// Preserve the nearest eligible fallback instead of pulling a remote miner.
+pub(super) fn nearby_builder(
+    world: &World,
+    point: (f32, f32),
+    builders: impl Iterator<Item = ProducerTag>,
+) -> Option<ProducerTag> {
+    let rank = |tag: ProducerTag| {
+        let u = &world.allies[&tag.0];
+        let d = distance(point, u);
+        let gas = u.buffs.iter().any(|b| matches!(b, 273..=275))
+            || u.orders.iter().any(|o| {
+                world
+                    .allies
+                    .get(&o.target)
+                    .is_some_and(|target| target.vespene_contents > 0)
+            });
+        let preferred = f64::from(d) <= crate::perception::LOCAL_WORKER_RADIUS && !gas;
+        (tag, preferred, d)
+    };
+    builders
+        .map(rank)
+        .min_by(|(a, local_a, da), (b, local_b, db)| {
+            local_b
+                .cmp(local_a)
+                .then_with(|| da.total_cmp(db))
+                .then(a.0.cmp(&b.0))
+        })
+        .map(|entry| entry.0)
+}
+
 fn can_leave_line(world: &World, worker: &Unit) -> bool {
     if worker.buffs.iter().any(|b| matches!(b, 271..=275)) {
         return false;
@@ -535,6 +560,59 @@ fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32,
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn builders_preserve_gas_jobs_when_another_local_worker_is_available() {
+        let mut w = World::default();
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                buffs: vec![273],
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                x: 5.,
+                ..Default::default()
+            },
+        );
+        let pick = |world: &World| {
+            nearby_builder(
+                world,
+                (0., 0.),
+                [ProducerTag(1), ProducerTag(2)].into_iter(),
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(pick(&w), 2);
+        w.allies.get_mut(&1).unwrap().buffs.clear();
+        assert_eq!(pick(&w), 1);
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                vespene_contents: 1000,
+                ..Default::default()
+            },
+        );
+        w.allies
+            .get_mut(&1)
+            .unwrap()
+            .orders
+            .push(crate::world::Order {
+                target: 3,
+                ability: 3666,
+                ..Default::default()
+            });
+        assert_eq!(pick(&w), 2);
+        w.allies.get_mut(&2).unwrap().x = 100.;
+        assert_eq!(pick(&w), 1);
+    }
 
     #[test]
     fn sites_rank_by_the_nearest_weapon_boundary_and_keep_order_on_ties() {

@@ -172,13 +172,9 @@ impl FirstSupply {
         let Some(hall) = super::building::home_hall(world) else {
             return Ok(None);
         };
-        let Some(builder) = supply.producer_tags().min_by(|a, b| {
-            let distance = |tag: &ProducerTag| {
-                let unit = &world.allies[&tag.0];
-                (unit.x - hall.x).hypot(unit.y - hall.y)
-            };
-            distance(a).total_cmp(&distance(b)).then(a.0.cmp(&b.0))
-        }) else {
+        let Some(builder) =
+            super::building::nearby_builder(world, (hall.x, hall.y), supply.producer_tags())
+        else {
             return Ok(None);
         };
         let points = home_sites(hall, world);

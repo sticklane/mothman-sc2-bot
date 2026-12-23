@@ -13,7 +13,13 @@ from pull_drill import write_json
 from raid_defense_review import NEXUS, REAPER, review
 
 GUARD_EXPERIMENTS = ("early_pair", "boost_pair", "guard_step", "natural_battery")
-ARM_EXPERIMENTS = (*GUARD_EXPERIMENTS, "pylon_only", "escort_battery")
+ARM_EXPERIMENTS = (
+    *GUARD_EXPERIMENTS,
+    "pylon_only",
+    "escort_battery",
+    "pair_supply",
+    "pair_budget",
+)
 
 
 def configured(value, metadata, key, default=None):
@@ -91,6 +97,8 @@ def run(
     natural_battery=False,
     pylon_control=False,
     escort_battery=False,
+    pair_supply=False,
+    pair_budget=False,
 ):
     seed = configured(seed, metadata, "seed")
     caps = configured(caps, metadata, "caps", [540, 260, 900])
@@ -104,6 +112,14 @@ def run(
         raise ValueError(
             "--escort-battery requires --natural-battery without --pylon-control"
         )
+    if type(pair_supply) is not bool or (
+        pair_supply and (not natural_battery or pylon_control)
+    ):
+        raise ValueError(
+            "--pair-supply requires --natural-battery without --pylon-control"
+        )
+    if type(pair_budget) is not bool or (pair_budget and not pair_supply):
+        raise ValueError("--pair-budget requires --pair-supply")
     guard_modes = (early_pair, boost_pair, guard_step, natural_battery)
     if (
         any(type(enabled) is not bool for enabled in guard_modes)
@@ -120,8 +136,17 @@ def run(
         ),
         None,
     )
-    experiment = (
-        "escort_battery" if escort_battery else guard_experiment or "guard_expansion"
+    experiment = next(
+        (
+            key
+            for key, enabled in (
+                ("pair_budget", pair_budget),
+                ("pair_supply", pair_supply),
+                ("escort_battery", escort_battery),
+            )
+            if enabled
+        ),
+        guard_experiment or "guard_expansion",
     )
     if focus and raider is None:
         raise ValueError("--focus requires --raider")
@@ -229,7 +254,7 @@ def run(
         guard_expansion = guard_experiment is not None or is_candidate
         arm_experiment = (
             guard_experiment
-            if is_candidate or escort_battery
+            if is_candidate or escort_battery or pair_supply
             else "pylon_only"
             if pylon_control
             else None
@@ -244,8 +269,12 @@ def run(
             "replay": replay,
         }
         arm_experiments = {arm_experiment: True} if arm_experiment is not None else {}
-        if is_candidate and escort_battery:
+        if escort_battery and (is_candidate or pair_supply):
             arm_experiments["escort_battery"] = True
+        if pair_supply and (is_candidate or pair_budget):
+            arm_experiments["pair_supply"] = True
+        if pair_budget and is_candidate:
+            arm_experiments["pair_budget"] = True
         common.update(arm_experiments)
         if raider is None:
             report = run_match(
@@ -367,6 +396,8 @@ def main():
         action="store_true",
         help="test escorting the natural battery builder",
     )
+    parser.add_argument("--pair-supply", action="store_true")
+    parser.add_argument("--pair-budget", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -391,6 +422,8 @@ def main():
             natural_battery=args.natural_battery,
             pylon_control=args.pylon_control,
             escort_battery=args.escort_battery,
+            pair_supply=args.pair_supply,
+            pair_budget=args.pair_budget,
         )
     except (
         KeyError,

@@ -104,6 +104,8 @@ def run_match(
     natural_battery=False,
     pylon_only=False,
     escort_battery=False,
+    pair_supply=False,
+    pair_budget=False,
 ):
     model_modes = {
         "--models": models,
@@ -165,6 +167,10 @@ def run_match(
         )
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
         raise ValueError("escort battery requires natural battery")
+    if type(pair_supply) is not bool or (pair_supply and not natural_battery):
+        raise ValueError("pair supply requires natural battery")
+    if type(pair_budget) is not bool or (pair_budget and not pair_supply):
+        raise ValueError("pair budget requires pair supply")
     for policy, enabled, alternate in (
         ("natural battery", natural_battery, pylon_only),
         ("pylon only", pylon_only, natural_battery),
@@ -310,6 +316,8 @@ def run_match(
         *(["--guard-step"] if guard_step else []),
         *(["--natural-battery"] if natural_battery else []),
         *(["--escort-battery"] if escort_battery else []),
+        *(["--pair-supply"] if pair_supply else []),
+        *(["--pair-budget"] if pair_budget else []),
         *(["--pylon-only"] if pylon_only else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
@@ -392,6 +400,8 @@ def run_match(
             ("natural_battery", natural_battery),
             ("pylon_only", pylon_only),
             ("escort_battery", escort_battery),
+            ("pair_supply", pair_supply),
+            ("pair_budget", pair_budget),
         ):
             if value or key in report:
                 expected[key] = value
@@ -541,6 +551,8 @@ def main():
     pair_experiment.add_argument("--natural-battery", action="store_true")
     pair_experiment.add_argument("--pylon-only", action="store_true")
     parser.add_argument("--escort-battery", action="store_true")
+    parser.add_argument("--pair-supply", action="store_true")
+    parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -603,6 +615,8 @@ def main():
             natural_battery=args.natural_battery,
             pylon_only=args.pylon_only,
             escort_battery=args.escort_battery,
+            pair_supply=args.pair_supply,
+            pair_budget=args.pair_budget,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

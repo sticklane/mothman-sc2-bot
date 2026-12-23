@@ -11,6 +11,21 @@ def order(ability, tag=20, code=1):
     return {"ability": ability, "tags": [tag], "code": code, "source": 1}
 
 
+def production(**changes):
+    return {
+        "minerals": 125,
+        "gas": 50,
+        "used": 29,
+        "cap": 31,
+        "pending_supply": False,
+        "tech_ready": True,
+        "open_gateways": 1,
+        "price": [125, 50, 4],
+        "gateways": [[30, 1.0, True, 0]],
+        "pylons": [],
+    } | changes
+
+
 def report():
     main, natural = unit(20, 59, 0), unit(21, 59, 30)
     first, second = unit(41, 74, 20), unit(42, 74, 30)
@@ -109,3 +124,62 @@ class PairTimelineTests(unittest.TestCase):
         self.assertEqual(
             row["accepted_stalker_orders"], [{"tick": 4, "gateway_tag": 20}]
         )
+
+    def test_production_wait_reports_concurrent_constraints_and_purchases(self):
+        source = report()
+        frames = source["study"]["frames"]
+        frames[2]["production"] = production(minerals=120, used=31, pending_supply=True)
+        frames[3]["production"] = production(tech_ready=False, open_gateways=0)
+        frames[3]["commands"].append(order(881))
+        frames[4]["production"] = production()
+        frames[6]["commands"].extend(order(917, tag) for tag in (30, 31, 32))
+        frames[5]["production"] = production()
+        first, second, third, fourth = summarize(source)["production_timing"]
+        self.assertEqual(first["waiting_samples"]["observed"], 0)
+        self.assertIsNone(first["waiting_samples"]["by_constraint"])
+        self.assertEqual(second["order_gap_loops"], 12)
+        self.assertEqual(second["pre_order_blockers"], ())
+        self.assertEqual(
+            second["pre_order_observation"]["gateways"], [[30, 1.0, True, 0]]
+        )
+        waits = second["waiting_samples"]
+        self.assertEqual(waits["observed"], 2)
+        self.assertEqual(waits["unavailable"], 0)
+        self.assertEqual(
+            waits["by_constraint"],
+            {
+                "minerals": 1,
+                "gas": 0,
+                "supply": 1,
+                "technology": 1,
+                "open_gateway": 1,
+            },
+        )
+        self.assertEqual(
+            waits["combinations"],
+            [
+                {"constraints": ("minerals", "supply"), "samples": 1},
+                {"constraints": ("technology", "open_gateway"), "samples": 1},
+            ],
+        )
+        self.assertEqual(waits["affordable_no_order"], 1)
+        self.assertEqual(waits["trainable_no_order"], 0)
+        self.assertEqual(waits["supply_block_with_pending_supply"], 1)
+        self.assertEqual(
+            [r["kind"] for r in second["intervening_accepted_purchases"]],
+            [
+                "Probe",
+                "Gateway",
+                "Pylon",
+            ],
+        )
+        self.assertEqual(third["waiting_samples"]["trainable_no_order"], 1)
+        self.assertEqual(fourth["order_gap_loops"], 0)
+
+    def test_missing_or_invalid_resource_snapshots_do_not_create_blockers(self):
+        source = report()
+        source["study"]["frames"][2]["production"] = production(gas=None, minerals=0)
+        row = summarize(source)["production_timing"][1]["waiting_samples"]
+        self.assertEqual(row["unavailable"], 2)
+        self.assertIsNone(row["combinations"])
+        self.assertIsNone(row["affordable_no_order"])

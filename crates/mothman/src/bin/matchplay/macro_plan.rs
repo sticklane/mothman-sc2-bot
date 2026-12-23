@@ -16,8 +16,43 @@ pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
     capacity && tech && funded
 }
 
+pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool {
+    finishing && sufficient && !threatened
+}
+
+// A finishing expansion may remove the reason for a Pylon purchase.
+// Never credit it to the ledger before the SC2 supply cap changes.
+fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
+    world.allies.values().any(|u| {
+        if u.kind != 59
+            || u.flying
+            || u.hallucination
+            || u.health <= 0.
+            || world.dead_units.contains(&u.tag)
+            || u.progress >= 1.
+        {
+            return false;
+        }
+        let Some(kind) = data.units.get(&u.kind) else {
+            return false;
+        };
+        let threatened = world.enemies.values().any(|enemy| {
+            enemy.health > 0.
+                && !enemy.hallucination
+                && (u.x - enemy.x).hypot(u.y - enemy.y) <= 14.5
+        });
+        defer_supply(
+            u.progress >= 0.95,
+            kind.food_provided.is_finite() && 2. * kind.food_provided >= demand as f32,
+            threatened,
+        )
+    })
+}
+
 pub struct Frame {
     pub(super) pair_due: bool,
+    pub(super) pair_supply: bool,
+    pub(super) pair_budget: bool,
     pub(super) battery: Option<super::battery::Support>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
@@ -28,7 +63,7 @@ pub struct Frame {
     pub advanced: Option<CombatProduction>,
     pub(super) race: WorkerRace,
     pub(super) workers: WorkerProduction,
-    supply: SupplyProduction,
+    pub(super) supply: SupplyProduction,
     tech: OpeningBuilding,
     building: ProductionBuilding,
     pub combat: CombatProduction,
@@ -107,6 +142,8 @@ impl Frame {
         };
         Ok(Self {
             pair_due: false,
+            pair_supply: false,
+            pair_budget: false,
             battery: None,
             shelter: false,
             prefer_army: false,
@@ -228,6 +265,13 @@ impl Frame {
             && world.food_cap < 200
             && !self.supply.observed_pending()
             && (first_due || (world.food_cap > 15 && bank.supply_halves <= demand))
+            && !(self.pair_supply
+                && !first_due
+                && self
+                    .advanced
+                    .as_ref()
+                    .is_some_and(|army| bank.supply_halves >= army.price().supply_halves)
+                && incoming_supply(world, data, demand))
         {
             if bank.minerals < self.supply.price().minerals {
                 return Ok(None);
@@ -326,7 +370,7 @@ impl Frame {
         // Existing buildings can train the pair. Save the cost of the next
         // defender before adding another production site, even if both
         // lanes are still finishing their previous orders.
-        let protect_pair = self.pair_due
+        let can_train_pair = (self.pair_due || self.pair_budget)
             && self.advanced.as_ref().is_some_and(|army| {
                 let capacity = world
                     .allies
@@ -349,7 +393,7 @@ impl Frame {
                         && bank.supply_halves >= army.price().supply_halves,
                 )
             });
-        let expand = !protect_pair
+        let expand = !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
             && self.sites > 0
             && self.sites < 3
@@ -421,7 +465,21 @@ impl Frame {
             && self.combat.open_slots().next().is_some()
             && bank.supply_halves >= self.combat.price().supply_halves
             && bank.minerals >= self.combat.price().minerals;
+        // Protect the partner only until its order is accepted. When both
+        // purchases fit, keep ordinary worker priority. Save no minerals
+        // during a tech, gas, supply or production capacity shortage.
+        let hold_worker = self.pair_budget
+            && can_train_pair
+            && self.advanced.as_ref().is_some_and(|army| {
+                let price = army.price();
+                bank.minerals < price.minerals.saturating_add(self.workers.price().minerals)
+                    || bank.supply_halves
+                        < price
+                            .supply_halves
+                            .saturating_add(self.workers.price().supply_halves)
+            });
         if workers_due
+            && !hold_worker
             && !can_reinforce
             && (self.combat.completed_units() > 0
                 || !self.combat.prerequisites_ready()
@@ -474,6 +532,50 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+    #[test]
+    fn imminent_supply_requires_a_live_unthreatened_unfinished_nexus() {
+        let mut w = World::default();
+        let mut data = UnitData::default();
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                health: 900.,
+                progress: 0.98,
+                ..Default::default()
+            },
+        );
+        assert!(!incoming_supply(&w, &data, 4));
+        data.units.insert(
+            59,
+            mothman::world::UnitType {
+                food_provided: 15.,
+                ..Default::default()
+            },
+        );
+        assert!(incoming_supply(&w, &data, 4));
+        assert!(!incoming_supply(&w, &data, 31));
+        w.enemies.insert(
+            2,
+            Unit {
+                tag: 2,
+                x: 14.,
+                health: 20.,
+                ..Default::default()
+            },
+        );
+        assert!(!incoming_supply(&w, &data, 4));
+        w.enemies.clear();
+        for progress in [0.94, 1.] {
+            w.allies.get_mut(&1).unwrap().progress = progress;
+            assert!(!incoming_supply(&w, &data, 4));
+        }
+        w.allies.get_mut(&1).unwrap().progress = 0.99;
+        w.dead_units.push(1);
+        assert!(!incoming_supply(&w, &data, 4));
+    }
+
     #[test]
     fn early_pair_yields_when_capacity_or_tech_is_missing() {
         assert!(prioritize_pair(true, true, true));

@@ -622,6 +622,105 @@ class NativeDuelTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "join report"):
                     run_duel(binary, map_path, **settings)
 
+    def test_pair_supply_is_host_only_with_or_without_escort(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(
+                requested="Protoss",
+                race="Protoss",
+                guard_expansion=True,
+                natural_battery=True,
+                pair_supply=True,
+            )
+            guest.update(requested="Terran", race="Terran", guard_expansion=False)
+            settings = {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "guard_expansion": True,
+                "natural_battery": True,
+                "pair_supply": True,
+            }
+            for bad in (
+                {"natural_battery": False},
+                {"pair_supply": 1},
+                {"pylon_only": True},
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    run_duel(binary, map_path, **(settings | bad))
+            for escort, flag in (
+                (False, "--pair-supply"),
+                (True, "--escort-pair-supply"),
+            ):
+                with (
+                    self.subTest(escort=escort),
+                    patch("native_duel.subprocess.run") as launch,
+                ):
+                    host["escort_battery"] = escort
+                    launch.return_value.stdout = lines(host, guest)
+                    result = run_duel(
+                        binary, map_path, **settings, escort_battery=escort
+                    )
+                    self.assertIs(result["host"]["pair_supply"], True)
+                    self.assertIn(flag, launch.call_args.args[0])
+                    launch.return_value.stdout = lines(
+                        host, guest | {"pair_supply": True}
+                    )
+                    with self.assertRaisesRegex(ValueError, "join report"):
+                        run_duel(binary, map_path, **settings, escort_battery=escort)
+
+    def test_pair_budget_is_a_host_only_pair_supply_modifier(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(
+                requested="Protoss",
+                race="Protoss",
+                guard_expansion=True,
+                natural_battery=True,
+                pair_supply=True,
+                pair_budget=True,
+            )
+            guest.update(requested="Terran", race="Terran", guard_expansion=False)
+            settings = {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "guard_expansion": True,
+                "natural_battery": True,
+                "pair_supply": True,
+                "pair_budget": True,
+            }
+            with self.assertRaisesRegex(ValueError, "pair budget requires pair supply"):
+                run_duel(binary, map_path, **(settings | {"pair_supply": False}))
+            for escort, flag in (
+                (False, "--pair-budget"),
+                (True, "--escort-pair-budget"),
+            ):
+                with (
+                    self.subTest(escort=escort),
+                    patch("native_duel.subprocess.run") as launch,
+                ):
+                    host["escort_battery"] = escort
+                    launch.return_value.stdout = lines(host, guest)
+                    result = run_duel(
+                        binary, map_path, **settings, escort_battery=escort
+                    )
+                    self.assertIs(result["host"]["pair_budget"], True)
+                    self.assertIn(flag, launch.call_args.args[0])
+                    launch.return_value.stdout = lines(
+                        host, guest | {"pair_budget": True}
+                    )
+                    with self.assertRaisesRegex(ValueError, "join report"):
+                        run_duel(binary, map_path, **settings, escort_battery=escort)
+
     def test_retry_only_the_guest_start_mismatch(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

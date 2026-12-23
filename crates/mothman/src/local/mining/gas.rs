@@ -28,6 +28,10 @@ pub(super) struct GasMining {
     transfer_tick: Option<u32>,
 }
 
+pub fn resume_gas(idle: bool, carrying: bool, reserved: bool, pending: bool) -> bool {
+    idle && carrying && !reserved && !pending
+}
+
 impl GasMining {
     pub(super) fn record(&mut self, tick: u32, worker: u64, target: u64) {
         self.pending.insert(worker, (tick, target));
@@ -149,6 +153,28 @@ impl GasMining {
     ) -> Vec<(u64, u64)> {
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         let fields = extractors(world, &dead);
+        // A builder can finish with cargo but no return order. It still
+        // occupies its gas slot. Restore only the confirmed job when idle.
+        let mut orders: Vec<_> = self
+            .jobs
+            .iter()
+            .filter_map(|(&tag, &field)| {
+                let unit = world.allies.get(&tag)?;
+                (ready(unit, tag)
+                    && unit.kind == worker(race)
+                    && resume_gas(
+                        unit.orders.is_empty(),
+                        returning_gas(unit),
+                        excluded.contains(&tag),
+                        self.pending.contains_key(&tag),
+                    )
+                    && !unit.lifted()
+                    && !dead.contains(&tag)
+                    && fields.contains_key(&field))
+                .then_some((tag, field))
+            })
+            .collect();
+        orders.sort_unstable();
         excluded.extend(self.jobs.keys().chain(self.pending.keys()).copied());
         if fields.is_empty() {
             return Vec::new();
@@ -193,7 +219,6 @@ impl GasMining {
                 .then(a.2.cmp(&b.2))
                 .then(a.3.cmp(&b.3))
         });
-        let mut orders = Vec::new();
         for (transfer, _, tag, field) in options {
             if transfer && self.transfer_tick == Some(world.tick) {
                 break;

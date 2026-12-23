@@ -20,6 +20,8 @@ pub(super) struct Study {
 #[derive(Serialize)]
 struct Frame {
     tick: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    production: Option<ProductionSample>,
     digest: String,
     neutral_tags: String,
     commands: Vec<Command>,
@@ -33,6 +35,22 @@ struct Frame {
     maintained: Vec<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     batteries: Vec<(u64, bool, f32)>,
+}
+
+#[derive(Serialize)]
+struct ProductionSample {
+    minerals: u32,
+    gas: u32,
+    used: u32,
+    cap: u32,
+    pending_supply: bool,
+    tech_ready: bool,
+    open_gateways: usize,
+    price: [u32; 3],
+    gateways: Vec<(u64, f32, bool, u32)>,
+    pylons: Vec<(u64, f32)>,
+    nexuses: Vec<(u64, f32)>,
+    gas_cargo: Vec<(u64, u32, u64)>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +148,7 @@ impl Study {
             batteries.sort_unstable_by_key(|u| u.0);
         }
         self.frames.push(Frame {
+            production: None,
             batteries,
             town_halls,
             maintained: Vec::new(),
@@ -140,6 +159,64 @@ impl Study {
             commands: Vec::new(),
             units,
         });
+    }
+
+    pub fn production(&mut self, world: &World, plan: &super::macro_plan::Frame) {
+        let Some(f) = self
+            .frames
+            .last_mut()
+            .filter(|f| f.tick == world.tick && f.units.is_some())
+        else {
+            return;
+        };
+        let Some(army) = plan.advanced.as_ref() else {
+            return;
+        };
+        let price = army.price();
+        let mut row = ProductionSample {
+            minerals: world.minerals,
+            gas: world.vespene,
+            used: world.food_used,
+            cap: world.food_cap,
+            pending_supply: plan.supply.observed_pending(),
+            tech_ready: army.prerequisites_ready(),
+            open_gateways: army.open_slots().count(),
+            price: [price.minerals, price.gas, price.supply_halves],
+            gateways: vec![],
+            pylons: vec![],
+            nexuses: vec![],
+            gas_cargo: vec![],
+        };
+        for u in world
+            .allies
+            .values()
+            .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
+        {
+            match u.kind {
+                62 => row.gateways.push((
+                    u.tag,
+                    u.progress,
+                    u.powered,
+                    u.orders.first().map_or(0, |o| o.ability),
+                )),
+                60 | 894 => row.pylons.push((u.tag, u.progress)),
+                59 => row.nexuses.push((u.tag, u.progress)),
+                84 if u.buffs.iter().any(|b| matches!(b, 273..=275)) => {
+                    let order = u.orders.first();
+                    row.gas_cargo.push((
+                        u.tag,
+                        order.map_or(0, |o| o.ability),
+                        order.map_or(0, |o| o.target),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        row.gateways.sort_unstable_by_key(|x| x.0);
+        row.pylons.sort_unstable_by_key(|x| x.0);
+        row.nexuses.sort_unstable_by_key(|x| x.0);
+        row.gas_cargo.sort_unstable();
+        f.production = Some(row);
     }
 
     pub fn maintain(&mut self, tags: &[u64]) {

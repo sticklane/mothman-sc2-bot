@@ -161,6 +161,8 @@ pub fn play(
         guard_step,
         natural_battery,
         escort_battery,
+        pair_supply,
+        pair_budget,
         pylon_only,
         batch_waves,
         expand,
@@ -204,6 +206,7 @@ pub fn play(
     let mut mining = Mining::default();
     let mut stats = Stats::default();
     let mut first_pair = Vec::new();
+    let mut advanced_orders = 0_u32;
     let mut battery_order = None;
     let mut first_supply_at_expansion = None;
     let mut chrono = chrono::Chrono::default();
@@ -278,6 +281,11 @@ pub fn play(
         let mut frame =
             macro_plan::Frame::observe(&world, &data, race, use_gas, expand, occupancy.hidden)?;
         frame.shelter = shelter;
+        frame.pair_supply = pair_supply && battery_order.is_some() && first_pair.len() < 2;
+        if natural_battery && let Some(trace) = study.as_mut() {
+            trace.production(&world, &frame);
+        }
+        frame.pair_budget = pair_budget && matches!(advanced_orders, 1 | 3);
         frame.pair_due = early_pair && first_pair.len() < 2;
         if let Some(state) = pool.as_mut() {
             let danger = threats::observe(&world, &data, &map);
@@ -532,12 +540,15 @@ pub fn play(
                 }
             }
             if guard_expansion
-                && first_pair.len() < 2
+                && advanced_orders < 4
                 && let Admission::Army { kind, producer } = &receipt
                 && let Some(plan) = frame.advanced.as_ref().filter(|plan| plan.kind() == *kind)
             {
-                first_pair.push(world.tick);
-                if boost_pair {
+                advanced_orders += 1;
+                if advanced_orders <= 2 {
+                    first_pair.push(world.tick);
+                }
+                if boost_pair && advanced_orders <= 2 {
                     chrono.request(producer.0, plan.ability());
                 }
             }
@@ -593,6 +604,12 @@ pub fn play(
         }
         if pylon_only {
             report["pylon_only"] = json!(true);
+        }
+        if pair_budget {
+            report["pair_budget"] = json!(true);
+        }
+        if pair_supply {
+            report["pair_supply"] = json!(true);
         }
         if escort_battery {
             report["escort_battery"] = json!(true);

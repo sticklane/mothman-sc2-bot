@@ -330,6 +330,72 @@ class RaidDefenseDrillTest(unittest.TestCase):
                 self.assertNotIn("escort_battery", self.read("control.json"))
                 self.assertIs(self.read("candidate.json")["escort_battery"], True)
 
+    def test_pair_supply_changes_only_supply_with_or_without_escort(self):
+        for bad in ({}, {"natural_battery": True, "pylon_control": True}):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "--pair-supply requires"),
+            ):
+                self.run_pair(pair_supply=True, **bad)
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            for escort in (False, True):
+                with self.subTest(name=name, escort=escort):
+                    self.out = self.arena / f"{name}-{escort}"
+                    engine.reset_mock()
+                    self.run_pair(
+                        natural_battery=True,
+                        escort_battery=escort,
+                        pair_supply=True,
+                        **options,
+                    )
+                    control, candidate = engine.call_args_list
+                    for arm in (control, candidate):
+                        self.assertIs(arm.kwargs["guard_expansion"], True)
+                        self.assertIs(arm.kwargs["natural_battery"], True)
+                        self.assertIs(arm.kwargs.get("escort_battery", False), escort)
+                    self.assertNotIn("pair_supply", control.kwargs)
+                    self.assertIs(candidate.kwargs["pair_supply"], True)
+                    self.assertEqual(
+                        self.read("spec.json")["experiment"], "pair_supply"
+                    )
+                    self.assertNotIn("pair_supply", self.read("control.json"))
+                    self.assertIs(self.read("candidate.json")["pair_supply"], True)
+
+    def test_pair_budget_keeps_pair_supply_and_any_escort_fixed(self):
+        with self.assertRaisesRegex(ValueError, "--pair-budget requires --pair-supply"):
+            self.run_pair(natural_battery=True, pair_budget=True)
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            for escort in (False, True):
+                with self.subTest(name=name, escort=escort):
+                    self.out = self.arena / f"{name}-{escort}"
+                    engine.reset_mock()
+                    self.run_pair(
+                        natural_battery=True,
+                        escort_battery=escort,
+                        pair_supply=True,
+                        pair_budget=True,
+                        **options,
+                    )
+                    control, candidate = engine.call_args_list
+                    for arm in (control, candidate):
+                        self.assertIs(arm.kwargs["guard_expansion"], True)
+                        self.assertIs(arm.kwargs["natural_battery"], True)
+                        self.assertIs(arm.kwargs["pair_supply"], True)
+                        self.assertIs(arm.kwargs.get("escort_battery", False), escort)
+                    self.assertNotIn("pair_budget", control.kwargs)
+                    self.assertIs(candidate.kwargs["pair_budget"], True)
+                    self.assertEqual(
+                        self.read("spec.json")["experiment"], "pair_budget"
+                    )
+                    self.assertNotIn("pair_budget", self.read("control.json"))
+                    self.assertIs(self.read("candidate.json")["pair_budget"], True)
+
     def test_rejects_changed_guest_binary_before_review(self):
         def wrong_guest(*args, **kwargs):
             report = self.duel_report(*args, **kwargs)

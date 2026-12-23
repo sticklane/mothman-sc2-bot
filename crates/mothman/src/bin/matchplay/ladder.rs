@@ -24,6 +24,8 @@ pub struct Options {
     pub guard_step: bool,
     pub natural_battery: bool,
     pub escort_battery: bool,
+    pub pair_supply: bool,
+    pub pair_budget: bool,
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
@@ -81,8 +83,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
             | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
-            | "--escort-battery" | "--pylon-only" | "--natural-battery" | "--auto-opening"
-            | "--intercept" => {}
+            | "--pair-budget" | "--pair-supply" | "--escort-battery" | "--pylon-only"
+            | "--natural-battery" | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -129,8 +131,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let boost_pair = seen.contains("--boost-pair");
     let guard_step = seen.contains("--guard-step");
     let natural_battery = seen.contains("--natural-battery");
+    let pair_budget = seen.contains("--pair-budget");
+    let pair_supply = seen.contains("--pair-supply");
     let escort_battery = seen.contains("--escort-battery");
     let pylon_only = seen.contains("--pylon-only");
+    if pair_budget && !pair_supply {
+        return Err("pair budget requires pair supply".into());
+    }
+    if pair_supply && !natural_battery {
+        return Err("pair supply requires natural Battery support".into());
+    }
     if escort_battery && !natural_battery {
         return Err("Battery escort requires natural Battery support".into());
     }
@@ -194,6 +204,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         guard_step,
         natural_battery,
         escort_battery,
+        pair_supply,
+        pair_budget,
         pylon_only,
         twelve_pool,
         batch_waves,
@@ -244,6 +256,28 @@ mod tests {
 
     fn opts(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn budget_experiment_requires_supply_and_battery() {
+        let mut args = BASE.to_vec();
+        args[5] = "Protoss";
+        args.extend([
+            "--expand",
+            "--gas",
+            "--guard-expansion",
+            "--host",
+            "Map.SC2Map",
+            "--seed",
+            "817",
+            "--pair-supply",
+        ]);
+        assert!(opts(&args).is_err());
+        args.pop();
+        args.extend(["--natural-battery", "--pair-budget"]);
+        assert!(opts(&args).is_err());
+        args.push("--pair-supply");
+        assert!(opts(&args).unwrap().pair_budget);
     }
 
     #[test]

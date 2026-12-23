@@ -35,6 +35,11 @@ the Lean models as independent references while migrating each controller.
   of a Zerg building excludes the consumed Drone's purchase price.
   The caller supplies strategic targets, protected budgets, safety flags
   and any commands still awaiting confirmation.
+  Production and supply construction prefer a nearby eligible worker
+  outside the gas line. If none is available, the closest eligible worker
+  can still build. A known gas worker left idle with gas can resume its job
+  at the original extractor. An active order, reservation or pending
+  gather prevents that recovery.
 * `features`, `neural` and `owm` port the Goal Cortex inputs, its forward
   pass, and the opponent predictor with its physical decoder. Tests export
   the existing trained parameters from Racket. `OwmObservation` maps
@@ -165,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty-six current Rust functions whose syntax is shared with Rattle
+extracts thirty-eight current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -213,6 +218,9 @@ idle unit outside local combat that has yet to arrive at the rally point.
 Two more contracts check when to defer extra production capacity and when
 a powered producer can receive Chrono Boost. The caller still has to verify
 the opening goal, the target order, Nexus energy and same-frame claims.
+Two further contracts check whether to resume an idle gas job and whether
+an unthreatened expansion can supply enough capacity to defer a Pylon.
+The caller checks job ownership, cargo, progress and actual prices.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -392,6 +400,25 @@ directory for each comparison.
   Protection ends on arrival, loss of power or energy, or after 224 loops.
   The site check tests the endpoint. Terrain and enemies can still block
   the route. This switch is incompatible with `--pylon-control`.
+* Add `--pair-supply` to a natural Battery pair to test deferring a
+  routine Pylon after the Battery order and before the second Stalker
+  order. The candidate needs room for a Stalker now and a Nexus at least
+  95% complete with sufficient supply on completion. A visible enemy
+  within 14.5 tiles cancels the deferral. Only observed supply can be spent.
+  Both arms keep the Battery and any requested escort.
+* Add `--pair-budget` to that comparison to keep the supply policy in
+  both arms. The candidate can delay a Probe after Stalker order one or
+  three if buying both would exceed minerals or supply. This requires
+  two powered completed Gateways, tech, gas and room for the Stalker.
+  Compare worker income as well as each pair's arrival and survival.
+
+In a Battery study, `pair_timeline.py` reports `production_timing` for
+up to four accepted Stalker orders. Each four-loop observation before
+the next order can show several constraints at once. Use the combinations
+to count samples once. Missing observations of the economy are reported
+separately. An open Gateway and enough resources alone cannot establish
+why the scheduler chose another order. Check the accepted purchases,
+gas carriers and the replay before attributing a delay.
 
 ```sh
 python3 -B tools/eval-loop/raid_defense_drill.py "$RUN/reapers.json" \

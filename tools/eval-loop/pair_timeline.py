@@ -2,11 +2,15 @@
 
 The trace identifies accepted producers and first observed Stalker tags
 separately. It has no producer-to-unit link. An absent sighting is reported as null.
+Waiting counts exclude order loops. Affordable covers resources and supply.
+Trainable also requires observed tech and a free Gateway; neither measures
+ledger reservation or scheduler admission.
 """
 
 import argparse
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 from reinforcement_review import trace
@@ -22,6 +26,130 @@ def admissions(frames):
             if command["code"] == 1 and command.get("source") == 1:
                 for tag in command["tags"]:
                     yield frame["tick"], command["ability"], tag
+
+
+PURCHASES = {
+    880: "Nexus",
+    881: "Pylon",
+    882: "Assimilator",
+    BUILD_GATEWAY: "Gateway",
+    894: "Cybernetics Core",
+    895: "Shield Battery",
+    1909: "Shield Battery",
+    916: "Zealot",
+    TRAIN_PROBE: "Probe",
+}
+BLOCKERS = ("minerals", "gas", "supply", "technology", "open_gateway")
+
+
+def production_state(frame):
+    sample = frame.get("production")
+    if not isinstance(sample, dict):
+        return None
+    values = [
+        sample.get(key) for key in ("minerals", "gas", "used", "cap", "open_gateways")
+    ]
+    price = sample.get("price")
+    if (
+        not isinstance(price, list)
+        or len(price) != 3
+        or any(type(value) is not int or value < 0 for value in (*values, *price))
+        or type(sample.get("tech_ready")) is not bool
+        or type(sample.get("pending_supply")) is not bool
+    ):
+        return None
+    minerals, gas, used, cap, gateways = values
+    return tuple(
+        name
+        for name, active in zip(
+            BLOCKERS,
+            (
+                minerals < price[0],
+                gas < price[1],
+                2 * (cap - used) < price[2],
+                not sample["tech_ready"],
+                gateways == 0,
+            ),
+            strict=True,
+        )
+        if active
+    )
+
+
+def production_timing(frames, study_start, orders, commands):
+    by_tick = {frame["tick"]: frame for frame in frames}
+    intervals = []
+    previous = None
+    for order in orders:
+        tick = order["tick"]
+        start = study_start if previous is None else previous + 4
+        counts = Counter()
+        cooccurrence = Counter()
+        for loop in range(start, tick, 4):
+            frame = by_tick[loop]
+            blockers = production_state(frame)
+            if blockers is None:
+                counts["unavailable"] += 1
+                continue
+            counts["observed"] += 1
+            counts.update(blockers)
+            cooccurrence[blockers] += 1
+            counts["affordable_no_order"] += not any(
+                name in blockers for name in ("minerals", "gas", "supply")
+            )
+            counts["trainable_no_order"] += not blockers
+            counts["supply_block_with_pending_supply"] += (
+                "supply" in blockers and frame["production"]["pending_supply"]
+            )
+        purchases = [
+            {
+                "tick": loop,
+                "ability": ability,
+                "kind": PURCHASES[ability],
+                "producer_tag": tag,
+            }
+            for loop, ability, tag in commands
+            if start <= loop < tick and ability in PURCHASES
+        ]
+        terminal = by_tick[tick]
+        terminal_blockers = production_state(terminal)
+        observed = counts["observed"]
+        intervals.append(
+            {
+                "previous_stalker_order": previous,
+                "order": order,
+                "order_gap_loops": tick - previous if previous is not None else None,
+                "pre_order_observation": terminal.get("production"),
+                "pre_order_blockers": terminal_blockers,
+                "waiting_samples": {
+                    "observed": observed,
+                    "unavailable": counts["unavailable"],
+                    "by_constraint": {name: counts[name] for name in BLOCKERS}
+                    if observed
+                    else None,
+                    "combinations": [
+                        {"constraints": labels, "samples": count}
+                        for labels, count in sorted(cooccurrence.items())
+                    ]
+                    if observed
+                    else None,
+                    "affordable_no_order": counts["affordable_no_order"]
+                    if observed
+                    else None,
+                    "trainable_no_order": counts["trainable_no_order"]
+                    if observed
+                    else None,
+                    "supply_block_with_pending_supply": counts[
+                        "supply_block_with_pending_supply"
+                    ]
+                    if observed
+                    else None,
+                },
+                "intervening_accepted_purchases": purchases,
+            }
+        )
+        previous = tick
+    return intervals
 
 
 def local_timeline(frames, natural_tag):
@@ -121,11 +249,12 @@ def summarize(report):
 
     frames = trace(report)
     commands = list(admissions(frames))
-    stalkers = [
+    first_four = [
         {"tick": tick, "gateway_tag": tag}
         for tick, ability, tag in commands
         if ability == TRAIN_STALKER
-    ][:2]
+    ][:4]
+    stalkers = first_four[:2]
     gateways = [tick for tick, ability, _ in commands if ability == BUILD_GATEWAY]
     raw = report.get("first_pair_orders")
     observed = [order["tick"] for order in stalkers]
@@ -142,6 +271,9 @@ def summarize(report):
         "status": "ok",
         "first_pair_orders": raw,
         "accepted_stalker_orders": stalkers,
+        "production_timing": production_timing(
+            frames, report["study"]["start"], first_four, commands
+        ),
         "chrono": boost_evidence(report, frames, stalkers),
         "orders_match": raw == observed if raw is not None else None,
         "first_seen_stalkers": pair,

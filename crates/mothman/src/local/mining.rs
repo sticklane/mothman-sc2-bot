@@ -290,6 +290,35 @@ mod gas_tests {
     }
 
     #[test]
+    fn resume_only_confirmed_idle_gas_carriers_once() {
+        let race = WorkerRace::Zerg;
+        let mut w = fixture();
+        let mut state = gas::GasMining::default();
+        w.allies.insert(1, worker(1, 5., Some(21)));
+        state.observe(&w, race);
+        let u = w.allies.get_mut(&1).unwrap();
+        u.buffs.push(275);
+        u.orders[0].ability = 1184;
+        u.orders[0].target = 30;
+        w.tick += 4;
+        state.observe(&w, race);
+        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+        w.allies.get_mut(&1).unwrap().orders.clear();
+        w.tick += 4;
+        state.observe(&w, race);
+        assert!(state.propose(&w, race, &mut HashSet::from([1])).is_empty());
+        assert_eq!(state.propose(&w, race, &mut HashSet::new()), [(1, 21)]);
+        state.record(w.tick, 1, 21);
+        w.tick += 4;
+        state.observe(&w, race);
+        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+        w.dead_units.push(21);
+        w.tick += 8;
+        state.observe(&w, race);
+        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+    }
+
+    #[test]
     fn builder_can_enter_gas_before_a_gather_order_appears() {
         for (race, field, kind) in [(WorkerRace::Protoss, 61, 84), (WorkerRace::Terran, 20, 45)] {
             let mut world = fixture();

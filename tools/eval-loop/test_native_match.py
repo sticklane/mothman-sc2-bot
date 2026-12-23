@@ -515,6 +515,81 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*args, **settings)
 
+    def test_pair_supply_follows_natural_battery_and_optional_escort(self):
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "natural_battery": True,
+            "pair_supply": True,
+        }
+        for bad in (
+            {"natural_battery": False},
+            {"pair_supply": 1},
+            {"pylon_only": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run_match(*args, **(settings | bad))
+        for escort in (False, True):
+            with (
+                self.subTest(escort=escort),
+                patch("native_match.subprocess.run") as launch,
+            ):
+                options = {**settings, "escort_battery": escort}
+                launch.return_value = self.response(
+                    requested="Protoss", race="Protoss", **options
+                )
+                run_match(*args, **options)
+                flags = ["--guard-expansion", "--natural-battery"]
+                if escort:
+                    flags.append("--escort-battery")
+                flags.append("--pair-supply")
+                self.assertEqual(launch.call_args.args[0][-len(flags) :], flags)
+                launch.return_value = self.response(
+                    requested="Protoss",
+                    race="Protoss",
+                    **(options | {"pair_supply": False}),
+                )
+                with self.assertRaisesRegex(ValueError, "settings"):
+                    run_match(*args, **options)
+
+    def test_pair_budget_requires_supply_and_follows_it_in_arguments(self):
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "natural_battery": True,
+            "escort_battery": True,
+            "pair_supply": True,
+            "pair_budget": True,
+        }
+        with self.assertRaisesRegex(ValueError, "pair budget requires pair supply"):
+            run_match(*args, **(settings | {"pair_supply": False}))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-5:],
+                [
+                    "--guard-expansion",
+                    "--natural-battery",
+                    "--escort-battery",
+                    "--pair-supply",
+                    "--pair-budget",
+                ],
+            )
+            launch.return_value = self.response(
+                requested="Protoss",
+                race="Protoss",
+                **(settings | {"pair_budget": False}),
+            )
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*args, **settings)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",
