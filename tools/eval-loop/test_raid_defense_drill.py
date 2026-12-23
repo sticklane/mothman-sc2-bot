@@ -43,7 +43,9 @@ class RaidDefenseDrillTest(unittest.TestCase):
             patch("raid_defense_drill.review", return_value={"paired": True})
         )
 
-    def report(self, seed, replay, guard):
+    def report(
+        self, seed, replay, guard, early_pair=False, boost_pair=False, guard_step=False
+    ):
         replay.write_bytes(b"native replay fixture")
         return {
             "binary_sha256": sha256(self.binary),
@@ -52,6 +54,9 @@ class RaidDefenseDrillTest(unittest.TestCase):
             "replay_path": str(replay),
             "replay_sha256": sha256(replay),
             "guard_expansion": guard,
+            **({"early_pair": True} if early_pair else {}),
+            **({"boost_pair": True} if boost_pair else {}),
+            **({"guard_step": True} if guard_step else {}),
             "study": {
                 "frames": [
                     {
@@ -67,12 +72,26 @@ class RaidDefenseDrillTest(unittest.TestCase):
 
     def cpu_report(self, *args, **kwargs):
         return {
-            **self.report(args[3], kwargs["replay"], kwargs["guard_expansion"]),
+            **self.report(
+                args[3],
+                kwargs["replay"],
+                kwargs["guard_expansion"],
+                kwargs.get("early_pair", False),
+                kwargs.get("boost_pair", False),
+                kwargs.get("guard_step", False),
+            ),
             "siege": {"home": self.meta["target_home"]},
         }
 
     def duel_report(self, *args, **kwargs):
-        host = self.report(kwargs["seed"], kwargs["replay"], kwargs["guard_expansion"])
+        host = self.report(
+            kwargs["seed"],
+            kwargs["replay"],
+            kwargs["guard_expansion"],
+            kwargs.get("early_pair", False),
+            kwargs.get("boost_pair", False),
+            kwargs.get("guard_step", False),
+        )
         host["raid_sha256"] = sha256(kwargs["raid"])
         guest = {
             "binary_sha256": sha256(self.raider),
@@ -86,6 +105,19 @@ class RaidDefenseDrillTest(unittest.TestCase):
 
     def read(self, name):
         return json.loads((self.out / name).read_text())
+
+    def test_time_shift_preserves_intervals_and_checks_the_shifted_anchor(self):
+        self.waves[0]["tick"] = 5224
+        self.waves.append(dict(self.waves[0], tick=5300))
+        for bad in (2, -5224, 5000):
+            with self.assertRaises(ValueError):
+                self.run_pair(shift_loops=bad)
+        self.duel.assert_not_called()
+        self.cpu.assert_not_called()
+        self.run_pair(shift_loops=-224)
+        self.assertEqual([w["tick"] for w in self.read("waves.json")], [5000, 5076])
+        self.assertEqual(self.read("spec.json")["shift_loops"], -224)
+        self.assertEqual(self.waves[0]["tick"], 5224)
 
     def test_cpu_forwards_shared_setup_offsets_all_waves_and_changes_only_guard(self):
         self.assertEqual(self.run_pair(dx=1, dy=-2), {"paired": True})
@@ -174,6 +206,85 @@ class RaidDefenseDrillTest(unittest.TestCase):
             self.run_pair()
         self.cpu.assert_called_once()
         self.review.assert_not_called()
+
+    def test_early_pair_retains_guard_and_enables_only_candidate_in_cpu_and_duel(self):
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            with self.subTest(name=name):
+                self.out = self.arena / name
+                self.run_pair(early_pair=True, **options)
+                control, experiment = engine.call_args_list
+                self.assertEqual(control.args[0], self.binary)
+                self.assertEqual(experiment.args[0], self.binary)
+                self.assertIs(control.kwargs["guard_expansion"], True)
+                self.assertIs(experiment.kwargs["guard_expansion"], True)
+                self.assertNotIn("early_pair", control.kwargs)
+                self.assertIs(experiment.kwargs["early_pair"], True)
+                self.assertFalse(self.read("control.json").get("early_pair", False))
+                self.assertIs(self.read("candidate.json")["early_pair"], True)
+                self.assertEqual(self.read("spec.json")["experiment"], "early_pair")
+
+    def test_rejects_candidate_that_did_not_report_early_pair(self):
+        def missing_early_pair(*args, **kwargs):
+            report = self.cpu_report(*args, **kwargs)
+            report.pop("early_pair", None)
+            return report
+
+        self.cpu.side_effect = missing_early_pair
+        with self.assertRaisesRegex(
+            ValueError, "candidate did not use its assigned early pair policy"
+        ):
+            self.run_pair(early_pair=True)
+        self.review.assert_not_called()
+
+    def test_boost_pair_keeps_guards_in_both_arms_and_boosts_only_candidate(self):
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            with self.subTest(name=name):
+                self.out = self.arena / name
+                self.run_pair(boost_pair=True, **options)
+                control, candidate = engine.call_args_list
+                self.assertIs(control.kwargs["guard_expansion"], True)
+                self.assertIs(candidate.kwargs["guard_expansion"], True)
+                self.assertNotIn("boost_pair", control.kwargs)
+                self.assertIs(candidate.kwargs["boost_pair"], True)
+                self.assertNotIn("early_pair", candidate.kwargs)
+                self.assertEqual(self.read("spec.json")["experiment"], "boost_pair")
+                self.assertIs(self.read("candidate.json")["boost_pair"], True)
+
+    def test_pair_experiments_are_mutually_exclusive(self):
+        for options in (
+            {"early_pair": True, "boost_pair": True},
+            {"guard_step": True, "boost_pair": True},
+            {"guard_step": True, "early_pair": True},
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(ValueError, "choose either"),
+            ):
+                self.run_pair(**options)
+        self.cpu.assert_not_called()
+        self.duel.assert_not_called()
+
+    def test_guard_step_keeps_guards_in_both_arms_and_changes_only_candidate(self):
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            with self.subTest(name=name):
+                self.out = self.arena / name
+                self.run_pair(guard_step=True, **options)
+                control, candidate = engine.call_args_list
+                self.assertIs(control.kwargs["guard_expansion"], True)
+                self.assertIs(candidate.kwargs["guard_expansion"], True)
+                self.assertNotIn("guard_step", control.kwargs)
+                self.assertIs(candidate.kwargs["guard_step"], True)
+                self.assertEqual(self.read("spec.json")["experiment"], "guard_step")
+                self.assertIs(self.read("candidate.json")["guard_step"], True)
 
     def test_rejects_changed_guest_binary_before_review(self):
         def wrong_guest(*args, **kwargs):

@@ -19,6 +19,9 @@ pub struct Options {
     pub twelve_pool: bool,
     pub auto_opening: bool,
     pub guard_expansion: bool,
+    pub early_pair: bool,
+    pub boost_pair: bool,
+    pub guard_step: bool,
     pub batch_waves: bool,
     pub intercept: bool,
 }
@@ -74,7 +77,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 value(&mut args, flag)?;
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
-            | "--guard-expansion" | "--auto-opening" | "--intercept" => {}
+            | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
+            | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -117,6 +121,26 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         );
     }
     let guard_expansion = seen.contains("--guard-expansion");
+    let early_pair = seen.contains("--early-pair");
+    let boost_pair = seen.contains("--boost-pair");
+    let guard_step = seen.contains("--guard-step");
+    if guard_step && (!guard_expansion || early_pair || boost_pair || seen.contains("--intercept"))
+    {
+        return Err("guard step requires expansion guards without other experiments".into());
+    }
+    if boost_pair
+        && (early_pair
+            || !guard_expansion
+            || !seen.contains("--gas")
+            || race.as_deref() != Some("Protoss"))
+    {
+        return Err(
+            "pair boost requires Protoss, gas and expansion guards without early pair".into(),
+        );
+    }
+    if early_pair && (!guard_expansion || !seen.contains("--gas")) {
+        return Err("early pair requires expansion guards and gas".into());
+    }
     if guard_expansion
         && (host.is_none()
             || !seen.contains("--expand")
@@ -141,6 +165,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     Ok(Options {
         auto_opening,
         guard_expansion,
+        early_pair,
+        boost_pair,
+        guard_step,
         twelve_pool,
         batch_waves,
         port,
@@ -193,12 +220,54 @@ mod tests {
     }
 
     #[test]
+    fn boost_pair_is_only_a_guarded_protoss_experiment() {
+        let mut args = BASE.to_vec();
+        args.extend([
+            "--guard-expansion",
+            "--expand",
+            "--host",
+            "Map.SC2Map",
+            "--seed",
+            "817",
+            "--gas",
+            "--boost-pair",
+        ]);
+        assert!(opts(&args).is_err());
+        args[5] = "Protoss";
+        assert!(opts(&args).unwrap().boost_pair);
+        args.push("--early-pair");
+        assert!(opts(&args).is_err());
+    }
+
+    #[test]
+    fn guard_step_requires_a_dedicated_local_reserve() {
+        let mut args = BASE.to_vec();
+        args.extend([
+            "--expand",
+            "--host",
+            "Map.SC2Map",
+            "--seed",
+            "817",
+            "--guard-step",
+        ]);
+        assert!(opts(&args).is_err());
+        args.push("--guard-expansion");
+        assert!(opts(&args).unwrap().guard_step);
+        args.extend(["--gas", "--early-pair"]);
+        assert!(opts(&args).is_err());
+    }
+
+    #[test]
     fn expansion_reserve_is_restricted_to_the_local_host() {
         let mut args = BASE.to_vec();
         args.extend(["--guard-expansion", "--expand"]);
         assert!(opts(&args).is_err());
         args.extend(["--host", "Map.SC2Map", "--seed", "817"]);
         assert!(opts(&args).unwrap().guard_expansion);
+        args.push("--early-pair");
+        assert!(opts(&args).is_err());
+        args.push("--gas");
+        assert!(opts(&args).unwrap().early_pair);
         args.push("--cohesion");
         assert!(opts(&args).is_err());
     }

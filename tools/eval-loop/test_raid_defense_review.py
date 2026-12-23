@@ -53,6 +53,14 @@ def attack(ability=23, code=1):
 
 
 class RaidDefenseReviewTests(unittest.TestCase):
+    def test_new_group_id_is_not_a_different_accepted_order(self):
+        a, b = match(), match()
+        a["study"]["frames"][2]["commands"] = [attack() | {"source": 2}]
+        b["study"]["frames"][2]["commands"] = [attack() | {"source": 5}]
+        self.assertNotIn("commands", review(a, b)["first_differences"])
+        b["study"]["frames"][3]["commands"] = [attack(ability=16) | {"source": 5}]
+        self.assertEqual(review(a, b)["first_differences"]["commands"]["tick"], 12)
+
     def test_unique_nearest_site_and_fog_without_false_damage(self):
         control = match()
         candidate = deepcopy(control)

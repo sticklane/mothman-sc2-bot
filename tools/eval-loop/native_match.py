@@ -98,6 +98,9 @@ def run_match(
     finish_site=False,
     guard_expansion=False,
     at_opponent=False,
+    early_pair=False,
+    boost_pair=False,
+    guard_step=False,
 ):
     model_modes = {
         "--models": models,
@@ -112,6 +115,19 @@ def run_match(
     model_flag, model_dir = selected[0] if selected else (None, None)
     if reinforce_models is not None and not twelve_pool:
         raise ValueError("--reinforce-models requires --twelve-pool")
+    if type(early_pair) is not bool or (
+        early_pair and (not guard_expansion or not gas)
+    ):
+        raise ValueError("early pair requires expansion guards and gas")
+    if type(boost_pair) is not bool or (
+        boost_pair
+        and (
+            race != "Protoss" or not (gas and guard_expansion and expand) or early_pair
+        )
+    ):
+        raise ValueError(
+            "boost pair requires Protoss, gas, expansion and expansion guards without early pair"
+        )
     if type(guard_expansion) is not bool or (
         guard_expansion and (not expand or twelve_pool or reserve)
     ):
@@ -131,6 +147,19 @@ def run_match(
     )
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
+    if type(guard_step) is not bool or (
+        guard_step
+        and (
+            not guard_expansion
+            or early_pair
+            or boost_pair
+            or finish_site
+            or any(policies)
+        )
+    ):
+        raise ValueError(
+            "guard step requires expansion guards without another combat directive"
+        )
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
         raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
@@ -247,6 +276,9 @@ def run_match(
         *(["--batch-waves"] if batch_waves else []),
         *(["--finish-site"] if finish_site else []),
         *(["--guard-expansion"] if guard_expansion else []),
+        *(["--early-pair"] if early_pair else []),
+        *(["--boost-pair"] if boost_pair else []),
+        *(["--guard-step"] if guard_step else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -322,6 +354,9 @@ def run_match(
             ("break_chase", break_chase),
             ("finish_site", finish_site),
             ("guard_expansion", guard_expansion),
+            ("early_pair", early_pair),
+            ("boost_pair", boost_pair),
+            ("guard_step", guard_step),
         ):
             if value or key in report:
                 expected[key] = value
@@ -456,6 +491,18 @@ def main():
         action="store_true",
         help="Stage a reserve at the expansion",
     )
+    pair_experiment = parser.add_mutually_exclusive_group()
+    pair_experiment.add_argument(
+        "--early-pair",
+        action="store_true",
+        help="Delay a third production site for the opening defenders",
+    )
+    pair_experiment.add_argument(
+        "--boost-pair",
+        action="store_true",
+        help="Boost production of the first advanced defenders",
+    )
+    pair_experiment.add_argument("--guard-step", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -512,6 +559,9 @@ def main():
             break_chase=args.break_chase,
             finish_site=args.finish_site,
             guard_expansion=args.guard_expansion,
+            early_pair=args.early_pair,
+            boost_pair=args.boost_pair,
+            guard_step=args.guard_step,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

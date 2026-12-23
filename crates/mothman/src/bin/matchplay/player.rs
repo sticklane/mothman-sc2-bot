@@ -1,5 +1,7 @@
 //! Native player-vision match against a computer or a second participant.
 //! Only the separate siege executable supplies a scenario setup callback.
+#[path = "chrono.rs"]
+mod chrono;
 #[path = "inject.rs"]
 mod inject;
 #[path = "ladder.rs"]
@@ -152,6 +154,9 @@ pub fn play(
         auto_opening,
         finish_site,
         guard_expansion,
+        early_pair,
+        boost_pair,
+        guard_step,
         batch_waves,
         expand,
         neural,
@@ -181,6 +186,7 @@ pub fn play(
     }
     operations.reserve = reserve;
     operations.guard_expansion = guard_expansion;
+    operations.guard_step = guard_step;
     let mut observer = (shadow_models || reinforce_models)
         .then(strategy::Predictor::load)
         .transpose()?;
@@ -191,6 +197,8 @@ pub fn play(
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
     let mut stats = Stats::default();
+    let mut first_pair = Vec::new();
+    let mut chrono = chrono::Chrono::default();
     let mut construction = operations::objective::Progress::default();
     let mut first_retention = None;
     let mut retained_frames = 0u32;
@@ -262,6 +270,7 @@ pub fn play(
         let mut frame =
             macro_plan::Frame::observe(&world, &data, race, use_gas, expand, occupancy.hidden)?;
         frame.shelter = shelter;
+        frame.pair_due = early_pair && first_pair.len() < 2;
         if let Some(state) = pool.as_mut() {
             let danger = threats::observe(&world, &data, &map);
             frame.opening =
@@ -369,6 +378,9 @@ pub fn play(
         } else {
             mining.propose(&world, race, &slots, &mut external);
         }
+        if boost_pair {
+            chrono.propose(&world, &mut external);
+        }
         let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
             inject::propose(&world, queens, &mut external);
@@ -380,6 +392,9 @@ pub fn play(
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
         let mut directives = Vec::new();
+        if guard_step && groups.iter().any(|g| g.id == operations::GUARDS) {
+            directives.push((operations::GUARDS, Directive::Yield));
+        }
         if let Some(policy) = directive.filter(|_| active) {
             directives.push((operations::ARMY, policy));
         }
@@ -428,6 +443,9 @@ pub fn play(
                 {
                     stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
                 }
+                if boost_pair && result.accepted() {
+                    chrono.accepted(world.tick, action);
+                }
                 if (recall || twelve_pool) && result.accepted() {
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
@@ -443,12 +461,20 @@ pub fn play(
                     }
                 } else if origin.is_none() {
                     stats.camera_moves += 1
-                } else if origin.is_some_and(|o| o.source == 2) {
+                } else if origin
+                    .is_some_and(|o| matches!(o.source, operations::ARMY | operations::GUARDS))
+                {
                     stats.combat_actions += 1
                 } else if origin.is_some_and(|o| o.source == 3) {
                     if matches!(action, Action::UnitCommand { ability: 251, .. }) {
                         stats.inject_orders += 1;
-                    } else {
+                    } else if !matches!(
+                        action,
+                        Action::UnitCommand {
+                            ability: chrono::BOOST,
+                            ..
+                        }
+                    ) {
                         stats.combat_actions += 1;
                     }
                 }
@@ -477,6 +503,16 @@ pub fn play(
                         state.research_accepted(admitted[0].producer.0, world.tick)
                     }
                     _ => {}
+                }
+            }
+            if guard_expansion
+                && first_pair.len() < 2
+                && let Admission::Army { kind, producer } = &receipt
+                && let Some(plan) = frame.advanced.as_ref().filter(|plan| plan.kind() == *kind)
+            {
+                first_pair.push(world.tick);
+                if boost_pair {
+                    chrono.request(producer.0, plan.ability());
                 }
             }
             stats.record(world.tick, receipt);
@@ -515,6 +551,15 @@ pub fn play(
     }
     if guard_expansion {
         report["guard_expansion"] = json!(true);
+        if guard_step {
+            report["guard_step"] = json!(true);
+        }
+        report["early_pair"] = json!(early_pair);
+        report["boost_pair"] = json!(boost_pair);
+        if boost_pair {
+            report["pair_casts"] = json!(chrono.casts);
+        }
+        report["first_pair_orders"] = json!(first_pair);
     }
     if finish_site {
         report["finish_site"] = json!(true);

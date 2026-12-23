@@ -389,6 +389,100 @@ class NativeDuelTest(unittest.TestCase):
                 self.assertFalse(replay.exists())
                 self.assertEqual(execute.call_count, 3)
 
+    def test_early_pair_is_host_only_and_guarded(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            host, guest = self.raid_reports()
+            options["early_pair"] = True
+            for bad in (
+                {"gas": False},
+                {"guard_expansion": False},
+                {"early_pair": 1},
+            ):
+                with self.assertRaises(ValueError):
+                    run_duel(binary, map_path, **(options | bad))
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                with self.assertRaisesRegex(ValueError, "host report"):
+                    run_duel(binary, map_path, **options)
+                self.assertIn("--guard-early-pair", launch.call_args.args[0])
+                launch.return_value.stdout = lines(
+                    host | {"early_pair": True}, guest | {"early_pair": True}
+                )
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **options)
+                self.assertFalse(options["replay"].exists())
+
+    def test_boost_pair_is_protoss_host_only_and_guarded(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            host, guest = self.raid_reports()
+            options["boost_pair"] = True
+            for bad in (
+                {"host_race": "Random"},
+                {"gas": False},
+                {"guard_expansion": False},
+                {"expand": False},
+                {"early_pair": True},
+                {"boost_pair": 1},
+            ):
+                with (
+                    self.subTest(bad=bad),
+                    self.assertRaisesRegex(ValueError, "boost pair"),
+                ):
+                    run_duel(binary, map_path, **(options | bad))
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                with self.assertRaisesRegex(ValueError, "host report"):
+                    run_duel(binary, map_path, **options)
+                command = launch.call_args.args[0]
+                self.assertIn("--guard-boost-pair", command)
+                self.assertIn(
+                    "--guard-boost-pair) host_option=--guard-expansion; host_extra=--boost-pair",
+                    command[command.index("-c") + 1],
+                )
+                launch.return_value.stdout = lines(
+                    host | {"boost_pair": True}, guest | {"boost_pair": True}
+                )
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **options)
+                self.assertFalse(options["replay"].exists())
+
+    def test_guard_step_is_host_only_and_does_not_require_gas(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(gas=False, expand=True, cohesion=False)
+            host.update(guard_expansion=True, guard_step=True)
+            guest["guard_expansion"] = False
+            settings = {"expand": True, "guard_expansion": True, "guard_step": True}
+            for bad in (
+                {"guard_expansion": False},
+                {"early_pair": True},
+                {"boost_pair": True},
+                {"guard_step": 1},
+            ):
+                with (
+                    self.subTest(bad=bad),
+                    self.assertRaisesRegex(ValueError, "guard step"),
+                ):
+                    run_duel(binary, map_path, **(settings | bad))
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                result = run_duel(binary, map_path, **settings)
+                self.assertIs(result["host"]["guard_step"], True)
+                self.assertNotIn("guard_step", result["guest"])
+                command = launch.call_args.args[0]
+                self.assertIn("--guard-step", command)
+                self.assertIn(
+                    "--guard-step) host_option=--guard-expansion; host_extra=--guard-step",
+                    RUN_DUEL,
+                )
+                launch.return_value.stdout = lines(host, guest | {"guard_step": True})
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **settings)
+
     def test_retry_only_the_guest_start_mismatch(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty current Rust functions whose syntax is shared with Rattle
+extracts thirty-two current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -210,6 +210,9 @@ for keeping a group on its current objective. They assume the declared
 opponent race, group support and damage estimates are correct.
 The expansion guard contract permits a rally order only for a capable,
 idle unit outside local combat that has yet to arrive at the rally point.
+Two more contracts check when to defer extra production capacity and when
+a powered producer can receive Chrono Boost. The caller still has to verify
+the opening goal, the target order, Nexus energy and same-frame claims.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -349,6 +352,46 @@ per arm. Check the recorded lobby seeds, the first changed order, observation
 drift, site contact and the cutoff before attributing an outcome to the
 guard. Treat different lobbies as independent runs. The guest and reserve
 are local experiments and are disabled on the ladder.
+
+### Diagnose a late or ineffective reserve
+
+Choose one of these switches on `raid_defense_drill.py` to keep guards in
+both runs and change a single policy in the candidate. Use a new output
+directory for each comparison.
+
+* `--early-pair` defers adding a third production site when two sites can
+  train, tech is ready and gas and supply cover an advanced unit. It leaves
+  worker priority intact. The opening goal ends on the second accepted
+  advanced train order. Inspect completions separately.
+* `--boost-pair` asks a Protoss Nexus to accelerate the first two advanced
+  train orders. Only an observed front order on its powered Gateway qualifies.
+  The caster needs 50 energy and no other claim this frame. The normal
+  scheduler charges the cast. Check the accepted command and the target buff
+  on the next observation before attributing an earlier completion to it.
+* `--guard-step` gives the reserve a separate combat group. It can yield
+  ground during weapon recovery in a losing exchange. The remaining army
+  keeps its objective. Check guard survival, exposure of the mineral line,
+  Probe losses and later mining even when the defenders kill more attackers.
+
+To stress the same approach ten seconds earlier at Faster speed, add
+`--shift-loops -224`. This shifts all spawns together in both arms. The
+original evidence stays in the sidecar. Keep shifted tests separate from
+runs at recorded times.
+
+```sh
+python3 -B tools/eval-loop/raid_defense_drill.py "$RUN/reapers.json" \
+    "$RUN/matchplay" "$RUN/boost" --raider "$RUN/raider" \
+    --seed 789 --limit 6800 --boost-pair --shift-loops -224
+python3 -B tools/eval-loop/pair_timeline.py \
+    "$RUN/boost/control.json" "$RUN/boost/candidate.json"
+```
+
+The timeline compares accepted orders with the first two Stalkers seen,
+their arrival within 14 tiles of the expansion and their presence at first
+visible Reaper contact there. These sightings do not establish which
+Gateway produced which tag. Buff observations and cast receipts come
+from the local player. Check replay tracker deaths before diagnosing a
+retreat or a missing unit.
 
 ### Reproduce an attack on a base
 

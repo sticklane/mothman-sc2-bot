@@ -18,6 +18,8 @@ _NATIVE_EXPERIMENTS = {
     "test_raid_defense_review.py",
     "test_raid_waves.py",
     "native_match.py",
+    "pair_timeline.py",
+    "test_pair_timeline.py",
     "objective_capture.py",
     "test_objective_capture.py",
     "pull_drill.py",

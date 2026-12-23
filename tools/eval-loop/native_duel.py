@@ -30,9 +30,12 @@ trap 'exit 143' TERM
 engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
 guest_bin=$6 host_option=$7 archive_loop_limit=$8
 shift 8
-host_waves=
+host_extra=
 case "$host_option" in
-    --twelve-pool-batch-waves) host_option=--twelve-pool; host_waves=--batch-waves ;;
+    --guard-early-pair) host_option=--guard-expansion; host_extra=--early-pair ;;
+    --guard-boost-pair) host_option=--guard-expansion; host_extra=--boost-pair ;;
+    --guard-step) host_option=--guard-expansion; host_extra=--guard-step ;;
+    --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     ""|--cohesion|--twelve-pool|--guard-expansion) ;;
     *) exit 2 ;;
 esac
@@ -41,7 +44,7 @@ mkdir "$scratch/host" "$scratch/guest"
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_waves:+"$host_waves"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -108,6 +111,9 @@ def validate(
     host_twelve_pool=False,
     host_batch_waves=False,
     guard_expansion=False,
+    early_pair=False,
+    boost_pair=False,
+    guard_step=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -133,6 +139,14 @@ def validate(
             isinstance(report, dict) and "guard_expansion" in report
         ):
             expected["guard_expansion"] = mode == "host" and guard_expansion
+        for key, enabled in (
+            ("early_pair", early_pair),
+            ("boost_pair", boost_pair),
+            ("guard_step", guard_step),
+        ):
+            enabled = mode == "host" and enabled
+            if enabled or (isinstance(report, dict) and key in report):
+                expected[key] = enabled
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
         if isinstance(report, dict) and "auto_opening" in report:
@@ -203,10 +217,32 @@ def run_duel(
     host_batch_waves=False,
     guard_expansion=False,
     raid=None,
+    early_pair=False,
+    boost_pair=False,
+    guard_step=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    if type(guard_step) is not bool or (
+        guard_step and (not guard_expansion or early_pair or boost_pair)
+    ):
+        raise ValueError(
+            "guard step requires expansion guards without another guard experiment"
+        )
+    if type(boost_pair) is not bool or (
+        boost_pair
+        and (
+            host_race != "Protoss"
+            or not (gas and guard_expansion and expand)
+            or early_pair
+        )
+    ):
+        raise ValueError(
+            "boost pair requires a Protoss host, gas, expansion and expansion guards without early pair"
+        )
     if (
-        type(guard_expansion) is not bool
+        type(early_pair) is not bool
+        or (early_pair and (not guard_expansion or not gas))
+        or type(guard_expansion) is not bool
         or (
             guard_expansion
             and (not expand or cohesion or host_cohesion or host_twelve_pool)
@@ -335,6 +371,12 @@ def run_duel(
         host_option = "--twelve-pool"
     elif host_cohesion:
         host_option = "--cohesion"
+    elif boost_pair:
+        host_option = "--guard-boost-pair"
+    elif early_pair:
+        host_option = "--guard-early-pair"
+    elif guard_step:
+        host_option = "--guard-step"
     elif guard_expansion:
         host_option = "--guard-expansion"
     command = [
@@ -430,6 +472,9 @@ def run_duel(
             host_twelve_pool,
             host_batch_waves,
             guard_expansion,
+            early_pair,
+            boost_pair,
+            guard_step,
         )
         if (
             sha256(guest) != guest_digest
@@ -501,6 +546,11 @@ def main():
     parser.add_argument("--host-cohesion", action="store_true")
     parser.add_argument("--host-twelve-pool", action="store_true")
     parser.add_argument("--host-batch-waves", action="store_true")
+    parser.add_argument("--guard-expansion", action="store_true")
+    pair_experiment = parser.add_mutually_exclusive_group()
+    pair_experiment.add_argument("--early-pair", action="store_true")
+    pair_experiment.add_argument("--boost-pair", action="store_true")
+    pair_experiment.add_argument("--guard-step", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

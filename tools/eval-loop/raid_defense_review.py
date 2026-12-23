@@ -338,7 +338,8 @@ def review(control, candidate, *, radius=14):
             {
                 **frame,
                 "commands": [
-                    cmd
+                    # Group ownership can change without changing the SC2 order.
+                    {key: value for key, value in cmd.items() if key != "source"}
                     for cmd in frame["commands"]
                     if cmd["ability"] is not None and cmd["code"] == 1
                 ],

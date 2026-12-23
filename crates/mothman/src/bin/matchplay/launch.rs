@@ -36,6 +36,9 @@ pub(super) struct Launch {
     pub twelve_pool: bool,
     pub auto_opening: bool,
     pub guard_expansion: bool,
+    pub early_pair: bool,
+    pub boost_pair: bool,
+    pub guard_step: bool,
     pub finish_site: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -117,6 +120,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             twelve_pool: opts.twelve_pool,
             auto_opening: opts.auto_opening,
             guard_expansion: opts.guard_expansion,
+            early_pair: opts.early_pair,
+            boost_pair: opts.boost_pair,
+            guard_step: opts.guard_step,
             finish_site: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -145,6 +151,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let guard_step = flag("--guard-step");
+    let boost_pair = flag("--boost-pair");
+    let early_pair = flag("--early-pair");
     let guard_expansion = flag("--guard-expansion");
     let finish_site = flag("--finish-site");
     let batch_waves = flag("--batch-waves");
@@ -197,12 +206,25 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
+    if guard_step
+        && (!guard_expansion || early_pair || boost_pair || directive.is_some() || finish_site)
+    {
+        return Err("guard step requires expansion guards without other experiments".into());
+    }
+    if boost_pair && (early_pair || !guard_expansion || !use_gas || requested != "Protoss") {
+        return Err(
+            "pair boost requires Protoss, gas and expansion guards without early pair".into(),
+        );
+    }
+    if early_pair && (!guard_expansion || !use_gas) {
+        return Err("early pair requires expansion guards and gas".into());
     }
     if guard_expansion && (!expand || twelve_pool) {
         return Err("expansion guards require a standard expanding opening".into());
@@ -239,6 +261,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         auto_opening: false,
         finish_site,
         guard_expansion,
+        early_pair,
+        boost_pair,
+        guard_step,
         batch_waves,
         study_start,
         directive,

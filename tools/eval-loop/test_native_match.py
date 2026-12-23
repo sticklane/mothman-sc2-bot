@@ -317,6 +317,94 @@ class NativeMatch(unittest.TestCase):
             run_match(*self.arguments(), expand=True, guard_expansion=True)
         self.assertIn("--guard-expansion", launch.call_args.args[0])
 
+    def test_early_pair_only_for_gas_expansion_with_a_guard(self):
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "early_pair": True,
+        }
+        for bad in ({"gas": False}, {"guard_expansion": False}, {"early_pair": 1}):
+            with self.assertRaisesRegex(ValueError, "early pair"):
+                run_match(*self.arguments(), **(settings | bad))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(**settings)
+            run_match(*self.arguments(), **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--guard-expansion", "--early-pair"]
+            )
+            launch.return_value = self.response(**(settings | {"early_pair": False}))
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), **settings)
+
+    def test_boost_pair_requires_protoss_and_exclusive_guarded_expansion(self):
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "boost_pair": True,
+        }
+        args = list(self.arguments())
+        with self.assertRaisesRegex(ValueError, "boost pair requires Protoss"):
+            run_match(*args, **settings)
+        args[2] = "Protoss"
+        for bad in (
+            {"gas": False},
+            {"guard_expansion": False},
+            {"expand": False},
+            {"early_pair": True},
+            {"boost_pair": 1},
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "boost pair"),
+            ):
+                run_match(*args, **(settings | bad))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--guard-expansion", "--boost-pair"]
+            )
+            for report_value in ({"boost_pair": False}, {"boost_pair": 1}):
+                launch.return_value = self.response(
+                    requested="Protoss", race="Protoss", **(settings | report_value)
+                )
+                with self.assertRaisesRegex(ValueError, "settings"):
+                    run_match(*args, **settings)
+
+    def test_guard_step_requires_guard_and_excludes_other_directives_without_needing_gas(
+        self,
+    ):
+        settings = {"expand": True, "guard_expansion": True, "guard_step": True}
+        for bad in (
+            {"guard_expansion": False},
+            {"guard_step": 1},
+            {"gas": True, "early_pair": True},
+            {"counterattack": True},
+            {"finish_site": True},
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "guard step"),
+            ):
+                run_match(*self.arguments(), **(settings | bad))
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        with self.assertRaisesRegex(ValueError, "guard step"):
+            run_match(*args, **settings, gas=True, boost_pair=True)
+        with patch(
+            "native_match.subprocess.run", return_value=self.response(**settings)
+        ) as launch:
+            run_match(*self.arguments(), **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--guard-expansion", "--guard-step"]
+            )
+            launch.return_value = self.response(expand=True, guard_expansion=True)
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), **settings)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

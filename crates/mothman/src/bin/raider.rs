@@ -149,6 +149,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         || !opts.expand
         || opts.cohesion
         || opts.guard_expansion
+        || opts.early_pair
+        || opts.boost_pair
+        || opts.guard_step
         || opts.auto_opening
         || opts.twelve_pool
         || opts.batch_waves

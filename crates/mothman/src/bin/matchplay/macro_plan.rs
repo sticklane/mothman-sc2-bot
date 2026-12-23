@@ -11,7 +11,13 @@ use mothman::{
 };
 use std::error::Error;
 
+// The opening goal changes priority only. The ledger checks every purchase.
+pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
+    capacity && tech && funded
+}
+
 pub struct Frame {
+    pub(super) pair_due: bool,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) opening: Option<super::pool::Opening>,
@@ -99,6 +105,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            pair_due: false,
             shelter: false,
             prefer_army: false,
             opening: None,
@@ -299,7 +306,34 @@ impl Frame {
                 }
             }
         }
-        let expand = self.race != WorkerRace::Zerg
+        // Existing buildings can train the pair. Save the cost of the next
+        // defender before adding another production site, even if both
+        // lanes are still finishing their previous orders.
+        let protect_pair = self.pair_due
+            && self.advanced.as_ref().is_some_and(|army| {
+                let capacity = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == self.building.kind()
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.flying
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                            && (self.race != WorkerRace::Protoss || u.powered)
+                    })
+                    .nth(1)
+                    .is_some();
+                prioritize_pair(
+                    capacity,
+                    army.prerequisites_ready(),
+                    bank.gas >= army.price().gas
+                        && bank.supply_halves >= army.price().supply_halves,
+                )
+            });
+        let expand = !protect_pair
+            && self.race != WorkerRace::Zerg
             && self.sites > 0
             && self.sites < 3
             && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
@@ -423,6 +457,13 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+    #[test]
+    fn early_pair_yields_when_capacity_or_tech_is_missing() {
+        assert!(prioritize_pair(true, true, true));
+        assert!(!prioritize_pair(false, true, true));
+        assert!(!prioritize_pair(true, false, true));
+        assert!(!prioritize_pair(true, true, false));
+    }
     #[test]
     fn exhausted_patches_and_unfinished_bases_do_not_request_workers() {
         let mut world = World::default();

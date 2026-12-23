@@ -12,6 +12,8 @@ from native_opening import resolve_map, sha256
 from pull_drill import write_json
 from raid_defense_review import NEXUS, REAPER, review
 
+GUARD_EXPERIMENTS = ("early_pair", "boost_pair", "guard_step")
+
 
 def configured(value, metadata, key, default=None):
     return metadata.get(key, default) if value is None else value
@@ -29,6 +31,8 @@ def validate_arm(
     expected_binary,
     replay,
     duel,
+    guard_expansion,
+    guard_experiment,
 ):
     if (
         report["map_sha256"] != expected_map
@@ -42,8 +46,13 @@ def validate_arm(
         raise ValueError(f"{name} replay differs from its saved report")
     if report.get("seed") != seed:
         raise ValueError(f"{name} seed differs from the requested seed")
-    if report.get("guard_expansion", False) is not (name == "candidate"):
+    if report.get("guard_expansion", False) is not guard_expansion:
         raise ValueError(f"{name} did not use its assigned expansion guard policy")
+    for key in GUARD_EXPERIMENTS:
+        if report.get(key, False) is not (key == guard_experiment):
+            raise ValueError(
+                f"{name} did not use its assigned {key.replace('_', ' ')} policy"
+            )
     if not duel and report["siege"]["home"] != home:
         raise ValueError(f"{name} siege home differs from the wave anchor")
     frame = next((f for f in report["study"]["frames"] if f["tick"] == tick), {})
@@ -69,16 +78,35 @@ def run(
     caps=None,
     difficulty=None,
     limit=None,
+    shift_loops=0,
     dx=0.0,
     dy=0.0,
     timeout=180,
     raider=None,
     focus=False,
+    early_pair=False,
+    boost_pair=False,
+    guard_step=False,
 ):
     seed = configured(seed, metadata, "seed")
     caps = configured(caps, metadata, "caps", [540, 260, 900])
     difficulty = configured(difficulty, metadata, "difficulty", 7)
     limit = configured(limit, metadata, "limit", 6800)
+    guard_modes = (early_pair, boost_pair, guard_step)
+    if (
+        any(type(enabled) is not bool for enabled in guard_modes)
+        or sum(guard_modes) > 1
+    ):
+        raise ValueError("choose either --early-pair, --boost-pair or --guard-step")
+    guard_experiment = next(
+        (
+            key
+            for key, enabled in zip(GUARD_EXPERIMENTS, guard_modes, strict=True)
+            if enabled
+        ),
+        None,
+    )
+    experiment = guard_experiment or "guard_expansion"
     if focus and raider is None:
         raise ValueError("--focus requires --raider")
     if type(seed) is not int or seed <= 0:
@@ -90,6 +118,8 @@ def run(
         raise ValueError("expected three positive integral action caps")
     if raider is None and (type(difficulty) is not int or not 1 <= difficulty <= 10):
         raise ValueError("expected a difficulty between 1 and 10")
+    if type(shift_loops) is not int or shift_loops % 4:
+        raise ValueError("time shift must be an integer multiple of four loops")
     if not all(math.isfinite(v) for v in (dx, dy)):
         raise ValueError("wave shift must be finite")
     home, natural = metadata["target_home"], metadata["target_natural"]
@@ -111,7 +141,8 @@ def run(
         or any(
             w.get("ally", False) is not False
             or type(w.get("tick")) is not int
-            or not 4 <= w["tick"] < limit
+            or w["tick"] < 4
+            or not 4 <= w["tick"] + shift_loops < limit
             or w["tick"] % 4
             for w in waves
         )
@@ -127,7 +158,13 @@ def run(
     if raider is not None and any(w.get("kind") != REAPER for w in waves):
         raise ValueError("the scripted raider supports only Reaper waves")
     waves = [
-        {**wave, "dx": wave["dx"] + dx, "dy": wave["dy"] + dy, "ally": False}
+        {
+            **wave,
+            "tick": wave["tick"] + shift_loops,
+            "dx": wave["dx"] + dx,
+            "dy": wave["dy"] + dy,
+            "ally": False,
+        }
         for wave in waves
     ]
     if any(not math.isfinite(w[axis]) for w in waves for axis in ("dx", "dy")):
@@ -162,22 +199,29 @@ def run(
             "limit": limit,
             "study_from": 4,
             "shift": [dx, dy],
+            "shift_loops": shift_loops,
             "first_wave_tick": first_tick,
+            "experiment": experiment,
             "raider_sha256": raider_hash,
             "raid_sha256": raid_hash if raider is not None else None,
         },
     )
     reports = []
     for name in ("control", "candidate"):
+        is_candidate = name == "candidate"
+        guard_expansion = guard_experiment is not None or is_candidate
+        arm_experiment = guard_experiment if is_candidate else None
         replay = output / f"{name}.SC2Replay"
         common = {
             "timeout": timeout,
             "gas": True,
             "expand": True,
             "study_from": 4,
-            "guard_expansion": name == "candidate",
+            "guard_expansion": guard_expansion,
             "replay": replay,
         }
+        if arm_experiment is not None:
+            common[arm_experiment] = True
         if raider is None:
             report = run_match(
                 binary,
@@ -227,6 +271,8 @@ def run(
             expected_binary=binary_hash,
             replay=replay,
             duel=raider is not None,
+            guard_expansion=guard_expansion,
+            guard_experiment=arm_experiment,
         )
         reports.append(report)
     comparison = review(*reports)
@@ -254,6 +300,12 @@ def main():
     parser.add_argument("--caps", type=int, nargs=3, metavar=("APM", "EPM", "BURST"))
     parser.add_argument("--difficulty", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument(
+        "--shift-loops",
+        type=int,
+        default=0,
+        help="Shift all wave times together on the four-loop observation grid",
+    )
     parser.add_argument("--dx", type=float, default=0)
     parser.add_argument("--dy", type=float, default=0)
     parser.add_argument("--timeout", type=int, default=180)
@@ -262,6 +314,22 @@ def main():
     )
     parser.add_argument(
         "--focus", action="store_true", help="enable focus fire for the scripted raider"
+    )
+    pair_experiment = parser.add_mutually_exclusive_group()
+    pair_experiment.add_argument(
+        "--early-pair",
+        action="store_true",
+        help="delay the third production site for the opening defenders",
+    )
+    pair_experiment.add_argument(
+        "--boost-pair",
+        action="store_true",
+        help="keep expansion guarding in both arms and test the boosted pair",
+    )
+    pair_experiment.add_argument(
+        "--guard-step",
+        action="store_true",
+        help="keep expansion guarding in both arms and test guard movement",
     )
     args = parser.parse_args()
     try:
@@ -275,11 +343,15 @@ def main():
             caps=args.caps,
             difficulty=args.difficulty,
             limit=args.limit,
+            shift_loops=args.shift_loops,
             dx=args.dx,
             dy=args.dy,
             timeout=args.timeout,
             raider=args.raider,
             focus=args.focus,
+            early_pair=args.early_pair,
+            boost_pair=args.boost_pair,
+            guard_step=args.guard_step,
         )
     except (
         KeyError,

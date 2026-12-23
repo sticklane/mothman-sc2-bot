@@ -22,6 +22,7 @@ pub(super) mod objective;
 use cohesion::Cohesion;
 
 pub(super) const ARMY: u32 = 2;
+pub(super) const GUARDS: u32 = 5;
 const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
 const HOME_RADIUS: f32 = 14.5;
@@ -39,6 +40,7 @@ pub struct Operations {
     pub(super) recall: bool,
     pub(super) reserve: bool,
     pub(super) guard_expansion: bool,
+    pub(super) guard_step: bool,
     guards: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
@@ -334,7 +336,7 @@ impl Operations {
         if force.is_empty() {
             return Vec::new();
         }
-        let groups = vec![Group {
+        let mut groups = vec![Group {
             id: ARMY,
             value: 2,
             tags: force.iter().map(|u| u.tag).collect(),
@@ -361,7 +363,26 @@ impl Operations {
         if self.reserve {
             self.hold_reserve(&mut force, data);
         } else if self.guard_expansion {
+            let start = external.len();
             self.stage_guards(world, data, map, &mut force, &visible, external);
+            if self.guard_step && !self.guards.is_empty() {
+                // Rally and local combat need the same owner. The rest of
+                // the army keeps its original objective and directive.
+                for order in &mut external[start..] {
+                    order.source = GUARDS;
+                }
+                let army = &mut groups[0];
+                army.tags.retain(|tag| !self.guards.contains(tag));
+                let value = army.value;
+                if army.tags.is_empty() {
+                    groups.clear();
+                }
+                groups.push(Group {
+                    id: GUARDS,
+                    value,
+                    tags: self.guards.iter().copied().collect(),
+                });
+            }
         }
         if let Some((kind, required_halves, earliest_tick)) = self.wave {
             force.retain(|u| u.kind == kind);
@@ -716,6 +737,46 @@ mod tests {
         for tag in 2..=3 {
             assert_eq!(route_for(&external, tag), Some((14., 14.)));
         }
+    }
+
+    #[test]
+    fn only_reserve_members_get_the_guard_directive_and_rally() {
+        let (mut w, mut d, map) = fixture();
+        w.allies.insert(9, unit(9, 18, 8., 7.));
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        w.allies.insert(6, unit(6, 48, 2., 6.));
+        let mut ops = Operations {
+            guard_expansion: true,
+            guard_step: true,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        let groups = ops.plan(&w, &d, &map, &[2, 3, 4, 5, 6], &mut orders);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            (groups[0].id, groups[0].tags.as_slice()),
+            (ARMY, &[6_u64][..])
+        );
+        assert_eq!(
+            (groups[1].id, groups[1].tags.as_slice()),
+            (GUARDS, &[2, 3, 4, 5][..])
+        );
+        assert!(
+            orders
+                .iter()
+                .any(|o| o.source == GUARDS && o.tags == [2, 3, 4, 5])
+        );
+        assert!(orders.iter().any(|o| o.source == ARMY && o.tags == [6]));
+        orders.clear();
+        w.allies.remove(&6);
+        let groups = ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, GUARDS);
+        w.allies.remove(&9);
+        orders.clear();
+        let groups = ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, ARMY);
     }
 
     fn finish_fixture() -> (World, UnitData, Vec<Group>) {
