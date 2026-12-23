@@ -794,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn local_watch_uses_idle_units_and_releases_them_when_the_front_is_gone() {
+    fn local_watch_regroups_after_losses_and_releases_a_full_wave() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;
         let base = world.allies.get_mut(&1).unwrap();
@@ -832,18 +832,29 @@ mod tests {
 
         let mut force = vec![&guard, &fresh, &far[0]];
         ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
-        assert_eq!(ops.reserves, BTreeSet::from([21]));
-        assert_eq!(force[0].tag, 22);
+        assert!(ops.reserves.is_empty());
+        assert_eq!(force.iter().map(|u| u.tag).collect::<Vec<_>>(), [30]);
         let mut force = vec![&guard, &fresh];
         ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
-        assert!(ops.reserves.is_empty());
-        assert_eq!(force.len(), 2);
+        assert!(force.is_empty());
+        assert_eq!(orders.len(), 1);
 
+        // The last distant survivor must not pin the original guard at home.
+        let mut force = vec![
+            &guard,
+            &fresh,
+            &world.allies[&2],
+            &world.allies[&3],
+            &far[0],
+        ];
+        ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(force.len(), 5);
+
+        let mut force = vec![&guard, &fresh];
         let enemy = unit(55, 105, 6., 1.);
-        force.extend(far.iter());
         ops.watch_lines(&world, &data, &map, &[&enemy], &mut force, &mut orders);
         assert!(ops.reserves.is_empty());
-        assert_eq!(force.len(), 6);
+        assert_eq!(force.len(), 2);
     }
 
     #[test]

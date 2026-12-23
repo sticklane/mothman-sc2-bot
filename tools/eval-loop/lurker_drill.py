@@ -162,12 +162,42 @@ def front(
     }
 
 
+def regroup_front(army, field, raid):
+    """Send the first wave into the defense. Give home two half waves."""
+    spec = front(army, False, field=field)
+    wall, hydras, squad = spec["front"][:3]
+    # Four supply in each unit type, split into two equal reinforcements.
+    size = {"marines": 4, "lings": 8, "zealots": 2, "stalkers": 2, "roaches": 2}[army]
+    reserve = squad | {"count": size // 2, "dx": -3.5, "dy": 0}
+    spec["front"] = [
+        wall,
+        hydras,
+        squad | {"count": size + 2, "dx": wall["dx"] - 4, "dy": wall["dy"] + 2},
+        reserve,
+        reserve | {"tick": 440},
+    ]
+    if raid:
+        dx, dy = FIELDS[field][-1]
+        spec["front"].append(
+            {"tick": 248, "count": raid, "kind": 105, "ally": False, "dx": dx, "dy": dy}
+        )
+    return spec
+
+
+def scenario(army, detector, *, regroup=False, **options):
+    if regroup:
+        return regroup_front(
+            army, options.get("field", ACROPOLIS), options.get("raid", 0)
+        )
+    return front(army, detector, **options)
+
+
 def review_front(folder, army, detector, **options):
     report = json.loads((folder / "trial.json").read_text())
     host, guest = report["host"], report["guest"]
     path = folder / "raid.json"
-    spec = front(army, detector, **options)
-    race, kind, count = ARMIES[army]
+    spec = scenario(army, detector, **options)
+    race, kind, _ = ARMIES[army]
     if (
         json.loads(path.read_text()) != spec
         or sha256(path) != host["raid_sha256"]
@@ -201,9 +231,24 @@ def review_front(folder, army, detector, **options):
                 seen.add(tag)
                 if math.dist((x, y), away) <= 15:
                     reached.setdefault(tag, frame["tick"])
-    if len(seen) != 3 * count:
+    expected = sum(w["count"] for w in spec["front"] if w["ally"] and w["kind"] == kind)
+    if len(seen) != expected:
         raise ValueError("incomplete or additional attack waves")
-    if options.get("reserve"):
+    if options.get("regroup"):
+        cutoff = 248 if options.get("raid") else 440
+        detail = reserve_retention(samples, home, kind, 40, cutoff)
+        if (
+            len(detail["spawned_tags"]) != spec["front"][3]["count"]
+            or detail["first_contact_tick"] is not None
+        ):
+            raise ValueError("wrong regrouping cohort or premature contact")
+        result["reserve"] = detail
+        if not options.get("raid"):
+            orders = reserve_retention(samples, home, kind, 40, host["end_tick"] - 4)[
+                "long_attack_orders"
+            ]
+            result["first_departure_order"] = next((o["tick"] for o in orders), None)
+    elif options.get("reserve"):
         issued = spec["front"][-1]["tick"]
         cutoff = options.get("raid_tick", 144)
         if issued < cutoff:
@@ -243,14 +288,35 @@ if __name__ == "__main__":
     parser.add_argument(
         "--raid", nargs="?", type=int, choices=(2, 4, 6, 8), const=4, default=0
     )
+    parser.add_argument(
+        "--regroup",
+        action="store_true",
+        help="test replacements after the initial attack breaks up",
+    )
     parser.add_argument("--reserve", type=int, choices=range(5), default=0)
     parser.add_argument("--map", choices=FIELDS, default=ACROPOLIS)
     parser.add_argument("--reserve-wave", type=int, choices=(1, 2), default=2)
     parser.add_argument("--raid-tick", type=int, choices=(144, 248, 440), default=144)
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--slow", action="store_true")
-    parser.add_argument("--limit", type=int, choices=(704, 1120), default=704)
+    parser.add_argument("--limit", type=int, choices=(704, 720, 1120))
     args = parser.parse_args()
+    if args.limit is None:
+        args.limit = 720 if args.regroup else 704
+    if args.regroup and (
+        not args.raider
+        or args.overseer
+        or args.wide
+        or args.slow
+        or args.reserve
+        or args.reserve_wave != 2
+        or args.raid_tick != 144
+        or args.lurkers != 3
+        or args.limit != 720
+    ):
+        parser.error(
+            "--regroup requires --raider and accepts only --map and --raid variants"
+        )
     if not args.raider and (
         args.map != ACROPOLIS
         or args.lurkers != 3
@@ -272,6 +338,7 @@ if __name__ == "__main__":
     level = resolve_map(arena, args.map)
     if args.raider:
         options = {
+            "regroup": args.regroup,
             "field": args.map,
             "lurkers": args.lurkers,
             "raid": args.raid,
@@ -282,7 +349,7 @@ if __name__ == "__main__":
             "slow": args.slow,
         }
         path = out / "raid.json"
-        path.write_text(json.dumps(front(args.army, args.overseer, **options)))
+        path.write_text(json.dumps(scenario(args.army, args.overseer, **options)))
         trial = run_duel(
             args.binary.resolve(),
             level,

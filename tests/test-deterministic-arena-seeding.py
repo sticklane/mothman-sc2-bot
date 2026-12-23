@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
+import itertools
 import json
 import py_compile
 import sys
@@ -496,14 +498,45 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
 
 
 class FrozenControlTests(unittest.TestCase):
-    def test_v2_requires_its_own_archive_and_preserves_identity(self):
+    def test_record_inputs_rejects_aliases_and_tracks_both_packages(self):
+        runner = _load_runner()
+        def bot(name, source):
+            return runner.BotSpec(name, "Z", "cpplinux", is_mothman=True,
+                                  bot_mode="zip", source_bot_name=source)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "ladder"
+            folder.mkdir()
+            names = ("Mothman-ZR", "Mothman-Z2")
+            for name in names:
+                (folder / (name + ".zip")).write_bytes(name.encode())
+            left, right = [bot(name, name) for name in names]
+            pair = runner.MatchTask(1, left, right, "map", "test")
+            self.assertEqual(runner.record_archive_inputs(Path(tmp), [pair]),
+                             {n: hashlib.sha256(n.encode()).hexdigest() for n in names})
+            alias = runner.MatchTask(2, left, bot(names[1], "Mothman-Z"), "map", "alias")
+            with self.assertRaisesRegex(ValueError, "named Mothman ZIPs"):
+                runner.record_archive_inputs(Path(tmp), [alias])
+
+    def test_checkpoint_only_counts_finished_matches(self):
+        runner = _load_runner()
+        saved = []
+        rows, _ = runner.execute_arena_matches(
+            [1, 2, 3], 1, lambda index, *_: {"index": index, "skipped_early_stop": index == 2},
+            on_progress=lambda results: saved.append([r["index"] for r in results]),
+        )
+        self.assertEqual([len(batch) for batch in saved], [1, 2])
+        self.assertCountEqual(saved[-1], [1, 3])
+        self.assertEqual([r["index"] for r in rows], [1, 3])
+
+    def test_frozen_archives_require_their_own_packages_and_preserve_identity(self):
         runner = _load_runner()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "ladder").mkdir()
-            for suffix in "PTZX":
-                base = "Mothman-" + suffix
-                name = base + "2"
+            for race, suffix in itertools.product("PTZX", "2R"):
+                base = "Mothman-" + race
+                name = base + suffix
                 self.assertIsNone(runner.mothman_variant(name, "source"))
                 self.assertEqual(runner.mothman_variant(name, "zip")["race"],
                                  runner.MOTHMAN_VARIANTS[base]["race"])

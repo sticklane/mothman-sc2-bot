@@ -62,16 +62,19 @@ MOTHMAN_VARIANTS: dict[str, dict[str, Any]] = {
     "Mothman-XC": {"race": "R", "race_full": "Random", "bot_path": "bots/Mothman-R.rkt", "base_zip": "Mothman-X", "cheese_mode": True, "cheese_profile": "auto"},
 }
 
-# A v2 archive is an independent frozen control. Never fall back to the
-# now possibly native v1 package, or infer a v2 policy from its source tree.
-V2_ARCHIVES = {
-    name + "2": meta for name, meta in MOTHMAN_VARIANTS.items() if not meta["cheese_mode"]
+# V2 controls and native rush builds carry their own policy in the ZIP.
+# Never fall back to v1 or inject a Racket cheese profile into their launcher.
+FROZEN_ARCHIVES = {
+    name + suffix: meta
+    for name, meta in MOTHMAN_VARIANTS.items()
+    if not meta["cheese_mode"]
+    for suffix in ("2", "R")
 }
 
 
 def mothman_variant(name: str, mode: str) -> dict[str, Any] | None:
-    if mode == "zip" and name in V2_ARCHIVES:
-        return V2_ARCHIVES[name]
+    if mode == "zip" and name in FROZEN_ARCHIVES:
+        return FROZEN_ARCHIVES[name]
     return MOTHMAN_VARIANTS.get(name)
 
 
@@ -974,8 +977,8 @@ def stage_mothman_cache(
     meta = mothman_variant(bot_name, mode)
     if meta is None:
         raise ValueError(f"Unknown Mothman variant: {bot_name}")
-    if bot_name in V2_ARCHIVES and cheese_profile:
-        raise ValueError("Cannot override a frozen v2 archive with a cheese profile")
+    if bot_name in FROZEN_ARCHIVES and cheese_profile:
+        raise ValueError("Cannot override a frozen archive with a cheese profile")
     is_cheese = bool(meta.get("cheese_mode", False)) or bool(cheese_profile)
     eff_profile = (cheese_profile or str(meta.get("cheese_profile") or "") or ("auto" if is_cheese else "")).strip()
     cache_sub = f"{bot_name}__{sanitize_slug(eff_profile)}" if (is_cheese and eff_profile and eff_profile != "auto") else bot_name
@@ -2683,6 +2686,22 @@ def build_match_tasks(
     return tasks
 
 
+def record_archive_inputs(repo: Path, tasks: list[MatchTask]) -> dict[str, str]:
+    """Pin each exact local ZIP. No inferred aliases or base-package fallbacks."""
+    names = set()
+    for task in tasks:
+        for bot in (task.bot1, task.bot2):
+            if (not bot.is_mothman or bot.bot_mode != "zip"
+                    or bot.name != bot.source_bot_name or mothman_variant(bot.name, "zip") is None):
+                raise ValueError("Recording requires named Mothman ZIPs")
+            names.add(bot.name)
+    hashes = {}
+    for name in sorted(names):
+        with (repo / "ladder" / (name + ".zip")).open("rb") as f:
+            hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    return hashes
+
+
 def execute_arena_matches(
     tasks: list[MatchTask],
     concurrency: int,
@@ -2690,6 +2709,7 @@ def execute_arena_matches(
     stagger_sec: float = 0.0,
     stopper: MatchedPairEarlyStopper | None = None,
     stop_event: threading.Event | None = None,
+    on_progress: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Run match tasks in ThreadPoolExecutor with optional SPRT early-stop gating."""
     eff_concurrency = max(1, min(int(concurrency), max(1, len(tasks))))
@@ -2714,6 +2734,8 @@ def execute_arena_matches(
                 skipped_count += 1
                 continue
             results.append(rec)
+            if on_progress is not None:
+                on_progress(results)
             if stopper is not None:
                 was_triggered = stopper.triggered
                 st = stopper.update(rec)
@@ -2728,6 +2750,8 @@ def execute_arena_matches(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Parallel Local Real-SC2 Match Runner (AI Arena Combined Container)")
+    parser.add_argument("--record-archives", action="store_true",
+                        help="Pin every named Mothman ZIP and checkpoint each completed game in partial.json")
     parser.add_argument("--bots", default="Mothman-Z,Mothman-T,Mothman-P",
                         help="Comma-separated Mothman variants (or 'all' for P,T,Z,X)")
     parser.add_argument("--opponents", default="core",
@@ -2888,6 +2912,15 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
+    archive_inputs = record_archive_inputs(repo_dir, tasks) if args.record_archives else {}
+
+    def checkpoint(rows: list[dict[str, Any]]) -> None:
+        data = {"archive_sha256": archive_inputs, "matches": rows,
+                "mothman_mode": args.mothman_mode, "max_game_time": args.max_game_time}
+        tmp = run_dir / "partial.json.tmp"
+        tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        tmp.replace(run_dir / "partial.json")
+
     commit = get_repo_commit(repo_dir)
     bench_seed_norm = normalize_bench_seed(args.bench_seed)
     concurrency = max(1, min(args.concurrency, len(tasks)))
@@ -2981,6 +3014,7 @@ def main() -> int:
             match_runner=_runner,
             stagger_sec=args.stagger_sec,
             stopper=stopper,
+            on_progress=checkpoint if args.record_archives else None,
         )
     finally:
         if bench_lock_acquired:
@@ -3054,6 +3088,10 @@ def main() -> int:
     }
 
     summary_json_path = run_dir / "summary.json"
+    if args.record_archives:
+        if record_archive_inputs(repo_dir, tasks) != archive_inputs:
+            raise ValueError("ZIPs changed during the round")
+        summary["archive_sha256"] = archive_inputs
     results_json_path = run_dir / "results.json"
     summary_txt_path = run_dir / "summary.txt"
     summary_payload = json.dumps(summary, indent=2) + "\n"

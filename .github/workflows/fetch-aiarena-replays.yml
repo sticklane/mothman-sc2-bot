@@ -8,7 +8,7 @@ on:
         required: false
         default: "40"
       bot_ids:
-        description: "Target bots: 'all' (v1+v2+vc), 'v1', 'v2', 'vc', or comma-separated IDs/names"
+        description: "Target bots: 'all' (v1+v2+vc+rush), 'v1', 'v2', 'vc', 'rush', or comma-separated selectors, IDs, or names"
         required: false
         default: "all"
       since_match:
@@ -75,11 +75,16 @@ jobs:
               1519: "Mothman-TC",
               1520: "Mothman-PC",
               1521: "Mothman-XC",
+              1602: "Mothman-ZR",
+              1603: "Mothman-TR",
+              1604: "Mothman-PR",
+              1605: "Mothman-XR",
           }
           V1_BOT_IDS = [1458, 1459, 1460, 1461]
           V2_BOT_IDS = [1505, 1506, 1507, 1508]
           VC_BOT_IDS = [1518, 1519, 1520, 1521]
-          ALL_ACTIVE_BOT_IDS = V1_BOT_IDS + V2_BOT_IDS + VC_BOT_IDS
+          RUSH_BOT_IDS = [1602, 1603, 1604, 1605]
+          ALL_ACTIVE_BOT_IDS = V1_BOT_IDS + V2_BOT_IDS + VC_BOT_IDS + RUSH_BOT_IDS
           USER_ID = 3871
           COMPETITION_ID = 38
           OUT_DIR = "out_replays"
@@ -109,6 +114,8 @@ jobs:
                   return list(V2_BOT_IDS)
               if s == "vc":
                   return list(VC_BOT_IDS)
+              if s == "rush":
+                  return list(RUSH_BOT_IDS)
               out = []
               by_lower = {v.lower(): k for k, v in BOT_IDS.items()}
               for tok in s.split(","):
@@ -121,6 +128,8 @@ jobs:
                       out.extend(V2_BOT_IDS)
                   elif t == "vc":
                       out.extend(VC_BOT_IDS)
+                  elif t == "rush":
+                      out.extend(RUSH_BOT_IDS)
                   elif t.isdigit():
                       out.append(int(t))
                   elif t in by_lower:

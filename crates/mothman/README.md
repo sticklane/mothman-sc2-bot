@@ -169,11 +169,12 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty-five current Rust functions whose syntax is shared with Rattle
+extracts Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
-The reserve contract lets a guard stay after losses at the front and
-releases it when no forward force remains. It checks a single eligibility
-decision. The observed units, routes and outcomes need SC2 tests.
+The regrouping contract checks when an undersized front can release
+its guards to assemble another wave. A threat to a mining base gives
+defense priority. A separate contract checks guard eligibility.
+The observed units, routes and outcomes need SC2 tests.
 The mineral defense contract requires a close melee approach near an active
 patch with no overlapping hazard at the target.
 The expansion contract requires a defense force, enough workers, no
@@ -947,6 +948,72 @@ The runtime test also checks seed derivation and race changes around the
 ```bash
 cargo test --manifest-path crates/mothman/Cargo.toml --locked --test profiles -- --include-ignored
 ```
+
+### Test every pairing across sixteen bots
+
+Choose a new directory outside the checkout for `MATRIX`. Set `ROUND` to
+the four-slot comparison below and `VERIFIED` to the AI Arena readback
+with the Racket v2 and cheese archive checksums. The four Rust rush
+archives come from `ladder/rush`. Run from the repository root.
+
+```bash
+export PYTHONPATH="$ARENA/pylibs"
+python3 -B tools/eval-loop/native_round_robin.py stage "$MATRIX" \
+  --comparison "$ROUND/versus" --release-verification "$VERIFIED" \
+  --rush-zips ladder/rush
+python3 -B tools/run-local-sc2-arena.py --repo-dir "$MATRIX" \
+  --arena-dir "$MATRIX" --roster "$ARENA/bots/roster.json" \
+  --match-file "$MATRIX/matches.json" --mothman-mode zip --maps all \
+  --container-runtime podman --network none --concurrency 10 \
+  --schedule-order sequential --max-game-time 33600 --timeout-sec 1500 \
+  --run-id all-pairs --record-archives
+python3 -B tools/eval-loop/native_round_robin.py review "$MATRIX" \
+  "$MATRIX/runs/all-pairs" --output "$MATRIX/review.json" \
+  --remaining "$MATRIX/remaining.json"
+```
+
+The 120 games cover each pair of distinct slots once. Every bot goes
+first seven or eight times. Review works during a run. Only retry the
+remaining schedule after the original job stops, using a fresh run ID.
+Pass both run directories to review. It rejects duplicate verified results.
+Each Random game covers its actual race draw. Check starts and races
+before comparing two runs with the same seed.
+
+To verify standings for these exact archives, set `SUMMARY` to a downloaded
+`all_bots_summary.json`, `RUN_ID` to the workflow run and `AT` to the
+readback time with UTC offset. Account ratings include earlier uploads.
+The scorecard shows new entries as unranked until they play.
+
+```bash
+python3 -B tools/eval-loop/native_standings.py --summary "$SUMMARY" \
+  --archives "$MATRIX/ladder" --runtime "$ARENA/eval-loop/runtime" \
+  --run-id "$RUN_ID" --at "$AT"
+```
+
+### Regroup after losing the front
+
+Run the same drill on the parent and candidate binaries. A forward group
+meets Lurkers and Hydralisks. Half a replacement wave starts at home.
+The other half arrives at loop 440. Look at the first accepted long attack
+order and worker casualties, then check that the group leaves when ready.
+A forward survivor can keep fighting while replacements assemble.
+
+```bash
+for army in marines lings zealots stalkers roaches; do
+  for raid in quiet attack; do
+    extra=()
+    if [[ "$raid" == attack ]]; then extra=(--raid 6); fi
+    python3 -B tools/eval-loop/lurker_drill.py "$RUN/matchplay" "$ARENA" \
+      "$RUN/$army-$raid" "$army" --raider "$RUN/raider" --regroup "${extra[@]}"
+  done
+done
+```
+
+Use a fresh output directory and add `--map TorchesAIE_v4.SC2Map` for
+the second map. The raid hits at loop 248. The quiet control checks the
+first departure through loop 716. Check `result.json` alongside the
+replay and `trial.json` for each start. The drill places the units directly.
+Use match replays to check whether production delivers them in time.
 
 ### Play all four Rust v1 packages against recorded Racket v2 controls
 

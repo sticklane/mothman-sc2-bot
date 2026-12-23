@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import host_replays
 from scorecard import (
+    ENGINES,
     ENTRIES,
     comparison,
     gallery,
@@ -400,6 +401,93 @@ class ReviewTest(unittest.TestCase):
         page = ladder(self.root)
         self.assertIn("220 points to go", page)
         self.assertNotIn("Mothman-R", page)
+
+    def test_expanded_standings_keep_unranked_entries_and_inherited_ratings(self):
+        folder = self.root / "ratings"
+        folder.mkdir()
+        at = "2026-12-23T18:30:00Z"
+        bots = {
+            name: {"active": True, "name": name, "elo": 1450, "engine": engine}
+            for name, engine in ENGINES.items()
+        }
+        bots["Mothman-Z"]["elo"] = 1700
+        bots["Mothman-ZR"]["elo"] = None
+        bots["Mothman-XR"]["elo"] = 0
+        report = {"at": at, "competition_id": 38, "bots": list(bots.values())}
+        (folder / "expanded.json").write_text(json.dumps(report))
+        (folder / "later-legacy.json").write_text(
+            json.dumps(
+                {
+                    "at": "2026-12-24T00:00:00Z",
+                    "run_id": 2,
+                    "bots": [
+                        {"active": True, "name": name, "elo": 1750} for name in ENTRIES
+                    ],
+                }
+            )
+        )
+        (self.root / "performance.html").touch()
+        (self.root / "performance.json").write_text(
+            json.dumps(
+                {
+                    "games": [{"bot": "Mothman-Z"}],
+                    "recent": {
+                        "at": at,
+                        "since": at,
+                        "games": [{"result": "win", "delta": 5, "after_upload": False}],
+                    },
+                }
+            )
+        )
+
+        latest = standings(self.root)
+        self.assertEqual(latest["at"], at)
+        self.assertEqual(len(latest["bots"]), 16)
+        self.assertCountEqual(
+            [b["name"] for b in latest["bots"] if b["elo"] is None],
+            ["Mothman-ZR", "Mothman-XR"],
+        )
+        page = ladder(self.root)
+        self.assertIn("1 of 16 entries at 1,700 or higher", page)
+        for heading in ("Rust v1", "Racket v2", "Racket cheese", "Rust cheese"):
+            self.assertIn(f"<th>{heading}</th>", page)
+        self.assertIn("inherited their existing AI Arena account Elo", page)
+        self.assertIn("Mothman-ZR</td><td>Unranked</td>", page)
+        self.assertIn("Mothman-XR</td><td>Unranked</td>", page)
+        self.assertIn('href="performance.html#Mothman-Z">1,700</a>', page)
+        self.assertNotIn("performance.html#Mothman-PR", page)
+        self.assertNotIn("games against other teams", page)
+        self.assertNotIn("actions/runs", page)
+        self.assertNotIn("1,750", page)
+
+    def test_incomplete_or_mislabeled_expanded_standings_do_not_replace_legacy(self):
+        folder = self.root / "ratings"
+        folder.mkdir()
+        legacy = {"at": "2026-12-23T18:30:00Z", "run_id": 1, "bots": []}
+        legacy["bots"] = [
+            {"name": name, "active": True, "elo": 1650} for name in ENTRIES
+        ]
+        (folder / "legacy.json").write_text(json.dumps(legacy))
+        expanded = [
+            {"name": name, "active": True, "elo": 1700, "engine": engine}
+            for name, engine in ENGINES.items()
+        ]
+        invalid_rows = (
+            expanded[:-1],
+            [*expanded[:-1], expanded[0]],
+            [*expanded[:-1], expanded[-1] | {"engine": "racket"}],
+            [*expanded[:-1], expanded[-1] | {"active": False}],
+            [*expanded[:-1], expanded[-1] | {"elo": True}],
+            [{k: v for k, v in b.items() if k != "engine"} for b in expanded],
+        )
+        for bots in invalid_rows:
+            with self.subTest(bots=bots[-1]):
+                report = legacy | {"at": "2026-12-24T00:00:00Z", "bots": bots}
+                (folder / "expanded.json").write_text(json.dumps(report))
+                self.assertEqual(standings(self.root)["run_id"], 1)
+        page = ladder(self.root)
+        self.assertIn("0 of 12 entries at 1,700 or higher", page)
+        self.assertNotIn("Rust cheese", page)
 
     def test_ladder_uses_date(self):
         location = self.root.parent.parent / "prod_aiarena/run_2/aiarena-replays"

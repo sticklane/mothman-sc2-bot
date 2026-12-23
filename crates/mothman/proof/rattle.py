@@ -17,6 +17,11 @@ CONTRACTS = (
     ),
     (
         "bin/matchplay/operations/watch.rs",
+        "reassemble",
+        "not (front_ready || threatened)",
+    ),
+    (
+        "bin/matchplay/operations/watch.rs",
         "keep_reserve",
         "away && (assembled || assigned) && free && capable",
     ),

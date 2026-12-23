@@ -138,6 +138,17 @@ ENTRIES = {
     for race in "PTZX"
     for suffix, version in (("", "v1"), ("2", "v2"), ("C", "vc"))
 }
+ENGINES = {
+    f"Mothman-{race}{suffix}": engine
+    for race in "PTZX"
+    for suffix, engine in (
+        ("", "rust"),
+        ("2", "racket"),
+        ("C", "racket"),
+        ("R", "rust"),
+    )
+}
+RUSH_ENTRIES = ENGINES.keys() - ENTRIES.keys()
 
 
 def utc_time(value):
@@ -198,9 +209,29 @@ def production_index(root, source):
     return os.path.relpath(page, root) if page.is_file() else None
 
 
+def expanded_ratings(bots):
+    rows = {}
+    for bot in bots:
+        if not isinstance(bot, dict):
+            return None
+        name, rating = bot.get("name"), bot.get("elo")
+        if (
+            not isinstance(name, str)
+            or name not in ENGINES
+            or name in rows
+            or bot.get("active") is not True
+            or bot.get("engine") != ENGINES[name]
+            or (rating is not None and (type(rating) is not int or rating < 0))
+        ):
+            return None
+        rows[name] = bot | {"elo": rating or None}
+    return list(rows.values()) if rows.keys() == ENGINES.keys() else None
+
+
 def standings(root, snapshot=None):
-    """Use dated competition standings, excluding inactive and unranked accounts."""
+    """Prefer a complete expanded roster and keep each snapshot together."""
     latest = None
+    expanded = None
     if snapshot is None:
         snapshot = replay_snapshot(root.resolve().parent.parent)
     for path in (root / "ratings").glob("*.json"):
@@ -208,10 +239,32 @@ def standings(root, snapshot=None):
         at = utc_time(report.get("at"))
         if (
             not at
-            or type(report.get("run_id")) is not int
             or report.get("competition_id", 38) != 38
             or not isinstance(report.get("bots"), list)
         ):
+            continue
+        if any(
+            isinstance(b, dict)
+            and (
+                "engine" in b
+                or (isinstance(b.get("name"), str) and b["name"] in RUSH_ENTRIES)
+            )
+            for b in report["bots"]
+        ):
+            bots = expanded_ratings(report["bots"])
+            if bots and (not expanded or at > expanded[0]):
+                expanded = (
+                    at,
+                    {
+                        "at": at.isoformat().replace("+00:00", "Z"),
+                        "roster_size": len(ENGINES),
+                        "bots": bots,
+                    },
+                )
+                if type(report.get("run_id")) is int:
+                    expanded[1]["run_id"] = report["run_id"]
+            continue
+        if type(report.get("run_id")) is not int:
             continue
         bots = [
             b
@@ -239,6 +292,9 @@ def standings(root, snapshot=None):
     if snapshot and (not latest or snapshot[0] >= latest[0]):
         at, path, bots, _ = snapshot
         latest = at, {"at": at.isoformat(), "source": path.parent.name, "bots": bots}
+    if expanded:
+        expanded[1]["bots"].sort(key=lambda b: -(b["elo"] or 0))
+        return expanded[1]
     if latest:
         latest[1]["bots"].sort(key=lambda b: -b["elo"])
         return latest[1]
@@ -291,8 +347,28 @@ def latest_report(root, target):
             priorities = panel(current(snapshot))
     bots = latest["bots"]
     ratings = {b["name"]: b["elo"] for b in bots}
+    expanded = latest.get("roster_size") == len(ENGINES)
+    columns = (
+        (
+            ("", "Rust v1"),
+            ("2", "Racket v2"),
+            ("C", "Racket cheese"),
+            ("R", "Rust cheese"),
+        )
+        if expanded
+        else (("", "Standard v1"), ("2", "Standard v2"), ("C", "Cheese"))
+    )
     matrix = []
     has_history = (root / "performance.html").is_file()
+    recorded = set()
+    if expanded and has_history:
+        games = document(root / "performance.json").get("games", [])
+        if isinstance(games, list):
+            recorded = {
+                game["bot"]
+                for game in games
+                if isinstance(game, dict) and isinstance(game.get("bot"), str)
+            }
     reached = 0
     for race, slot in (
         ("Protoss", "P"),
@@ -301,15 +377,17 @@ def latest_report(root, target):
         ("Random", "X"),
     ):
         cells = []
-        for suffix in ("", "2", "C"):
+        for suffix, _ in columns:
             ident = f"Mothman-{slot}{suffix}"
             rating = ratings.get(ident)
             if rating is None:
-                cells.append("<td>Unverified</td>")
+                cells.append(
+                    "<td>Unranked</td>" if ident in ratings else "<td>Unverified</td>"
+                )
                 continue
             reached += int(rating >= target)
             score = f"{rating:,}"
-            if has_history:
+            if has_history and (not expanded or ident in recorded):
                 score = f'<a href="performance.html#{ident}">{score}</a>'
             gap = (
                 f"{target - rating} points to go"
@@ -329,25 +407,38 @@ def latest_report(root, target):
         review = production_index(root, latest["source"])
         if review:
             source += f' · <a href="{escape(review)}">Review all production games</a>'
-    else:
+    elif "run_id" in latest:
         url = f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
         source = f'<a href="{url}">Standings on {date} UTC</a>'
-    rows = "".join(
-        f"<tr><td>{escape(b['name'])}</td><td>{b['elo']:,}</td><td>{max(0, target - b['elo'])}</td><td>{upload_time(b)}</td></tr>"
-        for b in bots
+    else:
+        source = f"AI Arena competition 38 · Standings on {date} UTC"
+    rows = []
+    for b in bots:
+        rating = b["elo"]
+        score = f"{rating:,}" if rating is not None else "Unranked"
+        gap = str(max(0, target - rating)) if rating is not None else ""
+        rows.append(
+            f"<tr><td>{escape(b['name'])}</td><td>{score}</td><td>{gap}</td><td>{upload_time(b)}</td></tr>"
+        )
+    headings = "".join(f"<th>{label}</th>" for _, label in columns)
+    inherited = (
+        "<p>Rust v1 entries inherited their existing AI Arena account Elo when the Rust builds were uploaded. Their ratings include games from earlier builds.</p>"
+        if expanded
+        else ""
     )
     return (
         latest["at"],
         f"""<section class="series"><small>AI Arena · Goal {target:,}</small>
-    <h2>{reached} of 12 entries at {target:,} or higher</h2>
-    <table><thead><tr><th>Race</th><th>Standard v1</th><th>Standard v2</th><th>Cheese</th></tr></thead>
+    <h2>{reached} of {len(columns) * 4} entries at {target:,} or higher</h2>
+    <table><thead><tr><th>Race</th>{headings}</tr></thead>
     <tbody>{"".join(matrix)}</tbody></table>
-    {recent_summary(root, latest)}
+    {inherited}
+    {recent_summary(root, latest) if not expanded else ""}
     {priorities}
     {history}
     <p>{source}. These ratings belong to deployed bots. Local test games do not change them.</p>
     <details><summary>All {len(bots)} active bots</summary>
-    <table><thead><tr><th>Bot</th><th>Rating</th><th>Gap</th><th>Last upload (UTC)</th></tr></thead><tbody>{rows}</tbody></table></details></section>""",
+    <table><thead><tr><th>Bot</th><th>Rating</th><th>Gap</th><th>Last upload (UTC)</th></tr></thead><tbody>{"".join(rows)}</tbody></table></details></section>""",
     )
 
 

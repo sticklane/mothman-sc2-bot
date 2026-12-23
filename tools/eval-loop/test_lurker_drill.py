@@ -1,10 +1,28 @@
 import unittest
 from unittest.mock import patch
 
-from lurker_drill import HOME, TORCHES, front, summarize, waves
+from lurker_drill import HOME, TORCHES, front, regroup_front, summarize, waves
 
 
 class LurkerDrill(unittest.TestCase):
+    def test_regroup_releases_equal_half_waves_and_keeps_raid_independent(self):
+        for army, size in (
+            ("marines", 4),
+            ("lings", 8),
+            ("zealots", 2),
+            ("roaches", 2),
+        ):
+            control = regroup_front(army, TORCHES, 0)["front"]
+            raid = regroup_front(army, TORCHES, 6)["front"]
+            self.assertEqual(control, raid[:-1])
+            self.assertEqual((raid[-1]["tick"], raid[-1]["count"]), (248, 6))
+            lead, first, second = control[2:]
+            self.assertEqual(first | {"tick": 440}, second)
+            self.assertEqual(first["tick"], lead["tick"])
+            self.assertEqual(2 * first["count"], size)
+            self.assertEqual(lead["count"], size + 2)
+            self.assertEqual(first["kind"], lead["kind"])
+
     def test_overseer_is_the_only_change_within_each_army(self):
         for army, count in (("lings", 78), ("roaches", 27)):
             plain, assisted = (waves(army, enabled) for enabled in (False, True))

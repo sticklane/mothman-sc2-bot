@@ -33,6 +33,24 @@ fn post(world: &World, map: &MapInfo, base: &Unit) -> Option<Point> {
     approach(map, (center.0 + dx * scale, center.1 + dy * scale), true)
 }
 
+fn working_bases(world: &World) -> impl Iterator<Item = &Unit> {
+    world.allies.values().filter(|u| {
+        matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+            && u.progress >= 1.
+            && u.health > 0.
+            && !u.flying
+            && !u.hallucination
+            && u.assigned_harvesters > 0
+            && !world.dead_units.contains(&u.tag)
+    })
+}
+
+// A handful of survivors is not an army that can support a reinforcement.
+// Leave the normal raid response in control when any mining base is threatened.
+pub fn reassemble(front_ready: bool, threatened: bool) -> bool {
+    !front_ready && !threatened
+}
+
 impl Operations {
     pub(super) fn watch_lines(
         &mut self,
@@ -44,20 +62,13 @@ impl Operations {
         external: &mut Vec<Candidate>,
     ) {
         let prior = std::mem::take(&mut self.reserves);
-        let mut bases: Vec<_> = world
-            .allies
-            .values()
-            .filter(|u| {
-                matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-                    && u.progress >= 1.
-                    && u.health > 0.
-                    && !u.flying
-                    && !u.hallucination
-                    && u.assigned_harvesters > 0
-                    && !world.dead_units.contains(&u.tag)
-            })
-            .collect();
+        let mut bases: Vec<_> = working_bases(world).collect();
         bases.sort_by_key(|u| u.tag);
+        let threatened = bases.iter().any(|base| {
+            visible
+                .iter()
+                .any(|unit| distance(xy(base), xy(unit)) <= HOME_RADIUS)
+        });
         for base in bases {
             let center = xy(base);
             // Active contacts already have a local response. Keep every
@@ -73,6 +84,19 @@ impl Operations {
                 .filter(|u| distance(xy(u), center) > 2. * HOME_RADIUS)
                 .map(|u| data.units[&u.kind].food_required)
                 .sum();
+            if reassemble(forward >= DEPARTURE_SUPPLY, threatened) {
+                // Count existing guards before assigning roles. Once enough
+                // units are nearby, let the next march use the whole group.
+                let nearby: f32 = force
+                    .iter()
+                    .filter(|u| distance(xy(u), center) <= 2. * HOME_RADIUS)
+                    .map(|u| data.units[&u.kind].food_required)
+                    .sum();
+                if nearby < DEPARTURE_SUPPLY {
+                    force.retain(|u| distance(xy(u), center) > HOME_RADIUS);
+                }
+                continue;
+            }
             if forward <= 0. || !force.iter().any(|u| distance(xy(u), center) <= HOME_RADIUS) {
                 continue;
             }
