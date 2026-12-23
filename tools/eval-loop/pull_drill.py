@@ -15,7 +15,19 @@ def write_json(path, value):
     path.write_text(json.dumps(value, allow_nan=False, indent=2) + "\n")
 
 
-def run(spec, binary, arena, output, *, dy=0, timeout=180, yield_ground=False):
+def run(
+    spec,
+    binary,
+    arena,
+    output,
+    *,
+    dy=0,
+    timeout=180,
+    yield_ground=False,
+    break_chase=False,
+):
+    if yield_ground and break_chase:
+        raise ValueError("choose one movement policy")
     map_path = resolve_map(arena, spec["map"])
     if sha256(map_path) != spec["map_sha256"]:
         raise ValueError("SC2 map hash differs from the drill specification")
@@ -34,8 +46,8 @@ def run(spec, binary, arena, output, *, dy=0, timeout=180, yield_ground=False):
         raise ValueError("dy must be finite")
     waves = [dict(wave) for wave in spec["waves"]]
     first = next((wave for wave in waves if wave.get("ally") is True), None)
-    if first is None or all(wave.get("ally") is True for wave in waves):
-        raise ValueError("the drill needs both an allied wave and an opposing wave")
+    if first is None:
+        raise ValueError("the drill needs an allied wave")
     displaced = first["dy"] + dy
     if not math.isfinite(displaced):
         raise ValueError("offset makes the first allied wave position nonfinite")
@@ -47,7 +59,7 @@ def run(spec, binary, arena, output, *, dy=0, timeout=180, yield_ground=False):
     write_json(output / "spec.json", {**spec, "waves": waves})
 
     reports = []
-    experiment = "yield" if yield_ground else "pursue"
+    experiment = "break" if break_chase else "yield" if yield_ground else "pursue"
     for name in ("control", experiment):
         replay_path = output / f"{name}.SC2Replay"
         report = run_match(
@@ -67,6 +79,7 @@ def run(spec, binary, arena, output, *, dy=0, timeout=180, yield_ground=False):
             at_opponent=True,
             pursue_worker=name == "pursue",
             yield_ground=name == "yield",
+            break_chase=name == "break",
             replay=replay_path,
         )
         write_json(output / f"{name}.json", report)
@@ -111,7 +124,13 @@ def main():
         "--dy", type=float, default=0, help="Y offset for the first allied wave"
     )
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument(
+    movement = parser.add_mutually_exclusive_group()
+    movement.add_argument(
+        "--break-chase",
+        action="store_true",
+        help="test stepping out of solo attacks only",
+    )
+    movement.add_argument(
         "--yield-ground",
         action="store_true",
         help="test movement while reloading in place of worker pursuit",
@@ -125,6 +144,7 @@ def main():
             args.output,
             dy=args.dy,
             yield_ground=args.yield_ground,
+            break_chase=args.break_chase,
             timeout=args.timeout,
         )
     except (

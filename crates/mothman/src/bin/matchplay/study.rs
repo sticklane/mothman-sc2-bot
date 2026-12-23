@@ -37,6 +37,9 @@ struct Command {
     tags: Vec<u64>,
     ability: Option<u32>,
     target: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point: Option<(f32, f32)>,
+    queue: bool,
 }
 
 type UnitSample = (u64, bool, u32, f32, f32, f32, f32, Option<u64>);
@@ -114,12 +117,12 @@ impl Study {
                     .zip(batch.origins())
                     .zip(&ack.results)
                     .map(|((action, origin), result)| {
-                        let (tags, ability, target) = match action {
+                        let (tags, ability, target, point, queued) = match action {
                             Action::UnitCommand {
                                 ability,
                                 target,
                                 tags,
-                                ..
+                                queue,
                             } => (
                                 tags.clone(),
                                 Some(*ability),
@@ -127,8 +130,13 @@ impl Study {
                                     Target::Unit(tag) => Some(*tag),
                                     _ => None,
                                 },
+                                match target {
+                                    Target::Point { x, y } => Some((*x, *y)),
+                                    _ => None,
+                                },
+                                *queue,
                             ),
-                            Action::CameraMove { .. } => (Vec::new(), None, None),
+                            Action::CameraMove { .. } => (Vec::new(), None, None, None, false),
                         };
                         Command {
                             source: origin.map(|origin| origin.source),
@@ -137,6 +145,8 @@ impl Study {
                             tags,
                             ability,
                             target,
+                            point,
+                            queue: queued,
                         }
                     }),
             );

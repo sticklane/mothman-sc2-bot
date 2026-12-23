@@ -10,6 +10,7 @@ fn combat_flag(flag: &str) -> Option<Directive> {
         "--detachment" => Some(Directive::Detachment),
         "--pursue-worker" => Some(Directive::PursueWorker),
         "--yield-ground" => Some(Directive::Yield),
+        "--break-chase" => Some(Directive::BreakChase),
         _ => None,
     }
 }
@@ -188,7 +189,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
@@ -353,6 +354,7 @@ mod tests {
             "--intercept",
             "--pursue-worker",
             "--yield-ground",
+            "--break-chase",
         ] {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());

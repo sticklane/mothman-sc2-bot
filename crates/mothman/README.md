@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-six current Rust functions whose syntax is shared with Rattle
+extracts twenty-seven current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -202,6 +202,9 @@ and allow the model to defer a replacement Drone.
 Three more check when to approach a defender, end a raid and retain a
 worker target. Only the existing worker target can qualify for retention
 with a follow-up queued. The intercept option requires a single order.
+The last contract checks that breaking a chase requires an attack on a
+mobile unit, no shared target and no queued follow-up. It assumes the
+caller supplied those facts. It does not check movement distance or timing.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -518,6 +521,52 @@ cover the whole player. Player vision supplies the visible units, target
 tags and town hall vitals. Losing sight of a building cannot confirm a kill.
 Debug spawns require the recorded live observations for inspection. Do not
 rely on replay playback alone to reconstruct them.
+
+### Follow a retreat through the next attack
+
+Use two native ZvP studies with the same opening through the decision
+and a third on the same map from the opposite start to locate the main.
+The example uses a Zergling attack at loop 3332. It places the attackers
+from 64 loops earlier beside a base where the computer is still mining.
+
+```bash
+python3 -B tools/eval-loop/return_review.py "$RUN/c0.json" "$RUN/c1.json" --details > "$RUN/moves.json"
+python3 -B tools/eval-loop/return_drill.py "$RUN/c0.json" "$RUN/c1.json" "$RUN/g0.json" "$RUN/return.json" \
+  --decision-tick 3332 --source-tick 3268 --spawn-tick 504 --duration 576
+python3 -B tools/eval-loop/pull_drill.py "$RUN/return.json" "$RUN/siege" "$RUN/return-pair" --break-chase
+```
+
+The computer controls all defenders. Check the units present at spawn.
+Later starts may include an army produced during setup. This drill tests a
+decision in similar terrain with fresh defenders. It cannot restore the
+original orders, cooldowns or economy. Compare with the original opening.
+A cooldown reset indicates a new attack cycle. Confirm damage and kills
+separately. A nearby move destination alone cannot identify an overwrite.
+
+The optional `--break-chase` experiment narrows `--yield-ground` to single
+attacks on mobile targets that no local ally is attacking. It protects queued
+orders and caps the step at the estimated distance the unit can travel in
+half its remaining cooldown. The options are mutually exclusive. Both
+are disabled by default.
+
+### Check repeated tactical results
+
+```bash
+python3 -B tools/eval-loop/target_identity.py "$ARENA" --after "$FIRST_RUN_NAME" > "$RUN/exposure.json"
+```
+
+Set `FIRST_RUN_NAME` to a directory name in `eval-loop/runtime/runs`.
+The audit reads completed target batches after that run, checks candidate
+report hashes and counts versions of bot files, scenarios, starts and
+requested seeds separately. It leaves scheduling unchanged. Matching bot
+files alone cannot establish an identical game.
+
+For changed results with matching observation offsets and recorded starting
+units, compare the first 32 accepted commands when both reports include
+them. Positions and unit types stand in for tags that vary across launches.
+Older reports have only the first sample per ability and result. An apparent
+change in the first caster can be a reordered selection. Equal samples
+cannot rule out differences in repeated orders or later play.
 
 ### Check an experimental native package
 

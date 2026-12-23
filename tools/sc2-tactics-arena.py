@@ -678,6 +678,36 @@ class OrderEvidence:
     ability_windows: list = field(default_factory=list)
     command_log: list = field(default_factory=list)
     target_views: list = field(default_factory=list)
+    opening_orders: list = field(default_factory=list)
+
+    def record_opening(self, cmd, kind, units):
+        # Compare actual selections across runs. SC2 can reorder tags in
+        # a mixed selection and can assign different tags after a restart.
+        def observed(tag):
+            unit = units.get(tag)
+            if unit is None:
+                return None
+            pos = getattr(unit, "pos", None)
+            return [unit.unit_type, round(pos.x, 3) if pos else None,
+                    round(pos.y, 3) if pos else None]
+
+        members = [observed(tag) for tag in cmd.unit_tags]
+        target = None
+        if kind == "target_unit_tag":
+            target = observed(cmd.target_unit_tag)
+        elif kind == "target_world_space_pos":
+            pos = cmd.target_world_space_pos
+            target = [round(pos.x, 3), round(pos.y, 3)]
+        self.opening_orders.append({
+            "loop": self.observation.game_loop,
+            "ability": cmd.ability_id,
+            "queued": bool(cmd.queue_command),
+            "members": sorted((m for m in members if m is not None),
+                              key=lambda m: tuple(-1 if v is None else v for v in m)),
+            "missing_members": members.count(None),
+            "target": kind,
+            "destination": target,
+        })
 
     @staticmethod
     def tile_visibility(raw, pos):
@@ -856,6 +886,10 @@ class OrderEvidence:
                 state["concurrent"].command(cmd, self.observation.game_loop, state.get("shroud_id", 4111))
             key = (ability, code)
             kind = cmd.WhichOneof("target")
+            if code == 1 and self.observation is not None and len(self.opening_orders) < 32:
+                if units is None:
+                    units = {u.tag: u for u in self.observation.raw_data.units}
+                self.record_opening(cmd, kind, units)
             if self.ability_windows and self.observation is not None:
                 target = None
                 if kind == "target_unit_tag":
@@ -947,6 +981,7 @@ class OrderEvidence:
             for (ability, unit_type, result), n in self.unit_targets.items()
         ]
         return {"p1_order_samples": list(self.samples.values()),
+                "p1_opening_orders": self.opening_orders,
                 **({"p1_ability_windows": self.ability_windows, "p1_command_log": self.command_log,
                     "p1_target_views": self.target_views}
                    if self.ability_windows else {}),

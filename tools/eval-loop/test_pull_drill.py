@@ -73,8 +73,35 @@ class PullDrillTests(unittest.TestCase):
 
     @patch("pull_drill.review", return_value={})
     @patch("pull_drill.run_match")
+    def test_solo_attack_policy_is_independent(self, match, review):
+        with self.assertRaisesRegex(ValueError, "one movement policy"):
+            run(
+                self.spec,
+                self.binary,
+                self.arena,
+                self.output,
+                yield_ground=True,
+                break_chase=True,
+            )
+        match.assert_not_called()
+        match.side_effect = self.match
+        run(self.spec, self.binary, self.arena, self.output, break_chase=True)
+        self.assertEqual(
+            [call.kwargs["break_chase"] for call in match.call_args_list], [False, True]
+        )
+        self.assertFalse(
+            any(
+                c.kwargs["yield_ground"] or c.kwargs["pursue_worker"]
+                for c in match.call_args_list
+            )
+        )
+
+    @patch("pull_drill.review", return_value={})
+    @patch("pull_drill.run_match")
     def test_yield_runs_separately(self, match, review):
         match.side_effect = self.match
+        # The computer supplies all defenders when the trace has workers only.
+        self.spec["waves"] = self.spec["waves"][1:]
         run(self.spec, self.binary, self.arena, self.output, yield_ground=True)
         self.assertEqual(
             [call.kwargs["yield_ground"] for call in match.call_args_list],

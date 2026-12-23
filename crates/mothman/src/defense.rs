@@ -44,6 +44,7 @@ pub enum Directive {
     Assault,
     Detachment,
     Yield,
+    BreakChase,
     Reinforce,
     SplitFire,
     FocusFire,
@@ -296,10 +297,17 @@ pub(crate) fn plan_frame(
             }
         }
     }
-    if directive == Directive::Yield {
-        proposals.extend(skirmish::fallback(
-            frame, data, map, tags, &enemies, &hazards, &proposals,
-        ));
+    if matches!(directive, Directive::Yield | Directive::BreakChase) {
+        proposals.extend(
+            skirmish::Retreat {
+                world,
+                data,
+                map,
+                prior: &proposals,
+                break_chase: directive == Directive::BreakChase,
+            }
+            .fallback(tags, &enemies, &hazards),
+        );
     }
     if directive == Directive::Reinforce {
         proposals.extend(skirmish::support(

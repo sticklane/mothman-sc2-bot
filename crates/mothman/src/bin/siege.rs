@@ -65,7 +65,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         .parse::<u32>()?;
     let limit = args.get(9).ok_or("missing loop limit")?.parse::<u32>()?;
     if waves.is_empty()
-        || waves.iter().all(|w| w.ally)
+        || (!at_opponent && waves.iter().all(|w| w.ally))
         || waves.len() > 64
         || waves.iter().any(|w| {
             w.tick < start
@@ -224,6 +224,11 @@ mod tests {
         ] {
             assert!(parse(&mut args(&bad)).is_err());
         }
+        let raiders = row.replace(r#""kind":74"#, r#""kind":74,"ally":true"#);
+        assert!(parse(&mut args(&raiders)).is_err());
+        let mut attack = args(&raiders);
+        attack.push("--at-opponent".into());
+        assert!(parse(&mut attack).is_ok());
         let mut guest = args(row);
         guest[0] = "--GamePort".to_owned();
         assert!(parse(&mut guest).is_err());

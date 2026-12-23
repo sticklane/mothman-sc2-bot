@@ -94,6 +94,7 @@ def run_match(
     batch_waves=False,
     pursue_worker=False,
     yield_ground=False,
+    break_chase=False,
     at_opponent=False,
 ):
     model_modes = {
@@ -109,7 +110,15 @@ def run_match(
     model_flag, model_dir = selected[0] if selected else (None, None)
     if reinforce_models is not None and not twelve_pool:
         raise ValueError("--reinforce-models requires --twelve-pool")
-    policies = counterattack, detachment, intercept, steady, pursue_worker, yield_ground
+    policies = (
+        counterattack,
+        detachment,
+        intercept,
+        steady,
+        pursue_worker,
+        yield_ground,
+        break_chase,
+    )
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
@@ -232,6 +241,7 @@ def run_match(
         *(["--intercept"] if intercept else []),
         *(["--pursue-worker"] if pursue_worker else []),
         *(["--yield-ground"] if yield_ground else []),
+        *(["--break-chase"] if break_chase else []),
         *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
@@ -297,6 +307,7 @@ def run_match(
             ("intercept", intercept),
             ("pursue_worker", pursue_worker),
             ("yield_ground", yield_ground),
+            ("break_chase", break_chase),
         ):
             if value or key in report:
                 expected[key] = value
@@ -427,6 +438,11 @@ def main():
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
     policy.add_argument(
+        "--break-chase",
+        action="store_true",
+        help="Only yield on cooldown during an unshared attack on a mobile target",
+    )
+    policy.add_argument(
         "--yield-ground",
         action="store_true",
         help="Try to step away during a losing exchange on cooldown",
@@ -469,6 +485,7 @@ def main():
             intercept=args.intercept,
             pursue_worker=args.pursue_worker,
             yield_ground=args.yield_ground,
+            break_chase=args.break_chase,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

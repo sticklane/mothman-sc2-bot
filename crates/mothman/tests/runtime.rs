@@ -452,6 +452,73 @@ fn losing_skirmishes() -> (World, UnitData, Vec<Group>) {
 }
 
 #[test]
+fn break_chase_requires_a_visible_unshared_target_and_no_queued_order() {
+    let (mut world, data, mut groups) = losing_skirmishes();
+    let attack = Order {
+        ability: 23,
+        target: 101,
+        point: None,
+    };
+    let moved = |world: &World, groups: &[Group]| {
+        let mut rt = runtime(10);
+        let map = map();
+        let batch = rt
+            .step_with_directives(
+                FrameInput {
+                    world,
+                    data: &data,
+                    map: &map,
+                    groups,
+                    external: &[],
+                    camera: None,
+                    request_id: 1,
+                },
+                &[(1, mothman::defense::Directive::BreakChase)],
+            )
+            .unwrap();
+        batch.actions().iter().any(|action| {
+            if let Action::UnitCommand {
+                ability: 16,
+                tags,
+                target: Target::Point { x, y },
+                ..
+            } = action
+                && tags.contains(&1)
+            {
+                let actor = &world.allies[&1];
+                // Three distance units per game second, eight loops of
+                // reload and half the travel allowance left for return.
+                assert!(((actor.x - x).hypot(actor.y - y) - 0.75).abs() < 0.001);
+                return true;
+            }
+            false
+        })
+    };
+    let actor = world.allies.get_mut(&1).unwrap();
+    actor.cooldown = 8.;
+    assert!(!moved(&world, &groups));
+    world.allies.get_mut(&1).unwrap().orders = vec![attack.clone()];
+    assert!(moved(&world, &groups));
+    world.allies.get_mut(&1).unwrap().orders.push(Order {
+        ability: 16,
+        point: Some((3., 5.)),
+        target: 0,
+    });
+    assert!(!moved(&world, &groups));
+    world.allies.get_mut(&1).unwrap().orders[0].target = 999;
+    world.allies.get_mut(&1).unwrap().orders.pop();
+    assert!(!moved(&world, &groups));
+    world.allies.get_mut(&1).unwrap().orders[0] = attack.clone();
+    groups.truncate(1);
+    groups[0].tags.push(2);
+    world.allies.get_mut(&2).unwrap().orders.push(attack);
+    world.allies.get_mut(&2).unwrap().cooldown = 10.;
+    assert!(!moved(&world, &groups));
+    world.allies.get_mut(&2).unwrap().orders.clear();
+    assert!(moved(&world, &groups));
+}
+
+#[test]
 fn yielding_separates_two_fronts_and_keeps_passive_buildings_out_of_the_exchange() {
     let (mut world, mut data, mut groups) = losing_skirmishes();
     groups.truncate(1);

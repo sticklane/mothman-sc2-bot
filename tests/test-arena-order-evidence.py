@@ -208,6 +208,22 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
         raw = NS(units=[caster, target], player=NS(upgrade_ids=[12]))
         self.ev = arena.OrderEvidence(NS(game_loop=37, raw_data=raw))
 
+    def test_opening_orders_include_repeated_abilities_and_normalize_mixed_selections(self):
+        raw = self.ev.observation.raw_data
+        raw.units.append(NS(tag=32, alliance=1, unit_type=48, pos=NS(x=1, y=2), energy=0))
+        self.ev.record(self.state, [order(23, 31, 32), order(23, 32, 31)], [1, 1])
+        self.ev.record(self.state, [order(23, 31)], [2])
+        self.ev.record(self.state, [order(23, 31)], [])
+        self.ev.record(self.state, [order(23, 999)], [1])
+        rows = self.ev.report()["p1_opening_orders"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(rows[0]["members"], [[48, 1, 2], [56, 1, 1]])
+        self.assertEqual(rows[0]["destination"], [79, 4, 5])
+        self.assertEqual(rows[2]["missing_members"], 1)
+        self.ev.record(self.state, [order(23, 31)] * 40, [1] * 40)
+        self.assertEqual(len(self.ev.report()["p1_opening_orders"]), 32)
+
     async def test_sample_owned_abilities_and_log_rejections(self):
         obs = self.ev.observation
         obs.raw_data.units[0].weapon_cooldown = 2

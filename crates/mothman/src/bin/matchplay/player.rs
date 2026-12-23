@@ -482,6 +482,9 @@ pub fn play(
         }] = json!(true);
         report["strategy"] = serde_json::Value::Array(strategy_rows);
     }
+    if directive == Some(Directive::BreakChase) {
+        report["break_chase"] = json!(true);
+    }
     if directive == Some(Directive::Yield) {
         report["yield_ground"] = json!(true);
     }
