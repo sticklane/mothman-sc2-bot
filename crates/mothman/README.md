@@ -932,6 +932,14 @@ with the replay clock, player, race and outcome. Both clocks appear in
 the report. The manifest records the files on disk.
 It cannot attest which process ran on a remote server.
 
+To compare two rounds, pass the previous run as `--baseline` to
+`native_round_review.py`. The review checks the actual Rust payloads,
+control hashes, launch settings, map, seeds and game limit. Different
+spawn positions and Random race draws remain in the report as
+unmatched games. Compare trades through the earlier first Rust worker
+loss, the 11200-loop drill cutoff and the earlier game end. A shared
+schedule does not guarantee the same opening or enemy response.
+
 For each Rust slot, read `before_rust_worker_loss` to separate the opening
 from the final economic collapse. It counts priced and unpriced deaths
 strictly before the first Rust worker loss, or through the end if no worker
@@ -947,9 +955,8 @@ tie at the cap is a censored result. Check the actual race rolled by
 each Random player. The proxy times the interval from observation to
 the next action or step request. That interval includes protocol and
 query costs. Compare those timings separately from game outcomes.
-The deployment workflow derives v2 and cheese packages from the same
-tracked v1 archives. Keep Rust trial packages separate from those
-inputs so deploying or restoring one cohort leaves the others intact.
+The root ladder archives remain Racket sources for v2 and cheese.
+The Rust deployment uses separate single-slot plans described below.
 
 ### Test a second production line
 
@@ -1169,9 +1176,45 @@ checksums. The check reports the single selected path and expected
 roster. For reversal, pass `--rollback` with a fresh verified snapshot
 of the post-change roster. A changed control invalidates that plan.
 Both commands run offline. They do not upload or authorize promotion.
-The existing Racket workflow still owns all live slots. A live split
-requires isolating v1 from subsequent Racket promotion dispatches,
-release smoke tests and fresh verification of all 12 live entries.
+
+### Run one independent v1 trial
+
+The release workflow uses the shared Racket archives as long as
+`ladder/native` is absent. Once a reviewed plan is tracked under
+`ladder/native/1458/`, the Racket publisher leaves **all four** v1
+entries alone. A successful v2 review can still advance the local
+Racket benchmark. Both upload workflows reject native archives in
+the shared source paths. The normal Racket workflow rejects any
+request including v1 while reserved, including the default all.
+
+Stage only the selected plan directory with its original and native
+archives after the local tests and transfer review. Do not copy a
+Rust ZIP over a root Racket archive. The nested plan does not trigger
+an upload on push. For a qualified trial on main, run
+`python3 -B -m tools.native_deploy deploy-1458` to test the package,
+rollback and shared builds without credentials. The separate
+`native_action` input on `deploy-aiarena.yml` accepts `deploy-1458`
+or `rollback-1458` and similarly for IDs 1459 through 1461. It takes
+precedence over all other inputs. It never requests matches, creates
+entries or changes participation.
+
+The job checks the competition roster, sends at most one PATCH and
+reads the roster again. It checks the other eleven timestamps as well
+as hashes. A retry checks whether the desired package is already
+installed. After success, record a new all-slot snapshot under the
+release lock from the matching main checkout.
+
+```bash
+python3 -B -m tools.native_deploy sync "$ARENA/eval-loop/runtime/release" "$MAIN_SHA" deploy-1458
+```
+
+Use the rollback action in both places when reverting. If another
+verified release changed the controls, update the plan with
+`stage_native_rollout.py refresh PLAN RATINGS` and review its diff
+before committing it. The selected slot must still match one of
+the two original archives. Retain the reservation until all Rust
+slots have been restored and checked. No live operation is required
+to run simultaneous comparisons locally.
 
 ### Select an individual package
 
@@ -1376,12 +1419,25 @@ python3 -B tools/eval-loop/growth_drill.py review \
 ```
 
 Run both with and without the raid. Change the seed and check the
-actual starts. The review requires equal clocks, starts and observations
-through the first changed production command. It reports worker losses,
-local assignments, completed and lost halls, rejected orders, delayed
-errors and estimated trade. Missing local counts mean the hall was
-absent from that checkpoint. Orders include retries. A full game that
-ends early needs individual review.
+actual starts. Add `--opponent Terran` for a different opponent race
+and `--wait-for-support` to enable that departure setting for Zerg.
+Pass `--army` on run or review to require an army order as the first
+change. The default checks production. Both require matching starts
+and observations up to that order. A complete pair reports worker
+losses, local assignments, completed and lost halls, rejected orders,
+delayed errors and estimated trade. Orders include retries. If a game
+ends early, the report checks the terminal result against the replay,
+scores trades only through the shared clock and omits economy samples.
+
+A forward attack can run into stronger local defenders while much of
+the army is still moving. The operation estimates which attackers can
+help before the leader falls, using weapon range, straight-line travel
+and the visible engagement. A stronger nearby wave can continue.
+Otherwise the operation can stage idle arrivals or its own single
+attack-moves outside visible weapon range. The existing recall rule
+protects ongoing fights. Queued orders and orders from other controllers
+remain intact. This estimate does not account for future fog reveals
+or the time needed to path around terrain.
 
 ### Test mineral defense during an expansion
 

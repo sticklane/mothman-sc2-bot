@@ -4,14 +4,14 @@ import argparse
 import json
 from pathlib import Path
 
-from assault_study import frames, replay, score
-from breakoff_review import SETTINGS
-from cohesion_review import PRODUCTION_SOURCE, first_change
+from assault_study import replay, score
+from breakoff_review import SETTINGS, trace_until_end
+from cohesion_review import ARMY_SOURCE, PRODUCTION_SOURCE, first_change
 from expansion_review import HALL, tracker_index
 from native_match import resolve_map, run_match
 
 
-def run(binary_dir, output, arena, race, seed, raid):
+def run(binary_dir, output, arena, race, seed, raid, *, opponent=None, wait=False):
     support = race != "Zerg"
     waves = None
     if raid:
@@ -25,7 +25,7 @@ def run(binary_dir, output, arena, race, seed, raid):
         race,
         seed,
         [540, 260, 900],
-        race,
+        opponent or race,
         5,
         11200,
         gas=True,
@@ -33,7 +33,7 @@ def run(binary_dir, output, arena, race, seed, raid):
         study_from=4,
         waves=waves,
         support_tech=support,
-        wait_for_support=support,
+        wait_for_support=support or wait,
         replay=output / "game.SC2Replay",
     )
     (output / "trial.json").write_text(json.dumps(match))
@@ -97,7 +97,7 @@ def economy(match, game):
     }
 
 
-def compare(before, after):
+def compare(before, after, *, army=False):
     if (
         not before["expand"]
         or not before["map_sha256"]
@@ -110,18 +110,55 @@ def compare(before, after):
         or any(m["study"]["start"] != 4 for m in (before, after))
     ):
         raise ValueError("expected two builds under matching expansion settings")
-    change = first_change(frames(before), frames(after), 4, source=PRODUCTION_SOURCE)
+    x, y = map(trace_until_end, (before, after))
+    size = min(len(x), len(y))
+    change = first_change(
+        x[:size], y[:size], 4, source=ARMY_SOURCE if army else PRODUCTION_SOURCE
+    )
     a, b = map(replay, (before, after))
     if any(a[k] != b[k] for k in ("map", "patch", "build", "bases")):
         raise ValueError("different replay maps, patches or starts")
+    through = min(a["end"], b["end"])
+    if change["tick"] is None and (before["result"], a["end"]) != (
+        after["result"],
+        b["end"],
+    ):
+        raise ValueError("endpoint changed without an order change")
+    terminal = before["result"] != "Limit" or after["result"] != "Limit"
+
+    def outcome(match, game):
+        if not terminal:
+            return economy(match, game)
+        # Early wins need not land on a mining sample. Never use a late
+        # economy snapshot from one side or invent one for the other.
+        side = match["player_id"]
+        result = match["result"]
+        if result != "Limit" and game["result"][side - 1] != (
+            1 if result == "Victory" else 2
+        ):
+            raise ValueError("replay outcome differs")
+        rows = [r for r in game["kills"] if r[0] <= through]
+        own, enemy = (score(rows, i) for i in (side, 3 - side))
+        return {
+            "result": result,
+            "end_tick": game["end"],
+            "binary": match["binary_sha256"],
+            "replay": match["replay_sha256"],
+            "worker_losses": own["worker_losses"],
+            "known_net_trade": enemy["known_value"] - own["known_value"],
+            "unpriced": [own["unpriced"], enemy["unpriced"]],
+        }
+
     return {
         "race": before["race"],
+        "opponent": before.get("opponent"),
         "seed": before["seed"],
-        "through": a["end"],
+        "through": through,
         "siege": before.get("siege"),
+        "command_source": "army" if army else "production",
         "first_change": change,
-        "before": economy(before, a),
-        "after": economy(after, b),
+        "before": outcome(before, a),
+        "after": outcome(after, b),
     }
 
 
@@ -132,12 +169,19 @@ if __name__ == "__main__":
         parser = commands.add_parser(name)
         parser.add_argument("before", type=Path)
         parser.add_argument("after", type=Path)
+        parser.add_argument(
+            "--army",
+            action="store_true",
+            help="check an army order as the first change",
+        )
         if name == "run":
             parser.add_argument("output", type=Path)
             parser.add_argument(
                 "--arena", type=Path, default=Path.home() / "sc2-local-arena"
             )
             parser.add_argument("--race", choices=tuple(HALL), required=True)
+            parser.add_argument("--opponent", choices=tuple(HALL))
+            parser.add_argument("--wait-for-support", action="store_true")
             parser.add_argument("--seed", type=int, required=True)
             parser.add_argument("--raid", action="store_true")
     args = cli.parse_args()
@@ -154,9 +198,11 @@ if __name__ == "__main__":
                 args.race,
                 args.seed,
                 args.raid,
+                opponent=args.opponent,
+                wait=args.wait_for_support,
             )
             for name, binary in (("before", args.before), ("after", args.after))
         ]
     else:
         reports = [json.loads(p.read_text()) for p in (args.before, args.after)]
-    print(json.dumps(compare(*reports), indent=2))
+    print(json.dumps(compare(*reports, army=args.army), indent=2))

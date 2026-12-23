@@ -94,6 +94,25 @@ class NativeRolloutStagingTests(unittest.TestCase):
         )
         return result.stdout.strip()
 
+    def test_refresh_keeps_rollback_and_rejects_an_unknown_selected_bot(self):
+        plan = self.stage()
+        initial = json.loads(plan.read_text())
+        target = next(b for b in self.snapshot["bots"] if b["name"] == self.name)
+        other = next(b for b in self.snapshot["bots"] if b["name"] == "Mothman-P2")
+        target["md5"] = initial["native"]["md5"]
+        other["md5"] = "c" * 32
+        self.write_ratings()
+        self.cli("refresh", self.output, self.ratings)
+        revised = json.loads(plan.read_text())
+        self.assertEqual(revised["before"][self.name], initial["rollback"]["md5"])
+        self.assertEqual(revised["before"]["Mothman-P2"], other["md5"])
+        self.cli("check", self.output, self.ratings, "--rollback")
+        target["md5"] = "f" * 32
+        self.write_ratings()
+        with self.assertRaisesRegex(ValueError, "either pinned"):
+            stage_native_rollout.refresh(self.output, self.ratings)
+        self.assertEqual(json.loads(plan.read_text()), revised)
+
     def test_cli_stages_and_checks_only_the_exact_slot_then_rolls_back(self):
         plan_path = self.output / "plan.json"
         self.assertEqual(

@@ -101,8 +101,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if port == 0 || start_port == 0 {
         return Err("GamePort and StartPort must be nonzero".into());
     }
-    if (start_port..=last_peer_port).contains(&port) {
-        return Err("GamePort overlaps the StartPort range".into());
+    // AI Arena can use StartPort itself for GamePort. Peer ports start one higher.
+    if (start_port + 1..=last_peer_port).contains(&port) {
+        return Err("GamePort overlaps the ladder peer port range".into());
     }
     if limit == 0 || !limit.is_multiple_of(4) {
         return Err("loop limit must be a positive multiple of four".into());
@@ -487,6 +488,29 @@ mod tests {
             (options.caps.apm, options.caps.epm, options.caps.burst_apm),
             (540., 260., 900.)
         );
+    }
+
+    #[test]
+    fn accepts_ai_arena_game_port_equal_to_start_port() {
+        let options = opts(&[
+            "--race",
+            "Terran",
+            "--caps",
+            "540",
+            "260",
+            "900",
+            "--GamePort",
+            "10002",
+            "--LadderServer",
+            "127.0.0.1",
+            "--StartPort",
+            "10002",
+            "--OpponentId",
+            "opaque-id",
+        ])
+        .unwrap();
+        assert_eq!((options.port, options.start_port), (10002, 10002));
+        assert_eq!(options.host, None);
     }
 
     #[test]

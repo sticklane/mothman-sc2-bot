@@ -60,7 +60,12 @@ mkdir "$scratch/host" "$scratch/guest"
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} ${host_modifier:+"$host_modifier"} ${host_supply:+"$host_supply"} ${host_budget:+"$host_budget"} ${host_split:+"$host_split"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+# AI Arena launches the archive with GamePort equal to StartPort.
+start_port=5100
+if [ -n "$archive_loop_limit" ]; then
+    start_port=5002
+fi
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort "$start_port" --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} ${host_modifier:+"$host_modifier"} ${host_supply:+"$host_supply"} ${host_budget:+"$host_budget"} ${host_split:+"$host_split"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -74,9 +79,9 @@ while ! grep -Fxq 'mothman: duel created' "$scratch/host.log"; do
 done
 unset MOTHMAN_REPLAY
 if [ -n "$archive_loop_limit" ]; then
-    "$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --OpponentId local-smoke --loop-limit "$archive_loop_limit" >"$scratch/guest.json" &
+    "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --OpponentId local-smoke --loop-limit "$archive_loop_limit" >"$scratch/guest.json" &
 else
-    "$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
+    "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
 fi
 guest=$!
 if ! wait "$guest" || ! wait "$host"; then

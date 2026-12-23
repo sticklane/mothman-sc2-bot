@@ -1,0 +1,326 @@
+//! Admit nearby reinforcements at a defended approach.
+use super::*;
+use mothman::{engagement::estimate, perception::worker};
+
+pub(super) fn screen(
+    map: &MapInfo,
+    data: &UnitData,
+    retreat: &retreat::Retreat,
+    home: Point,
+    goal: Point,
+    visible: &[&Unit],
+    force: &mut Vec<&Unit>,
+) -> Option<Candidate> {
+    let front = force
+        .iter()
+        .copied()
+        .filter(|u| ground_fighter(u, data))
+        .min_by(|a, b| distance(xy(a), goal).total_cmp(&distance(xy(b), goal)))?;
+    let defender = visible
+        .iter()
+        .copied()
+        .filter(|e| {
+            ground_fighter(e, data)
+                && !worker(e)
+                && distance(home, xy(e)) > 2. * HOME_RADIUS
+                && distance(xy(front), xy(e)) <= HOME_RADIUS
+                && distance(xy(e), goal) < distance(home, goal)
+        })
+        .min_by(|a, b| {
+            distance(xy(front), xy(a))
+                .total_cmp(&distance(xy(front), xy(b)))
+                .then(a.tag.cmp(&b.tag))
+        })?;
+    let contact = xy(defender);
+    let mut threats: Vec<_> = visible
+        .iter()
+        .copied()
+        .filter(|e| {
+            ground_fighter(e, data) && !worker(e) && distance(contact, xy(e)) <= ASSEMBLY_RADIUS
+        })
+        .collect();
+    threats.sort_unstable_by_key(|e| e.tag);
+    let lead = estimate(&[front], &threats, data)?;
+    let arrival = |unit: &Unit| {
+        threats
+            .iter()
+            .map(|e| {
+                let gap = distance(xy(unit), xy(e))
+                    - unit.radius
+                    - e.radius
+                    - data.units[&unit.kind].ground_range;
+                gap.max(0.) / data.units[&unit.kind].movement_speed
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let first_contact = arrival(front);
+    let support: Vec<_> = force
+        .iter()
+        .copied()
+        .filter(|u| ground_fighter(u, data) && arrival(u) <= first_contact + lead.first_loss)
+        .collect();
+    if !estimate(&support, &threats, data).is_some_and(|exchange| exchange.prefer_exit(true)) {
+        return None;
+    }
+    // The lead can lose the first exchange and still draw fire for a
+    // stronger wave already approaching behind it. Keep that wave together.
+    let wave: Vec<_> = force
+        .iter()
+        .copied()
+        .filter(|u| {
+            ground_fighter(u, data)
+                && distance(xy(front), xy(u)) <= HOME_RADIUS
+                && (u.orders.is_empty()
+                    || retreat.owns_route(u)
+                    || in_local_combat(u, data, visible))
+        })
+        .collect();
+    if wave.len() > support.len()
+        && estimate(&wave, &threats, data)
+            .is_some_and(|exchange| exchange.allied_endurance > exchange.enemy_endurance)
+    {
+        return None;
+    }
+    let direction = (home.0 - contact.0, home.1 - contact.1);
+    let length = direction.0.hypot(direction.1);
+    let largest_ally = force.iter().map(|u| u.radius).fold(0., f32::max);
+    let clearance = threats
+        .iter()
+        .map(|e| {
+            distance(contact, xy(e)) + e.radius + data.units[&e.kind].ground_range + largest_ally
+        })
+        .fold(0., f32::max);
+    // Leave space for units to gather outside the firing line.
+    let scale = (clearance + ARRIVAL_RADIUS) / length;
+    let rally = approach(
+        map,
+        (
+            contact.0 + direction.0 * scale,
+            contact.1 + direction.1 * scale,
+        ),
+        true,
+    )?;
+    // Stationary weapons cannot take part in the mobile exchange estimate,
+    // but a staging point still has to clear their range.
+    let near_enemy = |point, radius| {
+        visible.iter().any(|e| {
+            e.health > 0.
+                && e.progress >= 1.
+                && !e.hallucination
+                && !e.lifted()
+                && data.units.get(&e.kind).is_some_and(|kind| {
+                    kind.ground_range > 0.
+                        && distance(point, xy(e)) <= kind.ground_range + e.radius + radius
+                })
+        })
+    };
+    if near_enemy(rally, largest_ally) {
+        return None;
+    }
+    let mut staging = Vec::new();
+    force.retain(|u| {
+        if distance(xy(u), contact) > 2. * HOME_RADIUS {
+            return true;
+        }
+        let routed_here = retreat.owns_route(u) && u.orders[0].point == Some(goal);
+        if !can_recall(
+            u.orders.is_empty(),
+            routed_here,
+            in_local_combat(u, data, visible) || near_enemy(xy(u), u.radius),
+            ground_fighter(u, data),
+        ) {
+            return true;
+        }
+        if distance(xy(u), rally) > ARRIVAL_RADIUS || routed_here {
+            staging.push(u.tag);
+        }
+        false
+    });
+    (!staging.is_empty()).then_some(Candidate {
+        source: ARMY,
+        intent: Intent::Routine,
+        ability: 16,
+        target: Target::Point {
+            x: rally.0,
+            y: rally.1,
+        },
+        tags: staging,
+        value: 1,
+        events: NonZeroU32::MIN,
+    })
+}
+
+fn ground_fighter(unit: &Unit, data: &UnitData) -> bool {
+    !unit.flying
+        && !unit.lifted()
+        && !unit.hallucination
+        && unit.progress >= 1.
+        && unit.health > 0.
+        && data.units.get(&unit.kind).is_some_and(|kind| {
+            !kind.structure && kind.movement_speed > 0. && kind.ground_range > 0.
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::{Order, UnitType, Weapon};
+
+    const HOME: Point = (2., 4.);
+    const GOAL: Point = (58., 4.);
+
+    fn fighter(tag: u64, x: f32) -> Unit {
+        Unit {
+            tag,
+            kind: 48,
+            x,
+            y: 4.,
+            health: 50.,
+            radius: 0.5,
+            progress: 1.,
+            ..Unit::default()
+        }
+    }
+
+    fn setup() -> (MapInfo, UnitData) {
+        let mut raw = vec![
+            0x4a, 78, 0x22, 76, 0x12, 74, 0x08, 1, 0x12, 4, 0x08, 64, 0x10, 8, 0x1a, 64,
+        ];
+        raw.extend([0xff; 64]);
+        let kind = UnitType {
+            ground_range: 4.,
+            movement_speed: 3.,
+            weapons: vec![Weapon {
+                target_type: 1,
+                damage: 10.,
+                speed: 1.,
+                attacks: 1,
+                range: 4.,
+                ..Weapon::default()
+            }],
+            ..UnitType::default()
+        };
+        (
+            MapInfo::decode(&raw).unwrap(),
+            UnitData {
+                units: [(48, kind)].into(),
+            },
+        )
+    }
+
+    #[test]
+    fn stages_only_idle_and_owned_reinforcements_to_a_losing_contact() {
+        let (map, data) = setup();
+        let front = fighter(1, 39.);
+        let mut owned = fighter(2, 28.);
+        owned.orders.push(Order {
+            ability: ATTACK,
+            point: Some(GOAL),
+            ..Order::default()
+        });
+        let unowned = Unit {
+            tag: 3,
+            ..owned.clone()
+        };
+        let mut queued = Unit {
+            tag: 4,
+            ..owned.clone()
+        };
+        queued.orders.push(Order::default());
+        let idle = fighter(5, 26.);
+        let distant = fighter(6, 6.);
+        let enemies = [fighter(11, 42.), fighter(12, 43.), fighter(13, 44.)];
+        let visible: Vec<_> = enemies.iter().collect();
+        let mut retreat = retreat::Retreat::default();
+        retreat.record(owned.tag, true);
+        retreat.record(queued.tag, true);
+        let mut force = vec![&front, &owned, &unowned, &queued, &idle, &distant];
+        let order = screen(&map, &data, &retreat, HOME, GOAL, &visible, &mut force).unwrap();
+
+        assert_eq!(
+            force.iter().map(|u| u.tag).collect::<Vec<_>>(),
+            [1, 3, 4, 6]
+        );
+        assert_eq!(order.ability, 16);
+        assert_eq!(order.tags, [2, 5]);
+        assert!(matches!(order.target, Target::Point { x, y: 4. } if x < 37.));
+    }
+
+    #[test]
+    fn lets_a_stronger_trailing_wave_continue() {
+        let (map, data) = setup();
+        let allies = [
+            fighter(1, 36.),
+            fighter(2, 26.),
+            fighter(3, 25.),
+            fighter(4, 24.),
+        ];
+        let enemies = [fighter(11, 42.), fighter(12, 43.)];
+        let visible: Vec<_> = enemies.iter().collect();
+        let mut force: Vec<_> = allies.iter().collect();
+        let order = screen(
+            &map,
+            &data,
+            &retreat::Retreat::default(),
+            HOME,
+            GOAL,
+            &visible,
+            &mut force,
+        );
+        assert!(order.is_none());
+        assert_eq!(force.len(), allies.len());
+    }
+
+    #[test]
+    fn avoids_staging_in_static_fire() {
+        let (map, mut data) = setup();
+        data.units.insert(
+            66,
+            UnitType {
+                structure: true,
+                ground_range: 7.,
+                ..UnitType::default()
+            },
+        );
+        let allies = [fighter(1, 39.), fighter(2, 23.)];
+        let gun = Unit {
+            kind: 66,
+            ..fighter(14, 33.)
+        };
+        let enemies = [fighter(11, 42.), fighter(12, 43.), fighter(13, 44.), gun];
+        let visible: Vec<_> = enemies.iter().collect();
+        let mut force: Vec<_> = allies.iter().collect();
+        let order = screen(
+            &map,
+            &data,
+            &retreat::Retreat::default(),
+            HOME,
+            GOAL,
+            &visible,
+            &mut force,
+        );
+        assert!(order.is_none());
+        assert_eq!(force.len(), allies.len());
+    }
+
+    #[test]
+    fn clears_the_route_when_support_arrives_or_defenders_leave() {
+        let (map, data) = setup();
+        let allies = [fighter(1, 39.), fighter(2, 38.), fighter(3, 28.)];
+        let enemy = fighter(11, 42.);
+        for visible in [vec![&enemy], vec![]] {
+            let mut force: Vec<_> = allies.iter().collect();
+            let order = screen(
+                &map,
+                &data,
+                &retreat::Retreat::default(),
+                HOME,
+                GOAL,
+                &visible,
+                &mut force,
+            );
+            assert!(order.is_none());
+            assert_eq!(force.len(), allies.len());
+        }
+    }
+}

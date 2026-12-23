@@ -125,9 +125,11 @@ class EstimateTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch("performance.collect") as collect,
         ):
-            root = Path(tmp)
+            # publish looks two levels up for a live replay snapshot.
+            # Keep that lookup inside the fixture even under the real arena.
+            root = Path(tmp) / "eval-loop" / "runtime"
             collect.return_value = {"games": [{"sha": "missing"}], "excluded": {}}
-            (root / "ratings").mkdir()
+            (root / "ratings").mkdir(parents=True)
             report = {
                 "at": "2026-12-14T05:59:04Z",
                 "run_id": 33,

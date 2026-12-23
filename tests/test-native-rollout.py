@@ -1,13 +1,20 @@
 import hashlib
 import json
+import os
+import runpy
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import zipfile
+from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from native_rollout import expected_hashes, verify_plan
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import native_deploy
+from tools.native_rollout import expected_hashes, verify_plan
 
 
 class NativeRolloutTests(unittest.TestCase):
@@ -76,6 +83,181 @@ class NativeRolloutTests(unittest.TestCase):
     def digests(path):
         data = path.read_bytes()
         return {kind: hashlib.new(kind, data).hexdigest() for kind in ("sha256", "md5")}
+
+    def prepare_deploy(self):
+        repo = self.root / "repo"
+        plan = repo / "ladder/native" / str(self.bot_id)
+        plan.mkdir(parents=True)
+        for part in ("plan.json", "native", "rollback"):
+            (self.root / part).rename(plan / part)
+        self.root = plan
+        self.bots = [
+            {
+                "name": name,
+                "id": bot_id,
+                "bot_zip_updated": "old",
+                "bot_zip_md5hash": self.before[name],
+            }
+            for name, bot_id in native_deploy.ROSTER.items()
+        ]
+        self.entries = {
+            f"competition-participations/?bot={b['id']}&competition=38": {
+                "results": [{"bot": b["id"], "competition": 38, "active": True}]
+            }
+            for b in self.bots
+        }
+        self.entries["bots/?user=3871&limit=100"] = {"results": self.bots}
+        return repo
+
+    def test_sync_keeps_racket_control_and_rejects_unrelated_reupload(self):
+        self.prepare_deploy()
+        after = expected_hashes(self.root)
+        reference = {
+            "snapshot": "prior",
+            "source": "racket",
+            "review": True,
+            "md5": self.before,
+            "uploads": {name: "old" for name in self.before},
+        }
+        ratings = {
+            "competition_id": 38,
+            "bots": [
+                {
+                    "name": n,
+                    "id": i,
+                    "active": True,
+                    "md5": after[n],
+                    "updated": "new" if n == self.name else "old",
+                }
+                for n, i in native_deploy.ROSTER.items()
+            ],
+        }
+        updated = native_deploy.reconcile(
+            reference, ratings, self.name, self.before, after
+        )
+        self.assertEqual(
+            updated,
+            dict(
+                reference,
+                md5=after,
+                racket_sources={self.name: self.before[self.name]},
+                uploads=reference["uploads"] | {self.name: "new"},
+            ),
+        )
+        ratings["bots"][0]["updated"] = "unexpected"
+        with self.assertRaisesRegex(ValueError, "Unexpected live entry"):
+            native_deploy.reconcile(reference, ratings, self.name, self.before, after)
+
+    def test_workflow_single_patch_survives_lost_response(self):
+        repo = self.prepare_deploy()
+        path = (
+            Path(__file__).resolve().parents[1] / ".github/workflows/deploy-aiarena.yml"
+        )
+        body = textwrap.dedent(
+            path.read_text()
+            .split("python3 - <<'PY'\n", 1)[1]
+            .rsplit("\n          PY", 1)[0]
+        )
+        sent = []
+
+        def curl(command, **kwargs):
+            self.assertEqual(command[0], "curl")
+            endpoint = command[-1].removeprefix("https://aiarena.net/api/")
+            if "PATCH" in command:
+                self.assertEqual(endpoint, "bots/1461/")
+                self.assertIn(f"bot_zip=@{self.root}/native/{self.name}.zip", command)
+                sent.append(endpoint)
+                row = next(b for b in self.bots if b["id"] == self.bot_id)
+                row["bot_zip_md5hash"] = self.plan["native"]["md5"]
+                return subprocess.CompletedProcess(command, 28, "000")
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps(self.entries[endpoint]) + "\n200"
+            )
+
+        workflow = repo / "deploy.py"
+        workflow.write_text(body)
+        with (
+            chdir(repo),
+            patch.dict(
+                os.environ,
+                EVENT_NAME="workflow_dispatch",
+                GITHUB_REF="refs/heads/main",
+                NATIVE_ACTION="deploy-1461",
+                DISPATCH_BOTS="all",
+                REQUEST_MATCHES="8",
+                AIARENA_API_TOKEN="fixture",
+            ),
+            patch("subprocess.run", side_effect=curl),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            runpy.run_path(str(workflow))
+        self.assertEqual(exit_code.exception.code, 0)
+        self.assertEqual(sent, ["bots/1461/"])
+
+    def test_change_one_slot_then_verify_rollback(self):
+        repo = self.prepare_deploy()
+        sent = []
+
+        def upload(bot_id, path):
+            self.assertEqual(bot_id, self.bot_id)
+            sent.append(path.parent.name)
+            bot = next(b for b in self.bots if b["id"] == bot_id)
+            bot.update(bot_zip_md5hash=self.digests(path)["md5"], bot_zip_updated="now")
+
+        for action in ("deploy-1461", "deploy-1461", "rollback-1461"):
+            native_deploy.publish(repo, action, self.entries.get, upload)
+        self.assertEqual(sent, ["native", "rollback"])
+        self.assertEqual(
+            {b["name"]: b["bot_zip_md5hash"] for b in self.bots}, self.before
+        )
+
+    def test_never_repackage_rust_as_a_control(self):
+        native_deploy.require_racket_source(self.rollback)
+        with self.assertRaisesRegex(ValueError, "shared Racket"):
+            native_deploy.require_racket_source(self.native)
+
+    def test_reserved_racket_dispatch_and_mixed_requests_fail_closed(self):
+        repo = self.prepare_deploy()
+        specs = [(1, "T", "v1"), (2, "T2", "v2"), (3, "TC", "vc")]
+        self.assertEqual(native_deploy.racket_targets(repo, specs[1:]), specs[1:])
+        for group in (specs, specs[:1]):
+            with self.assertRaises(ValueError):
+                native_deploy.racket_targets(repo, group)
+        for action in ("deploy-1505", "deploy-1461,vc", "deploy-1461 ", "1461", ""):
+            with self.assertRaises(ValueError):
+                native_deploy.publish(repo, action, self.entries.get, self.fail)
+        self.root.rename(self.root.with_name("1458"))
+        with self.assertRaisesRegex(ValueError, "another slot"):
+            native_deploy.publish(repo, "deploy-1458", self.entries.get, self.fail)
+
+    def test_require_correct_competition_membership_before_sending(self):
+        repo = self.prepare_deploy()
+        row = next(iter(self.entries.values()))["results"][0]
+        for key, bad in [("active", False), ("bot", 1461), ("competition", 37)]:
+            previous = row[key]
+            row[key] = bad
+            with self.assertRaises(ValueError):
+                native_deploy.publish(repo, "deploy-1461", self.entries.get, self.fail)
+            row[key] = previous
+        self.bots[0]["id"] = 999
+        with self.assertRaises(ValueError):
+            native_deploy.publish(repo, "deploy-1461", self.entries.get, self.fail)
+
+    def test_reject_stale_roster_and_detect_other_reupload(self):
+        repo = self.prepare_deploy()
+        self.bots[0]["bot_zip_md5hash"] = "f" * 32
+        with self.assertRaises(ValueError):
+            native_deploy.publish(repo, "deploy-1461", self.entries.get, self.fail)
+        self.bots[0]["bot_zip_md5hash"] = self.before[self.bots[0]["name"]]
+
+        def upload(bot_id, path):
+            next(b for b in self.bots if b["id"] == bot_id)["bot_zip_md5hash"] = (
+                self.digests(path)["md5"]
+            )
+            self.bots[0]["bot_zip_updated"] = "different"
+
+        with self.assertRaisesRegex(ValueError, "Unexpected live roster"):
+            native_deploy.publish(repo, "deploy-1461", self.entries.get, upload)
 
     def test_rollout_and_rollback_change_only_one_slot(self):
         post = self.before | {self.name: self.plan["native"]["md5"]}

@@ -357,6 +357,30 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(result["map"], map_path.name)
             self.assertEqual(len(result["binary_sha256"]), 64)
 
+    def test_archive_and_ordinary_duels_select_shared_start_ports(self):
+        script = RUN_DUEL.splitlines()
+        selector = script[script.index("start_port=5100") :][:4]
+        host = next(line for line in script if line.startswith("/matchplay --host"))
+        guests = [line for line in script if line.lstrip().startswith('"$guest_bin"')]
+        self.assertIn('--GamePort 5001 --StartPort "$start_port"', host)
+        self.assertEqual(len(guests), 2)
+        for guest in guests:
+            self.assertIn('--GamePort 5002 --StartPort "$start_port"', guest)
+        for archive_limit, expected in (("", "5100"), ("1024", "5002")):
+            with self.subTest(archive_limit=archive_limit):
+                result = subprocess.run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "\n".join([*selector, 'printf "%s" "$start_port"']),
+                    ],
+                    env={"archive_loop_limit": archive_limit},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.stdout, expected)
+
     def test_host_only_change_with_separate_guest_and_replay(self):
         with TemporaryDirectory() as root:
             binary, map_path = self.files(root)

@@ -55,8 +55,12 @@ class RolloutTests(unittest.TestCase):
         self.assertTrue(read(self.state / "decision.json")["eligible"])
 
     def test_partial_trial_reports_the_build_and_remaining_work(self):
-        self.paired.update(pairs=20, gained=4, lost=2, eligible=False, reasons=["need games"])
-        release.save(self.state / "trial.json", dict(self.trial, sampling=rollout.COVERAGE))
+        self.paired.update(
+            pairs=20, gained=4, lost=2, eligible=False, reasons=["need games"]
+        )
+        release.save(
+            self.state / "trial.json", dict(self.trial, sampling=rollout.COVERAGE)
+        )
         choice, message = rollout.advance(self.state, Path("."), "b" * 40)
         self.assertEqual(choice, "hold")
         self.assertIn("20/48", message)
@@ -259,7 +263,8 @@ class RolloutTests(unittest.TestCase):
             self.state / "proof.json",
             {"candidate": "fixed", "build": "a" * 12, "sha256": "hashes"},
         )
-        self.ref.update(challenger_source="new", md5={}, review=True)
+        hashes = {name: f"{i:032x}" for i, name in enumerate(sorted(release.NAMES))}
+        self.ref.update(challenger_source="new", md5=hashes, review=True)
         self.live["counts"] = dict.fromkeys(rollout.TRIAL_NAMES, 10)
         games = [
             {"bot": b, "at": "2026-12-17T21:01:00Z", "delta": 0}
@@ -278,11 +283,27 @@ class RolloutTests(unittest.TestCase):
             patch("arena_release.watch", return_value="89") as watch,
             patch("arena_release.verify") as verify,
         ):
+            native = self.state / "ladder" / "native"
+            native.mkdir(parents=True)
             games[0]["delta"] = -1
             self.assertIn("lost rating", check()[1])
             watch.assert_not_called()
+            self.assertEqual(read(self.state / "reference.json")["snapshot"], "old")
             self.ref["review"] = True
             games[0]["delta"] = 1
+            self.assertIn("local Racket benchmark", check()[1])
+            watch.assert_not_called()
+            verify.assert_not_called()
+            self.assertFalse((self.state / "pending.json").exists())
+            current = read(self.state / "reference.json")
+            self.assertEqual(current["snapshot"], "fixed")
+            self.assertEqual(current["source"], "new")
+            self.assertFalse(current["review"])
+            self.assertEqual(current["md5"], hashes)
+            self.assertEqual(current["uploads"], self.uploads)
+            native.rmdir()
+
+            self.ref.update(snapshot="old", source="original", review=True)
             self.assertIn("Promoted", check()[1])
             self.assertEqual(watch.call_args.kwargs["bots"], "v1")
             verify.assert_called_once_with(self.state, "b" * 40)

@@ -116,6 +116,36 @@ def stage(slots, bot_id, baseline, ratings, output):
     return output / "plan.json"
 
 
+def refresh(plan_root, ratings):
+    """Re-pin the other eleven slots after a verified independent upload."""
+    snapshot = read(ratings)
+    live = roster(snapshot)
+    prior = expected_hashes(plan_root, rollback=True)
+    deployed = expected_hashes(plan_root)
+    path = plan_root / "plan.json"
+    plan = read(path)
+    name = plan["name"]
+    if live[name] not in (prior[name], deployed[name]):
+        raise ValueError("Selected bot no longer matches either pinned archive")
+    plan.update(
+        before=live | {name: prior[name]},
+        ratings_run=snapshot["run_id"],
+        recorded_at=snapshot["at"],
+    )
+    # Revalidate the snapshot before publishing it. Keep archive pins unchanged.
+    if any(
+        not isinstance(md5, str)
+        or len(md5) != 32
+        or any(c not in "0123456789abcdef" for c in md5)
+        for md5 in live.values()
+    ):
+        raise ValueError("Invalid live roster checksum")
+    with tempfile.NamedTemporaryFile(dir=plan_root, delete=False) as temp:
+        temp.write(native_archive.json_bytes(plan))
+    Path(temp.name).replace(path)
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="action")
@@ -125,12 +155,17 @@ def main():
     build.add_argument("baseline", type=Path, help="Exact prior Racket BotZip")
     build.add_argument("ratings", type=Path)
     build.add_argument("output", type=Path)
+    update = sub.add_parser("refresh")
+    update.add_argument("plan", type=Path)
+    update.add_argument("ratings", type=Path)
     check = sub.add_parser("check")
     check.add_argument("plan", type=Path)
     check.add_argument("ratings", type=Path)
     check.add_argument("--rollback", action="store_true")
     args = parser.parse_args()
-    if args.action == "stage":
+    if args.action == "refresh":
+        print(refresh(args.plan, args.ratings))
+    elif args.action == "stage":
         print(stage(args.slots, args.bot_id, args.baseline, args.ratings, args.output))
     else:
         snapshot = read(args.ratings)

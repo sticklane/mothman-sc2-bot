@@ -169,6 +169,21 @@ class StageComparisonTests(unittest.TestCase):
                     with zipfile.ZipFile(destination / slot["rust_archive"]) as archive:
                         self.assertIn(b" --wait-for-support", archive.read(name))
 
+    def test_native_slot_preserves_the_separate_racket_control(self):
+        reference = json.loads(self.reference.read_bytes())
+        name = "Mothman-T"
+        original = reference["md5"][name]
+        reference["md5"][name] = "e" * 32
+        reference["racket_sources"] = {name: original}
+        self.reference.write_bytes(native_archive.json_bytes(reference))
+        report = stage_comparison.stage(
+            self.slots, self.destination, self.reference, self.map
+        )
+        self.assertEqual(
+            json.loads(report.read_bytes())["slots"][name]["racket_source_md5"],
+            original,
+        )
+
     def test_rejects_mismatched_source_or_rebuilt_release_md5(self):
         original = json.loads(self.reference.read_bytes())
         for name in ("Mothman-P", "Mothman-P2"):

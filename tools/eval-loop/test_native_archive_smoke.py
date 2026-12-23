@@ -140,7 +140,7 @@ class NativeArchiveSmokeTests(unittest.TestCase):
                 if "--OpponentId local-smoke" in line
             )
             self.assertIn(
-                "--GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1",
+                '--GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1',
                 archive_line,
             )
             self.assertIn('--loop-limit "$archive_loop_limit"', archive_line)

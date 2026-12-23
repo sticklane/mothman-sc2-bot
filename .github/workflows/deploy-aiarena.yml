@@ -8,6 +8,10 @@ on:
       - "ladder/Mothman-*.zip"
   workflow_dispatch:
     inputs:
+      native_action:
+        description: "Single v1 plan on main, deploy-1458 or rollback-1458 etc. Overrides all other inputs."
+        required: false
+        default: ""
       bots:
         description: "Targets: 'all' (v1+v2+vc), 'v1', 'v2', 'vc', or comma-separated bot names/IDs/races"
         required: false
@@ -44,9 +48,22 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Check the independent v1 package and rollback without credentials
+        if: inputs.native_action != ''
+        env:
+          NATIVE_ACTION: ${{ inputs.native_action }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          if ! command -v racket >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends racket
+          fi
+          python3 -B -m tools.native_deploy "$NATIVE_ACTION"
+
       - name: Upload v1 + v2 + vc BotZips, Activate Competition #38, and Request Matches
         env:
           AIARENA_API_TOKEN: ${{ secrets.AIARENA_API_TOKEN }}
+          NATIVE_ACTION: ${{ inputs.native_action }}
           EVENT_NAME: ${{ github.event_name }}
           PUSH_BEFORE: ${{ github.event.before }}
           DISPATCH_BOTS: ${{ inputs.bots }}
@@ -288,7 +305,30 @@ jobs:
                           raise RuntimeError(f"Dry-run missing started_as_random=true for {target_name}: {res.stdout[:300]}")
                   print(f"DRY_RUN_OK {target_name}: {res.stdout.strip()}")
 
+          from pathlib import Path
+          from tools.native_deploy import publish, racket_targets, require_racket_source
+
           event_name = os.environ["EVENT_NAME"]
+          action = os.environ.get("NATIVE_ACTION")
+          if action:
+              if event_name != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main":
+                  raise RuntimeError("Expected a native v1 dispatch on main")
+
+              def upload_once(bot_id, path):
+                  # An interrupted PATCH can still succeed. The roster readback
+                  # below is authoritative even when curl did not get a response.
+                  result = subprocess.run([
+                      "curl", "-sS", "--max-time", "180", "-o", os.devnull,
+                      "-w", "%{http_code}", "-X", "PATCH",
+                      "-H", f"Authorization: Token {token}",
+                      "-F", f"bot_zip=@{path}", "-F", "bot_data_enabled=true",
+                      f"https://aiarena.net/api/bots/{bot_id}/",
+                  ], text=True, capture_output=True)
+                  print(f"Single PATCH #{bot_id} curl={result.returncode} HTTP={result.stdout}")
+
+              publish(Path.cwd(), action, api_get, upload_once)
+              sys.exit(0)
+
           if event_name == "workflow_dispatch":
               req = os.environ.get("DISPATCH_BOTS", "all").strip()
               if not req or req.lower() == "all":
@@ -306,11 +346,13 @@ jobs:
           else:
               targets = push_targets(BOT_SPECS, os.environ["PUSH_BEFORE"])
 
+          racket_targets(Path.cwd(), targets)
           if not targets:
               raise RuntimeError("No AI Arena packages selected for deployment")
           for src_zip in {spec[3] for spec in targets}:
               if not os.path.isfile(src_zip):
                   raise FileNotFoundError(src_zip)
+              require_racket_source(src_zip)
           deployed_bots = []
           os.makedirs("/tmp/deploy_repacked_zips", exist_ok=True)
           for bot_id, bot_name, cohort, src_zip, base_name in targets:

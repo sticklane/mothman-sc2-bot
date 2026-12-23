@@ -1,11 +1,19 @@
 import hashlib
 import json
+import shutil
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from native_round_review import before_worker_loss, review, sha256
+from native_round_review import (
+    before_worker_loss,
+    compare_rounds,
+    paired_game,
+    review,
+    sha256,
+)
 
 
 class NativeRound(unittest.TestCase):
@@ -92,6 +100,51 @@ class NativeRound(unittest.TestCase):
     def run_review(self):
         (self.folder / "results.json").write_text(json.dumps(self.results))
         return review(self.folder)
+
+    def test_comparison_excludes_changes_in_spawn_or_draw(self):
+        row = {"starts": [[0, 0], [1, 1]], "matchup": "TvZ", "outcome": "Loss"}
+        for key, value in (("starts", [[1, 1], [0, 0]]), ("matchup", "TvP")):
+            out = paired_game(row, row | {key: value}, [])
+            self.assertEqual(out["unmatched"], [key])
+            self.assertNotIn("shared_end", out)
+
+    def test_common_cutoffs_and_identity_checks(self):
+        self.run_review()
+        root = self.folder.parents[1]
+        second = root / "new"
+        shutil.copytree(root, second)
+        current = second / "runs/comparison"
+        for directory, payload in ((root, b"before"), (second, b"after")):
+            manifest = json.loads((directory / "comparison_manifest.json").read_bytes())
+            manifest["matchplay_sha256"] = hashlib.sha256(payload).hexdigest()
+            for name, spec in manifest["slots"].items():
+                with zipfile.ZipFile(directory / name, "w") as archive:
+                    archive.writestr("matchplay", payload)
+                spec["rust_dry_run"] = {
+                    "matchplay_sha256": manifest["matchplay_sha256"]
+                }
+                spec["rust_archive_sha256"] = sha256(directory / name)
+            (directory / "comparison_manifest.json").write_text(json.dumps(manifest))
+        for row in self.results["matches"]:
+            old = Path(row["replay_path"])
+            new = current / "replays" / row["bot1"]
+            row["replay_path"] = str(new)
+            self.games[old].update(patch="same", build=44)
+            self.games[new] = self.games[old] | {
+                "kills": [
+                    [50, 2, "SCV", 0, 0, None, False],
+                    [100, 1, "Probe", 0, 0, None, False],
+                ]
+            }
+        (current / "results.json").write_text(json.dumps(self.results))
+        pair = compare_rounds(self.folder, current)["pairs"]["Mothman-P"]
+        self.assertEqual(pair["before_first_rust_worker_loss"]["through"], 99)
+        self.assertEqual(pair["before_first_rust_worker_loss"]["change"], 50)
+        self.assertEqual(pair["shared_end"]["change"], 0)
+        manifest["slots"]["Mothman-X"]["rust_dry_run"]["policy"] = {"expand": True}
+        (second / "comparison_manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "launch options"):
+            compare_rounds(self.folder, current)
 
     def test_counts_only_confirmed_wins_and_keeps_random_races(self):
         self.results["matches"][0].update(raw_result="Player1Win", outcome="Win")

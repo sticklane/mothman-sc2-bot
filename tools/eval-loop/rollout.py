@@ -204,7 +204,7 @@ def advance(state, source, head):
 
 
 def review_challenger(state, source, head, reference, policy):
-    """Promote a verified challenger only after its own ladder exposure."""
+    """Review a verified challenger after its own ladder exposure."""
     trial = read(state / "trial.json")
     report = decision(state, trial, reference)
     if not report["eligible"]:
@@ -236,6 +236,16 @@ def review_challenger(state, source, head, reference, policy):
                 "hold",
                 f"{name} lost rating in external games. Keep the existing reference.",
             )
+    native = source / "ladder" / "native"
+    if native.is_symlink() or native.exists():
+        reference.update(
+            snapshot=trial["candidate"], source=trial["source"], review=False
+        )
+        release.save(state / "reference.json", reference)
+        return (
+            "hold",
+            "Updated the local Racket benchmark after reviewing the v2 challenger.",
+        )
     # This is a separate dispatch against exactly the same four archives.
     # Keep the ledger before sending, so an interrupted run cannot dispatch twice.
     pending = state / "pending.json"

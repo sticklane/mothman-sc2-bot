@@ -133,7 +133,9 @@ def stage(
                 raise ValueError(f"{name}: staged Rust archive SHA-256 mismatch")
 
             source = native_archive.LADDER_SOURCE / filename
-            source_md5 = check_release_md5(source, name, release["md5"])
+            source_md5 = check_release_md5(
+                source, name, release["md5"] | release.get("racket_sources", {})
+            )
             config, source_hash = native_archive.load_profile(source, name=name)
             control = {"config": config, "sha256": source_hash}
             if any(record["control"][key] != value for key, value in control.items()):

@@ -1,10 +1,90 @@
 import unittest
 from unittest.mock import patch
 
-from growth_drill import compare, economy
+from growth_drill import compare, economy, run
 
 
 class GrowthReview(unittest.TestCase):
+    def test_cross_matchup_uses_distinct_opponent_and_departure_setting(self):
+        import tempfile
+        from pathlib import Path
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("growth_drill.resolve_map"),
+            patch("growth_drill.run_match", return_value={}) as play,
+        ):
+            folder = Path(tmp)
+            run(
+                folder,
+                folder / "arm",
+                folder,
+                "Zerg",
+                8,
+                True,
+                opponent="Terran",
+                wait=True,
+            )
+            self.assertEqual(play.call_args.args[2], "Zerg")
+            self.assertEqual(play.call_args.args[5], "Terran")
+            self.assertFalse(play.call_args.kwargs["support_tech"])
+            self.assertTrue(play.call_args.kwargs["wait_for_support"])
+
+    def test_win_uses_shared_clock_and_checks_replay(self):
+        match = {
+            "race": "Protoss",
+            "expand": True,
+            "map_sha256": "map",
+            "player_id": 1,
+            "binary_sha256": "old",
+            "replay_sha256": "one",
+            "seed": 1,
+            "result": "Victory",
+            "end_tick": 8,
+            "loop_limit": 12,
+            "study": {"start": 4},
+        }
+        other = dict(
+            match, result="Limit", end_tick=12, binary_sha256="new", replay_sha256="two"
+        )
+        game = {
+            "map": "one",
+            "patch": "a",
+            "build": "b",
+            "bases": [],
+            "end": 8,
+            "result": [1, 2],
+            "kills": [],
+        }
+        second = dict(
+            game,
+            end=12,
+            result=[0, 0],
+            kills=[
+                [8, 1, "Probe", 0, 0, None, False],
+                [12, 1, "Probe", 0, 0, None, False],
+            ],
+        )
+        with (
+            patch("growth_drill.trace_until_end", return_value=[{}, {}, {}]),
+            patch("growth_drill.replay", side_effect=[game, second]),
+            patch("growth_drill.first_change", return_value={"tick": 4}),
+        ):
+            review = compare(match, other, army=True)
+            self.assertEqual(review["through"], 8)
+            self.assertEqual(review["after"]["worker_losses"], 1)
+            self.assertEqual(review["before"]["result"], "Victory")
+            self.assertNotIn("workers", review["after"])
+        with (
+            patch("growth_drill.trace_until_end", return_value=[{}, {}, {}]),
+            patch(
+                "growth_drill.replay", side_effect=[dict(game, result=[2, 1]), second]
+            ),
+            patch("growth_drill.first_change", return_value={"tick": 4}),
+            self.assertRaisesRegex(ValueError, "outcome"),
+        ):
+            compare(match, other, army=True)
+
     def test_use_only_local_jobs_during_each_hall_lifetime(self):
         def checkpoint(tick, jobs):
             return {
@@ -88,6 +168,24 @@ class GrowthReview(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "replay maps"),
         ):
             compare(match, other)
+        with (
+            patch(
+                "growth_drill.replay",
+                return_value={
+                    "map": "one",
+                    "patch": "a",
+                    "build": "b",
+                    "bases": [],
+                    "end": 8,
+                },
+            ),
+            patch("growth_drill.economy"),
+            patch("growth_drill.first_change") as first,
+        ):
+            self.assertEqual(compare(match, other, army=True)["command_source"], "army")
+            self.assertEqual(first.call_args.kwargs["source"], 2)
+            compare(match, other)
+            self.assertEqual(first.call_args.kwargs["source"], 1)
         other["study"] = {
             "start": 4,
             "frames": [dict(f, digest="changed") for f in match["study"]["frames"]],

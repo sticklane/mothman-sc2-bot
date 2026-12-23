@@ -14,6 +14,8 @@ use std::{
 
 #[path = "operations/cohesion.rs"]
 mod cohesion;
+#[path = "operations/contact.rs"]
+mod contact;
 #[path = "operations/guard.rs"]
 mod guard;
 #[path = "operations/objective.rs"]
@@ -524,6 +526,15 @@ impl Operations {
                         external.push(order);
                     }
                 }
+                external.extend(contact::screen(
+                    map,
+                    data,
+                    &self.retreat,
+                    origin,
+                    goal,
+                    &visible,
+                    &mut force,
+                ));
             }
             let tags = force
                 .into_iter()

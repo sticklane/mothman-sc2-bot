@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-aiarena-v2
+  group: deploy-aiarena
   cancel-in-progress: false
 
 jobs:
@@ -311,6 +311,9 @@ jobs:
                   or item[2].lower() in wanted
               ]
 
+          from tools.native_deploy import require_racket_source
+          for src_zip, _, _ in targets:
+              require_racket_source(src_zip)
           uploaded_bots = []
           os.makedirs("/tmp/v2_zips", exist_ok=True)
           upload_mut = (
