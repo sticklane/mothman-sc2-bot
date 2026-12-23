@@ -1,6 +1,7 @@
 import unittest
 
 from engagement_comparison import (
+    check_prefix,
     check_raid_exit,
     compare,
     first_order_change,
@@ -303,6 +304,19 @@ class EngagementComparison(unittest.TestCase):
                 changed = trial("withdraw")
                 mutate(changed)
                 compare([trial(), changed])
+
+    def test_shared_clock_includes_the_first_intervention_at_every_site(self):
+        left, right = trial(), trial("split-fire")
+        left["fronts"].append(trial()["fronts"][0])
+        right["fronts"].append(trial()["fronts"][0])
+        sample = right["fronts"][1]["samples"][1]
+        sample[2] = sample[2].copy()
+        right["fronts"][1]["samples"][1][2][0] = [3, 6, 1, 60, 0, None]
+        with self.assertRaisesRegex(ValueError, "front 2 observations"):
+            check_prefix(left, right, {"tick": 8})
+        self.assertEqual(check_prefix(left, right, {"tick": 4})["through"], 4)
+        with self.assertRaisesRegex(ValueError, "front 2 observations"):
+            check_prefix(left, right, None)
 
     def test_first_divergence_only_compares_commands_at_the_same_tick(self):
         before = {"orders": [[8, 23, [1], 3, False]]}

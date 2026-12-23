@@ -4,4 +4,5 @@ pub mod building;
 pub mod goals;
 pub mod income;
 pub mod mining;
+pub mod observation;
 pub mod production;

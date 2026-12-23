@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense.rs",
+        "activate_beam",
+        "not (active || not funded || not reachable || committed)",
+    ),
+    (
         "local/mining/gas.rs",
         "resume_gas",
         "not (not idle || not carrying || reserved || pending)",

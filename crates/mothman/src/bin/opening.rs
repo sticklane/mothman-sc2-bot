@@ -166,6 +166,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "assess"
             | "skirmish"
             | "reinforce"
+            | "skip-duplicates"
             | "split-fire"
             | "focus-fire"
             | "steady-fire"
@@ -184,6 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "skirmish"
                         | "reinforce"
                         | "passive"
+                        | "skip-duplicates"
                         | "split-fire"
                         | "focus-fire"
                         | "steady-fire"
@@ -324,6 +326,28 @@ struct Trial<'a> {
     recover_workers: bool,
 }
 
+// A policy can affect every site once its first order changes. Keep one
+// ordered history for the whole game, including macro and camera actions.
+// All action replies must be Success or the trial fails before publication.
+#[derive(serde::Serialize)]
+struct Decision {
+    tick: u32,
+    observation: String,
+    actions: Vec<(Option<u32>, String)>,
+    setup: Vec<String>,
+}
+
+impl Decision {
+    fn observe(world: &mothman::world::World) -> Self {
+        Self {
+            tick: world.tick,
+            observation: mothman::local::observation::digest(world),
+            actions: Vec::new(),
+            setup: Vec::new(),
+        }
+    }
+}
+
 fn run(
     game: &mut LocalGame,
     spec: &Trial<'_>,
@@ -351,6 +375,7 @@ fn run(
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
+    let mut decisions = scenario.formation.as_ref().map(|_| Vec::<Decision>::new());
     let mut runtime = Runtime::new(Caps {
         apm: apm.parse()?,
         epm: epm.parse()?,
@@ -428,6 +453,9 @@ fn run(
     while world.tick - start_tick <= limit {
         if !world.action_errors.is_empty() {
             return Err(format!("deferred SC2 error {:?}", world.action_errors).into());
+        }
+        if let Some(trace) = decisions.as_mut() {
+            trace.push(Decision::observe(&world));
         }
         if deployed && fronts.is_empty() {
             fronts = sites
@@ -557,6 +585,9 @@ fn run(
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
+            if let Some(trace) = decisions.as_ref() {
+                report["decisions"] = json!(trace);
+            }
             if pool_first {
                 if build.first.as_ref().is_none_or(|b| b.completed.is_none()) {
                     return Err("paid Hatchery did not finish by the end of the raid".into());
@@ -716,7 +747,12 @@ fn run(
             .filter(|g| {
                 matches!(
                     policy,
-                    "split-fire" | "focus-fire" | "steady-fire" | "coordinated-fire" | "intercept"
+                    "skip-duplicates"
+                        | "split-fire"
+                        | "focus-fire"
+                        | "steady-fire"
+                        | "coordinated-fire"
+                        | "intercept"
                 ) || pressure.affects(&g.tags)
             })
             .filter_map(|group| match policy {
@@ -724,6 +760,7 @@ fn run(
                 "coordinated-fire" => Some((group.id, Directive::CoordinatedFire)),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
+                "skip-duplicates" => Some((group.id, Directive::SkipDuplicates)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
                 "skirmish" | "assist-skirmish" => Some((group.id, Directive::Yield)),
                 "reinforce" => Some((group.id, Directive::Reinforce)),
@@ -826,6 +863,15 @@ fn run(
         if let Some(reservation) = reservation {
             build.settle(reservation, &admitted, world.tick)?;
         }
+        let mut sample = decisions.as_mut().and_then(|trace| trace.last_mut());
+        if let Some(step) = sample.as_mut() {
+            step.actions = batch
+                .actions()
+                .iter()
+                .zip(batch.origins())
+                .map(|(action, origin)| (origin.map(|o| o.source), format!("{action:?}")))
+                .collect();
+        }
         for (front, group) in fronts.iter_mut().zip(&groups) {
             front.record(world.tick, group, &batch, &traces);
         }
@@ -833,6 +879,9 @@ fn run(
         let mut adjusted = vec![];
         if n > 0 && !deployed && build.issued.is_some() {
             game.spawn(&spawns)?;
+            if let Some(step) = sample.as_mut() {
+                step.setup.push(format!("spawn {spawns:?}"));
+            }
             deployed = true;
             if let Some(vitals) = scenario.formation.as_ref().and_then(|f| f.structure_vitals) {
                 // Give SC2 time to expose the spawn and then its edits. Keep the
@@ -848,6 +897,12 @@ fn run(
                     adjusted.push((tag, vitals[0] as f32, vitals[1] as f32));
                 }
                 game.set_vitals(&adjusted)?;
+                if let Some(step) = sample.as_mut() {
+                    step.setup.push(format!(
+                        "{} vitals {adjusted:?}",
+                        mothman::local::observation::digest(&spawned)
+                    ));
+                }
             }
         }
         game.advance(if adjusted.is_empty() { 4 } else { 2 })?;

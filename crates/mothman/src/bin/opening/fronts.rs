@@ -83,8 +83,24 @@ impl Front {
                     }
                 }
                 if tags.len() - before != expected as usize {
+                    let requested: Vec<_> = site
+                        .spawns
+                        .iter()
+                        .filter(|s| s.owner == owner && s.kind == kind)
+                        .map(|s| (s.x, s.y, world.visibility(s.x, s.y)))
+                        .collect();
+                    let nearby: Vec<_> = world
+                        .neutral
+                        .values()
+                        .filter(|u| {
+                            requested
+                                .iter()
+                                .any(|(x, y, _)| (u.x - x).hypot(u.y - y) <= 4. + u.radius)
+                        })
+                        .map(|u| (u.kind, u.x, u.y))
+                        .collect();
                     return Err(format!(
-                        "incomplete encounter at {center:?}, player {owner} expected {expected} of kind {kind}, saw {} at requested site. Visible positions {:?}",
+                        "incomplete encounter at {center:?}, player {owner} expected {expected} of kind {kind}, saw {} at requested site. Spawn visibility {requested:?}, nearby neutral units {nearby:?}. Visible positions {:?}",
                         tags.len() - before,
                         units
                             .values()

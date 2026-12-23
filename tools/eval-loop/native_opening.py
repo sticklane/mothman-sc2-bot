@@ -22,6 +22,7 @@ STUDY_ALTERNATIVES = (
     "reinforce",
     "passive",
     "split-fire",
+    "skip-duplicates",
     "focus-fire",
     "steady-fire",
     "stop-on-loss",

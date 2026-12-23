@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty-eight current Rust functions whose syntax is shared with Rattle
+extracts thirty-nine current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -221,6 +221,9 @@ the opening goal, the target order, Nexus energy and same-frame claims.
 Two further contracts check whether to resume an idle gas job and whether
 an unthreatened expansion can supply enough capacity to defer a Pylon.
 The caller checks job ownership, cargo, progress and actual prices.
+The Pulsar Beam contract requires funding, a reachable target, an
+inactive beam and an Oracle free of incompatible orders. The caller
+reads these conditions from the current observation.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -1516,9 +1519,10 @@ an attacker unaccounted for.
 Extract small early encounters from the reviewed tracker cache. Both
 commands accept all nine ordered matchups and default to TvT. The first
 race is ours. The second identifies the replay opponents whose units we
-spawn. The SC2 computer still starts with a random race. The local drill looks
-for equal elevation at the center and spawn points when SC2 provides a
-terrain grid. This reduces accidental high ground. Missing units still
+spawn. The SC2 computer still starts with a random race. The local drill
+requires walkable, buildable terrain across the bounding box of the
+formation and center. Elevations must agree where SC2 supplies a terrain
+grid. This reduces accidental high ground and hidden units. Missing units still
 invalidate the paired trial. To read raw
 replays, add `--pack DIRECTORY` to the miner. Only replays indexed in
 the reviewed cache qualify. Use separate directories for each sample.
@@ -1529,6 +1533,52 @@ python3 -B tools/eval-loop/study_formations.py "$RUN/opening" \
     "$RUN/formations" "$RUN/study" --matchup PvZ --seed 789 --fronts 1 --caps 540 260 900 \
     --observe-until 560 --jobs 3 --chunk-size 6 --timeout 280
 ```
+
+For a guarded Protoss natural, extract the first frame with at least
+two Stalkers and three visible Reapers within 14 tiles of the Nexus.
+Use `--tick` to inspect a particular observation instead. The report
+digest, original positions, health plus shields, cooldowns and recorded
+orders stay in the fixture. Each drill starts with fresh units. It tests
+the same relative geometry in both arms without the Nexus, Battery,
+original map, upgrades, damage or reinforcements.
+
+```bash
+python3 -B tools/eval-loop/raid_formations.py "$RUN/raids" \
+    "$RUN/raid/control.json" "$RUN/raid/candidate.json" --patch 4.10.0
+for sites in 1 3 5
+do
+    for policy in split-fire skip-duplicates
+    do
+        python3 -B tools/eval-loop/study_formations.py "$RUN/opening" \
+            "$RUN/raids" "$RUN/$sites-$policy" --matchup PvT --seed 789 \
+            --fronts "$sites" --caps 540 260 900 --observe-until 400 \
+            --alternative "$policy"
+    done
+done
+```
+
+Each site repeats the same formation. All sites share one scheduler.
+The alternatives independently test redirecting estimated surplus shots
+and omitting actors already attacking the intended unit. The latter can
+preserve queued orders when another actor still needs the command.
+The Oracle can request Pulsar Beam against a ground target in reach.
+The planner waits for the weapon buff before assigning an attack and
+can switch the beam off after ground targets leave the immediate area.
+
+Schema 2 pairs compare player observation digests every four loops
+from zero through the first different combat command at any site.
+Setup, earlier actions and camera and production commands at the
+intervention must agree. All sent actions require successful replies.
+If orders never change, matching extends through the terminal observation.
+See `matched_prefix` and `first_changed_sites` for the common interval
+and every site that changed on that loop. When comparing separate
+policy studies, also check that the fixture, configuration and
+`defend_history_sha256` match apart from the selected alternative.
+Digests compare decoded player
+observations within a frozen binary and ignore neutral tag churn.
+A previous study without this evidence needs a rebuilt opening binary
+and a fresh run. Older reports can still be compared with
+`engagement_comparison.py` at the lower `front_samples` coverage level.
 
 For a recorded bot encounter, set `CONTACTS` to the trial's
 `contacts.jsonl.gz` and `MATCH` to a unique substring of the game log path.
@@ -1558,7 +1608,7 @@ from a tracker sample. Each batch reuses an SC2 connection and restarts
 the game with a fresh runtime for each policy. An incomplete visible
 roster fails the pair. Review the failed cases in `summary.json` before
 using any aggregate. Alternatives include `assess` (default), `skirmish`,
-`reinforce`, `split-fire`, `focus-fire`, `steady-fire`, `coordinated-fire`,
+`reinforce`, `split-fire`, `skip-duplicates`, `focus-fire`, `steady-fire`, `coordinated-fire`,
 `passive` and the raid experiments below.
 
 Use `net_trade_including_friendly_fire` for new studies. It subtracts

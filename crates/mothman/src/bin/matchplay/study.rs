@@ -1,15 +1,13 @@
 //! Diagnostic trace for comparing matched native game prefixes.
 
+use mothman::local::observation::digest;
 use mothman::{
     actions::{Action, ActionAck, Target},
     scheduler::Batch,
     world::{Unit, World},
 };
 use serde::Serialize;
-use std::{
-    fmt::{self, Write},
-    hash::{DefaultHasher, Hasher},
-};
+use std::hash::{DefaultHasher, Hasher};
 
 #[derive(Serialize)]
 pub(super) struct Study {
@@ -271,69 +269,6 @@ impl Study {
                     }),
             );
     }
-}
-
-/// Debug output is used only between runs of the same frozen binary. Sort
-/// map entries by tag and keep ordered observation fields verbatim.
-fn digest(world: &World) -> String {
-    struct Digest(DefaultHasher);
-
-    impl Write for Digest {
-        fn write_str(&mut self, value: &str) -> fmt::Result {
-            self.0.write(value.as_bytes());
-            Ok(())
-        }
-    }
-
-    let World {
-        tick,
-        minerals,
-        vespene,
-        food_cap,
-        food_used,
-        allies,
-        enemies,
-        neutral,
-        effects,
-        dead_units,
-        action_errors,
-        score,
-        visibility_map,
-        upgrades,
-    } = world;
-    let mut digest = Digest(DefaultHasher::new());
-    write!(
-        digest,
-        "{tick:?}{:?}",
-        (minerals, vespene, food_cap, food_used)
-    )
-    .unwrap();
-    for units in [allies, enemies] {
-        let mut entries: Vec<_> = units.iter().collect();
-        entries.sort_unstable_by_key(|entry| *entry.0);
-        write!(digest, "{entries:?}").unwrap();
-    }
-    // SC2 reassigns tags to remembered neutral objects outside vision.
-    // Compare the full multiset of their other fields. Retain all tags in
-    // actual commands and orders, and record neutral tag churn separately.
-    let mut objects = neutral
-        .values()
-        .map(|u| {
-            let mut sample = u.clone();
-            sample.tag = 0;
-            format!("{sample:?}")
-        })
-        .collect::<Vec<_>>();
-    objects.sort_unstable();
-    for object in objects {
-        digest.0.write(object.as_bytes());
-    }
-    write!(
-        digest,
-        "{effects:?}{upgrades:?}{dead_units:?}{action_errors:?}{score:?}{visibility_map:?}",
-    )
-    .unwrap();
-    format!("{:016x}", digest.0.finish())
 }
 
 #[cfg(test)]

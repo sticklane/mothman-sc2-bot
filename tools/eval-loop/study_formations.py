@@ -107,6 +107,14 @@ def summarize_trial(row, fixture_key, config):
             }
         )
     (group,) = compare(reports)
+    if group["policies"][alternative]["matched_prefix"]["coverage"] != "player_history":
+        raise ValueError("missing decision history, rebuild the opening binary")
+    # Distinct policy studies can share the same nominal seed yet see
+    # different baselines. Keep the entire observed control trajectory
+    # comparable, even beyond the first intervention in either study.
+    group["defend_history_sha256"] = hashlib.sha256(
+        identity(reports[0]["decisions"]).encode()
+    ).hexdigest()
     return {"comparison": json.loads(identity(group))}
 
 
@@ -213,9 +221,9 @@ def aggregate(records, alternative=DEFAULT_ALTERNATIVE):
         ),
         "deltas": {
             "net_trade": collect([net_trade(pair["score"]) for pair in pairs]),
-            "net_trade_including_friendly_fire": collect([
-                net_trade(pair["score"], include_friendly_fire=True) for pair in pairs
-            ]),
+            "net_trade_including_friendly_fire": collect(
+                [net_trade(pair["score"], include_friendly_fire=True) for pair in pairs]
+            ),
             "score": collect([pair["score"] for pair in pairs]),
             "totals": collect([pair["totals"] for pair in pairs]),
         },
@@ -248,7 +256,7 @@ def run_study(
     if not selected and not invalid:
         raise ValueError("no formation JSON files")
     config = {
-        "schema": 1,
+        "schema": 2,
         "image": IMAGE,
         "engine": SC2,
         "binary_sha256": sha(binary),
@@ -261,7 +269,7 @@ def run_study(
         "matchup": matchup,
         "race": MATCHUPS[matchup],
     }
-    # Older default studies use the same binary arguments and frozen cache key.
+    # Schema 2 requires a complete pre-intervention history across all sites.
     if alternative != DEFAULT_ALTERNATIVE:
         config["alternative"] = alternative
     freeze = hashlib.sha256(identity(config).encode()).hexdigest()
@@ -287,6 +295,10 @@ def run_study(
                     (
                         isinstance(policies, dict)
                         and policies.keys() == {"defend", alternative}
+                        and isinstance(comparison.get("defend_history_sha256"), str)
+                        and len(comparison["defend_history_sha256"]) == 64
+                        and policies[alternative]["matched_prefix"]["coverage"]
+                        == "player_history"
                     )
                     or ("error" in saved and not retry_errors)
                 )

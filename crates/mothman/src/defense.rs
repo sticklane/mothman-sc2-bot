@@ -17,6 +17,10 @@ use crate::world::{MapInfo, Order, Unit, UnitData, UnitType, World};
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_8;
 
+const ORACLE: u32 = 495;
+const ORACLE_WEAPON: u32 = 99;
+const BEAM_ON: u32 = 2375;
+const BEAM_OFF: u32 = 2376;
 const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
 const SHIELD_BATTERY: u32 = 1910;
@@ -47,6 +51,7 @@ pub enum Directive {
     BreakChase,
     Reinforce,
     SplitFire,
+    SkipDuplicates,
     FocusFire,
     SteadyFire,
     CoordinatedFire,
@@ -54,6 +59,56 @@ pub enum Directive {
     PursueWorker,
     MaintainAttack,
     ReachBattery,
+}
+
+pub fn activate_beam(active: bool, funded: bool, reachable: bool, committed: bool) -> bool {
+    !active && funded && reachable && !committed
+}
+
+// The Oracle's static weapon profile is present even when SC2 will
+// reject attack orders. Wait for the actual buff before assigning damage.
+fn oracle_needs_toggle(
+    unit: &Unit,
+    kind: &UnitType,
+    enemies: &[&Unit],
+    proposals: &mut Vec<Proposal>,
+) -> bool {
+    let active = unit.buffs.contains(&ORACLE_WEAPON);
+    let committed = !matches!(
+        unit.orders.as_slice(),
+        [] | [Order {
+            ability: 19 | ATTACK | 3674,
+            ..
+        }]
+    );
+    let ground = |e: &&Unit| !e.flying && e.health > 0. && targetable(e);
+    let reachable = enemies
+        .iter()
+        .filter(|e| ground(e))
+        .any(|e| in_reach(unit, kind, e));
+    let ability = if activate_beam(active, unit.energy >= 25., reachable, committed) {
+        BEAM_ON
+    } else if active
+        && !committed
+        && !enemies.iter().filter(|e| ground(e)).any(|e| {
+            let reach = f64::from(kind.ground_range + unit.radius + e.radius);
+            distance_sq(xy(unit), xy(e)) <= (reach + STRIDE).powi(2)
+        })
+    {
+        BEAM_OFF
+    } else {
+        return !active || committed;
+    };
+    proposals.push(Proposal {
+        tags: vec![unit.tag],
+        order: Order {
+            ability,
+            target: 0,
+            point: None,
+        },
+        intent: Intent::Routine,
+    });
+    true
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -107,6 +162,9 @@ pub(crate) fn plan_frame(
             continue;
         };
         if unit.health <= 0.0 || unit.hallucination || kind.structure || unit.lifted() {
+            continue;
+        }
+        if unit.kind == ORACLE && oracle_needs_toggle(unit, kind, &enemies, &mut proposals) {
             continue;
         }
         // Count the observed group once, including members between shots.
@@ -178,10 +236,11 @@ pub(crate) fn plan_frame(
     if directive == Directive::Detachment {
         proposals.extend(detach(world, data, map, &enemies, &hazards, &mut shooters));
     }
-    let split_fire = directive == Directive::SplitFire;
-    let collateral = (!matches!(directive, Directive::FocusFire | Directive::SplitFire)
-        && shooters.iter().any(|(unit, _)| unit.kind == 32))
-    .then(|| splash::Exposure::new(frame, &enemies));
+    // Splash safety takes precedence over the direct-hit estimate.
+    let siege = shooters.iter().any(|(unit, _)| unit.kind == 32);
+    let split_fire = directive == Directive::SplitFire && !siege;
+    let collateral = (directive != Directive::FocusFire && siege)
+        .then(|| splash::Exposure::new(frame, &enemies));
     let group_tags = tags;
     let mut assigned_targets = BTreeSet::new();
     while let Some((enemy, mut ready)) = focus(
@@ -192,6 +251,7 @@ pub(crate) fn plan_frame(
             .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
         &shooters,
     ) {
+        let available = ready.len();
         if split_fire {
             split_fire::limit_volley(data, enemy, &mut ready, |unit| {
                 enemies.iter().any(|other| {
@@ -201,7 +261,12 @@ pub(crate) fn plan_frame(
                         && in_reach(unit, &data.units[&unit.kind], other)
                 })
             });
-            assigned_targets.insert(enemy.tag);
+            if ready.len() < available {
+                assigned_targets.insert(enemy.tag);
+            } else {
+                // No surplus. Restore the normal stable group selection.
+                ready.sort_unstable_by_key(|u| u.tag);
+            }
         }
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
         if matches!(directive, Directive::Intercept | Directive::PursueWorker)
@@ -247,10 +312,12 @@ pub(crate) fn plan_frame(
                 !better_supported(others, peers)
             });
         }
-        if split_fire {
+        // Preserve queued work on actors already attacking the intended
+        // target even when another member needs a new order.
+        if directive == Directive::SkipDuplicates {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
         }
-        if !tags.is_empty() && (split_fire || !already_attacking(world, &tags, enemy.tag)) {
+        if !tags.is_empty() && !already_attacking(world, &tags, enemy.tag) {
             proposals.push(Proposal {
                 tags,
                 order: Order {
@@ -273,7 +340,8 @@ pub(crate) fn plan_frame(
             proposals.push(proposal);
         }
     }
-    let followup_enemies = if split_fire {
+    let divided = !assigned_targets.is_empty();
+    let followup_enemies = if divided {
         // Keep in-range shooters on their current orders if every available
         // target in reach has already been assigned a volley.
         shooters.retain(|(unit, kind)| {
@@ -289,11 +357,7 @@ pub(crate) fn plan_frame(
     } else {
         Vec::new()
     };
-    let attack_enemies = if split_fire {
-        &followup_enemies
-    } else {
-        &enemies
-    };
+    let attack_enemies = if divided { &followup_enemies } else { &enemies };
     if let Some(volley) = opening_volley(data, map, attack_enemies, &shooters, &hazards) {
         shooters.retain(|(unit, _)| !volley.tags.contains(&unit.tag));
         proposals.push(volley);
@@ -1345,6 +1409,48 @@ mod assault_tests {
         peer.buffs.clear();
         peer.health = 0.;
         assert_eq!(retarget(&world, &[1, 2, 5]), [1, 2]);
+    }
+
+    #[test]
+    fn oracle_waits_for_beam_confirmation_and_preserves_casts() {
+        let (mut w, mut data) = reloading_pair();
+        data.units.insert(
+            ORACLE,
+            UnitType {
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.kind = ORACLE;
+        actor.flying = true;
+        actor.energy = 24.;
+        actor.orders.clear();
+        actor.cooldown = 0.;
+        let map = terrain(true);
+        let orders = |w: &World| plan(w, &data, &map, &[1]);
+        assert!(orders(&w).is_empty());
+        w.allies.get_mut(&1).unwrap().energy = 50.;
+        let enable = orders(&w);
+        assert_eq!(enable.len(), 1);
+        assert_eq!(enable[0].order.ability, BEAM_ON);
+        assert_eq!(enable[0].order.target, 0);
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.orders.push(Order {
+            ability: 2146,
+            ..Default::default()
+        });
+        assert!(orders(&w).is_empty());
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.orders.clear();
+        actor.buffs.push(ORACLE_WEAPON);
+        assert_eq!(orders(&w)[0].order.ability, ATTACK);
+        for e in w.enemies.values_mut() {
+            e.flying = true;
+        }
+        assert_eq!(orders(&w)[0].order.ability, BEAM_OFF);
+        w.allies.get_mut(&1).unwrap().buffs.clear();
+        assert!(orders(&w).is_empty());
     }
 
     #[test]

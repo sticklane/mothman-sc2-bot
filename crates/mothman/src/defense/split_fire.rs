@@ -175,6 +175,58 @@ mod tests {
     }
 
     #[test]
+    fn omit_only_existing_same_target_attacks_in_mixed_group() {
+        let (mut world, data, map) = fixture();
+        for (tag, target) in [(1, 4), (2, 5)] {
+            let u = world.allies.get_mut(&tag).unwrap();
+            u.orders.push(Order {
+                ability: 23,
+                target,
+                point: None,
+            });
+            u.orders.push(Order {
+                ability: 16,
+                target: 0,
+                point: Some((6., 7.)),
+            });
+        }
+        let proposals = plan_frame(
+            &FramePerception::new(&world),
+            &data,
+            &map,
+            &[1, 2, 3],
+            Directive::SkipDuplicates,
+        );
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].order.target, 4);
+        assert_eq!(proposals[0].tags, [2, 3]);
+    }
+
+    #[test]
+    fn nonlethal_volley_matches_normal_selection_even_with_active_orders() {
+        let (mut world, data, map) = fixture();
+        for target in world.enemies.values_mut() {
+            target.health = 100.;
+        }
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 23,
+            target: 4,
+            point: None,
+        });
+        let tags = &[3, 1, 2];
+        assert_eq!(
+            plan_frame(
+                &FramePerception::new(&world),
+                &data,
+                &map,
+                tags,
+                Directive::SplitFire
+            ),
+            plan(&world, &data, &map, tags)
+        );
+    }
+
+    #[test]
     fn keeps_existing_attacks_and_falls_back_when_damage_is_unknown() {
         let (mut world, mut data, map) = fixture();
         world.allies.get_mut(&3).unwrap().orders.push(Order {
@@ -193,7 +245,7 @@ mod tests {
         let result = plan_frame(&frame, &data, &map, tags, Directive::SplitFire);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].order.target, 4);
-        assert_eq!(result[0].tags, [1, 2]);
+        assert_eq!(result, plan(&world, &data, &map, tags));
     }
 
     #[test]

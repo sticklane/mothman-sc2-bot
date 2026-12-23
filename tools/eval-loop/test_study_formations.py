@@ -33,6 +33,21 @@ def result(fixture, race="Terran", alternative="assess"):
     )
     for report, policy in ((defend, "defend"), (candidate, alternative)):
         report.pop("binary_sha256")
+        report["decisions"] = [
+            {
+                "tick": tick,
+                "observation": f"{tick:016x}",
+                "actions": ([[None, "camera"]] if tick < 12 else [])
+                + ([[1, "worker"]] if tick == 0 else [])
+                + [
+                    [2, str(order)]
+                    for order in report["fronts"][0]["orders"]
+                    if order[0] == tick
+                ],
+                "setup": ["spawn roster"] if not tick else [],
+            }
+            for tick in range(0, 16, 4)
+        ]
         report.update(
             fixture=fixture,
             policy=policy,
@@ -107,6 +122,70 @@ class StudyFormations(unittest.TestCase):
             runner=runner,
             **opts,
         )
+
+    def test_old_or_damaged_cache_does_not_bypass_prefix_check(self):
+        runner = self.runner()
+        summary = self.study(runner)
+        self.assertEqual(summary["config"]["schema"], 2)
+        record = next(
+            Path(summary["trials"][0]["raw_batch"]).parent.parent.glob("*.json")
+        )
+        obj = json.loads(record.read_text())
+        del obj["comparison"]["policies"]["assess"]["matched_prefix"]
+        record.write_text(json.dumps(obj))
+        self.assertEqual(self.study(runner)["errors"], 0)
+        self.assertEqual(runner.call_count, 3)
+
+    def test_unchanged_commands_require_matching_terminal_observation(self):
+        from study_formations import identity, summarize_trial
+
+        fixture = formation(0)
+        config = self.study(self.runner())["config"]
+        row = result(fixture, alternative="break-off")
+        config["alternative"] = "break-off"
+        row["break-off"]["decisions"][-1]["observation"] = "d" * 16
+        with self.assertRaisesRegex(ValueError, "observations differ at loop 12"):
+            summarize_trial(row, identity(fixture), config)
+
+    def test_native_pairs_verify_command_and_observation_history(self):
+        from study_formations import identity, summarize_trial
+
+        fixture = formation(0)
+        config = self.study(self.runner())["config"]
+
+        def run(row):
+            return summarize_trial(row, identity(fixture), config)["comparison"][
+                "policies"
+            ]["assess"]
+
+        row = result(fixture)
+        row["assess"]["decisions"][2]["observation"] = "f" * 16
+        self.assertEqual(run(row)["first_changed_sites"], [1])
+        self.assertEqual(
+            run(row)["matched_prefix"],
+            {"coverage": "player_history", "through": 4, "frames": 2},
+        )
+        for tick, field, value, error in [
+            (0, "observation", "a" * 16, "player observations"),
+            (4, "observation", "a" * 16, "player observations"),
+            (0, "actions", [[None, "camera"], [1, "different"]], "earlier action"),
+            (4, "actions", [[None, "different"]], "noncombat action"),
+            (0, "setup", ["spawn different"], "setup changed"),
+            (4, "tick", 5, "invalid decision"),
+            (0, "setup", [], "missing or mistimed"),
+            (4, "actions", [], "action receipts"),
+        ]:
+            row = result(fixture)
+            row["assess"]["decisions"][tick // 4][field] = value
+            with (
+                self.subTest(field=field, tick=tick),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                run(row)
+        for arm in ("defend", "assess"):
+            del row[arm]["decisions"]
+        with self.assertRaisesRegex(ValueError, "missing decision"):
+            run(row)
 
     def test_legacy_friendly_fire_counters_remain_unknown_when_resuming(self):
         records = self.study(self.runner())["trials"]
@@ -252,6 +331,11 @@ class StudyFormations(unittest.TestCase):
             Path(assess["trials"][0]["raw_batch"]).parent.parent,
             Path(skirmish["trials"][0]["raw_batch"]).parent.parent,
         )
+        for left, right in zip(assess["trials"], skirmish["trials"], strict=True):
+            self.assertEqual(
+                left["comparison"]["defend_history_sha256"],
+                right["comparison"]["defend_history_sha256"],
+            )
         self.assertEqual(self.study(default), assess)
         self.assertEqual(self.study(skirmish_runner, alternative="skirmish"), skirmish)
         self.assertEqual(default.call_count, 2)
@@ -259,6 +343,7 @@ class StudyFormations(unittest.TestCase):
         for mode in (
             "passive",
             "split-fire",
+            "skip-duplicates",
             "focus-fire",
             "steady-fire",
             "stop-on-loss",

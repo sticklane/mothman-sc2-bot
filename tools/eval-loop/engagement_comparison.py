@@ -473,16 +473,107 @@ def first_order_change(before, after):
     return None
 
 
-def check_raid_exit(baseline, candidate, change):
-    """Verify the first intervention across all simultaneous fronts."""
+def check_prefix(baseline, candidate, change):
+    """Every front shares one intervention clock and one action budget."""
     end = change["tick"] if change else candidate["end_tick"]
-    for left, right in zip(baseline["fronts"], candidate["fronts"], strict=True):
+    for site, (left, right) in enumerate(
+        zip(baseline["fronts"], candidate["fronts"], strict=True), 1
+    ):
         if [s for s in left["samples"] if s[0] <= end] != [
             s for s in right["samples"] if s[0] <= end
         ]:
-            raise ValueError("front observations differ before the raid intervention")
+            raise ValueError(f"front {site} observations differ through loop {end}")
+    if "decisions" not in baseline and "decisions" not in candidate:
+        return {"through": end, "coverage": "front_samples"}
+
+    def history(report):
+        rows = report.get("decisions")
+        ticks = range(0, report["end_tick"] + 1, 4)
+        check(
+            isinstance(rows, list) and len(rows) == len(ticks),
+            "incomplete decision history",
+        )
+        for tick, row in zip(ticks, rows, strict=True):
+            check(
+                isinstance(row, dict)
+                and integer(row.get("tick"))
+                and row["tick"] == tick
+                and isinstance(row.get("observation"), str)
+                and len(row["observation"]) == 16
+                and all(c in "0123456789abcdef" for c in row["observation"])
+                and isinstance(row.get("actions"), list)
+                and all(
+                    isinstance(a, list)
+                    and len(a) == 2
+                    and (a[0] is None or integer(a[0]))
+                    and isinstance(a[1], str)
+                    and a[1]
+                    for a in row["actions"]
+                )
+                and isinstance(row.get("setup"), list)
+                and all(isinstance(s, str) and s for s in row["setup"]),
+                f"invalid decision history at loop {tick}",
+            )
+        counts = Counter(
+            (step["tick"], source) for step in rows for source, _ in step["actions"]
+        )
+        expected = Counter(
+            (order[0], site)
+            for site, front in enumerate(report["fronts"], 2)
+            for order in front["orders"]
+        )
+        expected[report["issued"], 1] += 1
+        check(
+            sum(count for (_, source), count in counts.items() if source is None)
+            == report["camera_moves"]
+            and {key: n for key, n in counts.items() if key[1] is not None} == expected,
+            "decision history does not match action receipts",
+        )
+        setup = [(row["tick"], row["setup"]) for row in rows if row["setup"]]
+        check(
+            len(setup) == 1
+            and setup[0][0] == report["issued"]
+            and setup[0][1][0].startswith("spawn "),
+            "missing or mistimed formation setup",
+        )
+        return rows
+
+    for left, right in zip(history(baseline), history(candidate), strict=True):
+        tick = left["tick"]
+        if tick > end:
+            break
+        check(
+            left["observation"] == right["observation"],
+            f"player observations differ at loop {tick} before policy effects",
+        )
+        check(left["setup"] == right["setup"], f"setup changed at loop {tick}")
+        if change and tick == end:
+            # Site IDs start at 2. Camera and worker production must agree
+            # even on the first frame where a combat order changes.
+            sites = range(2, len(baseline["fronts"]) + 2)
+            check(
+                [a for a in left["actions"] if a[0] not in sites]
+                == [a for a in right["actions"] if a[0] not in sites],
+                f"noncombat action changed at loop {tick}",
+            )
+            check(
+                left["actions"] != right["actions"],
+                f"missing intervention at loop {tick}",
+            )
+        else:
+            check(
+                left["actions"] == right["actions"],
+                f"earlier action changed at loop {tick}",
+            )
+    return {"through": end, "coverage": "player_history", "frames": end // 4 + 1}
+
+
+def check_raid_exit(baseline, candidate, change):
+    """Verify the first intervention across all simultaneous fronts."""
+    prefix = check_prefix(baseline, candidate, change)
+    end = change["tick"] if change else candidate["end_tick"]
     if not change:
-        return
+        return prefix
     site = candidate["fronts"][change["site"] - 1]
     ability = {"assess-raid": 16, "break-off": 16, "stop-on-loss": 3665}[
         candidate["policy"]
@@ -497,6 +588,7 @@ def check_raid_exit(baseline, candidate, change):
         site["attackers"]
     ):
         raise ValueError("raid release requires an unanswered local loss")
+    return prefix
 
 
 def compare(reports, *, include_raw=False):
@@ -564,11 +656,19 @@ def compare(reports, *, include_raw=False):
                 key=lambda change: change["tick"],
                 default=None,
             )
-            if (
-                policy in ("assess-raid", "break-off", "stop-on-loss")
-                and "defend" in runs
-            ):
-                check_raid_exit(runs["defend"], report, summary["first_divergence"])
+            if "defend" in runs and policy != "defend":
+                change = summary["first_divergence"]
+                verify = (
+                    check_raid_exit
+                    if policy in ("assess-raid", "break-off", "stop-on-loss")
+                    else check_prefix
+                )
+                summary["matched_prefix"] = verify(runs["defend"], report, change)
+                summary["first_changed_sites"] = [
+                    site
+                    for site, row in enumerate(changes, 1)
+                    if row and change and row["tick"] == change["tick"]
+                ]
             if include_raw:
                 summary["raw"] = report
             summaries[policy] = summary

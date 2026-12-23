@@ -166,6 +166,23 @@ impl Scenario {
                     }) {
                         continue;
                     }
+                    // Even when both endpoints are level, a strip of
+                    // unbuildable terrain between them can obstruct vision.
+                    // Use the same open footprint for both policies. SC2
+                    // must still expose the entire roster after spawning.
+                    let bounds = units.iter().fold((x, x, y, y), |(l, r, b, t), u| {
+                        (l.min(u.x), r.max(u.x), b.min(u.y), t.max(u.y))
+                    });
+                    if !(bounds.0.floor() as i32..=bounds.1.floor() as i32).all(|i| {
+                        (bounds.2.floor() as i32..=bounds.3.floor() as i32).all(|j| {
+                            let (sx, sy) = (i as f32 + 0.5, j as f32 + 0.5);
+                            map.pathable(sx, sy)
+                                && map.buildable(sx, sy)
+                                && map.elevation(sx, sy) == level
+                        })
+                    }) {
+                        continue;
+                    }
                     units
                 } else {
                     let kind = match race {
