@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import uuid
@@ -26,8 +27,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
-guest_bin=$6 host_cohesion=$7
-shift 7
+guest_bin=$6 host_cohesion=$7 archive_loop_limit=$8
+shift 8
 mkdir "$scratch/host" "$scratch/guest"
 "$engine" -listen 127.0.0.1 -port 5001 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/host" >"$scratch/host-engine.log" 2>&1 &
 host_engine=$!
@@ -46,7 +47,11 @@ while ! grep -Fxq 'mothman: duel created' "$scratch/host.log"; do
     sleep 0.1
 done
 unset MOTHMAN_REPLAY
-"$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
+if [ -n "$archive_loop_limit" ]; then
+    "$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --OpponentId local-smoke --loop-limit "$archive_loop_limit" >"$scratch/guest.json" &
+else
+    "$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
+fi
 guest=$!
 if ! wait "$guest" || ! wait "$host"; then
     logs
@@ -66,6 +71,7 @@ def validate(
     options,
     host_cohesion=False,
     study_from=None,
+    guest_archive_caps=None,
 ):
     records = stdout.splitlines()
     if len(records) != 2:
@@ -75,7 +81,9 @@ def validate(
         expected = {
             "mode": mode,
             "requested": race,
-            "caps": list(caps),
+            "caps": list(
+                guest_archive_caps if mode == "join" and guest_archive_caps else caps
+            ),
             "loop_limit": loop_limit,
             **options,
         }
@@ -133,6 +141,8 @@ def run_duel(
     replay=None,
     study_from=None,
     host_cohesion=False,
+    guest_archive_entry=None,
+    guest_archive_caps=None,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if (
@@ -158,9 +168,33 @@ def run_duel(
         type(study_from) is not int or not 0 < study_from < loop_limit or study_from % 4
     ):
         raise ValueError("invalid study start")
+    archive_entry = (
+        Path(guest_archive_entry).resolve() if guest_archive_entry is not None else None
+    )
+    if (archive_entry is None) != (guest_archive_caps is None) or (
+        archive_entry is not None
+        and (
+            guest_binary is not None
+            or host_cohesion
+            or any(options.values())
+            or study_from is not None
+            or len(guest_archive_caps) != 3
+            or any(
+                type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0
+                for cap in guest_archive_caps
+            )
+            or ":" in str(archive_entry)
+            or not archive_entry.is_file()
+            or not os.access(archive_entry, os.X_OK)
+        )
+    ):
+        raise ValueError("invalid archive guest settings")
     arena = Path(map_path).parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), Path(map_path).resolve()
     guest = binary if guest_binary is None else Path(guest_binary).resolve()
+    if archive_entry is not None:
+        guest = archive_entry.with_name("matchplay")
+        launcher_digest = sha256(archive_entry)
     if ":" in str(guest) or not guest.is_file() or not os.access(guest, os.X_OK):
         raise ValueError("expected a frozen guest executable")
     guest_digest = sha256(guest)
@@ -172,6 +206,15 @@ def run_duel(
         raise ValueError(f"missing SC2 map {map_path}")
 
     binary_digest, map_digest = sha256(binary), sha256(map_path)
+    if archive_entry is not None:
+        guest_mount = ["-v", f"{archive_entry.parent}:/bot-archive:ro"]
+        guest_command = f"/bot-archive/{archive_entry.name}"
+    elif guest != binary:
+        guest_mount = ["-v", f"{guest}:/guest:ro"]
+        guest_command = "/guest"
+    else:
+        guest_mount = []
+        guest_command = "/matchplay"
     name = f"mothman-duel-{uuid.uuid4().hex}"
     command = [
         "podman",
@@ -190,7 +233,7 @@ def run_duel(
         f"{binary}:/matchplay:ro",
         "-v",
         f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
-        *(["-v", f"{guest}:/guest:ro"] if guest != binary else []),
+        *guest_mount,
         IMAGE,
         "-c",
         RUN_DUEL,
@@ -200,8 +243,9 @@ def run_duel(
         str(seed),
         host_race,
         guest_race,
-        "/guest" if guest != binary else "/matchplay",
+        guest_command,
         "--cohesion" if host_cohesion else "",
+        str(loop_limit) if archive_entry is not None else "",
         "--caps",
         *map(str, caps),
         "--loop-limit",
@@ -235,11 +279,13 @@ def run_duel(
             options,
             host_cohesion,
             study_from,
+            guest_archive_caps,
         )
         if (
             sha256(guest) != guest_digest
             or sha256(binary) != binary_digest
             or sha256(map_path) != map_digest
+            or (archive_entry is not None and sha256(archive_entry) != launcher_digest)
         ):
             raise ValueError("frozen binary or map changed during the duel")
         if report["host"].get("seed") != seed:

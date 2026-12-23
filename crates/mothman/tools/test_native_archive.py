@@ -1,0 +1,241 @@
+import hashlib
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+import warnings
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import native_archive
+
+
+class NativeArchiveTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="mothman-native-archive-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.source = self.root / "source.zip"
+        self.binary = self.root / "stub"
+        self.binary.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\nexit 19\n', encoding="utf-8"
+        )
+        self.binary.chmod(0o755)
+        self.output = self.root / "output"
+        self.config = {
+            "BotName": "Mothman-X",
+            "BotRace": "Random",
+            "BotPath": "bots/Mothman-R.rkt",
+            "BuildVersion": "archived-build",
+        }
+
+    def write_profile(self, second=None, duplicate=False):
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr("config.json", json.dumps(self.config))
+            archive.writestr(
+                "bot_config.json", json.dumps(self.config if second is None else second)
+            )
+            archive.writestr(self.config["BotName"], b"old entry point")
+            if duplicate:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    archive.writestr("config.json", json.dumps(self.config))
+
+    def test_manager_argv_cwd_and_exit_status_from_clean_extraction(self):
+        self.write_profile()
+        with patch.object(
+            native_archive, "load_binary", return_value=self.binary.read_bytes()
+        ):
+            result = native_archive.build_archive(self.binary, self.source, self.output)
+            original = result.read_bytes()
+            with self.assertRaises(FileExistsError):
+                native_archive.build_archive(self.binary, self.source, self.output)
+            self.assertEqual(result.read_bytes(), original)
+        self.assertEqual(result.name, "Mothman-X.zip")
+        extracted = self.root / "extracted archive"
+        with zipfile.ZipFile(result) as archive:
+            self.assertEqual(
+                set(archive.namelist()),
+                {
+                    "Mothman-X",
+                    "matchplay",
+                    "config.json",
+                    "bot_config.json",
+                    "native_manifest.json",
+                },
+            )
+            self.assertEqual(
+                archive.getinfo("matchplay").external_attr >> 16 & 0o777, 0o755
+            )
+            self.assertEqual(
+                archive.read("config.json"), archive.read("bot_config.json")
+            )
+            self.assertEqual(
+                json.loads(archive.read("config.json")),
+                {"BotName": "Mothman-X", "BotRace": "Random", "BotPath": "Mothman-X"},
+            )
+            manifest = json.loads(archive.read("native_manifest.json"))
+            self.assertEqual(
+                manifest["caps"], {"apm": 540, "epm": 260, "burst_apm": 900}
+            )
+            self.assertEqual(manifest["profile_archive_config"], self.config)
+            self.assertEqual(
+                manifest["profile_archive_sha256"],
+                hashlib.sha256(self.source.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                manifest["matchplay_sha256"],
+                hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+            )
+            archive.extractall(extracted)
+        entry = extracted / "Mothman-X"
+        entry.chmod(0o770)
+        self.assertFalse((extracted / "matchplay").stat().st_mode & 0o100)
+        manager_args = [
+            "--GamePort",
+            "5002",
+            "--StartPort",
+            "5100",
+            "--LadderServer",
+            "127.0.0.1",
+            "--OpponentId",
+            "opponent: value with spaces; literal $()",
+            "--BotName",
+            "Mothman-X",
+        ]
+        run = subprocess.run(
+            [entry, *manager_args],
+            check=False,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(run.returncode, 19, run.stderr)
+        self.assertEqual(
+            run.stdout.splitlines(),
+            [
+                str(extracted),
+                "--race",
+                "Random",
+                "--caps",
+                "540.0",
+                "260.0",
+                "900.0",
+                *manager_args,
+            ],
+        )
+
+    def test_dry_run_checks_extracted_files_without_executing_matchplay(self):
+        self.write_profile()
+        with patch.object(
+            native_archive, "load_binary", return_value=self.binary.read_bytes()
+        ):
+            result = native_archive.build_archive(self.binary, self.source, self.output)
+        extracted = self.root / "extracted archive"
+        with zipfile.ZipFile(result) as archive:
+            archive.extractall(extracted)
+        entry = extracted / "Mothman-X"
+        entry.chmod(0o770)
+
+        def preview(*args, program=entry):
+            return subprocess.run(
+                [program, *args],
+                check=False,
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+
+        run = preview("--dry-run")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(
+            json.loads(run.stdout),
+            {
+                "status": "DRY_RUN_OK",
+                "engine": "rust_native_matchplay",
+                "bot_name": "Mothman-X",
+                "resolved_race": "Random",
+                "started_as_random": True,
+                "cheese_mode": False,
+                "fairplay_profile": "pro-balanced-2026",
+                "caps": {"apm": 540, "epm": 260, "burst_apm": 900},
+                "matchplay_sha256": hashlib.sha256(
+                    self.binary.read_bytes()
+                ).hexdigest(),
+            },
+        )
+        self.assertFalse((extracted / "matchplay").stat().st_mode & 0o100)
+        for member in (
+            "matchplay",
+            "config.json",
+            "bot_config.json",
+            "native_manifest.json",
+        ):
+            with self.subTest(member=member):
+                file = extracted / member
+                original = file.read_bytes()
+                file.write_bytes(original + b" ")
+                invalid = preview("--dry-run")
+                self.assertEqual(invalid.returncode, 1)
+                self.assertEqual(invalid.stdout, "")
+                self.assertIn("digest mismatch", invalid.stderr)
+                file.write_bytes(original)
+
+        invalid = preview("--GamePort", "5002", "--dry-run")
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, "")
+        self.assertIn("must be used alone", invalid.stderr)
+        renamed = entry.rename(extracted / "Mothman-XC")
+        invalid = preview("--dry-run", program=renamed)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn("wrong profile entry point name", invalid.stderr)
+
+    def test_rejects_conflicting_and_duplicate_configs(self):
+        self.write_profile(second={**self.config, "BotRace": "Terran"})
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            native_archive.load_profile(self.source)
+        self.write_profile(duplicate=True)
+        with self.assertRaisesRegex(ValueError, "expected one small config.json"):
+            native_archive.load_profile(self.source)
+
+    def test_rejects_strategy_variants_and_mismatched_race(self):
+        original = self.config.copy()
+        for overrides in (
+            {"BotName": "Mothman-XC"},
+            {"BotName": "Mothman-X2"},
+            {"BotRace": "Zerg"},
+            {"CheeseMode": True},
+        ):
+            with self.subTest(overrides=overrides):
+                self.config = {**original, **overrides}
+                self.write_profile()
+                with self.assertRaises(ValueError):
+                    native_archive.load_profile(self.source)
+
+    def test_rejects_caps_that_cannot_be_selected_for_random(self):
+        source = self.root / "fairplay-types.rkt"
+        original = native_archive.FAIRPLAY_SOURCE.read_text()
+        source.write_text(
+            original.replace(
+                "[apm-cap 540.0]", "[apm-cap (if (eq? race 'Zerg) 600.0 540.0)]"
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "caps are ambiguous"):
+            native_archive.load_caps(source, "Random")
+        self.assertEqual(
+            native_archive.load_caps(source, "Zerg")[1], ("600.0", "260.0", "900.0")
+        )
+
+    def test_rejects_non_native_or_dynamic_binary(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            native_archive.load_binary(self.binary)
+        with self.assertRaisesRegex(ValueError, "self-contained"):
+            native_archive.load_binary(Path(shutil.which("readelf")))
+
+
+if __name__ == "__main__":
+    unittest.main()

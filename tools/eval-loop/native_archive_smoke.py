@@ -1,0 +1,152 @@
+"""Verify a frozen local BotZip guest in a capped offline SC2 duel."""
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import re
+import stat
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+from native_duel import run_duel
+from native_match import RACES
+from native_opening import MAP, resolve_map
+
+LOOP_LIMIT = 1024
+CONFIGS = ("config.json", "bot_config.json")
+MANIFEST = "native_manifest.json"
+BINARY = "matchplay"
+NAMES = {f"Mothman-{race[0] if race != 'Random' else 'X'}": race for race in RACES}
+CAP_KEYS = ("apm", "epm", "burst_apm")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def extract_archive(source, expected_sha256, directory):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("expected a lowercase archive SHA-256")
+    payload = source.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError("archive SHA-256 does not match the frozen digest")
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        members = archive.infolist()
+        names = {member.filename for member in members}
+        entries = names & NAMES.keys()
+        if len(entries) != 1:
+            raise ValueError("expected exactly one supported archive entry point")
+        entry = entries.pop()
+        if len(members) != 5 or names != {entry, *CONFIGS, MANIFEST, BINARY}:
+            raise ValueError("unexpected archive members")
+        for member in members:
+            executable = member.filename in (entry, BINARY)
+            max_size = 64 * 1024**2 if member.filename == BINARY else 4096
+            expected_mode = stat.S_IFREG | (0o755 if executable else 0o644)
+            if (
+                member.external_attr >> 16 != expected_mode
+                or not 0 < member.file_size <= max_size
+            ):
+                raise ValueError(f"invalid archive member {member.filename}")
+        documents = [
+            json.loads(archive.read(name), object_pairs_hook=unique_object)
+            for name in (*CONFIGS, MANIFEST)
+        ]
+        expected = {"BotName": entry, "BotRace": NAMES[entry], "BotPath": entry}
+        config, bot_config, manifest = documents
+        if config != expected or bot_config != expected:
+            raise ValueError("archive config disagrees with its entry point")
+        if not isinstance(manifest, dict) or (
+            manifest.get("format_version") != 1
+            or manifest.get("name") != entry
+            or manifest.get("race") != NAMES[entry]
+        ):
+            raise ValueError("archive manifest disagrees with its configuration")
+        caps = manifest.get("caps")
+        if (
+            not isinstance(caps, dict)
+            or caps.keys() != set(CAP_KEYS)
+            or any(
+                type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0
+                for cap in caps.values()
+            )
+        ):
+            raise ValueError("invalid archive caps")
+        binary = archive.read(BINARY)
+        if hashlib.sha256(binary).hexdigest() != manifest.get("matchplay_sha256"):
+            raise ValueError("matchplay SHA-256 disagrees with the archive manifest")
+        for name in (entry, BINARY, *CONFIGS, MANIFEST):
+            data = binary if name == BINARY else archive.read(name)
+            member_path = directory / name
+            with member_path.open("xb") as stream:
+                stream.write(data)
+            member_path.chmod(0o755 if name in (entry, BINARY) else 0o644)
+    return directory / entry, manifest
+
+
+def smoke(binary, map_path, archive, archive_sha256, *, replay=None):
+    with tempfile.TemporaryDirectory(
+        dir=archive.resolve().parent, prefix=".native-smoke-"
+    ) as root:
+        entry, manifest = extract_archive(archive, archive_sha256, Path(root))
+        report = run_duel(
+            binary,
+            map_path,
+            guest_race=manifest["race"],
+            loop_limit=LOOP_LIMIT,
+            guest_archive_entry=entry,
+            guest_archive_caps=tuple(manifest["caps"][key] for key in CAP_KEYS),
+            replay=replay,
+        )
+        if any(
+            report[player]["result"] != "Limit"
+            or report[player]["end_tick"] != LOOP_LIMIT
+            for player in ("host", "guest")
+        ):
+            raise ValueError("both archive smoke players must reach the loop limit")
+        if report["guest"]["binary_sha256"] != manifest["matchplay_sha256"]:
+            raise ValueError("guest report used a different frozen matchplay binary")
+        return {
+            **report,
+            "archive": str(archive.resolve()),
+            "archive_sha256": archive_sha256,
+            "archive_manifest": manifest,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="frozen native host matchplay")
+    parser.add_argument("archive", type=Path, help="frozen guest BotZip")
+    parser.add_argument("--archive-sha256", required=True)
+    parser.add_argument(
+        "--arena-dir", type=Path, default=Path.home() / "sc2-local-arena"
+    )
+    parser.add_argument("--map", default=MAP)
+    parser.add_argument("--replay", type=Path)
+    args = parser.parse_args()
+    try:
+        report = smoke(
+            args.binary,
+            resolve_map(args.arena_dir, args.map),
+            args.archive,
+            args.archive_sha256,
+            replay=args.replay,
+        )
+    except (ValueError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()
