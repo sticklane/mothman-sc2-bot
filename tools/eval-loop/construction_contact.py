@@ -43,7 +43,14 @@ def construction(samples, race, errors):
             )
     if not orders:
         raise ValueError("no accepted construction command")
+    # A replacement on the same tile is a different commitment.
+    present = None
+    if started is not None:
+        present = any(
+            u[0] == orders[-1]["foundation"] and not u[1] for u in samples[-1]["units"]
+        )
     return {
+        "present_at_cutoff": present,
         "orders": orders,
         "first_foundation": started,
         "delay": started - orders[0]["tick"] if started is not None else None,

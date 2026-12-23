@@ -45,6 +45,14 @@ class ConstructionTest(unittest.TestCase):
                     construction(samples, race, {})["first_foundation"], 16
                 )
 
+    def test_only_the_original_foundation_gets_survival_credit(self):
+        samples = [frame(4, [1, False, 104, 1, 2], commands=[order(1155, 1, [3, 4])])]
+        self.assertIsNone(construction(samples, "Zerg", {})["present_at_cutoff"])
+        samples.append(frame(8, [2, False, 89, 3, 4]))
+        self.assertTrue(construction(samples, "Zerg", {})["present_at_cutoff"])
+        samples.append(frame(12, [3, False, 89, 3, 4]))
+        self.assertFalse(construction(samples, "Zerg", {})["present_at_cutoff"])
+
     def test_unrelated_errors_and_unobserved_builders_stop_review(self):
         with self.assertRaisesRegex(ValueError, "delayed errors"):
             construction([], "Terran", {"Some(319)/Some(ActionResult(44))": 1})

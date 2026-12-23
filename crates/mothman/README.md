@@ -1072,6 +1072,9 @@ done
 The start sets the remote spawn time. Raiders appear 56 loops later.
 Compare the first Barracks, Gateway or Spawning Pool foundation at the
 ordered position. A null foundation means none was seen before the cutoff.
+The `present_at_cutoff` field checks that same foundation tag on the
+last frame. A replacement gets no survival credit. A null value means
+construction never started. Score workers and mined minerals separately.
 Delay runs from the first accepted command, including any retries. The
 review records when an enemy center enters the three by three site.
 This is a position check. Unit radii and path obstructions can affect
