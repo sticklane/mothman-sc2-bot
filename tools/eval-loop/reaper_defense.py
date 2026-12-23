@@ -4,6 +4,7 @@ Run at step four with a shared duel seed and start. Compare verified opening
 positions, Probe losses and mineral deliveries, including in passing defenses.
 """
 
+import argparse
 import json
 
 # The guards from AI Arena games 5213826 and 5223703, then the corresponding
@@ -48,5 +49,31 @@ def scenarios():
                 }
 
 
+def reload_scenarios():
+    """Add two attack bearings and Marine controls to the original grid."""
+    for case in scenarios():
+        yield case
+        army = case["p1_units"]
+        if not (any(unit == "adept" for unit, *_ in army)
+                and any(unit == "shield-battery" for unit, *_ in army)):
+            continue
+        _, count, _, _ = case["p2_units"][0]
+        # Offsets are local to the resource line. Keep guards and power fixed.
+        for suffix, dy in (("cw", -6), ("ccw", 6)):
+            yield dict(case, id=f"{case['id']}-{suffix}", p2_units=[["reaper", count, 9, dy]])
+        # Match the two-Adept defense against six and three against eight.
+        if (count, sum(n for unit, n, *_ in army if unit == "adept")) in ((6, 2), (8, 3)):
+            yield dict(
+                case,
+                id=case["id"].replace(f"{count}r-", f"{count}m-"),
+                description=case["description"].replace("Reapers", "Marines"),
+                patterns=["mineral-defense-uptime"],
+                p2_units=[["marine", count, 11, 0]],
+            )
+
+
 if __name__ == "__main__":
-    print(json.dumps({"schema_version": 3, "scenarios": list(scenarios())}, indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reload", action="store_true", help="include flanks and Marine controls")
+    rows = reload_scenarios() if parser.parse_args().reload else scenarios()
+    print(json.dumps({"schema_version": 3, "scenarios": list(rows)}, indent=2))

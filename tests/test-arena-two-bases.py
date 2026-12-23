@@ -376,6 +376,25 @@ class TwoBaseTest(unittest.TestCase):
                        dict(mining_setup_loop=-1)):
             self.assertTrue(arena.validate_scenarios([replace(specs[0], **change)]))
 
+    def test_reload_cases_change_the_attack_without_moving_the_mining_line(self):
+        generate = runpy.run_path(str(TOOLS / "eval-loop/reaper_defense.py"))
+        cases = list(generate["reload_scenarios"]())
+        by_id = {case["id"]: case for case in cases}
+        self.assertEqual(len(by_id), len(cases))
+        self.assertEqual(len(cases), 30)
+        for row in generate["scenarios"]():
+            self.assertEqual(row, by_id[row["id"]])
+        for name, case in by_id.items():
+            attacker, n, x, y = case["p2_units"][0]
+            if y:
+                base = by_id[name.rsplit("-", 1)[0]]
+                self.assertEqual(case["p1_units"], base["p1_units"])
+                self.assertEqual((attacker, n), tuple(base["p2_units"][0][:2]))
+                self.assertEqual((x, y), (9, 6 if name.endswith("-ccw") else -6))
+            if attacker == "marine":
+                self.assertNotIn("reaper-defense", case["patterns"])
+                self.assertEqual(case["p1_units"], by_id[name.replace(f"{n}m-", f"{n}r-")]["p1_units"])
+
     def test_paired_worker_losses_need_a_verified_start_and_survival_floor(self):
         line = dict(standard=True, all_mining=True, workers=18, loop=372)
         setup = dict(errors=[], loop=372)

@@ -390,7 +390,8 @@
 ;; While weapons cool, bend the ordinary step toward support only if
 ;; the whole segment still opens distance from the nearby pursuers.
 (define kite-arcs (side-turns 4)) ; geometry: stay in the rear half-plane
-(define (covered-kite-waypoint fp entries x y tx ty stride bx by)
+(define reload-arcs (cons (cons 1.0 0.0) kite-arcs))
+(define (covered-kite-waypoint fp entries x y tx ty stride bx by #:from-hold? [from-hold? #f])
   (define dx (- tx x))
   (define dy (- ty y))
   (define len (sqrt (+ (sqr dx) (sqr dy))))
@@ -403,8 +404,8 @@
   (define (dist2 px py) (+ (sqr (- px bx)) (sqr (- py by))))
   (define walk (frame-perception-pathing-ref fp))
   (and (>= (length foes) group-size) (positive? len)
-       (for/fold ([best #f] [score (min (dist2 x y) (dist2 tx ty))] #:result best)
-                 ([turn (in-list kite-arcs)])
+       (for/fold ([best #f] [score (if from-hold? (dist2 x y) (min (dist2 x y) (dist2 tx ty)))] #:result best)
+                 ([turn (in-list (if from-hold? reload-arcs kite-arcs))])
          (define vx (* (/ stride len) (- (* dx (car turn)) (* dy (cdr turn)))))
          (define vy (* (/ stride len) (+ (* dx (cdr turn)) (* dy (car turn)))))
          (define px (+ x vx))

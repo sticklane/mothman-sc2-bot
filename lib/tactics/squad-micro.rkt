@@ -9499,7 +9499,38 @@
                 [else
                  (values ready-units cooling-units #t)])])))
 
-       (when (pair? final-ready-units)
+       ;; Shorter range normally favors holding the firing line. A damaged
+       ;; group can use its shared reload to return to Battery range if
+       ;; the step opens space from all the nearby attackers.
+       (define recharge-step
+         (and (eq? sid 'home-defense) (null? hazards)
+              (pair? final-ready-units) (null? final-cooling-units)
+              (pair? (frame-perception-ally-static-def fp))
+              (for/and ([u (in-list final-ready-units)])
+                (and (memq (uh-sym u) '(stalker adept immortal))
+                     (fl> max-enemy-gnd-rng (unit-max-range u))
+                     (fl> (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)))
+              (for/or ([u (in-list final-ready-units)])
+                (define shields (sim-unit-profile-max-shield (lookup-sim-unit-profile (uh-sym u))))
+                (< (hash-ref u 'shield shields) shields))
+              (let ()
+                (define-values (sx sy)
+                  (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list final-ready-units)])
+                    (define-values (x y) (uh-xy u scx scy))
+                    (values (fl+ sx x) (fl+ sy y))))
+                (define n (exact->inexact (length final-ready-units)))
+                (define x (fl/ sx n))
+                (define y (fl/ sy n))
+                ;; Do not turn a short reload into a cross-line regroup.
+                (and (for/and ([u (in-list final-ready-units)])
+                       (define-values (ux uy) (uh-xy u scx scy))
+                       (fl<= (dist2d ux uy x y) SHARED-KITE-STEP-TILES))
+                     (battery-kite-waypoint fp enemy-entries x y (fl- x fux) (fl- y fuy)
+                                            SHARED-KITE-STEP-TILES #:from-hold? #t)))))
+       (when recharge-step
+         (try-emit-point! 'batch-move 'move (map uh-tag final-ready-units)
+                          (car recharge-step) (cdr recharge-step)))
+       (when (and (pair? final-ready-units) (not recharge-step))
          (emit-ready-attack-batches!
           final-ready-units
           (if (or (pair? final-cooling-units)

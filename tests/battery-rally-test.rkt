@@ -4,7 +4,8 @@
          "../lib/tactics/battery-rally.rkt"
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/tactics-engine.rkt"
-         "../lib/tactics/squad-registry.rkt")
+         "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht))
 
 (define (unit id sym x y)
   (hasheq 'id id 'tag id 'type sym 'unit-type sym 'x x 'y y 'z 12.0
@@ -105,3 +106,55 @@
   (check-false (step (scene #:foes wave #:walk (lambda (_x _y) 0))))
   (check-false (step (scene #:foes (cons (unit 555 'marine 72.0 49.0) wave))))
   (check-false (step (scene #:foes (take wave 2)))))
+
+;; A short-range guard normally holds its shot against longer range.
+;; Reproduce the reload at the edge of the main under sustained fire.
+(define (raid-orders #:cd [cd 24.0] #:shields [shields 20.0] #:power [power #t]
+                     #:energy [energy 100.0] #:walk [walk #f] #:global [global? #f]
+                     #:spread? [spread? #f])
+  (define guards
+    (for/list ([id '(10 11)] [y (if spread? '(42.5 48.5) '(45.0 46.0))])
+      (hash-set* (unit id 'adept 73.5 y) 'weapon-cooldown cd
+                 'hp (+ 70.0 shields) 'max-hp 140.0 'shield shields 'max-shield 70.0)))
+  (define pack (for/list ([id (in-range 101 107)])
+                 (hash-set* (unit id 'reaper 78.0 (+ 43.0 (- id 101)))
+                            'hp 60.0 'max-hp 60.0 'shield 0.0)))
+  (define fp (scene #:friends guards #:foes pack #:walk walk
+                    #:bat (hash-set* battery 'powered? power 'energy energy)))
+  (define eng (make-tactics-engine-state))
+  (define reg (tactics-engine-state-registry eng))
+  ;; Phase Shift has already been used during the approach.
+  (define casts (squad-ability-state-mode-last-frame-ht (tactics-engine-state-ability-state eng)))
+  (for ([id '(10 11)])
+    (hash-set! (squad-registry-tag-owner reg) id 'home-defense)
+    (hash-set! casts (cons id 'adept-shade) 10980))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 11000 #:cam-x (if global? 2.0 74.0) #:cam-y 45.0
+     #:viewport-w (if global? +inf.0 24.0) #:viewport-h (if global? +inf.0 18.0)
+     #:camera-fixated? #t #:focused-squad-id 'home-defense))
+  (define result (step-tactics-engine! eng fp #f #f budget #f))
+  (for/list ([b (in-list (tactics-step-result-command-batches result))]
+             #:when (member 10 (tactical-command-batch-unit-tags b)))
+    (list (tactical-command-batch-kind b) (tactical-command-batch-target-x b)
+          (tactical-command-batch-target-y b))))
+
+(for ([global? '(#f #t)])
+  (test-case (format "Only a damaged reloading guard steps toward live support, global ~a" global?)
+    (define orders (raid-orders #:global global?))
+    (check-equal? (map car orders) '(batch-move))
+    (define x (cadar orders))
+    (define y (caddar orders))
+    (check-true (< (+ (sqr (- x 66.0)) (sqr (- y 49.0)))
+                   (+ (sqr 7.5) (sqr 3.5))))
+    (for ([row (list (raid-orders #:global global? #:power #f)
+                     (raid-orders #:global global? #:spread? #t)
+                     (raid-orders #:global global? #:cd 1.0)
+                     (raid-orders #:global global? #:shields 70.0)
+                     (raid-orders #:global global? #:walk (lambda (_x _y) 0)))])
+      (check-equal? (map car row) '(batch-attack-unit)))
+    ;; An empty Battery leaves the defense outnumbered. Preserve the
+    ;; existing long retreat instead of stopping just inside beam range.
+    (define retreat (raid-orders #:global global? #:energy 0.0))
+    (check-equal? (map car retreat) '(batch-move))
+    (check-true (< (cadar retreat) 68.5))))

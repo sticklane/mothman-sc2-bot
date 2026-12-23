@@ -49,7 +49,7 @@
 
 ;; A muster point needs clear ground. During contact only steer a
 ;; cooldown step, keeping the squad free to fire on the next beat.
-(define (battery-kite-waypoint fp entries x y tx ty stride)
+(define (battery-kite-waypoint fp entries x y tx ty stride #:from-hold? [from-hold? #f])
   (and (pair? (frame-perception-ally-static-def fp))
        (let ()
          (define-values (battery dist)
@@ -60,6 +60,12 @@
                                   (ready-battery? (fp-entry-unit b))))
              (define d (+ (sqr (- x (fp-entry-x b))) (sqr (- y (fp-entry-y b)))))
              (if (< d dist) (values b d) (values best dist))))
-         (and battery (> dist (sqr 5.0)) ; physics: leave room inside the six-tile recharge radius
+         ;; When the usual order is to stand and shoot, only step for
+         ;; nearby support. A normal kite can still bend toward a distant one.
+         (and battery
+              (if from-hold?
+                  (< (sqr 6.0) dist (sqr (+ 6.0 stride stride))) ; physics: two reload strides outside recharge range
+                  (> dist (sqr 5.0))) ; physics: leave room inside recharge range
               (covered-kite-waypoint fp entries x y tx ty stride
-                                     (fp-entry-x battery) (fp-entry-y battery))))))
+                                     (fp-entry-x battery) (fp-entry-y battery)
+                                     #:from-hold? from-hold?)))))
