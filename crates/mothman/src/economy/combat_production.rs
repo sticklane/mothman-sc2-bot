@@ -86,6 +86,24 @@ impl CombatProduction {
         Self::observe_unit(world, data, 126, 86, WorkerRace::Zerg)
     }
 
+    /// Give a new Queen to the idle hall farthest from existing Queens.
+    pub fn prefer_uncovered_hall(&mut self, world: &World) {
+        if self.kind != 126 || self.completed_tags.is_empty() {
+            return;
+        }
+        let nearest = |slot: &ProductionSlot| {
+            let b = &world.allies[&slot.producer.0];
+            self.completed_tags
+                .iter()
+                .map(|tag| &world.allies[tag])
+                .map(|q| (q.x - b.x).hypot(q.y - b.y))
+                .min_by(f32::total_cmp)
+                .unwrap_or(0.)
+        };
+        self.producers
+            .sort_by(|a, b| nearest(b).total_cmp(&nearest(a)));
+    }
+
     fn observe_unit(
         world: &World,
         data: &UnitData,

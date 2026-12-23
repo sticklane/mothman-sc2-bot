@@ -103,7 +103,12 @@ impl Frame {
         let supply = SupplyProduction::observe(world, data, race).ok_or("missing supply data")?;
         let combat = CombatProduction::observe(world, data, race).ok_or("missing army data")?;
         let queen = if race == WorkerRace::Zerg {
-            Some(CombatProduction::observe_queen(world, data).ok_or("missing Queen data")?)
+            let mut queens =
+                CombatProduction::observe_queen(world, data).ok_or("missing Queen data")?;
+            if expand {
+                queens.prefer_uncovered_hall(world);
+            }
+            Some(queens)
         } else {
             None
         };
@@ -112,7 +117,14 @@ impl Frame {
         } else {
             OpeningBuilding::first(race)
         };
-        let goal = if race == WorkerRace::Zerg { 1 } else { 3 };
+        let goal = if race == WorkerRace::Zerg {
+            1
+        } else if expand {
+            // Grow beyond the opening roughly once per half mineral line.
+            (workers.workers_including_orders().saturating_add(hidden) / 8).max(3)
+        } else {
+            3
+        };
         let building = ProductionBuilding::observe_goal(world, data, tech, goal)
             .ok_or("missing production data")?;
         let sites = world
@@ -150,7 +162,7 @@ impl Frame {
         };
         let natural = if expand {
             Some(
-                ProductionBuilding::observe_goal(world, data, OpeningBuilding::expansion(race), 2)
+                ProductionBuilding::observe_expansion(world, data, race)
                     .ok_or("missing town hall data")?,
             )
         } else {
@@ -525,7 +537,8 @@ impl Frame {
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
             && self.sites > 0
-            && self.sites < 3
+            && !self.building.goal_already_complete()
+            && (self.sites < 3 || (self.combat.open_slots().next().is_none() && !self.threatened))
             && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
         if has_home
             && (need_first || expand)
@@ -534,7 +547,7 @@ impl Frame {
             && self.building.producer_tags().next().is_some()
         {
             let mut state = FirstBuilding::default();
-            if !self.shelter || bank.minerals < self.building.price().minerals {
+            if (!self.shelter && self.sites < 3) || bank.minerals < self.building.price().minerals {
                 return Ok(state
                     .reserve(game, world, data, &self.building, trigger, ledger)?
                     .map(|order| PurchasePlan::Building(self.tech, order)));
@@ -576,13 +589,18 @@ impl Frame {
                         .as_ref()
                         .is_some_and(|g| g.observed_pending() || g.completed())
             })
-            && plan.completed_units() == 0
+            && (plan.completed_units() == 0
+                || (self.opening.is_none()
+                    && self
+                        .natural
+                        .as_ref()
+                        .is_some_and(|n| n.completed_count() > plan.completed_units())))
             && !plan.observed_pending()
             && plan.open_slots().next().is_some()
             && plan.price().supply_halves <= bank.supply_halves
             && plan.price().minerals <= bank.minerals
         {
-            return Ok(plan.reserve(ledger).map(PurchasePlan::Army));
+            return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
         }
         let workers_due = self.workers.workers_including_orders() < self.workers_wanted
             && self.workers.open_slots().next().is_some();

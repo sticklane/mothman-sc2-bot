@@ -5,7 +5,10 @@ use crate::{
     world::{Unit, UnitData, World},
 };
 use serde::Serialize;
-use std::{collections::HashSet, error::Error};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+};
 
 #[derive(Debug, Serialize, Default)]
 pub struct FirstBuilding {
@@ -103,6 +106,9 @@ impl FirstBuilding {
             return Ok(None);
         };
         let expansion = building.is_expansion();
+        if expansion && compare_routes && building.completed_count() >= 2 {
+            return self.find_repeat_expansion(game, world, data, building, hall);
+        }
         let route_expansion = expansion && compare_routes;
         let site_groups = if expansion {
             let mut groups = expansion_sites(hall, world, data);
@@ -146,6 +152,58 @@ impl FirstBuilding {
             return Ok(None);
         };
         Ok(Some(BuildingPlacement { builder, x, y }))
+    }
+
+    fn find_repeat_expansion(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+        hall: &Unit,
+    ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+        let threats = expansion_threats(world, data);
+        let groups = grouped_expansion_sites(hall, world, data, Some(&threats));
+        let builders: Vec<_> = building
+            .producer_tags()
+            .filter(|p| can_leave_line(world, &world.allies[&p.0]))
+            .collect();
+        let mut batches = BTreeMap::<u64, Vec<_>>::new();
+        for group in groups {
+            if let Some((builder, sites)) = repeat_group(world, group, &builders, &threats) {
+                batches.entry(builder.0).or_default().push(sites);
+            }
+        }
+        let mut best = None;
+        for (tag, groups) in batches {
+            let builder = ProducerTag(tag);
+            let points: Vec<_> = groups.iter().flatten().copied().collect();
+            let answers = check_placements(
+                game,
+                building.ability(),
+                builder,
+                &points,
+                false,
+                &mut self.placements_checked,
+            )?;
+            let mut legal = Vec::new();
+            let mut answers = answers.into_iter();
+            let legal_per_group = groups
+                .into_iter()
+                .map(|group| {
+                    let start = legal.len();
+                    legal.extend(group.into_iter().filter(|_| answers.next() == Some(true)));
+                    start..legal.len()
+                })
+                .collect::<Vec<_>>();
+            let paths = game.path_distances(tag, &legal)?;
+            if let Some((x, y, path)) = first_reachable_per_line(&legal, &paths, legal_per_group)
+                && best.is_none_or(|(_, distance)| path < distance)
+            {
+                best = Some((BuildingPlacement { builder, x, y }, path));
+            }
+        }
+        Ok(best.map(|(placement, _)| placement))
     }
 
     /// Find a home production site beyond the reach of visible ground weapons.
@@ -418,6 +476,66 @@ fn ground_threats(world: &World, data: &UnitData) -> Vec<GroundThreat> {
         .collect()
 }
 
+fn expansion_threats(world: &World, data: &UnitData) -> Vec<GroundThreat> {
+    let mut threats = ground_threats(world, data);
+    threats.retain(|t| !matches!(world.visibility(t.x, t.y), Some(0 | 1)));
+    for effect in &world.effects {
+        if let Some(radius) = effect.ground_hazard_radius() {
+            threats.extend(effect.positions.iter().map(|&(x, y)| GroundThreat {
+                x,
+                y,
+                reach: radius as f32,
+            }));
+        }
+    }
+    threats
+}
+
+fn repeat_group(
+    world: &World,
+    sites: Vec<(f32, f32)>,
+    builders: &[ProducerTag],
+    threats: &[GroundThreat],
+) -> Option<(ProducerTag, Vec<(f32, f32)>)> {
+    // A town hall covers 5 by 5 tiles. The corner is the farthest point.
+    let radius = 2.5_f32.hypot(2.5);
+    let sites: Vec<_> = sites
+        .into_iter()
+        .filter(|&site| !threats.iter().any(|t| t.covers(site, site, radius)))
+        .collect();
+    let builder = sites.iter().find_map(|&site| {
+        nearby_builder(
+            world,
+            site,
+            builders
+                .iter()
+                .copied()
+                .filter(|p| safe_approach(&world.allies[&p.0], site, threats)),
+        )
+    })?;
+    let worker = &world.allies[&builder.0];
+    let reachable = sites
+        .into_iter()
+        .filter(|&site| safe_approach(worker, site, threats));
+    Some((builder, reachable.collect()))
+}
+
+fn first_reachable_per_line(
+    points: &[(f32, f32)],
+    paths: &[f32],
+    groups: impl IntoIterator<Item = std::ops::Range<usize>>,
+) -> Option<(f32, f32, f32)> {
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let ((x, y), path) = group
+                .map(|i| (points[i], paths[i]))
+                .find(|(_, path)| path.is_finite() && *path > 0.)?;
+            Some((x, y, path))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+}
+
 // Long trips should not take a gas worker, discard cargo, or replace a queue.
 // Leave active gas trips intact when a local alternative can build.
 // Preserve the nearest eligible fallback instead of pulling a remote miner.
@@ -555,6 +673,15 @@ pub fn starting_resource_lines(world: &World, data: &UnitData) -> Vec<(f32, f32)
 // separate lines with plausible footprints. SC2 checks buildability
 // before the ledger reserves an order.
 fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
+    grouped_expansion_sites(hall, world, data, None)
+}
+
+fn grouped_expansion_sites(
+    hall: &Unit,
+    world: &World,
+    data: &UnitData,
+    repeat_threats: Option<&[GroundThreat]>,
+) -> Vec<Vec<(f32, f32)>> {
     const SEPARATE_BASE_DISTANCE: f32 = 12.0;
     const CLUSTER_RADIUS: f32 = 15.0;
     let occupied: Vec<_> = world
@@ -588,7 +715,19 @@ fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32,
     let available: Vec<_> = fields
         .iter()
         .copied()
-        .filter(|(u, _, _)| separate((u.x, u.y)))
+        .filter(|(u, mineral, _)| {
+            let point = (u.x, u.y);
+            separate(point)
+                && repeat_threats.is_none_or(|threats| {
+                    let contents = if *mineral {
+                        u.mineral_contents
+                    } else {
+                        u.vespene_contents
+                    };
+                    (contents > 0 || world.visibility(u.x, u.y) != Some(2))
+                        && !threats.iter().any(|t| t.covers(point, point, u.radius))
+                })
+        })
         .collect();
     let mut groups = Vec::new();
     let mut covered = HashSet::new();
@@ -954,6 +1093,30 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0], sites[0]);
         assert!(groups[1][0].0 > groups[0][0].0 + 20.);
+
+        let [(nx, ny), (tx, ty)] = [groups[0][0], groups[1][0]];
+        w.enemies.insert(
+            91,
+            Unit {
+                tag: 91,
+                kind: 59,
+                x: nx,
+                y: ny,
+                health: 1000.,
+                progress: 0.1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            grouped_expansion_sites(&hall, &w, &data, Some(&[])),
+            [groups[1].clone()]
+        );
+        let threats = [GroundThreat {
+            x: tx,
+            y: ty,
+            reach: 15.,
+        }];
+        assert!(grouped_expansion_sites(&hall, &w, &data, Some(&threats)).is_empty());
     }
 
     #[test]
@@ -971,6 +1134,42 @@ mod tests {
         assert_eq!(shortest_reachable(&legal, &[0., 27.]), Some(e));
         assert_eq!(shortest_reachable(&legal, &[f32::NAN, f32::INFINITY]), None);
         assert_eq!(shortest_reachable(&legal, &[-1., 0.]), None);
+    }
+
+    #[test]
+    fn repeat_expansion_tries_a_safe_worker_and_an_alternate_reachable_center() {
+        let mut world = World::default();
+        for (tag, x, y) in [(1, 0., 0.), (2, 12., 12.)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    x,
+                    y,
+                    radius: 0.5,
+                    ..Unit::default()
+                },
+            );
+        }
+        let threats = [GroundThreat {
+            x: 6.,
+            y: 0.,
+            reach: 2.,
+        }];
+        let builders = [ProducerTag(1), ProducerTag(2)];
+        let sites = vec![(9., 0.), (12., 0.), (12., 1.)];
+        let (builder, screened) = repeat_group(&world, sites, &builders, &threats).unwrap();
+        assert_eq!(builder, ProducerTag(2));
+        assert_eq!(screened, [(12., 0.), (12., 1.)]);
+        assert_eq!(
+            first_reachable_per_line(&screened, &[0., 12.], std::iter::once(0..2)),
+            Some((12., 1., 12.))
+        );
+        let points = [(12., 0.), (12., 1.), (15., 1.)];
+        assert_eq!(
+            first_reachable_per_line(&points, &[15., 3., 10.], [0..2, 2..3]),
+            Some((15., 1., 10.))
+        );
     }
 
     #[test]

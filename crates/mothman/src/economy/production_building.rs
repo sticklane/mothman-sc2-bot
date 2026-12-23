@@ -106,6 +106,16 @@ impl OpeningBuilding {
         }
     }
 
+    // Unit type alone cannot establish that an incomplete hall has finished.
+    fn hall_morphing(self, unit: &Unit) -> bool {
+        unit.orders.iter().any(|order| {
+            matches!(
+                (self, order.ability),
+                (Self::Hatchery, 1216 | 1218) | (Self::CommandCenter, 1450 | 1516)
+            )
+        })
+    }
+
     fn prerequisite(self, unit: &Unit) -> bool {
         match self {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
@@ -147,7 +157,8 @@ pub struct ProductionBuilding {
     price: Resources,
     prerequisites_ready: bool,
     observed_pending: bool,
-    goal_already_complete: bool,
+    goal: u32,
+    completed_count: u32,
     producers: Vec<ProductionSlot>,
 }
 
@@ -155,6 +166,12 @@ impl ProductionBuilding {
     pub fn observe(world: &World, data: &UnitData, building: OpeningBuilding) -> Option<Self> {
         let goal = if building.is_expansion() { 2 } else { 1 };
         Self::observe_goal(world, data, building, goal)
+    }
+
+    pub fn observe_expansion(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
+        let mut expansion = Self::observe(world, data, OpeningBuilding::expansion(race))?;
+        expansion.goal = expansion.completed_count.saturating_add(1).max(2);
+        Some(expansion)
     }
 
     /// Plan toward a total completed structure count, including existing
@@ -199,8 +216,8 @@ impl ProductionBuilding {
             prerequisites_ready |= ready && building.prerequisite(unit);
             if building.matches_structure(unit.kind) {
                 if unit.progress.is_finite()
-                    && unit.progress >= COMPLETE_PROGRESS
                     && (!building.is_expansion() || !unit.flying)
+                    && (unit.progress >= COMPLETE_PROGRESS || building.hall_morphing(unit))
                 {
                     complete += 1;
                 } else if unit.progress < COMPLETE_PROGRESS {
@@ -231,7 +248,8 @@ impl ProductionBuilding {
             },
             prerequisites_ready,
             observed_pending,
-            goal_already_complete: complete >= goal,
+            goal,
+            completed_count: complete,
             producers,
         })
     }
@@ -261,7 +279,10 @@ impl ProductionBuilding {
         self.prerequisites_ready
     }
     pub fn goal_already_complete(&self) -> bool {
-        self.goal_already_complete
+        self.completed_count >= self.goal
+    }
+    pub fn completed_count(&self) -> u32 {
+        self.completed_count
     }
     pub fn observed_pending(&self) -> bool {
         self.observed_pending
@@ -322,7 +343,7 @@ impl ProductionBuilding {
     ) -> Option<BuildingReservation<'a>> {
         if !self.prerequisites_ready
             || self.observed_pending
-            || self.goal_already_complete
+            || self.goal_already_complete()
             || ledger.opening_buildings_committed.contains(&self.kind())
             || !placement.x.is_finite()
             || !placement.y.is_finite()
@@ -416,4 +437,77 @@ fn available_builder(world: &World, worker: &Unit) -> bool {
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{Order, UnitType};
+
+    #[test]
+    fn repeat_expansion_counts_grounded_morphs_without_treating_them_as_foundations() {
+        for (race, hall, morph, ability) in [
+            (WorkerRace::Terran, 18, 132, 1516),
+            (WorkerRace::Zerg, 86, 100, 1216),
+        ] {
+            let mut world = World::default();
+            let mut data = UnitData::default();
+            data.units.insert(
+                hall,
+                UnitType {
+                    ability: 1,
+                    mineral_cost: 400,
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+            data.units.insert(
+                104,
+                UnitType {
+                    mineral_cost: 50,
+                    ..Default::default()
+                },
+            );
+            for (tag, kind, flying, orders) in [
+                (
+                    1,
+                    hall,
+                    false,
+                    vec![Order {
+                        ability,
+                        ..Default::default()
+                    }],
+                ),
+                (2, morph, false, vec![]),
+                (3, morph, true, vec![]),
+            ] {
+                world.allies.insert(
+                    tag,
+                    Unit {
+                        tag,
+                        kind,
+                        flying,
+                        orders,
+                        health: 100.,
+                        progress: if tag == 1 { 0.5 } else { 1. },
+                        ..Default::default()
+                    },
+                );
+            }
+            let natural =
+                ProductionBuilding::observe(&world, &data, OpeningBuilding::expansion(race))
+                    .unwrap();
+            assert!(natural.goal_already_complete());
+            let repeat = ProductionBuilding::observe_expansion(&world, &data, race).unwrap();
+            assert_eq!(repeat.completed_count(), 2);
+            assert!(!repeat.goal_already_complete());
+            assert!(!repeat.observed_pending());
+
+            world.allies.get_mut(&1).unwrap().orders.clear();
+            let with_foundation =
+                ProductionBuilding::observe_expansion(&world, &data, race).unwrap();
+            assert_eq!(with_foundation.completed_count(), 1);
+            assert!(with_foundation.observed_pending());
+        }
+    }
 }

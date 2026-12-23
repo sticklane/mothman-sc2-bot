@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/natural.rs",
+        "may_extend",
+        "not (not defended || threatened || opening || ltb workers needed)",
+    ),
+    (
         "bin/matchplay/siege_mode.rs",
         "may_retarget",
         "not (not loaded || queued || not idle_or_attack)",

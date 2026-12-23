@@ -170,8 +170,10 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty-one current Rust functions whose syntax is shared with Rattle
+extracts fifty-two current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
+The expansion contract requires a defense force, enough workers, no
+active opening and no threat signal for a third or later base.
 For a deployed Tank, the retargeting check forbids changing targets
 while reloading, interrupting a queue or replacing a non-attack order.
 The contracts also cover permission to append a queued command, accepted withdrawal,
@@ -1298,8 +1300,11 @@ for workers inside a completed gas structure. SC2 checks footprints and
 path distances from an idle or empty-handed mineral worker. The controller
 compares the best legal center of each resource line. A missing or zero
 distance cannot authorize a trip. The game can still block a builder later.
-A matching delayed error or confirmed death can reopen the purchase after
-24 loops. The audit rejects any errors or retries even if the hall finishes.
+After an accepted order the planner waits for a builder order or foundation.
+A failed placement can retry after 24 loops. A confirmed builder death
+before construction delays another attempt for 224 loops. The two-base
+audit rejects errors, retries and later expansions even if a hall finishes.
+Use the growth drill below when another purchase fits before the cutoff.
 
 A surplus worker can switch to a completed expansion each step. Transfers
 check nearby visible threats along a straight corridor. Terrain can change
@@ -1340,6 +1345,43 @@ python3 -B tools/eval-loop/native_match.py "${args[@]}" --models "$RUN/models" -
 racket crates/mothman/tools/check-strategy.rkt "$RUN/study.json"
 python3 -B tools/eval-loop/strategy_review.py "$RUN/study.json"
 ```
+
+### Compare later expansions under pressure
+
+With `--expand`, a completed second hall no longer ends planning. One
+new hall can be in progress. A later base can start within eight workers
+of the current target while production continues. The planner waits for
+a fighting force, a safe home and the end of an opening commitment.
+Placement excludes occupied resource lines and checks visible threats,
+including hazards on the straight approach. SC2 checks buildability
+and path length. A winding path can still cross a threat.
+
+The standard army holds up to about twelve supply near the natural
+while growing beyond two bases. Guards can be melee or ranged and
+finish existing orders. Extra Gateways or Barracks require busy
+production and enough workers. Zerg favors training the next Queen at
+the hall farthest from its existing Queens.
+
+Build the static `matchplay` and `siege` executables for both revisions.
+Use separate directories under the arena. Each pair plays a mirror on
+Acropolis against difficulty 5 for 11200 loops. Terran and Protoss use
+support tech and wait for the first support unit. The optional raid
+adds two hostile Reapers near home at loop 6480.
+
+```bash
+python3 -B tools/eval-loop/growth_drill.py run "$RUN/old" "$RUN/new" \
+    "$RUN/tvt-raid" --race Terran --seed 6793 --raid
+python3 -B tools/eval-loop/growth_drill.py review \
+    "$RUN/tvt-raid/before/trial.json" "$RUN/tvt-raid/after/trial.json"
+```
+
+Run both with and without the raid. Change the seed and check the
+actual starts. The review requires equal clocks, starts and observations
+through the first changed production command. It reports worker losses,
+local assignments, completed and lost halls, rejected orders, delayed
+errors and estimated trade. Missing local counts mean the hall was
+absent from that checkpoint. Orders include retries. A full game that
+ends early needs individual review.
 
 ### Test mineral defense during an expansion
 

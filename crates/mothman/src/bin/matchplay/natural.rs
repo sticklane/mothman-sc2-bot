@@ -57,6 +57,23 @@ pub fn release_claim(
     !pending && !complete && (matching_error || builder_dead)
 }
 
+// Leave up to one mineral worker per patch on a standard line to train
+// while the next base is being built. The natural keeps its original gate.
+const MINERAL_LINE_HEADROOM: u32 = 8;
+const CONFIRM_LOOPS: u32 = 24;
+// If a builder is killed en route, avoid feeding the same unseen threat.
+const LOST_BUILDER_LOOPS: u32 = 224;
+
+pub fn may_extend(
+    defended: bool,
+    threatened: bool,
+    opening: bool,
+    workers: u32,
+    needed: u32,
+) -> bool {
+    defended && !threatened && !opening && workers >= needed
+}
+
 #[derive(Default)]
 pub struct Planner {
     builder: Option<u64>,
@@ -85,11 +102,19 @@ pub struct Advice {
 }
 
 impl Planner {
-    pub fn accepted(&mut self, builder: u64) {
+    pub fn accepted(&mut self, builder: u64, tick: u32) {
         self.builder = Some(builder);
+        self.retry_after = tick.saturating_add(CONFIRM_LOOPS);
     }
 
     fn waiting(&mut self, world: &World, ability: u32, pending: bool, complete: bool) -> bool {
+        // A live build order or foundation owns the claim. Once it
+        // disappears, a completion or cancellation must not lock future sites.
+        if pending {
+            self.retry_after = world.tick.saturating_add(CONFIRM_LOOPS);
+        } else if complete || world.tick >= self.retry_after {
+            self.builder = None;
+        }
         if let Some(tag) = self.builder {
             let failed = world.action_errors.iter().any(|e| {
                 e.unit_tag == Some(tag)
@@ -98,8 +123,12 @@ impl Planner {
             });
             if release_claim(failed, world.dead_units.contains(&tag), pending, complete) {
                 self.builder = None;
-                // Let the path and worker pool change before trying again.
-                self.retry_after = world.tick.saturating_add(24);
+                let delay = if world.dead_units.contains(&tag) {
+                    LOST_BUILDER_LOOPS
+                } else {
+                    CONFIRM_LOOPS
+                };
+                self.retry_after = world.tick.saturating_add(delay);
             }
         }
         self.builder.is_some() || world.tick < self.retry_after || complete || pending
@@ -126,7 +155,18 @@ impl Planner {
             return Ok(Action::Wait);
         }
         let cost = site.price().minerals;
-        let staffed = c.bases == 1 && c.workers >= frame.workers_wanted + hidden;
+        let demand = frame.workers_wanted.saturating_add(hidden);
+        let staffed = match c.bases {
+            0 => false,
+            1 => c.workers >= demand,
+            _ => may_extend(
+                c.friendly_supply > 0.,
+                frame.threatened,
+                frame.opening.is_some(),
+                c.workers,
+                demand.saturating_sub(MINERAL_LINE_HEADROOM),
+            ),
+        } && c.bases == site.completed_count();
         if recommendation.is_some() {
             self.exposed = awaiting_defense(self.exposed, c.home_combatant, c.friendly_supply > 0.);
         }
@@ -245,7 +285,7 @@ mod tests {
     fn only_a_matching_deferred_failure_reopens_an_unbuilt_site() {
         use mothman::actions::{ActionError, ActionResult};
         let mut p = Planner::default();
-        p.accepted(7);
+        p.accepted(7, 40);
         let mut w = World {
             tick: 40,
             ..Default::default()
@@ -264,11 +304,53 @@ mod tests {
         w.tick = 64;
         w.action_errors.clear();
         assert!(!p.waiting(&w, 318, false, false));
-        p.accepted(9);
+        p.accepted(9, 64);
         w.dead_units.push(9);
         assert!(p.waiting(&w, 318, true, false));
         assert_eq!(p.builder, Some(9));
         assert!(p.waiting(&w, 318, false, true));
+    }
+
+    #[test]
+    fn a_dead_builder_delays_dispatch_beyond_the_normal_confirmation_gap() {
+        let mut p = Planner::default();
+        p.accepted(7, 40);
+        let mut world = World {
+            tick: 44,
+            ..Default::default()
+        };
+        assert!(p.waiting(&world, 318, true, false));
+        world.tick = 48;
+        world.dead_units.push(7);
+        assert!(p.waiting(&world, 318, false, false));
+        world.dead_units.clear();
+        world.tick += CONFIRM_LOOPS;
+        assert!(p.waiting(&world, 318, false, false));
+        world.tick = 48 + LOST_BUILDER_LOOPS;
+        assert!(!p.waiting(&world, 318, false, false));
+    }
+
+    #[test]
+    fn completion_or_cancellation_reopens_the_next_expansion() {
+        let mut w = World {
+            tick: 40,
+            ..Default::default()
+        };
+        let mut p = Planner::default();
+        p.accepted(9, 40);
+        assert!(p.waiting(&w, 318, false, false));
+        w.tick = 200;
+        assert!(p.waiting(&w, 318, true, false));
+        w.tick = 204;
+        assert!(p.waiting(&w, 318, false, false));
+        w.tick = 224;
+        assert!(!p.waiting(&w, 318, false, false));
+        assert_eq!(p.builder, None);
+        assert!(may_extend(true, false, false, 27, 27));
+        assert!(!may_extend(true, false, false, 26, 27));
+        assert!(!may_extend(true, true, false, 35, 27));
+        assert!(!may_extend(true, false, true, 35, 27));
+        assert!(!may_extend(false, false, false, 35, 27));
     }
 
     #[test]

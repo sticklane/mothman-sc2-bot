@@ -243,19 +243,20 @@ impl Operations {
             }
         }
         let mut route = Vec::new();
+        let target = if self.protect_growth {
+            DEPARTURE_SUPPLY * 3.
+        } else {
+            DEPARTURE_SUPPLY
+        };
         for unit in force.iter() {
             let kind = &data.units[&unit.kind];
-            let capable = kind.ground_range >= ARRIVAL_RADIUS
+            let capable = (kind.ground_range >= ARRIVAL_RADIUS
+                || (self.protect_growth && kind.ground_range > 0.))
                 && kind.movement_speed > 0.
                 && kind.food_required > 0.;
             let free = unit.orders.is_empty();
             let engaged = in_local_combat(unit, data, enemies);
-            if supply < DEPARTURE_SUPPLY
-                && free
-                && capable
-                && !engaged
-                && self.guards.insert(unit.tag)
-            {
+            if supply < target && free && capable && !engaged && self.guards.insert(unit.tag) {
                 supply += kind.food_required;
             }
             if self.guards.contains(&unit.tag)
@@ -269,7 +270,7 @@ impl Operations {
                 route.push(unit.tag);
             }
         }
-        self.reserve_formed |= supply >= DEPARTURE_SUPPLY;
+        self.reserve_formed |= supply >= target;
         attack_route(external, goal, route);
         force.retain(|u| !self.guards.contains(&u.tag));
     }

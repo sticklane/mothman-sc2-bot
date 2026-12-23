@@ -490,3 +490,32 @@ fn gas_units_share_the_basic_producers_and_require_live_tech() {
         assert_eq!(observe(&w).completed_tags(), [3]);
     }
 }
+
+#[test]
+fn another_queen_trains_at_the_uncovered_town_hall() {
+    let mut data = catalog();
+    data.units.insert(
+        126,
+        UnitType {
+            ability: 1632,
+            mineral_cost: 175,
+            food_required: 2.,
+            ..Default::default()
+        },
+    );
+    let mut w = world([unit(1, 86), unit(2, 86), unit(3, 89), unit(4, 126)]);
+    w.allies.get_mut(&2).unwrap().x = 23.;
+    let mut plan = CombatProduction::observe_queen(&w, &data).unwrap();
+    plan.prefer_uncovered_hall(&w);
+    assert_eq!(plan.open_slots().next().unwrap().producer, ProducerTag(2));
+    let mut ledger = ResourceLedger::new(
+        funds(175, 4),
+        plan.open_slots(),
+        plan.occupied_producers(),
+        [],
+    );
+    assert!(plan.reserve_next(&mut ledger).is_some());
+    w.allies.get_mut(&2).unwrap().orders.push(order(1632));
+    let pending = CombatProduction::observe_queen(&w, &data).unwrap();
+    assert!(pending.reserve_next(&mut ledger).is_none());
+}

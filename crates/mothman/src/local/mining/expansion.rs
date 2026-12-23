@@ -1,4 +1,4 @@
-//! Route surplus mineral workers to a second completed resource line.
+//! Route surplus mineral workers between completed resource lines.
 
 use crate::{
     economy::WorkerRace,
@@ -25,7 +25,6 @@ pub struct BaseOccupancy {
 
 #[derive(Default)]
 pub(super) struct Expansion {
-    home: Option<u64>,
     pending: HashMap<u64, (u32, u64)>,
     tick: Option<u32>,
     proposed_tick: Option<u32>,
@@ -166,13 +165,12 @@ impl Expansion {
                         .any(|o| is_gather(o.ability) && o.target == *patch)
                 })
         });
-        let home = *self.home.get_or_insert(census.bases.first()?.tag);
-        let origin = census.bases.iter().position(|base| base.tag == home)?;
-        let destination = (0..census.bases.len()).find(|&index| {
-            index != origin && census.occupancy[index].assigned < census.occupancy[index].ideal
-        })?;
-        let main = census.occupancy[origin];
-        if self.proposed_tick == Some(world.tick) || main.ideal == 0 || main.assigned < main.ideal {
+        if self.proposed_tick == Some(world.tick)
+            || !census
+                .occupancy
+                .iter()
+                .any(|line| line.assigned < line.ideal)
+        {
             return None;
         }
 
@@ -185,8 +183,14 @@ impl Expansion {
             if carrying(unit)
                 || excluded.contains(&unit.tag)
                 || self.pending.contains_key(&unit.tag)
-                || nearest(&census.bases, unit, LOCAL_WORKER_RADIUS) != Some(origin)
             {
+                continue;
+            }
+            let Some(origin) = nearest(&census.bases, unit, LOCAL_WORKER_RADIUS) else {
+                continue;
+            };
+            let source = census.occupancy[origin];
+            if source.ideal == 0 || source.assigned < source.ideal {
                 continue;
             }
             let idle = unit.orders.is_empty();
@@ -200,23 +204,27 @@ impl Expansion {
                 }
                 _ => false,
             };
-            if !idle && !(mineral && main.assigned > main.ideal) {
+            if !idle && !(mineral && source.assigned > source.ideal) {
                 continue;
             }
             for (&tag, &(patch, line)) in &census.patches {
                 let load = loads.get(&tag).copied().unwrap_or_default();
-                if line == destination && load < WORKERS_PER_PATCH && safe_route(world, unit, patch)
+                let destination = census.occupancy[line];
+                if destination.assigned < destination.ideal
+                    && load < WORKERS_PER_PATCH
+                    && safe_route(world, unit, patch)
                 {
-                    options.push((!idle, load, distance2(unit, patch), unit.tag, tag));
+                    options.push((line, !idle, load, distance2(unit, patch), unit.tag, tag));
                 }
             }
         }
-        let (_, _, _, worker, patch) = options.into_iter().min_by(|a, b| {
+        let (_, _, _, _, worker, patch) = options.into_iter().min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then(a.1.cmp(&b.1))
-                .then(a.2.total_cmp(&b.2))
-                .then(a.3.cmp(&b.3))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.total_cmp(&b.3))
                 .then(a.4.cmp(&b.4))
+                .then(a.5.cmp(&b.5))
         })?;
         self.proposed_tick = Some(world.tick);
         Some((worker, patch))
@@ -358,6 +366,17 @@ mod tests {
         }
     }
 
+    fn add_third_base(world: &mut World) {
+        world.allies.insert(102, unit(102, 86, 5., 31.));
+        world.neutral.insert(
+            12,
+            Unit {
+                mineral_contents: 1000,
+                ..unit(12, 341, 5., 32.)
+            },
+        );
+    }
+
     #[test]
     fn idle_worker_goes_first_and_accepted_transfers_fill_natural_capacity() {
         let mut world = fixture();
@@ -435,6 +454,60 @@ mod tests {
         assert_eq!(
             expansion.propose(&world, WorkerRace::Zerg, &HashSet::from([4])),
             Some((3, 11))
+        );
+    }
+
+    #[test]
+    fn saturated_main_and_oversaturated_natural_send_a_natural_miner_to_the_third() {
+        for (race, hall, worker, gather) in [
+            (WorkerRace::Terran, 132, 45, 295),
+            (WorkerRace::Protoss, 59, 84, 298),
+            (WorkerRace::Zerg, 100, 104, 1183),
+        ] {
+            let mut world = fixture();
+            add_third_base(&mut world);
+            for tag in [100, 101, 102] {
+                world.allies.get_mut(&tag).unwrap().kind = hall;
+            }
+            world.allies.remove(&4);
+            world.allies.get_mut(&3).unwrap().x = 31.;
+            world.allies.get_mut(&3).unwrap().orders[0].target = 11;
+            for tag in [5, 6] {
+                let mut miner = world.allies[&3].clone();
+                miner.tag = tag;
+                world.allies.insert(tag, miner);
+            }
+            for tag in [1, 2, 3, 5, 6] {
+                let miner = world.allies.get_mut(&tag).unwrap();
+                miner.kind = worker;
+                miner.orders[0].ability = gather;
+            }
+
+            let mut expansion = Expansion::default();
+            assert_eq!(
+                expansion.propose(&world, race, &HashSet::new()),
+                Some((3, 12))
+            );
+            expansion.record(world.tick, 3, 12);
+            world.tick += 1;
+            let lines = expansion.occupancy(&world, race);
+            assert_eq!(
+                lines.iter().map(|line| line.assigned).collect::<Vec<_>>(),
+                [2, 2, 1]
+            );
+            assert_eq!(expansion.propose(&world, race, &HashSet::new()), None);
+        }
+    }
+
+    #[test]
+    fn unsafe_first_destination_does_not_block_a_safe_third() {
+        let mut world = fixture();
+        add_third_base(&mut world);
+        world.enemies.insert(300, unit(300, 49, 18., 5.));
+        let mut expansion = Expansion::default();
+        assert_eq!(
+            expansion.propose(&world, WorkerRace::Zerg, &HashSet::new()),
+            Some((4, 12))
         );
     }
 }

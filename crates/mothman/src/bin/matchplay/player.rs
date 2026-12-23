@@ -68,6 +68,7 @@ struct Stats {
     buildings_ordered: u32,
     expansion_order: Option<u32>,
     expansion_orders: u32,
+    expansion_ticks: Vec<u32>,
     expansion_complete: Option<u32>,
     gas_orders: u32,
     last_gas_order: Option<u32>,
@@ -128,7 +129,8 @@ impl Stats {
                 self.buildings_ordered += 1;
                 if b.is_expansion() {
                     self.expansion_orders += 1;
-                    self.expansion_order = Some(tick);
+                    self.expansion_order.get_or_insert(tick);
+                    self.expansion_ticks.push(tick);
                 }
             }
         }
@@ -440,8 +442,7 @@ pub fn play(
             )?;
         }
         let mut ledger = frame.ledger(&world);
-        let planning = expand && stats.expansion_complete.is_none();
-        let build_natural = if planning || trace_strategy {
+        let build_natural = if expand || trace_strategy {
             // Forecasts may infer more workers from assignment counts.
             // Physical eligibility always uses the original census.
             let census = strategy::census(&world, &data, &frame, occupancy.hidden);
@@ -459,7 +460,7 @@ pub fn play(
             } else {
                 None
             };
-            if planning {
+            if expand {
                 planner.observe(
                     &world,
                     census,
@@ -545,6 +546,12 @@ pub fn play(
             let excluded = siege.propose(&world, &data, &mut external);
             army.retain(|tag| excluded.binary_search(tag).is_err());
         }
+        operations.protect_growth = !twelve_pool
+            && !guard_expansion
+            && frame.natural.as_ref().is_some_and(|site| {
+                site.completed_count() >= 3
+                    || (site.completed_count() == 2 && site.observed_pending())
+            });
         operations.wait_for_support = wait_for_support
             && frame.expects_support(
                 &world,
@@ -706,7 +713,7 @@ pub fn play(
             if let Admission::Building(b) = &receipt
                 && b.is_expansion()
             {
-                planner.accepted(admitted[0].producer.0);
+                planner.accepted(admitted[0].producer.0, world.tick);
             }
             if let Some(state) = pool.as_mut() {
                 match &receipt {

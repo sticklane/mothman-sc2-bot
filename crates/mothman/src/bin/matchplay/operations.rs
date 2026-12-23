@@ -50,6 +50,7 @@ pub struct Operations {
     pub(super) guard_step: bool,
     pub(super) escort_battery: bool,
     pub wait_for_support: bool,
+    pub(super) protect_growth: bool,
     reserve_formed: bool,
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
@@ -406,7 +407,7 @@ impl Operations {
         }
         if self.reserve {
             self.hold_reserve(&mut force, data);
-        } else if self.guard_expansion {
+        } else if self.guard_expansion || self.protect_growth {
             let start = external.len();
             self.stage_guards(world, data, map, &mut force, &visible, external);
             if self.guard_step && !self.guards.is_empty() {
@@ -1004,6 +1005,37 @@ mod tests {
         for tag in 2..=3 {
             assert_eq!(route_for(&external, tag), Some((14., 14.)));
         }
+    }
+
+    #[test]
+    fn growth_guards_accept_melee_but_leave_an_active_order_alone() {
+        let (mut w, mut d, map) = fixture();
+        w.allies.insert(9, unit(9, 18, 8., 7.));
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        d.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.,
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        w.allies.get_mut(&2).unwrap().kind = 73;
+        w.allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(mothman::world::Order {
+                ability: 23,
+                ..Default::default()
+            });
+        let mut ops = Operations {
+            protect_growth: true,
+            ..Default::default()
+        };
+        ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut Vec::new());
+        assert_eq!(ops.guards, BTreeSet::from([2, 4, 5]));
     }
 
     #[test]
