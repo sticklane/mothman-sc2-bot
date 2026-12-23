@@ -97,6 +97,29 @@ class StageComparisonTests(unittest.TestCase):
                 self.slots, self.destination, self.reference, self.map
             )
 
+    def test_one_candidate_plays_all_three_fixed_controls(self):
+        output = stage_comparison.stage(
+            self.slots,
+            self.destination,
+            self.reference,
+            self.map,
+            seed=50,
+            candidate="Mothman-X",
+        )
+        report = json.loads(output.read_bytes())
+        self.assertEqual(report["candidate"], "Mothman-X")
+        path = self.destination / "matches.json"
+        self.assertEqual(
+            report["matches_sha256"], hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+        self.assertEqual(
+            [
+                (m["bot"], m["opponent"], m["random_seed"])
+                for m in json.loads(path.read_bytes())
+            ],
+            [("Mothman-X", f"Mothman-{r}2", 50 + i) for i, r in enumerate("PTZ")],
+        )
+
     def test_rejects_a_tampered_native_zip_before_publishing(self):
         archive = self.slots / "Mothman-P.zip"
         archive.write_bytes(archive.read_bytes() + b"tampered")

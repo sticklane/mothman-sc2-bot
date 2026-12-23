@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage four local Rust v1 versus Racket v2 matches from verified packages."""
+"""Stage local Rust v1 versus Racket v2 matches from verified packages."""
 
 import argparse
 import hashlib
@@ -69,6 +69,7 @@ def stage(
     map_path,
     seed=6791,
     *,
+    candidate=None,
     support_tech=False,
     wait_for_support=False,
 ):
@@ -82,6 +83,8 @@ def stage(
     if not 0 <= seed <= 2**32 - len(MATCH_ORDER):
         raise ValueError("seed and match offsets must fit in uint32")
 
+    if candidate is not None and candidate not in MATCH_ORDER:
+        raise ValueError("expected a v1 candidate")
     reference_data = reference.read_bytes()
     release = read_json(reference_data)
     slots_data = (slots / "manifest.json").read_bytes()
@@ -181,6 +184,13 @@ def stage(
                 "racket_archive_md5": target_md5,
             }
 
+        if candidate is not None:
+            report["candidate"] = candidate
+            matches = [
+                match | {"bot": candidate}
+                for match in matches
+                if match["bot"] != "Mothman-X"
+            ]
         matches_path = output / "matches.json"
         matches_path.write_bytes(native_archive.json_bytes(matches))
         report["matches_sha256"] = sha256(matches_path)
@@ -198,6 +208,7 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--map", required=True, type=Path, dest="map_path")
+    parser.add_argument("--candidate", choices=MATCH_ORDER)
     parser.add_argument("--seed", default=6791, type=int)
     parser.add_argument(
         "--support-tech",
@@ -218,6 +229,7 @@ def main():
                 args.reference,
                 args.map_path,
                 args.seed,
+                candidate=args.candidate,
                 support_tech=args.support_tech,
                 wait_for_support=args.wait_for_support,
             )

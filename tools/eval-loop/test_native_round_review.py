@@ -106,8 +106,9 @@ class NativeRound(unittest.TestCase):
         (self.folder / "logs").mkdir()
         for row in self.results["matches"]:
             name = row["bot1"]
-            log = self.folder / "logs" / f"{name}_{name}.log"
-            race = self.games[Path(row["replay_path"])]["bases"]["1"][0]
+            replay = Path(row["replay_path"])
+            log = self.folder / "logs" / f"{replay.stem}_{name}.log"
+            race = self.games[replay]["bases"]["1"][0]
             log.write_text(
                 json.dumps(
                     {
@@ -119,6 +120,58 @@ class NativeRound(unittest.TestCase):
                 )
             )
             row["our_log_path"] = str(log)
+
+    def test_single_candidate_cross_race_round_is_distinct_and_verified(self):
+        root = self.folder.parents[1]
+        candidate = "Mothman-Z"
+        self.results["concurrency"] = 3
+        rows = self.results["matches"]
+        rows.pop()
+        for row in rows:
+            game = self.games[Path(row["replay_path"])]
+            row["bot1"] = game["names"][0] = candidate
+            game["bases"]["1"][0] = "Z"
+        self.add_terminal_logs()
+        schedule = root / "matches.json"
+        tasks = json.loads(schedule.read_bytes())[:3]
+        schedule.write_text(json.dumps([t | {"bot": candidate} for t in tasks]))
+        path = root / "comparison_manifest.json"
+        staged = json.loads(path.read_bytes())
+        staged.update(candidate=candidate, matches_sha256=sha256(schedule))
+        path.write_text(json.dumps(staged))
+        with self.assertRaisesRegex(ValueError, "mode"):
+            self.run_review()
+
+        def run():
+            (self.folder / "results.json").write_text(json.dumps(self.results))
+            return review(self.folder, candidate=candidate)
+
+        checked = run()
+        self.assertEqual(checked["candidate"], candidate)
+        self.assertEqual(
+            {g["matchup"] for g in checked["games"].values()}, {"ZvP", "ZvT", "ZvZ"}
+        )
+        with self.assertRaisesRegex(ValueError, "parallel"):
+            require_four_exits(checked)
+        rows[0]["bot2"] = "Mothman-T2"
+        with self.assertRaisesRegex(ValueError, "fixed v2"):
+            run()
+        rows[0]["bot2"] = "Mothman-P2"
+        game = self.games[Path(rows[0]["replay_path"])]
+        game["bases"]["2"][0] = "Z"
+        with self.assertRaisesRegex(ValueError, "race mismatch"):
+            run()
+        game["bases"]["2"][0] = "P"
+        self.results["concurrency"] = 1
+        with self.assertRaisesRegex(ValueError, "parallel"):
+            run()
+        self.results["concurrency"] = 3
+        Path(rows[0]["our_log_path"]).unlink()
+        with self.assertRaisesRegex(ValueError, "exits"):
+            run()
+        (root / "Mothman-P2").write_bytes(b"modified")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            run()
 
     def test_parallel_run_requires_all_four_reports(self):
         self.add_terminal_logs()

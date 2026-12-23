@@ -1,4 +1,4 @@
-"""Check one local four-slot Rust vs Racket round against its staging manifest and replays."""
+"""Check a local Rust vs Racket round against its staging manifest and replays."""
 
 import argparse
 import hashlib
@@ -100,7 +100,10 @@ def review_match(row, folder, limit):
     ):
         raise ValueError(f"{slot} replay or participation mismatch")
     races = [game["bases"][i][0] for i in ("1", "2")]
-    if any(r not in ("P", "T", "Z") or slot[-1] not in ("X", r) for r in races):
+    expected = (slot[-1], row["bot2"][-2])
+    if any(
+        r not in ("P", "T", "Z") or e not in ("X", r) for e, r in zip(expected, races)
+    ):
         raise ValueError(f"{slot} race mismatch")
     result = {
         "Player1Win": ("Win", [1, 2]),
@@ -131,7 +134,7 @@ def review_match(row, folder, limit):
     }
 
 
-def review(folder):
+def review(folder, *, candidate=None):
     root = folder.parents[1]
     staged = json.loads((root / "comparison_manifest.json").read_text())
     results = json.loads((folder / "results.json").read_text())
@@ -145,31 +148,47 @@ def review(folder):
         raise ValueError("staged inputs differ")
     tasks = json.loads(schedule.read_text())
     rows = results["matches"]
-    if (
-        len(rows) != 4
-        or len(tasks) != 4
-        or {r["bot1"] for r in rows} != SLOTS
-        or {t["bot"] for t in tasks} != SLOTS
+    if staged.get("candidate") != candidate or (
+        candidate is not None and candidate not in SLOTS
     ):
-        raise ValueError("expected exactly one game for each v1 slot")
+        raise ValueError("different candidate or comparison mode")
+    if candidate is None:
+        expected = {(slot, slot + "2") for slot in SLOTS}
+    else:
+        expected = {(candidate, slot + "2") for slot in SLOTS - {"Mothman-X"}}
+    if (
+        len(rows) != len(expected)
+        or len(tasks) != len(expected)
+        or {(r["bot1"], r["bot2"]) for r in rows} != expected
+        or {(t["bot"], t["opponent"]) for t in tasks} != expected
+    ):
+        if candidate is None:
+            raise ValueError("expected exactly one game for each v1 slot")
+        raise ValueError("expected one game against each fixed v2 race")
     games = {}
     for row in rows:
-        slot = row["bot1"]
-        task = next(t for t in tasks if t["bot"] == slot)
+        slot, opponent = row["bot1"], row["bot2"]
+        task = next(t for t in tasks if t["opponent"] == opponent)
         spec = staged["slots"][slot]
+        control = staged["slots"][opponent[:-1]]
         if (
-            row["bot2"] != slot + "2"
-            or task["opponent"] != row["bot2"]
-            or any(task[k] != row[k] for k in ("map", "random_seed"))
+            any(task[k] != row[k] for k in ("map", "random_seed"))
             or sha256(root / spec["rust_archive"]) != spec["rust_archive_sha256"]
             or hashlib.md5(
-                (root / spec["racket_archive"]).read_bytes(), usedforsecurity=False
+                (root / control["racket_archive"]).read_bytes(), usedforsecurity=False
             ).hexdigest()
-            != spec["racket_archive_md5"]
+            != control["racket_archive_md5"]
         ):
-            raise ValueError(f"{slot} archive or schedule mismatch")
-        games[slot] = review_match(row, folder, results["max_game_time"])
+            raise ValueError(f"{slot} vs {opponent} archive or schedule mismatch")
+        key = slot if candidate is None else opponent
+        games[key] = review_match(row, folder, results["max_game_time"])
+    if candidate is not None and (
+        results["concurrency"] != len(expected)
+        or not all(g["rust_exit_verified"] for g in games.values())
+    ):
+        raise ValueError("expected three parallel games with verified Rust exits")
     return {
+        **({"candidate": candidate} if candidate is not None else {}),
         "release": staged["release_snapshot"],
         "matchplay_sha256": staged["matchplay_sha256"],
         "concurrency": results["concurrency"],
@@ -284,12 +303,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     options = parser.add_mutually_exclusive_group()
+    options.add_argument("--candidate", choices=sorted(SLOTS))
     options.add_argument("--baseline", type=Path)
     options.add_argument("--require-four-exits", action="store_true")
     args = parser.parse_args()
     run = args.run.resolve()
     result = (
-        compare_rounds(args.baseline.resolve(), run) if args.baseline else review(run)
+        compare_rounds(args.baseline.resolve(), run)
+        if args.baseline
+        else review(run, candidate=args.candidate)
     )
     print(json.dumps(result, indent=2))
     if args.require_four_exits:

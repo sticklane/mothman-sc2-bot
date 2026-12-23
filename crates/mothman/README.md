@@ -921,6 +921,21 @@ bash tools/eval-loop/native-side-by-side.sh "$ARENA" "$RUN/matchplay"
 bash tools/eval-loop/native-side-by-side.sh "$ARENA" "$RUN/matchplay" full
 ```
 
+To check a single Rust candidate against all three fixed Racket races,
+append its slot name. This runs three games in parallel. Choose
+`Mothman-P`, `Mothman-T`, `Mothman-Z` or `Mothman-X`. For Random,
+use the actual draw in each replay when comparing results.
+
+```bash
+bash tools/eval-loop/native-side-by-side.sh "$ARENA" "$RUN/matchplay" full Mothman-Z
+```
+
+For this mode, `review.json` indexes games by opponent. Recheck with
+`native_round_review.py "$ROUND/versus/runs/comparison" --candidate Mothman-Z`.
+It verifies both races, the selected Rust archive, each opposing archive
+and all three client exits. This schedule cannot satisfy the four-slot
+launch check. A seed can produce different starting positions on a repeat.
+
 The script calls `stage_native_v1.py` and `stage_comparison.py` to verify
 the Racket v1 sources and reconstruct v2 from the recorded release.
 It saves `review.json` and fails if any Rust terminal report is missing
