@@ -253,6 +253,7 @@ fn gelu(x: f64) -> f64 {
     }
 }
 
+mod aggression;
 mod army;
 mod belief;
 mod contacts;
@@ -261,6 +262,7 @@ mod observations;
 mod scouting;
 mod structures;
 
+pub use aggression::{OwmAggressionHistory, retain_rush};
 pub use army::OwmVisibleArmy;
 pub use contacts::OwmContactHistory;
 pub use observations::OwmObservation;

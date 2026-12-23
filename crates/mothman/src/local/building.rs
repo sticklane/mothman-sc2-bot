@@ -423,7 +423,7 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     sites.into_iter().map(|(p, _)| p).collect()
 }
 
-pub(super) fn home_hall(world: &World) -> Option<&Unit> {
+pub fn home_hall(world: &World) -> Option<&Unit> {
     world
         .allies
         .values()

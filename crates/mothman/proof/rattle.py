@@ -81,6 +81,11 @@ CONTRACTS = (
         "(same || on_structure) && (keep_worker || not queued) && (not keep_worker || (worker && same))",
     ),
     (
+        "owm/aggression.rs",
+        "retain_rush",
+        "(observed && not peaceful) || (previous && not peaceful)",
+    ),
+    (
         "bin/matchplay/strategy.rs",
         "allow_replacement_delay",
         "not (not enabled || not capped || not reinforcing || not one_short || threatened)",
@@ -130,6 +135,11 @@ CONTRACTS = (
         "bin/matchplay/operations.rs",
         "can_recall",
         "capable && not engaged && (outbound || idle)",
+    ),
+    (
+        "bin/matchplay/natural.rs",
+        "may_save",
+        "not (not eligible || funded || not within_window || not defended || committed)",
     ),
     (
         "bin/matchplay/natural.rs",

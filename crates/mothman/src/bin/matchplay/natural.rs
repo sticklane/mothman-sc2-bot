@@ -1,12 +1,34 @@
 //! A model can nominate the next base. Eligibility and spending remain
 //! with the opening controller and the ordinary producer ledger.
-use super::strategy;
-use mothman::{
-    economy::Resources,
-    world::{UnitData, World},
-};
+use mothman::local::goals::{Census, Inference};
+use mothman::local::horizon::expansion_seconds;
+use mothman::{economy::Resources, world::World};
 use serde::Serialize;
-use std::error::Error;
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+pub enum Action {
+    Wait,
+    Save,
+    Build,
+}
+
+// Only defer routine production. Keep replacements and the first defenders.
+pub fn may_save(
+    eligible: bool,
+    funded: bool,
+    within_window: bool,
+    defended: bool,
+    committed: bool,
+) -> bool {
+    eligible && !funded && within_window && defended && !committed
+}
+
+fn within_window(missing: u32, rate: f64, seconds: f64) -> bool {
+    rate.is_finite()
+        && rate > 0.
+        && seconds.is_finite()
+        && f64::from(missing) / rate.max(4.) <= seconds
+}
 
 pub fn allow_natural(
     staffed: bool,
@@ -32,31 +54,26 @@ pub fn release_claim(
 pub struct Planner {
     builder: Option<u64>,
     retry_after: u32,
-    models: Option<strategy::Predictor>,
-    previous_income: f64,
-    credit: f64,
     pub last: Option<Advice>,
 }
 
 #[derive(Serialize)]
 pub struct Advice {
     pub tick: u32,
+    pub observed_race: String,
+    pub believed_army: f64,
+    pub early_aggression: f64,
     pub estimated_bases: f64,
     pub estimated_army: f64,
     pub visible_weighted: f64,
     pub retained_weighted: f64,
     pub flow: [f64; 6],
-    pub credit: f64,
+    pub reserve_seconds: f64,
+    pub mineral_rate: f64,
+    pub action: Action,
 }
 
 impl Planner {
-    pub fn new(neural: bool) -> Result<Self, Box<dyn Error>> {
-        Ok(Self {
-            models: neural.then(strategy::Predictor::load).transpose()?,
-            ..Self::default()
-        })
-    }
-
     pub fn accepted(&mut self, builder: u64) {
         self.builder = Some(builder);
     }
@@ -80,13 +97,14 @@ impl Planner {
     pub fn observe(
         &mut self,
         world: &World,
-        data: &UnitData,
+        c: Census,
         frame: &super::macro_plan::Frame,
         bank: Resources,
         hidden: u32,
-    ) -> Result<bool, &'static str> {
+        recommendation: Option<&(Inference, f64)>,
+    ) -> Result<Action, &'static str> {
         let Some(site) = &frame.natural else {
-            return Ok(false);
+            return Ok(Action::Wait);
         };
         if self.waiting(
             world,
@@ -94,55 +112,111 @@ impl Planner {
             site.observed_pending(),
             site.goal_already_complete(),
         ) {
-            return Ok(false);
+            return Ok(Action::Wait);
         }
-        let c = strategy::census(world, data, frame, hidden);
         let cost = site.price().minerals;
-        if let Some(models) = &mut self.models {
-            let income = f64::from(
-                world
-                    .score
-                    .as_ref()
-                    .and_then(|s| s.collected_minerals)
-                    .ok_or("missing mineral income")?,
+        let staffed = c.bases == 1 && c.workers >= frame.workers_wanted + hidden;
+        let safe = c.home_enemy_supply == 0. && c.home_enemy_value == 0.;
+        let available = site.open_slots().next().is_some();
+        let ready = frame.sites > 0;
+        let mut action = if allow_natural(staffed, safe, available, ready, bank.minerals, cost) {
+            Action::Build
+        } else {
+            Action::Wait
+        };
+        if let Some((inference, rate)) = recommendation {
+            // Racket's activation-only shadow price fallback. The frozen
+            // Goal Cortex does not include the separate potential model.
+            let army_price = 0.35 * (inference.goals.army - 0.50);
+            let seconds = expansion_seconds(
+                frame.race == mothman::economy::WorkerRace::Zerg,
+                inference.goals.expand,
+                &inference.flow,
+                army_price,
             );
-            if !income.is_finite() || income < self.previous_income {
-                return Err("invalid cumulative mineral income");
+            if !seconds.is_finite() || !rate.is_finite() || *rate < 0. {
+                return Err("invalid expansion forecast");
             }
-            let (net, context, _) = models.prepare(world, data, frame, bank, hidden, &c);
-            let inference = net.evaluate(&context, &c);
-            let share = inference.flow[1];
-            if !(0.0..=1.0).contains(&share) {
-                return Err("invalid expansion allocation");
+            if may_save(
+                staffed && safe && available && ready,
+                bank.minerals >= cost,
+                within_window(cost.saturating_sub(bank.minerals), *rate, seconds),
+                frame.combat.completed_units() > 0,
+                frame.opening.is_some(),
+            ) {
+                action = Action::Save;
             }
-            // Weight newly collected minerals only once. This is a preference,
-            // never an extra balance credited to the physical ledger.
-            self.credit += (income - self.previous_income) * share;
-            self.previous_income = income;
             self.last = Some(Advice {
                 tick: world.tick,
+                observed_race: format!("{:?}", inference.obs.enemy_race),
+                believed_army: inference.believed_army,
+                early_aggression: inference.obs.early_aggression,
                 estimated_bases: inference.prediction.bases,
                 estimated_army: inference.prediction.army_unweighted_p50,
                 visible_weighted: inference.obs.visible_weighted_army,
                 retained_weighted: inference.obs.retained_weighted_army,
                 flow: inference.flow,
-                credit: self.credit,
+                reserve_seconds: seconds,
+                mineral_rate: *rate,
+                action,
             });
         }
-        Ok(allow_natural(
-            frame.sites > 0 && c.bases == 1 && c.workers >= frame.workers_wanted + hidden,
-            c.home_enemy_supply == 0. && c.home_enemy_value == 0.,
-            site.open_slots().next().is_some(),
-            self.models.is_none() || self.credit >= f64::from(cost),
-            bank.minerals,
-            cost,
-        ))
+        Ok(action)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_only_inside_a_live_window_and_never_interrupt_defense_or_an_opening() {
+        for mask in 0u8..32 {
+            assert_eq!(
+                may_save(
+                    mask & 1 != 0,
+                    mask & 2 != 0,
+                    mask & 4 != 0,
+                    mask & 8 != 0,
+                    mask & 16 != 0
+                ),
+                mask == 13
+            );
+        }
+        assert!(within_window(120, 10., 12.));
+        assert!(!within_window(121, 10., 12.));
+        assert!(within_window(48, 1., 12.));
+        for rate in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(!within_window(1, rate, 12.));
+        }
+    }
+
+    #[test]
+    fn shortfall_reacts_to_combat_then_releases_on_payment() {
+        // Controlled 400-mineral base with one defended production site.
+        // At 10 minerals per second a 100-mineral gap is inside the
+        // normal window. An army spike should release it this same tick.
+        let normal = [0.30, 0.16, 0.20, 0.14, 0.10, 0.10];
+        let spike = [0.10, 0.05, 0.60, 0.05, 0.10, 0.10];
+        let guard = |bank: u32, safe, flow: &[f64; 6]| {
+            let horizon = expansion_seconds(false, 0.2, flow, 0.);
+            let saving = may_save(
+                safe,
+                bank >= 400,
+                within_window(400u32.saturating_sub(bank), 10., horizon),
+                true,
+                false,
+            );
+            let spending = allow_natural(true, safe, true, true, bank, 400);
+            (saving, spending)
+        };
+        assert_eq!(guard(200, true, &normal), (false, false));
+        assert_eq!(guard(300, true, &normal), (true, false));
+        assert_eq!(guard(300, true, &spike), (false, false));
+        assert_eq!(guard(399, false, &normal), (false, false));
+        assert_eq!(guard(400, true, &normal), (false, true));
+        assert_eq!(guard(400, false, &normal), (false, false));
+    }
+
     #[test]
     fn only_a_matching_deferred_failure_reopens_an_unbuilt_site() {
         use mothman::actions::{ActionError, ActionResult};

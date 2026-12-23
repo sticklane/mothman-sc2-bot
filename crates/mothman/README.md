@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty-nine current Rust functions whose syntax is shared with Rattle
+extracts forty-one current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -191,6 +191,11 @@ builder, policy approval and the bank. The second permits releasing a
 claim after failure or builder death only in the absence of a pending
 or completed expansion. The caller matches SC2 errors to unit and ability.
 The ordinary ledger still checks minerals and settles the purchase.
+A separate contract limits saving to an eligible, defended expansion
+inside the reserve window while short of minerals and outside an opening.
+The early Pool contract keeps a warning until peaceful evidence clears it.
+These last two contracts check the decisions given the inputs. Tests cover
+the timing arithmetic and recognition of the sightings.
 The recall contract requires an idle unit or an owned outbound order,
 a compatible weapon and no local engagement. Rust tests check how the
 caller recognizes one accepted route and excludes queues and changed targets.
@@ -797,6 +802,21 @@ identity and keeps the chosen native policy. The experimental ZC launcher
 below has a fixed opening. A separate XC experiment selects an opening
 at game start. PC, TC and production C selection are still unavailable.
 
+The offline `profiles::CheeseRouter` can select a playbook for each of the
+12 identities. It accepts the rolled race, opponent race evidence, seed
+inputs and profile settings. Keep a router for the whole game. If Random
+reveals an incompatible race, the selection keeps its original book and
+signals a fallback. Only the ZvP 12 Pool has an experimental executor.
+This library does not change archive eligibility or execute any orders.
+
+Compare routing with the workflow, packaged races and Racket registry.
+The runtime test also checks seed derivation and race changes around the
+45-second lock. A cold production Racket load can take several minutes.
+
+```bash
+cargo test --manifest-path crates/mothman/Cargo.toml --locked --test profiles -- --include-ignored
+```
+
 Use `--ladder-bot-id` in place of `--name` to select a v1 or v2 entry.
 For example, ID 1508 selects X2. Omitting `--profile-source` in that mode
 uses the matching tracked base archive. Unknown and Version C IDs fail.
@@ -931,14 +951,33 @@ the actual route. Compare local mineral assignments after excluding workers
 in transit, total workers, income and estimated trades at the same cutoff.
 An assignment alone does not establish a completed mining trip.
 
-With `--models`, the opponent predictor and Goal Cortex run under player
-vision. Each increase in collected minerals contributes its current
-expansion share to a running total. The policy waits until this total
-covers the price. This is a timing experiment. Only the ordinary ledger
-can spend resources. The Racket governor instead adjusts a rolling reserve
-horizon. Earlier advice can persist here, score income must be present and
-monotonic, and inputs for production drain, upgrades and scouting are
-incomplete. Keep both policies experimental.
+With `--models`, a fully funded second base follows the same physical
+checks as the fixed plan. When minerals fall short, the planner estimates
+the wait from current income and compares it with the Racket expansion
+reserve window. A defended base can defer routine army production inside
+that window. A threat, a lost builder opportunity, an active opening or
+a change in the model can release the hold on the next observation.
+Supply, core technology, workers and the first defenders keep priority.
+There is no accumulated income credit. Only the real bank can pay.
+
+The Rust experiment uses the activation-only army price projection in
+`goal-cortex.rkt`. The production governor uses a separate potential model
+whose weights are absent from the frozen bundle. The window formula can
+agree given the same price even when the two governors choose different
+actions. Check low-bank openings before drawing conclusions about saving.
+
+To audit the actual advice, repeat the run with a study. The strategy
+history starts at loop zero even when unit capture begins later.
+The independent Racket calculation checks the network outputs. The Python
+review compares checkpoint advice with the forecast at its recorded loop
+and scores estimates against the linked replay.
+
+```bash
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --models "$RUN/models" --study-from 4 \
+    --replay "$RUN/study.SC2Replay" > "$RUN/study.json"
+racket crates/mothman/tools/check-strategy.rkt "$RUN/study.json"
+python3 -B tools/eval-loop/strategy_review.py "$RUN/study.json"
+```
 
 ### Observe live strategy without changing orders
 
@@ -985,6 +1024,13 @@ The worker cap controls cheese commitment separately. The nominal opening
 deadline comes from the playbook. The live Racket bot can shorten that
 deadline according to opening viability. The Rust experiment uses the
 nominal deadline and clears the feature on an opening exit.
+
+Expansion, observation and reinforcement use the same matchplay predictor.
+Early aggression records the strongest supported signal from an early Pool,
+a worker rush, proxy structures, one-base double gas or multiple Reapers.
+The natural is an estimated resource line. Ambiguous starts disable
+opponent-spawn geometry checks. Survey-dependent gas cases and timing from
+previously empty building sites remain outside this implementation.
 
 Visible workers and buildings can identify the opposing race. The
 observer matches remembered town halls to resource lines mapped at the

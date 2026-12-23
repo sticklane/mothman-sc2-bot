@@ -195,11 +195,12 @@ pub fn play(
     operations.guard_expansion = guard_expansion;
     operations.guard_step = guard_step;
     operations.escort_battery = escort_battery;
-    let mut observer = (shadow_models || reinforce_models)
-        .then(strategy::Predictor::load)
+    let trace_strategy = shadow_models || reinforce_models || (neural && study_start.is_some());
+    let mut observer = (trace_strategy || neural)
+        .then(|| strategy::Predictor::load(&map.start_locations, trace_strategy, reinforce_models))
         .transpose()?;
     let mut strategy_rows = Vec::new();
-    let mut planner = natural::Planner::new(neural)?;
+    let mut planner = natural::Planner::default();
     let mut starting_base = None;
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
@@ -374,21 +375,40 @@ pub fn play(
             )?;
         }
         let mut ledger = frame.ledger(&world);
-        if let Some(observer) = &mut observer {
-            let decision = observer.snapshot(
-                &world,
-                &data,
-                &frame,
-                ledger.available(),
-                occupancy.hidden,
-                reinforce_models,
-            );
-            frame.prefer_army = decision.prefer_army;
-            strategy_rows.push(decision.row);
-        }
-        let build_natural = expand
-            && stats.expansion_complete.is_none()
-            && planner.observe(&world, &data, &frame, ledger.available(), occupancy.hidden)?;
+        let planning = expand && stats.expansion_complete.is_none();
+        let build_natural = if planning || trace_strategy {
+            // Forecasts may infer more workers from assignment counts.
+            // Physical eligibility always uses the original census.
+            let census = strategy::census(&world, &data, &frame, occupancy.hidden);
+            let bank = ledger.available();
+            let inference = if let Some(observer) = &mut observer {
+                let decision = observer.snapshot(&world, &data, &frame, bank, census);
+                frame.prefer_army = decision.prefer_army;
+                strategy_rows.extend(decision.row);
+                Some((decision.inference, decision.mineral_rate))
+            } else {
+                None
+            };
+            let recommendation = if neural {
+                Some(inference.as_ref().ok_or("missing expansion forecast")?)
+            } else {
+                None
+            };
+            if planning {
+                planner.observe(
+                    &world,
+                    census,
+                    &frame,
+                    bank,
+                    occupancy.hidden,
+                    recommendation,
+                )?
+            } else {
+                natural::Action::Wait
+            }
+        } else {
+            natural::Action::Wait
+        };
         let plan = frame.reserve(
             &mut game,
             &world,
@@ -595,6 +615,8 @@ pub fn play(
         } else {
             "reinforce_models"
         }] = json!(true);
+    }
+    if trace_strategy {
         report["strategy"] = serde_json::Value::Array(strategy_rows);
     }
     if guard_expansion {

@@ -64,7 +64,7 @@ fn total(score: Option<&CategoryScore>) -> Option<f64> {
     )
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Census {
     pub workers: u32,
     pub bases: u32,

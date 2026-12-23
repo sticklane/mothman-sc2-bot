@@ -2,6 +2,7 @@
 //! use the same producer reservations, placement queries and worker recovery.
 pub mod building;
 pub mod goals;
+pub mod horizon;
 pub mod income;
 pub mod mining;
 pub mod observation;

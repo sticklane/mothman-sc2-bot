@@ -218,6 +218,30 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected strategy"):
                 run_match(*self.arguments())
 
+    def test_active_models_trace_requires_a_study_and_covers_the_full_history(self):
+        rows = [{"tick": t} for t in range(0, 256, 4)]
+        options = {"expand": True, "models": self.arena}
+        report = {"expand": True, "neural": True}
+        study = {"start": 128}
+        with (
+            patch("native_match.verify_models", return_value={}),
+            patch("native_match.subprocess.run") as launch,
+        ):
+            launch.return_value = self.response(**report, study=study, strategy=rows)
+            accepted = run_match(*self.arguments(), **options, study_from=128)
+            self.assertEqual(accepted["strategy"], rows)
+            for invalid in (None, rows[32:], rows[:-1]):
+                launch.return_value = self.response(
+                    **report, study=study, strategy=invalid
+                )
+                with self.assertRaisesRegex(ValueError, "incomplete strategy trace"):
+                    run_match(*self.arguments(), **options, study_from=128)
+            launch.return_value = self.response(**report)
+            run_match(*self.arguments(), **options)
+            launch.return_value = self.response(**report, strategy=rows)
+            with self.assertRaisesRegex(ValueError, "unexpected strategy trace"):
+                run_match(*self.arguments(), **options)
+
     def test_reinforce_models_require_explicit_twelve_pool_and_complete_trace(self):
         args = list(self.arguments())
         args[2], args[5] = "Zerg", "Protoss"

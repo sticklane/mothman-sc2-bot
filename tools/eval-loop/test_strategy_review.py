@@ -1,7 +1,14 @@
 import unittest
 from unittest.mock import patch
 
-from strategy_review import review, score, trace_rows, tracker_labels, verify_replay
+from strategy_review import (
+    review,
+    score,
+    trace_rows,
+    tracker_labels,
+    verify_advice,
+    verify_replay,
+)
 
 
 def tracker(kind, tick, **fields):
@@ -107,6 +114,65 @@ class StrategyReviewTests(unittest.TestCase):
         row["believed_army"] = 280
         with self.assertRaisesRegex(ValueError, "remembered army"):
             trace_rows(match)
+
+    def test_accepts_only_complete_neural_expansion_studies(self):
+        rows = [decision(0), decision(4), decision(8)]
+        match = {
+            "neural": True,
+            "expand": True,
+            "study": {"start": 8},
+            "strategy": rows,
+            "end_tick": 12,
+            "loop_limit": 12,
+            "result": "Limit",
+        }
+        self.assertEqual(trace_rows(match), rows)
+        for invalid in (
+            {"study": None},
+            {"study": {"start": 5}},
+            {"study": {"start": 12}},
+            {"expand": False},
+            {"shadow_models": True},
+            {"reinforce_models": True},
+            {"strategy": rows[2:]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                trace_rows(dict(match, **invalid))
+
+    def test_planner_uses_reported_inputs_even_when_a_claim_persists(self):
+        row = dict(
+            decision(0),
+            observed_race="Unknown",
+            owm_features=[0] * 32,
+            income={"minerals": 11.6},
+            flow=[0.5, 0.5, 0, 0, 0, 0],
+            believed_army=120,
+            retained_weighted=0,
+        )
+        advice = {
+            "tick": 0,
+            "estimated_bases": 1,
+            "estimated_army": 100,
+            "observed_race": "Unknown",
+            "early_aggression": 0,
+            "mineral_rate": 11.6,
+            "visible_weighted": 0,
+            "retained_weighted": 0,
+            "flow": list(row["flow"]),
+            "believed_army": 120,
+        }
+        checkpoints = [{"tick": tick, "advice": advice} for tick in [4, 8]]
+        self.assertEqual(verify_advice(checkpoints, [row, decision(4)]), 2)
+        for change in (
+            {"flow": [0, 1, 0, 0, 0, 0]},
+            {"observed_race": "Terran"},
+            {"early_aggression": 0.72},
+            {"believed_army": 100},
+            {"tick": 4},
+            {"tick": False},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_advice([{"tick": 4, "advice": dict(advice, **change)}], [row])
 
     def test_rejects_unlinked_replay_and_wrong_hash(self):
         match = {

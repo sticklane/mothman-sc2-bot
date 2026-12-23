@@ -1,28 +1,31 @@
-//! The optional observer adds scouting and economic evidence to the baseline.
-//! Each owns its own player-vision history. Only the policy can request spending.
+//! One player-vision history and model evaluation per decision.
+//! Spending remains the responsibility of the planner and physical ledger.
 use super::macro_plan::Frame;
 use mothman::local::income;
 use mothman::{
     economy::{Resources, WorkerRace},
     features::{PrimarySlots, Race},
-    local::goals::{Census, Context, Governor, Models},
-    owm::{EnemyStructureHistory, EnemyWorkerHistory, OwmContactHistory, OwmScouting},
+    local::goals::{Census, Context, Governor, Inference, Models},
+    owm::{
+        EnemyStructureHistory, EnemyWorkerHistory, OwmAggressionHistory, OwmContactHistory,
+        OwmScouting,
+    },
     world::{UnitData, World},
 };
 use serde_json::{Value, json};
 use std::error::Error;
 
-fn primary_capacity(race: WorkerRace, bases: u32, open: usize, busy: usize) -> PrimarySlots {
-    // Larva spend shares the same three-slot baseline as the live governor.
-    let total = if race == WorkerRace::Zerg {
-        3. * f64::from(bases.max(1))
-    } else {
-        (open + busy) as f64
-    };
-    PrimarySlots::Counts {
-        open: open as f64,
-        total,
-    }
+type Point = (f32, f32);
+
+// Only identify the opponent spawn when there is exactly one alternative.
+fn opponent_start(home: Option<Point>, starts: &[Point]) -> Option<Point> {
+    let (x, y) = home?;
+    let mut away = starts
+        .iter()
+        .copied()
+        .filter(|&(a, b)| a.is_finite() && b.is_finite() && (a - x).hypot(b - y) > 10.);
+    let first = away.next()?;
+    away.next().is_none().then_some(first)
 }
 
 pub fn census(world: &World, data: &UnitData, frame: &Frame, hidden: u32) -> Census {
@@ -66,7 +69,9 @@ fn remaining(opening: Option<Window>, tick: u32, workers: u32) -> f64 {
 }
 
 pub struct Decision {
-    pub row: Value,
+    pub row: Option<Value>,
+    pub inference: Inference,
+    pub mineral_rate: f64,
     pub prefer_army: bool,
 }
 
@@ -81,6 +86,11 @@ pub fn allow_replacement_delay(
 }
 
 pub struct Predictor {
+    starts: Vec<Point>,
+    anchors: [Option<Point>; 3],
+    aggression: OwmAggressionHistory,
+    trace: bool,
+    reinforce: bool,
     reached_cap: bool,
     models: Models,
     contacts: OwmContactHistory,
@@ -91,8 +101,13 @@ pub struct Predictor {
 }
 
 impl Predictor {
-    pub fn load() -> Result<Self, Box<dyn Error>> {
+    pub fn load(starts: &[Point], trace: bool, reinforce: bool) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
+            starts: starts.to_vec(),
+            anchors: [None; 3],
+            aggression: Default::default(),
+            trace,
+            reinforce,
             reached_cap: false,
             models: Models::load()?,
             contacts: Default::default(),
@@ -102,44 +117,6 @@ impl Predictor {
             observed_race: None,
         })
     }
-    pub fn prepare<'a>(
-        &'a mut self,
-        world: &'a World,
-        data: &UnitData,
-        frame: &Frame,
-        bank: Resources,
-        hidden: u32,
-        c: &Census,
-    ) -> (&'a Models, Context<'a>, usize) {
-        self.contacts.observe(world, data);
-        let workers = self.workers.observe(world, data);
-        self.structures.observe(world, data);
-        let scouting = OwmScouting::from_histories(workers, &self.structures, &self.lines);
-        let open = if frame.race == WorkerRace::Zerg {
-            frame.workers.open_slots().count()
-        } else {
-            frame.combat.open_slots().count()
-        };
-        let context = Context {
-            world,
-            race: frame.race,
-            contacts: &self.contacts,
-            scouting,
-            ready_geysers: u32::from(frame.gas.as_ref().is_some_and(|g| g.completed())),
-            ideal_workers: Some(f64::from(frame.workers_wanted + hidden)),
-            primary_slots: primary_capacity(
-                frame.race,
-                c.bases,
-                open,
-                frame.combat.occupied_producers().count(),
-            ),
-            bank,
-            governor: None,
-            enemy_race: self.observed_race.unwrap_or(Race::Unknown),
-        };
-        (&self.models, context, open)
-    }
-
     // No mutable planner, ledger or command handle crosses this boundary.
     pub fn snapshot(
         &mut self,
@@ -147,18 +124,23 @@ impl Predictor {
         data: &UnitData,
         frame: &Frame,
         bank: Resources,
-        hidden: u32,
-        reinforce: bool,
+        mut c: Census,
     ) -> Decision {
         if world.tick == 0 {
             self.lines = mothman::local::building::starting_resource_lines(world, data);
+            let home = mothman::local::building::home_hall(world).map(|h| (h.x, h.y));
+            self.anchors = [
+                home,
+                self.lines.first().copied(),
+                opponent_start(home, &self.starts),
+            ];
             self.observed_race = None;
             self.reached_cap = false;
         }
         if self.observed_race.is_none() {
             self.observed_race = OwmScouting::observed_race(world, data);
         }
-        let mut c = census(world, data, frame, hidden);
+
         let income = income::observe(world, frame.race);
         c.workers = c.workers.max(income.mineral_workers + income.gas_workers);
         let mut commitment_workers = c.workers;
@@ -166,7 +148,7 @@ impl Predictor {
         if let Some(o) = frame.opening {
             self.reached_cap |= c.workers >= o.book.worker_cap;
             eligible = allow_replacement_delay(
-                reinforce,
+                self.reinforce,
                 self.reached_cap,
                 o.started >= o.book.first_lings && o.started < o.book.total_lings,
                 c.workers.checked_add(1) == Some(o.book.worker_cap),
@@ -177,23 +159,48 @@ impl Predictor {
                 commitment_workers = o.book.worker_cap;
             }
         }
-        let (models, mut context, open) = self.prepare(world, data, frame, bank, hidden, &c);
+        self.contacts.observe(world, data);
+        let workers = self.workers.observe(world, data);
+        self.structures.observe(world, data);
+        let mut scouting = OwmScouting::from_histories(workers, &self.structures, &self.lines);
+        let open = if frame.race == WorkerRace::Zerg {
+            frame.workers.open_slots().count()
+        } else {
+            frame.combat.open_slots().count()
+        };
+        scouting.observe_aggression(
+            &mut self.aggression,
+            world,
+            data,
+            &self.structures,
+            self.anchors,
+        );
         let opening = frame.opening.map(|o| Window {
             worker_cap: o.book.worker_cap,
             fallback_tick: o.book.fallback_tick,
         });
-        context.governor = Some(Governor {
-            income,
-            cheese_remaining: remaining(opening, world.tick, commitment_workers),
-        });
-        // A purchase cap can be below the mineral line's capacity.
-        context.ideal_workers = None;
-        context.ready_geysers = income.ready_geysers;
-        context.primary_slots = PrimarySlots::Counts {
-            open: open as f64,
-            total: income.total_slots.into(),
+        let context = Context {
+            world,
+            race: frame.race,
+            contacts: &self.contacts,
+            scouting,
+            ready_geysers: income.ready_geysers,
+            // A purchase cap can be below the mineral line capacity.
+            ideal_workers: None,
+            primary_slots: PrimarySlots::Counts {
+                open: open as f64,
+                total: income.total_slots.into(),
+            },
+            bank,
+            governor: Some(Governor {
+                income,
+                cheese_remaining: remaining(opening, world.tick, commitment_workers),
+            }),
+            enemy_race: self.observed_race.unwrap_or(Race::Unknown),
         };
-        let i = models.evaluate(&context, &c);
+        let i = self.models.evaluate(&context, &c);
+        let prefer_army = eligible && i.flow[2] > i.flow[0];
+        let row = self.trace.then(|| {
         let e = i.obs.direct_evidence();
         let p = i.prediction;
         let mut prediction = vec![
@@ -206,8 +213,7 @@ impl Predictor {
             p.upgrades,
         ];
         prediction.extend(p.clade_shares);
-        let prefer_army = eligible && i.flow[2] > i.flow[0];
-        let row = json!({
+        json!({
             "commitment_workers":commitment_workers,"prefer_army":prefer_army,
             "income":income,"opening":opening,
             "observed_race": format!("{:?}", i.obs.enemy_race),
@@ -223,8 +229,14 @@ impl Predictor {
                 "bases":e.confirmed_bases,"gases":e.confirmed_gases,"production":e.seen_production,
                 "scouted":e.scouted_enemy_main,"upgrades":e.seen_upgrades},
             "prediction":prediction,"goal_features":i.features,"activations":i.goals.as_array(),"flow":i.flow
+        })
         });
-        Decision { row, prefer_army }
+        Decision {
+            row,
+            prefer_army,
+            inference: i,
+            mineral_rate: income.minerals,
+        }
     }
 }
 
@@ -262,14 +274,13 @@ mod tests {
     }
 
     #[test]
-    fn one_larva_does_not_mean_all_slots_are_open() {
-        for (bases, expected) in [(0, 3.), (1, 3.), (2, 6.)] {
-            let PrimarySlots::Counts { open, total } =
-                primary_capacity(WorkerRace::Zerg, bases, 1, 0)
-            else {
-                panic!()
-            };
-            assert_eq!((open, total), (1., expected));
-        }
+    fn ambiguous_spawn_is_never_used_as_enemy_evidence() {
+        let home = (12., 12.);
+        let other = (110., 110.);
+        assert_eq!(opponent_start(Some(home), &[home, other]), Some(other));
+        assert_eq!(opponent_start(Some(home), &[other]), Some(other));
+        assert_eq!(opponent_start(Some(home), &[home, other, (40., 40.)]), None);
+        assert_eq!(opponent_start(Some(home), &[home]), None);
+        assert_eq!(opponent_start(None, &[other]), None);
     }
 }

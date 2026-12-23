@@ -421,7 +421,11 @@ def run_match(
         if detachment or "detachment" in report:
             expected["detachment"] = detachment
         study = report.get("study", {})
-        if not isinstance(study, dict) or study.get("start") != study_from:
+        if (
+            not isinstance(study, dict)
+            or type(study.get("start")) is not type(study_from)
+            or study.get("start") != study_from
+        ):
             raise ValueError("native match study start differs from request")
         if any(
             type(report.get(key)) is not type(value) or report[key] != value
@@ -442,7 +446,11 @@ def run_match(
             or (result == "Limit" and end != loop_limit)
         ):
             raise ValueError("invalid native match race, end tick or result")
-        if shadow_models is not None or reinforce_models is not None:
+        if (
+            shadow_models is not None
+            or reinforce_models is not None
+            or (models is not None and study_from is not None)
+        ):
             rows = report.get("strategy")
             # A terminal response can arrive on the same loop as the last
             # decision. At a fixed cutoff there is no decision on that loop.

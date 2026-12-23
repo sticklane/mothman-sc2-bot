@@ -1,4 +1,4 @@
-"""Score native shadow predictions offline against their linked SC2 replay."""
+"""Score native strategy predictions offline against their linked SC2 replay."""
 
 import argparse
 import json
@@ -68,10 +68,23 @@ def trace_rows(match):
     rows = match.get("strategy")
     end, limit = match.get("end_tick"), match.get("loop_limit")
     result = match.get("result")
+    shadow = match.get("shadow_models", False)
+    neural = match.get("neural", False)
+    study = match.get("study")
+    start = study.get("start") if isinstance(study, dict) else None
+    shadow_trace = shadow is True and neural is False
+    neural_study = (
+        neural is True
+        and shadow is False
+        and match.get("expand") is True
+        and type(start) is int
+        and type(limit) is int
+        and 0 < start < limit
+        and start % 4 == 0
+    )
     if (
-        match.get("shadow_models") is not True
+        not (shadow_trace or neural_study)
         or match.get("reinforce_models", False) is not False
-        or match.get("neural", False) is not False
         or not isinstance(rows, list)
         or not rows
         or type(end) is not int
@@ -81,7 +94,9 @@ def trace_rows(match):
         or (result == "Limit" and end != limit)
         or not end <= 4 * len(rows) <= end + (0 if result == "Limit" else 4)
     ):
-        raise ValueError("expected a complete native shadow trace")
+        raise ValueError(
+            "expected a complete native shadow or neural expansion study trace"
+        )
     for i, row in enumerate(rows):
         if (
             not isinstance(row, dict)
@@ -238,8 +253,56 @@ def score(rows, events, enemy):
     }
 
 
+def verify_advice(checkpoints, rows):
+    """Check the planner's last forecast, which can persist after an accepted order."""
+    if not isinstance(checkpoints, list) or not checkpoints:
+        raise ValueError("missing neural expansion checkpoints")
+    previous = -1
+    checked = 0
+    for checkpoint in checkpoints:
+        advice = checkpoint.get("advice")
+        if advice is None and previous < 0:
+            continue
+        tick = advice.get("tick") if isinstance(advice, dict) else None
+        if (
+            type(tick) is not int
+            or tick % 4
+            or tick < 0
+            or tick < previous
+            or tick >= checkpoint["tick"]
+            or tick // 4 >= len(rows)
+        ):
+            raise ValueError("invalid expansion forecast loop")
+        row = rows[tick // 4]
+        expected = {
+            "tick": row["tick"],
+            "observed_race": row["observed_race"],
+            "early_aggression": row["owm_features"][31],
+            "estimated_bases": row["prediction"][1],
+            "estimated_army": row["prediction"][5],
+            "mineral_rate": row["income"]["minerals"],
+            **{
+                key: row[key]
+                for key in (
+                    "flow",
+                    "believed_army",
+                    "visible_weighted",
+                    "retained_weighted",
+                )
+            },
+        }
+        if any(advice.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"planner and strategy disagree at loop {tick}")
+        previous = tick
+        checked += 1
+    return checked
+
+
 def review(match):
     rows = trace_rows(match)
+    checked = (
+        verify_advice(match.get("checkpoints"), rows) if match.get("neural") else None
+    )
     if not match.get("replay_path") or not match.get("replay_sha256"):
         raise ValueError("native trace has no linked replay")
     replay = Path(match["replay_path"])
@@ -258,6 +321,7 @@ def review(match):
         "end_tick": game["end"],
         "opponent_player_id": enemy,
         "opponent_race": opponent,
+        **({"advice_checkpoints": checked} if checked is not None else {}),
         "worker_label": "Completed live worker units from tracker lifetimes",
         "base_label": "Live town halls including construction and flying forms",
         "army_label": "SC2 Active Forces resource value at exact shared loops, a proxy for model army value",

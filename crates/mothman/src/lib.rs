@@ -11,6 +11,7 @@ pub mod local;
 pub mod neural;
 pub mod owm;
 pub mod perception;
+pub mod profiles;
 pub mod runtime;
 pub mod scheduler;
 pub mod tactics;

@@ -4,7 +4,11 @@
 //! in lib/opponent-world-model.rkt. Inferred prerequisites and unscouted pad
 //! priors are separate evidence.
 
-use super::{EnemyStructureHistory, EnemyWorkerEvidence, OpponentEvidence, OwmObservation};
+use super::{
+    EnemyStructureHistory, EnemyWorkerEvidence, OpponentEvidence, OwmAggressionHistory,
+    OwmObservation,
+};
+use crate::world::{UnitData, World};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
@@ -17,9 +21,23 @@ pub struct OwmScouting {
     pub seen_primary_production: usize,
     pub seen_tech_production: usize,
     pub seen_tech_tier: f64,
+    pub early_aggression: f64,
 }
 
 impl OwmScouting {
+    /// Observe aggression after updating the structure history. The anchors
+    /// are our main, our natural, and the enemy main, in that order.
+    pub fn observe_aggression(
+        &mut self,
+        history: &mut OwmAggressionHistory,
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+        anchors: [Option<(f32, f32)>; 3],
+    ) {
+        self.early_aggression = history.observe(world, data, structures, anchors, *self);
+    }
+
     /// Only player-visible workers and structures establish the opponent's
     /// race. A spell effect or a temporarily controlled soldier cannot do so.
     pub fn observed_race(
@@ -134,6 +152,7 @@ impl OwmScouting {
         observation.seen_primary_production = self.seen_primary_production as f64;
         observation.seen_tech_production = self.seen_tech_production as f64;
         observation.seen_tech_tier = observation.seen_tech_tier.max(self.seen_tech_tier);
+        observation.early_aggression = self.early_aggression;
     }
 
     /// Return positive raw anchors with no coverage claims. A lack of

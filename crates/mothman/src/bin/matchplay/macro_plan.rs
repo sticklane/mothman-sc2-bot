@@ -228,7 +228,7 @@ impl Frame {
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
         gas_receipt: Option<u32>,
-        build_natural: bool,
+        build_natural: super::natural::Action,
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
             return Ok(None);
@@ -311,7 +311,7 @@ impl Frame {
         {
             return Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army));
         }
-        if build_natural
+        if build_natural == super::natural::Action::Build
             && let Some(site) = &self.natural
             && let Some(place) =
                 FirstBuilding::default().find_placement(game, world, data, site, true)?
@@ -512,6 +512,11 @@ impl Frame {
                     None
                 },
             );
+        }
+        // Preserve supply, core tech, workers and emergency purchases above.
+        // Reassess next observation. No synthetic ledger credit is created.
+        if build_natural == super::natural::Action::Save {
+            return Ok(None);
         }
         if let Some(army) = &self.advanced
             && prefer_advanced(

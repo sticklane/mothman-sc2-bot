@@ -99,7 +99,7 @@ fn supported_retained_kind(kind: u32) -> bool {
     )
 }
 
-fn excluded(kind: u32) -> bool {
+pub(super) fn excluded(kind: u32) -> bool {
     matches!(
         kind,
         45 | 84 | 104 | 116 | 268 // Workers and MULE

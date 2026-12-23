@@ -14,6 +14,7 @@ pub struct EnemyStructure {
     pub y: f32,
     pub progress: f32,
     pub first_seen_tick: u32,
+    pub estimated_start_tick: Option<u32>,
     pub last_seen_tick: u32,
     pub visible: bool,
     pub flying: bool,
@@ -103,6 +104,9 @@ impl EnemyStructureHistory {
                     y: unit.y,
                     progress,
                     first_seen_tick: old.map_or(world.tick, |old| old.first_seen_tick),
+                    estimated_start_tick: old
+                        .and_then(|record| record.estimated_start_tick)
+                        .or_else(|| estimate_start(unit.kind, progress, world.tick)),
                     last_seen_tick: world.tick,
                     visible: true,
                     flying: unit.flying,
@@ -146,6 +150,16 @@ impl EnemyStructureHistory {
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
             .map(|(tag, _)| tag)
     }
+}
+
+fn estimate_start(kind: u32, progress: f32, tick: u32) -> Option<u32> {
+    // Match structure-build-frames in lib/opponent-world-model.rkt.
+    let build_loops = match kind {
+        86 => 1600.0,
+        89 => 1040.0,
+        _ => return None,
+    };
+    Some(tick.saturating_sub((f64::from(progress) * build_loops).round_ties_even() as u32))
 }
 
 fn scout_structure(kind: u32, data: &UnitData) -> bool {
