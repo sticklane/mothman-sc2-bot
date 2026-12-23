@@ -13232,7 +13232,7 @@
          (>= (- frame eff-all-evac-clear-since) 96))) ; governor-param: 96f (~4.3s) zero-enemy-within-14t exit hysteresis
   ;; W64-P0-2 (#5190050): Require >=8 healthy Drones clustered within <=10.0t of Hatchery/SpawningPool
   ;; and enemy workers within <=8.5t to launch a cohesive multi-Drone surround (retaining up to <=11.0t,
-  ;; disengaging back to minerals as a group if >=4 enemy workers kite past 11.0t, keeping >=2 miners <200M
+  ;; disengaging back to minerals as a group if >=4 enemy workers kite past 11.0t, saving surplus miners <200M
   ;; for the Pool, and NEVER trickling Drones 1-by-1 past 10.0t).
   (define prepool-pure-wr-no-armed-combat?
     (and (pair? eff-in-base-enemies)
@@ -13258,9 +13258,12 @@
                       (worker-within-zerg-core-leash? w prepool-surround-count-leash-r))) ; physics: <=10.0t clustered Hatchery/Pool Drones
                workers)
         n-plateau-drones-pre))
-  (define prepool-surround-min-keep-pool
-    (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)) ; sc2-constant: keep >=2 miners until 200M SpawningPool starts
   (define prepool-surround-min-batch-n (if prev-surround-latched? 4 8)) ; pro-data: >=8 healthy Drones to enter surround; >=4 to stay latched mid-fight
+  (define-values (prepool-defender-floor prepool-surround-min-keep-pool)
+    (wsat:prepool-worker-budget
+     zerg-has-pool? cur-mins-def n-plateau-drones-surround prepool-surround-min-batch-n
+     #:engaged? (and prev-surround-latched? prepool-pure-wr-no-armed-combat?)
+     #:nearby (length zerg-prepool-ew-close-8.5t)))
   (define prepool-pure-wr-surround-override?
     (and (eq? race 'Zerg)
          pre-combat-worker-rush?
@@ -13357,6 +13360,7 @@
      #:pool? zerg-has-pool? #:ready? zerg-pool-ready?
      #:lings zerg-live-lings #:pending-and-live zerg-live-or-morphing-lings
      #:kite? zerg-prepool-kite-preserve? #:evacuating? zerg-prepool-all-evac?
+     #:surround-budget prepool-surround-min-keep-pool
      #:surround? zerg-prepool-surround-fight? #:force? prepool-pure-wr-surround-override?
      #:hold? active-worker-rush-hold? #:drones n-plateau-drones-pre
      #:rushers n-rushers-pre #:nearby-workers enemy-w-cnt-15t #:enemies eff-in-base-enemies))
@@ -13418,6 +13422,7 @@
        (define keep-miners
          (wsat:worker-defense-miner-reserve
           n-avail n-rushers healthy-prev-cnt
+          #:minimum-defenders (if prepool-pure-wr-surround-override? prepool-defender-floor 0)
           #:funding-floor funding-floor
           #:cannon? early-proxy-cannon-pull?
           #:evacuating? zerg-prepool-all-evac?

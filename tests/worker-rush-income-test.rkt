@@ -1,6 +1,6 @@
 #lang racket/base
 (require rackunit racket/list
-         (only-in "../lib/plan/worker-saturation-policy.rkt" worker-rush-defender-cost)
+         (only-in "../lib/plan/worker-saturation-policy.rkt" worker-rush-defender-cost prepool-worker-budget)
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt")
 
@@ -201,3 +201,58 @@
   (check-equal? (cost 0 #:supply 0) 0)
   (check-equal? (cost 0 #:larvae 0) 0)
   (check-equal? (cost 0 #:mode 'standard-macro) 0))
+
+(test-case "The last patch yields defenders only during an active breach"
+  (define (budget workers #:nearby [nearby 7] #:engaged? [engaged? #t]
+                  #:pool? [pool? #f] #:bank [bank 70])
+    (call-with-values
+     (lambda () (prepool-worker-budget pool? bank workers 4 #:engaged? engaged? #:nearby nearby))
+     list))
+  (check-equal? (budget 5 #:engaged? #f) '(0 2))
+  (check-equal? (budget 5 #:nearby 2) '(0 2))
+  (check-equal? (budget 5 #:pool? #t) '(4 0))
+  (check-equal? (budget 5 #:bank 200) '(4 0))
+  (check-equal? (map budget '(4 5 6)) '((4 0) (4 1) (4 2))))
+
+;; Losing a member of a four-Drone surround should bring a replacement
+;; from the mineral line before a general recall can cancel the attack.
+(for ([side '(1.0 -1.0)])
+  (test-case (format "Drones replace lost defenders during a rush, side ~a" side)
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define (unit tag type dx dy)
+      (hash 'id tag 'type type 'x (+ 40.0 (* side dx)) 'y (+ 40.0 dy)
+            'hp 40 'max-hp 40 'z 12.0))
+    (define patches
+      (for/list ([i (in-range 8)])
+        (hash-set (unit (+ i 8000) 'mineral-field -6.0 (- i 3.5)) 'mineral-contents 1500)))
+    (define (step frame ids rushers)
+      (define obs
+        (hash 'frame frame 'race 'Zerg 'enemy-race 'Protoss
+              'base-x 40.0 'base-y 40.0 'natural-x 64.0 'natural-y 70.0
+              'enemy-x 152.0 'enemy-y 152.0 'minerals 70 'gas 0
+              'supply-used (length ids) 'supply-cap 22 'mineral-patches patches
+              'ally-buildings (list (hash-set* (unit 200 'hatchery 0.0 0.0)
+                                               'hp 1500 'max-hp 1500 'build-progress 1.0))
+              'ally-units
+              (for/list ([id (in-list ids)])
+                (hash-set (unit id 'drone 3.5 (* (- id 100) 0.3))
+                          'order-ability-id (if (and (>= id 104) (>= (length ids) 6)) 1183 23)))
+              'enemy-units
+              (for/list ([i (in-range rushers)])
+                (unit (+ 300 i) 'probe 4.0 (* i 0.3)))))
+      (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
+      (define cmds (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+      (define leased (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+      (define (tags ab)
+        (append* (for/list ([cmd (in-list cmds)] #:when (= (fairplay-unit-cmd-ability-id cmd) ab))
+                   (fairplay-unit-cmd-unit-tags cmd))))
+      (check-false (for/or ([tag (in-list (tags 3666))]) (memv tag leased)))
+      (check-equal? (sort (tags 23) <) (sort leased <))
+      (sort leased <))
+    (check-equal? (length (step 400 (range 100 116) 15)) 14)
+    ;; Drones 104 and 105 mine while the first four fight. Remove
+    ;; defenders 103 then 102 so the group needs new members.
+    (check-equal? (step 432 (range 100 106) 7) '(100 101 102 103))
+    (check-equal? (length (step 464 '(100 101 102 104 105) 7)) 4)
+    (check-equal? (step 496 '(100 101 104 105) 7) '(100 101 104 105))
+    (check-equal? (step 528 '(100 101 104 105) 0) '())))

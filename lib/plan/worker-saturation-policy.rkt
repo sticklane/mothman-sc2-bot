@@ -59,7 +59,7 @@
 
 (provide
  mineral-line-pressure update-mineral-line-threat!
- worker-rush-defender-cost worker-rush-miner-floor pool-miner-reserve
+ worker-rush-defender-cost worker-rush-miner-floor pool-miner-reserve prepool-worker-budget
  worker-defense-miner-reserve
  (struct-out worker-sat-state)
  make-worker-sat-state
@@ -228,11 +228,23 @@
         0))
   (min available (max keep pool-floor)))
 
+(define (prepool-worker-budget pool? minerals available minimum #:engaged? engaged? #:nearby nearby)
+  ;; Keep an existing surround staffed while a group is still inside the
+  ;; base. A retreating pair or an isolated scout cannot draw replacements.
+  (define defenders
+    (if (and engaged? (>= nearby 3)) minimum 0)) ; governor-param: worker rush threshold
+  (define miners
+    (if (or pool? (>= minerals (sc2-min-cost 'spawning-pool)))
+        0
+        (min 2 (max 0 (- available defenders))))) ; physics: two miners per patch
+  (values defenders miners))
+
 (define (pool-miner-reserve
          race cur-mins-def
          #:pool? zerg-has-pool? #:ready? zerg-pool-ready?
          #:lings zerg-live-lings #:pending-and-live zerg-live-or-morphing-lings
          #:kite? zerg-prepool-kite-preserve? #:evacuating? zerg-prepool-all-evac?
+         #:surround-budget surround-budget
          #:surround? zerg-prepool-surround-fight? #:force? prepool-pure-wr-surround-override?
          #:hold? active-worker-rush-hold? #:drones n-plateau-drones-pre
          #:rushers n-rushers-pre #:nearby-workers enemy-w-cnt-15t #:enemies eff-in-base-enemies)
@@ -243,7 +255,7 @@
          0 ; physics: 0 stationary miners once Pool is down & funded or mineral pocket is invaded
          5)] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 100M 4-Ling fund while kiting pre-Pool
     [(and zerg-prepool-surround-fight? (or prepool-pure-wr-surround-override? (>= n-rushers-pre 8)))
-     (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)] ; sc2-constant: W62-P0-1A keep >=2 miners until 200M SpawningPool starts, else full surround
+     surround-budget]
     [(and zerg-pool-ready?
           active-worker-rush-hold?
           (< zerg-live-lings 4) ; physics: <4 live Zerglings (wait for 4..6 Ling synchronized surround)
@@ -268,6 +280,7 @@
 ;; The economic floor may reclaim idle capacity as a rush thins. Do not
 ;; dissolve an existing defense just because the eighth attacker died.
 (define (worker-defense-miner-reserve available rushers previous
+                                      #:minimum-defenders [minimum 0]
                                       #:funding-floor funding-floor
                                       #:cannon? cannon?
                                       #:evacuating? evacuating?
@@ -284,7 +297,8 @@
          ;; defenders per remaining attacker while leaving a miner free.
          [(< rushers 3) ; governor-param: below the worker rush threshold
           (min previous (* 2 rushers) (max 0 (sub1 available)))]
-         [else (min previous (+ rushers 2))])) ; governor-param: rushers plus two defenders
+         ;; Replace casualties before releasing spare workers back to mining.
+         [else (min available (max minimum previous) (+ rushers 2))])) ; governor-param: rushers plus two defenders
      (max floor (min 6 (- available retain)))])) ; governor-param: restore up to six miners
 
 
