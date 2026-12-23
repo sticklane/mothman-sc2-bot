@@ -200,11 +200,16 @@ impl Raid {
             .filter(|r| r.is_finite() && *r > 0.0)
             .reduce(f32::max)
             .unwrap_or(0.5);
-        let mut best: Option<(f32, (f32, f32))> = None;
-        for dx in -6..=6 {
-            for dy in -6..=6 {
+        // An earlier building can close the approach near the original
+        // anchor. Keep the same clearance from workers and check the rest
+        // of this line before giving up. Prefer the original local search.
+        let limit = (MINERAL_LINE_RADIUS * 2.) as i32;
+        let mut best = None;
+        for dx in -limit..=limit {
+            for dy in -limit..=limit {
                 let (dx, dy) = (dx as f32 * 0.5, dy as f32 * 0.5);
-                if dx.hypot(dy) > 3.0 {
+                let offset = dx.hypot(dy);
+                if offset + radius > MINERAL_LINE_RADIUS {
                     continue;
                 }
                 let (x, y) = (cx + dx, cy + dy);
@@ -229,7 +234,7 @@ impl Raid {
                 {
                     continue;
                 }
-                let score = (nearest - 2.5).abs();
+                let score = (offset > 3.0, (nearest - 2.5).abs());
                 if best.is_none_or(|(current, _)| score < current) {
                     best = Some((score, (x, y)));
                 }
@@ -600,6 +605,24 @@ mod tests {
         assert_eq!(raid.center, (10.0, 10.0));
         assert!(
             raid.approach_point(spawn.kind, &world, |_, _| false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn approach_can_go_around_a_blocked_anchor_on_the_same_line() {
+        let mut world = opening();
+        let (raid, spawn) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        let worker = world.allies.get_mut(&2).unwrap();
+        worker.x = 13.;
+        worker.y = 10.;
+        let point = raid
+            .approach_point(spawn.kind, &world, |x, _| x >= 14.0)
+            .unwrap();
+        assert!((point.0 - raid.center.0).hypot(point.1 - raid.center.1) < MINERAL_LINE_RADIUS);
+        assert!((2.0..=3.0).contains(&(point.0 - 13.).hypot(point.1 - 10.)));
+        assert!(
+            raid.approach_point(spawn.kind, &world, |x, _| x >= 19.)
                 .is_none()
         );
     }

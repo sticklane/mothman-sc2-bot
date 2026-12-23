@@ -52,12 +52,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army [--forecast-supply]] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut goal = Goal::Worker;
     let mut recover_workers = false;
+    let mut forecast_supply = false;
     let mut raid_spec = None;
     let mut approach = false;
     let mut formation = None;
@@ -67,6 +68,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(flag) = options.next() {
         if flag == "--approach" {
             approach = true;
+            continue;
+        }
+        if flag == "--forecast-supply" {
+            forecast_supply = true;
             continue;
         }
         if flag == "--recover-workers" {
@@ -140,6 +145,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
         })
         || ((policy == "assist" || approach) && raid_spec.is_none())
+        || (forecast_supply && goal != Goal::SecondArmy)
         || (goal == Goal::SecondArmy && horizon != 0)
         || (recover_workers && goal == Goal::Worker)
         || horizon > goal.limit()
@@ -179,6 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         goal,
         raid_spec,
         approach,
+        forecast_supply,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -235,6 +242,7 @@ struct Trial<'a> {
     goal: Goal,
     raid_spec: Option<(u32, u32)>,
     approach: bool,
+    forecast_supply: bool,
     recover_workers: bool,
 }
 
@@ -255,6 +263,7 @@ fn run(
         goal,
         raid_spec,
         approach,
+        forecast_supply,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -299,7 +308,7 @@ fn run(
     let mut groups = vec![];
     let mut deployed = false;
     let start = count(&world);
-    let mut build = BuildOrder::new(&world, &data, race, start, goal)?;
+    let mut build = BuildOrder::new(&world, &data, race, start, goal, forecast_supply)?;
     let mut structures = mothman::owm::EnemyStructureHistory::default();
     let mut raid: Option<Raid> = None;
     let mut disruption: Option<MiningDisruption> = None;
@@ -437,6 +446,9 @@ fn run(
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
+            if forecast_supply {
+                report["forecast_supply"] = json!(true);
+            }
             if let Some(checkpoint) = &build.checkpoint {
                 if let Some(attack) = raid.as_ref() {
                     let army = build.army.as_ref().ok_or("missing reinforcement order")?;

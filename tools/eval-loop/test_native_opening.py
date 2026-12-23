@@ -257,3 +257,25 @@ class SecondArmyLauncher(unittest.TestCase):
                 self.assertIn("--approach", command)
                 if policy != "defend":
                     self.assertEqual(command[-2:], ["--policy", policy])
+
+    def test_forecast_supply_requires_second_army_and_is_opt_in(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run", return_value=SimpleNamespace(stdout="{}")
+        ) as run:
+            for raid in (None, [49, 1]):
+                with self.subTest(raid=raid):
+                    with self.assertRaisesRegex(ValueError, "requires --second-army"):
+                        run_opening(*args, raid=raid, forecast_supply=True)
+                    run_opening(*args, raid=raid, second_army=True)
+                    self.assertNotIn("--forecast-supply", run.call_args.args[0])
+                    run_opening(
+                        *args, raid=raid, second_army=True, forecast_supply=True
+                    )
+                    command = run.call_args.args[0]
+                    self.assertEqual(
+                        command[command.index("--second-army") + 1], "--forecast-supply"
+                    )
+            self.assertEqual(run.call_count, 4)

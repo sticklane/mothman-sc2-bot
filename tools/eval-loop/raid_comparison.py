@@ -81,6 +81,26 @@ def tags(value):
     return set(value)
 
 
+def supply_completion(supply, earliest, latest):
+    if supply is None:
+        return None
+    if not isinstance(supply, dict):
+        raise TypeError("unverified raid supply timeline")
+    accepted, observed, completed = (
+        supply.get(stage) for stage in ("accepted", "observed", "completed")
+    )
+    for tick in (accepted, observed, completed):
+        if tick is not None and (
+            type(tick) is not int or not earliest <= tick <= latest
+        ):
+            raise ValueError("unverified raid supply timeline")
+    if (observed is not None and (accepted is None or accepted > observed)) or (
+        completed is not None and (observed is None or observed > completed)
+    ):
+        raise ValueError("nonchronological raid supply timeline")
+    return completed
+
+
 def production_outcomes(report):
     raid, production = report["raid"], report["raid_production"]
     army = production["army"]
@@ -181,11 +201,10 @@ def production_outcomes(report):
             raise ValueError(f"unverified remaining {name}")
         counts[f"{name}_remaining"] = visible
     supply = production.get("supply")
-    supply_tick = supply["completed"] if supply is not None else None
-    if supply_tick is not None and (
-        type(supply_tick) is not int or not start <= supply_tick <= end
-    ):
-        raise ValueError("unverified raid supply completion")
+    supply_completion(report["first_supply"], 0, start)
+    supply_tick = supply_completion(
+        supply, 0 if report.get("forecast_supply", False) else start, end
+    )
     remaining = counts["workers_remaining"]
     return {
         **counts,
@@ -197,6 +216,9 @@ def production_outcomes(report):
         ),
         "reinforcements_lost": len(new_guards & set(map(int, raid["guard_deaths"]))),
         "loops_to_reinforcement": completed - start if completed is not None else None,
+        "loops_to_army_order_accepted": accepted - start
+        if accepted is not None
+        else None,
         "production_completed": (
             int(
                 remaining >= target_workers
@@ -301,6 +323,12 @@ def compare(control, treatment):
     approach = control.get("approach", False)
     if approach != treatment.get("approach", False):
         raise ValueError("unmatched approach")
+    forecast = control.get("forecast_supply", False)
+    other_forecast = treatment.get("forecast_supply", False)
+    if type(forecast) is not bool or type(other_forecast) is not bool:
+        raise ValueError("invalid forecast_supply mode")
+    if forecast != other_forecast:
+        raise ValueError("unmatched forecast_supply mode")
     map_keys = ("map", "map_sha256")
     map_metadata = {key: control[key] for key in map_keys if key in control}
     if (
@@ -330,6 +358,8 @@ def compare(control, treatment):
     targets = production_targets(control)
     if targets != production_targets(treatment):
         raise ValueError("unmatched raid production targets or horizon")
+    if targets is not None and control["first_supply"] != treatment["first_supply"]:
+        raise ValueError("unmatched first_supply")
     guard_key = "guards_at_start" if targets is not None else "guards_completed"
     for key in ("center", "workers_at_start", guard_key, "raiders_seen"):
         if control["raid"][key] != treatment["raid"][key]:
@@ -346,6 +376,7 @@ def compare(control, treatment):
         "seed": treatment["seed"],
         "attackers": treatment["raid_spec"],
         "approach": approach,
+        "forecast_supply": forecast,
         **map_metadata,
         **(dict(zip(("target_workers", "target_guards"), targets)) if targets else {}),
         baseline: before,

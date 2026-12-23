@@ -246,6 +246,28 @@ It deliberately fills the first cap to test recovery from a supply block.
 The stop condition is a production test and supplies no strategic targets
 for a ladder game.
 
+### Forecast the second supply purchase
+
+With `--second-army --forecast-supply`, a completed production structure
+and an observed first batch allow the planner to look ahead. It adds the
+cost in supply of workers still to order, one more worker and the next
+combat batch. A provider already paid for stays attached to the next
+cycle, including while the builder is walking. The new cap becomes
+spendable only when observed.
+
+```bash
+trial=(cargo xtask drill opening "$RUN/opening" --seed 789 --race Terran --caps 540 260 900 --second-army)
+"${trial[@]}" > "$RUN/normal.json"
+"${trial[@]}" --forecast-supply > "$RUN/forecast.json"
+python3 -B tools/eval-loop/supply_comparison.py "$RUN/normal.json" "$RUN/forecast.json"
+```
+
+Positive loop savings mean an earlier milestone. Compare the first
+checkpoint too, so an opening delay stays visible. The two games end
+at different times. Final banks do not measure mining efficiency here.
+For a raid, use the same forecast setting on both sides. Changing a
+builder's path before contact can change worker spacing and enemy starts.
+
 For a paired mining test, run `--first-supply --observe-until 1400` with
 and without `--recover-workers` on the same seed. Compare minerals at the
 fixed cutoff, idle worker intervals sampled every four loops, accepted
@@ -298,6 +320,8 @@ To measure the effect of pulling workers, use the same command with
 workers' collision circles, pass `--raid 49 1 --approach` to both arms.
 Use `--map MagannathaAIE_v2.SC2Map` to select another installed map.
 An approach trial requires a positive observed gap at first contact.
+If construction blocks the nearest start, the drill checks the rest
+of the same mineral line for open ground at the same worker clearance.
 
 ### Keep producing under attack
 

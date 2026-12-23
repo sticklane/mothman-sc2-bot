@@ -63,6 +63,34 @@ def report(policy):
     }
 
 
+def extended(policy):
+    result = report(policy)
+    result["first_supply"] = {"accepted": 600, "observed": 640, "completed": 1000}
+    result["end_tick"] = 3744
+    result["mining_disruption"].update(end_tick=3744)
+    result["mining_disruption"]["worker_loops"]["gathering"] = 1344
+    result["raid"].update(
+        workers_completed=[2],
+        guards_at_start=[7],
+        workers_visible_at_end=1,
+        guards_visible_at_end=1,
+    )
+    result["raid_production"] = {
+        "target_workers": 2,
+        "target_guards": 1,
+        "worker_orders": 0,
+        "worker_tags": [],
+        "army": {
+            "kind": 73,
+            "count": 1,
+            "completed_tags": [],
+            "accepted": None,
+            "completed": None,
+        },
+    }
+    return result
+
+
 class RaidComparison(unittest.TestCase):
     def test_absent_income_or_shot_is_unknown_and_deaths_use_tags(self):
         before, after = report("passive"), report("defend")
@@ -318,32 +346,6 @@ class RaidComparison(unittest.TestCase):
             compare(before, after)
 
     def test_extended_raids_pair_actual_outcomes_even_if_production_fails(self):
-        def extended(policy):
-            result = report(policy)
-            result["end_tick"] = 3744
-            result["mining_disruption"].update(end_tick=3744)
-            result["mining_disruption"]["worker_loops"]["gathering"] = 1344
-            result["raid"].update(
-                workers_completed=[2],
-                guards_at_start=[7],
-                workers_visible_at_end=1,
-                guards_visible_at_end=1,
-            )
-            result["raid_production"] = {
-                "target_workers": 2,
-                "target_guards": 1,
-                "worker_orders": 0,
-                "worker_tags": [],
-                "army": {
-                    "kind": 73,
-                    "count": 1,
-                    "completed_tags": [],
-                    "accepted": None,
-                    "completed": None,
-                },
-            }
-            return result
-
         before, after = extended("defend"), extended("assist")
         after["raid_production"].update(
             worker_tags=[3, 4],
@@ -378,6 +380,8 @@ class RaidComparison(unittest.TestCase):
         self.assertEqual(result["assist"]["initial_workers_lost"], 1)
         self.assertEqual(result["assist"]["reinforcements_lost"], 1)
         self.assertEqual(result["assist"]["loops_to_reinforcement"], 500)
+        self.assertEqual(result["assist"]["loops_to_army_order_accepted"], 100)
+        self.assertIsNone(result["defend"]["loops_to_army_order_accepted"])
         self.assertEqual(result["defend"]["worker_shortfall"], 1)
         after["raid_production"]["worker_receipts"].append([2504, 1])
         with self.assertRaisesRegex(ValueError, "before confirmed losses"):
@@ -388,3 +392,46 @@ class RaidComparison(unittest.TestCase):
             compare(before, after)
         with self.assertRaisesRegex(ValueError, "production targets"):
             compare(report("defend"), after)
+
+    def test_forecast_modes_and_initial_supply_must_match(self):
+        before, after = extended("defend"), extended("assist")
+        after["forecast_supply"] = False
+        self.assertIs(compare(before, after)["forecast_supply"], False)
+        after["forecast_supply"] = 0
+        with self.assertRaisesRegex(ValueError, "invalid forecast_supply"):
+            compare(before, after)
+        after["forecast_supply"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched forecast_supply"):
+            compare(before, after)
+        before["forecast_supply"] = True
+        self.assertIs(compare(before, after)["forecast_supply"], True)
+        after["first_supply"]["completed"] += 4
+        with self.assertRaisesRegex(ValueError, "unmatched first_supply"):
+            compare(before, after)
+
+    def test_forecast_supply_can_complete_before_raid_but_must_be_chronological(self):
+        before, after = extended("defend"), extended("assist")
+        supply = {"accepted": 2200, "observed": 2300, "completed": 2396}
+        after["raid_production"]["supply"] = supply
+        with self.assertRaisesRegex(ValueError, "supply timeline"):
+            compare(before, after)
+        before["forecast_supply"] = after["forecast_supply"] = True
+        self.assertEqual(
+            compare(before, after)["assist"]["supply_production_completed"], 1
+        )
+        for stage, invalid in (
+            ("accepted", -4),
+            ("accepted", 2304),
+            ("accepted", None),
+            ("observed", -4),
+            ("observed", 2400),
+            ("observed", None),
+            ("completed", -4),
+            ("completed", 3748),
+        ):
+            with (
+                self.subTest(stage=stage, invalid=invalid),
+                self.assertRaisesRegex(ValueError, "supply timeline"),
+            ):
+                after["raid_production"]["supply"] = {**supply, stage: invalid}
+                compare(before, after)

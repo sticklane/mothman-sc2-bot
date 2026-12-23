@@ -82,9 +82,12 @@ def run_opening(
     first_production=False,
     first_army=False,
     second_army=False,
+    forecast_supply=False,
     raid=None,
     approach=False,
 ):
+    if forecast_supply and not second_army:
+        raise ValueError("forecast supply requires --second-army")
     if second_army:
         if (
             observe_until
@@ -181,6 +184,7 @@ def run_opening(
         *(["--first-production"] if first_production else []),
         *(["--first-army"] if first_army else []),
         *(["--second-army"] if second_army else []),
+        *(["--forecast-supply"] if forecast_supply else []),
         *(["--raid", *map(str, raid)] if raid is not None else []),
         *(["--approach"] if approach else []),
         *(["--fronts", str(fronts)] if fronts else []),
@@ -259,6 +263,11 @@ def main():
         "--second-army",
         action="store_true",
         help="Complete a second normal army train and recover idle workers",
+    )
+    parser.add_argument(
+        "--forecast-supply",
+        action="store_true",
+        help="Forecast supply during --second-army",
     )
     parser.add_argument(
         "--raid",
@@ -368,6 +377,7 @@ def main():
             first_production=args.first_production,
             first_army=args.first_army,
             second_army=args.second_army,
+            forecast_supply=args.forecast_supply,
             raid=args.raid,
             approach=args.approach,
             recover_workers=args.recover_workers,

@@ -80,6 +80,8 @@ pub struct BuildOrder {
     race: WorkerRace,
     start: u32,
     target: u32,
+    forecast_supply: bool,
+    early_supply: Option<FirstSupply>,
     pub checkpoint: Option<Checkpoint>,
     pub supply: Option<FirstSupply>,
     pub first: Option<FirstBuilding>,
@@ -126,6 +128,13 @@ pub fn request_workers(expected: u32, observed: u32, target: u32) -> bool {
     observed >= expected && observed < target
 }
 
+fn forecast_demand(remaining_workers: u32, worker: u32, batch: u32) -> Option<u32> {
+    remaining_workers
+        .checked_add(1)?
+        .checked_mul(worker)?
+        .checked_add(batch)
+}
+
 impl BuildOrder {
     pub fn new(
         world: &World,
@@ -133,6 +142,7 @@ impl BuildOrder {
         race: WorkerRace,
         start: u32,
         goal: Goal,
+        forecast_supply: bool,
     ) -> Result<Self, &'static str> {
         let supply = if goal >= Goal::Supply {
             let current =
@@ -160,6 +170,8 @@ impl BuildOrder {
             race,
             start,
             target,
+            forecast_supply,
+            early_supply: None,
             checkpoint: None,
             supply,
             army,
@@ -190,10 +202,13 @@ impl BuildOrder {
             .checked_add(frame.workers.price().supply_halves)
             .ok_or("invalid demand")?;
         let provider = frame.supply.as_ref().ok_or("missing supply data")?;
-        if provider.observed_pending() {
-            return Err("unexpected pending supply");
-        }
-        let next = FirstSupply::for_demand(self.race, world, provider, demand_halves);
+        // Carry the paid order across the checkpoint, including a builder
+        // still walking to the foundation. Never buy the same supply twice.
+        let next = match self.early_supply.take().filter(|s| s.accepted.is_some()) {
+            Some(state) => Some(state),
+            None if provider.observed_pending() => return Err("unexpected pending supply"),
+            None => FirstSupply::for_demand(self.race, world, provider, demand_halves),
+        };
         self.checkpoint = Some(Checkpoint {
             tick: world.tick,
             workers: self.target,
@@ -291,6 +306,10 @@ impl BuildOrder {
                 buildings.push((kind, current));
             }
         }
+        if let (Some(early), Some(current)) = (&mut self.early_supply, &supply) {
+            early.observe(world, current.ability());
+            self.mining.holds_builder |= early.builder_busy(race);
+        }
         if supply.is_some() || self.checkpoint.is_some() {
             self.mining.observe(world, worker);
         }
@@ -310,6 +329,43 @@ impl BuildOrder {
         })
     }
 
+    // The first combat order and queued workers already consume supply
+    // when observed. Forecast the remaining growth and one more batch.
+    fn forecast(&self, frame: &Frame, world: &World) -> Option<FirstSupply> {
+        if !self.forecast_supply
+            || self.checkpoint.is_some()
+            || !self.supply.as_ref()?.finished()
+            || self
+                .first
+                .iter()
+                .chain(&self.pool)
+                .any(|b| b.completed.is_none())
+        {
+            return None;
+        }
+        let army = frame.army.as_ref()?;
+        let supply = frame.supply.as_ref()?;
+        if self.army.as_ref()?.accepted.is_none()
+            || !(army.observed_pending() || army.completed_units() > 0)
+            || supply.observed_pending()
+        {
+            return None;
+        }
+        let worker = frame.workers.price();
+        let left = self
+            .target
+            .saturating_sub(frame.workers.workers_including_orders());
+        let demand = forecast_demand(left, worker.supply_halves, army.price().supply_halves)?;
+        // This early purchase must leave enough for the next worker.
+        if left > 0
+            && (world.minerals.saturating_sub(supply.price().minerals) < worker.minerals
+                || world.vespene.saturating_sub(supply.price().gas) < worker.gas)
+        {
+            return None;
+        }
+        FirstSupply::for_demand(self.race, world, supply, demand)
+    }
+
     pub fn reserve<'a>(
         &mut self,
         frame: &Frame,
@@ -318,7 +374,19 @@ impl BuildOrder {
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
-        if let Some(state) = self.supply.as_mut().filter(|s| s.due(world)) {
+        if self
+            .early_supply
+            .as_ref()
+            .is_none_or(|s| s.accepted.is_none())
+        {
+            self.early_supply = self.forecast(frame, world);
+        }
+        if let Some(state) = self
+            .early_supply
+            .as_mut()
+            .or(self.supply.as_mut())
+            .filter(|s| s.due(world))
+        {
             let provider = frame.supply.as_ref().ok_or("missing provider")?;
             let cost = provider.price();
             if world.minerals < cost.minerals
@@ -412,8 +480,9 @@ impl BuildOrder {
                     self.mining.builder = Some(producer.0);
                     self.mining.builder_resumed = None;
                 }
-                self.supply
+                self.early_supply
                     .as_mut()
+                    .or(self.supply.as_mut())
                     .ok_or("missing supply state")?
                     .record(SupplyEvent::AcceptedOrder, tick);
             }
@@ -443,6 +512,13 @@ impl BuildOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_includes_unordered_growth_and_the_next_batch_once() {
+        assert_eq!(forecast_demand(0, 2, 4), Some(6));
+        assert_eq!(forecast_demand(3, 2, 2), Some(10));
+        assert_eq!(forecast_demand(u32::MAX, 2, 2), None);
+    }
 
     #[test]
     fn only_a_confirmed_loss_releases_the_worker_reservation() {
